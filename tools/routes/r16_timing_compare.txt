@@ -1,0 +1,13 @@
+# GTA VI Native Windows Port — Round 16 30fps vs Unlocked Wall-Clock Timing Comparison Route
+# Teleport: @raw:r16_cmp:-649.600:-195.000:2.380:178.00:1.00:1:13_45:58:178.00
+# All timings use `^<sec>` (wall-clock seconds after [TELEPORT_SETTLED]), NOT frame counts.
+#
+# 0.0s .. 10.5s : Stand completely still, camera still (hair strands, tank top/shorts, palm tree & bushes in wind, peds & cars passing)
+# 10.5s .. 16.5s: Steady walk forward along sunlit West Royale Ave sidewalk (LY=0.65)
+# 16.5s .. 25.0s: Sprint forward (LSU+A) past trees, pedestrians, and traffic
+# 25.2s .. 25.55s: Jump (X) to compare gravity arc, landing physics, and hair/cloth impulse
+# 25.55s .. 30.0s: Stand still to observe hair/cloth damping settle
+
+^10.5:LY=0.65:6000
+^16.5:LSU+A:8500
+^25.2:X:350

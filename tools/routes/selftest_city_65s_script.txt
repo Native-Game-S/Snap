@@ -1,0 +1,17 @@
+# GTA VI Native Windows Port — 65s Continuous Input Record/Replay Self-Test Script
+# Start preset: `city_center` (`(-649.600, -195.000, 2.380)`, facing South `178.0 deg` along Downtown West Royale Ave)
+# Timing prefix `^<sec>` is relative to `[TELEPORT_SETTLED]`.
+# Exercises continuous floating-point analog sticks (`LX`, `LY`, `RX`, `RY`), continuous triggers (`LT`, `RT`),
+# and discrete button presses (`A`) across a 65-second corridor down Downtown West Royale Ave.
+
+^0.8:LY=0.72+RT=0.06:2200
+^3.0:LY=0.95+A+RT=0.10:9000
+^12.0:LY=0.90+LX=0.06+RX=0.16+A+RT=0.08:3000
+^15.0:LY=0.90+LX=-0.06+RX=-0.16+A+RT=0.08:3000
+^18.0:LY=0.95+A+RT=0.12:12000
+^30.0:LY=0.78+RY=-0.08+LT=0.05:2500
+^32.5:LY=0.78+RY=0.08+LT=0.05:2500
+^35.0:LY=0.94+A+RT=0.11:10000
+^45.0:LY=0.88+LX=-0.05+RX=-0.18+A+RT=0.07:2500
+^47.5:LY=0.88+LX=0.05+RX=0.18+A+RT=0.07:2500
+^50.0:LY=0.95+A+RT=0.12:16000

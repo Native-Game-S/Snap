@@ -1,0 +1,240 @@
+LIBRARY doomsday_native
+EXPORTS
+    ; Phase 0: Early safety, Watchdog & Platform Helpers
+    gta6_native_early_init
+    gta6_native_check_device_removed_fast
+    gta6_native_poll_debug_messages
+    gta6_native_blackbox_capture
+    gta6_native_rage_hang_thread_create
+
+    ; Phase 1.2: Native BIG0 5-region split (EXE replacements)
+    gta6_native_big0_init
+    gta6_native_big0_ring_init
+    gta6_native_big0_shutdown
+    gta6_native_big0_release_views
+    gta6_native_big0_reset
+    gta6_native_big0_align_stride
+    gta6_native_p380_init
+    gta6_native_p380_alloc
+
+    ; Phase 1.3: Native sga::Buffer, QueryHeap & RetireRing (EXE replacements)
+    gta6_native_retire_com
+    gta6_native_buf_init
+    gta6_native_buf_destroy
+    gta6_native_res_map
+    gta6_native_res_unmap
+    gta6_native_free_mem
+    gta6_native_query_heap_init
+
+    ; Phase 1.4a/b: Native sga::Image & Cooked Texture Notifications
+    gta6_native_rg_realize_pool
+    gta6_native_img_init
+    gta6_native_img_ensure
+    gta6_native_img_destroy
+    gta6_native_img_release_parts
+    gta6_native_img_get_addr
+    gta6_native_img_write_srv
+    gta6_native_img_write_uav
+    gta6_native_t1_create_depth_and_stencil
+    gta6_native_t1_create_stencil_srv
+    gta6_native_t1_create_stencil_uav
+    gta6_native_t1_destroy_rt
+    gta6_native_img_alloc_cpu_readback_view
+    gta6_native_water_query_target_create_square
+    gta6_native_readback_item_alloc_dest
+    gta6_native_readback_item_free_dest
+    gta6_native_query_sparse_tiling
+    gta6_native_tex_mapper_init
+    gta6_native_tex_mapper_get_offset
+    gta6_native_tex_mapper_copy_into
+    gta6_native_tex_mapper_copy_from
+    gta6_native_fill_tex_copy_loc
+    gta6_native_tex_stream_alloc_info
+    gta6_native_upload_tex2d_plane
+    gta6_native_note_dstorage_io
+    gta6_native_note_platform_io
+    gta6_native_anchor_elapsed_ms
+    gta6_native_notify_teleport_settled
+    gta6_native_teleport_settled_elapsed_ms
+
+    ; Phase 1.5: Native Virtual Streaming Memory (EXE replacements)
+    gta6_native_vmem_init_phys_pool
+    gta6_native_vmem_commit_pages
+    gta6_native_vmem_flush_unmap_queue
+    gta6_native_vmem_is_range_pending_unmap
+    gta6_native_vmem_read_lock
+    gta6_native_vmem_read_unlock
+    gta6_native_on_va_unmap
+
+    ; Phase 2.1 / R2-10: Pure Native PC G6PR RootSignature & PSO (EXE replacements)
+    gta6_native_init_prog_rs_gfx
+    gta6_native_init_prog_rs_comp
+    gta6_native_pc_create_gfx_pso
+    gta6_native_pc_create_comp_pso
+    gta6_native_depth_bounds_supported
+
+    ; Phase 2.2: Native Descriptors, Views, Copies & Inline CBV (EXE replacements)
+    gta6_native_desc_heap_init
+    gta6_native_ctx_desc_heap_init
+    gta6_native_link_material
+    gta6_native_link_program
+    gta6_native_write_global_block
+    gta6_native_write_global_srv
+    gta6_native_write_global_buffer
+    gta6_native_create_tlas_view
+    gta6_native_record_graphics_roots
+    gta6_native_record_compute_roots
+    gta6_native_desc_create_srv_rage
+    gta6_native_desc_create_uav_rage
+    gta6_native_desc_create_sampler_rage
+    gta6_native_desc_copy_null_srv_rage
+    gta6_native_desc_create_buf_srv_res
+    gta6_native_desc_subrange_alloc
+    gta6_native_desc_pool0_init
+    gta6_native_desc_pool0_alloc
+    gta6_native_desc_pool0_free
+    gta6_native_desc_pool1_init
+    gta6_native_desc_pool2_init
+    gta6_native_desc_pool2_alloc
+    gta6_native_desc_pool2_free
+    gta6_native_desc_pool3_init
+    gta6_native_desc_pool3_alloc
+    gta6_native_desc_pool3_free
+
+    ; Phase 3.1: Native Command Lists, Allocators, Barriers & Cross-Queue Sync (EXE replacements)
+    gta6_native_alloc_reset
+    gta6_native_cl_reset_rage
+    gta6_native_cl_flush_barriers_gfx
+    gta6_native_cl_flush_barriers_comp
+    gta6_native_sync_point_create
+    gta6_native_upload_epoch_init
+    gta6_native_upload_epoch_publish
+    gta6_native_upload_epoch_consume
+    gta6_native_sync_point_release
+    gta6_native_sync_point_destroy
+    gta6_native_cl_signal_sync_gfx
+    gta6_native_cl_signal_sync_comp
+    gta6_native_cl_wait_sync_gfx
+    gta6_native_cl_wait_sync_comp
+    gta6_native_cl_copy_mem_rage
+    gta6_native_ctx_queue_flush_write_companion_depth
+    gta6_native_t1_pass1a_enter_barrier
+    gta6_native_t1_pass1a_exit_barrier_and_write_depth
+    gta6_native_t2_depth_upscale_ps
+    gta6_native_taa2_init_scale
+    gta6_native_clear_rt_and_readback
+    gta6_native_water_set_a_dispatch_and_readback
+    gta6_native_water_set_b_clear_note
+    gta6_native_water_set_b_post_write_marker
+    gta6_native_ocean_region_dispatch_and_readback
+    gta6_native_water_query_step
+    gta6_native_water_query_post_dispatch
+
+    ; P0b-2: Direct EXE command-list recording exports (eliminating LIST_OLD/NEWER_VTABLE!)
+    gta6_native_cl_close
+    gta6_native_profile_targets
+    gta6_native_bind_graphics
+    gta6_native_cl_dispatch
+    gta6_native_cl_exec_indirect
+    gta6_native_cl_clear_rtv
+    gta6_native_cl_clear_dsv
+    gta6_native_cl_barrier
+    gta6_native_cl_write_timestamp
+
+    ; Phase 3.2: Native Queues, Fences, Present & Frame Pacing (EXE replacements)
+    gta6_native_create_engine_window
+    gta6_native_wnd_proc
+    gta6_native_fence_create_rage
+    gta6_native_fence_wait_rage
+    gta6_native_queue_exec_rage
+    gta6_native_queue_sync_node
+    gta6_native_present
+    gta6_native_queue_signal_rage
+    gta6_native_queue_ts_freq_rage
+    gta6_native_query_refresh_rage
+    gta6_native_apply_settings
+
+    ; P0a-5: Native Device entry & direct EXE call replacements (ZERO DEVICE_VTABLE, ZERO d3d12_xs.dll!)
+    gta6_native_create_device
+    gta6_native_dev_create_queue
+    gta6_native_dev_create_alloc
+    gta6_native_alloc_pool_item_init
+    gta6_native_dev_create_list
+    gta6_native_dev_create_cmd_sig
+    gta6_native_dev_desc_inc
+    gta6_native_dev_create_rtv
+    gta6_native_dev_create_dsv
+
+    ; P0c-1: Native PC FSR exports (amd_fidelityfx_loader_xbox.dll dropped from PE import table!)
+    gta6_native_fsr_create
+    gta6_native_fsr_destroy
+    gta6_native_fsr_dispatch
+    gta6_native_fsr_query
+
+    ; P0c-2: Native PC DXR 1.1 RTAS exports (XboxBvhBuilder.dll dropped from PE import table!)
+    gta6_native_rtas_get_prebuild_info
+    gta6_native_cl_build_rtas
+    gta6_native_rtas_copy
+    gta6_native_bvh_write_transform3x4
+    gta6_native_bvh_record_copy
+    gta6_native_bvh_record_free
+    gta6_native_bvh_record_finish
+    gta6_native_bvh_record_set_vb_buf
+    gta6_native_bvh_record_set_vb_from_cg
+    gta6_native_compact_geom_tag_bufs
+    gta6_native_dyn_rtas_tag_compact_geom
+    gta6_native_tlas_write_all_instances
+    gta6_native_rtas_budget_ok
+    gta6_native_rtas_build_budget_ok
+    gta6_native_rtas_static_lru_lookup
+    gta6_native_rtas_budget_gate2
+    gta6_native_rtas_compact_ok
+    gta6_native_rtas_upload_dyn_mesh
+    gta6_native_rtas_alloc_pool_a
+    gta6_native_rtas_free_pool_a
+    gta6_native_rtas_pool_a_flip
+    gta6_native_rtas_alloc_pool_b
+    gta6_native_rtas_free_pool_b
+    gta6_native_rtas_alloc_pool_c
+
+    ; Native StrandMeshHair Fixed-30 Hz Solver + C1 Display Smoother (Round 17)
+    gta6_native_smh_exp_damping
+    gta6_native_smh_begin_frame
+    gta6_native_smh_prep_instance
+    gta6_native_smh_dispatch_sim
+
+    ; In-Play Issue Mark & Instant Replay Platform Diagnostics (Round 20, default OFF)
+    gta6_native_mark_is_enabled
+    gta6_native_mark_hotkey_vk
+    gta6_native_mark_publish_world
+    gta6_native_mark_trigger
+    gta6_native_sr_clear_radiance
+    gta6_native_diag_main_sync
+    gta6_native_diag_rt_exec
+    gta6_native_cl_set_pso
+    gta6_native_osd_hotkey_vk
+    gta6_native_osd_toggle
+    gta6_native_big0_raw_srv
+    gta6_native_clear_ctx_slot
+    gta6_native_tex_stream_is_expired
+    gta6_native_tex_stream_map3_is_expired
+    gta6_native_tex_stream_can_process
+    gta6_native_frame_fence_tick
+    gta6_native_swapchain_buf_count
+    gta6_native_deferred_rel_init_sentinel
+    gta6_native_breadcrumb_clear
+    gta6_native_breadcrumb_query
+    gta6_native_deferred_view_drain
+    gta6_native_deferred_view_write
+    gta6_native_big0_publish_r1r2
+    gta6_native_big0_subpool_init_counts
+    gta6_native_big0_subpool_write_slots
+    gta6_native_big0_r1r2_flip
+    gta6_native_up_uav_ring_init
+    gta6_native_dynbuf_adjust_flags
+    gta6_native_dynbuf_update_fence_guard
+    gta6_native_frame_counter_plus_lag
+    gta6_native_add_frame_lag
+    gta6_native_frame_elapsed_ge_lag
+    gta6_native_frame_elapsed_rva_ge_lag
+    gta6_native_frame_elapsed_rva_ge_lag_signed

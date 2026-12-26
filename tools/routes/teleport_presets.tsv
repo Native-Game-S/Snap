@@ -1,0 +1,34 @@
+# GTA VI Native Windows Port — Diagnostic Teleport Presets (`GTA6_TELEPORT=<name>`)
+# Columns:
+#   name              Preset identifier passed to `GTA6_TELEPORT`
+#   x  y  z           Flat RAGE world coordinates in meters (`WarpDesc.pos`; `snap=0` uses exact floor z, `snap=1` probes ground)
+#   heading           Fixed gameplay camera heading in degrees (`[-180, 180]`, 0 = +Y North, -90 = +X East, 180 = -Y South)
+#   pitch             Fixed gameplay camera pitch in degrees (`[-75, 75]`)
+#   fov               Expected gameplay vertical FOV in degrees (recorded on settle)
+#   time              Fixed in-game clock `HH:MM` (`CClock` paused on settle) or `keep`
+#   weather           Weather index override or `keep` (current weather state & hash logged on every run)
+#   snap              `0` = exact interior floor height (`CPed.z = z + 1.027m`), `1` = exterior ground snap + scene render gate
+#   ped_heading       Character body facing angle in degrees (defaults to `heading` if omitted)
+#
+# Reference sources:
+#   - `living_room`:      Lanto Keys safehouse living-room TV view (matches original `TV` spawn framing)
+#   - `bathroom_mirror`:  Lanto Keys safehouse bathroom mirror view (matches original `BATHROOM` spawn framing)
+#   - `keys_stop_corner`: Lanto Keys (`兰托礁岛`) STOP-sign street intersection facing down the open street
+#   - `city_center`:      Vice City Downtown (`common.rpf/e178` Downtown `West Royale Ave / Route 97` 6-lane corridor)
+#   - `lanto_shore`:      Lanto Keys (`兰托礁岛`) Brian's wooden dock overlooking Gambit Bay shoreline & water
+#   - `keys_bridge`:      Keys overseas causeway (`跨海大桥`) highway deck looking across ocean & shoreline
+#   - `lanto_underwater`: Lanto Keys shallow bay submerged underwater
+#   - `deep_underwater`:  Keys causeway deep seagrass underwater diving
+#   - `city_drive`:       Vice City Downtown West Royale Ave active southbound traffic lane (for driving route `city_drive.txt`)
+
+name              x          y          z      heading   pitch   fov   time   weather  snap  ped_heading
+living_room       -2352.750  -5526.450  5.983   -82.00   -3.00  50.0  13:45   keep     0      -82.00
+bathroom_mirror   -2347.539  -5533.996  5.983   -22.96   -4.80  50.0  13:45   keep     0      -91.19
+keys_stop_corner  -2329.000  -5547.500  1.937  -125.00   -1.50  50.0  13:45   keep     1     -125.00
+city_center        -649.600   -195.000  2.380   178.00    1.00  50.0  13:45   keep     1      178.00
+city_civic         -681.530     37.000  2.263  -177.00    0.00  50.0  13:45   keep     1     -177.00
+lanto_shore       -2370.000  -5517.000  3.000    60.00   -8.00  50.0  13:45   keep     1       60.00
+keys_bridge       -2445.984  -3456.991 24.109   -10.64   -5.00  50.0  13:45   keep     0      -10.64
+lanto_underwater  -2395.000  -5505.000  2.000    60.00   -8.00  50.0  13:45   keep     1       60.00
+deep_underwater   -1815.000  -5040.000  14.000  -45.00   -5.00  50.0  13:45   keep     1      -45.00
+city_drive         -657.500   -208.000  2.380   178.00    1.00  50.0  13:45   keep     1      178.00

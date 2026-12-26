@@ -1,0 +1,32 @@
+# GTA VI Native Windows Port — R18 Benchmark Route: High-Speed Highway Driving (US-1 Overseas Highway)
+# Save: Default SARC0015 free-roam copy (Jason parked blue Vapid pickup outside Threads Shed lot)
+# Teleport: @raw:r18_drive_lot:-2428.05:-5882.99:3.38:-20.0:0.0:1:13_45:58:-20.0
+# Timing prefix ^<sec> is relative to [TELEPORT_SETTLED].
+# Steady measurement window: t_settle = 15.0..45.0s (30.0s active highway driving + RSL/RSR/RS camera turns).
+# Sequence:
+#   ^0.80s:        Enter Jason parked blue Vapid pickup (Y)
+#   ^9.50..13.77s: Reverse deep onto center lanes of 4-lane US-1 highway (2.45s straight NW + 1.82s left tail swing -> (-2445,-5872, h~-41deg))
+#   ^14.00..22.80: Accelerate NE along US-1 (-41deg, clears Pelican Ln / Key Lento Gift Shop cleanly)
+#   ^22.80..23.80: Gentle right curve past Pelican Ln (-41deg -> -68deg, LX=+0.35 above 0.20 stick deadzone)
+#   ^23.80..33.50: High-speed straight (-68deg, ~190m) + left/right camera looks (RSL / RSR)
+#   ^33.50..34.85: Smooth left curve at Surfside Dr onto straight Overseas Highway (-68deg -> -33deg, LX=-0.42)
+#   ^34.85..46.00: High-speed straight Overseas Highway (~-33deg) + look-behind (RS) and right/left camera looks
+
+^0.80:Y:400
+^9.50:LT:2450
+^11.95:LT+LX=0.90:1820
+^14.00:RT=0.58:2500
+^16.50:RT=0.58+LX=-0.38:450
+^16.95:RT=0.58:5850
+^22.80:RT=0.58+LX=0.35:1100
+^23.90:RT=0.58:1600
+^25.50:RT=0.58+RSL:1500
+^27.00:RT=0.58+RSR:1500
+^28.50:RT=0.58:5000
+^33.50:RT=0.50+LX=-0.42:1350
+^34.85:RT=0.58:2150
+^37.00:RT=0.58+RS:1500
+^38.50:RT=0.58:2000
+^40.50:RT=0.58+RSR:1500
+^42.00:RT=0.58+RSL:1500
+^43.50:RT=0.58:2500

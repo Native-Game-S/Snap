@@ -1,0 +1,12 @@
+# GTA VI Native Windows Port — Outdoor City-Center Moving Benchmark Route (`Segment B`)
+# Start preset: `GTA6_TELEPORT=city_center` (`(-649.600, -195.000, 2.380)`, facing South `178.0°` along Downtown `West Royale Ave`)
+# Timing prefix `^<sec>` is relative to `[TELEPORT_SETTLED]` (measurement window: `GTA6_PROF_AFTER_SETTLE_SEC=2.0:30.0`, i.e. `^2.0s .. ^32.0s`).
+#
+# Sequence:
+#   1. `^1.2 .. ^14.0s` (12.8s): Sprint South along the 6-lane Downtown corridor (`LSU+A`).
+#   2. `^14.0 .. ^16.76s` (2.76s): Full 360-degree camera sweep (`RSR`) at the mid-avenue intersection to exercise all-direction frustum streaming, returning to South heading.
+#   3. `^16.8 .. ^33.5s` (16.7s): Continue sprinting South along Downtown `West Royale Ave` past the end of the 30s measurement window.
+
+^1.2:LSU+A:12800
+^14.0:RSR:2760
+^16.8:LSU+A:16700

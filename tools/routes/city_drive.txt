@@ -1,0 +1,20 @@
+# GTA VI Native Windows Port — Downtown Driving Benchmark Route (`city_drive`)
+# Start preset: `GTA6_TELEPORT=city_drive` (`(-657.500, -208.000, 2.380)`, facing South `178.0°` in active southbound lanes of Downtown `West Royale Ave`)
+# Timing prefix `^<sec>` is relative to `[TELEPORT_SETTLED]`.
+# Recommended steady measurement window: `-ProfAfterSettle 7.0:30.0 -ExitAfterSettle 38.0` (i.e. `^7.0s .. ^37.0s` while driving through Downtown).
+#
+# Sequence:
+#   1. `^0.4 .. ^1.0s`: Step forward into the stopped traffic lane on West Royale Ave.
+#   2. `^1.2s`: Press `Y` once to enter/hijack the stopped car right ahead (~3.5-4.5s enter animation -> seated by `^5.5s`).
+#   3. `^5.5 .. ^17.5s`: Cruise steadily South along Downtown West Royale Ave (`RT_HALF`).
+#   4. `^17.5 .. ^21.9s`: Keep driving while sweeping camera gently right and back (`RSR_SLOW` / `RSL_SLOW`) to stress omnidirectional downtown streaming.
+#   5. `^21.9 .. ^26.9s`: Full throttle (`RT`) downtown acceleration burst.
+#   6. `^26.9 .. ^38.5s`: Continue cruising South past the end of the 30s steady measurement window.
+
+^0.4:LSU:600
+^1.2:Y:300
+^5.5:RT_HALF:12000
+^17.5:RT_HALF+RSR_SLOW:2200
+^19.7:RT_HALF+RSL_SLOW:2200
+^21.9:RT:5000
+^26.9:RT_HALF:11600

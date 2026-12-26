@@ -1,0 +1,67 @@
+NOTICE — shader_compiler (GNU General Public License v3.0)
+============================================================
+
+`shader_compiler.exe` and the source tree under `tools/shader_compiler/`
+(including `tools/shader_compiler/src/main.rs` and `tools/shader_compiler/gfx10_dxil/`)
+are licensed under the GNU General Public License, Version 3.0 (GPL-3.0).
+The complete text of the license is provided in `LICENSE` (distributed alongside
+`tools/shader_compiler.exe` as `tools/shader_compiler_LICENSE_GPLv3.txt`).
+
+Upstream Attribution
+--------------------
+`tools/shader_compiler/gfx10_dxil/` is derived from the `victory-shader` crate
+of the VIctory / larp project (licensed under GNU GPL v3.0):
+- Upstream: VIctory / larp (`crates/victory-shader`)
+- License: GNU General Public License v3.0 (GPL-3.0-only / GPL-3.0-or-later)
+
+Summary of Prominent Modifications (per GPL-3.0 §5(a))
+------------------------------------------------------
+- Offline batch CLI driver (`tools/shader_compiler/src/main.rs`) producing
+  standalone SM 6.6 PC DXIL packages (`G6DX`) validated offline by `dxil.dll`.
+- Target Wave32 / Wave64 compilation switches (`--host-max-wave`), SMH hair
+  and weather/trailmap deterministic time-step shader passes, 1D compute
+  dispatch folding (`--fold-1d-x4`), and ExecuteIndirect producer folding rules.
+- Geometry-stage unfused two-rounding `v_mad_f32`/`v_mac_f32` lowering and
+  `!dx.precise` metadata preservation across the `SV_Position` backward slice
+  for cross-vendor Depth-Prepass / G-Buffer Early-Z invariance.
+- Cross-vendor generic DXIL optimization passes: Wave32 static-safe `max_min`/
+  `fract` & signed-zero-insensitive pruning, enhanced `lane_pairs` guard
+  sinking / dead-half skip / uniform single-evaluation, and dynamic
+  `setMeshOutputCounts` with redundant prologue `emitIndices` elimination
+  across all 8,765 Mesh Shaders.
+- Deep Wave32 `lane_pairs` compiler optimizations (R2): `mask_bits` /
+  `waveAnyTrue` collapsing, native SM 6.6 `wave_section` lowering, and
+  dominator-tree `phi` / partial-use guarded-select sinking
+  (`opt.rs::sink_guarded_selects`).
+- Generic self-verifying pure-read decision-DAG collapsing pass
+  (`bitcode/dag_collapse.rs`) eliminating VGPR spilling and shader-compile
+  blowup on large acyclic early-exit OR decision DAGs.
+- Explicit waterfall-loop `getDimensions` uniformity preservation in
+  `opt.rs::localize_heap_handles()` preventing AMD RDNA2 (`32.0.21045`)
+  SC PBQP compiler crashes while preserving non-waterfall handle isolation.
+- Pixel-shader non-entry-only `loadInput.f32` implicit-derivative sample
+  coordinate guard (`opt.rs::guard_sunk_input_sample_coords()`) using
+  IEEE-754 bit-exact `fadd float %coord, -0.0`, preventing AMD RDNA2
+  (`32.0.21045.35002`) entry-block `IL_OP_MOV(INTERP)` sinking compiler
+  null-dereference crashes (`amdxc64.dll+0xcdef1c`).
+- Removal of unused Vulkan SPIR-V backend (`src/spirv/`).
+
+Process-Isolation Boundary
+--------------------------
+`tools/shader_compiler.exe` is an independent standalone offline CLI executable
+invoked solely as a separate OS process during offline installation/preparation
+via command-line arguments and standard filesystem outputs. No other binary in
+the distribution (`doomsday启动器.exe`, `assets/doomsday_native.dll`,
+`assets/doomsday_platform.dll`, `tools/pe_relinker.exe`, `tools/rpf9_cooker.exe`,
+`tools/bink_cooker.exe`, `tools/pso_prewarm.exe`, `tools/adapter_probe.exe`,
+`tools/xm_c.dll`, or `tools/dxil.dll`) links against `gfx10_dxil` or contains
+GPL-licensed code.
+
+Corresponding Source Availability (per GPL-3.0 §6)
+--------------------------------------------------
+Complete Corresponding Source for `tools/shader_compiler.exe` (the entire
+`tools/shader_compiler/` directory plus build instructions and exact release
+commit/tag metadata) is maintained and published under GNU GPL v3.0 matching
+each distributed binary version. For source archive requests matching a
+distributed `version.txt` revision, see the release repository / accompanying
+source distribution package.

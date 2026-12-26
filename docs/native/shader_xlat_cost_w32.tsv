@@ -1,0 +1,7 @@
+job_id	stage	name	orig_wave	orig_gpu_ms_pass	dxil_target_w32_equals_w64	w64_wave	w64_vgpr	w64_sgpr	w64_inst	w64_core_inst	w64_occ_pct	w32_wave	w32_vgpr	w32_sgpr	w32_inst	w32_core_inst	w32_occ_pct	delta_inst_pct	delta_core_pct	delta_occ_pct
+cs_521283e5	2	indirect_diffuse_lighting:CS_ScreenProbes_ActivateRays_d60186e6_Wrapped	W32	0.857	false	W32	256	98	100064	92594	31.2	W32	256	102	101857	94405	31.25	1.79	1.96	0.05
+cs_ff325958	2	indirect_diffuse_lighting:CS_FinalGather_0_1_1_0_a1d0fa7d_Wrapped	W32	0.749	false	W32	69	80	4214	3149	100.0	W32	70	80	4561	3383	100.0	8.23	7.43	0.0
+cs_7238682a	2	indirect_diffuse_lighting:CS_ScreenProbes_RadianceSpatialFilter_bd3e0c64_Wrapped	W32	0.243	false	W64	120	103	4723	3678	37.5	W64	120	103	5142	4005	37.5	8.87	8.89	0.0
+gb6_d564	1	PS_DeferredTextured_AlphaClipNC_4dbafe93_Wrapped	W64	3.624	false	W64	108	102	15442	11982	43.8	W64	108	98	15840	12247	43.75	2.58	2.21	-0.05
+dl_456c	1	TL_PS_PBR_MATERIAL_EYE_RETROREFLECTION_GLOBAL_GLINTS_27310b67_Wrapped	W32	0.964	false	W64	256	104	19424	14684	12.5	W64	256	100	20329	15256	12.5	4.66	3.9	0.0
+te_c942	1	PS_Textured_Eight_e0305669_Wrapped	W32	0.336	false	W64	183	98	14478	10759	25.0	W64	186	100	15473	11378	25.0	6.87	5.75	0.0

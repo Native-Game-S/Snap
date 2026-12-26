@@ -1,0 +1,7961 @@
+//! Native Windows Raw Input Keyboard & Mouse Platform Service.
+//!
+//! Pure Windows / RAGE native input pipeline (zero runtime forwarding/emulation, zero `ioPad`
+//! synthesis from keyboard or mouse):
+//! - Registers `HID_USAGE_PAGE_GENERIC` keyboard (`0x06`) and mouse (`0x02`) Raw Input on the
+//!   game HWND (`sgaWindowClass`) with `RIDEV_DEVNOTIFY`, draining `WM_INPUT` via `GetRawInputData`
+//!   + bounded `GetRawInputBuffer` batch drain.
+//! - Distinguishes L/R modifiers, `E0`/`E1` extended scancodes, and Numpad vs navigation cluster;
+//!   handles relative vs absolute mouse streams without first-packet jumps; releases all held
+//!   keys/buttons and clears deltas on focus loss, minimize, size/move, or device hot-unplug.
+//! - Writes live-rebindable digital & axis actions (weapons, vehicles w/ progressive keyboard
+//!   ramping, boat, aircraft, parachute, pushbike, submersible, interactions, phone, big map,
+//!   menus, cutscene/dialogue skip & hold-to-confirm) directly into RAGE's `MainPlayerControl`
+//!   (`0x0ab778d0`) `ActionNode` channels with max-by-magnitude arbitration alongside XInput pad.
+//! - Applies `dt`-free, deadzone-free, acceleration-free linear Raw Input mouse look directly into
+//!   RAGE's camera look stage (`0x0420a142` / `0x03220cd3`) with independent Walk/Aim/Drive
+//!   sensitivity and natural vehicle follow-cam auto-centering.
+//! - Drives native Big Map client cursor tracking (`0x02323392`) and drag-pan (`0x02322ec3`).
+
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputBuffer, GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RID_INPUT, RIDEV_DEVNOTIFY, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetSystemMetrics, PostMessageW, RI_KEY_BREAK, RI_KEY_E0, RI_KEY_E1,
+    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
+    RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
+    RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SIZE_MINIMIZED, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KILLFOCUS,
+    WM_MOUSEMOVE, WM_SETFOCUS, WM_SIZE,
+};
+
+const GIDC_REMOVAL: u32 = 2;
+const MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+const MOUSE_VIRTUAL_DESKTOP: u16 = 0x0002;
+
+use crate::pc_input::{
+    native_anchor_elapsed_ms, native_user_mark_enabled, native_user_mark_hotkey_vk,
+    trigger_native_user_mark,
+};
+use crate::pc_kbm_config::{
+    DEFAULT_SENS_AIM, DEFAULT_SENS_DRIVE, DEFAULT_SENS_WALK, KbmConfig, LiveAxisBinding,
+    LiveDigitalBinding, PromptIconMode, RAMP_CH_BRAKE, RAMP_CH_PITCH, RAMP_CH_ROLL, RAMP_CH_STEER,
+    RAMP_CH_THROTTLE, VehicleKeyboardRamp, bump_config_generation, live_config,
+    reload_live_config_from_disk, save_config_to_disk,
+};
+use crate::pc_kbm_icons::{
+    ActiveInputDevice, icon_diag_counts, last_input_device, note_kbm_activity,
+};
+use crate::pc_log;
+use crate::pc_settings_ui::{
+    is_capture_guard_active, is_rebind_capturing, is_settings_open, poll_ui_refresh_on_game_thread,
+    try_consume_rebind_input,
+};
+
+/// Canonical key table capacity (`0..256` standard Windows VKs + extended canonical slots).
+pub const KEY_TABLE_LEN: usize = 512;
+
+// Canonical key codes (Windows VK compatible; L/R modifiers & Numpad Enter distinguished).
+pub const KEY_BACKSPACE: u16 = 0x08;
+pub const KEY_TAB: u16 = 0x09;
+pub const KEY_ENTER: u16 = 0x0D;
+pub const KEY_PAUSE: u16 = 0x13;
+pub const KEY_CAPSLOCK: u16 = 0x14;
+pub const KEY_ESCAPE: u16 = 0x1B;
+pub const KEY_SPACE: u16 = 0x20;
+pub const KEY_PAGE_UP: u16 = 0x21;
+pub const KEY_PAGE_DOWN: u16 = 0x22;
+pub const KEY_END: u16 = 0x23;
+pub const KEY_HOME: u16 = 0x24;
+pub const KEY_LEFT: u16 = 0x25;
+pub const KEY_UP: u16 = 0x26;
+pub const KEY_RIGHT: u16 = 0x27;
+pub const KEY_DOWN: u16 = 0x28;
+pub const KEY_INSERT: u16 = 0x2D;
+pub const KEY_DELETE: u16 = 0x2E;
+
+pub const KEY_NUMPAD0: u16 = 0x60;
+pub const KEY_NUMPAD1: u16 = 0x61;
+pub const KEY_NUMPAD2: u16 = 0x62;
+pub const KEY_NUMPAD3: u16 = 0x63;
+pub const KEY_NUMPAD4: u16 = 0x64;
+pub const KEY_NUMPAD5: u16 = 0x65;
+pub const KEY_NUMPAD6: u16 = 0x66;
+pub const KEY_NUMPAD7: u16 = 0x67;
+pub const KEY_NUMPAD8: u16 = 0x68;
+pub const KEY_NUMPAD9: u16 = 0x69;
+pub const KEY_MULTIPLY: u16 = 0x6A;
+pub const KEY_ADD: u16 = 0x6B;
+pub const KEY_SUBTRACT: u16 = 0x6D;
+pub const KEY_DECIMAL: u16 = 0x6E;
+pub const KEY_DIVIDE: u16 = 0x6F;
+
+pub const KEY_LSHIFT: u16 = 0xA0;
+pub const KEY_RSHIFT: u16 = 0xA1;
+pub const KEY_LCTRL: u16 = 0xA2;
+pub const KEY_RCTRL: u16 = 0xA3;
+pub const KEY_LALT: u16 = 0xA4;
+pub const KEY_RALT: u16 = 0xA5;
+
+pub const KEY_PLUS: u16 = 0xBB;
+pub const KEY_COMMA: u16 = 0xBC;
+pub const KEY_MINUS: u16 = 0xBD;
+pub const KEY_PERIOD: u16 = 0xBE;
+pub const KEY_LBRACKET: u16 = 0xDB;
+pub const KEY_RBRACKET: u16 = 0xDD;
+
+/// Distinct canonical code for Numpad Enter (`E0 + 0x1C`), separate from main Enter (`0x0D`).
+pub const KEY_NUMPAD_ENTER: u16 = 0x10D;
+
+pub const MOUSE_BTN_LEFT: u8 = 1 << 0;
+pub const MOUSE_BTN_RIGHT: u8 = 1 << 1;
+pub const MOUSE_BTN_MIDDLE: u8 = 1 << 2;
+pub const MOUSE_BTN_X1: u8 = 1 << 3;
+pub const MOUSE_BTN_X2: u8 = 1 << 4;
+
+const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedKey {
+    pub key: u16,
+    pub win_vk: u16,
+    pub rage_scan: u32,
+    pub pressed: bool,
+    pub is_e0: bool,
+    pub is_e1: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ActiveKeyEntry {
+    #[allow(dead_code)]
+    pub key: u16,
+    pub win_vk: u16,
+    pub rage_scan: u32,
+}
+
+/// Decodes a Windows `RAWKEYBOARD` packet (`make_code`, `flags`, `raw_vkey`) into a canonical key.
+pub fn decode_raw_keyboard(make_code: u16, flags: u16, raw_vkey: u16) -> Option<DecodedKey> {
+    if raw_vkey == 0xFF {
+        return None;
+    }
+    let pressed = (flags & RI_KEY_BREAK as u16) == 0;
+    let is_e0 = (flags & RI_KEY_E0 as u16) != 0;
+    let is_e1 = (flags & RI_KEY_E1 as u16) != 0;
+
+    if is_e1 {
+        if make_code == 0x1D {
+            return Some(DecodedKey {
+                key: KEY_PAUSE,
+                win_vk: KEY_PAUSE,
+                rage_scan: 0x45,
+                pressed,
+                is_e0: false,
+                is_e1: true,
+            });
+        }
+        return None;
+    }
+
+    let mapped: Option<(u16, u16)> = match (make_code, is_e0) {
+        (0x01, false) => Some((KEY_ESCAPE, KEY_ESCAPE)),
+        (0x02, false) => Some((b'1' as u16, b'1' as u16)),
+        (0x03, false) => Some((b'2' as u16, b'2' as u16)),
+        (0x04, false) => Some((b'3' as u16, b'3' as u16)),
+        (0x05, false) => Some((b'4' as u16, b'4' as u16)),
+        (0x06, false) => Some((b'5' as u16, b'5' as u16)),
+        (0x07, false) => Some((b'6' as u16, b'6' as u16)),
+        (0x08, false) => Some((b'7' as u16, b'7' as u16)),
+        (0x09, false) => Some((b'8' as u16, b'8' as u16)),
+        (0x0A, false) => Some((b'9' as u16, b'9' as u16)),
+        (0x0B, false) => Some((b'0' as u16, b'0' as u16)),
+        (0x0C, false) => Some((KEY_MINUS, KEY_MINUS)),
+        (0x0D, false) => Some((KEY_PLUS, KEY_PLUS)),
+        (0x0E, false) => Some((KEY_BACKSPACE, KEY_BACKSPACE)),
+        (0x0F, false) => Some((KEY_TAB, KEY_TAB)),
+        (0x10, false) => Some((b'Q' as u16, b'Q' as u16)),
+        (0x11, false) => Some((b'W' as u16, b'W' as u16)),
+        (0x12, false) => Some((b'E' as u16, b'E' as u16)),
+        (0x13, false) => Some((b'R' as u16, b'R' as u16)),
+        (0x14, false) => Some((b'T' as u16, b'T' as u16)),
+        (0x15, false) => Some((b'Y' as u16, b'Y' as u16)),
+        (0x16, false) => Some((b'U' as u16, b'U' as u16)),
+        (0x17, false) => Some((b'I' as u16, b'I' as u16)),
+        (0x18, false) => Some((b'O' as u16, b'O' as u16)),
+        (0x19, false) => Some((b'P' as u16, b'P' as u16)),
+        (0x1A, false) => Some((KEY_LBRACKET, KEY_LBRACKET)),
+        (0x1B, false) => Some((KEY_RBRACKET, KEY_RBRACKET)),
+        (0x1C, false) => Some((KEY_ENTER, KEY_ENTER)),
+        (0x1C, true) => Some((KEY_NUMPAD_ENTER, KEY_ENTER)),
+        (0x1D, false) => Some((KEY_LCTRL, KEY_LCTRL)),
+        (0x1D, true) => Some((KEY_RCTRL, KEY_RCTRL)),
+        (0x1E, false) => Some((b'A' as u16, b'A' as u16)),
+        (0x1F, false) => Some((b'S' as u16, b'S' as u16)),
+        (0x20, false) => Some((b'D' as u16, b'D' as u16)),
+        (0x21, false) => Some((b'F' as u16, b'F' as u16)),
+        (0x22, false) => Some((b'G' as u16, b'G' as u16)),
+        (0x23, false) => Some((b'H' as u16, b'H' as u16)),
+        (0x24, false) => Some((b'J' as u16, b'J' as u16)),
+        (0x25, false) => Some((b'K' as u16, b'K' as u16)),
+        (0x26, false) => Some((b'L' as u16, b'L' as u16)),
+        (0x27, false) => Some((0xBA, 0xBA)),
+        (0x28, false) => Some((0xDE, 0xDE)),
+        (0x29, false) => Some((0xC0, 0xC0)),
+        (0x2A, false) => Some((KEY_LSHIFT, KEY_LSHIFT)),
+        (0x2B, false) => Some((0xDC, 0xDC)),
+        (0x2C, false) => Some((b'Z' as u16, b'Z' as u16)),
+        (0x2D, false) => Some((b'X' as u16, b'X' as u16)),
+        (0x2E, false) => Some((b'C' as u16, b'C' as u16)),
+        (0x2F, false) => Some((b'V' as u16, b'V' as u16)),
+        (0x30, false) => Some((b'B' as u16, b'B' as u16)),
+        (0x31, false) => Some((b'N' as u16, b'N' as u16)),
+        (0x32, false) => Some((b'M' as u16, b'M' as u16)),
+        (0x33, false) => Some((KEY_COMMA, KEY_COMMA)),
+        (0x34, false) => Some((KEY_PERIOD, KEY_PERIOD)),
+        (0x35, false) => Some((0xBF, 0xBF)),
+        (0x35, true) => Some((KEY_DIVIDE, KEY_DIVIDE)),
+        (0x36, false) | (0x36, true) => Some((KEY_RSHIFT, KEY_RSHIFT)),
+        (0x37, false) => Some((KEY_MULTIPLY, KEY_MULTIPLY)),
+        (0x37, true) => Some((0x2C, 0x2C)),
+        (0x38, false) => Some((KEY_LALT, KEY_LALT)),
+        (0x38, true) => Some((KEY_RALT, KEY_RALT)),
+        (0x39, false) => Some((KEY_SPACE, KEY_SPACE)),
+        (0x3A, false) => Some((KEY_CAPSLOCK, KEY_CAPSLOCK)),
+        (0x3B, false) => Some((0x70, 0x70)),
+        (0x3C, false) => Some((0x71, 0x71)),
+        (0x3D, false) => Some((0x72, 0x72)),
+        (0x3E, false) => Some((0x73, 0x73)),
+        (0x3F, false) => Some((0x74, 0x74)),
+        (0x40, false) => Some((0x75, 0x75)),
+        (0x41, false) => Some((0x76, 0x76)),
+        (0x42, false) => Some((0x77, 0x77)),
+        (0x43, false) => Some((0x78, 0x78)),
+        (0x44, false) => Some((0x79, 0x79)),
+        (0x45, true) => Some((0x90, 0x90)),
+        (0x45, false) => {
+            if raw_vkey == KEY_PAUSE {
+                Some((KEY_PAUSE, KEY_PAUSE))
+            } else {
+                Some((0x90, 0x90))
+            }
+        }
+        (0x46, false) => Some((0x91, 0x91)),
+        (0x46, true) => Some((KEY_PAUSE, KEY_PAUSE)),
+        (0x47, true) => Some((KEY_HOME, KEY_HOME)),
+        (0x47, false) => Some((KEY_NUMPAD7, KEY_NUMPAD7)),
+        (0x48, true) => Some((KEY_UP, KEY_UP)),
+        (0x48, false) => Some((KEY_NUMPAD8, KEY_NUMPAD8)),
+        (0x49, true) => Some((KEY_PAGE_UP, KEY_PAGE_UP)),
+        (0x49, false) => Some((KEY_NUMPAD9, KEY_NUMPAD9)),
+        (0x4A, false) => Some((KEY_SUBTRACT, KEY_SUBTRACT)),
+        (0x4B, true) => Some((KEY_LEFT, KEY_LEFT)),
+        (0x4B, false) => Some((KEY_NUMPAD4, KEY_NUMPAD4)),
+        (0x4C, false) => Some((KEY_NUMPAD5, KEY_NUMPAD5)),
+        (0x4D, true) => Some((KEY_RIGHT, KEY_RIGHT)),
+        (0x4D, false) => Some((KEY_NUMPAD6, KEY_NUMPAD6)),
+        (0x4E, false) => Some((KEY_ADD, KEY_ADD)),
+        (0x4F, true) => Some((KEY_END, KEY_END)),
+        (0x4F, false) => Some((KEY_NUMPAD1, KEY_NUMPAD1)),
+        (0x50, true) => Some((KEY_DOWN, KEY_DOWN)),
+        (0x50, false) => Some((KEY_NUMPAD2, KEY_NUMPAD2)),
+        (0x51, true) => Some((KEY_PAGE_DOWN, KEY_PAGE_DOWN)),
+        (0x51, false) => Some((KEY_NUMPAD3, KEY_NUMPAD3)),
+        (0x52, true) => Some((KEY_INSERT, KEY_INSERT)),
+        (0x52, false) => Some((KEY_NUMPAD0, KEY_NUMPAD0)),
+        (0x53, true) => Some((KEY_DELETE, KEY_DELETE)),
+        (0x53, false) => Some((KEY_DECIMAL, KEY_DECIMAL)),
+        (0x56, false) => Some((0xE2, 0xE2)),
+        (0x57, false) => Some((0x7A, 0x7A)),
+        (0x58, false) => Some((0x7B, 0x7B)),
+        (0x5B, true) => Some((0x5B, 0x5B)),
+        (0x5C, true) => Some((0x5C, 0x5C)),
+        (0x5D, true) => Some((0x5D, 0x5D)),
+        _ => None,
+    };
+
+    if let Some((key, win_vk)) = mapped {
+        let rage_scan = (make_code as u32) | if is_e0 { 0x100 } else { 0 };
+        return Some(DecodedKey {
+            key,
+            win_vk,
+            rage_scan,
+            pressed,
+            is_e0,
+            is_e1: false,
+        });
+    }
+
+    if raw_vkey == 0 || raw_vkey >= 0xFF {
+        return None;
+    }
+    let key = match raw_vkey {
+        0x10 => KEY_LSHIFT,
+        0x11 => {
+            if is_e0 {
+                KEY_RCTRL
+            } else {
+                KEY_LCTRL
+            }
+        }
+        0x12 => {
+            if is_e0 {
+                KEY_RALT
+            } else {
+                KEY_LALT
+            }
+        }
+        0x0D if is_e0 => KEY_NUMPAD_ENTER,
+        v => v,
+    };
+    let win_vk = if key == KEY_NUMPAD_ENTER {
+        KEY_ENTER
+    } else {
+        key
+    };
+    let scan_fallback = if make_code != 0 {
+        (make_code as u32) | if is_e0 { 0x100 } else { 0 }
+    } else {
+        default_scan_for_vk(key)
+    };
+    Some(DecodedKey {
+        key,
+        win_vk,
+        rage_scan: scan_fallback,
+        pressed,
+        is_e0,
+        is_e1: false,
+    })
+}
+
+pub fn default_scan_for_vk(key: u16) -> u32 {
+    match key {
+        KEY_ESCAPE => 0x01,
+        0x31 => 0x02,
+        0x32 => 0x03,
+        0x33 => 0x04,
+        0x34 => 0x05,
+        0x35 => 0x06,
+        0x36 => 0x07,
+        0x37 => 0x08,
+        0x38 => 0x09,
+        0x39 => 0x0A,
+        0x30 => 0x0B,
+        KEY_MINUS => 0x0C,
+        KEY_PLUS => 0x0D,
+        KEY_BACKSPACE => 0x0E,
+        KEY_TAB => 0x0F,
+        0x51 => 0x10,
+        0x57 => 0x11,
+        0x45 => 0x12,
+        0x52 => 0x13,
+        0x54 => 0x14,
+        0x59 => 0x15,
+        0x55 => 0x16,
+        0x49 => 0x17,
+        0x4F => 0x18,
+        0x50 => 0x19,
+        KEY_LBRACKET => 0x1A,
+        KEY_RBRACKET => 0x1B,
+        KEY_ENTER => 0x1C,
+        KEY_NUMPAD_ENTER => 0x11C,
+        KEY_LCTRL => 0x1D,
+        KEY_RCTRL => 0x11D,
+        0x41 => 0x1E,
+        0x53 => 0x1F,
+        0x44 => 0x20,
+        0x46 => 0x21,
+        0x47 => 0x22,
+        0x48 => 0x23,
+        0x4A => 0x24,
+        0x4B => 0x25,
+        0x4C => 0x26,
+        KEY_LSHIFT => 0x2A,
+        0x5A => 0x2C,
+        0x58 => 0x2D,
+        0x43 => 0x2E,
+        0x56 => 0x2F,
+        0x42 => 0x30,
+        0x4E => 0x31,
+        0x4D => 0x32,
+        KEY_COMMA => 0x33,
+        KEY_PERIOD => 0x34,
+        KEY_RSHIFT => 0x36,
+        KEY_LALT => 0x38,
+        KEY_RALT => 0x138,
+        KEY_SPACE => 0x39,
+        KEY_CAPSLOCK => 0x3A,
+        KEY_HOME => 0x147,
+        KEY_UP => 0x148,
+        KEY_PAGE_UP => 0x149,
+        KEY_LEFT => 0x14B,
+        KEY_RIGHT => 0x14D,
+        KEY_END => 0x14F,
+        KEY_DOWN => 0x150,
+        KEY_PAGE_DOWN => 0x151,
+        KEY_INSERT => 0x152,
+        KEY_DELETE => 0x153,
+        _ => 0,
+    }
+}
+
+/// Per-input edge-preserving action state for `KbmCollector` (mouse buttons & keyboard keys).
+///
+/// Guarantees:
+/// 1. Zero added latency for normal clicks (`0 -> 1` on press, `1 -> 0` on release).
+/// 2. Uninterrupted `1, 1, 1, ...` for sustained holds (`IsHeldForDuration`, RMB aim, fire, sprint).
+/// 3. Lossless rising edges during rapid mashing (5 Hz, 10 Hz, 15+ Hz, or frame spikes): if a
+///    physical `UP` occurred since the previous emitted `true` AND a new physical `DOWN` arrived
+///    before the next `snapshot_for_actions()`, emits a mandatory 1-tick `false` (`0.0`) release
+///    gap and delivers the queued rising edge on the immediately following tick so RAGE always
+///    observes `1.0 -> 0.0 -> 1.0` (`prev == 0.0 && cur == 1.0`) for every distinct physical click.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DigitalEdgeState {
+    pub held: bool,
+    pub prev_emitted: bool,
+    pub saw_release_since_emit: bool,
+    pub pending_presses: u8,
+}
+
+impl DigitalEdgeState {
+    pub const MAX_PENDING_PRESSES: u8 = 4;
+
+    /// Records a physical press (`DOWN`). Returns `true` iff this was a fresh rising edge.
+    #[inline]
+    pub fn on_down(&mut self) -> bool {
+        let was_held = self.held;
+        self.held = true;
+        if !was_held {
+            self.pending_presses = self
+                .pending_presses
+                .saturating_add(1)
+                .min(Self::MAX_PENDING_PRESSES);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a physical release (`UP`).
+    #[inline]
+    pub fn on_up(&mut self) {
+        self.held = false;
+        self.saw_release_since_emit = true;
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Samples one `ActionMapper` tick (`true` = `1.0`, `false` = `0.0`).
+    #[inline]
+    pub fn sample_tick(&mut self) -> bool {
+        let emit = if self.prev_emitted {
+            if self.saw_release_since_emit {
+                // Physical release happened after the previous active tick: emit a mandatory
+                // 1-tick `0.0` release gap so any queued rapid re-click produces a fresh
+                // `0.0 -> 1.0` rising edge on the very next tick.
+                self.saw_release_since_emit = false;
+                false
+            } else if self.held {
+                true
+            } else {
+                false
+            }
+        } else if self.pending_presses > 0 {
+            self.pending_presses -= 1;
+            // If more presses are already queued behind this one OR the physical button was
+            // already released before this tick, require a `0.0` gap on the next tick.
+            self.saw_release_since_emit = self.pending_presses > 0 || !self.held;
+            true
+        } else if self.held {
+            self.saw_release_since_emit = false;
+            true
+        } else {
+            self.saw_release_since_emit = false;
+            false
+        };
+        self.prev_emitted = emit;
+        emit
+    }
+}
+
+pub struct KbmCollector {
+    pub seq: u64,
+    pub last_qpc: i64,
+    pub raw_kb_events: u64,
+    pub raw_mouse_events: u64,
+    pub raw_buffer_drained: u64,
+    pub focus_loss_events: u64,
+    pub focus_loss_keys_released: u64,
+    pub device_unplug_events: u64,
+    pub device_unplug_keys_released: u64,
+    pub kb_held: [bool; KEY_TABLE_LEN],
+    pub kb_device: [usize; KEY_TABLE_LEN],
+    pub kb_win_vk: [u16; KEY_TABLE_LEN],
+    pub kb_rage_scan: [u32; KEY_TABLE_LEN],
+    pub kb_latch_io: [bool; KEY_TABLE_LEN],
+    pub kb_action_edge: [DigitalEdgeState; KEY_TABLE_LEN],
+    pending_e1_trail: bool,
+    pub mouse_buttons_held: u8,
+    pub mouse_btn_edge: [DigitalEdgeState; 5],
+    pub mouse_device: usize,
+    pub mouse_rel_dx: i64,
+    pub mouse_rel_dy: i64,
+    pub mouse_action_dx: i64,
+    pub mouse_action_dy: i64,
+    pub map_drag_dx: i64,
+    pub map_drag_dy: i64,
+    pub mouse_wheel: i32,
+    pub mouse_hwheel: i32,
+    pub mouse_wheel_up_pending: u32,
+    pub mouse_wheel_down_pending: u32,
+    pub mouse_wheel_delta_pending: i32,
+    pub mouse_abs_prev: Option<(i32, i32)>,
+    pub has_focus: bool,
+    pub last_edge_qpc: i64,
+    pub recent_key_seq: Vec<u16>,
+}
+
+pub struct ActionInputSnapshot {
+    pub keys: [bool; KEY_TABLE_LEN],
+    pub mouse_btns: u8,
+    pub wheel_up: bool,
+    pub wheel_down: bool,
+    pub _wheel_delta: i32,
+    pub mouse_dx: i64,
+    pub mouse_dy: i64,
+    pub dt_sec: f32,
+    pub mouse_axis_sens: f32,
+    pub mouse_axis_default_sens: f32,
+    pub invert_y: bool,
+    pub has_focus: bool,
+    pub last_edge_qpc: i64,
+}
+
+impl Default for ActionInputSnapshot {
+    fn default() -> Self {
+        Self {
+            keys: [false; KEY_TABLE_LEN],
+            mouse_btns: 0,
+            wheel_up: false,
+            wheel_down: false,
+            _wheel_delta: 0,
+            mouse_dx: 0,
+            mouse_dy: 0,
+            dt_sec: 1.0 / 60.0,
+            mouse_axis_sens: DEFAULT_SENS_WALK,
+            mouse_axis_default_sens: DEFAULT_SENS_WALK,
+            invert_y: false,
+            has_focus: false,
+            last_edge_qpc: 0,
+        }
+    }
+}
+
+impl Default for KbmCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KbmCollector {
+    pub fn new() -> Self {
+        Self {
+            seq: 0,
+            last_qpc: 0,
+            raw_kb_events: 0,
+            raw_mouse_events: 0,
+            raw_buffer_drained: 0,
+            focus_loss_events: 0,
+            focus_loss_keys_released: 0,
+            device_unplug_events: 0,
+            device_unplug_keys_released: 0,
+            kb_held: [false; KEY_TABLE_LEN],
+            kb_device: [0; KEY_TABLE_LEN],
+            kb_win_vk: [0; KEY_TABLE_LEN],
+            kb_rage_scan: [0; KEY_TABLE_LEN],
+            kb_latch_io: [false; KEY_TABLE_LEN],
+            kb_action_edge: [DigitalEdgeState::default(); KEY_TABLE_LEN],
+            pending_e1_trail: false,
+            mouse_buttons_held: 0,
+            mouse_btn_edge: [DigitalEdgeState::default(); 5],
+            mouse_device: 0,
+            mouse_rel_dx: 0,
+            mouse_rel_dy: 0,
+            mouse_action_dx: 0,
+            mouse_action_dy: 0,
+            map_drag_dx: 0,
+            map_drag_dy: 0,
+            mouse_wheel: 0,
+            mouse_hwheel: 0,
+            mouse_wheel_up_pending: 0,
+            mouse_wheel_down_pending: 0,
+            mouse_wheel_delta_pending: 0,
+            mouse_abs_prev: None,
+            has_focus: true,
+            last_edge_qpc: 0,
+            recent_key_seq: Vec::new(),
+        }
+    }
+
+    pub fn push_keyboard_packet(
+        &mut self,
+        device: usize,
+        make_code: u16,
+        flags: u16,
+        raw_vkey: u16,
+        qpc: i64,
+        swallow_vk: Option<u16>,
+    ) -> Option<DecodedKey> {
+        let is_e1 = (flags & RI_KEY_E1 as u16) != 0;
+        if self.pending_e1_trail && !is_e1 && make_code == 0x45 {
+            self.pending_e1_trail = false;
+            return None;
+        }
+        self.pending_e1_trail = is_e1 && make_code == 0x1D;
+
+        let decoded = decode_raw_keyboard(make_code, flags, raw_vkey)?;
+        self.seq = self.seq.wrapping_add(1);
+        self.last_qpc = qpc;
+        self.raw_kb_events = self.raw_kb_events.wrapping_add(1);
+
+        if let Some(svk) = swallow_vk {
+            if svk != 0 && (decoded.win_vk == svk || decoded.key == svk) {
+                return Some(decoded);
+            }
+        }
+        // Keep F10 (diagnostic OSD hotkey) isolated from game actions.
+        if decoded.win_vk == 0x79 {
+            return Some(decoded);
+        }
+
+        let idx = decoded.key as usize;
+        if idx >= KEY_TABLE_LEN {
+            return None;
+        }
+        if decoded.pressed {
+            let was_held = self.kb_held[idx];
+            if !was_held {
+                note_kbm_activity("kb_press");
+                if is_rebind_capturing() {
+                    let is_esc = decoded.key == KEY_ESCAPE;
+                    if try_consume_rebind_input(InputCond::Key(decoded.key), is_esc) {
+                        return Some(decoded);
+                    }
+                }
+            }
+            if is_capture_guard_active() {
+                return Some(decoded);
+            }
+            self.kb_held[idx] = true;
+            self.kb_device[idx] = device;
+            self.kb_win_vk[idx] = decoded.win_vk;
+            self.kb_rage_scan[idx] = decoded.rage_scan;
+            if self.kb_action_edge[idx].on_down() || !was_held {
+                self.kb_latch_io[idx] = true;
+                self.last_edge_qpc = qpc;
+                if self.recent_key_seq.len() < 48 {
+                    self.recent_key_seq.push(decoded.key);
+                }
+            }
+        } else {
+            self.kb_held[idx] = false;
+            self.kb_device[idx] = 0;
+            self.kb_action_edge[idx].on_up();
+        }
+        Some(decoded)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_mouse_packet(
+        &mut self,
+        device: usize,
+        us_flags: u16,
+        button_flags: u16,
+        button_data: u16,
+        last_x: i32,
+        last_y: i32,
+        screen_w: i32,
+        screen_h: i32,
+        qpc: i64,
+    ) {
+        self.seq = self.seq.wrapping_add(1);
+        self.last_qpc = qpc;
+        self.raw_mouse_events = self.raw_mouse_events.wrapping_add(1);
+        self.mouse_device = device;
+
+        let mut frame_dx = 0i64;
+        let mut frame_dy = 0i64;
+        if (us_flags & MOUSE_MOVE_ABSOLUTE as u16) != 0 {
+            let w = screen_w.max(1) as f64;
+            let h = screen_h.max(1) as f64;
+            let px = ((last_x as f64) * w / 65535.0).round() as i32;
+            let py = ((last_y as f64) * h / 65535.0).round() as i32;
+            if let Some((prev_x, prev_y)) = self.mouse_abs_prev {
+                frame_dx = (px - prev_x) as i64;
+                frame_dy = (py - prev_y) as i64;
+                self.mouse_rel_dx = self.mouse_rel_dx.saturating_add(frame_dx);
+                self.mouse_rel_dy = self.mouse_rel_dy.saturating_add(frame_dy);
+                self.mouse_action_dx = self.mouse_action_dx.saturating_add(frame_dx);
+                self.mouse_action_dy = self.mouse_action_dy.saturating_add(frame_dy);
+            }
+            self.mouse_abs_prev = Some((px, py));
+        } else {
+            self.mouse_abs_prev = None;
+            if last_x != 0 || last_y != 0 {
+                frame_dx = last_x as i64;
+                frame_dy = last_y as i64;
+                self.mouse_rel_dx = self.mouse_rel_dx.saturating_add(frame_dx);
+                self.mouse_rel_dy = self.mouse_rel_dy.saturating_add(frame_dy);
+                self.mouse_action_dx = self.mouse_action_dx.saturating_add(frame_dx);
+                self.mouse_action_dy = self.mouse_action_dy.saturating_add(frame_dy);
+            }
+        }
+        if frame_dx.abs() + frame_dy.abs() >= 3 {
+            note_kbm_activity("mouse_move");
+        }
+        if (self.mouse_buttons_held & (MOUSE_BTN_LEFT | MOUSE_BTN_MIDDLE)) != 0
+            && (frame_dx != 0 || frame_dy != 0)
+        {
+            self.map_drag_dx = self.map_drag_dx.saturating_add(frame_dx);
+            self.map_drag_dy = self.map_drag_dy.saturating_add(frame_dy);
+        }
+
+        // Intercept mouse button / wheel press for active native Settings keybind capture
+        if is_rebind_capturing() {
+            let cap_btn = if (button_flags & RI_MOUSE_LEFT_BUTTON_DOWN as u16) != 0 {
+                Some(InputCond::MouseBtn(MOUSE_BTN_LEFT))
+            } else if (button_flags & RI_MOUSE_RIGHT_BUTTON_DOWN as u16) != 0 {
+                Some(InputCond::MouseBtn(MOUSE_BTN_RIGHT))
+            } else if (button_flags & RI_MOUSE_MIDDLE_BUTTON_DOWN as u16) != 0 {
+                Some(InputCond::MouseBtn(MOUSE_BTN_MIDDLE))
+            } else if (button_flags & RI_MOUSE_BUTTON_4_DOWN as u16) != 0 {
+                Some(InputCond::MouseBtn(MOUSE_BTN_X1))
+            } else if (button_flags & RI_MOUSE_BUTTON_5_DOWN as u16) != 0 {
+                Some(InputCond::MouseBtn(MOUSE_BTN_X2))
+            } else if (button_flags & RI_MOUSE_WHEEL as u16) != 0 {
+                let delta = (button_data as i16) as i32;
+                if delta > 0 {
+                    Some(InputCond::WheelUp)
+                } else if delta < 0 {
+                    Some(InputCond::WheelDown)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(cond) = cap_btn {
+                if try_consume_rebind_input(cond, false) {
+                    note_kbm_activity("mouse_rebind");
+                    return;
+                }
+            }
+        }
+
+        let mut any_new_down = false;
+        let btn_specs: [(usize, u8, u16, u16); 5] = [
+            (0, MOUSE_BTN_LEFT, RI_MOUSE_LEFT_BUTTON_DOWN as u16, RI_MOUSE_LEFT_BUTTON_UP as u16),
+            (1, MOUSE_BTN_RIGHT, RI_MOUSE_RIGHT_BUTTON_DOWN as u16, RI_MOUSE_RIGHT_BUTTON_UP as u16),
+            (2, MOUSE_BTN_MIDDLE, RI_MOUSE_MIDDLE_BUTTON_DOWN as u16, RI_MOUSE_MIDDLE_BUTTON_UP as u16),
+            (3, MOUSE_BTN_X1, RI_MOUSE_BUTTON_4_DOWN as u16, RI_MOUSE_BUTTON_4_UP as u16),
+            (4, MOUSE_BTN_X2, RI_MOUSE_BUTTON_5_DOWN as u16, RI_MOUSE_BUTTON_5_UP as u16),
+        ];
+        for (slot, bit, down_mask, up_mask) in btn_specs {
+            let down = (button_flags & down_mask) != 0;
+            let up = (button_flags & up_mask) != 0;
+            if down {
+                if self.mouse_btn_edge[slot].on_down() {
+                    any_new_down = true;
+                }
+                self.mouse_buttons_held |= bit;
+            }
+            if up {
+                self.mouse_btn_edge[slot].on_up();
+                self.mouse_buttons_held &= !bit;
+            }
+        }
+        if any_new_down {
+            self.last_edge_qpc = qpc;
+            note_kbm_activity("mouse_btn");
+        }
+        if (self.mouse_buttons_held & (MOUSE_BTN_LEFT | MOUSE_BTN_MIDDLE)) == 0 {
+            self.map_drag_dx = 0;
+            self.map_drag_dy = 0;
+        }
+
+        if (button_flags & RI_MOUSE_WHEEL as u16) != 0 {
+            let delta = (button_data as i16) as i32;
+            self.mouse_wheel = self.mouse_wheel.saturating_add(delta);
+            self.mouse_wheel_delta_pending = self.mouse_wheel_delta_pending.saturating_add(delta);
+            if delta > 0 {
+                let detents = ((delta + 119) / 120).max(1) as u32;
+                self.mouse_wheel_up_pending =
+                    self.mouse_wheel_up_pending.saturating_add(detents).min(4);
+                self.last_edge_qpc = qpc;
+                note_kbm_activity("wheel_up");
+            } else if delta < 0 {
+                let detents = (((-delta) + 119) / 120).max(1) as u32;
+                self.mouse_wheel_down_pending =
+                    self.mouse_wheel_down_pending.saturating_add(detents).min(4);
+                self.last_edge_qpc = qpc;
+                note_kbm_activity("wheel_dn");
+            }
+        }
+        if (button_flags & RI_MOUSE_HWHEEL as u16) != 0 {
+            let hdelta = (button_data as i16) as i32;
+            self.mouse_hwheel = self.mouse_hwheel.saturating_add(hdelta);
+        }
+    }
+
+    pub fn on_focus_lost(&mut self) {
+        self.has_focus = false;
+        let mut released = 0u64;
+        for i in 0..KEY_TABLE_LEN {
+            if self.kb_held[i] {
+                self.kb_held[i] = false;
+                self.kb_device[i] = 0;
+                released += 1;
+            }
+            self.kb_latch_io[i] = false;
+            self.kb_action_edge[i].reset();
+        }
+        if self.mouse_buttons_held != 0 {
+            released += self.mouse_buttons_held.count_ones() as u64;
+            self.mouse_buttons_held = 0;
+        }
+        for st in &mut self.mouse_btn_edge {
+            st.reset();
+        }
+        self.mouse_rel_dx = 0;
+        self.mouse_rel_dy = 0;
+        self.mouse_action_dx = 0;
+        self.mouse_action_dy = 0;
+        self.map_drag_dx = 0;
+        self.map_drag_dy = 0;
+        self.mouse_wheel = 0;
+        self.mouse_hwheel = 0;
+        self.mouse_wheel_up_pending = 0;
+        self.mouse_wheel_down_pending = 0;
+        self.mouse_wheel_delta_pending = 0;
+        self.mouse_abs_prev = None;
+        self.pending_e1_trail = false;
+        self.focus_loss_events = self.focus_loss_events.wrapping_add(1);
+        self.focus_loss_keys_released = self.focus_loss_keys_released.wrapping_add(released);
+    }
+
+    pub fn on_focus_gained(&mut self) {
+        self.has_focus = true;
+        self.mouse_rel_dx = 0;
+        self.mouse_rel_dy = 0;
+        self.mouse_action_dx = 0;
+        self.mouse_action_dy = 0;
+        self.map_drag_dx = 0;
+        self.map_drag_dy = 0;
+        self.mouse_wheel = 0;
+        self.mouse_hwheel = 0;
+        self.mouse_wheel_up_pending = 0;
+        self.mouse_wheel_down_pending = 0;
+        self.mouse_wheel_delta_pending = 0;
+        self.mouse_abs_prev = None;
+        self.pending_e1_trail = false;
+    }
+
+    pub fn on_device_removed(&mut self, device: usize) {
+        let mut released = 0u64;
+        for i in 0..KEY_TABLE_LEN {
+            if self.kb_held[i] && (device == 0 || self.kb_device[i] == device) {
+                self.kb_held[i] = false;
+                self.kb_device[i] = 0;
+                self.kb_latch_io[i] = false;
+                self.kb_action_edge[i].reset();
+                released += 1;
+            }
+        }
+        if device == 0 || self.mouse_device == device {
+            if self.mouse_buttons_held != 0 {
+                released += self.mouse_buttons_held.count_ones() as u64;
+                self.mouse_buttons_held = 0;
+            }
+            for st in &mut self.mouse_btn_edge {
+                st.reset();
+            }
+            self.mouse_rel_dx = 0;
+            self.mouse_rel_dy = 0;
+            self.map_drag_dx = 0;
+            self.map_drag_dy = 0;
+            self.mouse_wheel = 0;
+            self.mouse_hwheel = 0;
+            self.mouse_wheel_up_pending = 0;
+            self.mouse_wheel_down_pending = 0;
+            self.mouse_wheel_delta_pending = 0;
+            self.mouse_abs_prev = None;
+        }
+        self.device_unplug_events = self.device_unplug_events.wrapping_add(1);
+        self.device_unplug_keys_released = self.device_unplug_keys_released.wrapping_add(released);
+    }
+
+    pub fn snapshot_for_io_keyboard(&mut self, out: &mut Vec<ActiveKeyEntry>) {
+        out.clear();
+        if is_capture_guard_active() {
+            for i in 0..KEY_TABLE_LEN {
+                self.kb_latch_io[i] = false;
+            }
+            return;
+        }
+        for i in 0..KEY_TABLE_LEN {
+            let active = self.kb_held[i] || self.kb_latch_io[i];
+            self.kb_latch_io[i] = false;
+            if active && self.kb_win_vk[i] != 0 {
+                out.push(ActiveKeyEntry {
+                    key: i as u16,
+                    win_vk: self.kb_win_vk[i],
+                    rage_scan: self.kb_rage_scan[i],
+                });
+            }
+        }
+    }
+
+    pub fn take_mouse_delta(&mut self) -> (i64, i64) {
+        let dx = self.mouse_rel_dx;
+        let dy = self.mouse_rel_dy;
+        self.mouse_rel_dx = 0;
+        self.mouse_rel_dy = 0;
+        (dx, dy)
+    }
+
+    pub fn take_map_drag_delta(&mut self) -> (i64, i64) {
+        let dx = self.map_drag_dx;
+        let dy = self.map_drag_dy;
+        self.map_drag_dx = 0;
+        self.map_drag_dy = 0;
+        (dx, dy)
+    }
+
+    pub fn snapshot_for_actions(&mut self) -> ActionInputSnapshot {
+        let mut keys = [false; KEY_TABLE_LEN];
+        for i in 0..KEY_TABLE_LEN {
+            keys[i] = self.kb_action_edge[i].sample_tick();
+        }
+        let mut mouse_btns = 0u8;
+        let btn_bits: [u8; 5] = [
+            MOUSE_BTN_LEFT,
+            MOUSE_BTN_RIGHT,
+            MOUSE_BTN_MIDDLE,
+            MOUSE_BTN_X1,
+            MOUSE_BTN_X2,
+        ];
+        for (slot, bit) in btn_bits.iter().copied().enumerate() {
+            if self.mouse_btn_edge[slot].sample_tick() {
+                mouse_btns |= bit;
+            }
+        }
+        let wheel_up = if self.mouse_wheel_up_pending > 0 {
+            self.mouse_wheel_up_pending -= 1;
+            true
+        } else {
+            false
+        };
+        let wheel_down = if self.mouse_wheel_down_pending > 0 {
+            self.mouse_wheel_down_pending -= 1;
+            true
+        } else {
+            false
+        };
+        let wheel_delta = self.mouse_wheel_delta_pending;
+        self.mouse_wheel_delta_pending = 0;
+        let mouse_dx = self.mouse_action_dx;
+        let mouse_dy = self.mouse_action_dy;
+        self.mouse_action_dx = 0;
+        self.mouse_action_dy = 0;
+        ActionInputSnapshot {
+            keys,
+            mouse_btns,
+            wheel_up,
+            wheel_down,
+            _wheel_delta: wheel_delta,
+            mouse_dx,
+            mouse_dy,
+            dt_sec: 1.0 / 60.0,
+            mouse_axis_sens: DEFAULT_SENS_WALK,
+            mouse_axis_default_sens: DEFAULT_SENS_WALK,
+            invert_y: false,
+            has_focus: self.has_focus,
+            last_edge_qpc: self.last_edge_qpc,
+        }
+    }
+}
+
+static COLLECTOR: OnceLock<Mutex<KbmCollector>> = OnceLock::new();
+static REGISTERED_HWND: AtomicUsize = AtomicUsize::new(0);
+static RAW_INPUT_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Client cursor position (from `WM_MOUSEMOVE` or test script `MAPCUR`) for Big Map native cursor.
+static CLIENT_CURSOR_X: AtomicI32 = AtomicI32::new(-1);
+static CLIENT_CURSOR_Y: AtomicI32 = AtomicI32::new(-1);
+static CLIENT_W: AtomicI32 = AtomicI32::new(1920);
+static CLIENT_H: AtomicI32 = AtomicI32::new(1080);
+
+pub const WM_APP_KBM_CAPTURE_SYNC: u32 = WM_APP + 0x6B;
+
+pub const CAP_REASON_3D_ACTIVE: u8 = 1;
+pub const CAP_REASON_NO_FOCUS: u8 = 2;
+pub const CAP_REASON_MINIMIZED: u8 = 3;
+pub const CAP_REASON_SIZE_MOVE: u8 = 4;
+pub const CAP_REASON_SYS_UI: u8 = 5;
+pub const CAP_REASON_PAUSE: u8 = 6;
+pub const CAP_REASON_MAP: u8 = 7;
+#[allow(dead_code)]
+pub const CAP_REASON_PHONE: u8 = 8;
+pub const CAP_REASON_WHEEL: u8 = 9;
+pub const CAP_REASON_CURSOR_UI: u8 = 10;
+pub const CAP_REASON_NOT_3D: u8 = 11;
+pub const CAP_REASON_LOOK_CTX_OFF: u8 = 12;
+pub const CAP_REASON_CAM_IDLE: u8 = 13;
+pub const CAP_REASON_CUTSCENE: u8 = 15;
+
+static WND_MINIMIZED: AtomicBool = AtomicBool::new(false);
+static WND_IN_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
+static ENGINE_CAPTURE_ELIGIBLE: AtomicBool = AtomicBool::new(false);
+static LAST_POSTED_CAPTURE: AtomicU8 = AtomicU8::new(0xFF);
+static LAST_IN_VEHICLE: AtomicBool = AtomicBool::new(false);
+static LAST_AIMING_RMB: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseCaptureInputs {
+    pub has_focus: bool,
+    pub minimized: bool,
+    pub in_size_move: bool,
+    pub in_3d_world: bool,
+    pub cam_active: bool,
+    pub look_ctx_active: bool,
+    pub pause_open: bool,
+    pub sys_ui_open: bool,
+    pub map_open: bool,
+    #[allow(dead_code)]
+    pub phone_open: bool,
+    pub wheel_open: bool,
+    pub cursor_ui_active: bool,
+    pub cutscene_active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureDecision {
+    pub should_capture: bool,
+    pub reason_code: u8,
+    pub reason_name: &'static str,
+}
+
+/// Pure, deterministic mouse-capture policy.
+pub fn evaluate_mouse_capture(inp: MouseCaptureInputs) -> CaptureDecision {
+    if !inp.has_focus {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_NO_FOCUS,
+            reason_name: "no_focus",
+        };
+    }
+    if inp.minimized {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_MINIMIZED,
+            reason_name: "minimized",
+        };
+    }
+    if inp.in_size_move {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_SIZE_MOVE,
+            reason_name: "size_move",
+        };
+    }
+    if inp.sys_ui_open {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_SYS_UI,
+            reason_name: "sys_ui",
+        };
+    }
+    if inp.pause_open {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_PAUSE,
+            reason_name: "pause",
+        };
+    }
+    if inp.map_open {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_MAP,
+            reason_name: "map",
+        };
+    }
+    if inp.cursor_ui_active {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_CURSOR_UI,
+            reason_name: "cursor_ui",
+        };
+    }
+    if inp.wheel_open {
+        // Keep OS cursor hidden & clipped while TAB Weapon Wheel is open so the OS arrow is never
+        // pulled to the foreground; Raw Input deltas drive `WheelRadialSelector` directly.
+        return CaptureDecision {
+            should_capture: true,
+            reason_code: CAP_REASON_WHEEL,
+            reason_name: "wheel_active",
+        };
+    }
+    if inp.cutscene_active {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_CUTSCENE,
+            reason_name: "cutscene",
+        };
+    }
+    if !inp.in_3d_world {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_NOT_3D,
+            reason_name: "not_3d",
+        };
+    }
+    if !inp.look_ctx_active {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_LOOK_CTX_OFF,
+            reason_name: "look_ctx_off",
+        };
+    }
+    if !inp.cam_active {
+        return CaptureDecision {
+            should_capture: false,
+            reason_code: CAP_REASON_CAM_IDLE,
+            reason_name: "cam_idle",
+        };
+    }
+    CaptureDecision {
+        should_capture: true,
+        reason_code: CAP_REASON_3D_ACTIVE,
+        reason_name: "3d_active",
+    }
+}
+
+fn post_capture_sync_if_changed(dec: CaptureDecision, diag_on: bool) {
+    let want_u8 = u8::from(dec.should_capture);
+    let prev = LAST_POSTED_CAPTURE.swap(want_u8, Ordering::AcqRel);
+    if prev != want_u8 {
+        if diag_on {
+            let mut d = kbm_diag().lock();
+            if dec.should_capture {
+                d.cap_enter_cnt += 1;
+            } else {
+                d.cap_exit_cnt += 1;
+            }
+            d.cap_cur = dec.should_capture;
+            d.cap_last_reason = dec.reason_name;
+        }
+        let hwnd = REGISTERED_HWND.load(Ordering::Acquire) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_APP_KBM_CAPTURE_SYNC,
+                    dec.should_capture as usize,
+                    dec.reason_code as isize,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn collector() -> &'static Mutex<KbmCollector> {
+    COLLECTOR.get_or_init(|| Mutex::new(KbmCollector::new()))
+}
+
+#[inline]
+pub(crate) fn query_qpc() -> i64 {
+    let mut v: i64 = 0;
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut v);
+    }
+    v
+}
+
+#[inline]
+fn screen_metrics_for_mouse(us_flags: u16) -> (i32, i32) {
+    unsafe {
+        if (us_flags & MOUSE_VIRTUAL_DESKTOP as u16) != 0 {
+            (
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        } else {
+            (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+        }
+    }
+}
+
+unsafe fn ingest_raw_input_struct(col: &mut KbmCollector, raw: &RAWINPUT, qpc: i64) {
+    let dev = raw.header.hDevice as usize;
+    match raw.header.dwType {
+        t if t == RIM_TYPEKEYBOARD => {
+            let kb = unsafe { raw.data.keyboard };
+            let mark_on = native_user_mark_enabled();
+            let swallow_vk = if mark_on {
+                Some(native_user_mark_hotkey_vk() as u16)
+            } else {
+                None
+            };
+            static PREV_MARK_RAW_DOWN: AtomicBool = AtomicBool::new(false);
+            if let Some(dec) = col.push_keyboard_packet(
+                dev,
+                kb.MakeCode,
+                kb.Flags,
+                kb.VKey,
+                qpc,
+                swallow_vk,
+            ) {
+                if let Some(svk) = swallow_vk {
+                    if svk != 0 && (dec.win_vk == svk || dec.key == svk) {
+                        let was = PREV_MARK_RAW_DOWN.swap(dec.pressed, Ordering::Relaxed);
+                        if dec.pressed && !was {
+                            let _ = trigger_native_user_mark;
+                        }
+                    }
+                }
+            }
+        }
+        t if t == RIM_TYPEMOUSE => {
+            let m = unsafe { raw.data.mouse };
+            let (btn_flags, btn_data) = unsafe {
+                let anon = m.Anonymous.Anonymous;
+                (anon.usButtonFlags, anon.usButtonData)
+            };
+            let (sw, sh) = if (m.usFlags & MOUSE_MOVE_ABSOLUTE as u16) != 0 {
+                screen_metrics_for_mouse(m.usFlags)
+            } else {
+                (0, 0)
+            };
+            col.push_mouse_packet(
+                dev,
+                m.usFlags,
+                btn_flags,
+                btn_data,
+                m.lLastX,
+                m.lLastY,
+                sw,
+                sh,
+                qpc,
+            );
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn align_up_8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+unsafe fn process_wm_input(lparam: isize) {
+    let hraw = lparam as HRAWINPUT;
+    if hraw.is_null() {
+        return;
+    }
+    let hdr_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let mut stack_buf = [0u64; 16];
+    let mut cb_size: u32 = (stack_buf.len() * std::mem::size_of::<u64>()) as u32;
+    let mut heap_buf: Vec<u64> = Vec::new();
+    let ptr: *mut c_void = stack_buf.as_mut_ptr().cast();
+
+    let got = unsafe { GetRawInputData(hraw, RID_INPUT, ptr, &mut cb_size, hdr_size) };
+    let qpc = query_qpc();
+
+    if got != u32::MAX && (got as usize) >= std::mem::size_of::<RAWINPUTHEADER>() {
+        let raw_ref = unsafe { &*(stack_buf.as_ptr() as *const RAWINPUT) };
+        let mut col = collector().lock();
+        if !col.has_focus && !WND_MINIMIZED.load(Ordering::Acquire) {
+            let hwnd = REGISTERED_HWND.load(Ordering::Acquire) as HWND;
+            if !hwnd.is_null() && unsafe { GetForegroundWindow() } == hwnd {
+                col.on_focus_gained();
+            }
+        }
+        unsafe { ingest_raw_input_struct(&mut col, raw_ref, qpc) };
+        drop(col);
+    } else if got == u32::MAX {
+        let mut needed: u32 = 0;
+        if unsafe { GetRawInputData(hraw, RID_INPUT, std::ptr::null_mut(), &mut needed, hdr_size) }
+            == 0
+            && needed as usize >= std::mem::size_of::<RAWINPUTHEADER>()
+            && needed <= 16384
+        {
+            heap_buf.resize(((needed as usize) + 7) / 8, 0u64);
+            let mut sz = needed;
+            let got2 = unsafe {
+                GetRawInputData(
+                    hraw,
+                    RID_INPUT,
+                    heap_buf.as_mut_ptr().cast(),
+                    &mut sz,
+                    hdr_size,
+                )
+            };
+            if got2 != u32::MAX && (got2 as usize) >= std::mem::size_of::<RAWINPUTHEADER>() {
+                let raw_ref = unsafe { &*(heap_buf.as_ptr() as *const RAWINPUT) };
+                let mut col = collector().lock();
+                unsafe { ingest_raw_input_struct(&mut col, raw_ref, qpc) };
+            }
+        }
+    }
+
+    let mut batch_buf = [0u64; 512];
+    for _ in 0..4 {
+        let mut buf_bytes: u32 = (batch_buf.len() * std::mem::size_of::<u64>()) as u32;
+        let count = unsafe {
+            GetRawInputBuffer(batch_buf.as_mut_ptr().cast(), &mut buf_bytes, hdr_size)
+        };
+        if count == 0 || count == u32::MAX {
+            break;
+        }
+        let mut col = collector().lock();
+        let base_ptr = batch_buf.as_ptr() as *const u8;
+        let mut off = 0usize;
+        let limit = buf_bytes as usize;
+        for _ in 0..count {
+            if off + std::mem::size_of::<RAWINPUTHEADER>() > limit {
+                break;
+            }
+            let raw_ref = unsafe { &*(base_ptr.add(off) as *const RAWINPUT) };
+            let pkt_sz = raw_ref.header.dwSize as usize;
+            if pkt_sz < std::mem::size_of::<RAWINPUTHEADER>() || off + pkt_sz > limit {
+                break;
+            }
+            unsafe { ingest_raw_input_struct(&mut col, raw_ref, qpc) };
+            col.raw_buffer_drained = col.raw_buffer_drained.wrapping_add(1);
+            off = align_up_8(off + pkt_sz);
+        }
+        if count < 16 {
+            break;
+        }
+    }
+}
+
+pub(crate) fn snapshot_for_io_keyboard(out: &mut Vec<ActiveKeyEntry>) {
+    maybe_tick_kbm_test_script();
+    let mut col = collector().lock();
+    col.snapshot_for_io_keyboard(out);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_register_hwnd(hwnd: *mut c_void) {
+    if hwnd.is_null() {
+        return;
+    }
+    let hwnd_val = hwnd as usize;
+    REGISTERED_HWND.store(hwnd_val, Ordering::Release);
+    // Initialize live config eagerly on startup so logs show loaded source/path.
+    let _ = live_config();
+    let devices = [
+        RAWINPUTDEVICE {
+            usUsagePage: HID_USAGE_PAGE_GENERIC,
+            usUsage: HID_USAGE_GENERIC_KEYBOARD,
+            dwFlags: RIDEV_DEVNOTIFY,
+            hwndTarget: hwnd as HWND,
+        },
+        RAWINPUTDEVICE {
+            usUsagePage: HID_USAGE_PAGE_GENERIC,
+            usUsage: HID_USAGE_GENERIC_MOUSE,
+            dwFlags: RIDEV_DEVNOTIFY,
+            hwndTarget: hwnd as HWND,
+        },
+    ];
+    let ok = unsafe {
+        RegisterRawInputDevices(
+            devices.as_ptr(),
+            devices.len() as u32,
+            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+        )
+    };
+    if ok != 0 {
+        RAW_INPUT_REGISTERED.store(true, Ordering::Release);
+        pc_log!(
+            "[KBM] Raw Input registered on HWND={hwnd_val:#x} (keyboard+mouse, RIDEV_DEVNOTIFY)"
+        );
+    } else {
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        pc_log!(
+            "[KBM] WARN: RegisterRawInputDevices failed on HWND={hwnd_val:#x} GetLastError={err}"
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_on_wnd_msg(
+    _hwnd: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> i32 {
+    match msg {
+        WM_INPUT => {
+            unsafe { process_wm_input(lparam) };
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            CLIENT_CURSOR_X.store(x, Ordering::Relaxed);
+            CLIENT_CURSOR_Y.store(y, Ordering::Relaxed);
+            return 0;
+        }
+        WM_INPUT_DEVICE_CHANGE => {
+            if wparam as u32 == GIDC_REMOVAL {
+                collector().lock().on_device_removed(lparam as usize);
+            }
+            return 0;
+        }
+        WM_KILLFOCUS => {
+            collector().lock().on_focus_lost();
+            reset_state_machines_on_focus_lost();
+            LAST_POSTED_CAPTURE.store(0, Ordering::Release);
+        }
+        WM_SETFOCUS => {
+            collector().lock().on_focus_gained();
+        }
+        WM_ACTIVATE => {
+            let state = (wparam & 0xFFFF) as u32;
+            if state == WA_INACTIVE {
+                collector().lock().on_focus_lost();
+                reset_state_machines_on_focus_lost();
+                LAST_POSTED_CAPTURE.store(0, Ordering::Release);
+            } else {
+                collector().lock().on_focus_gained();
+            }
+        }
+        WM_ACTIVATEAPP => {
+            if wparam == 0 {
+                collector().lock().on_focus_lost();
+                reset_state_machines_on_focus_lost();
+                LAST_POSTED_CAPTURE.store(0, Ordering::Release);
+            } else {
+                collector().lock().on_focus_gained();
+            }
+        }
+        WM_SIZE => {
+            let is_min = wparam == SIZE_MINIMIZED as usize;
+            WND_MINIMIZED.store(is_min, Ordering::Release);
+            if is_min {
+                collector().lock().on_focus_lost();
+                reset_state_machines_on_focus_lost();
+                LAST_POSTED_CAPTURE.store(0, Ordering::Release);
+            } else {
+                let cw = (lparam & 0xFFFF) as i32;
+                let ch = ((lparam >> 16) & 0xFFFF) as i32;
+                if cw >= 64 && ch >= 64 {
+                    CLIENT_W.store(cw, Ordering::Relaxed);
+                    CLIENT_H.store(ch, Ordering::Relaxed);
+                }
+            }
+        }
+        WM_ENTERSIZEMOVE => {
+            WND_IN_SIZE_MOVE.store(true, Ordering::Release);
+            LAST_POSTED_CAPTURE.store(0, Ordering::Release);
+        }
+        WM_EXITSIZEMOVE => {
+            WND_IN_SIZE_MOVE.store(false, Ordering::Release);
+        }
+        _ => return 0,
+    }
+    let has_focus = collector().lock().has_focus;
+    let want = has_focus
+        && !WND_MINIMIZED.load(Ordering::Acquire)
+        && !WND_IN_SIZE_MOVE.load(Ordering::Acquire)
+        && ENGINE_CAPTURE_ELIGIBLE.load(Ordering::Acquire);
+    if want {
+        LAST_POSTED_CAPTURE.store(1, Ordering::Release);
+        1
+    } else {
+        0
+    }
+}
+
+// ============================================================================
+// Native Keyboard Action Source, Progressive Vehicle Ramp, Mouse Look & Big Map
+// ============================================================================
+
+const RVA_MAIN_PLAYER_CONTROL: usize = 0x0ab7_78d0;
+const RVA_ACTION_MAPPER: usize = RVA_MAIN_PLAYER_CONTROL + 0x2c0;
+const RVA_ACTION_COUNT: usize = RVA_MAIN_PLAYER_CONTROL + 0x304;
+const RVA_ACTION_NODES_PTR: usize = RVA_MAIN_PLAYER_CONTROL + 0x308;
+const RVA_ACTION_TICK_BYTE: usize = 0x0ab7_a314;
+const RVA_ACTION_GEN_BYTE: usize = RVA_MAIN_PLAYER_CONTROL + 0x2a45;
+const RVA_ACTION_HANDLES: usize = RVA_MAIN_PLAYER_CONTROL + 0x2a50;
+const RVA_ACTION_READ_FLAG: usize = 0x0a9b_3f50;
+const RVA_LOCAL_PLAYER_PED_PTR: usize = 0x0ab5_6e38;
+const RVA_PAUSED_A_FLAG: usize = 0x0abb_e2e0;
+const RVA_PAUSED_B_FLAG: usize = 0x0abb_e2e1;
+const RVA_PAUSED_REFLOCK_FLAG: usize = 0x0744_6278;
+const RVA_GAME_TIME_MS: usize = 0x0abb_ef40;
+
+const RVA_INPUT_TIME_MS: usize = 0x020b_6380;
+const RVA_ACTION_LOOKUP: usize = 0x0501_bdd0;
+const RVA_ACTION_STEP_TICK: usize = 0x00a0_4c00;
+const RVA_ACTION_IS_ENABLED: usize = 0x00a0_4c90;
+const RVA_ACTION_GET_CUR_VAL: usize = 0x04db_8640;
+const RVA_ACTION_WRITE_VAL: usize = 0x043a_25f0;
+const RVA_ACTION_ADD_CUR_DIRTY: usize = 0x041c_c100;
+const RVA_ACTION_ADD_NEXT_DIRTY: usize = 0x0509_1e40;
+const RVA_ACTION_COMMIT_DIRTY: usize = 0x0544_ac20;
+/// `ActionNode::DispatchInputEvent(node, binding, event_type)` — invokes `[node + 0x34/+0x38]`
+/// listeners (used by RAGE grapple/QTE struggle meter `0x04673eb0 -> 0x046558a0/0x046558c0` and
+/// melee attack input buffer `0x05e6b720 -> 0x04639240`). Verified verbatim in `0x041c5e80`.
+const RVA_ACTION_DISPATCH_INPUT_EVENT: usize = 0x041c_6040;
+/// `SimpleBinding` vtable (`RTTI 0xc5c12ea1`, `UpdateState 0x00ee8c00 -> 0x00ee9340`):
+/// `[binding + 0x4c]` = trigger count, `[binding + 0x50]` = trigger array (`u32 mode` at `+0x00`).
+const RVA_SIMPLE_BINDING_VT: usize = 0x065b_4c80;
+/// RAGE trigger mode `6` (`0x00ee934a: cmp eax, 6`, `P.bin 0x96d04da8`) = continuous `WHILE_DOWN`.
+const RAGE_TRIGGER_MODE_WHILE_DOWN: u32 = 6;
+
+const RVA_IS_SYSTEM_UI_SHOWING: usize = 0x0507_1940;
+/// `camInterface::IsScreenFadedOut()` (`[0x098c1444]`). Verified in EXE `0x04f862f0` / `0x0073d690`.
+/// Never indicates Pause Menu; previously misidentified as `RVA_IS_PAUSE_MENU_ACTIVE`.
+const RVA_IS_SCREEN_FADED_OUT: usize = 0x04f8_62f0;
+/// Active scripted scene / interactive cutscene handle (`[0x08002edc]`, checked via `0x05171f20`).
+/// Verified in EXE `0x04da3590` / `0x04da3560` / `0x01faf020` / `0x03cc9690` and live RX 9070.
+/// Never indicates Pause Menu; previously misidentified as `RVA_PAUSE_MENU_ID/IS_OPEN`.
+const RVA_ACTIVE_SCENE_ID: usize = 0x04da_3590;
+const RVA_ACTIVE_SCENE_IS_RUNNING: usize = 0x04da_3560;
+const RVA_UI_HUD_MGR: usize = 0x0999_abd8;
+const RVA_UI_APP_MGR: usize = 0x09e2_4e10;
+const RVA_UI_COMP_IS_VISIBLE: usize = 0x000e_87b0;
+const RVA_UI_COMP_IS_OPEN: usize = 0x0006_e5d0;
+const RVA_UI_COMP_GET_STATE: usize = 0x006a_ffb0;
+const RVA_GET_PED_VEH_COMP: usize = 0x04dd_7540;
+const RVA_GET_PED_WEAPON_MGR: usize = 0x050e_1520;
+/// Active `CTaskItemInteraction` (Task ID `0x162`) lookup + `IsInspectingItem` predicate.
+/// Verified verbatim in EXE `0x036ed8a0` (Stow), `0x036b3290` (Flip `[X]`), `0x036b0c00` (ShowText `[Y]`).
+const RVA_GET_PED_ITEM_INTERACTION_TASK: usize = 0x04f3_e9a0;
+const RVA_IS_ITEM_INTERACTION_INSPECTING: usize = 0x009c_ca30;
+const WEAPON_HASH_UNARMED: u32 = 0xa271_9263;
+/// `CWeaponInfoData + 0x2c` (`m_uGroup`) hashes verified in `CWeaponInfo::IsGroup` (`0x00fa3040`)
+/// and weapon-group classifier `0x0049f1a0` (`GROUP_UNARMED` / `GROUP_MELEE`).
+const WEAPON_GROUP_UNARMED: u32 = 0xa00f_c1e4;
+const WEAPON_GROUP_MELEE: u32 = 0xd493_21d4;
+const RVA_CAM_LOOK_UPDATE_ORIG: usize = 0x00e4_e3d0;
+const RVA_LOCKPICK_READ_STICKS_ORIG: usize = 0x036f_1e10;
+
+// Big Map native camera & cursor RVAs (verified in `MapInputHandler::Update` `0x02322ea0`):
+const RVA_MAP_GET_CAM_ORIG: usize = 0x0232_4020;
+const RVA_MAP_SET_CURSOR_ORIG: usize = 0x0232_46d0;
+const RVA_MAP_ADD_TARGET_DELTA: usize = 0x022d_aac0;
+
+const HASH_UI_PAUSE_MENU: u32 = 0x01c4_6ad2;
+const HASH_UI_SETTINGS_MENU: u32 = 0x7241_7e17;
+const HASH_UI_PAUSE_APP_ALT: u32 = 0xbaab_6434;
+const HASH_UI_HUD_QUICK_SELECT: u32 = 0x2c79_0e9c;
+const HASH_UI_MAP: u32 = 0x8646_b488;
+const HASH_UI_SHOP_MENU: u32 = 0x4ce0_2008;
+const HASH_UI_CELLPHONE: u32 = 0xc44a_10d7;
+const HASH_CELLPHONE_IDLE_STATE: u32 = 0x4aa6_7983;
+/// Handheld Item Inspection Text Reader UI component (`LABEL_TYPE_INSPECTTEXT_*`, EXE `0x03084940`).
+const HASH_UI_INSPECT_TEXT: u32 = 0xc2da_7498;
+const HASH_LOCKPICK_CFG_DUAL: u32 = 0x5ae9_3154;
+const HASH_LOCKPICK_CFG_SINGLE: u32 = 0x5fb1_36b9;
+
+static CAM_LOOK_EPOCH: AtomicU64 = AtomicU64::new(0);
+static LAST_SEEN_CAM_EPOCH: AtomicU64 = AtomicU64::new(0);
+static CAM_IDLE_TICKS: AtomicU32 = AtomicU32::new(0);
+static LAST_SEEN_GAME_TIME_MS: AtomicU32 = AtomicU32::new(0);
+static GAME_CLOCK_IDLE_TICKS: AtomicU32 = AtomicU32::new(0);
+static WHEEL_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_ACTION_EVAL_QPC: AtomicI64 = AtomicI64::new(0);
+/// Bitmask of `ActionNode[6..=11]` (`INPUT_LOOK_LR/UD` & `LOOK_*_ONLY`) written by KBM on the
+/// current tick (bit `i` -> `aid = 6 + i`). Used to mask ONLY KBM's values across `0x00e4e3d0`
+/// (`orig`) so `camThirdPersonCamera` / `camFirstPersonShooterCamera` never double-rotate while
+/// `0x00b69ce0`, `0x04a20480` (7 other camera vtables), `0x007c8450`, and `.ysc` scripts read
+/// live KBM look axes and Xbox gamepad right-stick stays 100% untouched.
+static KBM_WROTE_LOOK_MASK: AtomicU8 = AtomicU8::new(0);
+/// Packed `(f32::to_bits(lx) | (f32::to_bits(ly) << 32))` for the current tick's normalized KBM
+/// look velocity, mirrored into `[look_state + 0x10/+0x14/+0x8c/+0x3c0]` when mouse moves.
+static KBM_LOOK_NORM_XY_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// Per-tick multi-camera non-destructive mouse delta sharing for `gta6_pc_kbm_camera_look_update`.
+///
+/// Prevents a blocked background camera (`locked_or_zero != 0` or `scale == (0, 0)`) from stealing
+/// and discarding the frame's Raw Input delta before an active blended aim camera updates in the
+/// same `tick_byte`, and lets two distinct unlocked blending cameras in the same tick each receive
+/// the frame delta once while preventing double-apply on the same `look_state` pointer.
+#[derive(Default)]
+struct CamFrameMouseShare {
+    tick: u8,
+    has_tick: bool,
+    frame_dx: i64,
+    frame_dy: i64,
+    applied_ptrs: [usize; 8],
+    applied_len: usize,
+    multi_cam_logged: bool,
+}
+
+impl CamFrameMouseShare {
+    fn reset(&mut self) {
+        self.has_tick = false;
+        self.frame_dx = 0;
+        self.frame_dy = 0;
+        self.applied_len = 0;
+    }
+
+    /// Returns `(deliver_dx, deliver_dy, prev_tick_discarded, is_multi_cam_share)`.
+    fn resolve_for_camera(
+        &mut self,
+        cur_tick: u8,
+        look_state_addr: usize,
+        look_blocked: bool,
+        fresh_delta: (i64, i64),
+    ) -> (i64, i64, (i64, i64), bool) {
+        let mut discarded = (0i64, 0i64);
+        if !self.has_tick || cur_tick != self.tick {
+            if self.has_tick && self.applied_len == 0 && (self.frame_dx != 0 || self.frame_dy != 0)
+            {
+                discarded = (self.frame_dx, self.frame_dy);
+            }
+            self.tick = cur_tick;
+            self.has_tick = true;
+            self.frame_dx = fresh_delta.0;
+            self.frame_dy = fresh_delta.1;
+            self.applied_len = 0;
+        } else if fresh_delta.0 != 0 || fresh_delta.1 != 0 {
+            self.frame_dx = self.frame_dx.saturating_add(fresh_delta.0);
+            self.frame_dy = self.frame_dy.saturating_add(fresh_delta.1);
+        }
+
+        if look_blocked || look_state_addr == 0 {
+            return (0, 0, discarded, false);
+        }
+
+        if self.applied_ptrs[..self.applied_len].contains(&look_state_addr) {
+            // Same camera updated twice in one tick: deliver only any newly arrived mid-tick delta.
+            return (fresh_delta.0, fresh_delta.1, discarded, false);
+        }
+
+        let is_multi = self.applied_len > 0 && (self.frame_dx != 0 || self.frame_dy != 0);
+        if self.applied_len < self.applied_ptrs.len() {
+            self.applied_ptrs[self.applied_len] = look_state_addr;
+            self.applied_len += 1;
+        }
+        (self.frame_dx, self.frame_dy, discarded, is_multi)
+    }
+}
+
+static CAM_FRAME_MOUSE: OnceLock<Mutex<CamFrameMouseShare>> = OnceLock::new();
+fn cam_frame_mouse() -> &'static Mutex<CamFrameMouseShare> {
+    CAM_FRAME_MOUSE.get_or_init(|| Mutex::new(CamFrameMouseShare::default()))
+}
+
+/// Default Raw Input mouse velocity (counts/sec at default sensitivity) mapped to full-scale `1.0`
+/// analog `ActionNode` deflection. Dividing per-tick counts by `dt_sec` makes integrated rotation
+/// `integral(axis * omega * dt)` proportional to total mouse counts and framerate-invariant.
+pub const MOUSE_AXIS_FULL_COUNTS_PER_SEC: f32 = 900.0;
+
+const MAX_ACTION_ID: u32 = 858;
+const ACTION_ID_LOOK_LR: u32 = 6;
+const ACTION_ID_LOOK_UD: u32 = 7;
+
+#[allow(dead_code)]
+pub const DEFAULT_MOUSE_SENS_DEG_PER_COUNT: f32 = 0.07;
+pub const G_HOLD_THRESHOLD_MS: u32 = 350;
+pub const H_HOLD_THRESHOLD_MS: u32 = 350;
+/// `Esc` free-roam B-action hold onset (`120ms`): quick `< 120ms` taps open Pause Menu (`394`)
+/// cleanly without pulsing 3D B/Quit actions; sustained holds drive active Hold-ESC prompts cleanly.
+pub const ESC_B_HOLD_START_MS: u32 = 120;
+/// `Esc` tap-vs-hold threshold in 3D: `< 250ms` tap on release pulses `394 INPUT_FRONTEND_PAUSE`,
+/// while `>= 250ms` hold suppresses Pause Menu cleanly.
+pub const ESC_HOLD_THRESHOLD_MS: u32 = 250;
+/// Native Xbox `data.rpf P` hold modifier (`0xff7a7cb6`) duration for `460 INPUT_QUIT`.
+pub const QUIT_460_HOLD_MS: u32 = 1000;
+const ESC_TAP_PAUSE_TICKS: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputCond {
+    None,
+    Key(u16),
+    KeyNoAlt(u16),
+    KeyNoShift(u16),
+    ShiftPlus(u16),
+    MouseBtn(u8),
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MouseAxisMode {
+    #[default]
+    None,
+    /// Horizontal Raw Input mouse delta: right (`+dx`) -> `+1.0`, left (`-dx`) -> `-1.0`.
+    X,
+    /// Vertical Raw Input mouse delta: down (`+dy`) -> `+1.0`, up (`-dy`) -> `-1.0`.
+    Y,
+    /// Vertical Raw Input mouse delta honoring the user's `invert_y` camera preference.
+    YCamera,
+}
+
+/// Converts per-tick Raw Input mouse delta counts into a framerate-invariant normalized analog
+/// `ActionNode` axis value in `[-1.0, +1.0]` with zero deadzone and zero stop-tail drift.
+#[inline]
+pub fn mouse_delta_to_analog_axis(
+    delta_counts: i64,
+    dt_sec: f32,
+    sens: f32,
+    default_sens: f32,
+    invert: bool,
+) -> f32 {
+    if delta_counts == 0 {
+        return 0.0;
+    }
+    let dt = dt_sec.clamp(1.0 / 240.0, 0.05);
+    let sens_ratio = (sens / default_sens.max(0.001)).clamp(0.15, 6.0);
+    let sign = if invert { -1.0 } else { 1.0 };
+    let vel = (delta_counts as f32) / dt;
+    (sign * (vel / MOUSE_AXIS_FULL_COUNTS_PER_SEC) * sens_ratio).clamp(-1.0, 1.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextGate {
+    Always,
+    NotPause,
+    NotUiOverlay,
+    WheelOnly,
+    World3D,
+    World3DVehicle,
+    World3DUnarmed,
+    World3DAiming,
+    World3DWeaponCycle,
+    WheelNoQuickItem,
+    /// Strictly Pause Menu or Big Map (e.g., Map POI/Zoom `517..526`/`422`, Pause Photo Mode `413`).
+    PauseOrMap,
+    /// Pause, Big Map, Settings, or Shop/Cursor UI (`565/566/571..573`); never fires in World3D aim.
+    CursorOrOverlay,
+    /// Pause, Map, interactive Phone, Weapon Wheel, Cursor/Shop UI, or non-pause 3D in-game menu
+    /// (e.g., bed sleep `427`, phone reminders `427`, wheel heal/tabs, wardrobe/shop options/tabs).
+    MenuAny,
+    /// Same as `MenuAny`, except suppressed while Weapon Wheel is open so held `TAB`/`Wheel`/`E`
+    /// Social-Club/Select/Scroll actions do not collide with Weapon Wheel controls (`74`/`775..777`).
+    MenuNoWheel,
+    /// Pause, Map, Cursor/Shop UI, or non-pause 3D menu with free-roam locomotion suppressed (for
+    /// `WASD` menu stick/left-axis `439..442`/`451`/`452` so walking with phone or wheel stays clean).
+    MenuExclusive,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EvalCtx {
+    pub pause_open: bool,
+    pub map_open: bool,
+    pub phone_open: bool,
+    pub wheel_open: bool,
+    pub cursor_ui_active: bool,
+    pub in_3d_menu_ctx: bool,
+    pub in_3d_menu_exclusive: bool,
+    pub mouse_analog_ok: bool,
+    pub in_vehicle: bool,
+    pub aiming_rmb: bool,
+    pub has_ranged_weapon_obj: bool,
+    pub wheel_776_enabled: bool,
+}
+
+/// Pure classification of non-pause 3D menu / inspection contexts from RAGE's live state:
+/// - `menu_any`: allows `MenuAny` / `MenuNoWheel` actions (`X/Y` `398/399/427/428/385/386`,
+///   tabs `Q/E`, page up/down, scroll, arrows) while preserving `WASD` locomotion / pan.
+/// - `menu_exclusive`: also allows `MenuExclusive` (`WASD` menu stick `439..442`, `451..452`)
+///   when RAGE has disabled normal locomotion & combat or enabled menu-exclusive actions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Menu3dCtx {
+    pub menu_any: bool,
+    pub menu_exclusive: bool,
+}
+
+/// Pure generic detector for non-pause 3D in-game menus & item inspection states based strictly on
+/// RAGE's live engine state and enabled-action set:
+/// 1. Skippable cutscenes (`cutscene_active`) return empty (`false/false`).
+/// 2. Explicit menu-exclusive actions (`447..452`, `455`, `670..671`) -> `{menu_any: true, menu_exclusive: true}`.
+/// 3. Non-vehicle, non-aiming, all locomotion+combat disabled (`!locomotion && !combat_or_jump`)
+///    with core menu actions (`425..428`, `396..399`, `433..434`) enabled -> `{menu_any: true, menu_exclusive: true}`.
+/// 4. Native handheld item inspection (`CTaskItemInteraction` `0x162` + `IsInspectingItem` `0x009cca30`,
+///    or Inspect Text UI `0xc2da7498`), OR fixed-camera non-combat 3D inspection where stick pan
+///    (`65/66`) stays active while jump/aim/attack (`49/51/52`) are disabled ->
+///    `{menu_any: true, menu_exclusive: false}` so `[X] 翻转` / `[Y] 显示文字` / page controls work
+///    even while 3D camera look and stick pan remain active (`reason=3d_active`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn eval_3d_menu_ctx_detail(
+    cutscene_active: bool,
+    in_vehicle: bool,
+    aiming_rmb: bool,
+    locomotion_active: bool,
+    combat_or_jump_active: bool,
+    cam_fixed: bool,
+    inspect_active: bool,
+    menu_core_enabled: bool,
+    menu_exclusive_enabled: bool,
+) -> Menu3dCtx {
+    if cutscene_active {
+        return Menu3dCtx::default();
+    }
+    if menu_exclusive_enabled {
+        return Menu3dCtx {
+            menu_any: true,
+            menu_exclusive: true,
+        };
+    }
+    let gameplay_active = locomotion_active || combat_or_jump_active;
+    if !in_vehicle && !aiming_rmb && !gameplay_active && menu_core_enabled {
+        return Menu3dCtx {
+            menu_any: true,
+            menu_exclusive: true,
+        };
+    }
+    if inspect_active
+        || (!in_vehicle
+            && !aiming_rmb
+            && !combat_or_jump_active
+            && cam_fixed
+            && menu_core_enabled)
+    {
+        return Menu3dCtx {
+            menu_any: true,
+            menu_exclusive: false,
+        };
+    }
+    Menu3dCtx::default()
+}
+
+/// Pure legacy convenience wrapper over `eval_3d_menu_ctx_detail` when locomotion and combat are
+/// combined into a single `gameplay_active` bit without handheld inspection.
+#[allow(dead_code)]
+#[inline]
+pub fn eval_in_3d_menu_ctx(
+    cutscene_active: bool,
+    in_vehicle: bool,
+    aiming_rmb: bool,
+    gameplay_active: bool,
+    menu_core_enabled: bool,
+    menu_exclusive_enabled: bool,
+) -> bool {
+    eval_3d_menu_ctx_detail(
+        cutscene_active,
+        in_vehicle,
+        aiming_rmb,
+        gameplay_active,
+        gameplay_active,
+        false,
+        false,
+        menu_core_enabled,
+        menu_exclusive_enabled,
+    )
+    .menu_any
+}
+
+impl EvalCtx {
+    #[inline]
+    pub fn allows(&self, gate: ContextGate) -> bool {
+        let ui_overlay = self.pause_open || self.map_open;
+        // Phone UI / incoming-call banner must NEVER block World3D / Vehicle driving / walking:
+        // RAGE's own `ActionMapper` (`M[82]`) disables only genuinely conflicting actions while
+        // keeping WASD driving, walking, exit, and camera look active.
+        let blocking_ui = ui_overlay;
+        let non_wheel_menu = ui_overlay || self.phone_open || self.cursor_ui_active || self.in_3d_menu_ctx;
+        match gate {
+            ContextGate::Always => true,
+            ContextGate::NotPause => !blocking_ui,
+            ContextGate::NotUiOverlay => !blocking_ui,
+            ContextGate::WheelOnly => self.wheel_open && !blocking_ui,
+            ContextGate::World3D => !blocking_ui && !self.wheel_open,
+            ContextGate::World3DVehicle => !blocking_ui && !self.wheel_open && self.in_vehicle,
+            ContextGate::World3DUnarmed => !blocking_ui && !self.wheel_open && !self.has_ranged_weapon_obj,
+            ContextGate::World3DAiming => !blocking_ui && !self.wheel_open && self.aiming_rmb,
+            ContextGate::World3DWeaponCycle => !blocking_ui && !self.wheel_open && !self.aiming_rmb,
+            ContextGate::WheelNoQuickItem => self.wheel_open && !blocking_ui && !self.wheel_776_enabled,
+            ContextGate::PauseOrMap => ui_overlay,
+            ContextGate::CursorOrOverlay => ui_overlay || self.cursor_ui_active,
+            ContextGate::MenuAny => non_wheel_menu || self.wheel_open,
+            ContextGate::MenuNoWheel => non_wheel_menu && !self.wheel_open,
+            ContextGate::MenuExclusive => {
+                ui_overlay
+                    || self.cursor_ui_active
+                    || (self.in_3d_menu_exclusive && !self.wheel_open)
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GDispatch {
+    None,
+    WheelDrop784,
+    ContextSecondary(bool, bool),
+    Detonate91,
+    DropWeapon106,
+    QuickThrow109,
+}
+
+/// Snapshot of active 3D `Esc`/B-button action context taken when `Esc` or `Backspace` is pressed.
+/// Any transition in this signature while the key remains held immediately latches `require_release`
+/// so a single hold (e.g. safehouse Hold-ESC to turn off TV) can NEVER bleed into a newly exposed
+/// prompt (e.g. Hold-ESC to Rest).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EscContextSig {
+    pub en_650: bool,
+    pub en_460: bool,
+    pub en_704: bool,
+    pub en_ui_cancel: bool,
+    pub en_unnamed_b_mask: u32,
+    pub cam_fixed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EscDispatchInputs {
+    pub esc_down: bool,
+    pub bksp_down: bool,
+    pub blocking_ui: bool,
+    pub cursor_ui: bool,
+    pub pause_uses_esc: bool,
+    pub ctx: EscContextSig,
+    pub now_ms: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EscDispatchOutput {
+    pub emit_pause_394: bool,
+    pub emit_ui_cancel: bool,
+    pub emit_quit_460: bool,
+    pub emit_minigame_quit_650: bool,
+    pub emit_script_b_704: bool,
+    pub emit_unnamed_b_mask: u32,
+}
+
+/// Pure, unit-testable state machine for shared-key disambiguation:
+/// 1. `F` enter/exit vehicle transition edge guard.
+/// 2. `G` tap/hold disambiguation (`>= 350ms` drop weapon vs short tap quick throw / context).
+/// 3. `H` vehicle headlight tap vs convertible roof hold (`>= 350ms`).
+/// 4. `Esc` / `Backspace` priority, `460` 1000ms native hold gate, and context-transition
+///    release-required latch so safehouse TV quit and Rest never collide or chain on one hold,
+///    while short-tap `Esc` opens Pause Menu (`394`) and closes Settings/Map/Pause cleanly.
+#[derive(Clone, Debug, Default)]
+pub struct SharedKeyLogic {
+    pub prev_in_vehicle: bool,
+    pub f_require_release: bool,
+    pub g_held_start_ms: Option<u32>,
+    pub g_long_fired: bool,
+    pub h_held_start_ms: Option<u32>,
+    pub h_long_fired: bool,
+    pub esc_held_start_ms: Option<u32>,
+    pub esc_long_fired: bool,
+    pub esc_require_release: bool,
+    pub esc_tap_pause_ticks: u8,
+    pub esc_b_start_ms: Option<u32>,
+    pub esc_b_started_by_esc: bool,
+    pub esc_b_require_release: bool,
+    pub esc_b_locked_ctx: Option<EscContextSig>,
+    pub esc_460_pulse_ticks: u8,
+}
+
+/// Pure pause-overlay fallback guard: fixed-camera interactive scenes (TV, photo inspection,
+/// apartment containers), interactive cutscenes / scripted scenes (`scene_active`), and screen
+/// fadeouts (`faded_out`) halt `camOrbitOrientationComponent::Update` (`cam_idle_ticks >= 3`)
+/// without opening Pause Menu. Requiring BOTH `game_clock_paused` AND `!other_non_pause_state`
+/// (which includes Map/Phone/Wheel/Cutscene/ScriptedScene/FadeOut/SysUI) prevents falsely
+/// classifying cutscenes or fixed-camera scenes as Pause Menu and locking out `World3D` keys.
+#[inline]
+pub fn eval_in_game_pause_open(
+    ped_present: bool,
+    cur_cam_epoch: u64,
+    cam_idle_ticks: u32,
+    game_clock_paused: bool,
+    look_ctx_active: bool,
+    other_non_pause_state: bool,
+) -> bool {
+    ped_present
+        && cur_cam_epoch > 0
+        && cam_idle_ticks >= 3
+        && game_clock_paused
+        && look_ctx_active
+        && !other_non_pause_state
+}
+
+/// Pure combiner for final `pause_open`: true iff RAGE's real Pause/Settings UI component is open,
+/// the native PC KBM settings page is open, or the conservative in-game pause fallback fired.
+/// Interactive cutscenes / scripted scenes never set `raw_pause_ui_open` and suppress
+/// `in_game_fallback`, while pressing `Esc` to open Pause Menu mid-cutscene sets
+/// `raw_pause_ui_open = true` immediately on frame 0.
+#[inline]
+pub fn eval_pause_open(
+    raw_pause_ui_open: bool,
+    settings_open: bool,
+    in_game_fallback: bool,
+) -> bool {
+    raw_pause_ui_open || settings_open || in_game_fallback
+}
+
+impl SharedKeyLogic {
+    pub fn reset_on_focus_lost(&mut self) {
+        self.f_require_release = false;
+        self.g_held_start_ms = None;
+        self.g_long_fired = false;
+        self.h_held_start_ms = None;
+        self.h_long_fired = false;
+        self.esc_held_start_ms = None;
+        self.esc_long_fired = false;
+        self.esc_require_release = false;
+        self.esc_tap_pause_ticks = 0;
+        self.esc_b_start_ms = None;
+        self.esc_b_started_by_esc = false;
+        self.esc_b_require_release = false;
+        self.esc_b_locked_ctx = None;
+        self.esc_460_pulse_ticks = 0;
+    }
+
+    pub fn eval_f_enter_exit(&mut self, f_down: bool, in_vehicle: bool) -> (bool, bool) {
+        if in_vehicle != self.prev_in_vehicle {
+            self.prev_in_vehicle = in_vehicle;
+            if f_down {
+                self.f_require_release = true;
+            }
+        }
+        if !f_down {
+            self.f_require_release = false;
+            return (false, false);
+        }
+        if self.f_require_release {
+            return (false, false);
+        }
+        (!in_vehicle, in_vehicle)
+    }
+
+    /// Returns `(emit_headlight_168, emit_roof_191)` for `H` while inside a vehicle.
+    pub fn eval_h_headlight_roof(&mut self, h_down: bool, now_ms: u32) -> (bool, bool) {
+        if h_down {
+            let start = *self.h_held_start_ms.get_or_insert(now_ms);
+            if now_ms.wrapping_sub(start) >= H_HOLD_THRESHOLD_MS {
+                self.h_long_fired = true;
+                return (false, true);
+            }
+            return (false, false);
+        }
+        let was_held = self.h_held_start_ms.take().is_some();
+        let was_long = std::mem::replace(&mut self.h_long_fired, false);
+        if was_held && !was_long {
+            (true, false)
+        } else {
+            (false, false)
+        }
+    }
+
+    /// Returns `true` on the short-tap release pulse (`< ESC_HOLD_THRESHOLD_MS`) that should emit
+    /// `394 INPUT_FRONTEND_PAUSE`. Holding `Esc` `>= 250ms` (e.g. TV / minigame Hold-to-Quit `460`)
+    /// never emits `394`; releasing `Esc` right after closing a blocking UI (Pause/Map/Phone/Modal)
+    /// also never re-opens Pause Menu.
+    #[allow(dead_code)]
+    pub fn eval_esc_pause_vs_quit(
+        &mut self,
+        esc_down: bool,
+        blocking_ui: bool,
+        now_ms: u32,
+    ) -> bool {
+        if blocking_ui {
+            self.esc_tap_pause_ticks = 0;
+            self.esc_held_start_ms = None;
+            self.esc_long_fired = false;
+            if esc_down {
+                self.esc_require_release = true;
+            }
+            return false;
+        }
+        if self.esc_require_release {
+            if !esc_down {
+                self.esc_require_release = false;
+            }
+            return false;
+        }
+        if esc_down {
+            self.esc_tap_pause_ticks = 0;
+            let start = *self.esc_held_start_ms.get_or_insert(now_ms);
+            if now_ms.wrapping_sub(start) >= ESC_HOLD_THRESHOLD_MS {
+                self.esc_long_fired = true;
+            }
+            return false;
+        }
+        let was_held = self.esc_held_start_ms.take().is_some();
+        let was_long = std::mem::replace(&mut self.esc_long_fired, false);
+        if was_held && !was_long {
+            self.esc_tap_pause_ticks = ESC_TAP_PAUSE_TICKS;
+        }
+        if self.esc_tap_pause_ticks > 0 {
+            self.esc_tap_pause_ticks -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unified `Esc` / `Backspace` arbiter for UI cancel, 3D Pause tap (`394`), active TV/minigame
+    /// quit (`650`/`704`), `460 INPUT_QUIT` (`1000ms` native hold modifier `0xff7a7cb6`), and
+    /// `UNNAMED_B` contextual prompts, with strict context-transition release-required latching.
+    pub fn eval_esc_dispatch(&mut self, inp: EscDispatchInputs) -> EscDispatchOutput {
+        let mut out = EscDispatchOutput::default();
+        let b_down = inp.esc_down || inp.bksp_down;
+
+        if inp.blocking_ui || inp.cursor_ui {
+            self.esc_tap_pause_ticks = 0;
+            self.esc_held_start_ms = None;
+            self.esc_long_fired = false;
+            self.esc_b_start_ms = None;
+            self.esc_b_locked_ctx = None;
+            self.esc_460_pulse_ticks = 0;
+            if inp.esc_down {
+                self.esc_require_release = true;
+            }
+            if b_down {
+                self.esc_b_require_release = true;
+                out.emit_ui_cancel = true;
+            } else {
+                self.esc_require_release = false;
+                self.esc_b_require_release = false;
+            }
+            return out;
+        }
+
+        // 1. Evaluate 3D B / Quit / Minigame-Quit hold with context-transition latch
+        if !b_down {
+            self.esc_b_require_release = false;
+            self.esc_b_start_ms = None;
+            self.esc_b_started_by_esc = false;
+            self.esc_b_locked_ctx = None;
+            self.esc_460_pulse_ticks = 0;
+        } else if self.esc_b_require_release {
+            if self.esc_460_pulse_ticks > 0 {
+                self.esc_460_pulse_ticks -= 1;
+                out.emit_quit_460 = true;
+            }
+        } else {
+            let start_ms = *self.esc_b_start_ms.get_or_insert_with(|| {
+                self.esc_b_started_by_esc = inp.esc_down && !inp.bksp_down;
+                self.esc_b_locked_ctx = Some(inp.ctx);
+                inp.now_ms
+            });
+            let start_sig = self.esc_b_locked_ctx.unwrap_or(inp.ctx);
+            if inp.ctx != start_sig {
+                // Active context / enabled prompt set transitioned mid-hold (e.g. TV turned off
+                // and couch/bed Rest prompt appeared): latch until physically released!
+                self.esc_b_require_release = true;
+                self.esc_require_release = true;
+                self.esc_long_fired = true;
+                self.esc_tap_pause_ticks = 0;
+            } else {
+                let elapsed = inp.now_ms.wrapping_sub(start_ms);
+                // When pressed via `Esc` in free-roam 3D, delay generic B-action onset by 120ms so
+                // a quick `< 120ms` Pause Menu tap never emits stray 3D B pulses. Dedicated fixed-cam
+                // scenes (TV/inspect), dedicated minigames (`650` without `460`), and `Backspace`
+                // respond immediately at `t = 0ms`.
+                let b_active = !self.esc_b_started_by_esc
+                    || start_sig.cam_fixed
+                    || (start_sig.en_650 && !start_sig.en_460)
+                    || elapsed >= ESC_B_HOLD_START_MS;
+
+                if b_active {
+                    // Pure `Backspace` (never opens Pause `394`) also drives `426`/`397`/`387`
+                    // whenever any non-pause in-game menu/submenu enables `426` or `397`.
+                    if !self.esc_b_started_by_esc && start_sig.en_ui_cancel {
+                        out.emit_ui_cancel = true;
+                    }
+                    if start_sig.en_650 {
+                        out.emit_minigame_quit_650 = true;
+                        if start_sig.en_704 {
+                            out.emit_script_b_704 = true;
+                        }
+                        if !start_sig.cam_fixed {
+                            out.emit_unnamed_b_mask = start_sig.en_unnamed_b_mask;
+                        }
+                    } else if start_sig.en_704 {
+                        out.emit_script_b_704 = true;
+                        if !start_sig.cam_fixed {
+                            out.emit_unnamed_b_mask = start_sig.en_unnamed_b_mask;
+                        }
+                    } else if start_sig.en_unnamed_b_mask != 0 {
+                        out.emit_unnamed_b_mask = start_sig.en_unnamed_b_mask;
+                    }
+
+                    // Honor `460 INPUT_QUIT`'s native `1000ms` hold modifier (`0xff7a7cb6`) so it
+                    // never fires prematurely on frame 1 ahead of shorter Hold-B prompts, and latch
+                    // release-required once pulsed so it never chains into a second action.
+                    if start_sig.en_460 && elapsed >= QUIT_460_HOLD_MS {
+                        out.emit_quit_460 = true;
+                        self.esc_460_pulse_ticks = 1;
+                        self.esc_b_require_release = true;
+                        self.esc_require_release = true;
+                        self.esc_long_fired = true;
+                        self.esc_tap_pause_ticks = 0;
+                    }
+                }
+            }
+        }
+
+        // 2. Evaluate short-tap `Esc` -> `394 INPUT_FRONTEND_PAUSE` (never fires after hold or latch)
+        if inp.pause_uses_esc {
+            if self.esc_require_release {
+                if !inp.esc_down {
+                    self.esc_require_release = false;
+                }
+                self.esc_held_start_ms = None;
+                self.esc_long_fired = false;
+            } else if inp.esc_down {
+                self.esc_tap_pause_ticks = 0;
+                let start = *self.esc_held_start_ms.get_or_insert(inp.now_ms);
+                if inp.now_ms.wrapping_sub(start) >= ESC_HOLD_THRESHOLD_MS {
+                    self.esc_long_fired = true;
+                }
+            } else {
+                let was_held = self.esc_held_start_ms.take().is_some();
+                let was_long = std::mem::replace(&mut self.esc_long_fired, false);
+                if was_held && !was_long {
+                    self.esc_tap_pause_ticks = ESC_TAP_PAUSE_TICKS;
+                }
+                if self.esc_tap_pause_ticks > 0 {
+                    self.esc_tap_pause_ticks -= 1;
+                    out.emit_pause_394 = true;
+                }
+            }
+        }
+
+        out
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn eval_g_priority(
+        &mut self,
+        g_down: bool,
+        now_ms: u32,
+        wheel_784_en: bool,
+        ctx_102_en: bool,
+        ctx_832_en: bool,
+        detonate_91_en: bool,
+        drop_106_en: bool,
+        quick_throw_109_en: bool,
+    ) -> GDispatch {
+        if wheel_784_en {
+            if !g_down {
+                self.g_held_start_ms = None;
+                self.g_long_fired = false;
+            }
+            return if g_down {
+                GDispatch::WheelDrop784
+            } else {
+                GDispatch::None
+            };
+        }
+        if ctx_102_en || ctx_832_en {
+            if !g_down {
+                self.g_held_start_ms = None;
+                self.g_long_fired = false;
+            }
+            return if g_down {
+                GDispatch::ContextSecondary(ctx_102_en, ctx_832_en)
+            } else {
+                GDispatch::None
+            };
+        }
+        if detonate_91_en {
+            if !g_down {
+                self.g_held_start_ms = None;
+                self.g_long_fired = false;
+            }
+            return if g_down {
+                GDispatch::Detonate91
+            } else {
+                GDispatch::None
+            };
+        }
+        if drop_106_en && quick_throw_109_en {
+            if g_down {
+                let start = *self.g_held_start_ms.get_or_insert(now_ms);
+                if now_ms.wrapping_sub(start) >= G_HOLD_THRESHOLD_MS {
+                    self.g_long_fired = true;
+                    return GDispatch::DropWeapon106;
+                }
+                return GDispatch::None;
+            }
+            let was_held = self.g_held_start_ms.take().is_some();
+            let was_long = std::mem::replace(&mut self.g_long_fired, false);
+            return if was_held && !was_long {
+                GDispatch::QuickThrow109
+            } else {
+                GDispatch::None
+            };
+        }
+        self.g_held_start_ms = None;
+        self.g_long_fired = false;
+        if drop_106_en && g_down {
+            GDispatch::DropWeapon106
+        } else if quick_throw_109_en && g_down {
+            GDispatch::QuickThrow109
+        } else {
+            GDispatch::None
+        }
+    }
+}
+
+static SHARED_KEY_LOGIC: OnceLock<Mutex<SharedKeyLogic>> = OnceLock::new();
+fn shared_key_logic() -> &'static Mutex<SharedKeyLogic> {
+    SHARED_KEY_LOGIC.get_or_init(|| Mutex::new(SharedKeyLogic::default()))
+}
+
+static VEH_RAMP: OnceLock<Mutex<(VehicleKeyboardRamp, i64)>> = OnceLock::new();
+fn veh_ramp() -> &'static Mutex<(VehicleKeyboardRamp, i64)> {
+    VEH_RAMP.get_or_init(|| Mutex::new((VehicleKeyboardRamp::default(), 0)))
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WheelRadialSelector {
+    pub active: bool,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl WheelRadialSelector {
+    pub const MOUSE_COUNTS_PER_UNIT: f32 = 80.0;
+    pub const DEADZONE: f32 = 0.05;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        wheel_open: bool,
+        dx: i64,
+        dy: i64,
+        arrow_left: bool,
+        arrow_right: bool,
+        arrow_up: bool,
+        arrow_down: bool,
+    ) -> Option<(f32, f32, &'static str)> {
+        if !wheel_open {
+            self.active = false;
+            self.x = 0.0;
+            self.y = 0.0;
+            return None;
+        }
+        if !self.active {
+            self.active = true;
+            self.x = 0.0;
+            self.y = 0.0;
+        }
+        let ax = (i32::from(arrow_right) - i32::from(arrow_left)) as f32;
+        let ay = (i32::from(arrow_down) - i32::from(arrow_up)) as f32;
+        let mut src = "mouse";
+        if ax != 0.0 || ay != 0.0 {
+            let len = (ax * ax + ay * ay).sqrt();
+            self.x = ax / len;
+            self.y = ay / len;
+            src = "keyboard";
+        } else if dx != 0 || dy != 0 {
+            self.x += (dx as f32) / Self::MOUSE_COUNTS_PER_UNIT;
+            self.y += (dy as f32) / Self::MOUSE_COUNTS_PER_UNIT;
+            let len = (self.x * self.x + self.y * self.y).sqrt();
+            if len > 1.0 {
+                self.x /= len;
+                self.y /= len;
+            }
+        }
+        let mag2 = self.x * self.x + self.y * self.y;
+        if mag2 >= Self::DEADZONE * Self::DEADZONE {
+            Some((self.x, self.y, src))
+        } else {
+            None
+        }
+    }
+}
+
+static WHEEL_RADIAL: OnceLock<Mutex<WheelRadialSelector>> = OnceLock::new();
+fn wheel_radial() -> &'static Mutex<WheelRadialSelector> {
+    WHEEL_RADIAL.get_or_init(|| Mutex::new(WheelRadialSelector::default()))
+}
+
+// ============================================================================
+// Unified Lockpick & Car Hotwire Hold-to-Rise / Release-to-Fall Gauge
+// ============================================================================
+
+/// Single unified PC KBM progress gauge for BOTH single-stick Lockpick (`mode 0/1`) and dual-stick
+/// Car Hotwire / Lockpick (`mode 2`) — ZERO special sub-states, ZERO mouse-drag stick emulation:
+/// - Hold confirm (`LMB` / `Space` / `Enter`) -> `u` rises smoothly (`0.0 -> 1.0`).
+/// - Release -> `u` falls smoothly (`1.0 -> 0.0`).
+/// - Player oscillates hold/release (`按-放-按-放`) to converge on the stage's native sweet spot
+///   while RAGE's own unmodified `0x036f2920` & HUD `0x02272390` compute real closeness/progress.
+/// - Xbox controller raw single/dual-stick input remains 100% untouched whenever pad sticks deflect.
+pub const LOCKPICK_RISE_PER_SEC: f32 = 0.50;
+pub const LOCKPICK_FALL_PER_SEC: f32 = 0.38;
+const LOCKPICK_TARGET_U_MIN: f32 = 0.22;
+const LOCKPICK_TARGET_U_MAX: f32 = 0.86;
+
+#[derive(Clone, Debug)]
+pub struct LockpickHoldGauge {
+    pub u: f32,
+    pub last_instance: usize,
+    pub last_stage: u32,
+    pub last_qpc: i64,
+    pub diag_samples: u32,
+}
+
+impl Default for LockpickHoldGauge {
+    fn default() -> Self {
+        Self {
+            u: 0.0,
+            last_instance: 0,
+            last_stage: u32::MAX,
+            last_qpc: 0,
+            diag_samples: 0,
+        }
+    }
+}
+
+#[inline]
+pub fn wrap_2pi(rad: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let r = rad % tau;
+    if r < 0.0 { r + tau } else { r }
+}
+
+/// Computes `(arc_start, arc_span)` in radians (`(0, TAU]` when full circle).
+#[inline]
+pub fn lockpick_arc_span(arc_start: f32, arc_end: f32) -> (f32, f32) {
+    let a0 = wrap_2pi(arc_start);
+    let a1 = wrap_2pi(arc_end);
+    let d = wrap_2pi(a1 - a0);
+    if d < 0.05 || (std::f32::consts::TAU - d) < 0.05 {
+        (a0, std::f32::consts::TAU)
+    } else {
+        (a0, d)
+    }
+}
+
+/// Monotone piecewise-linear mapping from normalized gauge `u in [0, 1]` onto `[a0, a0 + span]`
+/// that hits `target` cleanly at `u == u_target` while staying strictly inside the valid arc.
+#[inline]
+pub fn map_gauge_to_arc(u: f32, u_target: f32, a0: f32, span: f32, target: f32) -> f32 {
+    let uc = u.clamp(0.0, 1.0);
+    let ut = u_target.clamp(0.05, 0.95);
+    let t_rel = wrap_2pi(target - a0).min(span);
+    let rel = if uc <= ut {
+        (uc / ut) * t_rel
+    } else {
+        t_rel + ((uc - ut) / (1.0 - ut)) * (span - t_rel)
+    };
+    wrap_2pi(a0 + rel)
+}
+
+/// Exact inverse of RAGE `0x036f1e10` / `0x036f382f`: `atan2(-x, y) == angle`.
+#[inline]
+pub fn lockpick_stick_xy(angle: f32, mag: f32) -> (f32, f32) {
+    (-mag * angle.sin(), mag * angle.cos())
+}
+
+impl LockpickHoldGauge {
+    pub fn reset(&mut self) {
+        self.u = 0.0;
+        self.last_stage = u32::MAX;
+        self.last_qpc = 0;
+    }
+
+    pub fn sync_instance_and_stage(&mut self, instance: usize, stage: u32, dt_sec: f32) {
+        if instance != self.last_instance || stage != self.last_stage || dt_sec > 0.5 {
+            self.u = 0.0;
+            self.last_instance = instance;
+            self.last_stage = stage;
+        }
+    }
+
+    pub fn step(&mut self, hold_down: bool, dt_sec: f32) -> f32 {
+        let dt = dt_sec.clamp(0.0, 0.05);
+        if hold_down {
+            self.u = (self.u + LOCKPICK_RISE_PER_SEC * dt).min(1.0);
+        } else {
+            self.u = (self.u - LOCKPICK_FALL_PER_SEC * dt).max(0.0);
+        }
+        self.u
+    }
+
+    /// Evaluates single-stick lockpick / hotwire. Returns `Some((angle1, mag1, u_target))` when
+    /// active (`u > 0.005` or `hold_down`), or `None` when resting idle at `u == 0.0`.
+    pub fn eval_single_stick(
+        &mut self,
+        hold_down: bool,
+        dt_sec: f32,
+        instance: usize,
+        stage: u32,
+        arc_start: f32,
+        arc_end: f32,
+        target1: f32,
+    ) -> Option<(f32, f32, f32)> {
+        self.sync_instance_and_stage(instance, stage, dt_sec);
+        let u = self.step(hold_down, dt_sec);
+        if !hold_down && u <= 0.005 {
+            return None;
+        }
+        let (mut a0, span) = lockpick_arc_span(arc_start, arc_end);
+        let raw_t = (wrap_2pi(target1 - a0) / span).clamp(0.0, 1.0);
+        let u_target = raw_t.clamp(LOCKPICK_TARGET_U_MIN, LOCKPICK_TARGET_U_MAX);
+        if span >= std::f32::consts::TAU - 0.1 {
+            // Full 360-degree circle: orient sweep start so `u = u_target` hits `target1` smoothly.
+            a0 = wrap_2pi(target1 - u_target * span);
+            let angle1 = wrap_2pi(a0 + u * span);
+            Some((angle1, 1.0, u_target))
+        } else {
+            let angle1 = map_gauge_to_arc(u, u_target, a0, span, target1);
+            Some((angle1, 1.0, u_target))
+        }
+    }
+
+    /// Evaluates dual-stick car hotwire / lockpick with ONE unified gauge `u`. Returns
+    /// `Some((angle1, angle2, mag, u_target))` when active, or `None` when resting idle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_dual_stick(
+        &mut self,
+        hold_down: bool,
+        dt_sec: f32,
+        instance: usize,
+        stage: u32,
+        arc1_start: f32,
+        arc1_end: f32,
+        target1: f32,
+        arc2_start: f32,
+        arc2_end: f32,
+        target2: f32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        self.sync_instance_and_stage(instance, stage, dt_sec);
+        let u = self.step(hold_down, dt_sec);
+        if !hold_down && u <= 0.005 {
+            return None;
+        }
+        let (a0_1, span1) = lockpick_arc_span(arc1_start, arc1_end);
+        let (a0_2, span2) = lockpick_arc_span(arc2_start, arc2_end);
+        let t1 = (wrap_2pi(target1 - a0_1) / span1).clamp(0.0, 1.0);
+        let t2 = (wrap_2pi(target2 - a0_2) / span2).clamp(0.0, 1.0);
+        let u_target = (0.5 * (t1 + t2)).clamp(LOCKPICK_TARGET_U_MIN, LOCKPICK_TARGET_U_MAX);
+        let angle1 = if span1 >= std::f32::consts::TAU - 0.1 {
+            wrap_2pi(wrap_2pi(target1 - u_target * span1) + u * span1)
+        } else {
+            map_gauge_to_arc(u, u_target, a0_1, span1, target1)
+        };
+        let angle2 = if span2 >= std::f32::consts::TAU - 0.1 {
+            wrap_2pi(wrap_2pi(target2 - u_target * span2) + u * span2)
+        } else {
+            map_gauge_to_arc(u, u_target, a0_2, span2, target2)
+        };
+        Some((angle1, angle2, 1.0, u_target))
+    }
+}
+
+static LOCKPICK_GAUGE: OnceLock<Mutex<LockpickHoldGauge>> = OnceLock::new();
+fn lockpick_gauge() -> &'static Mutex<LockpickHoldGauge> {
+    LOCKPICK_GAUGE.get_or_init(|| Mutex::new(LockpickHoldGauge::default()))
+}
+
+fn reset_state_machines_on_focus_lost() {
+    shared_key_logic().lock().reset_on_focus_lost();
+    let mut wr = wheel_radial().lock();
+    wr.active = false;
+    wr.x = 0.0;
+    wr.y = 0.0;
+    drop(wr);
+    WHEEL_WAS_ACTIVE.store(false, Ordering::Release);
+    veh_ramp().lock().0.reset();
+    lockpick_gauge().lock().reset();
+    cam_frame_mouse().lock().reset();
+    KBM_WROTE_LOOK_MASK.store(0, Ordering::Release);
+    KBM_LOOK_NORM_XY_BITS.store(0, Ordering::Release);
+}
+
+#[inline]
+pub fn eval_input_cond(cond: InputCond, snap: &ActionInputSnapshot) -> bool {
+    let keys = &snap.keys;
+    let shift = keys[KEY_LSHIFT as usize] || keys[KEY_RSHIFT as usize];
+    let alt = keys[KEY_LALT as usize] || keys[KEY_RALT as usize];
+    match cond {
+        InputCond::None => false,
+        InputCond::Key(k) => (k as usize) < KEY_TABLE_LEN && keys[k as usize],
+        InputCond::KeyNoAlt(k) => !alt && (k as usize) < KEY_TABLE_LEN && keys[k as usize],
+        InputCond::KeyNoShift(k) => !shift && (k as usize) < KEY_TABLE_LEN && keys[k as usize],
+        InputCond::ShiftPlus(k) => shift && (k as usize) < KEY_TABLE_LEN && keys[k as usize],
+        InputCond::MouseBtn(bit) => (snap.mouse_btns & bit) != 0,
+        InputCond::WheelUp => snap.wheel_up,
+        InputCond::WheelDown => snap.wheel_down,
+    }
+}
+
+#[inline]
+fn cond_source_tag(c: InputCond) -> &'static str {
+    match c {
+        InputCond::MouseBtn(_) | InputCond::WheelUp | InputCond::WheelDown => "mouse",
+        _ => "keyboard",
+    }
+}
+
+#[inline]
+pub fn eval_live_digital(b: &LiveDigitalBinding, snap: &ActionInputSnapshot, ctx: &EvalCtx) -> (f32, &'static str) {
+    if !ctx.allows(b.gate) {
+        return (0.0, "keyboard");
+    }
+    if eval_input_cond(b.primary, snap) {
+        (1.0, cond_source_tag(b.primary))
+    } else if eval_input_cond(b.secondary, snap) {
+        (1.0, cond_source_tag(b.secondary))
+    } else {
+        (0.0, "keyboard")
+    }
+}
+
+#[inline]
+pub fn eval_live_axis(b: &LiveAxisBinding, snap: &ActionInputSnapshot, ctx: &EvalCtx) -> (f32, &'static str) {
+    if !ctx.allows(b.gate) {
+        return (0.0, "keyboard");
+    }
+    let neg_p = eval_input_cond(b.neg_primary, snap);
+    let neg_s = eval_input_cond(b.neg_secondary, snap);
+    let pos_p = eval_input_cond(b.pos_primary, snap);
+    let pos_s = eval_input_cond(b.pos_secondary, snap);
+    let neg = neg_p || neg_s;
+    let pos = pos_p || pos_s;
+    let kb_val = (i32::from(pos) - i32::from(neg)) as f32;
+    let kb_src = if pos_p {
+        cond_source_tag(b.pos_primary)
+    } else if neg_p {
+        cond_source_tag(b.neg_primary)
+    } else {
+        "keyboard"
+    };
+
+    let mouse_val = if b.mouse_axis != MouseAxisMode::None && ctx.mouse_analog_ok {
+        match b.mouse_axis {
+            MouseAxisMode::None => 0.0,
+            MouseAxisMode::X => mouse_delta_to_analog_axis(
+                snap.mouse_dx,
+                snap.dt_sec,
+                snap.mouse_axis_sens,
+                snap.mouse_axis_default_sens,
+                false,
+            ),
+            MouseAxisMode::Y => mouse_delta_to_analog_axis(
+                snap.mouse_dy,
+                snap.dt_sec,
+                snap.mouse_axis_sens,
+                snap.mouse_axis_default_sens,
+                false,
+            ),
+            MouseAxisMode::YCamera => mouse_delta_to_analog_axis(
+                snap.mouse_dy,
+                snap.dt_sec,
+                snap.mouse_axis_sens,
+                snap.mouse_axis_default_sens,
+                snap.invert_y,
+            ),
+        }
+    } else {
+        0.0
+    };
+
+    if mouse_val.abs() > kb_val.abs() {
+        (mouse_val, "mouse")
+    } else {
+        (kb_val, kb_src)
+    }
+}
+
+/// Pure linear mouse look formula: ZERO `dt`, ZERO deadzone, ZERO acceleration.
+#[inline]
+pub fn compute_mouse_look_rad(
+    sum_dx: i64,
+    sum_dy: i64,
+    sens_deg_per_count: f32,
+    invert_y: bool,
+) -> (f32, f32) {
+    let dyaw_deg = -(sum_dx as f32) * sens_deg_per_count;
+    let dpitch_deg = if invert_y {
+        (sum_dy as f32) * sens_deg_per_count
+    } else {
+        -(sum_dy as f32) * sens_deg_per_count
+    };
+    (dyaw_deg.to_radians(), dpitch_deg.to_radians())
+}
+
+// ============================================================================
+// Default-OFF Diagnostics (`GTA6_KBM_DIAG=1`)
+// ============================================================================
+
+static KBM_DIAG_FLAG: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+pub(crate) fn kbm_diag_enabled() -> bool {
+    match KBM_DIAG_FLAG.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_kbm_diag_flag(),
+    }
+}
+
+#[cold]
+fn init_kbm_diag_flag() -> bool {
+    let on = std::env::var("GTA6_KBM_DIAG")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+    KBM_DIAG_FLAG.store(if on { 2 } else { 1 }, Ordering::Release);
+    on
+}
+
+static KBM_DIAG_VERBOSE_FLAG: AtomicU8 = AtomicU8::new(0);
+
+/// Default-OFF verbose KBM probe (`GTA6_KBM_DIAG_VERBOSE=1`): dumps full enabled ActionNode diffs,
+/// `ContextGate` blocks on active keys, camera-look block reasons, and deduplicated prompt icon resolves.
+#[inline]
+pub(crate) fn kbm_diag_verbose_enabled() -> bool {
+    let f = KBM_DIAG_VERBOSE_FLAG.load(Ordering::Relaxed);
+    if f != 0 {
+        return f == 2;
+    }
+    let on = std::env::var("GTA6_KBM_DIAG_VERBOSE")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+    KBM_DIAG_VERBOSE_FLAG.store(if on { 2 } else { 1 }, Ordering::Release);
+    on
+}
+
+struct KbmDiagVerboseState {
+    t0: Instant,
+    last_enabled_mask: [u64; 14],
+    has_dumped_full: bool,
+    last_scan_ms: u64,
+    last_full_ms: u64,
+    prev_watch_keys: u32,
+    last_gate_block_ms: BTreeMap<u32, u64>,
+    last_cam_block_ms: u64,
+    last_eval_discard_ms: u64,
+}
+
+impl KbmDiagVerboseState {
+    fn new() -> Self {
+        Self {
+            t0: Instant::now(),
+            last_enabled_mask: [0u64; 14],
+            has_dumped_full: false,
+            last_scan_ms: 0,
+            last_full_ms: 0,
+            prev_watch_keys: 0,
+            last_gate_block_ms: BTreeMap::new(),
+            last_cam_block_ms: 0,
+            last_eval_discard_ms: 0,
+        }
+    }
+}
+
+static KBM_DIAG_V: OnceLock<Mutex<KbmDiagVerboseState>> = OnceLock::new();
+fn kbm_diag_v() -> &'static Mutex<KbmDiagVerboseState> {
+    KBM_DIAG_V.get_or_init(|| Mutex::new(KbmDiagVerboseState::new()))
+}
+
+#[cold]
+unsafe fn diag_v_scan_enabled_actions(base: usize, ped_present: bool, force: bool) {
+    let now_ms = kbm_diag_v().lock().t0.elapsed().as_millis() as u64;
+    {
+        let v = kbm_diag_v().lock();
+        if !force && v.has_dumped_full && now_ms < v.last_scan_ms.saturating_add(150) {
+            return;
+        }
+    }
+    let mut cur = [0u64; 14];
+    let mut total = 0usize;
+    for aid in 0..858u32 {
+        if unsafe { is_action_enabled(base, aid) } {
+            cur[(aid / 64) as usize] |= 1u64 << (aid % 64);
+            total += 1;
+        }
+    }
+    let mut v = kbm_diag_v().lock();
+    v.last_scan_ms = now_ms;
+    let do_full = (!v.has_dumped_full && ped_present)
+        || (ped_present && now_ms >= v.last_full_ms.saturating_add(4000))
+        || force;
+    if do_full {
+        v.has_dumped_full = true;
+        v.last_full_ms = now_ms;
+        v.last_enabled_mask = cur;
+        drop(v);
+        let mut all = Vec::with_capacity(total);
+        for aid in 0..858u32 {
+            if (cur[(aid / 64) as usize] & (1u64 << (aid % 64))) != 0 {
+                all.push(aid.to_string());
+            }
+        }
+        pc_log!("[KBM_DIAG_V] enabled_all(n={total})=[{}]", all.join(","));
+    } else if cur != v.last_enabled_mask {
+        let prev = v.last_enabled_mask;
+        v.last_enabled_mask = cur;
+        drop(v);
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        for aid in 0..858u32 {
+            let b = 1u64 << (aid % 64);
+            let w = (aid / 64) as usize;
+            let now_on = (cur[w] & b) != 0;
+            let was_on = (prev[w] & b) != 0;
+            if now_on && !was_on {
+                added.push(aid.to_string());
+            } else if !now_on && was_on {
+                removed.push(aid.to_string());
+            }
+        }
+        pc_log!(
+            "[KBM_DIAG_V] enabled_diff(n={total}) +[{}] -[{}]",
+            added.join(","),
+            removed.join(",")
+        );
+    }
+}
+
+#[inline]
+pub(crate) fn qpc_freq_hz() -> f64 {
+    static FREQ: OnceLock<f64> = OnceLock::new();
+    *FREQ.get_or_init(|| {
+        let mut f = 1i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut f);
+        }
+        (f as f64).max(1.0)
+    })
+}
+
+#[derive(Clone, Debug)]
+struct ActionStat {
+    name: &'static str,
+    writes: u64,
+    peak_abs: f32,
+    source: &'static str,
+}
+
+struct KbmDiagState {
+    t0: Instant,
+    action_eval_ticks: u64,
+    cam_look_ticks: u64,
+    walk_look_ticks: u64,
+    aim_look_ticks: u64,
+    drive_look_ticks: u64,
+    aim_fire_ray_samples: u32,
+    veh_ramp_samples: u32,
+    map_cursor_writes: u64,
+    map_drag_pans: u64,
+    kb_action_writes: u64,
+    input_event_dispatches: u64,
+    per_action_events: BTreeMap<u32, u64>,
+    pad_action_wins: u64,
+    blocked_inactive_ctx: u64,
+    blocked_disabled: u64,
+    first_action_writes: Vec<(u32, &'static str, f32, &'static str)>,
+    seen_action_ids: Vec<u32>,
+    per_action: BTreeMap<u32, ActionStat>,
+    latency_samples: u64,
+    latency_min_ms: f64,
+    latency_max_ms: f64,
+    latency_sum_ms: f64,
+    last_latency_edge_qpc: i64,
+    mouse_applied_ticks: u64,
+    mouse_sum_dx: i64,
+    mouse_sum_dy: i64,
+    mouse_sum_dyaw_deg: f64,
+    mouse_sum_dpitch_deg: f64,
+    mouse_discard_count: u64,
+    mouse_discard_dx: i64,
+    mouse_discard_dy: i64,
+    last_cam_scale_xy: (f32, f32),
+    last_ui_mask: u32,
+    logged_3d_active_ctx: bool,
+    cap_enter_cnt: u64,
+    cap_exit_cnt: u64,
+    cap_cur: bool,
+    cap_last_reason: &'static str,
+    flushed: bool,
+}
+
+impl KbmDiagState {
+    fn new() -> Self {
+        Self {
+            t0: Instant::now(),
+            action_eval_ticks: 0,
+            cam_look_ticks: 0,
+            walk_look_ticks: 0,
+            aim_look_ticks: 0,
+            drive_look_ticks: 0,
+            aim_fire_ray_samples: 0,
+            veh_ramp_samples: 0,
+            map_cursor_writes: 0,
+            map_drag_pans: 0,
+            kb_action_writes: 0,
+            input_event_dispatches: 0,
+            per_action_events: BTreeMap::new(),
+            pad_action_wins: 0,
+            blocked_inactive_ctx: 0,
+            blocked_disabled: 0,
+            first_action_writes: Vec::new(),
+            seen_action_ids: Vec::new(),
+            per_action: BTreeMap::new(),
+            latency_samples: 0,
+            latency_min_ms: f64::INFINITY,
+            latency_max_ms: 0.0,
+            latency_sum_ms: 0.0,
+            last_latency_edge_qpc: 0,
+            mouse_applied_ticks: 0,
+            mouse_sum_dx: 0,
+            mouse_sum_dy: 0,
+            mouse_sum_dyaw_deg: 0.0,
+            mouse_sum_dpitch_deg: 0.0,
+            mouse_discard_count: 0,
+            mouse_discard_dx: 0,
+            mouse_discard_dy: 0,
+            last_cam_scale_xy: (0.0, 0.0),
+            last_ui_mask: u32::MAX,
+            logged_3d_active_ctx: false,
+            cap_enter_cnt: 0,
+            cap_exit_cnt: 0,
+            cap_cur: false,
+            cap_last_reason: "init",
+            flushed: false,
+        }
+    }
+
+    fn note_action_write(
+        &mut self,
+        id: u32,
+        name: &'static str,
+        val: f32,
+        source: &'static str,
+        edge_qpc: i64,
+    ) {
+        let entry = self.per_action.entry(id).or_insert(ActionStat {
+            name,
+            writes: 0,
+            peak_abs: 0.0,
+            source,
+        });
+        entry.writes += 1;
+        let av = val.abs();
+        if av > entry.peak_abs {
+            entry.peak_abs = av;
+        }
+        if edge_qpc > 0 && edge_qpc != self.last_latency_edge_qpc {
+            let now_qpc = query_qpc();
+            if now_qpc >= edge_qpc {
+                let lat_ms = ((now_qpc - edge_qpc) as f64 * 1000.0) / qpc_freq_hz();
+                if lat_ms >= 0.0 && lat_ms < 5000.0 {
+                    self.last_latency_edge_qpc = edge_qpc;
+                    self.latency_samples += 1;
+                    self.latency_sum_ms += lat_ms;
+                    if lat_ms < self.latency_min_ms {
+                        self.latency_min_ms = lat_ms;
+                    }
+                    if lat_ms > self.latency_max_ms {
+                        self.latency_max_ms = lat_ms;
+                    }
+                }
+            }
+        }
+        self.note_first_action(id, name, val, source);
+    }
+
+    fn note_first_action(&mut self, id: u32, name: &'static str, val: f32, source: &'static str) {
+        if !self.seen_action_ids.contains(&id) {
+            self.seen_action_ids.push(id);
+            if self.first_action_writes.len() < 128 {
+                self.first_action_writes.push((id, name, val, source));
+            }
+            pc_log!(
+                "[KBM_DIAG] first_action id={id} name={name} val={val:.3} source={source}"
+            );
+        }
+    }
+}
+
+static KBM_DIAG: OnceLock<Mutex<KbmDiagState>> = OnceLock::new();
+fn kbm_diag() -> &'static Mutex<KbmDiagState> {
+    KBM_DIAG.get_or_init(|| Mutex::new(KbmDiagState::new()))
+}
+
+pub(crate) fn flush_diag_on_exit(reason_code: u32) {
+    if !kbm_diag_enabled() {
+        return;
+    }
+    let mut d = kbm_diag().lock();
+    if d.flushed {
+        return;
+    }
+    d.flushed = true;
+    let col = collector().lock();
+    let elapsed_s = d.t0.elapsed().as_secs_f64().max(0.001);
+    let total_raw = col.raw_kb_events + col.raw_mouse_events;
+    let raw_hz = (total_raw as f64) / elapsed_s;
+    let key_seq: Vec<String> = col
+        .recent_key_seq
+        .iter()
+        .take(36)
+        .map(|k| format!("{k:#x}"))
+        .collect();
+    let first_acts: Vec<String> = d
+        .first_action_writes
+        .iter()
+        .map(|(id, name, val, src)| format!("{id}:{name}={val:.2}({src})"))
+        .collect();
+    let per_act_str: Vec<String> = d
+        .per_action
+        .iter()
+        .map(|(id, st)| format!("{id}:{}:{}({:.2},{})", st.name, st.writes, st.peak_abs, st.source))
+        .collect();
+    let cnt = |ids: &[u32]| -> u64 {
+        ids.iter()
+            .filter_map(|id| d.per_action.get(id).map(|s| s.writes))
+            .sum()
+    };
+    let (lat_min, lat_avg, lat_max) = if d.latency_samples > 0 {
+        (
+            d.latency_min_ms,
+            d.latency_sum_ms / (d.latency_samples as f64),
+            d.latency_max_ms,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let (pc_ic, xb_ic, pc_sym, dev_sw, last_dev, pmode) = icon_diag_counts();
+    let per_ev_str: Vec<String> = d
+        .per_action_events
+        .iter()
+        .map(|(id, c)| format!("{id}:{c}"))
+        .collect();
+    pc_log!(
+        "[KBM_DIAG_SUMMARY] reason={reason_code} reg={} hwnd={:#x} raw_kb={} raw_mouse={} raw_buf_drain={} raw_hz={:.1} eval_ticks={} cam_ticks={} look=(w:{},a:{},d:{}) kb_writes={} ev_disp={} pad_wins={} blocked_ctx={} blocked_dis={} mouse_applied_ticks={} sum_dx={} sum_dy={} sum_dyaw_deg={:.2} sum_dpitch_deg={:.2} discard_cnt={} discard_d=({},{}) focus_loss={}({}) unplug={}({}) cap=(in:{},out:{},cur:{},last:{}) key_to_act_ms=(n:{},min:{:.2},avg:{:.2},max:{:.2}) cam_scale=({:.2},{:.2}) map=(cur:{},pan:{}) icons=(pc:{},xbox:{},sym:{},sw:{},dev:{:?},mode:{}) cats=(aim:{},atk:{},rld:{},wsw:{},whl:{},mel:{},veh:{},air:{},boat:{},skip:{},ent:{},pku:{},ctx:{},cov:{},dck:{},phn:{},map:{}) keys=[{}] first_actions=[{}]",
+        RAW_INPUT_REGISTERED.load(Ordering::Relaxed),
+        REGISTERED_HWND.load(Ordering::Relaxed),
+        col.raw_kb_events,
+        col.raw_mouse_events,
+        col.raw_buffer_drained,
+        raw_hz,
+        d.action_eval_ticks,
+        d.cam_look_ticks,
+        d.walk_look_ticks,
+        d.aim_look_ticks,
+        d.drive_look_ticks,
+        d.kb_action_writes,
+        d.input_event_dispatches,
+        d.pad_action_wins,
+        d.blocked_inactive_ctx,
+        d.blocked_disabled,
+        d.mouse_applied_ticks,
+        d.mouse_sum_dx,
+        d.mouse_sum_dy,
+        d.mouse_sum_dyaw_deg,
+        d.mouse_sum_dpitch_deg,
+        d.mouse_discard_count,
+        d.mouse_discard_dx,
+        d.mouse_discard_dy,
+        col.focus_loss_events,
+        col.focus_loss_keys_released,
+        col.device_unplug_events,
+        col.device_unplug_keys_released,
+        d.cap_enter_cnt,
+        d.cap_exit_cnt,
+        u8::from(d.cap_cur),
+        d.cap_last_reason,
+        d.latency_samples,
+        lat_min,
+        lat_avg,
+        lat_max,
+        d.last_cam_scale_xy.0,
+        d.last_cam_scale_xy.1,
+        d.map_cursor_writes,
+        d.map_drag_pans,
+        pc_ic,
+        xb_ic,
+        pc_sym,
+        dev_sw,
+        last_dev,
+        pmode.as_str(),
+        cnt(&[52, 87]),
+        cnt(&[51, 53]),
+        cnt(&[89]),
+        cnt(&[36, 37, 466, 467, 364, 365, 366, 367, 368, 369, 370, 371, 372]),
+        cnt(&[74, 25, 24, 13, 14, 773, 774, 775, 776, 777, 778, 779, 780, 781, 784, 789, 793, 794, 795, 796]),
+        cnt(&[
+            307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323,
+            324, 325,
+        ]),
+        cnt(&[154, 155, 165, 166, 167, 168, 170, 173, 174, 177, 191, 290, 293, 294, 295, 296, 297]),
+        cnt(&[178, 179, 180, 181, 182, 183, 218, 221, 224, 227, 230, 232, 337, 340]),
+        cnt(&[274, 277, 280, 281, 282, 243, 246, 249, 250]),
+        cnt(&[38, 39, 460, 650, 830, 831]),
+        cnt(&[50, 169]),
+        cnt(&[77]),
+        cnt(&[101, 102, 832, 147, 148, 149, 150, 151, 152, 153, 528, 529, 532, 533]),
+        cnt(&[86]),
+        cnt(&[71]),
+        cnt(&[56, 58, 375]),
+        cnt(&[362, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526, 422]),
+        key_seq.join(","),
+        first_acts.join(","),
+    );
+    if !per_act_str.is_empty() {
+        pc_log!("[KBM_DIAG_ACTIONS] {}", per_act_str.join(" "));
+    }
+    if !per_ev_str.is_empty() {
+        pc_log!("[KBM_DIAG_EVENTS] {}", per_ev_str.join(" "));
+    }
+}
+
+#[inline]
+fn exe_base() -> usize {
+    unsafe { GetModuleHandleW(std::ptr::null()) as usize }
+}
+
+#[inline]
+unsafe fn is_system_ui_showing(base: usize) -> bool {
+    let f: unsafe extern "C" fn() -> u8 =
+        unsafe { std::mem::transmute(base + RVA_IS_SYSTEM_UI_SHOWING) };
+    unsafe { f() != 0 }
+}
+
+#[inline]
+unsafe fn is_screen_faded_out(base: usize) -> bool {
+    let f: unsafe extern "C" fn() -> u8 =
+        unsafe { std::mem::transmute(base + RVA_IS_SCREEN_FADED_OUT) };
+    unsafe { f() != 0 }
+}
+
+#[inline]
+unsafe fn is_scripted_scene_active(base: usize) -> bool {
+    let get_id: unsafe extern "C" fn() -> u32 =
+        unsafe { std::mem::transmute(base + RVA_ACTIVE_SCENE_ID) };
+    let is_running: unsafe extern "C" fn(u32) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_ACTIVE_SCENE_IS_RUNNING) };
+    let id = unsafe { get_id() };
+    id != 0 && unsafe { is_running(id) != 0 }
+}
+
+/// RAGE's true Pause Menu / Settings UI predicate (verified in EXE `0x0073d340`, `0x027899b0`,
+/// `0x00a78400`, `0x02356330` and live RX 9070): queries `HASH_UI_PAUSE_MENU` (`0x01c46ad2`) and
+/// `HASH_UI_SETTINGS_MENU` (`0x72417e17`) in `RVA_UI_HUD_MGR` (`0x0999abd8`).
+/// Never returns `true` for screen fadeouts (`0x04f862f0`) or active scripted scenes/cutscenes
+/// (`0x04da3590`/`0x04da3560`).
+#[inline]
+unsafe fn is_pause_menu_open(base: usize) -> bool {
+    unsafe {
+        is_ui_component_open(base, RVA_UI_HUD_MGR, HASH_UI_PAUSE_MENU)
+            || is_ui_component_visible(base, RVA_UI_HUD_MGR, HASH_UI_PAUSE_MENU)
+            || is_ui_component_open(base, RVA_UI_HUD_MGR, HASH_UI_SETTINGS_MENU)
+            || is_ui_component_visible(base, RVA_UI_HUD_MGR, HASH_UI_SETTINGS_MENU)
+    }
+}
+
+#[inline]
+unsafe fn resolve_action_node(base: usize, action_id: u32) -> Option<(*mut u8, u32)> {
+    if action_id >= MAX_ACTION_ID {
+        return None;
+    }
+    let count = unsafe { *((base + RVA_ACTION_COUNT) as *const u32) };
+    let nodes_ptr = unsafe { *((base + RVA_ACTION_NODES_PTR) as *const *mut u8) };
+    if count == 0 || nodes_ptr.is_null() {
+        return None;
+    }
+    let handle_u32 =
+        unsafe { *((base + RVA_ACTION_HANDLES + (action_id as usize) * 4) as *const u32) };
+    let idx = (handle_u32 & 0xFFFF) as u16;
+    let handle_gen = ((handle_u32 >> 16) & 0xFF) as u8;
+    if idx == 0 || handle_gen == 0 || (idx as u32) >= count {
+        return None;
+    }
+    let mapper_gen = unsafe { *((base + RVA_ACTION_GEN_BYTE) as *const u8) };
+    let lookup: unsafe extern "C" fn(*mut u8, u8, u16, u8) -> *mut u8 =
+        unsafe { std::mem::transmute(base + RVA_ACTION_LOOKUP) };
+    let node = unsafe { lookup(nodes_ptr, mapper_gen, idx, handle_gen) };
+    if node.is_null() {
+        None
+    } else {
+        Some((node, handle_u32 & 0x00FF_FFFF))
+    }
+}
+
+#[inline]
+unsafe fn is_action_enabled(base: usize, action_id: u32) -> bool {
+    let Some((node, _)) = (unsafe { resolve_action_node(base, action_id) }) else {
+        return false;
+    };
+    let flags = unsafe { *node.add(0x158) };
+    if (flags & 2) == 0 {
+        return false;
+    }
+    let is_en: unsafe extern "C" fn(*const u8) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_ACTION_IS_ENABLED) };
+    unsafe { is_en(node.add(0xd0)) != 0 }
+}
+
+#[inline]
+unsafe fn is_ui_component_visible(base: usize, mgr_rva: usize, comp_hash: u32) -> bool {
+    let mgr = unsafe { *((base + mgr_rva) as *const *const u8) };
+    if mgr.is_null() {
+        return false;
+    }
+    let entries = unsafe { *(mgr.add(0x20) as *const *const u8) };
+    let count = unsafe { *(mgr.add(0x28) as *const u16) };
+    if entries.is_null() || count == 0 {
+        return false;
+    }
+    let check: unsafe extern "C" fn(*const u8, u16, u32) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_UI_COMP_IS_VISIBLE) };
+    unsafe { check(entries, count, comp_hash) != 0 }
+}
+
+#[inline]
+unsafe fn is_ui_component_open(base: usize, mgr_rva: usize, comp_hash: u32) -> bool {
+    let mgr = unsafe { *((base + mgr_rva) as *const *const u8) };
+    if mgr.is_null() {
+        return false;
+    }
+    let entries = unsafe { *(mgr.add(0x20) as *const *const u8) };
+    let count = unsafe { *(mgr.add(0x28) as *const u16) };
+    if entries.is_null() || count == 0 {
+        return false;
+    }
+    let check: unsafe extern "C" fn(*const u8, u16, u32) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_UI_COMP_IS_OPEN) };
+    unsafe { check(entries, count, comp_hash) != 0 }
+}
+
+#[inline]
+unsafe fn is_map_menu_active(base: usize) -> bool {
+    unsafe {
+        is_action_enabled(base, 517)
+            || is_action_enabled(base, 518)
+            || is_ui_component_visible(base, RVA_UI_HUD_MGR, HASH_UI_MAP)
+    }
+}
+
+#[inline]
+unsafe fn is_wheel_menu_active(base: usize) -> bool {
+    unsafe {
+        is_action_enabled(base, 775)
+            || is_action_enabled(base, 776)
+            || is_action_enabled(base, 777)
+            || is_ui_component_visible(base, RVA_UI_HUD_MGR, HASH_UI_HUD_QUICK_SELECT)
+    }
+}
+
+#[inline]
+unsafe fn is_cursor_ui_active(base: usize) -> bool {
+    unsafe {
+        is_pause_menu_open(base)
+            || is_map_menu_active(base)
+            || is_ui_component_visible(base, RVA_UI_HUD_MGR, HASH_UI_SHOP_MENU)
+    }
+}
+
+#[inline]
+unsafe fn get_ui_component_state(base: usize, mgr_rva: usize, comp_hash: u32) -> u32 {
+    let mgr = unsafe { *((base + mgr_rva) as *const *const u8) };
+    if mgr.is_null() {
+        return 0;
+    }
+    let entries = unsafe { *(mgr.add(0x20) as *const *const u8) };
+    let count = unsafe { *(mgr.add(0x28) as *const u16) };
+    if entries.is_null() || count == 0 {
+        return 0;
+    }
+    let mut out_state: u32 = 0;
+    let query: unsafe extern "C" fn(*const u8, u16, *mut u32, u32) =
+        unsafe { std::mem::transmute(base + RVA_UI_COMP_GET_STATE) };
+    unsafe { query(entries, count, &mut out_state, comp_hash) };
+    out_state
+}
+
+/// Pure phone-interactivity predicate mirroring RAGE `0x023bf947..0x023bf98d`:
+/// returns `true` iff `HASH_UI_CELLPHONE` is open AND not in passive idle/incoming-call state
+/// `HASH_CELLPHONE_IDLE_STATE` (`0x4aa67983`).
+#[inline]
+pub fn eval_phone_ui_active(comp_open: bool, comp_state: u32) -> bool {
+    comp_open && comp_state != HASH_CELLPHONE_IDLE_STATE
+}
+
+#[inline]
+unsafe fn is_phone_ui_active(base: usize) -> bool {
+    // Mirrors RAGE `0x023bf947..0x023bf98d` byte-for-byte:
+    // - `375 INPUT_CELLPHONE_CANCEL` is completely unused in GTA VI v1.0.2.1 (`P=-, M=-`, 0 `.text`
+    //   refs), so gating on `375` kept `phone_open` permanently `false` and broke Backspace in phone.
+    // - Checking `is_ui_component_open(APP_MGR, HASH_UI_CELLPHONE)` (`0x6e5d0`) +
+    //   `get_ui_component_state != 0x4aa67983` (`0x6affb0`) distinguishes passive incoming-call
+    //   banner (`0x4aa67983`, returns `false` so driving/camera stay unblocked) from active phone
+    //   home screen & subpages (returns `true` so Backspace/Esc/LMB/RMB work cleanly).
+    let open = unsafe { is_ui_component_open(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) };
+    if !open {
+        return false;
+    }
+    let st = unsafe { get_ui_component_state(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) };
+    eval_phone_ui_active(open, st)
+}
+
+/// RAGE's native Handheld Item Inspection predicate (mirrors EXE `0x036ed8a0`, `0x036b3290` Flip
+/// `[X]`, `0x036b0c00` ShowText `[Y]`, and `0x03084940` InspectText UI `0xc2da7498` byte-for-byte):
+/// returns `true` iff the Inspect Text reader overlay (`0xc2da7498`) is open OR the local ped's
+/// active `CTaskItemInteraction` (Task ID `0x162`, via `0x04f3e9a0`) reports `IsInspectingItem`
+/// (`0x009cca30 != 0`).
+#[inline]
+unsafe fn is_item_inspect_active(base: usize, ped_ptr: usize) -> bool {
+    if unsafe {
+        is_ui_component_open(base, RVA_UI_HUD_MGR, HASH_UI_INSPECT_TEXT)
+            || is_ui_component_open(base, RVA_UI_APP_MGR, HASH_UI_INSPECT_TEXT)
+    } {
+        return true;
+    }
+    if ped_ptr == 0 {
+        return false;
+    }
+    let entity_id = unsafe { *((ped_ptr + 0x9c) as *const u32) };
+    if entity_id == 0 {
+        return false;
+    }
+    let get_task: unsafe extern "C" fn(u32, u8, i32) -> *const u8 =
+        unsafe { std::mem::transmute(base + RVA_GET_PED_ITEM_INTERACTION_TASK) };
+    let task = unsafe { get_task(entity_id, 0u8, -1i32) };
+    if task.is_null() {
+        return false;
+    }
+    let arg0 = unsafe { *(task.add(0x1e0) as *const *const u8) };
+    let arg1 = unsafe { *(task.add(0x3f0) as *const *const u8) };
+    let is_inspecting: unsafe extern "C" fn(*const u8, *const u8) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_IS_ITEM_INTERACTION_INSPECTING) };
+    unsafe { is_inspecting(arg0, arg1) != 0 }
+}
+
+/// Reverse-resolves a RAGE `(idx, gen)` action handle back to its `action_id` (`0..858`) by
+/// scanning `base + RVA_ACTION_HANDLES` (`0x0ab7a320`). Used by the handle-based prompt icon hooks.
+#[inline]
+pub(crate) unsafe fn resolve_action_id_from_handle(base: usize, idx: u16, hgen: u8) -> Option<u32> {
+    if base == 0 || idx == 0 || hgen == 0 {
+        return None;
+    }
+    let want = (idx as u32) | ((hgen as u32) << 16);
+    let tbl = (base + RVA_ACTION_HANDLES) as *const u32;
+    for aid in 0..MAX_ACTION_ID {
+        let h = unsafe { *tbl.add(aid as usize) };
+        if (h & 0x00FF_FFFF) == want {
+            return Some(aid);
+        }
+    }
+    None
+}
+
+#[inline]
+unsafe fn is_cutscene_skip_active(base: usize) -> bool {
+    unsafe {
+        !is_action_enabled(base, ACTION_ID_LOOK_LR)
+            && (is_action_enabled(base, 39) || is_action_enabled(base, 38))
+    }
+}
+
+/// Returns `true` iff the weapon info `(whash, wgroup)` represents a ranged/firearm/thrown weapon
+/// (anything other than empty-handed `WEAPON_UNARMED` / `GROUP_UNARMED` or melee `GROUP_MELEE`).
+#[inline]
+pub fn is_ranged_weapon_info(whash: u32, wgroup: u32) -> bool {
+    if whash == 0 || whash == WEAPON_HASH_UNARMED {
+        return false;
+    }
+    wgroup != WEAPON_GROUP_UNARMED && wgroup != WEAPON_GROUP_MELEE
+}
+
+/// Returns `true` iff the local ped currently holds a non-melee (firearm/thrown/ranged) weapon
+/// object in hand. Unarmed fists AND melee weapons (`GROUP_MELEE`, e.g. knife/bat/bottle/crowbar)
+/// return `false` so melee attacks/blocks/counters/resist QTEs stay active on `World3DUnarmed`.
+/// Proven in `game_scarlett_master.exe` at `0x00c170f7..0x00c171fb`, `0x024ab485..0x024ab4a4`,
+/// `0x00fa3040` (`CWeaponInfo::IsGroup`), and `0x0049f1a0`:
+/// - `0x050e1520(entity_id)` -> `CPedWeaponManager`
+/// - `[wmgr + 0x90]` -> `CWeaponObject*` -> `+0x20` (`CWeapon*`) -> `+0x28` (`CWeaponInfo*`)
+/// - `[winfo + 0x20]` -> `m_Name` hash (`0xa2719263 == WEAPON_UNARMED`)
+/// - `[[winfo + 0x10] + 0x2c]` -> `m_uGroup` (`0xa00fc1e4 == GROUP_UNARMED`, `0xd49321d4 == GROUP_MELEE`).
+#[inline]
+unsafe fn local_ped_has_ranged_weapon_obj(base: usize, ped_ptr: usize) -> bool {
+    if ped_ptr == 0 {
+        return false;
+    }
+    let entity_id = unsafe { *((ped_ptr + 0x9c) as *const u32) };
+    let get_wmgr: unsafe extern "C" fn(u32) -> *const u8 =
+        unsafe { std::mem::transmute(base + RVA_GET_PED_WEAPON_MGR) };
+    let wmgr = unsafe { get_wmgr(entity_id) };
+    if wmgr.is_null() {
+        return false;
+    }
+    let weapon_obj = unsafe { *(wmgr.add(0x90) as *const *const u8) };
+    if weapon_obj.is_null() {
+        return false;
+    }
+    let cweapon = unsafe { *(weapon_obj.add(0x20) as *const *const u8) };
+    if cweapon.is_null() {
+        return false;
+    }
+    let winfo = unsafe { *(cweapon.add(0x28) as *const *const u8) };
+    if winfo.is_null() {
+        return false;
+    }
+    let whash = unsafe { *(winfo.add(0x20) as *const u32) };
+    let winfo_data = unsafe { *(winfo.add(0x10) as *const *const u8) };
+    let wgroup = if winfo_data.is_null() {
+        0
+    } else {
+        unsafe { *(winfo_data.add(0x2c) as *const u32) }
+    };
+    is_ranged_weapon_info(whash, wgroup)
+}
+
+#[inline]
+unsafe fn is_local_ped_in_vehicle(base: usize, ped_ptr: usize) -> bool {
+    if ped_ptr == 0 {
+        return false;
+    }
+    let entity_id = unsafe { *((ped_ptr + 0x9c) as *const u32) };
+    let get_comp: unsafe extern "C" fn(u32) -> *const u8 =
+        unsafe { std::mem::transmute(base + RVA_GET_PED_VEH_COMP) };
+    let comp = unsafe { get_comp(entity_id) };
+    if comp.is_null() {
+        return false;
+    }
+    let flags = unsafe { *comp.add(0x10) };
+    let veh_ptr = unsafe { *(comp.add(0x898) as *const usize) };
+    (flags & 0x20) != 0 && veh_ptr != 0
+}
+
+#[cold]
+unsafe fn diag_log_active_actions(base: usize, tag: &str) {
+    const PROBE_IDS: &[u32] = &[
+        13, 14, 24, 25, 36, 37, 38, 39, 48, 49, 50, 51, 52, 53, 55, 56, 59, 71, 74, 77, 79, 86,
+        87, 89, 101, 154, 162, 163, 165, 166, 168, 169, 170, 173, 177, 178, 191, 218, 224, 230,
+        274, 277, 280, 290, 293, 294, 309, 362, 375, 400, 401, 422, 460, 517, 518, 526, 773, 774,
+        775, 776, 777,
+    ];
+    let mut active = Vec::new();
+    for &id in PROBE_IDS {
+        if unsafe { is_action_enabled(base, id) } {
+            active.push(id.to_string());
+        }
+    }
+    pc_log!("[KBM_DIAG] active_actions[{tag}]=[{}]", active.join(","));
+}
+
+/// Pure predicate deciding whether `apply_native_kbm_action` should dispatch RAGE's native
+/// `[ActionNode + 0x34 / +0x38]` input-event listeners (`0x041c6040(node, null, 1)`), matching
+/// `native_write_action` (`0x041c5e80`) + `trigger_eval` (`0x00ee9340`) semantics:
+/// - `listener_count == 0` or `!wrote_any` or `|kbm_val| <= 1e-4` -> `false` (fast skip).
+/// - `continuous_trigger == true` (`SimpleBinding` mode `6` `WHILE_DOWN`, e.g. hold-accessibility
+///   `322/314/320/48`) -> `true` on every active tick so holding drives hold-QTE smoothly.
+/// - `continuous_trigger == false` (edge-triggered `mode == 3` `ON_PRESS`, tap, heavy, e.g.
+///   `321/313/317/309/310/311`) -> `true` ONLY on rising edges (`prev_was_zero &&
+///   existing_before_write_zero`) so rapid mashing fires once per click while holding never
+///   auto-completes tap-mash QTEs.
+#[inline]
+pub fn should_dispatch_action_input_event(
+    listener_count: u32,
+    continuous_trigger: bool,
+    wrote_any: bool,
+    kbm_val: f32,
+    prev_was_zero: bool,
+    existing_before_write_zero: bool,
+) -> bool {
+    if listener_count == 0 || !wrote_any || kbm_val.abs() <= 1e-4 {
+        return false;
+    }
+    if continuous_trigger {
+        true
+    } else {
+        prev_was_zero && existing_before_write_zero
+    }
+}
+
+/// Inspects RAGE's own native binding list at `[ActionNode + 0x04 / +0x08]` (verified in
+/// `0x0198c943` / `0x014f37c0` / `0x00ee8c00` / `0x00ee9340`) to determine whether this
+/// `ActionNode` uses a continuous `WHILE_DOWN` trigger (`mode == 6`, `0x96d04da8`) vs an
+/// edge/tap/hold-threshold trigger (`mode == 3`, `0x7a235616`, etc.). Zero hardcoded action IDs.
+#[inline]
+unsafe fn is_action_node_continuous_trigger(base: usize, node: *const u8) -> bool {
+    let binding_cnt = unsafe { *(node.add(0x04) as *const u32) }.min(16);
+    if binding_cnt == 0 {
+        return false;
+    }
+    let bindings_ptr = unsafe { *(node.add(0x08) as *const *const *const u8) };
+    if bindings_ptr.is_null() {
+        return false;
+    }
+    let simple_vt = base + RVA_SIMPLE_BINDING_VT;
+    for i in 0..(binding_cnt as usize) {
+        let binding = unsafe { *bindings_ptr.add(i) };
+        if binding.is_null() {
+            continue;
+        }
+        let vt = unsafe { *(binding as *const usize) };
+        if vt == simple_vt {
+            let trig_cnt = unsafe { *(binding.add(0x4c) as *const u32) };
+            let trig_ptr = unsafe { *(binding.add(0x50) as *const *const u32) };
+            if trig_cnt > 0 && !trig_ptr.is_null() {
+                let mode = unsafe { *trig_ptr };
+                if mode == RAGE_TRIGGER_MODE_WHILE_DOWN {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_native_kbm_action(
+    base: usize,
+    action_id: u32,
+    name: &'static str,
+    kbm_val: f32,
+    source_tag: &'static str,
+    tick_byte: u8,
+    read_flag: u32,
+    edge_qpc: i64,
+    diag_on: bool,
+) -> bool {
+    let Some((node, handle_u32)) = (unsafe { resolve_action_node(base, action_id) }) else {
+        return false;
+    };
+    let flags = unsafe { *node.add(0x158) };
+    if (flags & 2) == 0 {
+        if diag_on {
+            kbm_diag().lock().blocked_inactive_ctx += 1;
+        }
+        return false;
+    }
+
+    let val_state = unsafe { node.add(0xd0) };
+    let is_en: unsafe extern "C" fn(*const u8) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_ACTION_IS_ENABLED) };
+    if unsafe { is_en(val_state) } == 0 {
+        if diag_on {
+            kbm_diag().lock().blocked_disabled += 1;
+        }
+        return false;
+    }
+
+    let node_tick = unsafe { *node.add(0x114) };
+    let num_channels = unsafe { *(val_state.add(4) as *const u32) }.clamp(1, 8);
+    let channels_ptr = unsafe { *(val_state.add(8) as *const *mut u8) };
+    let (prev_was_zero, existing_before_write_zero) = if node_tick != tick_byte {
+        // Before `step_tick(tick_byte)`, the previous tick's value lives in `ch[0].cur (+0x04)`
+        // iff `node_tick + 1 == tick_byte`; otherwise the node was idle on the previous tick.
+        let prev_zero = if channels_ptr.is_null() || node_tick.wrapping_add(1) != tick_byte {
+            true
+        } else {
+            unsafe { *(channels_ptr.add(0x04) as *const f32) }.abs() <= 1e-4
+        };
+        (prev_zero, true)
+    } else if channels_ptr.is_null() {
+        (true, true)
+    } else {
+        let prev_v = unsafe { *(channels_ptr.add(0x0c) as *const f32) };
+        let cur_v = unsafe { *(channels_ptr.add(0x04) as *const f32) };
+        (prev_v.abs() <= 1e-4, cur_v.abs() <= 1e-4)
+    };
+    let get_cur: unsafe extern "C" fn(*const u8, u32, u32) -> f32 =
+        unsafe { std::mem::transmute(base + RVA_ACTION_GET_CUR_VAL) };
+    let write_val: unsafe extern "C" fn(*mut u8, u32, f32, u32) =
+        unsafe { std::mem::transmute(base + RVA_ACTION_WRITE_VAL) };
+    let mut wrote_any = false;
+    let mut pad_won_val = 0.0f32;
+
+    if node_tick != tick_byte {
+        // Write into each channel's pending slot (+0x10 src, +0x14 val) BEFORE calling `step_tick`
+        // (`0x00a04c00` -> `0x00a04d40`). This lets RAGE's history ring (`0x00a04ed0`) merge
+        // sustained holds in-place instead of pushing a 0.0 gap every frame, preserving native
+        // `IsHeldForDuration` (`0x043a2560`) across arbitrary hold durations (e.g., modal
+        // confirmation Hold-ENTER `670`, Settings Restore-All Hold-Y `399`, Cutscene Skip `39`).
+        if !channels_ptr.is_null() {
+            for ch in 0..num_channels {
+                let ch_ptr = unsafe { channels_ptr.add((ch as usize) * 0x30) };
+                let pending_val = unsafe { *(ch_ptr.add(0x14) as *const f32) };
+                if kbm_val.abs() > pending_val.abs() {
+                    unsafe {
+                        *(ch_ptr.add(0x10) as *mut u32) = 0u32;
+                        *(ch_ptr.add(0x14) as *mut f32) = kbm_val;
+                    }
+                    wrote_any = true;
+                } else if pending_val != 0.0 && pad_won_val == 0.0 {
+                    pad_won_val = pending_val;
+                }
+            }
+        }
+        let step_tick: unsafe extern "C" fn(*mut u8, u8) =
+            unsafe { std::mem::transmute(base + RVA_ACTION_STEP_TICK) };
+        unsafe {
+            step_tick(val_state, tick_byte);
+            *node.add(0x158) &= !1u8;
+        }
+        if !wrote_any {
+            // Fallback if channels_ptr was null or pad already held higher value: check live value.
+            for ch in 0..num_channels {
+                let existing = unsafe { get_cur(val_state, ch, read_flag | 8) };
+                if kbm_val.abs() > existing.abs() {
+                    unsafe { write_val(val_state, ch, kbm_val, 0u32) };
+                    wrote_any = true;
+                } else if existing != 0.0 && pad_won_val == 0.0 {
+                    pad_won_val = existing;
+                }
+            }
+        }
+    } else {
+        for ch in 0..num_channels {
+            let existing = unsafe { get_cur(val_state, ch, read_flag | 8) };
+            if kbm_val.abs() > existing.abs() {
+                unsafe {
+                    write_val(val_state, ch, kbm_val, 0u32);
+                }
+                wrote_any = true;
+            } else if existing != 0.0 && pad_won_val == 0.0 {
+                pad_won_val = existing;
+            }
+        }
+    }
+    if wrote_any {
+        let add_cur_dirty: unsafe extern "C" fn(*const u32) =
+            unsafe { std::mem::transmute(base + RVA_ACTION_ADD_CUR_DIRTY) };
+        let add_next_dirty: unsafe extern "C" fn(*mut u8, *const u32) =
+            unsafe { std::mem::transmute(base + RVA_ACTION_ADD_NEXT_DIRTY) };
+        let mapper = (base + RVA_ACTION_MAPPER) as *mut u8;
+        unsafe {
+            *node.add(0x158) |= 1u8;
+            add_cur_dirty(&handle_u32);
+            add_next_dirty(mapper, &handle_u32);
+        }
+        // Dispatch RAGE's native `[ActionNode + 0x34 / +0x38]` input-event listeners (`0x041c6040`),
+        // matching `native_write_action` (`0x041c5e80`). Only nodes with registered listeners pay
+        // this path (grapple/QTE struggle meter `0x046558a0/0x046558c0`, melee buffer `0x04639240`).
+        let listener_cnt = unsafe { *(node.add(0x34) as *const u32) };
+        let continuous = if listener_cnt != 0 {
+            unsafe { is_action_node_continuous_trigger(base, node) }
+        } else {
+            false
+        };
+        if should_dispatch_action_input_event(
+            listener_cnt,
+            continuous,
+            wrote_any,
+            kbm_val,
+            prev_was_zero,
+            existing_before_write_zero,
+        ) {
+            let dispatch_ev: unsafe extern "C" fn(*mut u8, *const u8, u32) =
+                unsafe { std::mem::transmute(base + RVA_ACTION_DISPATCH_INPUT_EVENT) };
+            unsafe { dispatch_ev(node, std::ptr::null(), 1u32) };
+            if diag_on {
+                let mut d = kbm_diag().lock();
+                d.input_event_dispatches += 1;
+                let ec = d.per_action_events.entry(action_id).or_insert(0);
+                *ec += 1;
+                let ec_val = *ec;
+                drop(d);
+                if kbm_diag_verbose_enabled() && (ec_val <= 12 || ec_val % 25 == 0) {
+                    pc_log!(
+                        "[KBM_DIAG_V] INPUT_EVENT aid={action_id} name={name} cnt={listener_cnt} cont={} prev0={} ev#={ec_val}",
+                        u8::from(continuous),
+                        u8::from(prev_was_zero),
+                    );
+                }
+            }
+        }
+        if diag_on {
+            let mut d = kbm_diag().lock();
+            d.kb_action_writes += 1;
+            d.note_action_write(action_id, name, kbm_val, source_tag, edge_qpc);
+        }
+    } else if diag_on && pad_won_val != 0.0 {
+        let mut d = kbm_diag().lock();
+        d.pad_action_wins += 1;
+        d.note_first_action(action_id, name, pad_won_val, "pad");
+    }
+    wrote_any
+}
+
+/// Compile-time static fallback table for unnamed contextual / script / inspect / minigame digital
+/// actions extracted offline from `data.rpf` `P`, matching `pc_icon_id_for_xbox_fallback` 1:1.
+/// Excludes all named actions bound in `pc_kbm_config.rs` (`308..313/315..317/321..324` live in
+/// `pc_kbm_config.rs` with atomic mirroring; LT/RT melee/grapple triggers `307/314/318..320` live
+/// in `UNNAMED_LT`/`UNNAMED_RT` below so stealth grab `[LMB] 抓住` and grapple combat work with
+/// 1:1 icon parity without leaking Esc).
+/// Every write is gated by `apply_native_kbm_action` (`flags & 2 != 0 && is_action_enabled`),
+/// so only actions actively enabled by RAGE's current scene context receive input.
+#[derive(Clone, Copy)]
+struct UnnamedFallbackGroup {
+    primary: InputCond,
+    secondary: InputCond,
+    gate: ContextGate,
+    tag: &'static str,
+    ids: &'static [u32],
+}
+
+const UNNAMED_B_IDS: &[u32] = &[
+    22, 64, 107, 118, 209, 214, 216, 289, 545, 551, 595, 598, 608, 652, 653, 734, 764, 839, 846,
+];
+
+const UNNAMED_P_DIGITAL_FALLBACKS: &[UnnamedFallbackGroup] = &[
+    // Y -> F (e.g. apartment inspect / container check `677`, `536`, `605`, `599/600`, `680/694/696`)
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(b'F' as u16),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_Y",
+        ids: &[
+            19, 76, 78, 119, 122, 213, 217, 336, 527, 536, 554, 599, 600, 605, 638, 663, 677, 680,
+            694, 696, 763, 771, 845,
+        ],
+    },
+    // A -> Enter (never Spacebar in World3D so Jump never triggers contextual A prompts)
+    UnnamedFallbackGroup {
+        primary: InputCond::KeyNoAlt(KEY_ENTER),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_A",
+        ids: &[
+            20, 120, 242, 278, 279, 302, 335, 553, 594, 635, 654, 668, 678, 688, 691, 761, 769,
+            802, 833,
+        ],
+    },
+    // X -> R (verified against `data.rpf P` default preset `0xf130222b`; includes `299/683` moved out of UNNAMED_B)
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(b'R' as u16),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_X",
+        ids: &[
+            21, 44, 88, 172, 195, 196, 212, 283, 284, 287, 288, 299, 303, 304, 359, 360, 552, 589,
+            590, 597, 601, 607, 648, 649, 651, 669, 679, 681, 682, 683, 695, 728, 748, 762, 816,
+            838,
+        ],
+    },
+    // B -> Esc / Backspace (dispatched through `SharedKeyLogic::eval_esc_dispatch` for priority &
+    // context-transition release-required latching; excludes melee & non-B IDs `123/172/833` and
+    // named `211 INPUT_VEH_SMASH_WINDOW`).
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_ESCAPE),
+        secondary: InputCond::Key(KEY_BACKSPACE),
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_B",
+        ids: UNNAMED_B_IDS,
+    },
+    // LB -> Q (verified against `data.rpf P` default preset `0xf130222b` `LB = 0x74a40aee`;
+    // includes `738` & `747` whose sole P.bin records are `LB`)
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(b'Q' as u16),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_LB",
+        ids: &[72, 73, 75, 127, 139, 347, 560, 636, 738, 746, 747, 825, 842, 843, 855],
+    },
+    // RB -> E (verified against `data.rpf P` default preset `0xf130222b` `RB = 0x6b3df5f2`)
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(b'E' as u16),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_RB",
+        ids: &[
+            54, 60, 110, 126, 136, 305, 546, 549, 613, 640, 692, 693, 721, 737, 826, 854,
+        ],
+    },
+    // LT -> RMB (verified against `data.rpf P` standard preset `0x864eae43` = LT; includes melee LT `307`)
+    UnnamedFallbackGroup {
+        primary: InputCond::MouseBtn(MOUSE_BTN_RIGHT),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_LT",
+        ids: &[16, 46, 286, 307, 550, 661, 684, 690, 718, 726, 735, 744, 818],
+    },
+    // RT -> LMB (verified against `data.rpf P` standard preset `0x846d2850` = RT; includes melee/grapple RT `314/318/319/320`)
+    UnnamedFallbackGroup {
+        primary: InputCond::MouseBtn(MOUSE_BTN_LEFT),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_RT",
+        ids: &[
+            15, 47, 114, 115, 135, 285, 314, 318, 319, 320, 610, 655, 662, 689, 719, 736, 743, 745,
+            772, 819,
+        ],
+    },
+    // LS -> Ctrl (verified against `data.rpf P` `12298` = L3; includes `123`; `261` Bike Bell moved to `pc_kbm_config` = `E`)
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_LCTRL),
+        secondary: InputCond::Key(KEY_RCTRL),
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_LS",
+        ids: &[123, 201, 202, 203, 355, 727],
+    },
+    // RS -> C (verified against `data.rpf P` `12301` = R3)
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(b'C' as u16),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_RS",
+        ids: &[61, 62, 63, 113, 140, 141, 356, 361, 614, 742, 798, 801],
+    },
+    // View -> Tab
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_TAB),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_VIEW",
+        ids: &[45, 125, 134, 363, 637, 687],
+    },
+    // D-Pad -> Arrows (3D scene prompts)
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_UP),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_DUP",
+        ids: &[57, 82, 84, 543, 641],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_DOWN),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_DDOWN",
+        ids: &[83, 131, 544, 561],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_LEFT),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_DLEFT",
+        ids: &[96, 97, 194, 197, 298, 376, 612, 647, 722, 811, 835, 837, 849, 852, 853],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_RIGHT),
+        secondary: InputCond::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_DRIGHT",
+        ids: &[5, 90, 100, 193, 210, 215, 377, 562, 606, 611, 646, 720, 723, 760, 817, 850],
+    },
+    // Quick-Select Wheel unnamed actions (`782..792`, gated strictly to WheelOnly)
+    UnnamedFallbackGroup {
+        primary: InputCond::KeyNoAlt(KEY_ENTER),
+        secondary: InputCond::Key(KEY_SPACE),
+        gate: ContextGate::WheelOnly,
+        tag: "UNNAMED_WHEEL_A",
+        ids: &[782, 786],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_ESCAPE),
+        secondary: InputCond::Key(KEY_BACKSPACE),
+        gate: ContextGate::WheelOnly,
+        tag: "UNNAMED_WHEEL_B",
+        ids: &[783, 785],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(b'R' as u16),
+        secondary: InputCond::None,
+        gate: ContextGate::WheelOnly,
+        tag: "UNNAMED_WHEEL_X",
+        ids: &[788, 790],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_UP),
+        secondary: InputCond::None,
+        gate: ContextGate::WheelOnly,
+        tag: "UNNAMED_WHEEL_DUP",
+        ids: &[787],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_LEFT),
+        secondary: InputCond::None,
+        gate: ContextGate::WheelOnly,
+        tag: "UNNAMED_WHEEL_DLEFT",
+        ids: &[791],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_RIGHT),
+        secondary: InputCond::None,
+        gate: ContextGate::WheelOnly,
+        tag: "UNNAMED_WHEEL_DRIGHT",
+        ids: &[792],
+    },
+    // Frontend/Menu unnamed D-Pad navigation (`418..421`, `456..462`, gated to MenuAny)
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_UP),
+        secondary: InputCond::None,
+        gate: ContextGate::MenuAny,
+        tag: "UNNAMED_MENU_DUP",
+        ids: &[418],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_DOWN),
+        secondary: InputCond::None,
+        gate: ContextGate::MenuAny,
+        tag: "UNNAMED_MENU_DDOWN",
+        ids: &[419],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_LEFT),
+        secondary: InputCond::None,
+        gate: ContextGate::MenuAny,
+        tag: "UNNAMED_MENU_DLEFT",
+        ids: &[420, 457, 459, 461],
+    },
+    UnnamedFallbackGroup {
+        primary: InputCond::Key(KEY_RIGHT),
+        secondary: InputCond::None,
+        gate: ContextGate::MenuAny,
+        tag: "UNNAMED_MENU_DRIGHT",
+        ids: &[421, 456, 458, 462],
+    },
+];
+
+/// Compile-time static fallback table for scene-exclusive unnamed analog stick actions extracted
+/// offline from `data.rpf` `P.bin` standard preset `0xf130222b` (excluding World3D-always-enabled
+/// unknown slots `12/332` and unused `639`; `142/145` cinematic cam & `642..645` minigame aim/move
+/// axes are included). Shares the exact same `eval_live_axis` keyboard + mouse-delta analog
+/// pathway and single-source-of-truth icon lookup as `cfg.axes`.
+#[derive(Clone, Copy)]
+struct UnnamedAnalogGroup {
+    neg_primary: InputCond,
+    neg_secondary: InputCond,
+    pos_primary: InputCond,
+    pos_secondary: InputCond,
+    mouse_axis: MouseAxisMode,
+    gate: ContextGate,
+    tag: &'static str,
+    ids: &'static [u32],
+}
+
+const UNNAMED_P_ANALOG_FALLBACKS: &[UnnamedAnalogGroup] = &[
+    // Scene-exclusive & cinematic/minigame Left Stick X (`0x651b699d`, incl. `145` cinematic cam LR & `644` P@0x7710) -> A/D (+ Left/Right)
+    UnnamedAnalogGroup {
+        neg_primary: InputCond::Key(b'A' as u16),
+        neg_secondary: InputCond::Key(KEY_LEFT),
+        pos_primary: InputCond::Key(b'D' as u16),
+        pos_secondary: InputCond::Key(KEY_RIGHT),
+        mouse_axis: MouseAxisMode::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_LS_X",
+        ids: &[116, 145, 424, 644, 656, 751, 758, 812, 823],
+    },
+    // Scene-exclusive & minigame Left Stick Y (`0x9278c457`, incl. `645` P@0x771c) -> W/S (+ Up/Down)
+    UnnamedAnalogGroup {
+        neg_primary: InputCond::Key(b'W' as u16),
+        neg_secondary: InputCond::Key(KEY_UP),
+        pos_primary: InputCond::Key(b'S' as u16),
+        pos_secondary: InputCond::Key(KEY_DOWN),
+        mouse_axis: MouseAxisMode::None,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_LS_Y",
+        ids: &[117, 306, 423, 645, 657, 752, 759, 813, 822],
+    },
+    // Scene-exclusive & minigame aim Right Stick X (`0x61d26503`, incl. `642` P@0x76f8 / M@0x4d7c) -> Mouse X (+ Left/Right)
+    UnnamedAnalogGroup {
+        neg_primary: InputCond::Key(KEY_LEFT),
+        neg_secondary: InputCond::None,
+        pos_primary: InputCond::Key(KEY_RIGHT),
+        pos_secondary: InputCond::None,
+        mouse_axis: MouseAxisMode::X,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_RS_X",
+        ids: &[642, 658, 717, 814, 821],
+    },
+    // Scene-exclusive Right Stick Y (`0x93afc8bd`) -> Mouse Y (+ Up/Down)
+    UnnamedAnalogGroup {
+        neg_primary: InputCond::Key(KEY_UP),
+        neg_secondary: InputCond::None,
+        pos_primary: InputCond::Key(KEY_DOWN),
+        pos_secondary: InputCond::None,
+        mouse_axis: MouseAxisMode::Y,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_RS_Y",
+        ids: &[463, 514, 659, 716, 815, 820],
+    },
+    // Camera/minigame-aim Right Stick Y honoring `invert_y` (`142` cinematic cam UD read by `0x04a20480` & `643` P@0x7704 / M@0x4d7c)
+    UnnamedAnalogGroup {
+        neg_primary: InputCond::Key(KEY_UP),
+        neg_secondary: InputCond::None,
+        pos_primary: InputCond::Key(KEY_DOWN),
+        pos_secondary: InputCond::None,
+        mouse_axis: MouseAxisMode::YCamera,
+        gate: ContextGate::World3D,
+        tag: "UNNAMED_RS_Y_CAM",
+        ids: &[142, 643],
+    },
+];
+
+/// Single-source-of-truth lookup for unnamed analog fallback bindings (`UNNAMED_P_ANALOG_FALLBACKS`),
+/// consumed by `pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg` so prompt icons match runtime
+/// dispatch 1:1 with zero drift.
+pub fn lookup_unnamed_analog_fallback(action_id: u32) -> Option<(InputCond, InputCond, MouseAxisMode)> {
+    for grp in UNNAMED_P_ANALOG_FALLBACKS {
+        if grp.ids.contains(&action_id) {
+            return Some((grp.neg_primary, grp.pos_primary, grp.mouse_axis));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn unnamed_analog_fallback_entries(
+) -> Vec<(u32, InputCond, InputCond, MouseAxisMode, ContextGate, &'static str)> {
+    let mut out = Vec::with_capacity(32);
+    for grp in UNNAMED_P_ANALOG_FALLBACKS {
+        for &aid in grp.ids {
+            out.push((
+                aid,
+                grp.neg_primary,
+                grp.pos_primary,
+                grp.mouse_axis,
+                grp.gate,
+                grp.tag,
+            ));
+        }
+    }
+    out
+}
+
+/// Single-source-of-truth lookup for unnamed fallback bindings (`UNNAMED_P_DIGITAL_FALLBACKS`),
+/// consumed by `pc_kbm_icons::resolve_pc_icon_for_action_id` so displayed keycaps match runtime
+/// dispatch 1:1 with zero drift.
+pub fn lookup_unnamed_fallback_cond(action_id: u32) -> Option<InputCond> {
+    for grp in UNNAMED_P_DIGITAL_FALLBACKS {
+        if grp.ids.contains(&action_id) {
+            return Some(if grp.primary != InputCond::None {
+                grp.primary
+            } else {
+                grp.secondary
+            });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn unnamed_fallback_entries() -> Vec<(u32, InputCond, InputCond, ContextGate, &'static str)> {
+    let mut out = Vec::with_capacity(256);
+    for grp in UNNAMED_P_DIGITAL_FALLBACKS {
+        for &aid in grp.ids {
+            out.push((aid, grp.primary, grp.secondary, grp.gate, grp.tag));
+        }
+    }
+    out
+}
+
+/// Digital actions handled by `SharedKeyLogic` or `VehicleKeyboardRamp` directly.
+#[inline]
+fn is_custom_dispatched_digital(aid: u32, in_vehicle: bool) -> bool {
+    if matches!(aid, 50 | 169 | 109 | 168 | 191 | 851) {
+        return true;
+    }
+    if in_vehicle
+        && matches!(
+            aid,
+            165 | 166 | 259 | 293 | 294 | 277 | 280 | 178 | 179 | 180 | 181 | 158 | 159 | 291 | 292
+                | 275 | 276
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// Replaces `0x041cb948` (`call 0x0544ac20` inside `0x041cb8e0`, with `ActionMapper` lock held).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
+    let base = exe_base();
+    if base == 0 {
+        return;
+    }
+
+    let mut snap = {
+        let mut col = collector().lock();
+        col.snapshot_for_actions()
+    };
+    let eval_now_qpc = query_qpc();
+    let prev_eval_qpc = LAST_ACTION_EVAL_QPC.swap(eval_now_qpc, Ordering::AcqRel);
+    snap.dt_sec = if prev_eval_qpc > 0 && eval_now_qpc > prev_eval_qpc {
+        (((eval_now_qpc - prev_eval_qpc) as f64) / qpc_freq_hz()) as f32
+    } else {
+        1.0 / 60.0
+    };
+    let diag_on = kbm_diag_enabled();
+    let verbose_on = kbm_diag_verbose_enabled();
+    if diag_on {
+        kbm_diag().lock().action_eval_ticks += 1;
+    }
+
+    // Drain any keybind capture UI refresh posted from the WndProc Raw Input thread on the UI thread.
+    poll_ui_refresh_on_game_thread();
+
+    let raw_pause_open = unsafe { is_pause_menu_open(base) };
+    let faded_out = unsafe { is_screen_faded_out(base) };
+    let scene_active = unsafe { is_scripted_scene_active(base) };
+    let sys_ui = unsafe { is_system_ui_showing(base) };
+    let map_open = unsafe { is_map_menu_active(base) };
+    let phone_open = unsafe { is_phone_ui_active(base) };
+    let wheel_open = unsafe { is_wheel_menu_active(base) };
+    let cutscene_active = unsafe { is_cutscene_skip_active(base) };
+    let mut settings_open = is_settings_open();
+    let capture_guard = is_capture_guard_active();
+
+    let ped_ptr = unsafe { *((base + RVA_LOCAL_PLAYER_PED_PTR) as *const usize) };
+    let inspect_open = unsafe { is_item_inspect_active(base, ped_ptr) };
+    let in_vehicle = unsafe { is_local_ped_in_vehicle(base, ped_ptr) };
+    LAST_IN_VEHICLE.store(in_vehicle, Ordering::Relaxed);
+    let aiming_rmb = (snap.mouse_btns & MOUSE_BTN_RIGHT) != 0;
+    LAST_AIMING_RMB.store(aiming_rmb, Ordering::Relaxed);
+
+    let cur_cam_epoch = CAM_LOOK_EPOCH.load(Ordering::Acquire);
+    let prev_cam_epoch = LAST_SEEN_CAM_EPOCH.swap(cur_cam_epoch, Ordering::AcqRel);
+    let cam_idle_ticks = if cur_cam_epoch != prev_cam_epoch {
+        CAM_IDLE_TICKS.store(0, Ordering::Release);
+        0
+    } else {
+        CAM_IDLE_TICKS.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    };
+    if settings_open
+        && ped_ptr != 0
+        && cur_cam_epoch > 0
+        && cam_idle_ticks < 2
+        && !raw_pause_open
+        && !map_open
+        && !sys_ui
+    {
+        crate::pc_settings_ui::auto_close_on_world_resume();
+        settings_open = false;
+    }
+    let look_ctx_active = unsafe {
+        is_action_enabled(base, ACTION_ID_LOOK_LR) && is_action_enabled(base, ACTION_ID_LOOK_UD)
+    };
+    // GTA VI's in-game ESC Pause Menu halts BOTH the 3D camera update (`cam_idle_ticks >= 3`) AND
+    // the simulation clock (`fwTimer` latched pause flags `0x0abbe2e0/e1` or frozen `RVA_GAME_TIME_MS`
+    // across >= 3 ticks; note `RVA_GAME_TIME_MS+0x0c` retains the last frame step while paused),
+    // whereas fixed-camera interactive scenes (TV, photo inspection, apartment containers) halt only
+    // the orbit camera while `RVA_GAME_TIME_MS` keeps advancing. Requiring `game_clock_paused` avoids
+    // locking out `World3D` keys there while still detecting the real Pause Menu.
+    let cur_game_ms =
+        unsafe { std::ptr::read_volatile((base + RVA_GAME_TIME_MS) as *const u32) };
+    let prev_game_ms = LAST_SEEN_GAME_TIME_MS.swap(cur_game_ms, Ordering::AcqRel);
+    let game_clock_idle_ticks = if cur_game_ms != prev_game_ms {
+        GAME_CLOCK_IDLE_TICKS.store(0, Ordering::Release);
+        0
+    } else {
+        GAME_CLOCK_IDLE_TICKS
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    };
+    let fw_paused_flag = unsafe {
+        std::ptr::read_volatile((base + RVA_PAUSED_A_FLAG) as *const u8) != 0
+            || std::ptr::read_volatile((base + RVA_PAUSED_B_FLAG) as *const u8) != 0
+            || (std::ptr::read_volatile((base + RVA_PAUSED_REFLOCK_FLAG) as *const u8) & 1) != 0
+    };
+    let game_clock_paused = fw_paused_flag || game_clock_idle_ticks >= 3;
+    let in_game_pause_open = eval_in_game_pause_open(
+        ped_ptr != 0,
+        cur_cam_epoch,
+        cam_idle_ticks,
+        game_clock_paused,
+        look_ctx_active,
+        map_open
+            || phone_open
+            || wheel_open
+            || cutscene_active
+            || scene_active
+            || faded_out
+            || sys_ui,
+    );
+    let pause_open = eval_pause_open(raw_pause_open, settings_open, in_game_pause_open);
+    // Keep front-end / landing-page cursor & menu navigation active whenever no local 3D ped exists.
+    let cursor_ui_active =
+        pause_open || settings_open || ped_ptr == 0 || unsafe { is_cursor_ui_active(base) };
+    let wheel_active_for_mouse =
+        wheel_open && !pause_open && !map_open && !sys_ui && !settings_open && !cursor_ui_active;
+    let engine_capture_ok = (wheel_active_for_mouse
+        || (ped_ptr != 0 && cam_idle_ticks < 2 && look_ctx_active && !cutscene_active))
+        && !pause_open
+        && !sys_ui
+        && !map_open
+        && !cursor_ui_active
+        && !settings_open;
+    ENGINE_CAPTURE_ELIGIBLE.store(engine_capture_ok, Ordering::Release);
+
+    let cap_dec = evaluate_mouse_capture(MouseCaptureInputs {
+        has_focus: snap.has_focus,
+        minimized: WND_MINIMIZED.load(Ordering::Acquire),
+        in_size_move: WND_IN_SIZE_MOVE.load(Ordering::Acquire),
+        in_3d_world: ped_ptr != 0,
+        cam_active: cam_idle_ticks < 2,
+        look_ctx_active,
+        pause_open,
+        sys_ui_open: sys_ui,
+        map_open,
+        phone_open,
+        wheel_open,
+        cursor_ui_active,
+        cutscene_active,
+    });
+    post_capture_sync_if_changed(cap_dec, diag_on);
+
+    if diag_on {
+        let ui_mask = (u32::from(pause_open) << 0)
+            | (u32::from(map_open) << 1)
+            | (u32::from(phone_open) << 2)
+            | (u32::from(wheel_open) << 3)
+            | (u32::from(cursor_ui_active) << 4)
+            | (u32::from(look_ctx_active) << 5)
+            | (u32::from(in_vehicle) << 6)
+            | (u32::from(ped_ptr != 0) << 7)
+            | (u32::from(cutscene_active) << 8)
+            | (u32::from(settings_open) << 9)
+            | (u32::from(scene_active) << 10)
+            | (u32::from(inspect_open) << 11);
+        let mut dump_tag: Option<&'static str> = None;
+        {
+            let mut d = kbm_diag().lock();
+            if d.last_ui_mask != ui_mask {
+                d.last_ui_mask = ui_mask;
+                let ph_open_raw = unsafe { is_ui_component_open(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) };
+                let ph_st = if ph_open_raw {
+                    unsafe { get_ui_component_state(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) }
+                } else {
+                    0
+                };
+                if verbose_on {
+                    let scene_id_fn: unsafe extern "C" fn() -> u32 =
+                        unsafe { std::mem::transmute(base + RVA_ACTIVE_SCENE_ID) };
+                    let v_sid = unsafe { scene_id_fn() };
+                    let v_pm_open = unsafe { is_ui_component_open(base, RVA_UI_HUD_MGR, HASH_UI_PAUSE_MENU) };
+                    let v_pm_vis = unsafe { is_ui_component_visible(base, RVA_UI_HUD_MGR, HASH_UI_PAUSE_MENU) };
+                    let v_pm_st = if v_pm_open {
+                        unsafe { get_ui_component_state(base, RVA_UI_HUD_MGR, HASH_UI_PAUSE_MENU) }
+                    } else {
+                        0
+                    };
+                    let v_set_hud = unsafe { is_ui_component_open(base, RVA_UI_HUD_MGR, HASH_UI_SETTINGS_MENU) };
+                    let v_set_app = unsafe { is_ui_component_open(base, RVA_UI_APP_MGR, HASH_UI_SETTINGS_MENU) };
+                    let v_baab_hud = unsafe { is_ui_component_open(base, RVA_UI_HUD_MGR, HASH_UI_PAUSE_APP_ALT) };
+                    let v_baab_app = unsafe { is_ui_component_open(base, RVA_UI_APP_MGR, HASH_UI_PAUSE_APP_ALT) };
+                    let v_insp_ui = unsafe {
+                        is_ui_component_open(base, RVA_UI_HUD_MGR, HASH_UI_INSPECT_TEXT)
+                            || is_ui_component_open(base, RVA_UI_APP_MGR, HASH_UI_INSPECT_TEXT)
+                    };
+                    let v_fw_pa = unsafe { std::ptr::read_volatile((base + RVA_PAUSED_A_FLAG) as *const u8) };
+                    let v_fw_pb = unsafe { std::ptr::read_volatile((base + RVA_PAUSED_B_FLAG) as *const u8) };
+                    let v_fw_rl = unsafe { std::ptr::read_volatile((base + RVA_PAUSED_REFLOCK_FLAG) as *const u8) };
+                    pc_log!(
+                        "[KBM_DIAG_V] PAUSE_DETAIL raw={} ig={} faded={} sid={:#x} scene={} insp={} insp_ui={} pm_open={} pm_vis={} pm_st={:#x} set=(h:{},a:{}) baab=(h:{},a:{}) fw=(pa:{},pb:{},rl:{:#x}) clk_idle={} cam_idle={} game_ms={}",
+                        u8::from(raw_pause_open),
+                        u8::from(in_game_pause_open),
+                        u8::from(faded_out),
+                        v_sid,
+                        u8::from(scene_active),
+                        u8::from(inspect_open),
+                        u8::from(v_insp_ui),
+                        u8::from(v_pm_open),
+                        u8::from(v_pm_vis),
+                        v_pm_st,
+                        u8::from(v_set_hud),
+                        u8::from(v_set_app),
+                        u8::from(v_baab_hud),
+                        u8::from(v_baab_app),
+                        v_fw_pa,
+                        v_fw_pb,
+                        v_fw_rl,
+                        game_clock_idle_ticks,
+                        cam_idle_ticks,
+                        cur_game_ms,
+                    );
+                }
+                pc_log!(
+                    "[KBM_DIAG] ui_ctx pause={} map={} phone={} (raw={} st=0x{:08x}) wheel={} cursor={} cut={} scene={} insp={} settings={} look={} in_veh={} ped={} cap={}({})",
+                    u8::from(pause_open),
+                    u8::from(map_open),
+                    u8::from(phone_open),
+                    u8::from(ph_open_raw),
+                    ph_st,
+                    u8::from(wheel_open),
+                    u8::from(cursor_ui_active),
+                    u8::from(cutscene_active),
+                    u8::from(scene_active),
+                    u8::from(inspect_open),
+                    u8::from(settings_open),
+                    u8::from(look_ctx_active),
+                    u8::from(in_vehicle),
+                    u8::from(ped_ptr != 0),
+                    u8::from(cap_dec.should_capture),
+                    cap_dec.reason_name,
+                );
+                if ped_ptr != 0 && !d.logged_3d_active_ctx && look_ctx_active {
+                    d.logged_3d_active_ctx = true;
+                    dump_tag = Some("3d_enter");
+                } else if in_vehicle {
+                    dump_tag = Some("vehicle");
+                } else if cutscene_active {
+                    dump_tag = Some("cutscene");
+                } else if wheel_open {
+                    dump_tag = Some("wheel");
+                } else if phone_open {
+                    dump_tag = Some("phone");
+                } else if map_open {
+                    dump_tag = Some("map");
+                } else if pause_open {
+                    dump_tag = Some("pause");
+                }
+            }
+        }
+        if let Some(tag) = dump_tag {
+            unsafe { diag_log_active_actions(base, tag) };
+        }
+    }
+
+    let wheel_was_active = WHEEL_WAS_ACTIVE.swap(wheel_active_for_mouse, Ordering::AcqRel);
+    if verbose_on {
+        let watch_bits: u32 = (u32::from(snap.keys[b'X' as usize]) << 0)
+            | (u32::from(snap.keys[b'R' as usize]) << 1)
+            | (u32::from(snap.keys[b'E' as usize]) << 2)
+            | (u32::from(snap.keys[b'F' as usize]) << 3)
+            | (u32::from(snap.keys[KEY_ENTER as usize]) << 4)
+            | (u32::from(snap.keys[KEY_SPACE as usize]) << 5)
+            | (u32::from(snap.keys[KEY_ESCAPE as usize]) << 6)
+            | (u32::from(snap.keys[KEY_BACKSPACE as usize]) << 7)
+            | (u32::from((snap.mouse_btns & MOUSE_BTN_LEFT) != 0) << 8)
+            | (u32::from((snap.mouse_btns & MOUSE_BTN_RIGHT) != 0) << 9)
+            | (u32::from(snap.keys[b'W' as usize]) << 10)
+            | (u32::from(snap.keys[b'A' as usize]) << 11)
+            | (u32::from(snap.keys[b'S' as usize]) << 12)
+            | (u32::from(snap.keys[b'D' as usize]) << 13)
+            | (u32::from(snap.keys[KEY_LEFT as usize]) << 14)
+            | (u32::from(snap.keys[KEY_RIGHT as usize]) << 15)
+            | (u32::from(snap.keys[b'Y' as usize]) << 16);
+        let rising = {
+            let mut v = kbm_diag_v().lock();
+            let r = watch_bits & !v.prev_watch_keys;
+            v.prev_watch_keys = watch_bits;
+            r
+        };
+        if rising != 0 {
+            const NAMES: [&str; 17] = [
+                "X", "R", "E", "F", "ENTER", "SPACE", "ESC", "BKSP", "LMB", "RMB", "W", "A", "S",
+                "D", "LEFT", "RIGHT", "Y",
+            ];
+            let mut hit = Vec::new();
+            for (i, nm) in NAMES.iter().enumerate() {
+                if (rising & (1u32 << i)) != 0 {
+                    hit.push(*nm);
+                }
+            }
+            let (disc_cnt, app_cnt) = {
+                let d = kbm_diag().lock();
+                (d.mouse_discard_count, d.mouse_applied_ticks)
+            };
+            let v_gp_bits: u8 = unsafe {
+                (u8::from(is_action_enabled(base, 65)) << 0)
+                    | (u8::from(is_action_enabled(base, 66)) << 1)
+                    | (u8::from(is_action_enabled(base, 49)) << 2)
+                    | (u8::from(is_action_enabled(base, 51)) << 3)
+                    | (u8::from(is_action_enabled(base, 52)) << 4)
+            };
+            let v_mc_bits: u16 = unsafe {
+                (u16::from(is_action_enabled(base, 425)) << 0)
+                    | (u16::from(is_action_enabled(base, 426)) << 1)
+                    | (u16::from(is_action_enabled(base, 427)) << 2)
+                    | (u16::from(is_action_enabled(base, 428)) << 3)
+                    | (u16::from(is_action_enabled(base, 396)) << 4)
+                    | (u16::from(is_action_enabled(base, 397)) << 5)
+                    | (u16::from(is_action_enabled(base, 398)) << 6)
+                    | (u16::from(is_action_enabled(base, 399)) << 7)
+                    | (u16::from(is_action_enabled(base, 433)) << 8)
+                    | (u16::from(is_action_enabled(base, 434)) << 9)
+            };
+            pc_log!(
+                "[KBM_DIAG_V] KEY_EDGE keys=[{}] pause={}(raw={},ig={},clk={}) map={} phone={} wheel={} cur={} cut={} look={} cam_idle={} cap_ok={} cap={}({}) gp={:#04x} mc={:#05x} disc={} app={}",
+                hit.join("+"),
+                u8::from(pause_open),
+                u8::from(raw_pause_open),
+                u8::from(in_game_pause_open),
+                u8::from(game_clock_paused),
+                u8::from(map_open),
+                u8::from(phone_open),
+                u8::from(wheel_open),
+                u8::from(cursor_ui_active),
+                u8::from(cutscene_active),
+                u8::from(look_ctx_active),
+                cam_idle_ticks,
+                u8::from(engine_capture_ok),
+                u8::from(cap_dec.should_capture),
+                cap_dec.reason_name,
+                v_gp_bits,
+                v_mc_bits,
+                disc_cnt,
+                app_cnt,
+            );
+        }
+        unsafe { diag_v_scan_enabled_actions(base, ped_ptr != 0, (rising & 0b1_0000_0011_0000_1111) != 0) };
+    }
+    let wheel_mouse_delta = if wheel_active_for_mouse {
+        // Weapon wheel keeps mouse capture active (OS cursor hidden/clipped) while `camera_look_update`
+        // leaves Raw Input deltas intact so 100% of relative mouse motion drives `WheelRadialSelector`.
+        cam_frame_mouse().lock().reset();
+        collector().lock().take_mouse_delta()
+    } else if wheel_was_active || !engine_capture_ok {
+        // On the exact tick TAB closes (`wheel_was_active && !wheel_active_for_mouse`), drain any
+        // residual wheel delta once so returning to 3D look produces zero camera whip.
+        cam_frame_mouse().lock().reset();
+        let (dx, dy) = collector().lock().take_mouse_delta();
+        if diag_on && (dx != 0 || dy != 0) {
+            let mut d = kbm_diag().lock();
+            d.mouse_discard_count += 1;
+            d.mouse_discard_dx = d.mouse_discard_dx.saturating_add(dx);
+            d.mouse_discard_dy = d.mouse_discard_dy.saturating_add(dy);
+        }
+        if verbose_on && (dx != 0 || dy != 0) {
+            let mut v = kbm_diag_v().lock();
+            let now_ms = v.t0.elapsed().as_millis() as u64;
+            if now_ms >= v.last_eval_discard_ms.saturating_add(250) {
+                v.last_eval_discard_ms = now_ms;
+                drop(v);
+                pc_log!(
+                    "[KBM_DIAG_V] MOUSE_DISCARD_EVAL d=({dx},{dy}) wheel_was={} cap_ok={} ped={} cam_idle={} look={} cut={} pause={} map={} cur={}",
+                    u8::from(wheel_was_active),
+                    u8::from(engine_capture_ok),
+                    u8::from(ped_ptr != 0),
+                    cam_idle_ticks,
+                    u8::from(look_ctx_active),
+                    u8::from(cutscene_active),
+                    u8::from(pause_open),
+                    u8::from(map_open),
+                    u8::from(cursor_ui_active),
+                );
+            }
+        }
+        (0, 0)
+    } else {
+        (0, 0)
+    };
+    let wheel_radial_out = wheel_radial().lock().update(
+        wheel_active_for_mouse,
+        wheel_mouse_delta.0,
+        wheel_mouse_delta.1,
+        snap.keys[KEY_LEFT as usize],
+        snap.keys[KEY_RIGHT as usize],
+        snap.keys[KEY_UP as usize],
+        snap.keys[KEY_DOWN as usize],
+    );
+
+    KBM_WROTE_LOOK_MASK.store(0, Ordering::Release);
+    KBM_LOOK_NORM_XY_BITS.store(0, Ordering::Release);
+
+    if !sys_ui && !capture_guard {
+        let tick_byte = unsafe { *((base + RVA_ACTION_TICK_BYTE) as *const u8) };
+        let read_flag = unsafe { *((base + RVA_ACTION_READ_FLAG) as *const u32) };
+        let get_time_ms: unsafe extern "C" fn() -> u32 =
+            unsafe { std::mem::transmute(base + RVA_INPUT_TIME_MS) };
+        let timestamp_ms = unsafe { get_time_ms() };
+
+        let has_ranged_weapon_obj = unsafe { local_ped_has_ranged_weapon_obj(base, ped_ptr) };
+        let locomotion_active = unsafe {
+            is_action_enabled(base, 65) || is_action_enabled(base, 66)
+        };
+        let combat_or_jump_active = unsafe {
+            is_action_enabled(base, 49)
+                || is_action_enabled(base, 51)
+                || is_action_enabled(base, 52)
+        };
+        let menu_core_enabled = unsafe {
+            is_action_enabled(base, 425)
+                || is_action_enabled(base, 426)
+                || is_action_enabled(base, 427)
+                || is_action_enabled(base, 428)
+                || is_action_enabled(base, 396)
+                || is_action_enabled(base, 397)
+                || is_action_enabled(base, 398)
+                || is_action_enabled(base, 399)
+                || is_action_enabled(base, 433)
+                || is_action_enabled(base, 434)
+        };
+        let menu_exclusive_enabled = unsafe {
+            is_action_enabled(base, 447)
+                || is_action_enabled(base, 448)
+                || is_action_enabled(base, 449)
+                || is_action_enabled(base, 450)
+                || is_action_enabled(base, 451)
+                || is_action_enabled(base, 452)
+                || is_action_enabled(base, 455)
+                || is_action_enabled(base, 670)
+                || is_action_enabled(base, 671)
+        };
+        let menu_3d = eval_3d_menu_ctx_detail(
+            cutscene_active,
+            in_vehicle,
+            aiming_rmb,
+            locomotion_active,
+            combat_or_jump_active,
+            ped_ptr != 0 && cam_idle_ticks >= 2,
+            inspect_open,
+            menu_core_enabled,
+            menu_exclusive_enabled,
+        );
+        let mouse_analog_ok = snap.has_focus
+            && !pause_open
+            && !map_open
+            && !settings_open
+            && !sys_ui
+            && !wheel_open
+            && !cursor_ui_active
+            && !cutscene_active;
+        let eval_ctx = EvalCtx {
+            pause_open,
+            map_open,
+            phone_open,
+            wheel_open,
+            cursor_ui_active,
+            in_3d_menu_ctx: menu_3d.menu_any,
+            in_3d_menu_exclusive: menu_3d.menu_exclusive,
+            mouse_analog_ok,
+            in_vehicle,
+            aiming_rmb,
+            has_ranged_weapon_obj,
+            wheel_776_enabled: unsafe { is_action_enabled(base, 776) },
+        };
+
+        // 1. Wheel radial mouse/arrow selector
+        if let Some((wx, wy, wsrc)) = wheel_radial_out {
+            if wx.abs() > 0.01 {
+                for &(aid, nm) in &[
+                    (773u32, "INPUT_HUD_QUICK_SELECT_AXIS_X"),
+                    (14u32, "INPUT_WHEEL_AXIS_X"),
+                ] {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, wx, wsrc, tick_byte, read_flag, snap.last_edge_qpc,
+                            diag_on,
+                        );
+                    }
+                }
+            }
+            if wy.abs() > 0.01 {
+                for &(aid, nm) in &[
+                    (774u32, "INPUT_HUD_QUICK_SELECT_AXIS_Y"),
+                    (13u32, "INPUT_WHEEL_AXIS_Y"),
+                ] {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, wy, wsrc, tick_byte, read_flag, snap.last_edge_qpc,
+                            diag_on,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Snapshot live rebindable config under brief shared read lock
+        let cfg_guard = live_config().read();
+        let cfg: &KbmConfig = &cfg_guard;
+        let (ax_sens, ax_def_sens) = if aiming_rmb {
+            (cfg.sens_aim, DEFAULT_SENS_AIM)
+        } else if in_vehicle {
+            (cfg.sens_drive, DEFAULT_SENS_DRIVE)
+        } else {
+            (cfg.sens_walk, DEFAULT_SENS_WALK)
+        };
+        snap.mouse_axis_sens = ax_sens;
+        snap.mouse_axis_default_sens = ax_def_sens;
+        snap.invert_y = cfg.invert_y;
+
+        // 3. Progressive Keyboard Vehicle Ramp (ONLY when in vehicle & gameplay active)
+        let veh_active = eval_ctx.allows(ContextGate::World3DVehicle);
+        let now_qpc = query_qpc();
+        let (ramp_steer, ramp_thr, ramp_brk, ramp_roll, ramp_pitch) = {
+            let mut vr = veh_ramp().lock();
+            let dt_sec = if vr.1 > 0 && now_qpc > vr.1 {
+                (((now_qpc - vr.1) as f64) / qpc_freq_hz()) as f32
+            } else {
+                1.0 / 60.0
+            };
+            vr.1 = now_qpc;
+            if !veh_active {
+                vr.0.reset();
+                (0.0, 0.0, 0.0, 0.0, 0.0)
+            } else {
+                let eval_id = |aid: u32| -> bool {
+                    cfg.action_index.get(&aid).is_some_and(|&i| {
+                        let b = &cfg.digital[i];
+                        eval_input_cond(b.primary, &snap) || eval_input_cond(b.secondary, &snap)
+                    })
+                };
+                let steer_t = (i32::from(eval_id(159)) - i32::from(eval_id(158))) as f32;
+                let thr_t = f32::from(u8::from(eval_id(165)));
+                let brk_t = f32::from(u8::from(eval_id(166)));
+                let roll_t = (i32::from(eval_id(220)) - i32::from(eval_id(219))) as f32;
+                let pitch_t = (i32::from(eval_id(225)) - i32::from(eval_id(226))) as f32;
+                (
+                    vr.0.step_bipolar(RAMP_CH_STEER, steer_t, dt_sec),
+                    vr.0.step_unipolar(RAMP_CH_THROTTLE, thr_t, dt_sec),
+                    vr.0.step_unipolar(RAMP_CH_BRAKE, brk_t, dt_sec),
+                    vr.0.step_bipolar(RAMP_CH_ROLL, roll_t, dt_sec),
+                    vr.0.step_bipolar(RAMP_CH_PITCH, pitch_t, dt_sec),
+                )
+            }
+        };
+
+        if veh_active {
+            if diag_on
+                && (ramp_steer.abs() > 0.01 || ramp_thr > 0.01 || ramp_brk > 0.01)
+                && kbm_diag().lock().veh_ramp_samples < 30
+            {
+                let mut d = kbm_diag().lock();
+                d.veh_ramp_samples += 1;
+                let sn = d.veh_ramp_samples;
+                drop(d);
+                if sn <= 15 || sn % 3 == 0 {
+                    pc_log!(
+                        "[KBM_DIAG] veh_ramp #{sn}: steer={ramp_steer:.3} thr={ramp_thr:.3} brk={ramp_brk:.3} roll={ramp_roll:.3} pitch={ramp_pitch:.3}"
+                    );
+                }
+            }
+            // Write smooth progressive throttle & brake
+            if ramp_thr > 0.001 {
+                for &(aid, nm) in &[
+                    (165u32, "INPUT_VEH_ACCELERATE"),
+                    (293, "INPUT_VEH_CAR_ACCELERATE"),
+                    (277, "INPUT_VEH_BOAT_ACCELERATE"),
+                    (178, "INPUT_VEH_FLY_THROTTLE_UP"),
+                    (180, "INPUT_VEH_PLANE_THROTTLE_UP"),
+                    (249, "INPUT_VEH_SUB_THROTTLE_UP"),
+                ] {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, ramp_thr, "keyboard", tick_byte, read_flag,
+                            snap.last_edge_qpc, diag_on,
+                        );
+                    }
+                }
+            }
+            if ramp_brk > 0.001 {
+                for &(aid, nm) in &[
+                    (166u32, "INPUT_VEH_BRAKE"),
+                    (259, "INPUT_VEH_PUSHBIKE_FRONT_BRAKE"),
+                    (294, "INPUT_VEH_CAR_BRAKE"),
+                    (280, "INPUT_VEH_BOAT_BRAKE"),
+                    (179, "INPUT_VEH_FLY_THROTTLE_DOWN"),
+                    (181, "INPUT_VEH_PLANE_THROTTLE_DOWN"),
+                    (250, "INPUT_VEH_SUB_THROTTLE_DOWN"),
+                ] {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, ramp_brk, "keyboard", tick_byte, read_flag,
+                            snap.last_edge_qpc, diag_on,
+                        );
+                    }
+                }
+            }
+            // Write smooth directional steer-only nodes
+            if ramp_steer < -0.001 {
+                let mag = -ramp_steer;
+                for &(aid, nm) in &[
+                    (158u32, "INPUT_VEH_MOVE_LEFT_ONLY"),
+                    (291, "INPUT_VEH_CAR_TURN_LEFT_ONLY"),
+                    (275, "INPUT_VEH_BOAT_TURN_LEFT_ONLY"),
+                ] {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, mag, "keyboard", tick_byte, read_flag,
+                            snap.last_edge_qpc, diag_on,
+                        );
+                    }
+                }
+            } else if ramp_steer > 0.001 {
+                for &(aid, nm) in &[
+                    (159u32, "INPUT_VEH_MOVE_RIGHT_ONLY"),
+                    (292, "INPUT_VEH_CAR_TURN_RIGHT_ONLY"),
+                    (276, "INPUT_VEH_BOAT_TURN_RIGHT_ONLY"),
+                ] {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, ramp_steer, "keyboard", tick_byte, read_flag,
+                            snap.last_edge_qpc, diag_on,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. All live rebindable digital bindings
+        let is_esc_or_bksp_pair = |b: &LiveDigitalBinding| -> bool {
+            let is_eb = |c: InputCond| {
+                matches!(c, InputCond::Key(KEY_ESCAPE) | InputCond::Key(KEY_BACKSPACE) | InputCond::None)
+            };
+            is_eb(b.primary)
+                && is_eb(b.secondary)
+                && (b.primary != InputCond::None || b.secondary != InputCond::None)
+        };
+        let pause_uses_esc = cfg.action_index.get(&394).is_some_and(|&i| {
+            let b = &cfg.digital[i];
+            b.primary == InputCond::Key(KEY_ESCAPE) && b.secondary == InputCond::None
+        });
+        let esc_managed_id = |b: &LiveDigitalBinding| -> bool {
+            matches!(b.action_id, 387 | 397 | 426 | 460 | 650 | 704) && is_esc_or_bksp_pair(b)
+        };
+        for b in &cfg.digital {
+            if is_custom_dispatched_digital(b.action_id, in_vehicle)
+                || (b.action_id == 394 && pause_uses_esc)
+                || esc_managed_id(b)
+            {
+                continue;
+            }
+            // When interactive phone UI is open, yield LMB/RMB weapon/melee/grapple clicks to phone accept/cancel
+            if phone_open
+                && matches!(
+                    b.action_id,
+                    51 | 52
+                        | 53
+                        | 162
+                        | 163
+                        | 186
+                        | 187
+                        | 295
+                        | 296
+                        | 308
+                        | 309
+                        | 310
+                        | 311
+                        | 312
+                        | 313
+                        | 315
+                        | 316
+                        | 317
+                        | 321
+                        | 322
+                        | 323
+                        | 324
+                )
+            {
+                continue;
+            }
+            let (val, src) = eval_live_digital(b, &snap, &eval_ctx);
+            if verbose_on && val == 0.0 && !eval_ctx.allows(b.gate) {
+                let raw_hit = eval_input_cond(b.primary, &snap) || eval_input_cond(b.secondary, &snap);
+                if raw_hit && unsafe { is_action_enabled(base, b.action_id) } {
+                    let mut v = kbm_diag_v().lock();
+                    let now_ms = v.t0.elapsed().as_millis() as u64;
+                    let prev = v.last_gate_block_ms.get(&b.action_id).copied().unwrap_or(0);
+                    if now_ms >= prev.saturating_add(500) {
+                        v.last_gate_block_ms.insert(b.action_id, now_ms);
+                        drop(v);
+                        pc_log!(
+                            "[KBM_DIAG_V] GATE_BLOCKED_DIGITAL aid={} name={} gate={:?} pause={} map={} phone={} wheel={} cur={} m3d={} in_veh={} aiming={} ranged={}",
+                            b.action_id,
+                            b.name,
+                            b.gate,
+                            u8::from(eval_ctx.pause_open),
+                            u8::from(eval_ctx.map_open),
+                            u8::from(eval_ctx.phone_open),
+                            u8::from(eval_ctx.wheel_open),
+                            u8::from(eval_ctx.cursor_ui_active),
+                            u8::from(eval_ctx.in_3d_menu_ctx),
+                            u8::from(eval_ctx.in_vehicle),
+                            u8::from(eval_ctx.aiming_rmb),
+                            u8::from(eval_ctx.has_ranged_weapon_obj),
+                        );
+                    }
+                }
+            }
+            if val != 0.0 {
+                unsafe {
+                    apply_native_kbm_action(
+                        base,
+                        b.action_id,
+                        b.name,
+                        val,
+                        src,
+                        tick_byte,
+                        read_flag,
+                        snap.last_edge_qpc,
+                        diag_on,
+                    );
+                }
+            }
+        }
+
+        // 4b. Unified `Esc` / `Backspace` arbiter (`394` Pause tap, UI cancel `397/426/387`,
+        // `650` Minigame/TV Quit, `704` Script B, `460` 1000ms Hold Quit, and `UNNAMED_B`) with
+        // context-transition release-required latching so safehouse TV quit and Rest never collide.
+        let esc_down = eval_input_cond(InputCond::Key(KEY_ESCAPE), &snap);
+        let bksp_down = eval_input_cond(InputCond::Key(KEY_BACKSPACE), &snap);
+        let esc_blocking_ui = pause_open
+            || map_open
+            || phone_open
+            || settings_open
+            || unsafe { is_action_enabled(base, 671) };
+        let en_650 = unsafe { is_action_enabled(base, 650) };
+        let en_460 = unsafe { is_action_enabled(base, 460) };
+        let en_704 = unsafe { is_action_enabled(base, 704) };
+        let en_ui_cancel =
+            unsafe { is_action_enabled(base, 426) || is_action_enabled(base, 397) };
+        let mut en_unnamed_b_mask: u32 = 0;
+        if eval_ctx.allows(ContextGate::World3D) {
+            for (bit, &aid) in UNNAMED_B_IDS.iter().enumerate() {
+                if bit < 32 && unsafe { is_action_enabled(base, aid) } {
+                    en_unnamed_b_mask |= 1u32 << bit;
+                }
+            }
+        }
+        let esc_out = shared_key_logic().lock().eval_esc_dispatch(EscDispatchInputs {
+            esc_down,
+            bksp_down,
+            blocking_ui: esc_blocking_ui,
+            cursor_ui: cursor_ui_active,
+            pause_uses_esc,
+            ctx: EscContextSig {
+                en_650,
+                en_460,
+                en_704,
+                en_ui_cancel,
+                en_unnamed_b_mask,
+                cam_fixed: ped_ptr != 0 && cam_idle_ticks >= 2 && !esc_blocking_ui && !wheel_open,
+            },
+            now_ms: timestamp_ms,
+        });
+        if esc_out.emit_pause_394 && eval_ctx.allows(ContextGate::NotPause) {
+            unsafe {
+                apply_native_kbm_action(
+                    base,
+                    394,
+                    "INPUT_FRONTEND_PAUSE",
+                    1.0,
+                    "keyboard",
+                    tick_byte,
+                    read_flag,
+                    snap.last_edge_qpc,
+                    diag_on,
+                );
+            }
+        }
+        if esc_out.emit_ui_cancel {
+            for &(aid, nm) in &[
+                (397u32, "INPUT_FRONTEND_CANCEL"),
+                (426u32, "INPUT_GAME_MENU_CANCEL"),
+                (387u32, "INPUT_FRONTEND_RRIGHT"),
+            ] {
+                if cfg.action_index.get(&aid).is_some_and(|&i| esc_managed_id(&cfg.digital[i])) {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, 1.0, "keyboard", tick_byte, read_flag,
+                            snap.last_edge_qpc, diag_on,
+                        );
+                    }
+                }
+            }
+        }
+        if esc_out.emit_minigame_quit_650
+            && cfg.action_index.get(&650).is_some_and(|&i| esc_managed_id(&cfg.digital[i]))
+        {
+            unsafe {
+                apply_native_kbm_action(
+                    base, 650, "INPUT_MINIGAME_QUIT", 1.0, "keyboard", tick_byte, read_flag,
+                    snap.last_edge_qpc, diag_on,
+                );
+            }
+        }
+        if esc_out.emit_script_b_704
+            && eval_ctx.allows(ContextGate::World3D)
+            && cfg.action_index.get(&704).is_some_and(|&i| esc_managed_id(&cfg.digital[i]))
+        {
+            unsafe {
+                apply_native_kbm_action(
+                    base, 704, "INPUT_SCRIPT_RRIGHT", 1.0, "keyboard", tick_byte, read_flag,
+                    snap.last_edge_qpc, diag_on,
+                );
+            }
+        }
+        if esc_out.emit_quit_460
+            && cfg.action_index.get(&460).is_some_and(|&i| esc_managed_id(&cfg.digital[i]))
+        {
+            unsafe {
+                apply_native_kbm_action(
+                    base, 460, "INPUT_QUIT", 1.0, "keyboard", tick_byte, read_flag,
+                    snap.last_edge_qpc, diag_on,
+                );
+            }
+        }
+        if esc_out.emit_unnamed_b_mask != 0 && eval_ctx.allows(ContextGate::World3D) {
+            for (bit, &aid) in UNNAMED_B_IDS.iter().enumerate() {
+                if bit < 32 && (esc_out.emit_unnamed_b_mask & (1u32 << bit)) != 0 {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, "UNNAMED_B", 1.0, "keyboard", tick_byte, read_flag,
+                            snap.last_edge_qpc, diag_on,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4c. Unnamed contextual/script/minigame/inspect `data.rpf P` fallback actions
+        // (1:1 parity with `pc_icon_id_for_xbox_fallback`; gated by RAGE's own `is_action_enabled`).
+        for grp in UNNAMED_P_DIGITAL_FALLBACKS {
+            if grp.tag == "UNNAMED_B" {
+                continue;
+            }
+            // Yield unnamed LT/RT mouse triggers while interactive phone UI is open
+            if phone_open && matches!(grp.tag, "UNNAMED_LT" | "UNNAMED_RT") {
+                continue;
+            }
+            let (pressed, src) = if eval_input_cond(grp.primary, &snap) {
+                (true, cond_source_tag(grp.primary))
+            } else if eval_input_cond(grp.secondary, &snap) {
+                (true, cond_source_tag(grp.secondary))
+            } else {
+                (false, "keyboard")
+            };
+            if !eval_ctx.allows(grp.gate) {
+                if verbose_on && pressed {
+                    for &aid in grp.ids {
+                        if unsafe { is_action_enabled(base, aid) } {
+                            let mut v = kbm_diag_v().lock();
+                            let now_ms = v.t0.elapsed().as_millis() as u64;
+                            let prev = v.last_gate_block_ms.get(&aid).copied().unwrap_or(0);
+                            if now_ms >= prev.saturating_add(500) {
+                                v.last_gate_block_ms.insert(aid, now_ms);
+                                drop(v);
+                                pc_log!(
+                                    "[KBM_DIAG_V] GATE_BLOCKED_UNNAMED aid={} tag={} gate={:?} pause={} map={} phone={} wheel={} ranged={}",
+                                    aid,
+                                    grp.tag,
+                                    grp.gate,
+                                    u8::from(eval_ctx.pause_open),
+                                    u8::from(eval_ctx.map_open),
+                                    u8::from(eval_ctx.phone_open),
+                                    u8::from(eval_ctx.wheel_open),
+                                    u8::from(eval_ctx.has_ranged_weapon_obj),
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if pressed {
+                for &aid in grp.ids {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base,
+                            aid,
+                            grp.tag,
+                            1.0,
+                            src,
+                            tick_byte,
+                            read_flag,
+                            snap.last_edge_qpc,
+                            diag_on,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Phone mouse shortcuts when phone UI is open (LMB accept, RMB cancel, WASD nav)
+        if phone_open && !pause_open && !map_open {
+            if (snap.mouse_btns & MOUSE_BTN_LEFT) != 0 {
+                for &(aid, nm) in &[
+                    (396u32, "INPUT_FRONTEND_ACCEPT"),
+                    (425, "INPUT_GAME_MENU_ACCEPT"),
+                ] {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, 1.0, "mouse", tick_byte, read_flag, snap.last_edge_qpc,
+                            diag_on,
+                        );
+                    }
+                }
+            }
+            if (snap.mouse_btns & MOUSE_BTN_RIGHT) != 0 {
+                for &(aid, nm) in &[
+                    (375u32, "INPUT_CELLPHONE_CANCEL"),
+                    (397, "INPUT_FRONTEND_CANCEL"),
+                    (426, "INPUT_GAME_MENU_CANCEL"),
+                ] {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, 1.0, "mouse", tick_byte, read_flag, snap.last_edge_qpc,
+                            diag_on,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 6. All live axis bindings (using progressive ramp values when ramp_channel is Some,
+        // and generic Raw Input mouse-delta -> analog normalization when mouse_axis != None)
+        for ax in &cfg.axes {
+            let (val, src) = if let Some(ch) = ax.ramp_channel {
+                if !eval_ctx.allows(ax.gate) {
+                    (0.0, "keyboard")
+                } else {
+                    let v = match ch {
+                        RAMP_CH_STEER => ramp_steer,
+                        RAMP_CH_ROLL => ramp_roll,
+                        RAMP_CH_PITCH => ramp_pitch,
+                        _ => eval_live_axis(ax, &snap, &eval_ctx).0,
+                    };
+                    (v, "keyboard")
+                }
+            } else {
+                eval_live_axis(ax, &snap, &eval_ctx)
+            };
+            if val.abs() > 0.001 {
+                unsafe {
+                    apply_native_kbm_action(
+                        base,
+                        ax.action_id,
+                        ax.name,
+                        val,
+                        src,
+                        tick_byte,
+                        read_flag,
+                        snap.last_edge_qpc,
+                        diag_on,
+                    );
+                }
+            }
+        }
+
+        // 6b. Scene-exclusive unnamed analog stick fallbacks (`UNNAMED_P_ANALOG_FALLBACKS`)
+        for grp in UNNAMED_P_ANALOG_FALLBACKS {
+            let probe = LiveAxisBinding {
+                action_id: 0,
+                name: grp.tag,
+                neg_primary: grp.neg_primary,
+                neg_secondary: grp.neg_secondary,
+                pos_primary: grp.pos_primary,
+                pos_secondary: grp.pos_secondary,
+                gate: grp.gate,
+                ramp_channel: None,
+                mouse_axis: grp.mouse_axis,
+            };
+            let (val, src) = eval_live_axis(&probe, &snap, &eval_ctx);
+            if val.abs() > 0.001 {
+                for &aid in grp.ids {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base,
+                            aid,
+                            grp.tag,
+                            val,
+                            src,
+                            tick_byte,
+                            read_flag,
+                            snap.last_edge_qpc,
+                            diag_on,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 6c. Native `ActionNode[6..=11]` (`INPUT_LOOK_LR/UD` & `LOOK_*_ONLY`) mouse velocity
+        // population for all secondary camera/aim/script consumers (`0x04a20480` across 7 camera
+        // vtables, `0x00b69ce0` auto-center override, `0x007c8450`, `0x02f8e380`, `.ysc` scripts).
+        // `gta6_pc_kbm_camera_look_update` masks ONLY KBM-written slots across `0x00e4e3d0` so
+        // `camThirdPersonCamera` / `camFirstPersonShooterCamera` keep exact 1:1 raw-count mouse
+        // look with zero double-rotation while Xbox gamepad right-stick remains 100% untouched.
+        if eval_ctx.mouse_analog_ok && !eval_ctx.wheel_open && (snap.mouse_dx != 0 || snap.mouse_dy != 0)
+        {
+            let lx = mouse_delta_to_analog_axis(
+                snap.mouse_dx,
+                snap.dt_sec,
+                snap.mouse_axis_sens,
+                snap.mouse_axis_default_sens,
+                false,
+            );
+            let ly = mouse_delta_to_analog_axis(
+                snap.mouse_dy,
+                snap.dt_sec,
+                snap.mouse_axis_sens,
+                snap.mouse_axis_default_sens,
+                snap.invert_y,
+            );
+            KBM_LOOK_NORM_XY_BITS.store(
+                (lx.to_bits() as u64) | ((ly.to_bits() as u64) << 32),
+                Ordering::Release,
+            );
+            let mut look_mask: u8 = 0;
+            let look_writes: &[(u8, u32, &'static str, f32)] = &[
+                (0, 6, "INPUT_LOOK_LR", lx),
+                (1, 7, "INPUT_LOOK_UD", ly),
+                (2, 8, "INPUT_LOOK_UP_ONLY", (-ly).max(0.0)),
+                (3, 9, "INPUT_LOOK_DOWN_ONLY", ly.max(0.0)),
+                (4, 10, "INPUT_LOOK_LEFT_ONLY", (-lx).max(0.0)),
+                (5, 11, "INPUT_LOOK_RIGHT_ONLY", lx.max(0.0)),
+            ];
+            for &(bit, aid, nm, val) in look_writes {
+                if val.abs() > 0.001 {
+                    let wrote = unsafe {
+                        apply_native_kbm_action(
+                            base,
+                            aid,
+                            nm,
+                            val,
+                            "mouse",
+                            tick_byte,
+                            read_flag,
+                            snap.last_edge_qpc,
+                            diag_on,
+                        )
+                    };
+                    if wrote {
+                        look_mask |= 1u8 << bit;
+                    }
+                }
+            }
+            KBM_WROTE_LOOK_MASK.store(look_mask, Ordering::Release);
+        }
+
+        // 7. Shared-key disambiguation: F (50/169), G (784/102/832/91/106/109), H (168/851 vs 191)
+        if eval_ctx.allows(ContextGate::NotUiOverlay) {
+            let f_down = !wheel_open
+                && (eval_input_cond(cfg.special.enter_exit_veh, &snap)
+                    || eval_input_cond(cfg.special.enter_exit_veh_alt, &snap));
+            let g_down = eval_input_cond(cfg.special.g_action, &snap);
+            let h_down = in_vehicle && !wheel_open && eval_input_cond(cfg.special.headlight_roof, &snap);
+            let wheel_784_en = wheel_open && unsafe { is_action_enabled(base, 784) };
+
+            let ((emit_50, emit_169), g_long_106, (emit_168, emit_191)) = {
+                let mut skl = shared_key_logic().lock();
+                let f_res = skl.eval_f_enter_exit(f_down, in_vehicle);
+                let g_long = if wheel_784_en {
+                    if !g_down {
+                        skl.g_held_start_ms = None;
+                        skl.g_long_fired = false;
+                    }
+                    false
+                } else if g_down {
+                    let start = *skl.g_held_start_ms.get_or_insert(timestamp_ms);
+                    if timestamp_ms.wrapping_sub(start) >= G_HOLD_THRESHOLD_MS {
+                        skl.g_long_fired = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    skl.g_held_start_ms = None;
+                    skl.g_long_fired = false;
+                    false
+                };
+                let h_res = if in_vehicle && !wheel_open {
+                    skl.eval_h_headlight_roof(h_down, timestamp_ms)
+                } else {
+                    skl.h_held_start_ms = None;
+                    skl.h_long_fired = false;
+                    (false, false)
+                };
+                (f_res, g_long, h_res)
+            };
+
+            if emit_50 {
+                unsafe {
+                    apply_native_kbm_action(
+                        base, 50, "INPUT_ENTER", 1.0, "keyboard", tick_byte, read_flag,
+                        snap.last_edge_qpc, diag_on,
+                    );
+                }
+            }
+            if emit_169 {
+                unsafe {
+                    apply_native_kbm_action(
+                        base, 169, "INPUT_VEH_EXIT", 1.0, "keyboard", tick_byte, read_flag,
+                        snap.last_edge_qpc, diag_on,
+                    );
+                }
+            }
+            if emit_168 {
+                for &(aid, nm) in &[
+                    (168u32, "INPUT_VEH_HEADLIGHT"),
+                    (851, "INPUT_VEH_HEADLIGHT_HOLD"),
+                ] {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, aid, nm, 1.0, "keyboard", tick_byte, read_flag,
+                            snap.last_edge_qpc, diag_on,
+                        );
+                    }
+                }
+            }
+            if emit_191 {
+                unsafe {
+                    apply_native_kbm_action(
+                        base, 191, "INPUT_VEH_ROOF", 1.0, "keyboard", tick_byte, read_flag,
+                        snap.last_edge_qpc, diag_on,
+                    );
+                }
+            }
+            if g_down {
+                if wheel_784_en {
+                    unsafe {
+                        apply_native_kbm_action(
+                            base, 784, "INPUT_HUD_QUICK_SELECT_DROP_TARGET", 1.0, "keyboard",
+                            tick_byte, read_flag, snap.last_edge_qpc, diag_on,
+                        );
+                    }
+                } else if !wheel_open {
+                    if g_long_106 {
+                        unsafe {
+                            apply_native_kbm_action(
+                                base, 106, "INPUT_DROP_WEAPON", 1.0, "keyboard", tick_byte,
+                                read_flag, snap.last_edge_qpc, diag_on,
+                            );
+                        }
+                    } else {
+                        for &(aid, nm) in &[
+                            (102u32, "INPUT_CONTEXT_SECONDARY"),
+                            (832u32, "INPUT_CONTEXT_ACTION_ALT"),
+                            (91u32, "INPUT_DETONATE"),
+                            (109u32, "INPUT_QUICK_THROW"),
+                        ] {
+                            unsafe {
+                                apply_native_kbm_action(
+                                    base, aid, nm, 1.0, "keyboard", tick_byte, read_flag,
+                                    snap.last_edge_qpc, diag_on,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Feed normalized Win32 client mouse cursor coordinates into INPUT_CURSOR_X/Y (569/570)
+        // during Pause / Native Settings / Cursor UI so native fwui hover, click, and slider drag work.
+        if (pause_open || cursor_ui_active || settings_open)
+            && last_input_device() == ActiveInputDevice::Kbm
+        {
+            let cx = CLIENT_CURSOR_X.load(Ordering::Relaxed);
+            let cy = CLIENT_CURSOR_Y.load(Ordering::Relaxed);
+            let cw = CLIENT_W.load(Ordering::Relaxed).max(1);
+            let ch = CLIENT_H.load(Ordering::Relaxed).max(1);
+            if cx >= 0 && cy >= 0 {
+                let nx = (cx as f32 / cw as f32).clamp(0.0, 1.0);
+                let ny = (cy as f32 / ch as f32).clamp(0.0, 1.0);
+                unsafe {
+                    apply_native_kbm_action(
+                        base, 569, "INPUT_CURSOR_X", nx, "mouse", tick_byte, read_flag,
+                        snap.last_edge_qpc, false,
+                    );
+                    apply_native_kbm_action(
+                        base, 570, "INPUT_CURSOR_Y", ny, "mouse", tick_byte, read_flag,
+                        snap.last_edge_qpc, false,
+                    );
+                }
+            }
+        }
+        drop(cfg_guard);
+    }
+
+    let commit_dirty: unsafe extern "C" fn() =
+        unsafe { std::mem::transmute(base + RVA_ACTION_COMMIT_DIRTY) };
+    unsafe { commit_dirty() };
+
+    crate::pc_input::tick_diag_if_pad_unpolled();
+}
+
+/// Temporarily zeroes `ch.cur` ONLY for KBM-written `ActionNode[6..=11]` across `0x00e4e3d0`
+/// (`orig`) so `camThirdPersonCamera` / `camFirstPersonShooterCamera` do not double-apply mouse
+/// input, while immediately restoring them afterward for `0x00b69ce0`, `0x04a20480`, `0x007c8450`,
+/// and scripts. Xbox gamepad right-stick values (`KBM_WROTE_LOOK_MASK` bit == 0) are never touched.
+#[derive(Clone, Copy)]
+struct SavedLookNodeCh {
+    cur_ptr: *mut f32,
+    val: f32,
+}
+
+unsafe fn mask_kbm_look_nodes_for_orig(base: usize, mask: u8) -> ([SavedLookNodeCh; 24], usize) {
+    let mut saved = [SavedLookNodeCh {
+        cur_ptr: std::ptr::null_mut(),
+        val: 0.0,
+    }; 24];
+    let mut count = 0usize;
+    if mask == 0 {
+        return (saved, 0);
+    }
+    for bit in 0u8..6u8 {
+        if (mask & (1u8 << bit)) == 0 {
+            continue;
+        }
+        let aid = 6u32 + (bit as u32);
+        let Some((node, _)) = (unsafe { resolve_action_node(base, aid) }) else {
+            continue;
+        };
+        let val_state = unsafe { node.add(0xd0) };
+        let nch = unsafe { *(val_state.add(4) as *const u32) }.clamp(1, 4);
+        let chs = unsafe { *(val_state.add(8) as *const *mut u8) };
+        if chs.is_null() {
+            continue;
+        }
+        for c in 0..nch {
+            if count >= saved.len() {
+                break;
+            }
+            let cur_ptr = unsafe { chs.add((c as usize) * 0x30 + 4) as *mut f32 };
+            let cur_val = unsafe { *cur_ptr };
+            if cur_val != 0.0 {
+                saved[count] = SavedLookNodeCh {
+                    cur_ptr,
+                    val: cur_val,
+                };
+                count += 1;
+                unsafe { *cur_ptr = 0.0 };
+            }
+        }
+    }
+    (saved, count)
+}
+
+unsafe fn restore_kbm_look_nodes_after_orig(saved: &[SavedLookNodeCh], count: usize) {
+    for item in &saved[..count] {
+        if !item.cur_ptr.is_null() {
+            unsafe { *item.cur_ptr = item.val };
+        }
+    }
+}
+
+/// Replaces `0x0420a142` (third-person orbit cam — shared by on-foot & vehicle follow cam) and
+/// `0x03220cd3` (first-person/aim cam) calls to `0x00e4e3d0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_camera_look_update(
+    look_state: *mut u8,
+    locked_or_zero: u8,
+) {
+    let base = exe_base();
+    if base == 0 {
+        return;
+    }
+    CAM_LOOK_EPOCH.fetch_add(1, Ordering::Release);
+
+    let orig: unsafe extern "C" fn(*mut u8, u8) =
+        unsafe { std::mem::transmute(base + RVA_CAM_LOOK_UPDATE_ORIG) };
+    let kbm_look_mask = KBM_WROTE_LOOK_MASK.load(Ordering::Acquire);
+    let (saved_look, saved_look_n) = unsafe { mask_kbm_look_nodes_for_orig(base, kbm_look_mask) };
+    unsafe { orig(look_state, locked_or_zero) };
+    unsafe { restore_kbm_look_nodes_after_orig(&saved_look, saved_look_n) };
+
+    // Do NOT consume or discard Raw Input mouse deltas while TAB Weapon Wheel is active —
+    // `eval_and_commit` routes them directly into `WheelRadialSelector` while 3D camera stays frozen.
+    if unsafe { is_wheel_menu_active(base) } {
+        return;
+    }
+
+    let diag_on = kbm_diag_enabled();
+    if diag_on {
+        let mut d = kbm_diag().lock();
+        d.cam_look_ticks += 1;
+        if !look_state.is_null() {
+            let sx = unsafe { *(look_state.add(0x30) as *const f32) };
+            let sy = unsafe { *(look_state.add(0x34) as *const f32) };
+            if (sx - d.last_cam_scale_xy.0).abs() > 0.01
+                || (sy - d.last_cam_scale_xy.1).abs() > 0.01
+            {
+                pc_log!(
+                    "[KBM_DIAG] cam_scale_change ({:.3},{:.3}) -> ({sx:.3},{sy:.3})",
+                    d.last_cam_scale_xy.0,
+                    d.last_cam_scale_xy.1
+                );
+            }
+            d.last_cam_scale_xy = (sx, sy);
+        }
+    }
+
+    let scale_locked = if look_state.is_null() {
+        true
+    } else {
+        let sx = unsafe { *(look_state.add(0x30) as *const f32) };
+        let sy = unsafe { *(look_state.add(0x34) as *const f32) };
+        sx == 0.0 && sy == 0.0
+    };
+    let look_blocked = locked_or_zero != 0
+        || scale_locked
+        || is_settings_open()
+        || unsafe { is_system_ui_showing(base) }
+        || unsafe { is_pause_menu_open(base) }
+        || unsafe { is_map_menu_active(base) }
+        || unsafe { is_cursor_ui_active(base) }
+        || unsafe { is_cutscene_skip_active(base) }
+        || !unsafe { is_action_enabled(base, ACTION_ID_LOOK_LR) }
+        || !unsafe { is_action_enabled(base, ACTION_ID_LOOK_UD) };
+
+    let cur_tick = unsafe { *((base + RVA_ACTION_TICK_BYTE) as *const u8) };
+    let (fresh_delta, live_btns) = {
+        let mut col = collector().lock();
+        let d = col.take_mouse_delta();
+        let btns = col.mouse_buttons_held;
+        if crate::diag_input_rec::mode_fast() == 2 && (d.0 != 0 || d.1 != 0) {
+            crate::diag_input_rec::publish_live_mouse(d.0, d.1, btns);
+        }
+        (d, btns)
+    };
+
+    let (sum_dx, sum_dy, prev_discarded, is_multi_cam) = {
+        let mut share = cam_frame_mouse().lock();
+        let res = share.resolve_for_camera(cur_tick, look_state as usize, look_blocked, fresh_delta);
+        if res.3 && kbm_diag_verbose_enabled() && !share.multi_cam_logged {
+            share.multi_cam_logged = true;
+            let n_cams = share.applied_len;
+            drop(share);
+            pc_log!(
+                "[KBM_DIAG_V] MULTI_CAM_SHARE tick={cur_tick} cams={n_cams} d=({},{}) ptr={:#x}",
+                res.0,
+                res.1,
+                look_state as usize
+            );
+        }
+        res
+    };
+
+    if diag_on && (prev_discarded.0 != 0 || prev_discarded.1 != 0) {
+        let mut d = kbm_diag().lock();
+        d.mouse_discard_count += 1;
+        d.mouse_discard_dx = d.mouse_discard_dx.saturating_add(prev_discarded.0);
+        d.mouse_discard_dy = d.mouse_discard_dy.saturating_add(prev_discarded.1);
+    }
+
+    if look_blocked {
+        if kbm_diag_verbose_enabled() && (fresh_delta.0 != 0 || fresh_delta.1 != 0) {
+            let mut v = kbm_diag_v().lock();
+            let now_ms = v.t0.elapsed().as_millis() as u64;
+            if now_ms >= v.last_cam_block_ms.saturating_add(250) {
+                v.last_cam_block_ms = now_ms;
+                drop(v);
+                let (sx, sy) = if look_state.is_null() {
+                    (0.0, 0.0)
+                } else {
+                    unsafe {
+                        (
+                            *(look_state.add(0x30) as *const f32),
+                            *(look_state.add(0x34) as *const f32),
+                        )
+                    }
+                };
+                pc_log!(
+                    "[KBM_DIAG_V] CAM_LOOK_BLOCKED d=({},{}) locked={locked_or_zero} scale_locked={} scale=({sx:.3},{sy:.3}) settings={} sys_ui={} pause={} map={} cur={} cut={} en6={} en7={}",
+                    fresh_delta.0,
+                    fresh_delta.1,
+                    u8::from(scale_locked),
+                    u8::from(is_settings_open()),
+                    u8::from(unsafe { is_system_ui_showing(base) }),
+                    u8::from(unsafe { is_pause_menu_open(base) }),
+                    u8::from(unsafe { is_map_menu_active(base) }),
+                    u8::from(unsafe { is_cursor_ui_active(base) }),
+                    u8::from(unsafe { is_cutscene_skip_active(base) }),
+                    u8::from(unsafe { is_action_enabled(base, ACTION_ID_LOOK_LR) }),
+                    u8::from(unsafe { is_action_enabled(base, ACTION_ID_LOOK_UD) }),
+                );
+            }
+        }
+        return;
+    }
+
+    if sum_dx == 0 && sum_dy == 0 {
+        // Leave `[look_state+0x10/+0x8c/+0x90/+0x94/+0x3c0]` untouched when mouse is idle so RAGE's
+        // native vehicle follow-cam auto-centers naturally behind moving vehicles!
+        return;
+    }
+
+    let in_veh = LAST_IN_VEHICLE.load(Ordering::Relaxed);
+    let aiming = LAST_AIMING_RMB.load(Ordering::Relaxed) || (live_btns & MOUSE_BTN_RIGHT) != 0;
+    let (sens, invert_y, mode_tag) = {
+        let cfg = live_config().read();
+        if aiming {
+            (cfg.sens_aim, cfg.invert_y, "aim")
+        } else if in_veh {
+            (cfg.sens_drive, cfg.invert_y, "drive")
+        } else {
+            (cfg.sens_walk, cfg.invert_y, "walk")
+        }
+    };
+    let (dyaw_rad, dpitch_rad) = compute_mouse_look_rad(sum_dx, sum_dy, sens, invert_y);
+
+    // Mirror normalized mouse velocity into `[look_state + 0x10/+0x14]` (`raw_stick`),
+    // `[look_state + 0x8c]` (`squared_mag`, checked by `0x00b69ce0` when `[rdx+0x40] != 0`), and
+    // `[look_state + 0x3c0]` (`stick_mag`) so RAGE's auto-center/constraint helpers recognize live
+    // KBM look identically to Xbox right-stick deflection.
+    let packed_xy = KBM_LOOK_NORM_XY_BITS.load(Ordering::Acquire);
+    let (mut norm_x, mut norm_y) = (
+        f32::from_bits(packed_xy as u32),
+        f32::from_bits((packed_xy >> 32) as u32),
+    );
+    if norm_x == 0.0 && norm_y == 0.0 {
+        norm_x = ((sum_dx as f32) / 15.0).clamp(-1.0, 1.0);
+        norm_y = (((if invert_y { -sum_dy } else { sum_dy }) as f32) / 15.0).clamp(-1.0, 1.0);
+    }
+    if norm_x == 0.0 && sum_dx != 0 {
+        norm_x = if sum_dx > 0 { 0.05 } else { -0.05 };
+    }
+    if norm_y == 0.0 && sum_dy != 0 {
+        let y_sign = if invert_y { -sum_dy } else { sum_dy };
+        norm_y = if y_sign > 0 { 0.05 } else { -0.05 };
+    }
+    let norm_sq = norm_x * norm_x + norm_y * norm_y;
+    let norm_mag = norm_sq.sqrt();
+
+    let (post_yaw, post_pitch) = unsafe {
+        let yaw_ptr = look_state as *mut f32;
+        let pitch_ptr = look_state.add(4) as *mut f32;
+        *yaw_ptr += dyaw_rad;
+        *pitch_ptr += dpitch_rad;
+        *(look_state.add(0x10) as *mut f32) = norm_x;
+        *(look_state.add(0x14) as *mut f32) = norm_y;
+        *(look_state.add(0x8c) as *mut f32) = norm_sq;
+        *(look_state.add(0x3c0) as *mut f32) = norm_mag;
+        let now_ms = *((base + RVA_GAME_TIME_MS) as *const u32);
+        *(look_state.add(0x90) as *mut u32) = now_ms;
+        *look_state.add(0x94) = 1u8;
+        (*yaw_ptr, *pitch_ptr)
+    };
+
+    if diag_on && !is_multi_cam {
+        let mut d = kbm_diag().lock();
+        d.mouse_applied_ticks += 1;
+        match mode_tag {
+            "aim" => d.aim_look_ticks += 1,
+            "drive" => d.drive_look_ticks += 1,
+            _ => d.walk_look_ticks += 1,
+        }
+        d.mouse_sum_dx = d.mouse_sum_dx.saturating_add(sum_dx);
+        d.mouse_sum_dy = d.mouse_sum_dy.saturating_add(sum_dy);
+        d.mouse_sum_dyaw_deg += dyaw_rad.to_degrees() as f64;
+        d.mouse_sum_dpitch_deg += dpitch_rad.to_degrees() as f64;
+        if sum_dx != 0 {
+            d.note_first_action(ACTION_ID_LOOK_LR, "INPUT_LOOK_LR", dyaw_rad.to_degrees(), "mouse");
+        }
+        if sum_dy != 0 {
+            d.note_first_action(ACTION_ID_LOOK_UD, "INPUT_LOOK_UD", dpitch_rad.to_degrees(), "mouse");
+        }
+        if (aiming || (live_btns & MOUSE_BTN_LEFT) != 0) && d.aim_fire_ray_samples < 16 {
+            d.aim_fire_ray_samples += 1;
+            let n = d.aim_fire_ray_samples;
+            drop(d);
+            pc_log!(
+                "[KBM_DIAG] aim_cam_ray #{n} mode={mode_tag} sens={sens:.3} d=({sum_dx},{sum_dy}) cam_yaw={:.4} cam_pitch={:.4} firing={}",
+                post_yaw,
+                post_pitch,
+                u8::from((live_btns & MOUSE_BTN_LEFT) != 0)
+            );
+        }
+    }
+}
+
+/// Build-time replacement for `0x036f1a1a: call 0x036f1e10` inside `Lockpick::Update` (`0x036f1970`).
+/// Drives BOTH single-stick Lockpick (`mode 0/1`) and dual-stick Car Hotwire / Lockpick (`mode 2`)
+/// on PC KBM via ONE unified Hold-to-Rise / Release-to-Fall gauge (`LMB` / `Space` / `Enter`),
+/// leaving Xbox controller raw single/dual-stick behavior 100% untouched whenever pad sticks deflect.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_lockpick_read_sticks(
+    this_ptr: *mut u8,
+    ped_ptr: *mut u8,
+) {
+    let base = exe_base();
+    if base == 0 || this_ptr.is_null() {
+        return;
+    }
+    let orig: unsafe extern "C" fn(*mut u8, *mut u8) =
+        unsafe { std::mem::transmute(base + RVA_LOCKPICK_READ_STICKS_ORIG) };
+    unsafe { orig(this_ptr, ped_ptr) };
+
+    // Always yield 100% to Xbox controller whenever either pad stick deflects.
+    let pad_mag1 = unsafe { *(this_ptr.add(0x100) as *const f32) };
+    let pad_mag2 = unsafe { *(this_ptr.add(0x120) as *const f32) };
+    if pad_mag1 > 0.05 || pad_mag2 > 0.05 {
+        lockpick_gauge().lock().reset();
+        return;
+    }
+
+    let cfg_ptr = unsafe { *(this_ptr.add(0x168) as *const *const u8) };
+    let num_stages = unsafe { *(this_ptr.add(0x144) as *const u32) };
+    let stage = unsafe { *(this_ptr.add(0x10) as *const u32) };
+    if cfg_ptr.is_null() || num_stages == 0 || stage >= num_stages {
+        return;
+    }
+
+    // Read KBM hold state (`LMB` primary matching HUD `[LMB]`, or `Space` / `Enter` confirm).
+    let (has_focus, hold_down) = {
+        let col = collector().lock();
+        let alt = col.kb_held[KEY_LALT as usize] || col.kb_held[KEY_RALT as usize];
+        let hold = (col.mouse_buttons_held & MOUSE_BTN_LEFT) != 0
+            || col.kb_held[KEY_SPACE as usize]
+            || (!alt && (col.kb_held[KEY_ENTER as usize] || col.kb_held[KEY_NUMPAD_ENTER as usize]));
+        (col.has_focus, hold)
+    };
+    let ui_blocked = !has_focus
+        || is_settings_open()
+        || is_capture_guard_active()
+        || unsafe { is_system_ui_showing(base) }
+        || unsafe { is_pause_menu_open(base) }
+        || unsafe { is_map_menu_active(base) };
+    let effective_hold = hold_down && !ui_blocked;
+
+    let now_qpc = query_qpc();
+    let mut g = lockpick_gauge().lock();
+    if !effective_hold && g.u <= 0.001 && last_input_device() == ActiveInputDevice::Gamepad {
+        return;
+    }
+    let dt_sec = if g.last_qpc > 0 && now_qpc > g.last_qpc {
+        (((now_qpc - g.last_qpc) as f64) / qpc_freq_hz()) as f32
+    } else {
+        1.0 / 60.0
+    };
+    g.last_qpc = now_qpc;
+
+    let stage_idx = stage.min(num_stages - 1) as usize;
+    let cfg_vtbl = unsafe { *(cfg_ptr as *const *const usize) };
+    if cfg_vtbl.is_null() {
+        return;
+    }
+    let is_cfg_type: unsafe extern "C" fn(*const u8, u32) -> u8 =
+        unsafe { std::mem::transmute(*cfg_vtbl.add(1)) };
+    let is_dual = unsafe { is_cfg_type(cfg_ptr, HASH_LOCKPICK_CFG_DUAL) != 0 };
+    let is_single = !is_dual && unsafe { is_cfg_type(cfg_ptr, HASH_LOCKPICK_CFG_SINGLE) != 0 };
+    if !is_dual && !is_single {
+        return;
+    }
+
+    let targets1_ptr = unsafe { *(this_ptr.add(0x148) as *const *const f32) };
+    let arr1_ptr = unsafe { *(cfg_ptr.add(0x08) as *const *const u8) };
+    if targets1_ptr.is_null() || arr1_ptr.is_null() {
+        return;
+    }
+    let arc1_start = unsafe { *(arr1_ptr.add(stage_idx * 0x40 + 0x04) as *const f32) };
+    let arc1_end = unsafe { *(arr1_ptr.add(stage_idx * 0x40 + 0x08) as *const f32) };
+    let target1 = unsafe { *targets1_ptr.add(stage_idx) };
+
+    let diag_on = kbm_diag_enabled();
+    if is_dual {
+        let targets2_ptr = unsafe { *(this_ptr.add(0x158) as *const *const f32) };
+        let arr2_ptr = unsafe { *(cfg_ptr.add(0x18) as *const *const u8) };
+        if targets2_ptr.is_null() || arr2_ptr.is_null() {
+            return;
+        }
+        let arc2_start = unsafe { *(arr2_ptr.add(stage_idx * 0x40 + 0x04) as *const f32) };
+        let arc2_end = unsafe { *(arr2_ptr.add(stage_idx * 0x40 + 0x08) as *const f32) };
+        let target2 = unsafe { *targets2_ptr.add(stage_idx) };
+        if let Some((a1, a2, mag, u_tgt)) = g.eval_dual_stick(
+            effective_hold,
+            dt_sec,
+            this_ptr as usize,
+            stage,
+            arc1_start,
+            arc1_end,
+            target1,
+            arc2_start,
+            arc2_end,
+            target2,
+        ) {
+            let (x1, y1) = lockpick_stick_xy(a1, mag);
+            let (x2, y2) = lockpick_stick_xy(a2, mag);
+            let m2 = mag * mag;
+            unsafe {
+                *(this_ptr.add(0x108) as *mut f32) = x1;
+                *(this_ptr.add(0x10c) as *mut f32) = y1;
+                *(this_ptr.add(0x110) as *mut f32) = x1;
+                *(this_ptr.add(0x114) as *mut f32) = y1;
+                *(this_ptr.add(0xf8) as *mut f32) = m2;
+                *(this_ptr.add(0xfc) as *mut f32) = m2;
+                *(this_ptr.add(0x100) as *mut f32) = mag;
+                *(this_ptr.add(0x104) as *mut f32) = a1;
+
+                *(this_ptr.add(0x128) as *mut f32) = x2;
+                *(this_ptr.add(0x12c) as *mut f32) = y2;
+                *(this_ptr.add(0x130) as *mut f32) = x2;
+                *(this_ptr.add(0x134) as *mut f32) = y2;
+                *(this_ptr.add(0x118) as *mut f32) = m2;
+                *(this_ptr.add(0x11c) as *mut f32) = m2;
+                *(this_ptr.add(0x120) as *mut f32) = mag;
+                *(this_ptr.add(0x124) as *mut f32) = a2;
+            }
+            if diag_on {
+                g.diag_samples += 1;
+                if g.diag_samples <= 12 || g.diag_samples % 30 == 0 {
+                    let prog = unsafe { *(this_ptr.add(0x40) as *const f32) };
+                    pc_log!(
+                        "[KBM_DIAG] lockpick_dual stg={stage}/{num_stages} hold={} u={:.3} u_tgt={:.3} a1={:.2} a2={:.2} prog={:.3}",
+                        u8::from(effective_hold),
+                        g.u,
+                        u_tgt,
+                        a1,
+                        a2,
+                        prog
+                    );
+                }
+            }
+        }
+    } else if let Some((a1, mag, u_tgt)) = g.eval_single_stick(
+        effective_hold,
+        dt_sec,
+        this_ptr as usize,
+        stage,
+        arc1_start,
+        arc1_end,
+        target1,
+    ) {
+        let (x1, y1) = lockpick_stick_xy(a1, mag);
+        let m2 = mag * mag;
+        unsafe {
+            *(this_ptr.add(0x108) as *mut f32) = x1;
+            *(this_ptr.add(0x10c) as *mut f32) = y1;
+            *(this_ptr.add(0x110) as *mut f32) = x1;
+            *(this_ptr.add(0x114) as *mut f32) = y1;
+            *(this_ptr.add(0xf8) as *mut f32) = m2;
+            *(this_ptr.add(0xfc) as *mut f32) = m2;
+            *(this_ptr.add(0x100) as *mut f32) = mag;
+            *(this_ptr.add(0x104) as *mut f32) = a1;
+        }
+        if diag_on {
+            g.diag_samples += 1;
+            if g.diag_samples <= 12 || g.diag_samples % 30 == 0 {
+                let prog = unsafe { *(this_ptr.add(0x40) as *const f32) };
+                pc_log!(
+                    "[KBM_DIAG] lockpick_single stg={stage}/{num_stages} hold={} u={:.3} u_tgt={:.3} a1={:.2} prog={:.3}",
+                    u8::from(effective_hold),
+                    g.u,
+                    u_tgt,
+                    a1,
+                    prog
+                );
+            }
+        }
+    }
+}
+
+/// Replaces `0x02322ec3` (`call 0x02324020` in `MapInputHandler::Update`).
+/// Returns native `MapCam*` and applies PC mouse drag-pan (`MapAddTargetDelta` `0x022daac0`)
+/// when LMB or MMB is dragged on the Big Map.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_map_get_cam(map_mgr_30: *mut u8) -> *mut u8 {
+    let base = exe_base();
+    if base == 0 {
+        return std::ptr::null_mut();
+    }
+    type FnGetCam = unsafe extern "system" fn(*mut u8) -> *mut u8;
+    let orig: FnGetCam = unsafe { std::mem::transmute(base + RVA_MAP_GET_CAM_ORIG) };
+    let cam = unsafe { orig(map_mgr_30) };
+    if cam.is_null() || is_settings_open() || last_input_device() != ActiveInputDevice::Kbm {
+        return cam;
+    }
+    let (dx, dy) = collector().lock().take_map_drag_delta();
+    if dx.abs() + dy.abs() > 0 {
+        let zoom_scale = unsafe { *(cam.add(0x314) as *const f32) };
+        let scale = if zoom_scale.is_finite() && zoom_scale > 0.01 {
+            zoom_scale * 0.0025
+        } else {
+            1.5
+        };
+        #[repr(C, align(16))]
+        struct Vec4([f32; 4]);
+        let delta = Vec4([-(dx as f32) * scale, (dy as f32) * scale, 0.0, 0.0]);
+        type FnPan = unsafe extern "C" fn(*mut u8, *const Vec4);
+        let add_delta: FnPan = unsafe { std::mem::transmute(base + RVA_MAP_ADD_TARGET_DELTA) };
+        unsafe { add_delta(cam, &delta) };
+        if kbm_diag_enabled() {
+            kbm_diag().lock().map_drag_pans += 1;
+        }
+    }
+    cam
+}
+
+/// Replaces `0x02323392` (`call 0x023246d0` `MapSetCursorNorm` in `MapInputHandler::Update`).
+/// Feeds normalized Win32 client mouse coordinates `(0.0..1.0, 0.0..1.0)` when KBM is active.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_map_set_cursor(map_handler: *mut u8, norm_xy: *mut f32) {
+    let base = exe_base();
+    if base == 0 {
+        return;
+    }
+    if !norm_xy.is_null() && !is_settings_open() && last_input_device() == ActiveInputDevice::Kbm {
+        let cx = CLIENT_CURSOR_X.load(Ordering::Relaxed);
+        let cy = CLIENT_CURSOR_Y.load(Ordering::Relaxed);
+        let cw = CLIENT_W.load(Ordering::Relaxed).max(1);
+        let ch = CLIENT_H.load(Ordering::Relaxed).max(1);
+        if cx >= 0 && cy >= 0 {
+            let nx = (cx as f32 / cw as f32).clamp(0.0, 1.0);
+            let ny = (cy as f32 / ch as f32).clamp(0.0, 1.0);
+            unsafe {
+                *norm_xy = nx;
+                *norm_xy.add(1) = ny;
+            }
+            if kbm_diag_enabled() {
+                kbm_diag().lock().map_cursor_writes += 1;
+            }
+        }
+    }
+    type FnSetCur = unsafe extern "system" fn(*mut u8, *mut f32);
+    let orig: FnSetCur = unsafe { std::mem::transmute(base + RVA_MAP_SET_CURSOR_ORIG) };
+    unsafe { orig(map_handler, norm_xy) };
+}
+
+// ============================================================================
+// Default-OFF Hidden-Desktop KBM Test Driver (`GTA6_KBM_TEST_SCRIPT`)
+// ============================================================================
+
+const TEST_DRIVER_DEVICE_ID: usize = 0xDEAD_7E57;
+
+#[derive(Clone, Debug, PartialEq)]
+enum TestStepKind {
+    Keys(Vec<(u16, u16, u16)>),
+    MouseBtns(u8),
+    MouseMove(i64, i64),
+    Wheel(i32),
+    TapKey((u16, u16, u16)),
+    TapMouse(u8),
+    FocusLoss,
+    FocusGain,
+    MapCursor(f32, f32),
+    Rebind(u32, bool, String),
+    SaveCfg,
+    ReloadCfg,
+    IconMode(u8),
+    PadActive,
+}
+
+#[derive(Clone, Debug)]
+struct KbmTestStep {
+    start_ms: u64,
+    dur_ms: u64,
+    time_base: u8, // 0 = process start, 1 = '@' WORLD_ANCHOR, 2 = '$' TELEPORT_SETTLED
+    kind: TestStepKind,
+    active: bool,
+    fired_once: bool,
+    sent_dx: i64,
+    sent_dy: i64,
+}
+
+fn token_to_mouse_btn(tok: &str) -> Option<u8> {
+    match tok.trim().to_ascii_uppercase().as_str() {
+        "LMB" | "MOUSE1" => Some(MOUSE_BTN_LEFT),
+        "RMB" | "MOUSE2" => Some(MOUSE_BTN_RIGHT),
+        "MMB" | "MOUSE3" => Some(MOUSE_BTN_MIDDLE),
+        "X1" | "MOUSE4" => Some(MOUSE_BTN_X1),
+        "X2" | "MOUSE5" => Some(MOUSE_BTN_X2),
+        _ => None,
+    }
+}
+
+fn mouse_btn_flags(mask: u8, down: bool) -> u16 {
+    let mut fl = 0u16;
+    if (mask & MOUSE_BTN_LEFT) != 0 {
+        fl |= if down { RI_MOUSE_LEFT_BUTTON_DOWN } else { RI_MOUSE_LEFT_BUTTON_UP } as u16;
+    }
+    if (mask & MOUSE_BTN_RIGHT) != 0 {
+        fl |= if down { RI_MOUSE_RIGHT_BUTTON_DOWN } else { RI_MOUSE_RIGHT_BUTTON_UP } as u16;
+    }
+    if (mask & MOUSE_BTN_MIDDLE) != 0 {
+        fl |= if down { RI_MOUSE_MIDDLE_BUTTON_DOWN } else { RI_MOUSE_MIDDLE_BUTTON_UP } as u16;
+    }
+    if (mask & MOUSE_BTN_X1) != 0 {
+        fl |= if down { RI_MOUSE_BUTTON_4_DOWN } else { RI_MOUSE_BUTTON_4_UP } as u16;
+    }
+    if (mask & MOUSE_BTN_X2) != 0 {
+        fl |= if down { RI_MOUSE_BUTTON_5_DOWN } else { RI_MOUSE_BUTTON_5_UP } as u16;
+    }
+    fl
+}
+
+fn token_to_scancode(tok: &str) -> Option<(u16, u16, u16)> {
+    let e0 = RI_KEY_E0 as u16;
+    match tok.trim().to_ascii_uppercase().as_str() {
+        "ESC" | "ESCAPE" => Some((0x01, 0, KEY_ESCAPE)),
+        "1" => Some((0x02, 0, b'1' as u16)),
+        "2" => Some((0x03, 0, b'2' as u16)),
+        "3" => Some((0x04, 0, b'3' as u16)),
+        "4" => Some((0x05, 0, b'4' as u16)),
+        "5" => Some((0x06, 0, b'5' as u16)),
+        "6" => Some((0x07, 0, b'6' as u16)),
+        "7" => Some((0x08, 0, b'7' as u16)),
+        "8" => Some((0x09, 0, b'8' as u16)),
+        "9" => Some((0x0A, 0, b'9' as u16)),
+        "0" => Some((0x0B, 0, b'0' as u16)),
+        "MINUS" => Some((0x0C, 0, KEY_MINUS)),
+        "PLUS" => Some((0x0D, 0, KEY_PLUS)),
+        "BACKSPACE" | "BS" => Some((0x0E, 0, KEY_BACKSPACE)),
+        "TAB" => Some((0x0F, 0, KEY_TAB)),
+        "Q" => Some((0x10, 0, b'Q' as u16)),
+        "W" => Some((0x11, 0, b'W' as u16)),
+        "E" => Some((0x12, 0, b'E' as u16)),
+        "R" => Some((0x13, 0, b'R' as u16)),
+        "T" => Some((0x14, 0, b'T' as u16)),
+        "Y" => Some((0x15, 0, b'Y' as u16)),
+        "U" => Some((0x16, 0, b'U' as u16)),
+        "I" => Some((0x17, 0, b'I' as u16)),
+        "O" => Some((0x18, 0, b'O' as u16)),
+        "P" => Some((0x19, 0, b'P' as u16)),
+        "LBRACKET" => Some((0x1A, 0, KEY_LBRACKET)),
+        "RBRACKET" => Some((0x1B, 0, KEY_RBRACKET)),
+        "ENTER" | "RETURN" => Some((0x1C, 0, KEY_ENTER)),
+        "NUMPAD_ENTER" => Some((0x1C, e0, KEY_ENTER)),
+        "LCTRL" | "CTRL" => Some((0x1D, 0, KEY_LCTRL)),
+        "RCTRL" => Some((0x1D, e0, KEY_RCTRL)),
+        "A" => Some((0x1E, 0, b'A' as u16)),
+        "S" => Some((0x1F, 0, b'S' as u16)),
+        "D" => Some((0x20, 0, b'D' as u16)),
+        "F" => Some((0x21, 0, b'F' as u16)),
+        "G" => Some((0x22, 0, b'G' as u16)),
+        "H" => Some((0x23, 0, b'H' as u16)),
+        "J" => Some((0x24, 0, b'J' as u16)),
+        "K" => Some((0x25, 0, b'K' as u16)),
+        "L" => Some((0x26, 0, b'L' as u16)),
+        "LSHIFT" | "SHIFT" => Some((0x2A, 0, KEY_LSHIFT)),
+        "Z" => Some((0x2C, 0, b'Z' as u16)),
+        "X" => Some((0x2D, 0, b'X' as u16)),
+        "C" => Some((0x2E, 0, b'C' as u16)),
+        "V" => Some((0x2F, 0, b'V' as u16)),
+        "B" => Some((0x30, 0, b'B' as u16)),
+        "N" => Some((0x31, 0, b'N' as u16)),
+        "M" => Some((0x32, 0, b'M' as u16)),
+        "COMMA" => Some((0x33, 0, KEY_COMMA)),
+        "PERIOD" => Some((0x34, 0, KEY_PERIOD)),
+        "RSHIFT" => Some((0x36, 0, KEY_RSHIFT)),
+        "LALT" | "ALT" => Some((0x38, 0, KEY_LALT)),
+        "RALT" => Some((0x38, e0, KEY_RALT)),
+        "SPACE" => Some((0x39, 0, KEY_SPACE)),
+        "CAPSLOCK" | "CAPS" => Some((0x3A, 0, KEY_CAPSLOCK)),
+        "NUM7" => Some((0x47, 0, KEY_NUMPAD7)),
+        "NUM8" => Some((0x48, 0, KEY_NUMPAD8)),
+        "NUM9" => Some((0x49, 0, KEY_NUMPAD9)),
+        "NUM4" => Some((0x4B, 0, KEY_NUMPAD4)),
+        "NUM5" => Some((0x4C, 0, KEY_NUMPAD5)),
+        "NUM6" => Some((0x4D, 0, KEY_NUMPAD6)),
+        "NUM1" => Some((0x4F, 0, KEY_NUMPAD1)),
+        "NUM2" => Some((0x50, 0, KEY_NUMPAD2)),
+        "NUM3" => Some((0x51, 0, KEY_NUMPAD3)),
+        "NUM0" => Some((0x52, 0, KEY_NUMPAD0)),
+        "HOME" => Some((0x47, e0, KEY_HOME)),
+        "UP" => Some((0x48, e0, KEY_UP)),
+        "PAGEUP" | "PGUP" => Some((0x49, e0, KEY_PAGE_UP)),
+        "LEFT" => Some((0x4B, e0, KEY_LEFT)),
+        "RIGHT" => Some((0x4D, e0, KEY_RIGHT)),
+        "END" => Some((0x4F, e0, KEY_END)),
+        "DOWN" => Some((0x50, e0, KEY_DOWN)),
+        "PAGEDOWN" | "PGDN" => Some((0x51, e0, KEY_PAGE_DOWN)),
+        "INSERT" | "INS" => Some((0x52, e0, KEY_INSERT)),
+        "DELETE" | "DEL" => Some((0x53, e0, KEY_DELETE)),
+        _ => None,
+    }
+}
+
+fn parse_kbm_test_script(raw: &str) -> Vec<KbmTestStep> {
+    let mut out = Vec::new();
+    for entry in raw.split(';') {
+        let e = entry.trim();
+        if e.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = e.splitn(3, ':').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let (time_base, start_str) = if let Some(rest) = parts[0].trim().strip_prefix('$') {
+            (2u8, rest)
+        } else if let Some(rest) = parts[0].trim().strip_prefix('@') {
+            (1u8, rest)
+        } else {
+            (0u8, parts[0].trim())
+        };
+        let (Ok(start_ms), Ok(dur_ms)) = (
+            start_str.parse::<u64>(),
+            parts[1].trim().parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let spec = parts[2].trim();
+        let up = spec.to_ascii_uppercase();
+        let kind = if let Some(inner) = up.strip_prefix("MOUSE(").and_then(|s| s.strip_suffix(')')) {
+            let xy: Vec<&str> = inner.split(',').collect();
+            if xy.len() == 2 {
+                if let (Ok(dx), Ok(dy)) = (xy[0].trim().parse::<i64>(), xy[1].trim().parse::<i64>()) {
+                    TestStepKind::MouseMove(dx, dy)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        } else if let Some(inner) = up.strip_prefix("MAPCUR(").and_then(|s| s.strip_suffix(')')) {
+            let xy: Vec<&str> = inner.split(',').collect();
+            if xy.len() == 2 {
+                if let (Ok(nx), Ok(ny)) = (xy[0].trim().parse::<f32>(), xy[1].trim().parse::<f32>()) {
+                    TestStepKind::MapCursor(nx, ny)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        } else if let Some(inner) = up.strip_prefix("REBIND(").and_then(|s| s.strip_suffix(')')) {
+            let ps: Vec<&str> = inner.split(',').collect();
+            if ps.len() >= 2 {
+                if let Ok(aid) = ps[0].trim().parse::<u32>() {
+                    let sec = ps.get(2).is_some_and(|s| s.trim() == "1" || s.trim() == "SEC");
+                    TestStepKind::Rebind(aid, sec, ps[1].trim().to_string())
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        } else if up == "SAVE_CFG" {
+            TestStepKind::SaveCfg
+        } else if up == "RELOAD_CFG" {
+            TestStepKind::ReloadCfg
+        } else if up == "ICON_AUTO" {
+            TestStepKind::IconMode(0)
+        } else if up == "ICON_PC" {
+            TestStepKind::IconMode(1)
+        } else if up == "ICON_XBOX" {
+            TestStepKind::IconMode(2)
+        } else if up == "PAD_ACTIVE" {
+            TestStepKind::PadActive
+        } else if let Some(inner) = up.strip_prefix("WHEEL(").and_then(|s| s.strip_suffix(')')) {
+            if let Ok(delta) = inner.trim().parse::<i32>() {
+                TestStepKind::Wheel(delta)
+            } else {
+                continue;
+            }
+        } else if up == "WHEEL_UP" {
+            TestStepKind::Wheel(120)
+        } else if up == "WHEEL_DOWN" {
+            TestStepKind::Wheel(-120)
+        } else if up == "FOCUS_LOSS" {
+            TestStepKind::FocusLoss
+        } else if up == "FOCUS_GAIN" {
+            TestStepKind::FocusGain
+        } else if let Some(inner) = up.strip_prefix("TAP(").and_then(|s| s.strip_suffix(')')) {
+            if let Some(mb) = token_to_mouse_btn(inner) {
+                TestStepKind::TapMouse(mb)
+            } else if let Some(sc) = token_to_scancode(inner) {
+                TestStepKind::TapKey(sc)
+            } else {
+                continue;
+            }
+        } else {
+            let toks: Vec<&str> = spec.split('+').collect();
+            let mb_mask: u8 = toks
+                .iter()
+                .filter_map(|t| token_to_mouse_btn(t))
+                .fold(0u8, |a, b| a | b);
+            let keys: Vec<(u16, u16, u16)> = toks
+                .iter()
+                .filter_map(|t| token_to_scancode(t))
+                .collect();
+            if mb_mask != 0 && keys.is_empty() {
+                TestStepKind::MouseBtns(mb_mask)
+            } else if !keys.is_empty() {
+                TestStepKind::Keys(keys)
+            } else {
+                continue;
+            }
+        };
+        out.push(KbmTestStep {
+            start_ms,
+            dur_ms: dur_ms.max(1),
+            time_base,
+            kind,
+            active: false,
+            fired_once: false,
+            sent_dx: 0,
+            sent_dy: 0,
+        });
+    }
+    out
+}
+
+struct TestDriverState {
+    t0: Instant,
+    steps: Vec<KbmTestStep>,
+}
+
+static TEST_DRIVER_MODE: AtomicU8 = AtomicU8::new(0);
+static TEST_DRIVER: OnceLock<Mutex<TestDriverState>> = OnceLock::new();
+
+#[inline]
+fn maybe_tick_kbm_test_script() {
+    let m = TEST_DRIVER_MODE.load(Ordering::Relaxed);
+    if m == 1 {
+        return;
+    }
+    if m == 0 {
+        let raw = std::env::var("GTA6_KBM_TEST_SCRIPT").ok().unwrap_or_default();
+        let steps = parse_kbm_test_script(&raw);
+        if steps.is_empty() {
+            TEST_DRIVER_MODE.store(1, Ordering::Release);
+            return;
+        }
+        pc_log!(
+            "[KBM_TEST_DRIVER] armed {} synthetic Raw Input steps (hidden-desktop safe, zero ioPad)",
+            steps.len()
+        );
+        let _ = TEST_DRIVER.set(Mutex::new(TestDriverState {
+            t0: Instant::now(),
+            steps,
+        }));
+        TEST_DRIVER_MODE.store(2, Ordering::Release);
+    }
+
+    let Some(lock) = TEST_DRIVER.get() else {
+        return;
+    };
+    let mut drv = lock.lock();
+    let proc_ms = drv.t0.elapsed().as_millis() as u64;
+    let anc_ms = native_anchor_elapsed_ms();
+    let set_ms = crate::pc_input::native_teleport_settled_elapsed_ms();
+    let qpc = query_qpc();
+    let mut post_wnd_msgs: Vec<(u32, usize, isize)> = Vec::new();
+    {
+        let mut col = collector().lock();
+        for step in drv.steps.iter_mut() {
+            let t = match step.time_base {
+                2 => {
+                    if set_ms < 0 {
+                        continue;
+                    }
+                    set_ms as u64
+                }
+                1 => {
+                    if anc_ms < 0 {
+                        continue;
+                    }
+                    anc_ms as u64
+                }
+                _ => proc_ms,
+            };
+            let in_win = t >= step.start_ms && t < step.start_ms.saturating_add(step.dur_ms);
+            match &step.kind {
+                TestStepKind::Keys(keys) => {
+                    if in_win && !step.active {
+                        step.active = true;
+                        for &(mc, fl, vk) in keys {
+                            col.push_keyboard_packet(TEST_DRIVER_DEVICE_ID, mc, fl, vk, qpc, None);
+                        }
+                    } else if !in_win && step.active {
+                        step.active = false;
+                        for &(mc, fl, vk) in keys {
+                            col.push_keyboard_packet(
+                                TEST_DRIVER_DEVICE_ID,
+                                mc,
+                                fl | (RI_KEY_BREAK as u16),
+                                vk,
+                                qpc,
+                                None,
+                            );
+                        }
+                    }
+                }
+                TestStepKind::MouseBtns(mask) => {
+                    if in_win && !step.active {
+                        step.active = true;
+                        col.push_mouse_packet(
+                            TEST_DRIVER_DEVICE_ID,
+                            0,
+                            mouse_btn_flags(*mask, true),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            qpc,
+                        );
+                    } else if !in_win && step.active {
+                        step.active = false;
+                        col.push_mouse_packet(
+                            TEST_DRIVER_DEVICE_ID,
+                            0,
+                            mouse_btn_flags(*mask, false),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            qpc,
+                        );
+                    }
+                }
+                TestStepKind::MouseMove(total_dx, total_dy) => {
+                    if t >= step.start_ms
+                        && (step.sent_dx != *total_dx || step.sent_dy != *total_dy)
+                    {
+                        let frac = ((t - step.start_ms) as f64 / (step.dur_ms as f64)).clamp(0.0, 1.0);
+                        let target_dx = if t >= step.start_ms + step.dur_ms {
+                            *total_dx
+                        } else {
+                            ((*total_dx as f64) * frac).round() as i64
+                        };
+                        let target_dy = if t >= step.start_ms + step.dur_ms {
+                            *total_dy
+                        } else {
+                            ((*total_dy as f64) * frac).round() as i64
+                        };
+                        let ddx = target_dx - step.sent_dx;
+                        let ddy = target_dy - step.sent_dy;
+                        if ddx != 0 || ddy != 0 {
+                            step.sent_dx = target_dx;
+                            step.sent_dy = target_dy;
+                            col.push_mouse_packet(
+                                TEST_DRIVER_DEVICE_ID,
+                                0,
+                                0,
+                                0,
+                                ddx as i32,
+                                ddy as i32,
+                                0,
+                                0,
+                                qpc,
+                            );
+                        }
+                    }
+                }
+                TestStepKind::Wheel(delta) => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        col.push_mouse_packet(
+                            TEST_DRIVER_DEVICE_ID,
+                            0,
+                            RI_MOUSE_WHEEL as u16,
+                            (*delta as i16) as u16,
+                            0,
+                            0,
+                            0,
+                            0,
+                            qpc,
+                        );
+                    }
+                }
+                TestStepKind::TapKey((mc, fl, vk)) => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        col.push_keyboard_packet(TEST_DRIVER_DEVICE_ID, *mc, *fl, *vk, qpc, None);
+                        col.push_keyboard_packet(
+                            TEST_DRIVER_DEVICE_ID,
+                            *mc,
+                            *fl | (RI_KEY_BREAK as u16),
+                            *vk,
+                            qpc,
+                            None,
+                        );
+                    }
+                }
+                TestStepKind::TapMouse(mask) => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        col.push_mouse_packet(
+                            TEST_DRIVER_DEVICE_ID,
+                            0,
+                            mouse_btn_flags(*mask, true),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            qpc,
+                        );
+                        col.push_mouse_packet(
+                            TEST_DRIVER_DEVICE_ID,
+                            0,
+                            mouse_btn_flags(*mask, false),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            qpc,
+                        );
+                    }
+                }
+                TestStepKind::FocusLoss => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        post_wnd_msgs.push((WM_KILLFOCUS, 0, 0));
+                    }
+                }
+                TestStepKind::FocusGain => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        post_wnd_msgs.push((WM_SETFOCUS, 0, 0));
+                    }
+                }
+                TestStepKind::MapCursor(nx, ny) => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        let cw = CLIENT_W.load(Ordering::Relaxed).max(1);
+                        let ch = CLIENT_H.load(Ordering::Relaxed).max(1);
+                        CLIENT_CURSOR_X.store((*nx * cw as f32).round() as i32, Ordering::Relaxed);
+                        CLIENT_CURSOR_Y.store((*ny * ch as f32).round() as i32, Ordering::Relaxed);
+                        note_kbm_activity("script_mapcur");
+                    }
+                }
+                TestStepKind::Rebind(aid, sec, tok) => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        crate::pc_kbm_icons::programmatic_rebind_by_token(*aid, *sec, tok);
+                    }
+                }
+                TestStepKind::SaveCfg => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        let cfg = live_config().read().clone();
+                        let _ = save_config_to_disk(&cfg);
+                    }
+                }
+                TestStepKind::ReloadCfg => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        reload_live_config_from_disk();
+                    }
+                }
+                TestStepKind::IconMode(m) => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        live_config().write().prompt_mode = match *m {
+                            1 => PromptIconMode::Pc,
+                            2 => PromptIconMode::Xbox,
+                            _ => PromptIconMode::Auto,
+                        };
+                        bump_config_generation();
+                    }
+                }
+                TestStepKind::PadActive => {
+                    if t >= step.start_ms && !step.fired_once {
+                        step.fired_once = true;
+                        crate::pc_kbm_icons::note_gamepad_activity("script_pad");
+                    }
+                }
+            }
+        }
+    }
+    if !post_wnd_msgs.is_empty() {
+        let hwnd = REGISTERED_HWND.load(Ordering::Acquire) as HWND;
+        if !hwnd.is_null() {
+            for (msg, wp, lp) in post_wnd_msgs {
+                unsafe {
+                    let _ = PostMessageW(hwnd, msg, wp, lp);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Comprehensive Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pc_input_icons_def::{
+        PC_ICON_BASE, PC_ICON_KEY_A, PC_ICON_MOUSE_LMB, PC_ICON_MOUSE_RMB, PC_ICON_SPACE,
+        pc_icon_id_for_key, pc_icon_symbol_name,
+    };
+    use crate::pc_kbm_config::{
+        PromptIconMode, parse_config_json, serialize_config_json,
+    };
+    use crate::pc_kbm_icons::{
+        pc_icon_for_input_cond, resolve_pc_icon_for_action_id, resolve_pc_icon_for_token,
+    };
+
+    #[test]
+    fn test_decode_modifiers_and_numpad() {
+        let ls = decode_raw_keyboard(0x2A, 0, 0x10).unwrap();
+        let rs = decode_raw_keyboard(0x36, 0, 0x10).unwrap();
+        assert_eq!(ls.key, KEY_LSHIFT);
+        assert_eq!(rs.key, KEY_RSHIFT);
+        let up = decode_raw_keyboard(0x48, RI_KEY_E0 as u16, 0x26).unwrap();
+        let n8 = decode_raw_keyboard(0x48, 0, 0x68).unwrap();
+        assert_eq!(up.key, KEY_UP);
+        assert_eq!(n8.key, KEY_NUMPAD8);
+        let n_ent = decode_raw_keyboard(0x1C, RI_KEY_E0 as u16, 0x0D).unwrap();
+        assert_eq!(n_ent.key, KEY_NUMPAD_ENTER);
+    }
+
+    #[test]
+    fn test_vehicle_keyboard_ramp_smooth_and_independent() {
+        let mut r = VehicleKeyboardRamp::default();
+        // Smooth steering ramp 0 -> 1 over ~250ms (15 frames @ 60Hz)
+        let mut vals = Vec::new();
+        for _ in 0..16 {
+            vals.push(r.step_bipolar(RAMP_CH_STEER, 1.0, 1.0 / 60.0));
+        }
+        assert!(vals[0] > 0.0 && vals[0] < 0.2, "must not step immediately to 1.0: {:?}", vals);
+        assert!(vals.windows(2).all(|w| w[1] >= w[0]));
+        assert!((*vals.last().unwrap() - 1.0).abs() < 1e-4);
+
+        // Counter-steer crosses 0 faster than neutral release
+        let after_counter = r.step_bipolar(RAMP_CH_STEER, -1.0, 1.0 / 60.0);
+        let mut r2 = VehicleKeyboardRamp::default();
+        r2.cur[RAMP_CH_STEER as usize] = 1.0;
+        let after_release = r2.step_bipolar(RAMP_CH_STEER, 0.0, 1.0 / 60.0);
+        assert!(after_counter < after_release);
+
+        // Independent throttle and brake channels
+        let t1 = r.step_unipolar(RAMP_CH_THROTTLE, 1.0, 0.05);
+        let b1 = r.step_unipolar(RAMP_CH_BRAKE, 1.0, 0.05);
+        assert!(t1 > 0.0 && t1 < 1.0);
+        assert!(b1 > 0.0 && b1 < 1.0);
+        assert!(b1 > t1, "brake onset slightly firmer than throttle");
+    }
+
+    #[test]
+    fn test_capture_policy_releases_in_cutscene_and_settings() {
+        let base_3d = MouseCaptureInputs {
+            has_focus: true,
+            minimized: false,
+            in_size_move: false,
+            in_3d_world: true,
+            cam_active: true,
+            look_ctx_active: true,
+            pause_open: false,
+            sys_ui_open: false,
+            map_open: false,
+            phone_open: false,
+            wheel_open: false,
+            cursor_ui_active: false,
+            cutscene_active: false,
+        };
+        assert!(evaluate_mouse_capture(base_3d).should_capture);
+        let mut cut = base_3d;
+        cut.cutscene_active = true;
+        let d_cut = evaluate_mouse_capture(cut);
+        assert!(!d_cut.should_capture);
+        assert_eq!(d_cut.reason_code, CAP_REASON_CUTSCENE);
+
+        let mut settings = base_3d;
+        settings.cursor_ui_active = true;
+        let d_set = evaluate_mouse_capture(settings);
+        assert!(!d_set.should_capture);
+        assert_eq!(d_set.reason_code, CAP_REASON_CURSOR_UI);
+    }
+
+    #[test]
+    fn test_shared_f_and_h_headlight_roof() {
+        let mut skl = SharedKeyLogic::default();
+        assert_eq!(skl.eval_f_enter_exit(true, false), (true, false));
+        // Entering vehicle while still holding F must suppress exit until released
+        assert_eq!(skl.eval_f_enter_exit(true, true), (false, false));
+        assert_eq!(skl.eval_f_enter_exit(false, true), (false, false));
+        assert_eq!(skl.eval_f_enter_exit(true, true), (false, true));
+
+        // Short H tap -> headlight (168) on release
+        assert_eq!(skl.eval_h_headlight_roof(true, 100), (false, false));
+        assert_eq!(skl.eval_h_headlight_roof(false, 220), (true, false));
+        // Long H hold >= 350ms -> roof (191), and release must not fire headlight
+        assert_eq!(skl.eval_h_headlight_roof(true, 1000), (false, false));
+        assert_eq!(skl.eval_h_headlight_roof(true, 1400), (false, true));
+        assert_eq!(skl.eval_h_headlight_roof(false, 1450), (false, false));
+    }
+
+    #[test]
+    fn test_config_json_roundtrip_conflict_swap_and_corrupt_fallback() {
+        let mut cfg = KbmConfig::defaults();
+        cfg.sens_walk = 0.095;
+        cfg.sens_aim = 0.042;
+        cfg.sens_drive = 0.088;
+        cfg.invert_y = true;
+        cfg.prompt_mode = PromptIconMode::Pc;
+        // Rebind INPUT_JUMP (49, Space) -> B (conflicts with 112 Focus in OnFoot!)
+        let swapped = cfg.rebind_action(49, false, InputCond::Key(b'B' as u16));
+        assert_eq!(swapped, Some(112));
+        assert_eq!(cfg.lookup_action_cond(49), Some(InputCond::Key(b'B' as u16)));
+        assert_eq!(cfg.lookup_action_cond(112), Some(InputCond::Key(KEY_SPACE)));
+
+        let json = serialize_config_json(&cfg);
+        let mut loaded = KbmConfig::defaults();
+        assert!(parse_config_json(&json, &mut loaded).is_ok());
+        assert!((loaded.sens_walk - 0.095).abs() < 1e-3);
+        assert!((loaded.sens_aim - 0.042).abs() < 1e-3);
+        assert!((loaded.sens_drive - 0.088).abs() < 1e-3);
+        assert!(loaded.invert_y);
+        assert_eq!(loaded.prompt_mode, PromptIconMode::Pc);
+        assert_eq!(loaded.lookup_action_cond(49), Some(InputCond::Key(b'B' as u16)));
+
+        // Corrupt JSON must fail cleanly
+        let mut bad = KbmConfig::defaults();
+        assert!(parse_config_json("not valid json {{{", &mut bad).is_err());
+    }
+
+    #[test]
+    fn test_pc_icon_resolution_and_live_rebind_reflection() {
+        use crate::pc_input_icons_def::{PC_ICON_ENTER, PC_ICON_WASD};
+        use crate::pc_kbm_icons::joaat_lower_bytes;
+        assert_eq!(pc_icon_id_for_key(b'E' as u16), PC_ICON_KEY_A + 4);
+        assert_eq!(pc_icon_symbol_name(PC_ICON_MOUSE_LMB), Some("Mouse_LMB"));
+        assert_eq!(pc_icon_symbol_name(PC_ICON_MOUSE_RMB), Some("Mouse_RMB"));
+        assert_eq!(pc_icon_symbol_name(PC_ICON_SPACE), Some("Key_Space"));
+        assert_eq!(pc_icon_for_input_cond(InputCond::MouseBtn(MOUSE_BTN_LEFT)), PC_ICON_MOUSE_LMB);
+        // Check action-id icon resolution for Skip Cutscene (39 -> Space), Attack (51 -> LMB), Aim (52 -> RMB)
+        assert_eq!(resolve_pc_icon_for_action_id(39), Some(PC_ICON_SPACE));
+        assert_eq!(resolve_pc_icon_for_action_id(51), Some(PC_ICON_MOUSE_LMB));
+        assert_eq!(resolve_pc_icon_for_action_id(52), Some(PC_ICON_MOUSE_RMB));
+        assert_eq!(resolve_pc_icon_for_token("~INPUT_SKIP_CUTSCENE~"), Some(PC_ICON_SPACE));
+        // Pre-hashed RAGE tokens observed in live runtime (`INPUTHC_0x<hex>`):
+        assert_eq!(joaat_lower_bytes(b"INPUT_FRONTEND_Y"), 0x7c01_62c0);
+        assert_eq!(joaat_lower_bytes(b"INPUT_FRONTEND_ACCEPT"), 0xc7b5_340a);
+        assert_eq!(resolve_pc_icon_for_token("INPUTHC_0x7c0162c0"), Some(PC_ICON_KEY_A + 24)); // Key_Y
+        assert_eq!(resolve_pc_icon_for_token("INPUTHC_0xc7b5340a"), Some(PC_ICON_ENTER));
+        let move_grp = joaat_lower_bytes(b"INPUTGROUP_MOVE");
+        assert_eq!(
+            resolve_pc_icon_for_token(&format!("INPUTGROUPHC_0x{move_grp:08x}")),
+            Some(PC_ICON_WASD)
+        );
+        assert!(resolve_pc_icon_for_action_id(49).unwrap() >= PC_ICON_BASE);
+    }
+
+    #[test]
+    fn test_esc_hold_tv_quit_does_not_open_pause_and_short_tap_opens_pause() {
+        let mut skl = SharedKeyLogic::default();
+        // 1. Short Esc tap (< 250ms) in 3D: no pause while held, 2-tick pause pulse on release
+        assert!(!skl.eval_esc_pause_vs_quit(true, false, 1000));
+        assert!(!skl.eval_esc_pause_vs_quit(true, false, 1080));
+        assert!(skl.eval_esc_pause_vs_quit(false, false, 1120));
+        assert!(skl.eval_esc_pause_vs_quit(false, false, 1136));
+        assert!(!skl.eval_esc_pause_vs_quit(false, false, 1152));
+
+        // 2. Long Esc hold (>= 250ms, e.g. TV Hold-to-Quit 460): never fires 394 on hold or release
+        assert!(!skl.eval_esc_pause_vs_quit(true, false, 2000));
+        assert!(!skl.eval_esc_pause_vs_quit(true, false, 2260));
+        assert!(!skl.eval_esc_pause_vs_quit(true, false, 2600));
+        assert!(!skl.eval_esc_pause_vs_quit(false, false, 2650));
+        assert!(!skl.eval_esc_pause_vs_quit(false, false, 2666));
+
+        // 3. Pressing Esc to close Pause/Map/Phone/Modal must NOT re-open Pause on release
+        assert!(!skl.eval_esc_pause_vs_quit(true, true, 3000));
+        assert!(!skl.eval_esc_pause_vs_quit(true, false, 3020));
+        assert!(!skl.eval_esc_pause_vs_quit(false, false, 3040));
+        assert!(!skl.eval_esc_pause_vs_quit(false, false, 3056));
+    }
+
+    #[test]
+    fn test_fixed_camera_scene_not_classified_as_pause_menu() {
+        // Fixed-camera TV / inspect: orbit cam stopped (cam_idle_ticks=10), simulation running (clock NOT paused)
+        assert!(!eval_in_game_pause_open(true, 100, 10, false, true, false));
+        // Real in-game Pause Menu: orbit cam stopped AND simulation clock frozen
+        assert!(eval_in_game_pause_open(true, 100, 10, true, true, false));
+        // Map/Phone/Wheel/Cutscene/ScriptedScene/FadeOut open -> not in_game_pause_open
+        assert!(!eval_in_game_pause_open(true, 100, 10, true, true, true));
+    }
+
+    #[test]
+    fn test_interactive_cutscene_and_fadeout_never_trigger_pause_menu() {
+        let cfg = KbmConfig::defaults();
+        let bind_of = |aid: u32| &cfg.digital[cfg.action_index[&aid]];
+
+        // 1. BUG #12/#14: Interactive cutscene / scripted scene (`scene_active=true`, real Pause UI
+        //    closed `raw_pause_ui_open=false`): even if orbit camera is idle (`cam_idle_ticks=30`)
+        //    and clock stalls briefly (`game_clock_paused=true`), `pause_open` MUST remain `false`!
+        let ig_cutscene = eval_in_game_pause_open(true, 100, 30, true, true, true);
+        let pause_cutscene = eval_pause_open(false, false, ig_cutscene);
+        assert!(!ig_cutscene);
+        assert!(!pause_cutscene);
+
+        let ctx_cutscene = EvalCtx {
+            pause_open: pause_cutscene,
+            map_open: false,
+            phone_open: false,
+            wheel_open: false,
+            cursor_ui_active: false,
+            in_3d_menu_ctx: false,
+            in_3d_menu_exclusive: false,
+            mouse_analog_ok: true,
+            in_vehicle: false,
+            aiming_rmb: false,
+            has_ranged_weapon_obj: false,
+            wheel_776_enabled: false,
+        };
+        assert!(ctx_cutscene.allows(ContextGate::World3D));
+        assert!(ctx_cutscene.allows(ContextGate::NotPause));
+
+        // Hold LMB (`152/708/51`) and Hold E (`101/147/706/542`) MUST evaluate to 1.0 in interactive cutscenes!
+        let mut snap_lmb = ActionInputSnapshot::default();
+        snap_lmb.has_focus = true;
+        snap_lmb.mouse_btns = MOUSE_BTN_LEFT;
+        for aid in [152u32, 708, 51] {
+            let (v, src) = eval_live_digital(bind_of(aid), &snap_lmb, &ctx_cutscene);
+            assert_eq!(v, 1.0, "Hold LMB action {aid} must pass in interactive cutscene");
+            assert_eq!(src, "mouse");
+        }
+        let mut snap_e = ActionInputSnapshot::default();
+        snap_e.has_focus = true;
+        snap_e.keys[b'E' as usize] = true;
+        for aid in [101u32, 147, 706, 542] {
+            let (v, src) = eval_live_digital(bind_of(aid), &snap_e, &ctx_cutscene);
+            assert_eq!(v, 1.0, "Hold E action {aid} must pass in interactive cutscene");
+            assert_eq!(src, "keyboard");
+        }
+
+        // 2. Pressing ESC to open real Pause Menu mid-cutscene (`raw_pause_ui_open=true` via
+        //    `HASH_UI_PAUSE_MENU 0x01c46ad2`): `pause_open` MUST flip `true` immediately on tick 0,
+        //    blocking World3D and releasing mouse capture with reason="pause"!
+        let pause_real = eval_pause_open(true, false, false);
+        assert!(pause_real);
+        let ctx_paused = EvalCtx {
+            pause_open: true,
+            cursor_ui_active: true,
+            mouse_analog_ok: false,
+            ..ctx_cutscene
+        };
+        assert!(!ctx_paused.allows(ContextGate::World3D));
+        assert!(ctx_paused.allows(ContextGate::MenuAny));
+        assert!(ctx_paused.allows(ContextGate::PauseOrMap));
+        let cap_paused = evaluate_mouse_capture(MouseCaptureInputs {
+            has_focus: true,
+            in_3d_world: true,
+            cam_active: true,
+            look_ctx_active: true,
+            pause_open: true,
+            cursor_ui_active: true,
+            ..Default::default()
+        });
+        assert!(!cap_paused.should_capture);
+        assert_eq!(cap_paused.reason_name, "pause");
+
+        // 3. Screen fadeout (`faded_out=true`, `raw_pause_ui_open=false`) never triggers Pause Menu.
+        assert!(!eval_pause_open(false, false, eval_in_game_pause_open(true, 100, 10, true, true, true)));
+    }
+
+    #[test]
+    fn test_contextual_script_and_unnamed_bindings_have_no_duplicates() {
+        let cfg = KbmConfig::defaults();
+        // Verify key newly-added named actions & Backspace secondary on quit actions
+        assert_eq!(cfg.lookup_action_cond(701), Some(InputCond::Key(b'F' as u16)));
+        assert_eq!(cfg.lookup_action_cond(702), Some(InputCond::KeyNoAlt(KEY_ENTER)));
+        assert_eq!(cfg.lookup_action_cond(797), Some(InputCond::KeyNoAlt(KEY_ENTER)));
+        assert_eq!(cfg.lookup_action_cond(588), Some(InputCond::KeyNoAlt(KEY_ENTER)));
+        let q460 = &cfg.digital[cfg.action_index[&460]];
+        assert_eq!(q460.primary, InputCond::Key(KEY_ESCAPE));
+        assert_eq!(q460.secondary, InputCond::Key(KEY_BACKSPACE));
+
+        // Ensure unnamed fallback table never overlaps named `cfg.digital`/`cfg.axes` or melee slots
+        let mut seen = std::collections::HashSet::new();
+        for b in &cfg.digital {
+            assert!(seen.insert(b.action_id), "duplicate digital action_id {}", b.action_id);
+        }
+        for ax in &cfg.axes {
+            seen.insert(ax.action_id);
+        }
+        for grp in UNNAMED_P_DIGITAL_FALLBACKS {
+            for &aid in grp.ids {
+                assert!(
+                    seen.insert(aid),
+                    "unnamed fallback action_id {aid} duplicates an existing binding"
+                );
+            }
+        }
+        // Verify BUG #9-A + R7 melee / stealth-grab parity: `313/317/321..323` -> LMB/World3D,
+        // `324` -> R/World3D, `308/309/310/312` -> LMB/World3DUnarmed, `307` -> RMB/World3D,
+        // `314/318/319/320` -> LMB/World3D, and NEVER in `UNNAMED_B` (Esc).
+        assert_eq!(cfg.lookup_action_cond(313), Some(InputCond::MouseBtn(MOUSE_BTN_LEFT)));
+        assert_eq!(cfg.lookup_action_cond(317), Some(InputCond::MouseBtn(MOUSE_BTN_LEFT)));
+        assert_eq!(cfg.digital[cfg.action_index[&313]].gate, ContextGate::World3D);
+        assert_eq!(cfg.digital[cfg.action_index[&317]].gate, ContextGate::World3D);
+        assert_eq!(cfg.digital[cfg.action_index[&321]].gate, ContextGate::World3D);
+        assert_eq!(cfg.digital[cfg.action_index[&325]].gate, ContextGate::World3D);
+        assert!(cfg.axes.iter().all(|a| a.action_id != 325));
+        for aid in [307u32, 308, 312, 314, 318, 319, 320, 322, 323, 324] {
+            assert!(!UNNAMED_B_IDS.contains(&aid), "melee {aid} must never be in UNNAMED_B");
+        }
+        assert_eq!(lookup_unnamed_fallback_cond(307), Some(InputCond::MouseBtn(MOUSE_BTN_RIGHT)));
+        for aid in [314u32, 318, 319, 320] {
+            assert_eq!(
+                lookup_unnamed_fallback_cond(aid),
+                Some(InputCond::MouseBtn(MOUSE_BTN_LEFT)),
+                "melee RT action {aid} must bind to LMB"
+            );
+        }
+        for aid in [308u32, 309, 310, 312, 321, 322, 323] {
+            assert_eq!(
+                cfg.lookup_action_cond(aid),
+                Some(InputCond::MouseBtn(MOUSE_BTN_LEFT)),
+                "promoted melee action {aid} must bind to LMB in KbmConfig"
+            );
+            assert_eq!(lookup_unnamed_fallback_cond(aid), None);
+        }
+        assert_eq!(cfg.lookup_action_cond(324), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(lookup_unnamed_fallback_cond(324), None);
+        // Check apartment inspect `677` is in UNNAMED_Y -> F
+        assert!(UNNAMED_P_DIGITAL_FALLBACKS[0].ids.contains(&677));
+        // Verify corrected Xbox P classifications (no L3/X/A/211/299/683/836 in UNNAMED_B;
+        // 836 INPUT_SHOVE in KbmConfig = R, 299/683 in UNNAMED_X = R)
+        assert!(!UNNAMED_B_IDS.contains(&123));
+        assert!(!UNNAMED_B_IDS.contains(&172));
+        assert!(!UNNAMED_B_IDS.contains(&833));
+        assert!(!UNNAMED_B_IDS.contains(&211));
+        assert!(!UNNAMED_B_IDS.contains(&683));
+        assert!(!UNNAMED_B_IDS.contains(&836));
+        assert!(!UNNAMED_B_IDS.contains(&299));
+        assert_eq!(cfg.lookup_action_cond(836), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(lookup_unnamed_fallback_cond(299), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(lookup_unnamed_fallback_cond(683), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(cfg.lookup_action_cond(211), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(cfg.lookup_action_cond(831), Some(InputCond::Key(b'F' as u16)));
+    }
+
+    #[test]
+    fn test_esc_safehouse_tv_to_rest_latch_and_460_native_1000ms_hold() {
+        let mut skl = SharedKeyLogic::default();
+        let tv_ctx = EscContextSig {
+            en_650: true,
+            en_460: true,
+            en_704: false,
+            en_ui_cancel: false,
+            en_unnamed_b_mask: 0b11,
+            cam_fixed: true,
+        };
+        let rest_ctx = EscContextSig {
+            en_650: false,
+            en_460: true,
+            en_704: false,
+            en_ui_cancel: false,
+            en_unnamed_b_mask: 0b100,
+            cam_fixed: false,
+        };
+
+        // 1. Holding Esc while watching TV drives ONLY 650 (not premature 460, not generic UNNAMED_B)
+        let o0 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: true,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: tv_ctx,
+            now_ms: 1000,
+        });
+        assert!(o0.emit_minigame_quit_650);
+        assert!(!o0.emit_quit_460, "460 must honor native 1000ms hold modifier");
+        assert_eq!(o0.emit_unnamed_b_mask, 0, "fixed-cam TV quit must not spray generic UNNAMED_B");
+        assert!(!o0.emit_pause_394);
+
+        // 2. At t=1550ms TV shuts off and Rest prompt appears while Esc is STILL held -> immediate latch!
+        let o_trans = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: true,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: rest_ctx,
+            now_ms: 1550,
+        });
+        assert_eq!(o_trans, EscDispatchOutput::default(), "context transition must latch immediately");
+
+        // 3. Continuing to hold Esc past 2500ms must NEVER trigger Rest or Pause until released!
+        let o_still = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: true,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: rest_ctx,
+            now_ms: 2600,
+        });
+        assert_eq!(o_still, EscDispatchOutput::default());
+
+        // 4. Releasing Esc clears latch without popping Pause Menu (394)
+        let o_rel = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: rest_ctx,
+            now_ms: 2700,
+        });
+        assert!(!o_rel.emit_pause_394);
+
+        // 5. Fresh short tap (<120ms) in free-roam 3D emits ZERO B pulse and opens Pause (394) on release
+        let o_tap_dn = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: true,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: rest_ctx,
+            now_ms: 3000,
+        });
+        assert_eq!(o_tap_dn, EscDispatchOutput::default(), "short Esc tap must not pulse 3D B");
+        let o_tap_up = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: rest_ctx,
+            now_ms: 3080,
+        });
+        assert!(o_tap_up.emit_pause_394);
+
+        // 6. Fresh continuous 1000ms hold fires 460 cleanly (2 ticks), then latches until release
+        skl.reset_on_focus_lost();
+        let o_h1 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: true,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: rest_ctx,
+            now_ms: 5000,
+        });
+        assert!(!o_h1.emit_quit_460);
+        let o_h2 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: true,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: rest_ctx,
+            now_ms: 6000,
+        });
+        assert!(o_h2.emit_quit_460);
+        let o_h3 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: true,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: rest_ctx,
+            now_ms: 6016,
+        });
+        assert!(o_h3.emit_quit_460);
+        let o_h4 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: true,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: rest_ctx,
+            now_ms: 6032,
+        });
+        assert!(!o_h4.emit_quit_460, "460 must latch after pulsing cleanly");
+    }
+
+    #[test]
+    fn test_lockpick_and_hotwire_hold_rise_release_fall_gauge() {
+        let mut g = LockpickHoldGauge::default();
+        // 1. Hold rises monotonically; release falls monotonically
+        let u1 = g.step(true, 0.05);
+        let u2 = g.step(true, 0.05);
+        assert!(u2 > u1 && u1 > 0.0);
+        let u3 = g.step(false, 0.05);
+        assert!(u3 < u2 && u3 > 0.0);
+
+        // 2. Dual-stick car hotwire: oscillating hold/release reaches BOTH random targets simultaneously!
+        let mut g2 = LockpickHoldGauge::default();
+        let target1 = 0.8f32;
+        let target2 = 4.9f32;
+        let mut best_err = f32::INFINITY;
+        for _ in 0..60 {
+            if let Some((a1, a2, mag, u_tgt)) = g2.eval_dual_stick(
+                true,
+                0.03,
+                0x1234,
+                0,
+                0.0,
+                std::f32::consts::PI,
+                target1,
+                std::f32::consts::PI,
+                std::f32::consts::TAU - 0.01,
+                target2,
+            ) {
+                assert!((mag - 1.0).abs() < 1e-5);
+                let e1 = wrap_2pi(a1 - target1).min(wrap_2pi(target1 - a1));
+                let e2 = wrap_2pi(a2 - target2).min(wrap_2pi(target2 - a2));
+                best_err = best_err.min(e1.max(e2));
+                assert!(u_tgt >= LOCKPICK_TARGET_U_MIN && u_tgt <= LOCKPICK_TARGET_U_MAX);
+                // Verify stick XY inverse matches RAGE atan2(-x, y)
+                let (x1, y1) = lockpick_stick_xy(a1, mag);
+                let recovered = wrap_2pi((-x1).atan2(y1));
+                let d_ang = wrap_2pi(recovered - a1).min(wrap_2pi(a1 - recovered));
+                assert!(d_ang < 1e-4);
+            }
+        }
+        assert!(best_err < 0.10, "dual-stick gauge must hit both targets cleanly, best_err={best_err}");
+
+        // 3. Stage transition resets gauge u -> 0.0 cleanly
+        assert!(g2.u > 0.5);
+        let _ = g2.eval_single_stick(false, 0.016, 0x1234, 1, 0.0, std::f32::consts::TAU, 2.0);
+        assert_eq!(g2.u, 0.0);
+
+        // 4. Verify PC prompt icons for all lockpick/hotwire actions & groups
+        for aid in [351u32, 352, 353, 354, 840, 841] {
+            assert_eq!(resolve_pc_icon_for_action_id(aid), Some(PC_ICON_MOUSE_LMB));
+        }
+        assert_eq!(
+            resolve_pc_icon_for_token("~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~"),
+            Some(PC_ICON_MOUSE_LMB)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_token("~INPUTGROUP_LOCKPICK_LSTICK_ALL~"),
+            Some(PC_ICON_MOUSE_LMB)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_token("~INPUTGROUP_LOCKPICK_RSTICK_ALL~"),
+            Some(PC_ICON_MOUSE_LMB)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_token("INPUTGROUPHC_0x54be5b81"),
+            Some(PC_ICON_MOUSE_LMB)
+        );
+    }
+
+    #[test]
+    fn test_phone_does_not_block_driving_and_weapon_wheel_keeps_cursor_captured() {
+        // Issue #4: phone open / incoming call must NEVER block World3D / Vehicle driving or capture
+        let ctx = EvalCtx {
+            pause_open: false,
+            map_open: false,
+            phone_open: true,
+            wheel_open: false,
+            cursor_ui_active: false,
+            in_3d_menu_ctx: false,
+            in_3d_menu_exclusive: false,
+            mouse_analog_ok: true,
+            in_vehicle: true,
+            aiming_rmb: false,
+            has_ranged_weapon_obj: false,
+            wheel_776_enabled: false,
+        };
+        assert!(ctx.allows(ContextGate::World3D));
+        assert!(ctx.allows(ContextGate::World3DVehicle));
+        assert!(ctx.allows(ContextGate::NotPause));
+        assert!(ctx.allows(ContextGate::NotUiOverlay));
+
+        let cap_phone = evaluate_mouse_capture(MouseCaptureInputs {
+            has_focus: true,
+            minimized: false,
+            in_size_move: false,
+            in_3d_world: true,
+            cam_active: true,
+            look_ctx_active: true,
+            pause_open: false,
+            sys_ui_open: false,
+            map_open: false,
+            phone_open: true,
+            wheel_open: false,
+            cursor_ui_active: false,
+            cutscene_active: false,
+        });
+        assert!(cap_phone.should_capture);
+
+        // Issue #5: TAB weapon wheel keeps OS cursor hidden & captured (`wheel_active`), never OS arrow
+        let cap_wheel = evaluate_mouse_capture(MouseCaptureInputs {
+            has_focus: true,
+            minimized: false,
+            in_size_move: false,
+            in_3d_world: true,
+            cam_active: false,
+            look_ctx_active: false,
+            pause_open: false,
+            sys_ui_open: false,
+            map_open: false,
+            phone_open: false,
+            wheel_open: true,
+            cursor_ui_active: false,
+            cutscene_active: false,
+        });
+        assert!(cap_wheel.should_capture);
+        assert_eq!(cap_wheel.reason_code, CAP_REASON_WHEEL);
+        assert_eq!(cap_wheel.reason_name, "wheel_active");
+
+        // Pause menu over wheel still releases capture cleanly
+        let cap_wheel_pause = evaluate_mouse_capture(MouseCaptureInputs {
+            has_focus: true,
+            minimized: false,
+            in_size_move: false,
+            in_3d_world: true,
+            cam_active: false,
+            look_ctx_active: false,
+            pause_open: true,
+            sys_ui_open: false,
+            map_open: false,
+            phone_open: false,
+            wheel_open: true,
+            cursor_ui_active: true,
+            cutscene_active: false,
+        });
+        assert!(!cap_wheel_pause.should_capture);
+        assert_eq!(cap_wheel_pause.reason_code, CAP_REASON_PAUSE);
+    }
+
+    #[test]
+    fn test_phone_backspace_subpage_step_back_esc_no_pause_and_incoming_call_non_blocking() {
+        // 1. Phone interactivity mirrors RAGE `0x023bf947..0x023bf98d`:
+        // closed -> false; passive incoming-call banner (`0x4aa67983`) -> false; active phone -> true.
+        assert!(!eval_phone_ui_active(false, 0));
+        assert!(!eval_phone_ui_active(false, 0x1234_5678));
+        assert!(!eval_phone_ui_active(true, HASH_CELLPHONE_IDLE_STATE));
+        assert!(eval_phone_ui_active(true, 0x1122_3344));
+
+        // 2. Step-by-step Backspace in active phone (`blocking_ui = true` via `phone_open = true`)
+        let mut skl = SharedKeyLogic::default();
+        let idle_ctx = EscContextSig::default();
+        // Subpage -> Home: short Backspace tap emits ui_cancel immediately (`426`/`397`/`387`)
+        let s1 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: true,
+            blocking_ui: true,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: idle_ctx,
+            now_ms: 1000,
+        });
+        assert!(s1.emit_ui_cancel);
+        assert!(!s1.emit_pause_394);
+        // Release Backspace while still on phone home screen
+        let s2 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: false,
+            blocking_ui: true,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: idle_ctx,
+            now_ms: 1060,
+        });
+        assert!(!s2.emit_ui_cancel);
+        assert!(!s2.emit_pause_394);
+        // Home -> Close Phone: second Backspace tap emits ui_cancel again
+        let s3 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: true,
+            blocking_ui: true,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: idle_ctx,
+            now_ms: 1120,
+        });
+        assert!(s3.emit_ui_cancel);
+        // Phone closes while Backspace is still held -> MUST latch and NOT leak into 3D world B actions!
+        let world_b_ctx = EscContextSig {
+            en_650: true,
+            en_460: true,
+            en_704: true,
+            en_ui_cancel: false,
+            en_unnamed_b_mask: 0b11,
+            cam_fixed: false,
+        };
+        let s4 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: true,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: world_b_ctx,
+            now_ms: 1140,
+        });
+        assert_eq!(s4, EscDispatchOutput::default(), "closing phone with Backspace must not bleed into 3D B");
+        let _ = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: world_b_ctx,
+            now_ms: 1180,
+        });
+
+        // 3. Closing phone with Esc must NOT open Pause Menu (`394`) on release
+        let e1 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: true,
+            bksp_down: false,
+            blocking_ui: true,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: idle_ctx,
+            now_ms: 2000,
+        });
+        assert!(e1.emit_ui_cancel);
+        assert!(!e1.emit_pause_394);
+        let e2 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: false,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: idle_ctx,
+            now_ms: 2050,
+        });
+        assert!(!e2.emit_pause_394, "releasing Esc after closing phone must never pop Pause Menu");
+
+        // 4. Non-phone 3D in-game menu (`blocking_ui = false`, `en_ui_cancel = true`, e.g. wardrobe/shop/ATM)
+        let menu3d_ctx = EscContextSig {
+            en_650: false,
+            en_460: false,
+            en_704: false,
+            en_ui_cancel: true,
+            en_unnamed_b_mask: 0,
+            cam_fixed: false,
+        };
+        let m1 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: true,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: menu3d_ctx,
+            now_ms: 3000,
+        });
+        assert!(m1.emit_ui_cancel, "Backspace must cancel non-pause 3D game menus enabling 426/397");
+        // Context closes while Backspace still held -> latch prevents bleed!
+        let m2 = skl.eval_esc_dispatch(EscDispatchInputs {
+            esc_down: false,
+            bksp_down: true,
+            blocking_ui: false,
+            cursor_ui: false,
+            pause_uses_esc: true,
+            ctx: world_b_ctx,
+            now_ms: 3030,
+        });
+        assert_eq!(m2, EscDispatchOutput::default());
+    }
+
+    #[test]
+    fn test_xbox_fallback_table_matches_input_icons_gfx_all_38_ids() {
+        use crate::pc_input_icons_def::{
+            PC_ICON_AD, PC_ICON_ARROWS, PC_ICON_CTRL, PC_ICON_DOWN, PC_ICON_ENTER, PC_ICON_ESC,
+            PC_ICON_LEFT, PC_ICON_MOUSE_LMB, PC_ICON_MOUSE_MOVE, PC_ICON_MOUSE_RMB, PC_ICON_RIGHT,
+            PC_ICON_TAB, PC_ICON_UP, PC_ICON_WASD, PC_ICON_WS, pc_icon_id_for_xbox_fallback,
+        };
+        // Verified directly from rendered `data.rpf/sub[513]/fi=2` `input_icons.gfx` sprites & `0x0619d170`
+        let expected: &[(u32, u32)] = &[
+            (4, PC_ICON_UP),               // D-Pad Up
+            (5, PC_ICON_DOWN),             // D-Pad Down
+            (6, PC_ICON_LEFT),             // D-Pad Left
+            (7, PC_ICON_RIGHT),            // D-Pad Right
+            (8, PC_ICON_ARROWS),           // D-Pad Base
+            (9, PC_ICON_ARROWS),           // D-Pad All
+            (10, PC_ICON_ARROWS),          // D-Pad Up/Down
+            (11, PC_ICON_ARROWS),          // D-Pad Left/Right
+            (12, PC_ICON_KEY_A + 22),      // LS Up -> W
+            (13, PC_ICON_KEY_A + 18),      // LS Down -> S
+            (14, PC_ICON_KEY_A),           // LS Left -> A
+            (15, PC_ICON_KEY_A + 3),       // LS Right -> D
+            (16, PC_ICON_CTRL),            // L3 -> Ctrl
+            (17, PC_ICON_WASD),            // LS All
+            (18, PC_ICON_WS),              // LS Up/Down
+            (19, PC_ICON_AD),              // LS Left/Right
+            (20, PC_ICON_WASD),            // LS Rotate CCW
+            (21, PC_ICON_MOUSE_MOVE),      // RS Up
+            (22, PC_ICON_MOUSE_MOVE),      // RS Down
+            (23, PC_ICON_MOUSE_MOVE),      // RS Left
+            (24, PC_ICON_MOUSE_MOVE),      // RS Right
+            (25, PC_ICON_KEY_A + 2),       // R3 -> C
+            (26, PC_ICON_MOUSE_MOVE),      // RS All
+            (27, PC_ICON_MOUSE_MOVE),      // RS Up/Down
+            (28, PC_ICON_MOUSE_MOVE),      // RS Left/Right
+            (29, PC_ICON_MOUSE_MOVE),      // RS Rotate CCW
+            (30, PC_ICON_ENTER),           // A -> Enter
+            (31, PC_ICON_ESC),             // B -> Esc
+            (32, PC_ICON_KEY_A + 17),      // X -> R
+            (33, PC_ICON_KEY_A + 5),       // Y -> F
+            (34, PC_ICON_KEY_A + 16),      // LB -> Q
+            (35, PC_ICON_MOUSE_RMB),       // LT -> RMB
+            (36, PC_ICON_KEY_A + 4),       // RB -> E (NOT Up Arrow!)
+            (37, PC_ICON_MOUSE_LMB),       // RT -> LMB
+            (38, PC_ICON_ESC),             // Menu -> Esc
+            (39, PC_ICON_TAB),             // View -> Tab
+            (58, PC_ICON_WASD),            // LS Rotate CW
+            (59, PC_ICON_MOUSE_MOVE),      // RS Rotate CW
+        ];
+        assert_eq!(expected.len(), 38);
+        for &(xbox_id, want_pc_icon) in expected {
+            assert_eq!(
+                pc_icon_id_for_xbox_fallback(xbox_id),
+                want_pc_icon,
+                "Xbox Main_Button_{xbox_id} fallback icon mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn test_prompt_binding_single_source_of_truth_exhaustive_consistency() {
+        use crate::pc_input_icons_def::{PC_ICON_BACKSPACE, PC_ICON_UP};
+        use crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg;
+
+        let mut cfg = KbmConfig::defaults();
+
+        // 1. Every rebindable digital action in `pc_kbm_config` resolves to its exact active keycap
+        for b in &cfg.digital {
+            let expected_cond = if b.primary != InputCond::None {
+                b.primary
+            } else {
+                b.secondary
+            };
+            let expected_icon = match b.action_id {
+                // Lockpick / custom compound overrides
+                351..=354 | 840 | 841 => PC_ICON_MOUSE_LMB,
+                _ => pc_icon_for_input_cond(expected_cond),
+            };
+            assert_eq!(
+                resolve_pc_icon_for_action_id_with_cfg(&cfg, b.action_id),
+                Some(expected_icon),
+                "digital action {} ({}) prompt icon diverged from binding",
+                b.action_id,
+                b.name
+            );
+        }
+
+        // 2. Every unnamed fallback action (`UNNAMED_P_DIGITAL_FALLBACKS`, 244 actions) resolves
+        // directly from the exact same `InputCond` that `eval_and_commit` executes (ZERO drift!)
+        let entries = unnamed_fallback_entries();
+        assert_eq!(entries.len(), 244);
+        for (aid, pri, sec, _gate, tag) in entries {
+            let expected_cond = if pri != InputCond::None { pri } else { sec };
+            let want = pc_icon_for_input_cond(expected_cond);
+            assert_eq!(
+                resolve_pc_icon_for_action_id_with_cfg(&cfg, aid),
+                Some(want),
+                "unnamed action {aid} ({tag}) prompt icon diverged from runtime binding"
+            );
+        }
+
+        // 3. Eat-apple / consumable / interact RB actions MUST show `Key_E`, NEVER `Key_Up` (`↑`)!
+        let icon_e = PC_ICON_KEY_A + 4;
+        let icon_q = PC_ICON_KEY_A + 16;
+        for aid in [77u32, 101, 147, 153, 533, 542, 546, 549, 613, 640, 692, 693, 721, 737, 826, 854] {
+            let got = resolve_pc_icon_for_action_id_with_cfg(&cfg, aid);
+            assert_eq!(got, Some(icon_e), "interact/RB action {aid} must show E");
+            assert_ne!(got, Some(PC_ICON_UP), "interact/RB action {aid} must never show Up Arrow");
+        }
+        // Corrected LB actions (`738`, `747`) must show `Key_Q` and not collide with `737` (`Key_E`)
+        for aid in [738u32, 746, 747, 855] {
+            assert_eq!(
+                resolve_pc_icon_for_action_id_with_cfg(&cfg, aid),
+                Some(icon_q),
+                "LB action {aid} must show Q"
+            );
+        }
+        // Phone / Game Menu Back (`397`, `426`, `387`, `375`) must show `Key_Backspace`
+        for aid in [397u32, 426, 387, 375] {
+            assert_eq!(
+                resolve_pc_icon_for_action_id_with_cfg(&cfg, aid),
+                Some(PC_ICON_BACKSPACE),
+                "menu/phone back action {aid} must show BKSP"
+            );
+        }
+
+        // Chuck's Weapon Shop tab switching (`453`/`454` -> `Q`/`E`, mirrored from `400`/`401`)
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 453), Some(icon_q));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 454), Some(icon_e));
+
+        // 4. Live rebinding keeps ALL mirrored/shared actions & their prompt icons 100% in sync!
+        let _ = cfg.rebind_action(400, false, InputCond::Key(b'J' as u16));
+        let _ = cfg.rebind_action(401, false, InputCond::Key(b'K' as u16));
+        let icon_j = PC_ICON_KEY_A + (b'J' - b'A') as u32;
+        let icon_k = PC_ICON_KEY_A + (b'K' - b'A') as u32;
+        for aid in [400u32, 433, 453] {
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(icon_j));
+        }
+        for aid in [401u32, 434, 454] {
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(icon_k));
+        }
+        let _ = cfg.rebind_action(77, false, InputCond::Key(b'U' as u16));
+        let icon_u = PC_ICON_KEY_A + (b'U' - b'A') as u32;
+        for aid in [77u32, 101, 147, 153, 533, 535, 542] {
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(icon_u));
+        }
+        let _ = cfg.rebind_action(168, false, InputCond::Key(b'L' as u16));
+        let icon_l = PC_ICON_KEY_A + (b'L' - b'A') as u32;
+        for aid in [168u32, 191, 851] {
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(icon_l));
+        }
+        let _ = cfg.rebind_action(397, false, InputCond::Key(KEY_RCTRL));
+        for aid in [397u32, 426, 387, 375] {
+            assert_eq!(
+                resolve_pc_icon_for_action_id_with_cfg(&cfg, aid),
+                Some(crate::pc_input_icons_def::PC_ICON_CTRL)
+            );
+        }
+    }
+
+    #[test]
+    fn test_settings_action_zh_labels_cover_all_visible_bindings_accurately() {
+        use crate::pc_kbm_config::action_zh_label;
+        let cfg = KbmConfig::defaults();
+        for b in cfg.digital.iter().filter(|b| b.user_visible) {
+            let zh = action_zh_label(b.action_id, b.label);
+            assert_ne!(
+                zh, b.label,
+                "user_visible action {} ({}) missing Chinese Settings label",
+                b.action_id, b.name
+            );
+        }
+        assert_eq!(action_zh_label(162, ""), "车载瞄准");
+        assert_eq!(action_zh_label(163, ""), "车载开火");
+        assert_eq!(action_zh_label(170, ""), "手刹");
+        assert_eq!(action_zh_label(177, ""), "喇叭 / 警笛");
+        assert_eq!(action_zh_label(362, ""), "打开大地图");
+        assert_eq!(action_zh_label(517, ""), "地图标记路径点");
+    }
+
+    #[test]
+    fn test_non_pause_3d_menu_context_gate_matrix() {
+        let cfg = KbmConfig::defaults();
+        let gate_of_dig = |aid: u32| cfg.digital[cfg.action_index[&aid]].gate;
+        let gate_of_ax = |aid: u32| cfg.axes.iter().find(|a| a.action_id == aid).unwrap().gate;
+
+        // 1. Free-roam World3D (locomotion+combat enabled, no UI overlays):
+        //    ALL menu/map/cursor gates MUST stay blocked so World3D keys never leak into menus!
+        let m3d_free = eval_3d_menu_ctx_detail(false, false, false, true, true, false, false, true, false);
+        assert!(!m3d_free.menu_any);
+        assert!(!m3d_free.menu_exclusive);
+        let ctx_free = EvalCtx {
+            pause_open: false,
+            map_open: false,
+            phone_open: false,
+            wheel_open: false,
+            cursor_ui_active: false,
+            in_3d_menu_ctx: m3d_free.menu_any,
+            in_3d_menu_exclusive: m3d_free.menu_exclusive,
+            mouse_analog_ok: true,
+            in_vehicle: false,
+            aiming_rmb: false,
+            has_ranged_weapon_obj: false,
+            wheel_776_enabled: false,
+        };
+        for aid in [427u32, 428, 398, 399, 385, 386, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 412, 413, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 447, 448, 453, 454, 455, 517, 526, 565, 566] {
+            assert!(!ctx_free.allows(gate_of_dig(aid)), "free-roam World3D must block menu action {aid}");
+        }
+        assert!(!ctx_free.allows(gate_of_ax(449)));
+        assert!(!ctx_free.allows(gate_of_ax(451)));
+        assert!(!ctx_free.allows(gate_of_ax(422)));
+
+        // 2. Bed Rest (`pause=0, map=0, phone=1`, locomotion/combat disabled, `425/426/427` enabled):
+        let m3d_bed = eval_3d_menu_ctx_detail(false, false, false, false, false, true, false, true, false);
+        assert!(m3d_bed.menu_any);
+        assert!(m3d_bed.menu_exclusive);
+        let ctx_bed = EvalCtx {
+            phone_open: true,
+            in_3d_menu_ctx: m3d_bed.menu_any,
+            in_3d_menu_exclusive: m3d_bed.menu_exclusive,
+            ..ctx_free
+        };
+        assert!(ctx_bed.allows(gate_of_dig(427)), "Bed sleep X (427) MUST pass!");
+        assert!(ctx_bed.allows(gate_of_dig(428)));
+        assert!(ctx_bed.allows(gate_of_dig(433)));
+        assert!(ctx_bed.allows(gate_of_dig(434)));
+        assert!(ctx_bed.allows(gate_of_dig(398)));
+        assert!(ctx_bed.allows(gate_of_dig(447)));
+        assert!(ctx_bed.allows(gate_of_dig(455)));
+        // Map-only & Pause-Photo & Cursor-UI MUST remain blocked on bed!
+        assert!(!ctx_bed.allows(gate_of_dig(517)));
+        assert!(!ctx_bed.allows(gate_of_dig(526)));
+        assert!(!ctx_bed.allows(gate_of_dig(413)));
+        assert!(!ctx_bed.allows(gate_of_dig(566)));
+
+        // 3. Phone home screen while walking (`phone=1, gameplay_active=true`):
+        //    Reminders `427 (X)`, tabs `433/434`, scroll `437/438` pass; WASD menu stick `439..442`
+        //    stays blocked so player can still walk cleanly with WASD!
+        let ctx_phone_walk = EvalCtx {
+            phone_open: true,
+            in_3d_menu_ctx: false,
+            in_3d_menu_exclusive: false,
+            ..ctx_free
+        };
+        assert!(ctx_phone_walk.allows(gate_of_dig(427)));
+        assert!(ctx_phone_walk.allows(gate_of_dig(428)));
+        assert!(ctx_phone_walk.allows(gate_of_dig(433)));
+        assert!(ctx_phone_walk.allows(gate_of_dig(437)));
+        assert!(!ctx_phone_walk.allows(gate_of_dig(439)));
+        assert!(!ctx_phone_walk.allows(gate_of_ax(451)));
+        assert!(!ctx_phone_walk.allows(gate_of_dig(517)));
+
+        // 4. Weapon Wheel (`wheel=1`): heal/option `427/428`, tabs `433/434` pass; TAB-bound
+        //    `407/412/455`, Wheel-bound `437/438/391`, and WASD `439..442` stay blocked!
+        let ctx_wheel = EvalCtx {
+            wheel_open: true,
+            mouse_analog_ok: false,
+            ..ctx_free
+        };
+        assert!(ctx_wheel.allows(gate_of_dig(427)));
+        assert!(ctx_wheel.allows(gate_of_dig(428)));
+        assert!(ctx_wheel.allows(gate_of_dig(433)));
+        assert!(ctx_wheel.allows(gate_of_dig(434)));
+        assert!(!ctx_wheel.allows(gate_of_dig(407)));
+        assert!(!ctx_wheel.allows(gate_of_dig(408)));
+        assert!(!ctx_wheel.allows(gate_of_dig(412)));
+        assert!(!ctx_wheel.allows(gate_of_dig(455)));
+        assert!(!ctx_wheel.allows(gate_of_dig(437)));
+        assert!(!ctx_wheel.allows(gate_of_dig(439)));
+        assert!(!ctx_wheel.allows(gate_of_ax(391)));
+
+        // 5. Wardrobe / Shop (`menu_exclusive_enabled=true` e.g. 447/448/449/451 enabled):
+        let m3d_wardrobe = eval_3d_menu_ctx_detail(false, false, false, true, true, false, false, true, true);
+        assert!(m3d_wardrobe.menu_any);
+        assert!(m3d_wardrobe.menu_exclusive);
+        let ctx_wardrobe = EvalCtx {
+            in_3d_menu_ctx: m3d_wardrobe.menu_any,
+            in_3d_menu_exclusive: m3d_wardrobe.menu_exclusive,
+            ..ctx_free
+        };
+        assert!(ctx_wardrobe.allows(gate_of_dig(427)));
+        assert!(ctx_wardrobe.allows(gate_of_dig(433)));
+        assert!(ctx_wardrobe.allows(gate_of_dig(453)));
+        assert!(ctx_wardrobe.allows(gate_of_dig(454)));
+        assert!(ctx_wardrobe.allows(gate_of_dig(447)));
+        assert!(ctx_wardrobe.allows(gate_of_dig(448)));
+        assert!(ctx_wardrobe.allows(gate_of_dig(439)));
+        assert!(ctx_wardrobe.allows(gate_of_ax(449)));
+        assert!(ctx_wardrobe.allows(gate_of_ax(451)));
+
+        // 5b. BUG #16: Handheld photo/notebook inspection (`inspect_active=true` via
+        //     `CTaskItemInteraction` 0x162 + `IsInspectingItem` 0x009cca30 or `HASH_UI_INSPECT_TEXT`
+        //     0xc2da7498) while 3D look/locomotion/gameplay remain active (`reason=3d_active`):
+        //     `MenuAny`/`MenuNoWheel` (`X` 398/427/386, `Y` 399/428/385, `Q/E` 400/401/433/434,
+        //     scroll 437/438, arrows) AND `World3D` MUST pass, while `MenuExclusive` (`WASD` stick
+        //     439..442/451..452), `PauseOrMap` (`517..526`/`413`), and `CursorOrOverlay` stay blocked!
+        let m3d_inspect = eval_3d_menu_ctx_detail(false, false, false, true, true, false, true, true, false);
+        assert!(m3d_inspect.menu_any);
+        assert!(!m3d_inspect.menu_exclusive);
+        let ctx_inspect = EvalCtx {
+            in_3d_menu_ctx: m3d_inspect.menu_any,
+            in_3d_menu_exclusive: m3d_inspect.menu_exclusive,
+            ..ctx_free
+        };
+        for aid in [398u32, 399, 427, 428, 385, 386, 400, 401, 433, 434, 435, 436, 437, 438, 397, 426] {
+            assert!(ctx_inspect.allows(gate_of_dig(aid)), "Handheld inspect must allow action {aid}");
+        }
+        assert!(ctx_inspect.allows(ContextGate::World3D));
+        assert!(!ctx_inspect.allows(gate_of_dig(439)), "Handheld inspect must not hijack WASD menu stick");
+        assert!(!ctx_inspect.allows(gate_of_ax(451)));
+        assert!(!ctx_inspect.allows(gate_of_dig(517)));
+        assert!(!ctx_inspect.allows(gate_of_dig(413)));
+        assert!(!ctx_inspect.allows(gate_of_dig(566)));
+
+        // 5c. Non-handheld fixed-camera 3D inspection where stick movement (`65/66`) stays active to
+        //     pan/rotate while jump/aim/attack (`49/51/52`) are disabled (`combat_or_jump=false`):
+        let m3d_fixed_pan = eval_3d_menu_ctx_detail(false, false, false, true, false, true, false, true, false);
+        assert!(m3d_fixed_pan.menu_any);
+        assert!(!m3d_fixed_pan.menu_exclusive);
+        // Active orbit-cam free-roam (`cam_fixed=false`, `inspect_active=false`) still stays blocked!
+        let m3d_walk_no_combat = eval_3d_menu_ctx_detail(false, false, false, true, false, false, false, true, false);
+        assert!(!m3d_walk_no_combat.menu_any);
+
+        // 6. Billiards RMB Aim (`aiming_rmb=true`, gameplay `49/51/52` enabled): NOT a 3D menu!
+        assert!(!eval_in_3d_menu_ctx(false, false, true, true, true, false));
+        assert!(!eval_in_3d_menu_ctx(false, false, true, false, true, false));
+        // Cutscene & Vehicle driving are NOT 3D menus!
+        assert!(!eval_in_3d_menu_ctx(true, false, false, false, true, true));
+        assert!(!eval_in_3d_menu_ctx(false, true, false, false, true, false));
+        assert!(!eval_3d_menu_ctx_detail(true, false, false, true, true, false, true, true, false).menu_any);
+
+        // 7. Pause Menu & Big Map preserve 100% of original menu/map/cursor actions!
+        let ctx_pause = EvalCtx {
+            pause_open: true,
+            cursor_ui_active: true,
+            mouse_analog_ok: false,
+            ..ctx_free
+        };
+        for aid in [427u32, 428, 398, 399, 400, 401, 407, 412, 413, 433, 434, 437, 439, 447, 455, 517, 526, 565, 566] {
+            assert!(ctx_pause.allows(gate_of_dig(aid)), "Pause must allow action {aid}");
+        }
+        assert!(ctx_pause.allows(gate_of_ax(422)));
+        assert!(ctx_pause.allows(gate_of_ax(451)));
+        assert!(ctx_pause.allows(gate_of_ax(391)));
+
+        // 8. UNNAMED_MENU_* (`418..421`, `456..462`) now pass in non-pause 3D menus too!
+        for (aid, _, _, gate, tag) in unnamed_fallback_entries() {
+            if tag.starts_with("UNNAMED_MENU_") {
+                assert_eq!(gate, ContextGate::MenuAny, "unnamed menu {aid} must use MenuAny");
+                assert!(ctx_bed.allows(gate));
+                assert!(ctx_pause.allows(gate));
+                assert!(!ctx_free.allows(gate));
+            }
+        }
+    }
+
+    #[test]
+    fn test_billiards_axes_and_generic_mouse_delta_analog_pathway() {
+        use crate::pc_input_icons_def::{PC_ICON_AD, PC_ICON_MOUSE_MOVE, PC_ICON_WS};
+        use crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg;
+
+        let cfg = KbmConfig::defaults();
+
+        // 1. Billiards axes `766/767/768/770` + `160/161/449/450` + `UNNAMED_P_ANALOG_FALLBACKS`
+        //    have zero overlap and 1:1 single-source icon parity.
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 766), Some(PC_ICON_WS));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 767), Some(PC_ICON_AD));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 768), Some(PC_ICON_WS));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 770), Some(PC_ICON_MOUSE_MOVE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 449), Some(PC_ICON_MOUSE_MOVE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 450), Some(PC_ICON_MOUSE_MOVE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 160), Some(PC_ICON_MOUSE_MOVE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 161), Some(PC_ICON_MOUSE_MOVE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 699), Some(PC_ICON_MOUSE_MOVE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 700), Some(PC_ICON_MOUSE_MOVE));
+
+        let mut all_ids = std::collections::HashSet::new();
+        for b in &cfg.digital {
+            all_ids.insert(b.action_id);
+        }
+        for ax in &cfg.axes {
+            assert!(all_ids.insert(ax.action_id), "duplicate axis action_id {}", ax.action_id);
+        }
+        for (aid, _, _, _, _) in unnamed_fallback_entries() {
+            all_ids.insert(aid);
+        }
+        for (aid, neg, pos, ma, _gate, tag) in unnamed_analog_fallback_entries() {
+            assert!(all_ids.insert(aid), "unnamed analog {aid} ({tag}) overlaps existing binding");
+            let want = crate::pc_kbm_icons::pc_icon_for_axis_spec(neg, pos, ma);
+            assert_eq!(
+                resolve_pc_icon_for_action_id_with_cfg(&cfg, aid),
+                Some(want),
+                "unnamed analog {aid} ({tag}) icon diverged"
+            );
+        }
+
+        // 2. Framerate invariance & zero-drift of `mouse_delta_to_analog_axis`:
+        assert_eq!(mouse_delta_to_analog_axis(0, 1.0 / 60.0, 0.05, 0.05, false), 0.0);
+        let v60 = mouse_delta_to_analog_axis(6, 1.0 / 60.0, 0.05, 0.05, false);
+        let v120 = mouse_delta_to_analog_axis(3, 1.0 / 120.0, 0.05, 0.05, false);
+        assert!((v60 - v120).abs() < 1e-5, "same velocity at 60Hz vs 120Hz must match: {v60} vs {v120}");
+        assert!(v60 > 0.3 && v60 < 0.5);
+        // Negation & clamping
+        assert_eq!(mouse_delta_to_analog_axis(500, 1.0 / 60.0, 0.05, 0.05, false), 1.0);
+        assert_eq!(mouse_delta_to_analog_axis(-500, 1.0 / 60.0, 0.05, 0.05, false), -1.0);
+        assert_eq!(mouse_delta_to_analog_axis(6, 1.0 / 60.0, 0.05, 0.05, true), -v60);
+
+        // 3. Independent collector deltas: `take_mouse_delta()` (camera_look_update) and
+        //    `snapshot_for_actions()` (eval_and_commit) NEVER steal each other's Raw Input deltas!
+        let mut col = KbmCollector::new();
+        col.push_mouse_packet(1, 0, 0, 0, 12, -4, 0, 0, 100);
+        assert_eq!(col.take_mouse_delta(), (12, -4));
+        assert_eq!(col.take_mouse_delta(), (0, 0));
+        let mut snap = col.snapshot_for_actions();
+        assert_eq!((snap.mouse_dx, snap.mouse_dy), (12, -4));
+        // Next snapshot with no new packets is strictly (0, 0) (zero lingering drift)
+        let snap2 = col.snapshot_for_actions();
+        assert_eq!((snap2.mouse_dx, snap2.mouse_dy), (0, 0));
+
+        // 4. `eval_live_axis` on `770`: mouse drives smoothly, keyboard fallback works,
+        //    and cursor UI (`mouse_analog_ok=false`) suppresses mouse delta cleanly!
+        let ax770 = cfg.axes.iter().find(|a| a.action_id == 770).unwrap();
+        snap.dt_sec = 1.0 / 60.0;
+        snap.mouse_axis_sens = DEFAULT_SENS_AIM;
+        snap.mouse_axis_default_sens = DEFAULT_SENS_AIM;
+        let ctx_aim = EvalCtx {
+            mouse_analog_ok: true,
+            aiming_rmb: true,
+            ..EvalCtx::default()
+        };
+        let (v_mouse, src_m) = eval_live_axis(ax770, &snap, &ctx_aim);
+        assert_eq!(src_m, "mouse");
+        assert!((v_mouse - 0.8).abs() < 1e-4, "12 counts @ 60Hz / 900 cps = 0.8, got {v_mouse}");
+
+        // With `mouse_analog_ok = false` (Pause / Cursor UI), mouse delta does NOT drive axis
+        let ctx_cursor = EvalCtx {
+            mouse_analog_ok: false,
+            ..ctx_aim
+        };
+        assert_eq!(eval_live_axis(ax770, &snap, &ctx_cursor).0, 0.0);
+
+        // Keyboard fallback (`A`/`D` and `LEFT`/`RIGHT`) drives `-1.0` / `+1.0` when mouse idle
+        let mut snap_kb = col.snapshot_for_actions();
+        snap_kb.keys[b'A' as usize] = true;
+        assert_eq!(eval_live_axis(ax770, &snap_kb, &ctx_aim), (-1.0, "keyboard"));
+        snap_kb.keys[b'A' as usize] = false;
+        snap_kb.keys[KEY_RIGHT as usize] = true;
+        assert_eq!(eval_live_axis(ax770, &snap_kb, &ctx_aim), (1.0, "keyboard"));
+    }
+
+    #[test]
+    fn test_cam_frame_mouse_share_blocks_steal_and_shares_blended_cams() {
+        let mut s = CamFrameMouseShare::default();
+
+        // 1. Blocked background camera arriving first MUST NOT steal/discard Raw Input delta
+        //    from an active aim camera updating later in the same tick (`t=10`).
+        assert_eq!(s.resolve_for_camera(10, 0x1000, true, (20, -10)), (0, 0, (0, 0), false));
+        assert_eq!(s.resolve_for_camera(10, 0x2000, false, (0, 0)), (20, -10, (0, 0), false));
+
+        // 2. Two distinct unlocked blending cameras in the same tick (`t=11`) each receive the
+        //    frame delta once; same camera updating twice never double-applies!
+        assert_eq!(s.resolve_for_camera(11, 0x1000, false, (14, 6)), (14, 6, (0, 0), false));
+        assert_eq!(s.resolve_for_camera(11, 0x2000, false, (0, 0)), (14, 6, (0, 0), true));
+        assert_eq!(s.resolve_for_camera(11, 0x1000, false, (0, 0)), (0, 0, (0, 0), false));
+        // Mid-tick fresh delta on repeated cam A delivers only the incremental delta to A,
+        // while a third unlocked cam C receives the full tick sum.
+        assert_eq!(s.resolve_for_camera(11, 0x1000, false, (3, -1)), (3, -1, (0, 0), false));
+        assert_eq!(s.resolve_for_camera(11, 0x3000, false, (0, 0)), (17, 5, (0, 0), true));
+
+        // 3. Entire tick blocked (`t=12`) reports discarded delta accurately on next tick (`t=13`).
+        assert_eq!(s.resolve_for_camera(12, 0x1000, true, (9, 4)), (0, 0, (0, 0), false));
+        assert_eq!(s.resolve_for_camera(13, 0x1000, false, (2, 1)), (2, 1, (9, 4), false));
+
+        // 4. `reset()` cleanly drops stale tick state (focus loss / weapon wheel).
+        s.reset();
+        assert_eq!(s.resolve_for_camera(13, 0x1000, false, (5, -2)), (5, -2, (0, 0), false));
+    }
+
+    #[test]
+    fn test_bug4_camera_and_minigame_analog_fallbacks_142_145_642_to_645() {
+        use crate::pc_input_icons_def::{PC_ICON_AD, PC_ICON_MOUSE_MOVE, PC_ICON_WS};
+        use crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg;
+
+        let cfg = KbmConfig::defaults();
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 142), Some(PC_ICON_MOUSE_MOVE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 145), Some(PC_ICON_AD));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 642), Some(PC_ICON_MOUSE_MOVE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 643), Some(PC_ICON_MOUSE_MOVE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 644), Some(PC_ICON_AD));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 645), Some(PC_ICON_WS));
+
+        assert_eq!(lookup_unnamed_analog_fallback(642).map(|x| x.2), Some(MouseAxisMode::X));
+        assert_eq!(lookup_unnamed_analog_fallback(142).map(|x| x.2), Some(MouseAxisMode::YCamera));
+        assert_eq!(lookup_unnamed_analog_fallback(643).map(|x| x.2), Some(MouseAxisMode::YCamera));
+        assert_eq!(lookup_unnamed_analog_fallback(145).map(|x| x.2), Some(MouseAxisMode::None));
+        assert_eq!(lookup_unnamed_analog_fallback(644).map(|x| x.2), Some(MouseAxisMode::None));
+        assert_eq!(lookup_unnamed_analog_fallback(645).map(|x| x.2), Some(MouseAxisMode::None));
+    }
+
+    #[test]
+    fn test_bug5_bicycle_and_motorcycle_bindings_decoupled_from_ws_and_lctrl() {
+        use crate::pc_input_icons_def::{PC_ICON_CTRL, PC_ICON_SHIFT, PC_ICON_SPACE};
+        use crate::pc_kbm_config::action_zh_label;
+        use crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg;
+
+        let mut cfg = KbmConfig::defaults();
+
+        // 1. Lean forward/back (`156`/`157`) decoupled from W/S -> LShift/LCtrl + Numpad8/Numpad5,
+        //    exposed in native Settings with Chinese labels, synced to `155`/`188` axes.
+        let b156 = &cfg.digital[cfg.action_index[&156]];
+        let b157 = &cfg.digital[cfg.action_index[&157]];
+        assert!(b156.user_visible && b157.user_visible);
+        assert_eq!((b156.primary, b156.secondary), (InputCond::Key(KEY_LSHIFT), InputCond::Key(KEY_NUMPAD8)));
+        assert_eq!((b157.primary, b157.secondary), (InputCond::Key(KEY_LCTRL), InputCond::Key(KEY_NUMPAD5)));
+        assert_eq!(action_zh_label(156, ""), "载具前倾 / 压车头");
+        assert_eq!(action_zh_label(157, ""), "载具后仰 / 翘头");
+        for aid in [155u32, 188] {
+            let ax = cfg.axes.iter().find(|a| a.action_id == aid).unwrap();
+            assert_eq!((ax.neg_primary, ax.neg_secondary), (InputCond::Key(KEY_LSHIFT), InputCond::Key(KEY_NUMPAD8)));
+            assert_eq!((ax.pos_primary, ax.pos_secondary), (InputCond::Key(KEY_LCTRL), InputCond::Key(KEY_NUMPAD5)));
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(PC_ICON_SHIFT));
+        }
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 156), Some(PC_ICON_SHIFT));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 157), Some(PC_ICON_CTRL));
+
+        // 2. Pushbike brakes, handbrake_alt, bell, and jump have ZERO LCtrl/Space/W/S collisions:
+        assert_eq!(cfg.lookup_action_cond(171), Some(InputCond::Key(KEY_SPACE)));
+        assert_eq!(cfg.lookup_action_cond(259), Some(InputCond::Key(b'S' as u16)));
+        assert_eq!(cfg.lookup_action_cond(260), Some(InputCond::Key(KEY_SPACE)));
+        assert_eq!(cfg.lookup_action_cond(261), Some(InputCond::Key(b'E' as u16)));
+        assert_eq!(cfg.lookup_action_cond(262), Some(InputCond::Key(b'J' as u16)));
+        assert_eq!(lookup_unnamed_fallback_cond(261), None, "261 Bike Bell must be removed from UNNAMED_LS");
+        assert!(is_custom_dispatched_digital(259, true), "259 front brake must route via progressive ramp");
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 171), Some(PC_ICON_SPACE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 260), Some(PC_ICON_SPACE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 261), Some(PC_ICON_KEY_A + 4));
+
+        // 3. Rebinding primary vehicle actions mirrors atomically to pushbike & axis targets:
+        let _ = cfg.rebind_action(156, false, InputCond::Key(b'U' as u16));
+        let _ = cfg.rebind_action(157, false, InputCond::Key(b'O' as u16));
+        for aid in [155u32, 188] {
+            let ax = cfg.axes.iter().find(|a| a.action_id == aid).unwrap();
+            assert_eq!(ax.neg_primary, InputCond::Key(b'U' as u16));
+            assert_eq!(ax.pos_primary, InputCond::Key(b'O' as u16));
+        }
+        let _ = cfg.rebind_action(166, false, InputCond::Key(b'K' as u16));
+        assert_eq!(cfg.lookup_action_cond(259), Some(InputCond::Key(b'K' as u16)));
+        let _ = cfg.rebind_action(170, false, InputCond::Key(b'B' as u16));
+        assert_eq!(cfg.lookup_action_cond(171), Some(InputCond::Key(b'B' as u16)));
+        assert_eq!(cfg.lookup_action_cond(260), Some(InputCond::Key(b'B' as u16)));
+        let _ = cfg.rebind_action(177, false, InputCond::Key(b'T' as u16));
+        assert_eq!(cfg.lookup_action_cond(261), Some(InputCond::Key(b'T' as u16)));
+
+        // 4. Car & on-foot core defaults untouched:
+        let def = KbmConfig::defaults();
+        assert_eq!(def.lookup_action_cond(67), Some(InputCond::Key(b'W' as u16)));
+        assert_eq!(def.lookup_action_cond(68), Some(InputCond::Key(b'S' as u16)));
+        assert_eq!(def.lookup_action_cond(165), Some(InputCond::Key(b'W' as u16)));
+        assert_eq!(def.lookup_action_cond(166), Some(InputCond::Key(b'S' as u16)));
+        assert_eq!(def.lookup_action_cond(170), Some(InputCond::Key(KEY_SPACE)));
+        assert_eq!(def.lookup_action_cond(177), Some(InputCond::Key(b'E' as u16)));
+        assert_eq!(def.lookup_action_cond(48), Some(InputCond::Key(KEY_LSHIFT)));
+        assert_eq!(def.lookup_action_cond(71), Some(InputCond::Key(KEY_LCTRL)));
+    }
+
+    #[test]
+    fn test_r7_ranged_weapon_gate_allows_unarmed_and_melee_weapons_blocks_firearms() {
+        // Unarmed (empty hash, WEAPON_UNARMED, or GROUP_UNARMED) -> NOT ranged (melee allowed)
+        assert!(!is_ranged_weapon_info(0, 0));
+        assert!(!is_ranged_weapon_info(WEAPON_HASH_UNARMED, WEAPON_GROUP_UNARMED));
+        assert!(!is_ranged_weapon_info(WEAPON_HASH_UNARMED, 0));
+        assert!(!is_ranged_weapon_info(0x1234_5678, WEAPON_GROUP_UNARMED));
+        // Melee weapons (knife, bat, bottle, crowbar, pool cue -> GROUP_MELEE) -> NOT ranged!
+        assert!(!is_ranged_weapon_info(0x99b5_07ea, WEAPON_GROUP_MELEE));
+        assert!(!is_ranged_weapon_info(0x958a_4a8f, WEAPON_GROUP_MELEE));
+        // Firearms & thrown weapons -> ranged (`World3DUnarmed` must block melee so LMB shoots cleanly)
+        assert!(is_ranged_weapon_info(0x1b06_d571, 0x18d5_fa97)); // GROUP_PISTOL
+        assert!(is_ranged_weapon_info(0x2be6_766b, 0xc6e9_a5c5)); // GROUP_SMG
+        assert!(is_ranged_weapon_info(0xbfe2_56d4, 0x39d5_c192)); // GROUP_RIFLE
+        assert!(is_ranged_weapon_info(0x1d07_3a89, 0x3343_1399)); // GROUP_SHOTGUN
+        assert!(is_ranged_weapon_info(0x93e2_20bd, 0x5c4c_5883)); // GROUP_THROWN
+        assert!(is_ranged_weapon_info(0x1b06_d571, 0)); // null winfo_data fallback stays safe
+
+        let ctx_melee = EvalCtx {
+            has_ranged_weapon_obj: false,
+            ..EvalCtx::default()
+        };
+        let ctx_gun = EvalCtx {
+            has_ranged_weapon_obj: true,
+            ..EvalCtx::default()
+        };
+        assert!(ctx_melee.allows(ContextGate::World3DUnarmed));
+        assert!(!ctx_gun.allows(ContextGate::World3DUnarmed));
+        assert!(ctx_gun.allows(ContextGate::World3D));
+    }
+
+    #[test]
+    fn test_r7_melee_block_and_counter_unified_on_space_decoupled_from_rmb_lockon() {
+        use crate::pc_input_icons_def::{PC_ICON_MOUSE_RMB, PC_ICON_SPACE};
+        use crate::pc_kbm_config::action_zh_label;
+        use crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg;
+
+        let mut cfg = KbmConfig::defaults();
+        // 315 (Melee Block) and 316 (Melee Counter) BOTH default to Space, cleanly decoupled from 307 (RMB lock-on)
+        assert_eq!(cfg.lookup_action_cond(315), Some(InputCond::Key(KEY_SPACE)));
+        assert_eq!(cfg.lookup_action_cond(316), Some(InputCond::Key(KEY_SPACE)));
+        assert_eq!(lookup_unnamed_fallback_cond(307), Some(InputCond::MouseBtn(MOUSE_BTN_RIGHT)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 315), Some(PC_ICON_SPACE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 316), Some(PC_ICON_SPACE));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 307), Some(PC_ICON_MOUSE_RMB));
+        assert!(cfg.digital[cfg.action_index[&315]].user_visible);
+        assert_eq!(action_zh_label(315, ""), "近战格挡 / 反击躲闪");
+
+        // Rebinding 315 mirrors atomically to 316 AND swaps only with melee actions (never clobbers 89 Reload!)
+        let swapped = cfg.rebind_action(315, false, InputCond::Key(b'R' as u16));
+        assert_eq!(swapped, Some(311), "315->R must swap with 311 Melee Heavy, not 89 Reload");
+        assert_eq!(cfg.lookup_action_cond(89), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(cfg.lookup_action_cond(315), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(cfg.lookup_action_cond(316), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(cfg.lookup_action_cond(311), Some(InputCond::Key(KEY_SPACE)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 315), Some(PC_ICON_KEY_A + 17));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 316), Some(PC_ICON_KEY_A + 17));
+    }
+
+    #[test]
+    fn test_r7_ch1_finale_qte_308_and_melee_attack_atomic_rebind_parity() {
+        use crate::pc_kbm_config::action_zh_label;
+        use crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg;
+
+        let mut cfg = KbmConfig::defaults();
+        // Default: Ch1 Finale resist QTE 308 + melee light/combo/grapple 309/310/312/321..323 = LMB
+        assert!(cfg.digital[cfg.action_index[&309]].user_visible);
+        assert_eq!(action_zh_label(309, ""), "近战攻击 / 反抗挣脱");
+        for aid in [308u32, 309, 310, 312, 321, 322, 323] {
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(PC_ICON_MOUSE_LMB));
+        }
+        assert_eq!(cfg.digital[cfg.action_index[&308]].gate, ContextGate::World3DUnarmed);
+        assert_eq!(cfg.digital[cfg.action_index[&312]].gate, ContextGate::World3DUnarmed);
+        assert_eq!(cfg.digital[cfg.action_index[&322]].gate, ContextGate::World3D);
+        assert_eq!(cfg.digital[cfg.action_index[&323]].gate, ContextGate::World3D);
+        assert_eq!(cfg.digital[cfg.action_index[&324]].gate, ContextGate::World3D);
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 324), Some(PC_ICON_KEY_A + 17));
+
+        // Rebinding 309 -> E atomically updates QTE 308 + 310/312/321/322/323 & icons without touching 51 Fire!
+        let sw1 = cfg.rebind_action(309, false, InputCond::Key(b'E' as u16));
+        assert_eq!(sw1, None);
+        assert_eq!(cfg.lookup_action_cond(51), Some(InputCond::MouseBtn(MOUSE_BTN_LEFT)));
+        for aid in [308u32, 309, 310, 312, 321, 322, 323] {
+            assert_eq!(cfg.lookup_action_cond(aid), Some(InputCond::Key(b'E' as u16)));
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(PC_ICON_KEY_A + 4));
+        }
+
+        // Rebinding 311 -> T atomically updates grapple heavy 324 & icon without touching 89 Reload!
+        let sw2 = cfg.rebind_action(311, false, InputCond::Key(b'T' as u16));
+        assert_eq!(sw2, None);
+        assert_eq!(cfg.lookup_action_cond(89), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(cfg.lookup_action_cond(324), Some(InputCond::Key(b'T' as u16)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 324), Some(PC_ICON_KEY_A + 19));
+    }
+
+    #[test]
+    fn test_r7_melee_grapple_turn_325_is_digital_ctrl_not_ad_axis() {
+        use crate::pc_input_icons_def::PC_ICON_CTRL;
+        use crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg;
+
+        let cfg = KbmConfig::defaults();
+        assert!(cfg.axes.iter().all(|a| a.action_id != 325), "325 must not be an A/D axis");
+        let b325 = &cfg.digital[cfg.action_index[&325]];
+        assert_eq!(b325.primary, InputCond::Key(KEY_LCTRL));
+        assert_eq!(b325.secondary, InputCond::Key(KEY_RCTRL));
+        assert_eq!(b325.gate, ContextGate::World3D);
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 325), Some(PC_ICON_CTRL));
+    }
+
+    #[test]
+    fn test_r7_shove_836_and_299_683_reclassified_from_esc_to_r() {
+        use crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg;
+
+        let cfg = KbmConfig::defaults();
+        let icon_r = PC_ICON_KEY_A + 17;
+        for aid in [299u32, 683, 836] {
+            assert!(!UNNAMED_B_IDS.contains(&aid), "Xbox X action {aid} must not be in UNNAMED_B");
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(icon_r));
+        }
+        assert_eq!(cfg.lookup_action_cond(836), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(cfg.digital[cfg.action_index[&836]].name, "INPUT_SHOVE");
+    }
+
+    #[test]
+    fn test_r9_digital_edge_state_preserves_rapid_mash_and_sustained_holds() {
+        // 1. Sustained hold must stay uninterrupted `true` (critical for IsHeldForDuration / Aim / Fire).
+        let mut st = DigitalEdgeState::default();
+        assert!(st.on_down());
+        assert!(!st.on_down(), "duplicate down while held must not enqueue a second click");
+        for _ in 0..8 {
+            assert!(st.sample_tick(), "sustained hold must stay uninterrupted true");
+        }
+        st.on_up();
+        assert!(!st.sample_tick(), "release must drop to false with zero delay");
+        assert!(!st.sample_tick());
+
+        // 2. Intra-frame release + re-press (`down -> snap -> up+down -> snap`) must inject a 1-tick
+        //    0.0 release gap and then deliver the rising edge on the very next tick (never merge into 1,1).
+        let mut st2 = DigitalEdgeState::default();
+        assert!(st2.on_down());
+        assert!(st2.sample_tick(), "click 1 rising edge");
+        st2.on_up();
+        assert!(st2.on_down(), "click 2 arrived before next snapshot");
+        assert!(!st2.sample_tick(), "mandatory 1-tick 0.0 gap after release");
+        assert!(st2.sample_tick(), "click 2 crisp rising edge");
+        assert!(st2.sample_tick(), "click 2 remains held cleanly");
+        st2.on_up();
+        assert!(!st2.sample_tick());
+
+        // 3. Back-to-back ultra-short clicks (`down+up` every single frame) must emit alternating `1,0,1,0`.
+        let mut st3 = DigitalEdgeState::default();
+        let mut rising_edges = 0u32;
+        let mut prev = false;
+        for _ in 0..10 {
+            st3.on_down();
+            st3.on_up();
+            let v = st3.sample_tick();
+            if v && !prev {
+                rising_edges += 1;
+            }
+            prev = v;
+        }
+        // Drain queued presses
+        for _ in 0..12 {
+            let v = st3.sample_tick();
+            if v && !prev {
+                rising_edges += 1;
+            }
+            prev = v;
+        }
+        // At 10 clicks queued over 10 frames with cap MAX_PENDING_PRESSES=4, every delivered press
+        // has a guaranteed 0->1 transition (zero swallowed clicks into continuous 1,1,1).
+        assert!(rising_edges >= 6, "expected distinct rising edges, got {rising_edges}");
+        assert!(!prev, "must settle cleanly to false once released");
+
+        // 4. Two complete clicks arriving during one frame spike (`down+up+down+up` before 1 snapshot)
+        //    must deliver `1, 0, 1, 0` (both clicks observed as distinct rising edges!).
+        let mut st4 = DigitalEdgeState::default();
+        st4.on_down();
+        st4.on_up();
+        st4.on_down();
+        st4.on_up();
+        assert_eq!(
+            [st4.sample_tick(), st4.sample_tick(), st4.sample_tick(), st4.sample_tick()],
+            [true, false, true, false]
+        );
+
+        // 5. Two clicks in one frame spike where click 2 stays held (`down+up+down`) -> `1, 0, 1, 1`.
+        let mut st5 = DigitalEdgeState::default();
+        st5.on_down();
+        st5.on_up();
+        st5.on_down();
+        assert_eq!(
+            [st5.sample_tick(), st5.sample_tick(), st5.sample_tick(), st5.sample_tick()],
+            [true, false, true, true]
+        );
+    }
+
+    #[test]
+    fn test_r9_collector_rapid_lmb_mash_5hz_10hz_and_focus_loss_reset() {
+        let mut col = KbmCollector::new();
+        // Simulate 10 rapid LMB clicks via Raw Input packets at 10 Hz / 16.7 ms frame ticks
+        // including intra-frame up+down transitions (worst-case rapid mashing).
+        let mut seq_out = Vec::new();
+        // Click 1 down -> tick 0 -> up + Click 2 down -> tick 1 -> tick 2 -> up -> tick 3
+        col.push_mouse_packet(1, 0, RI_MOUSE_LEFT_BUTTON_DOWN as u16, 0, 0, 0, 0, 0, 100);
+        seq_out.push((col.snapshot_for_actions().mouse_btns & MOUSE_BTN_LEFT) != 0);
+        col.push_mouse_packet(1, 0, RI_MOUSE_LEFT_BUTTON_UP as u16, 0, 0, 0, 0, 0, 110);
+        col.push_mouse_packet(1, 0, RI_MOUSE_LEFT_BUTTON_DOWN as u16, 0, 0, 0, 0, 0, 115);
+        seq_out.push((col.snapshot_for_actions().mouse_btns & MOUSE_BTN_LEFT) != 0);
+        seq_out.push((col.snapshot_for_actions().mouse_btns & MOUSE_BTN_LEFT) != 0);
+        col.push_mouse_packet(1, 0, RI_MOUSE_LEFT_BUTTON_UP as u16, 0, 0, 0, 0, 0, 140);
+        seq_out.push((col.snapshot_for_actions().mouse_btns & MOUSE_BTN_LEFT) != 0);
+        assert_eq!(seq_out, vec![true, false, true, false]);
+
+        // Same-packet DOWN|UP followed immediately by another DOWN|UP must produce `1, 0, 1, 0`
+        col.push_mouse_packet(
+            1,
+            0,
+            (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP) as u16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            200,
+        );
+        let a = (col.snapshot_for_actions().mouse_btns & MOUSE_BTN_LEFT) != 0;
+        col.push_mouse_packet(
+            1,
+            0,
+            (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP) as u16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            210,
+        );
+        let b = (col.snapshot_for_actions().mouse_btns & MOUSE_BTN_LEFT) != 0;
+        let c = (col.snapshot_for_actions().mouse_btns & MOUSE_BTN_LEFT) != 0;
+        let d = (col.snapshot_for_actions().mouse_btns & MOUSE_BTN_LEFT) != 0;
+        assert_eq!([a, b, c, d], [true, false, true, false]);
+
+        // Focus loss clears queued presses & held state cleanly
+        col.push_mouse_packet(1, 0, RI_MOUSE_LEFT_BUTTON_DOWN as u16, 0, 0, 0, 0, 0, 300);
+        col.on_focus_lost();
+        assert_eq!(col.snapshot_for_actions().mouse_btns, 0);
+    }
+
+    #[test]
+    fn test_r9_action_input_event_dispatch_policy_rising_vs_continuous() {
+        // 0 listeners -> never dispatch
+        assert!(!should_dispatch_action_input_event(0, false, true, 1.0, true, true));
+        assert!(!should_dispatch_action_input_event(0, true, true, 1.0, false, false));
+
+        // Edge-triggered action (e.g., 321 INPUT_MELEE_GRAPPLE_ATTACK, 309 INPUT_MELEE_ATTACK):
+        // fires strictly on rising edge (`prev_was_zero && existing_before_write_zero`), NEVER on hold!
+        assert!(should_dispatch_action_input_event(1, false, true, 1.0, true, true));
+        assert!(!should_dispatch_action_input_event(1, false, true, 1.0, false, true));
+        assert!(!should_dispatch_action_input_event(1, false, true, 1.0, true, false));
+        assert!(!should_dispatch_action_input_event(1, false, false, 1.0, true, true));
+        assert!(!should_dispatch_action_input_event(1, false, true, 0.0, true, true));
+
+        // Continuous WHILE_DOWN action (mode == 6, e.g., 322 hold-accessibility struggle):
+        // fires on every active held tick as long as KBM wrote a non-zero value.
+        assert!(should_dispatch_action_input_event(1, true, true, 1.0, true, true));
+        assert!(should_dispatch_action_input_event(1, true, true, 1.0, false, true));
+        assert!(!should_dispatch_action_input_event(1, true, false, 1.0, false, true));
+    }
+}

@@ -1,0 +1,88 @@
+地址	所在函数起始	目标名	读/写/读改写	指令文本
+0x00046697	0x00046660	在途计数	读	mov eax, dword ptr [rip + 0x83c3e57]
+0x00075343	0x00075240	待记	读改写	add qword ptr [rip + 0x83987c6], rax
+0x000753D4	0x00075240	失败计数 0	读	lea rcx, [rip + 0x8398745]
+0x00075454	0x00075440	池指针	读	mov rax, qword ptr [rip + 0x83ab3ad]
+0x002191C0	0x002191C0	池指针	读	mov rcx, qword ptr [rip + 0x8207641]
+0x00291FE0	0x00291A00	池长	读	mov r10, qword ptr [rip + 0x818e809]
+0x00291FE7	0x00291A00	已用	读	sub r10, qword ptr [rip + 0x818e812]
+0x00291FF1	0x00291A00	待记	读	add rdx, qword ptr [rip + 0x817bb18]
+0x00292019	0x00291A00	待记	写	mov qword ptr [rip + 0x817baf0], rdx
+0x00292024	0x00291A00	池指针	读	mov rcx, qword ptr [rip + 0x818e7dd]
+0x0029204D	0x00291A00	失败计数 0	读	lea rcx, [rip + 0x817bacc]
+0x00292058	0x00291A00	池长	读	mov rax, qword ptr [rip + 0x818e791]
+0x0029205F	0x00291A00	待记	写	mov qword ptr [rip + 0x817baaa], rax
+0x002923B1	0x00291A00	失败计数 0	读	lea rcx, [rip + 0x817b768]
+0x00293603	0x00291A00	失败计数 0	读	lea rcx, [rip + 0x817a516]
+0x0029360E	0x00291A00	池长	读	mov rax, qword ptr [rip + 0x818d1db]
+0x00293615	0x00291A00	待记	写	mov qword ptr [rip + 0x817a4f4], rax
+0x00293707	0x00291A00	待记	读改写	add qword ptr [rip + 0x817a402], rdi
+0x00293850	0x00291A00	池长	读	mov rcx, qword ptr [rip + 0x818cf99]
+0x00293857	0x00291A00	待记	读	add rax, qword ptr [rip + 0x817a2b2]
+0x0029385E	0x00291A00	已用	读	sub rcx, qword ptr [rip + 0x818cf9b]
+0x002939C2	0x00291A00	待记	读改写	add qword ptr [rip + 0x817a147], rax
+0x00293A95	0x00291A00	失败计数 0	读	lea rcx, [rip + 0x817a084]
+0x00B479E9	0x00B479E0	在途计数	读	mov eax, dword ptr [rip + 0x78c2b05]
+0x00BFAEEE	0x00BFAEA0	已用	读改写	sub qword ptr [rip + 0x782590b], rax
+0x00BFAF6E	0x00BFAEA0	已用	读改写	sub qword ptr [rip + 0x782588b], rax
+0x00BFAFBD	0x00BFAFB0	池指针	读	mov rcx, qword ptr [rip + 0x7825844]
+0x00BFAFD9	0x00BFAFB0	池指针	读	mov rcx, qword ptr [rip + 0x7825828]
+0x00BFB0CC	0x00BFB0B0	池长	读	mov rax, qword ptr [rip + 0x782571d]
+0x00BFB46B	0x00BFB0B0	配置	读	mov rsi, qword ptr [rip + 0x782536e]
+0x00BFB481	0x00BFB0B0	池长	写	mov qword ptr [rip + 0x7825368], rsi
+0x016EF5F5	0x016EF290	待记	写	mov qword ptr [rip + 0x6d1e514], rcx
+0x016EF641	0x016EF290	失败计数 0	读	lea r9, [rip + 0x6d1e4d8]
+0x016EFA6B	0x016EF290	在途计数	读	mov eax, dword ptr [rip + 0x6d1aa83]
+0x016F0122	0x016EF290	在途计数	读	mov eax, dword ptr [rip + 0x6d1a3cc]
+0x016F223B	0x016EF290	池指针	读	mov rcx, qword ptr [rip + 0x6d2e5c6]
+0x02483969	0x02482C70	池指针	读	mov rcx, qword ptr [rip + 0x5f9ce98]
+0x0248397E	0x02482C70	池指针	写	mov qword ptr [rip + 0x5f9ce83], rsi
+0x03254306	0x03254300	在途计数	读	mov eax, dword ptr [rip + 0x51b61e8]
+0x0325E763	0x0325E740	配置	写	mov qword ptr [rip + 0x51c2072], 0xfa00000
+0x0325E79D	0x0325E740	配置	写	mov qword ptr [rip + 0x51c2038], 0x2bc00000
+0x0325E808	0x0325E740	配置	写	mov qword ptr [rip + 0x51c1fd1], rcx
+0x0325E9A8	0x0325E830	在途计数	读	mov eax, dword ptr [rip + 0x51abb46]
+0x0325EAAD	0x0325E830	在途计数	读	mov eax, dword ptr [rip + 0x51aba41]
+0x0325EAE5	0x0325E830	在途计数	写	mov dword ptr [rip + 0x51aba05], 0
+0x0325EDA2	0x0325ED20	失败计数 0	读	lea rdx, [rip + 0x51aed77]
+0x0325EE35	0x0325ED20	在途计数	读	mov eax, dword ptr [rip + 0x51ab6b9]
+0x0325F60B	0x0325ED20	在途计数	读	mov eax, dword ptr [rip + 0x51aaee3]
+0x03266B9B	0x032664A0	在途计数	读	mov eax, dword ptr [rip + 0x51a3953]
+0x0326A725	0x03269CD0	待记	读改写	add qword ptr [rip + 0x51a33e4], rax
+0x0326B6F3	0x0326B1E0	待记	读改写	add qword ptr [rip + 0x51a2416], rax
+0x0326C043	0x0326BE60	待记	读改写	add qword ptr [rip + 0x51a1ac6], rax
+0x0326DBA8	0x0326DB40	在途计数	读	mov eax, dword ptr [rip + 0x519c946]
+0x04EE1536	0x04EE12F0	池长	读	mov rdx, qword ptr [rip + 0x353f2b3]
+0x04EE1540	0x04EE12F0	待记	读	mov rax, qword ptr [rip + 0x352c5c9]
+0x04EE1547	0x04EE12F0	已用	读	sub rdx, qword ptr [rip + 0x353f2b2]
+0x04EE15B5	0x04EE12F0	待记	读改写	add qword ptr [rip + 0x352c554], rax
+0x04EE1619	0x04EE12F0	失败计数 0	读	lea rcx, [rip + 0x352c500]
+0x04EE162C	0x04EE12F0	池长	读	mov rax, qword ptr [rip + 0x353f1bd]
+0x04EE1633	0x04EE12F0	待记	写	mov qword ptr [rip + 0x352c4d6], rax
+0x04EE1C48	0x04EE1950	待记	读改写	add qword ptr [rip + 0x352bec1], rax
+0x04EE22D3	0x04EE1950	待记	读改写	add qword ptr [rip + 0x352b836], rax
+0x04EE28E8	0x04EE28E0	待记	读	mov rax, qword ptr [rip + 0x352b221]
+0x04EE28EF	0x04EE28E0	池长	读	mov rdx, qword ptr [rip + 0x353defa]
+0x04EE28F6	0x04EE28E0	已用	读	sub rdx, qword ptr [rip + 0x353df03]
+0x04EE290D	0x04EE28E0	池指针	读	mov rcx, qword ptr [rip + 0x353def4]
+0x04EE2943	0x04EE28E0	失败计数 0	读	lea rcx, [rip + 0x352b1d6]
+0x0503C22C	0x0503B340	待记	读改写	add qword ptr [rip + 0x33d18dd], rax
+0x0503C7CB	0x0503B340	待记	读	mov rax, qword ptr [rip + 0x33d133e]
+0x0503C7D2	0x0503B340	池长	读	mov rdx, qword ptr [rip + 0x33e4017]
+0x0503C7D9	0x0503B340	已用	读	sub rdx, qword ptr [rip + 0x33e4020]
+0x0503C82B	0x0503B340	待记	读改写	add qword ptr [rip + 0x33d12de], rax
+0x0503CA80	0x0503B340	失败计数 0	读	lea rcx, [rip + 0x33d1099]
+0x0549355D	0x054933C0	已用	读改写	add qword ptr [rip + 0x2f8d29c], rax
+0x0549357E	0x054933C0	已用	读改写	add qword ptr [rip + 0x2f8d27b], rax
+0x0549379D	0x054933C0	已用	读改写	add qword ptr [rip + 0x2f8d05c], rax
+0x05493901	0x054933C0	已用	读改写	add qword ptr [rip + 0x2f8cef8], rax
+0x0552D78D	0x0552D4C0	待记	读改写	add qword ptr [rip + 0x2ee037c], rax
+0x05575554	0x05575530	在途计数	读	mov eax, dword ptr [rip + 0x2e94f9a]
+0x056F6FB1	0x056F6F90	失败计数 0	写	mov qword ptr [rip + 0x2d16b68], rsi
+0x056F6FC7	0x056F6F90	在途计数	读	mov eax, dword ptr [rip + 0x2d13527]
+0x056F6FCD	0x056F6F90	失败计数 1	写	mov qword ptr [rip + 0x2d16b54], rsi
+0x056F6FD9	0x056F6F90	待记	写	mov qword ptr [rip + 0x2d16b2c], 0
+0x05B1A707	0x05B1A6E0	池指针	读	mov rdi, qword ptr [rip + 0x29060fa]
+0x05B1A787	0x05B1A6E0	池指针	写	mov qword ptr [rip + 0x290607a], rbx
+0x05B285FE	0x05B285F0	在途计数	读	mov eax, dword ptr [rip + 0x28e1ef0]
+0x05B2862F	0x05B285F0	在途计数	写	mov dword ptr [rip + 0x28e1ebf], edx

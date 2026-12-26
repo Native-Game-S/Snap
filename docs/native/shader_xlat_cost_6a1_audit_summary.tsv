@@ -1,0 +1,2 @@
+shaders_total	shaders_with_fast_ops	shaders_with_any_unsafe_ops	fast_ops	total_fp_operands_slots	unsafe_ops	unsafe_operands	both_unsafe_ops	safe_ops_no_tracked_origin	unsafe_ops_pct	unsafe_operands_pct	op_const	op_div_rcp	op_exp_log	op_rsqrt_sqrt	op_other	sdiv_ops	sdiv_unsafe_den	fdiv_arcp_ops	fdiv_arcp_unsafe_den	note
+25899	24176	14628	9208066	18416132	720049	828484	108435	8488017	7.8198	4.4987	27	241636	119108	471796	0	123698	0	430895	393571	may_produce_inf_or_nan is origin-based (depth 3); it does not prove finite for loads/inputs/overflow

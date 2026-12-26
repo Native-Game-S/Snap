@@ -1,0 +1,13 @@
+# GTA VI Native Windows Port — R18 Benchmark Route: Dense Vegetation (Catalan Key dense tropical woods/palms corridor)
+# Teleport: @raw:r18_veg_walk:-1901.7:-5285.3:5.58:-28.5:0.0:1:13_45:58:-28.5
+# Timing prefix ^<sec> is relative to [TELEPORT_SETTLED] (window: t_settle = 2.0..32.0s, 30.0s).
+# Shared R18 outdoor walking action (4 phases, stutter-proof ~4.8m tight clockwise loop on open roadway):
+#   1. ^1.2..^5.8s  (4.6s):  Initial straight sprint down road centerline (LSU+A)
+#   2. ^5.8..^17.3s (11.5s): Sprint while continuously rotating camera clockwise (LSU+A+RSR, ~4 full 360-deg loops)
+#   3. ^17.8..^20.6s (2.8s): Stop and execute full 360-deg in-place camera spin (RSR)
+#   4. ^21.0..^33.5s (12.5s): Resume continuous sprint + camera sweep (LSU+A+RSR) past 32.0s window end
+
+^1.2:LSU+A:4600
+^5.8:LSU+A+RSR:11500
+^17.8:RSR:2800
+^21.0:LSU+A+RSR:12500

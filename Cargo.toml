@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "tools/rpf9_cooker",
+    "tools/bink_cooker",
+    "tools/shader_compiler",
+    "tools/pe_relinker",
+    "tools/gpu_healthcheck",
+    "tools/pso_prewarm",
+    "tools/r209_audit",
+    "runtime/platform",
+    "runtime/native",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1

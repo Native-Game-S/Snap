@@ -1,0 +1,64 @@
+层	主题	地址类型	地址	证据等级	调用或数据证据	限制或待验	核对
+1	输入阶段	RVA	01e09dfd	已核实	01e09de5判2；call 00a1c260；Mode 2无顶层暂停门控，暂停时仍运行	有效槽轮询不是唯一代号	A
+1	主线程应用边界（--test-harness补丁）	RVA	0081267b	已核实	CApp::RunUpdate内02361910返回后、调02246930前；仅--test-harness补丁调gta6_pc_th_frame_tick后转发02246930	默认构建不打补丁；真卡单趟复核帧稳定	A
+1	渲染构建（无暂停门）	RVA	023cb230	已核实	0081269b无条件调用；[09ab39d8]->vtable+20/+28；与468暂停检查函数交集为0	真卡复核GPU pass计数等价	A
+1	渲染线程同步（无暂停门）	RVA	023cf6a0	已核实	008126a2无条件call(1)；置[09c3b740]+8=1并唤醒[0a210cc0]->vtable+38；0暂停检查	真卡复核Present持续推进	A
+1	DrawList管理器	RVA	09c3b740	已核实	全EXE 88直接引用+151一跳调用者与全部468暂停检查函数交集均为0	无	A
+1	渲染线程主循环与Present链	RVA	023cefe0	已核实	023cefb0->023cefe0->023cf210执行DrawList；00120790->00c9e330->024846d0->024824ab PresentX；深度3共120函数0暂停检查	真卡复核无菜单遮盖与帧率	A
+1	暂停菜单状态指针	RVA	0a02d000	已核实	00812676->02361910读qword ptr [0a02d000]，仅当dword ptr [[0a02d000]]==1触发菜单暂停；直调PauseA/B不改此状态	不打开暂停菜单UI	A
+1	相机暂停判定	RVA	0073d370	已核实	相机Stage 2(0073d260)调用，结果写[0a02cf1d] bit 0；先调000f1770，非零返回0，否则实际执行04f7b6a0()||[0abbe2e0]||[0abbe2e1]	默认[098c14e6]==0锁相机	A
+1	相机覆盖读口	RVA	000f1770	已核实	仅2指令(7B)：mov al, byte ptr [098c14e6]; ret，不做暂停判定	仅返回覆盖字节，判定在0073d370	A
+1	相机暂停覆盖字节	RVA	098c14e6	已核实	由000f1770读取，03ddd120置1、00529e60清0；非零时0073d370返回0放开镜头	GTA6_FREEZE_ALLOW_CAM=1可选启用	A
+1	camManager::IsPaused	RVA	051d8c80	已核实	读[0a02cf1d]&1；17处调用含Stage 0 Director(0073c900/c9c0)与Stage 7/9/10/16/17早退	Stage 22(00a811e0)0暂停检查，继续发布[0a02cf40]	A
+1	早采时	RVA	0224694a	已核实	07453cc0=0时call 022264d0	先于阶段2轮询	A
+1	晚采时	RVA	008126c6	已核实	008126b8分派DL=2，07453cc0=1时call 022264d0	另见021b7982、021b7a02、02257815	A
+1	暂停请求A	RVA	02226a50	已核实	void()；0744627a/7b=1/0；不触[0a02d000]菜单位	GTA6_FREEZE_WORLD=1默认入口	A
+1	恢复请求A	RVA	02226a60	已核实	void()；0744627a/7b=0/1	@seq:切点自动恢复	A
+1	暂停请求B	RVA	02226a70	已核实	void()；07446279=1；0087892c调用	GTA6_FREEZE_MODE=b可选入口	A
+1	恢复请求B	RVA	02226a80	已核实	void()；07446279=0；008788f7调用	0523c910读生效值	A
+1	请求锁存	RVA	022265c3	已核实	B复制到0abbe2e1；022265d7..65ff处理A到0abbe2e0	不是单步	A
+1	暂停掩码	RVA	04f7b6a0	已核实	bool()；07446278非零；02226990置位、022269a0清位	不直接覆盖	A
+1	游戏时间门	RVA	02226710	已核实	E0、掩码、E1和BL；02226735跳过0abbef40等4域	保留上次正0abbef4c，禁止清零	A
+1	倍率	RVA	03e957b0	已核实	void(float XMM0)；098f8278=0时写06dd88f4，聚合并发布至06df5b80	不用作暂停	A
+1	TAA/GI/粒子/水面/发丝/风/云/UI	RVA	02902a9c	已核实	028f22c8帧戳、01af3ba9粒子、005012bc水面、04ed92f2发丝、0236dda8风、023709b1天气云、00bd7c36 UI	暂停后像素差异幅度待真卡复核	B
+2	CPed对象池	RVA	0abb6918	已核实	01d811a0初始化池散列0x8da12117==joaat("peds")；7,323处引用	证实00040580与09274020[0..6]均属行人	C
+2	CVehicle对象池	RVA	0abbe8c8	已核实	024de2e0@024de2ed初始化池散列0x74b31be3==joaat("vehicles")	证实分类i=1(001896a0)为载具乘员行人	C
+2	CPedPopulation::Init	RVA	03b68be0	已核实	058a2b2f以0xc09bae66==joaat("CPedPopulation")注册；重置09274020[0..6]并从06df5b88派生0926e7f0	ecx==0x20会话初始化	C
+2	行人主预算系数	RVA	06d31b54	已核实	03b6e460(native 04506ce0)；00040580<1.0短路返回，04e592d0缩放CPed池预算	GTA6_PED_DENSITY覆写；持久不每帧重置	C
+2	行人副预算系数	RVA	06d31b58	已核实	03b6e490(native 04506c90)；00040580参与min并受下界保护	GTA6_PED_DENSITY覆写	C
+2	行人分类0（人类场景）	RVA	09274020	已核实	native 04bd6540->04be3570；0652ba50(04eba5f0)+053807b0判species==species_human(0xf6a70676)	GTA6_PED_DENSITY覆写	C
+2	行人分类1（载具乘员）	RVA	09274024	已核实	无独立native；0652baf0(04ed5150)，001896a0查[rdx+b8]==1并查CVehicle池0abbe8c8	GTA6_PED_DENSITY覆写	C
+2	行人分类2（步行Humans）	RVA	09274028	已核实	native 04bd6590->04be3560；0652bb90(00f6c6e0)硬编码r8d=2与0x1adcbf33==joaat("Humans")；受天气过滤	GTA6_PED_DENSITY覆写	C
+2	行人分类3（野生动物子类）	RVA	0927402c	待真卡确认	native 04bd64f0->04be3580；0652b910(04ed4fd0受06dd58b0门控+天气过滤)，描述符[+8]==0	待真卡确认	C
+2	行人分类4（野生动物子类）	RVA	09274030	待真卡确认	native 04bd64a0->04be3590；0652b910(04ed4fd0跳过天气过滤、00d729be传+50、高速抑制)，[+8]==2	待真卡确认	C
+2	行人分类5（野生动物子类）	RVA	09274034	待真卡确认	native 04bd6400->04be35b0；0652b910(04ed4fd0受天气过滤、04ed50a7玩家高速09276e50限额)，[+8]==1	待真卡确认	C
+2	行人分类6（动物场景）	RVA	09274038	已核实	native 04bd6450->04be35a0；0652ba50(04eba5f0受06dd58b0门控)+053807b0判species!=species_human	GTA6_PED_DENSITY覆写	C
+2	CPedPopulation道路倍率8槽	RVA	06dd5880	已核实	0062f300重置8槽；06dd5880经04ed4f00服务04ed4d10(行人)与04ea8400；5884->03b70b50；5888/5894->04ea8400；全.text扫描证实588c无直接读取	GTA6_PED_DENSITY覆写5880/84/88/8c/94	C
+2	CVehiclePopulation每帧重置（--test-harness补丁）	RVA	0095c69a	已核实	0095c690调0095c700重置0a4a7d14/18/20=1.0f；仅--test-harness补丁调gta6_pc_th_veh_density_reset后覆写5槽	默认构建不打补丁；真卡验证行驶与停放车流归零	C
+2	行驶车辆本帧密度	RVA	0a4a7d14	已核实	0095c720(native 04a90fd0)；0513f300汇总->00274720/00d57360(<=0拒)/0170e840/02139100/05572550	GTA6_VEH_DENSITY覆写；每帧0095c713重置	C
+2	随机车流本帧密度	RVA	0a4a7d18	已核实	031091c0(native 04a92940)；03110a40@03110b65车流生成循环直接读取	GTA6_VEH_DENSITY覆写；每帧0095c713重置	C
+2	行驶车辆持久上限	RVA	0a4a7d1c	已核实	03109200(native 04a8e170)；0513f300@0513f348末尾vminss夹取；仅05b4cb20初始化	GTA6_VEH_DENSITY覆写	C
+2	停放车辆本帧密度	RVA	0a4a7d20	已核实	0095c760(native 04a908c0)；04f566a0汇总->04ea2d70(030f8670)/04f565d0	GTA6_VEH_DENSITY覆写；每帧0095c709重置	C
+2	停放车辆持久上限	RVA	0a4a7d24	已核实	03109210(native 04a90870)；04f566a0@04f566b8末尾vminss夹取；仅05b4cb20初始化	GTA6_VEH_DENSITY覆写	C
+2	RAGE mthRandom::Reset(u32)	RVA	04e52400	已核实	MWC 0x5cdcfaa7(1557985959)，全EXE 2,026函数/3,491处；ctor=04e523e0，SetFullSeed(u64)=04ea3f00	不在通用入口硬覆写，按熵源点定种	D
+2	主玩法RNG播种（--test-harness补丁）	RVA	021b76a3	已核实	CGame::Init QPC([06793550])->04e52400播06df5b88(1,431函数/3,605引用)与098f8270；CPedPopulation 0926e7f0由此派生	补丁gta6_pc_th_seed_qpc_master（独立固定盐，零竞态）	D
+2	主玩法RNG[0abbef40]重播修复（--test-harness补丁×2）	RVA	036e91d5	已核实	036e91d5(036e91c0)与036f4002(036f3fc0)读可变dt毫秒[0abbef40]调04e52400(&06df5b88,edx)且不恢复原态	补丁gta6_pc_th_seed_mth_reset_reseed；另见04ebc920等4处非墙钟重播边界	D
+2	#2全局mthRandom播种（--test-harness补丁）	RVA	05cb1714	已核实	04e4ba80(sysTimer_Ms)->04e52400播0ab7ef38(232函数/355引用)	补丁gta6_pc_th_seed_systime_ms	D
+2	全局mthRandom 098c1808播种（--test-harness补丁）	RVA	03deca14	已核实	03dec830 QPC->04e52400播098c1808	补丁gta6_pc_th_seed_qpc	D
+2	全局mthRandom 071b6388播种（--test-harness补丁）	RVA	05c8f59d	已核实	05c8f590 04e4bad0(sysTimer_Ticks)->04e52400播071b6388与071b6380（循环要求非零）	补丁gta6_pc_th_seed_systime_ticks（保非零）	D
+2	静态mthRandom 07ed5298播种（--test-harness补丁）	RVA	02ee19b1	已核实	02ee1930 QPC->04e523e0播07ed5298	补丁gta6_pc_th_seed_qpc	D
+2	静态mthRandom 078d3d08播种（--test-harness补丁）	RVA	05cd2632	已核实	05cd2620 QPC->04ea3f00播078d3d08	补丁gta6_pc_th_seed_qpc	D
+2	局部ms->mthRandom播种（--test-harness补丁×2）	RVA	04b998b1	已核实	04b998b1与0594b06b调04e4ba80->04e52400/04e523e0	补丁gta6_pc_th_seed_systime_ms	D
+2	局部QPC->04ea3f00播种（--test-harness补丁×12）	RVA	01285dd1	已核实	01285dd1/eae,012c44b0,01441faf,01488f10,0285d099/d6d6,02e47309,0464036f,048905af,059bb9e1,05a94fb3	补丁gta6_pc_th_seed_qpc；12处共享SEQ_QPC_LOCAL，多线程并发调用次序不保证跨趟一致	D
+2	渲染线程CRT播种（--test-harness补丁）	RVA	023cefba	已核实	023cefb0调_time64(NULL)->023cefc2 srand([067948c8])；全EXE唯一srand；28处rand()含18处喂mthRandom	补丁gta6_pc_th_seed_crt_time64（独立固定盐，零竞态）	D
+2	MT19937播种（--test-harness补丁）	RVA	0415e794	已核实	调05f3fdc0->[06793708] std::_Random_device写099fd80c(624字)；全EXE唯一调用	补丁gta6_pc_th_seed_std_random_device（独立固定盐，零竞态）	D
+2	xorshift32初种（--test-harness补丁）	RVA	05b57a96	已核实	05b57a80调01726330->GetTickCount64->05b57ab0(13/17/5)扩8字；全EXE唯一GetTickCount64 RNG点	补丁gta6_pc_th_seed_tick_count64（保非零）	D
+2	BCryptGenRandom（明确排除）	RVA	05f40420	已核实	仅0216b40b<-0216ab4f/ad54两处TLS/加密库调用（负错误码）	安全随机，不纳入GTA6_FIXED_SEED	D
+2	字段混淆LCG（明确排除）	RVA	06dd59cc	已核实	固定初值cb536e6a；00845a80/03e96430做字节旋转混淆编码，非玩法随机源	不改动	D
+3	采时入口	RVA	022264d0	已核实	022266a1读QPC导入06793550；07446270基点；022266d4乘频率倒数	按外循环标识多处调用	F
+3	可变步	RVA	02226040	已核实	RCX域、XMM1秒、XMM2倍率、R9B限幅；06159ec0上限1/15；PC下限重指06847660(约1/3000s)	非固定30Hz	F
+3	主域	RVA	0abbef40	已核实	02226759推进；+04代、+0c秒、+18余数，02226927取dt倒数	不能只改+0c	F
+3	实时时间域	RVA	0a943788	已核实	022267d8取址，022267e8非夹取更新	暂停时仍走	A
+3	玩家与传送	RVA	0ab56e38	已核实	本地玩家指针；04dc3790解位置；01c0f870 SetWarp；04f862e0状态；09dd7d4d CNewLoadScene	步行定位不恢复任务或座位	E
+3	物理与遮挡回读	RVA	0124dbc4	已核实	call 0124e100水面高度/流向回读；03a08719遮挡块读取	浮力反馈见CPU_READBACK.md	E
+4	存档读写与任务清单	RVA	02895850	已核实	02895850 SARC；028d1f8d/fbd头与数据；028af2ea块分型；common.rpf@0x219000 CMissions v3共145 MissionId	跳章/跳任务未定位入口	G

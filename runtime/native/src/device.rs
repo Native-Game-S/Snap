@@ -1,0 +1,468 @@
+//! Single-source Native Windows D3D12 Device, Adapter, Command Queues & Core Fences.
+//!
+//! Phase 1.1: `gta6_native.dll` creates and owns the one and only DXGI Factory4,
+//! chosen Adapter (WARP or Hardware GPU), ID3D12Device (+ Device2/5/10), core
+//! CommandQueues (`DIRECT`, `UPLOAD`, `COMPUTE`, `COPY`), and core `ID3D12Fence`s.
+//! Every queue is automatically registered with the 1s GPU Fence Watchdog (DRED=OFF).
+
+use parking_lot::Mutex;
+use std::ffi::c_void;
+use std::sync::atomic::AtomicU64;
+use std::sync::OnceLock;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
+    D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Device,
+    ID3D12Device2, ID3D12Device5, ID3D12Device10, ID3D12Fence,
+};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter3, IDXGIFactory4};
+use windows_core::{Interface, PCWSTR};
+
+use crate::adapter::{self, AdapterCaps};
+use crate::safety;
+
+#[allow(dead_code)]
+pub struct NativeGpu {
+    pub factory: IDXGIFactory4,
+    pub adapter: IDXGIAdapter3,
+    pub device: ID3D12Device,
+    pub device5: ID3D12Device5,
+    pub device2: Option<ID3D12Device2>,
+    pub device10: Option<ID3D12Device10>,
+    pub caps: AdapterCaps,
+    pub debug_enabled: bool,
+    pub vram_limit_bytes: u64,
+    pub direct_queue: ID3D12CommandQueue,
+    pub direct_queue_slot: u32,
+    pub direct_queue_lock: Mutex<()>,
+    pub upload_queue: ID3D12CommandQueue,
+    pub upload_queue_slot: u32,
+    pub upload_queue_lock: Mutex<()>,
+    pub tex_copy_queue: ID3D12CommandQueue,
+    pub tex_copy_queue_slot: u32,
+    pub tex_copy_queue_lock: Mutex<()>,
+    pub compute_queue: ID3D12CommandQueue,
+    pub compute_queue_slot: u32,
+    pub compute_queue_lock: Mutex<()>,
+    pub copy_queue: ID3D12CommandQueue,
+    pub copy_queue_slot: u32,
+    pub copy_queue_lock: Mutex<()>,
+    pub main_fence: ID3D12Fence,
+    pub upload_fence: ID3D12Fence,
+    pub tex_copy_fence: ID3D12Fence,
+    pub compute_fence: ID3D12Fence,
+    pub next_compute_fv: AtomicU64,
+    pub copy_fence: ID3D12Fence,
+    pub next_copy_fv: AtomicU64,
+}
+unsafe impl Send for NativeGpu {}
+unsafe impl Sync for NativeGpu {}
+
+/// Phase 3.2: Single-source NativeGpu (BD-002 handoff struct deleted — `pc_vram.rs` eliminated).
+impl NativeGpu {
+    #[inline]
+    pub fn lock_queue(&self, q: &ID3D12CommandQueue) -> parking_lot::MutexGuard<'_, ()> {
+        let raw = q.as_raw();
+        if raw == self.direct_queue.as_raw() {
+            self.direct_queue_lock.lock()
+        } else if raw == self.upload_queue.as_raw() {
+            self.upload_queue_lock.lock()
+        } else if raw == self.tex_copy_queue.as_raw() {
+            self.tex_copy_queue_lock.lock()
+        } else if raw == self.compute_queue.as_raw() {
+            self.compute_queue_lock.lock()
+        } else {
+            self.copy_queue_lock.lock()
+        }
+    }
+
+    #[inline]
+    pub fn try_lock_queue(&self, q: &ID3D12CommandQueue) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        let raw = q.as_raw();
+        if raw == self.direct_queue.as_raw() {
+            self.direct_queue_lock.try_lock()
+        } else if raw == self.upload_queue.as_raw() {
+            self.upload_queue_lock.try_lock()
+        } else if raw == self.tex_copy_queue.as_raw() {
+            self.tex_copy_queue_lock.try_lock()
+        } else if raw == self.compute_queue.as_raw() {
+            self.compute_queue_lock.try_lock()
+        } else {
+            self.copy_queue_lock.try_lock()
+        }
+    }
+}
+
+pub fn check_device_removed(hr: i32, ctx: &str) {
+    let Some(g) = gpu() else { return };
+    let removed = unsafe { g.device.GetDeviceRemovedReason() };
+    let is_fatal_hr = matches!(hr as u32, 0x887A_0005 | 0x887A_0006 | 0x887A_0007);
+    if removed.is_err() || is_fatal_hr {
+        crate::present::poll_debug_messages(true);
+        let code = removed.err().map_or(hr, |e| e.code().0);
+        safety::trip_device_removed(code, ctx);
+    }
+}
+
+pub fn check_device_removed_fast() {
+    let Some(Some(g)) = NATIVE_GPU.get() else { return };
+    let removed = unsafe { g.device.GetDeviceRemovedReason() };
+    if let Err(e) = removed {
+        crate::present::poll_debug_messages(true);
+        safety::trip_device_removed(e.code().0, "device_removed_poll");
+    }
+}
+
+/// Signals the dedicated per-queue watchdog fence (`wd_slot`) — which for the primary Direct queue
+/// (`Q_DIRECT_0`) IS `g.main_fence` itself (single kernel `Signal`, zero duplicate fence!).
+/// Caller MUST already hold `g.lock_queue(nq)`.
+pub fn signal_queue_fence_locked(
+    g: &NativeGpu,
+    nq: &ID3D12CommandQueue,
+    kind: u32,
+    wd_slot: u32,
+) -> (u32, u64) {
+    let wv = if wd_slot != u32::MAX {
+        safety::on_queue_execute(wd_slot)
+    } else {
+        0
+    };
+    if kind == 0 && nq.as_raw() == g.direct_queue.as_raw() && wv != 0 {
+        note_queue_submit_fv(0, wv);
+    }
+    (wd_slot, wv)
+}
+
+/// Signals the dedicated per-queue watchdog fence (`wd_slot`) under `g.lock_queue(nq)`.
+/// Returns `(wd_slot, wd_fv)` so `cmdlist` and `mem_support` track EACH queue independently.
+pub fn signal_queue_fence_on(nq: &ID3D12CommandQueue, kind: u32, wd_slot: u32) -> (u32, u64) {
+    let Some(g) = gpu() else { return (u32::MAX, 0) };
+    let _ql = g.lock_queue(nq);
+    signal_queue_fence_locked(g, nq, kind, wd_slot)
+}
+
+pub fn signal_main_fence() -> u64 {
+    let Some(g) = gpu() else { return 0 };
+    let (_, wv) = signal_queue_fence_on(&g.direct_queue, 0, g.direct_queue_slot);
+    wv
+}
+
+static NATIVE_GPU: OnceLock<Option<NativeGpu>> = OnceLock::new();
+
+fn make_queue(device: &ID3D12Device, ty: D3D12_COMMAND_LIST_TYPE) -> Option<ID3D12CommandQueue> {
+    let desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: ty,
+        Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+        Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+        NodeMask: 0,
+    };
+    unsafe { device.CreateCommandQueue(&desc).ok() }
+}
+
+fn set_queue_name(q: &ID3D12CommandQueue, name: &str) {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = q.SetName(PCWSTR(wide.as_ptr()));
+    }
+}
+
+#[inline]
+pub fn try_gpu() -> Option<&'static NativeGpu> {
+    NATIVE_GPU.get().and_then(|o| o.as_ref())
+}
+
+pub fn gpu() -> Option<&'static NativeGpu> {
+    init_native_gpu()
+}
+
+pub fn init_native_gpu() -> Option<&'static NativeGpu> {
+    NATIVE_GPU
+        .get_or_init(|| {
+            let is_warp = safety::adapter_is_warp();
+            let dbg = safety::debug_layer_enabled();
+            let gbv = safety::gbv_enabled();
+            let debug_enabled = dbg || gbv;
+            let created = match adapter::create_adapter_and_device(is_warp, dbg, gbv) {
+                Ok(c) => c,
+                Err(e) => {
+                    safety::log_line(&format!("FATAL: create_adapter_and_device failed: {e}"));
+                    return None;
+                }
+            };
+            if debug_enabled {
+                safety::log_line(&format!(
+                    "D3D12 Debug Layer ENABLED (gbv={gbv}, DRED=OFF)"
+                ));
+            }
+            for line in adapter::format_caps_report(&created.caps).lines() {
+                safety::log_line(line);
+            }
+            crate::blackbox::write_env_snapshot(&created.caps);
+            crate::blackbox::record_driver_cache_baseline(
+                created.caps.vendor_id,
+                created.caps.is_warp,
+            );
+            safety::register_device(created.device.clone());
+            crate::shaders::set_selected_wave(created.caps.wave());
+            if !is_warp && !crate::blackbox::is_prewarm_mode() {
+                crate::pipeline::precreate_all_rts0_deterministic(&created.device);
+            }
+
+            let vram_limit_bytes = if is_warp {
+                8u64 * 1024 * 1024 * 1024
+            } else {
+                created
+                    .caps
+                    .local_budget_bytes
+                    .min(15u64 * 1024 * 1024 * 1024)
+            };
+
+            let device2: Option<ID3D12Device2> = created.device.cast().ok();
+            let direct_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let upload_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let tex_copy_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let serialize_compute = safety::diag_serialize_compute();
+            let compute_queue = if serialize_compute {
+                safety::log_line(
+                    "DIAG: GTA6_DIAG_SERIALIZE_COMPUTE=1 -> Compute queue aliased onto Q_DIRECT_0",
+                );
+                direct_queue.clone()
+            } else {
+                make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_COMPUTE)?
+            };
+            let copy_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_COPY)?;
+
+            if debug_enabled || safety::dred_enabled() || crate::diag_hang::enabled() {
+                set_queue_name(&direct_queue, "Q_DIRECT_0");
+                set_queue_name(&upload_queue, "Q_UPLOAD");
+                set_queue_name(&tex_copy_queue, "Q_TEX_COPY");
+                if !serialize_compute {
+                    set_queue_name(&compute_queue, "Q_COMPUTE_0");
+                }
+                set_queue_name(&copy_queue, "Q_COPY_0");
+            }
+
+            let main_fence: ID3D12Fence =
+                unsafe { created.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            let upload_fence: ID3D12Fence =
+                unsafe { created.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            let tex_copy_fence: ID3D12Fence =
+                unsafe { created.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            let compute_fence: ID3D12Fence =
+                unsafe { created.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            let copy_fence: ID3D12Fence =
+                unsafe { created.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+
+            let direct_queue_slot = safety::register_queue_with_fence(
+                "Q_DIRECT_0",
+                direct_queue.clone(),
+                main_fence.clone(),
+            );
+            let upload_queue_slot = safety::register_queue_with_fence(
+                "Q_UPLOAD",
+                upload_queue.clone(),
+                upload_fence.clone(),
+            );
+            let tex_copy_queue_slot = safety::register_queue_with_fence(
+                "Q_TEX_COPY",
+                tex_copy_queue.clone(),
+                tex_copy_fence.clone(),
+            );
+            let compute_queue_slot = if serialize_compute {
+                direct_queue_slot
+            } else {
+                safety::register_queue("Q_COMPUTE_0", compute_queue.clone())
+            };
+            let copy_queue_slot = safety::register_queue("Q_COPY_0", copy_queue.clone());
+
+            safety::log_line(&format!(
+                "NativeGpu initialized (single-source owner): vram_cap={:.2} GiB relaxed_cast={} gpu_upload_heap={} wd_slots=({},{},{},{},{})",
+                vram_limit_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                created.caps.relaxed_format_casting_supported,
+                created.caps.gpu_upload_heap_supported,
+                direct_queue_slot,
+                upload_queue_slot,
+                tex_copy_queue_slot,
+                compute_queue_slot,
+                copy_queue_slot,
+            ));
+
+            Some(NativeGpu {
+                factory: created.factory,
+                adapter: created.adapter,
+                device: created.device,
+                device5: created.device5,
+                device2,
+                device10: created.device10,
+                caps: created.caps,
+                debug_enabled,
+                vram_limit_bytes,
+                direct_queue,
+                direct_queue_slot,
+                direct_queue_lock: Mutex::new(()),
+                upload_queue,
+                upload_queue_slot,
+                upload_queue_lock: Mutex::new(()),
+                tex_copy_queue,
+                tex_copy_queue_slot,
+                tex_copy_queue_lock: Mutex::new(()),
+                compute_queue,
+                compute_queue_slot,
+                compute_queue_lock: Mutex::new(()),
+                copy_queue,
+                copy_queue_slot,
+                copy_queue_lock: Mutex::new(()),
+                main_fence,
+                upload_fence,
+                tex_copy_fence,
+                compute_fence,
+                next_compute_fv: AtomicU64::new(1),
+                copy_fence,
+                next_copy_fv: AtomicU64::new(1),
+            })
+        })
+        .as_ref();
+    let res = NATIVE_GPU.get().and_then(|o| o.as_ref());
+    if res.is_some() && !crate::blackbox::is_prewarm_mode() {
+        crate::pipeline::start_bg_prewarm_if_enabled();
+    }
+    res
+}
+
+static LAST_SUBMIT_DIRECT_FV: AtomicU64 = AtomicU64::new(0);
+static LAST_SUBMIT_COMPUTE_FV: AtomicU64 = AtomicU64::new(0);
+static LAST_SUBMIT_COPY_FV: AtomicU64 = AtomicU64::new(0);
+
+/// Records the latest submitted fence value on queue `kind` (`0=Direct, 2=Compute, 3=Copy`).
+#[inline]
+pub fn note_queue_submit_fv(kind: u32, fv: u64) {
+    if fv == 0 {
+        return;
+    }
+    match kind {
+        2 => {
+            LAST_SUBMIT_COMPUTE_FV.fetch_max(fv, std::sync::atomic::Ordering::Release);
+        }
+        3 => {
+            LAST_SUBMIT_COPY_FV.fetch_max(fv, std::sync::atomic::Ordering::Release);
+        }
+        _ => {
+            LAST_SUBMIT_DIRECT_FV.fetch_max(fv, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Waits on the native queue fence (`0=Direct, 2=Compute, 3=Copy`) until `val` completes
+/// (bounded 2000ms timeout; trips DeviceRemoved breaker if fence returns `u64::MAX`).
+#[inline]
+#[allow(dead_code)]
+pub fn wait_queue_fence(kind: u32, val: u64) {
+    wait_queue_fence_inner(kind, val, true);
+}
+
+pub fn wait_queue_fence_inner(kind: u32, val: u64, record_stutter: bool) {
+    if val == 0 {
+        return;
+    }
+    let Some(g) = gpu() else { return };
+    let fence = match kind {
+        2 => &g.compute_fence,
+        3 => &g.copy_fence,
+        _ => &g.main_fence,
+    };
+    let done = unsafe { fence.GetCompletedValue() };
+    if done == u64::MAX {
+        safety::trip_device_removed(0x887A_0005_u32 as i32, "native_wait_queue_fence");
+        return;
+    }
+    if done >= val {
+        return;
+    }
+    let t_wait = (record_stutter && crate::stutter::enabled()).then(std::time::Instant::now);
+    let ev = thread_local_fence_event();
+    if !ev.is_null() {
+        unsafe {
+            for attempt in 1..=3 {
+                reset_win_event(ev);
+                let cur = fence.GetCompletedValue();
+                if cur == u64::MAX {
+                    safety::trip_device_removed(0x887A_0005_u32 as i32, "native_wait_queue_fence");
+                    break;
+                }
+                if cur >= val || safety::is_submission_frozen() {
+                    break;
+                }
+                if fence
+                    .SetEventOnCompletion(val, windows::Win32::Foundation::HANDLE(ev))
+                    .is_err()
+                {
+                    break;
+                }
+                windows_sys::Win32::System::Threading::WaitForSingleObject(ev, 2000);
+                let after = fence.GetCompletedValue();
+                if after == u64::MAX {
+                    safety::trip_device_removed(0x887A_0005_u32 as i32, "native_wait_queue_fence");
+                    break;
+                }
+                if after >= val || safety::is_submission_frozen() {
+                    break;
+                }
+                if attempt == 3 {
+                    safety::log_line(&format!(
+                        "WARN: wait_queue_fence_inner(kind={kind}) timeout (want={val}, cur={after})"
+                    ));
+                    check_device_removed_fast();
+                }
+            }
+        }
+    }
+    if let Some(t0) = t_wait {
+        crate::stutter::note_cpu_fence_wait_tagged(
+            crate::stutter::FENCE_SRC_QUEUE,
+            t0.elapsed().as_micros() as u64,
+        );
+    }
+}
+
+/// Resets a Win32 Event handle before calling `ID3D12Fence::SetEventOnCompletion`, eliminating
+/// stale-signaled early wakeups on reused per-thread / per-ring events.
+#[inline]
+pub unsafe fn reset_win_event(ev: *mut c_void) {
+    unsafe extern "system" {
+        fn ResetEvent(h: *mut c_void) -> i32;
+    }
+    if !ev.is_null() {
+        unsafe {
+            let _ = ResetEvent(ev);
+        }
+    }
+}
+
+struct CachedWinEvent(*mut c_void);
+impl Drop for CachedWinEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Returns a per-thread cached auto-reset Win32 Event handle for `ID3D12Fence::SetEventOnCompletion`
+/// (eliminates kernel `CreateEventW`/`CloseHandle` overhead on hot fence waits).
+#[inline]
+pub fn thread_local_fence_event() -> *mut c_void {
+    unsafe extern "system" {
+        fn CreateEventW(
+            attrs: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+    }
+    thread_local! {
+        static TL_EVENT: CachedWinEvent = CachedWinEvent(unsafe {
+            CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())
+        });
+    }
+    TL_EVENT.with(|e| e.0)
+}
