@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """Round 63 (F-02 weathering:CS_Accumulate) Offline & Live Dynamic Quantitative Analysis.
 
@@ -23,6 +22,7 @@ Produces:
 Outputs under `build/runs/r63_f02_weathering/analysis/`.
 """
 from __future__ import annotations
+import os
 
 import json
 import math

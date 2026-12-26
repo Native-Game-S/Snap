@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """Round 68 (P2 Tail Closure: F-10, F-17, F-01, F-15, F-04 + F-14 Static Audit)
 Comprehensive Read-Only Quantitative Analyzer.
@@ -7,6 +6,7 @@ Reads build/runs/r68_p2_tail/ (all 10 RX 9070 2560x1440 trips + static dumps + W
 and outputs build/runs/r68_p2_tail/analysis/{r68_summary.json, r68_report.txt}.
 """
 from __future__ import annotations
+import os
 
 import json
 import math

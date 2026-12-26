@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """Round 65 (F-05 / F-06 / F-07 / F-09 EXE Targeted Cleanup)
 Quantitative BEFORE vs AFTER Analysis (RX 9070 2560x1440 + Regression Frame + 30-120 fps Equivalence).
@@ -8,6 +7,7 @@ Outputs under `build/runs/r65_exe_cleanup/analysis/`:
   - r65_report.txt: concise human-readable verification report
 """
 from __future__ import annotations
+import os
 
 import json
 import math

@@ -1,4 +1,3 @@
-import os
 #!/usr/bin/env python3
 """Round 64 (F-03 WindNew AeroWake dt Injection & Projection Iteration Time-Basing)
 Offline & Live RX 9070 2560x1440 Quantitative Dynamic Analysis.
@@ -9,6 +8,7 @@ Produces under `build/runs/r64_f03_windnew/analysis/`:
   - contact_sheet_t08s.png, contact_sheet_t18s.png, contact_sheet_t28s.png: 2x2 BEFORE/AFTER visual comparison
 """
 from __future__ import annotations
+import os
 
 import json
 import math

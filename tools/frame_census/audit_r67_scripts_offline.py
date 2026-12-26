@@ -1,12 +1,11 @@
-import os
 #!/usr/bin/env python3
 """Round 67 (F-14): Pure Read-Only Offline RPF9 + TFIT2 (CBC + CTR) 746-Script Bytecode Auditor.
 
 Reads ONLY from:
   - <xbox-1.0.2.1-original-dir>/game_scarlett_master.exe (read-only, TFIT2 whitebox tables)
-  - D:\\GTA6\\gta6-pc\\assets\\script.rpf (read-only)
-  - D:\\GTA6\\gta6-pc\\assets\\pack\\story000\\story000_script.rpf (read-only)
-  - D:\\GTA6\\gta6-pc\\assets\\gta6pc.exe (read-only, VM jump table 0x06553900 & 0x03de2550 ISA)
+  - <assets-dir>/script.rpf (read-only)
+  - <assets-dir>/pack/story000/story000_script.rpf (read-only)
+  - <assets-dir>/gta6pc.exe (read-only, VM jump table 0x06553900 & 0x03de2550 ISA)
   - Optional: --live-natives <probe_summary.json> (live RAM [0x098c41e0] & [0x098c1810] native RVA table)
 
 ZERO files modified in assets/runtime/pe_relinker/shader_compiler; ZERO decrypted script blobs persisted.
@@ -21,6 +20,7 @@ instructions across all 746 scripts, and audits:
 """
 from __future__ import annotations
 
+import os
 import argparse
 import bisect
 from collections import Counter, defaultdict
