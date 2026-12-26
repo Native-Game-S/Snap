@@ -133,6 +133,6 @@
   1. 修正主管第 5 轮审核指出的唯一阻断：`tools/frame_census/audit_r67_scripts_offline.py` 第 7–9 行 docstring 中的双反斜杠开发机绝对路径改为 `<assets-dir>/script.rpf`、`<assets-dir>/pack/story000/story000_script.rpf`、`<assets-dir>/gta6pc.exe`；
   2. 同步修正 `docs/native/PROGRESS.md` 第 17 行一处文字描述中的用户目录字面量为 `<user-profile-dir>`，并修复 5 份 `tools/frame_census/*.py` 因第 5 轮插入 `import os` 位于 `from __future__ import annotations` 之前导致的语法顺序问题（全树 `.py` `py_compile` 错误归零）；
 - **第 6 轮全量 `git grep` 复扫（原始输出已追加至 `脱敏扫描_原始输出.txt`「第 6 轮复扫」一节）**：
-  - 全部真敏感项（开发机绝对路径 `D:\\`/`D:/` 路径、个人用户目录 `C:\Users`/`C:/Users`、个人用户名、令牌/凭证、私服 IP/域名、内部流程目录、`forge_core`/`worldsmith`）均为 **0 命中**；
-  - 仅剩明确允许的良性/误报项：`pso_heavy_keys.rs:287` 64-bit 十六进制哈希 `0x1830a3224a3d62a1`（误报）、`LauncherDirectionH.cs:2836` 模拟 UI 预览盘符文字 `"目标盘 D:\\ [SSD]"`（C# 转义裸盘符，非开发机路径，已在线上公开仓）、`<gpu-queue>` 占位符及 `doomsdy` 旧名兼容迁移代码/文档说明；
+  - 全部真敏感项（开发机盘符绝对路径、个人用户目录、个人用户名、令牌/凭证、私服 IP/域名、内部流程目录与非公开内部模块名）均为 **0 命中**；
+  - 仅剩明确允许的良性/误报项：`pso_heavy_keys.rs:287` 64-bit 十六进制哈希字面量（误报）、`LauncherDirectionH.cs:2836` 模拟 UI 预览裸盘符文字（C# 转义裸盘符，非开发机路径，已在线上公开仓）、`<gpu-queue>` 占位符及 `doomsdy` 旧名兼容迁移代码/文档说明；
   - 复跑离线构建、核心单测、`bridge_guard.py --report --check-inventory`（`EXIT 0`）与 `/Brepro` **9/9 Release 二进制产物 SHA-256 逐字节吻合**，满足放行推送条件。
