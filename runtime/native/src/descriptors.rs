@@ -2341,8 +2341,10 @@ pub fn create_sampler(desc: *const D3D12_SAMPLER_DESC, dest: u64) {
     }
     let g = device::gpu().expect("CreateSampler: missing device");
     let d = unsafe { desc.as_ref() }.expect("0x012b9800: missing PC sampler descriptor");
+    let af_override = crate::pc_settings::maybe_override_sampler_af(d);
+    let d_eff = af_override.as_ref().unwrap_or(d);
     let src = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest as usize };
-    unsafe { g.device.CreateSampler(d, src) };
+    unsafe { g.device.CreateSampler(d_eff, src) };
     // 012b982b publishes the CPU sampler to its paired shader-visible slot.
     let delta = unsafe { *((big0::exe_base() + RVA_SAMP_DELTA) as *const u64) };
     let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest.wrapping_add(delta) as usize };

@@ -32,7 +32,7 @@
 | 项目 | 包数 | 磁盘占用 | 未压缩总字节 | 最大单包 | 硬链接与标记实测 |
 |---|---:|---:|---:|---|---|
 | 原始 Xbox `.ttpf`（只读） | 57 | `57.944 GiB` (`62,217,061,888 B`) | `141.180 GiB` (`151,591,378,944 B`) | `6.107 GiB` 未压缩 (`ttdb_vehicles_loose_1_1.ttpf`) | 57/57 `NumberOfLinks=1`；标记 `0x00`/无 `trailer16` |
-| 现部署 `assets/` 遗留 `0x50` `.ttpf` | 57 | `66.382 GiB` (`71,277,616,384 B`) | `141.180 GiB` (`151,591,378,944 B`) | `2.788 GiB` 磁盘 (`ttdb_terrain_7_7.ttpf`) | **57/57 `NumberOfLinks=2`**（与 `<repo>-vodkabench\assets\` 共享，`same_id_as_src=0`）；标记 `0x50` |
+| 现部署 `assets/` 遗留 `0x50` `.ttpf` | 57 | `66.382 GiB` (`71,277,616,384 B`) | `141.180 GiB` (`151,591,378,944 B`) | `2.788 GiB` 磁盘 (`ttdb_terrain_7_7.ttpf`) | **57/57 `NumberOfLinks=2`**（与 `<worktree-repo>\assets\` 共享，`same_id_as_src=0`）；标记 `0x50` |
 | **PC 原生 v2 独立版本目录物理新增预算（同卷 `D:\`）** | 57 新 `.ttpf` + 新二进制/shaders + 883 非 `.ttpf` 同卷只读硬链接 | **57 包 `66.5–68.6 GiB` + 二进制/shaders `1.40–3.76 GiB` + `.pc_tmp` 峰值 `3.00 GiB` + 安全余量 `5.0–10.0 GiB` = `78.0–83.0 GiB`**（跨卷完全独立复制需 `~295.4–302.8 GiB`） | **`145.929 GiB`** (`156,689,825,792 B`，较 Xbox **`+4.748 GiB` / `+3.36%`**) | **`6.144 GiB` 未压缩** (`ttdb_vehicles_loose_1_1.ttpf`，`< 8.000 GiB` ETPF 21-bit 上限) | 新 `.ttpf` 为独立文件（`NumberOfLinks=1`），标记 **`0x52` (`'R'`) + `G6T2` v2** |
 | **本机磁盘可用空间（R47 复测 `2026-12-20 00:53:52 +08:00`）** | — | `C:\ 45.00 GiB` / **`D:\ 134.89 GiB`** (`144,837,103,616 B`) / `E:\ 644.29 GiB` / `F:\ 763.21 GiB` | — | — | `D:\` 同卷方案余量 **`+48.7–56.9 GiB`**（不假定 `E:\`/`F:\` 许可；**空间够不代表获准转换**） |
 
@@ -194,7 +194,7 @@ R45 证据：[`build/runs/r45_r209/sample_v2/sample_pc_v2.ttpf`](build/runs/r45_
 
 ### 5.1 独立版本目录整套交付架构（EXE + DLL + 57 包 + 版本清单作为不可分割的一套）
 
-将每一个完整可运行版本封装为**不可变的独立版本目录**（现有遗留 `0x50` 目录 `<repo>\assets\` 与 `<repo>-vodkabench\assets\` 全程零修改、零解链）：
+将每一个完整可运行版本封装为**不可变的独立版本目录**（现有遗留 `0x50` 目录 `<repo>\assets\` 与 `<worktree-repo>\assets\` 全程零修改、零解链）：
 
 ```text
 <ApprovedVolume>\GTA6_Releases\
@@ -255,7 +255,7 @@ R45 证据：[`build/runs/r45_r209/sample_v2/sample_pc_v2.ttpf`](build/runs/r45_
    - `[TTPF_OPEN] rel=<name> final_path=<final_path> marker=0x52 g6t2_ver=2`（若 `final_path` 不以预期 `assets_root` 规范前缀开头，或 `marker != 0x52`，直接 fail-closed 报错中止！）。
 3. **跑后自动断言**：验收脚本解析 `gta6pc.log` / `gta6_native.log`，强制确认：
    - `exe` / `gta6_native.dll` / `gta6_platform.dll` / `assets_root` / 全部已打开 `.ttpf` 的 `final_path` 100% 落于目标候选 `r209_v2_<id>\` 下；
-   - 指向旧 `<repo>\assets\` 或 `<repo>-vodkabench\assets\` 的打开次数严格等于 **`0`**。
+   - 指向旧 `<repo>\assets\` 或 `<worktree-repo>\assets\` 的打开次数严格等于 **`0`**。
 
 ---
 

@@ -1,7 +1,7 @@
 # 着色器翻译性能候选清单（前 10 条）
 
 - **指标行：帧耗时本轮未测（静态任务）。** 本文所有毫秒数来自既有 `r27_fc` 冻结城市 profile 的分 pass 时间与权重分配，用于排序和估算范围，不是本轮真卡实测；本轮未上真卡、未跑 WARP、未做新 RGA。
-- 工作树：`<repo>-shaderxlat`，分支 `perf/shader-translation`；主工作树 `<repo>` 只读使用。
+- 工作树：`<worktree-repo>`，分支 `perf/shader-translation`；主工作树 `<repo>` 只读使用。
 
 ## 必要口径
 

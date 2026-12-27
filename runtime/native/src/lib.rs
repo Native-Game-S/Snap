@@ -1112,3 +1112,68 @@ mod diag_vram_fail;
 mod prewarm;
 mod timer_res;
 mod frame_ring;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_native_select_upscaler_mode(avail_mask: u32) -> u32 {
+    fsr::select_upscaler_mode(avail_mask as u8)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_fsr_get_render_res(
+    fsr_obj: *mut u8,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    display_w: u32,
+    display_h: u32,
+) {
+    unsafe { fsr::fsr_get_render_res(fsr_obj, out_w, out_h, display_w, display_h) }
+}
+
+mod pc_settings;
+mod framegen;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_upscaler_dispatch_hook(
+    out_result: *mut c_void,
+    params: *const u8,
+) {
+    unsafe { framegen::on_upscaler_dispatch(out_result, params) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_settings_get_flat(
+    out_active: *mut pc_settings::PcSettingsFlatC,
+    out_defaults: *mut pc_settings::PcSettingsFlatC,
+    out_boot: *mut pc_settings::PcSettingsFlatC,
+) -> u32 {
+    pc_settings::c_abi_get_flat(out_active, out_defaults, out_boot)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_settings_apply_flat(
+    cfg: *const pc_settings::PcSettingsFlatC,
+    flags: u32,
+) -> u32 {
+    pc_settings::c_abi_apply_flat(cfg, flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_native_settings_display_rollback_cmd(cmd: u32) -> u32 {
+    pc_settings::c_abi_display_rollback_cmd(cmd)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_settings_query_status(
+    draft_opt: *const pc_settings::PcSettingsFlatC,
+    out_status: *mut pc_settings::PcSettingsRuntimeStatusC,
+) -> u32 {
+    pc_settings::c_abi_query_status(draft_opt, out_status)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_settings_get_displays_text(
+    buf: *mut u8,
+    cap: usize,
+) -> usize {
+    pc_settings::c_abi_get_displays_text(buf, cap)
+}

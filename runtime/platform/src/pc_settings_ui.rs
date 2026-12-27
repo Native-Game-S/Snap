@@ -37,12 +37,18 @@ use crate::pc_kbm_config::{
     format_cond_pretty, input_cond_to_token, live_config, save_config_to_disk,
 };
 use crate::pc_log;
+use crate::pc_mods::{
+    ModManagerSnapshot, ModUiSnapshotItem, ModUiStatus, cancel_pending_delete_for_ui,
+    disable_mod_for_ui, enable_or_load_mod_for_ui, load_new_mods_for_ui, refresh_mods_for_ui,
+    snapshot_for_ui, uninstall_mod_for_ui, unquarantine_mod_for_ui,
+};
 
 // ============================================================================
 // Verified RVAs in game_scarlett_master.exe v1.0.2.1
 // ============================================================================
 
 const RVA_CTEXT_GET_ORIG: usize = 0x00b8_5cf0;
+const RVA_CTEXT_LOOKUP_INNER_ORIG: usize = 0x0375_d280;
 const RVA_DP_POPULATE_CAT_ORIG: usize = 0x0239_d1b0;
 const RVA_ITEM_SRC_POPULATE_ORIG: usize = 0x0239_d470;
 const RVA_RADIO_APPLY_TO_GROUP: usize = 0x023a_cd20;
@@ -57,6 +63,8 @@ const RVA_HAS_UNAPPLIED_DP_ORIG: usize = 0x0239_abd0;
 const RVA_HAS_UNAPPLIED_GEN_ORIG: usize = 0x0224_76b0;
 const RVA_DP_OPEN_ORIG: usize = 0x023a_5a50;
 const RVA_DP_CLOSE_ORIG: usize = 0x023a_5b90;
+const RVA_DP_BUILD_CATEGORIES_ORIG: usize = 0x023a_5590;
+const RVA_DP_ADD_CATEGORY: usize = 0x023a_5790;
 
 const RVA_DP_ON_FOCUSED: usize = 0x0239_b480;
 const RVA_DP_REFRESH: usize = 0x0239_ac30;
@@ -115,6 +123,8 @@ const RVA_DATAOBJ_GET_EXTRA: usize = 0x0239_eb90;
 
 // Settings constants
 const CAT_CONTROLS_SETTING: u32 = 0x1b24_3adf;
+pub const CAT_MODS_SETTING: u32 = 0x7F20_0000;
+const KEY_MODS_SETTING: u32 = 0x7F20_0000;
 const LAYOUT_STANDARD_LIST: u32 = 0xe4df_46d5;
 const INFOBOX_CONTROLLER_DIAGRAM: u32 = 0xf468_3e38;
 const SUBHDR_XBOX_SCHEMES: u32 = 0x2071_8561;
@@ -144,20 +154,50 @@ const XBOX_CTRL_SCHEMES: [(u32, u32, u8); 8] = [
     (0xdf22_1095, 3, 0),
 ];
 
-// Radio group types inside ControlsSetting
+// Radio group types inside ControlsSetting & ModsSetting
 const RADIO_GRP_XBOX_SCHEME: u32 = 1;
 const RADIO_GRP_INPUT_DEVICE: u32 = 2;
 const RADIO_GRP_KEYBIND: u32 = 3;
 const RADIO_GRP_ACTION: u32 = 4;
 const RADIO_GRP_ICON_MODE: u32 = 5;
+const RADIO_GRP_MOD_QUICK: u32 = 10;
+const RADIO_GRP_MOD_ITEM: u32 = 11;
+const RADIO_GRP_MOD_ACTION: u32 = 12;
+const RADIO_GRP_MOD_EMPTY: u32 = 13;
 
 const ITEM_MAGIC_RADIO: u32 = 0x4B42_4D52; // "KBMR"
 const ITEM_MAGIC_FLOAT: u32 = 0x4B42_4D46; // "KBMF"
 const ITEM_MAGIC_TOGGLE: u32 = 0x4B42_4D54; // "KBMT"
 
-// Disjoint CText::Get hash namespace (`0x7F00_0001..=0x7F0F_FFFF`)
+// Disjoint CText::Get hash namespaces:
+// - `0x7F00_0001..=0x7F0F_FFFF`: PC KBM Settings (unchanged)
+// - `0x7F20_0001..=0x7F2F_FFFF`: Native Mod Management Page (Phase 2)
 const HASH_NS_MIN: u32 = 0x7F00_0001;
 const HASH_NS_MAX: u32 = 0x7F0F_FFFF;
+const MOD_HASH_NS_MIN: u32 = 0x7F20_0001;
+const MOD_HASH_NS_MAX: u32 = 0x7F2F_FFFF;
+
+// Mod Management static hashes (`0x7F20_xxxx`)
+const H_MODS_TAB_TITLE: u32 = 0x7F20_0001;
+pub const H_PHONE_MOD_APP_LABEL: u32 = 0x7F20_0002;
+const H_MOD_GRP_QUICK: u32 = 0x7F20_0010;
+const H_MOD_GRP_LIST: u32 = 0x7F20_0011;
+const H_MOD_GRP_ACTIONS: u32 = 0x7F20_0012;
+const H_MOD_QUICK_REFRESH_NAME: u32 = 0x7F20_0020;
+const H_MOD_QUICK_LOAD_NEW_NAME: u32 = 0x7F20_0021;
+const H_MOD_EMPTY_NAME: u32 = 0x7F20_0030;
+
+// Mod Management dual-phase dynamic hashes (P0 <-> P1 forces in-place fwui redraw with ZERO scroll reset)
+const H_MOD_QUICK_DESC_P0: u32 = 0x7F21_0000;
+const H_MOD_QUICK_DESC_P1: u32 = 0x7F22_0000;
+const H_MOD_ITEM_NAME_P0: u32 = 0x7F23_0000;
+const H_MOD_ITEM_NAME_P1: u32 = 0x7F24_0000;
+const H_MOD_ITEM_DESC_P0: u32 = 0x7F25_0000;
+const H_MOD_ITEM_DESC_P1: u32 = 0x7F26_0000;
+const H_MOD_ACT_NAME_P0: u32 = 0x7F27_0000;
+const H_MOD_ACT_NAME_P1: u32 = 0x7F28_0000;
+const H_MOD_ACT_DESC_P0: u32 = 0x7F29_0000;
+const H_MOD_ACT_DESC_P1: u32 = 0x7F2A_0000;
 
 // Static headers & item titles (`0x7F01_xxxx`)
 const H_GRP_INPUT_DEVICE: u32 = 0x7F01_0001;
@@ -213,6 +253,11 @@ static SELECTED_DEVICE_FAST: AtomicU8 = AtomicU8::new(0); // 0 = Gamepad, 1 = KB
 static SETTINGS_OPEN_FAST: AtomicBool = AtomicBool::new(false);
 
 #[inline]
+pub(crate) fn exe_base_pub() -> usize {
+    exe_base()
+}
+
+#[inline]
 fn exe_base() -> usize {
     let cached = EXE_BASE_CACHE.load(Ordering::Relaxed);
     if cached != 0 {
@@ -243,11 +288,13 @@ pub fn is_kbm_tab_selected() -> bool {
 /// Fallback lifecycle sync when Pause Menu closes back to active 3D gameplay without invoking
 /// `SettingsDP_Close (0x023a5b90)` directly.
 pub fn auto_close_on_world_resume() {
+    crate::pc_gfx_settings_ui::on_settings_closed();
     if !SETTINGS_OPEN_FAST.swap(false, Ordering::AcqRel) {
         return;
     }
     let mut st = state().lock();
     st.cancel_capture_inner("");
+    st.mods.confirm_uninstall_id = None;
     st.session_open = false;
     st.current_dp = 0;
     pc_log!("[KBM_SET] settings_auto_closed (3D camera resumed)");
@@ -516,6 +563,391 @@ struct VisibleKeyRowMeta {
     item_ptr: usize,
 }
 
+#[derive(Clone, Debug)]
+struct ModRowMeta {
+    row_idx: u32,
+    mod_id: String,
+    item_ptr: usize,
+}
+
+struct ModUiState {
+    snapshot: ModManagerSnapshot,
+    selected_mod_id: Option<String>,
+    confirm_uninstall_id: Option<String>,
+    status_note: String,
+    text_phase: u8,
+    quick_ptrs: [usize; 2],
+    empty_ptr: usize,
+    item_rows: Vec<ModRowMeta>,
+    action_ptrs: [usize; 3],
+}
+
+impl ModUiState {
+    fn new() -> Self {
+        Self {
+            snapshot: ModManagerSnapshot {
+                bypassed: false,
+                bypass_reason: String::new(),
+                mods_dir: String::new(),
+                items: Vec::new(),
+                pending_restart_count: 0,
+                unloaded_new_count: 0,
+            },
+            selected_mod_id: None,
+            confirm_uninstall_id: None,
+            status_note: String::new(),
+            text_phase: 0,
+            quick_ptrs: [0; 2],
+            empty_ptr: 0,
+            item_rows: Vec::new(),
+            action_ptrs: [0; 3],
+        }
+    }
+
+    fn clear_ptrs(&mut self) {
+        self.quick_ptrs = [0; 2];
+        self.empty_ptr = 0;
+        self.item_rows.clear();
+        self.action_ptrs = [0; 3];
+    }
+
+    fn sync_selection(&mut self) {
+        if let Some(ref sel) = self.selected_mod_id {
+            if self.snapshot.items.iter().any(|it| it.id == *sel) {
+                return;
+            }
+        }
+        self.selected_mod_id = self.snapshot.items.first().map(|it| it.id.clone());
+        self.confirm_uninstall_id = None;
+    }
+
+    fn selected_item(&self) -> Option<&ModUiSnapshotItem> {
+        let sel = self.selected_mod_id.as_deref()?;
+        self.snapshot.items.iter().find(|it| it.id == sel)
+    }
+
+    fn quick_desc_hash(&self, idx: u32) -> u32 {
+        (if self.text_phase == 0 {
+            H_MOD_QUICK_DESC_P0
+        } else {
+            H_MOD_QUICK_DESC_P1
+        }) + idx
+    }
+
+    fn item_name_hash(&self, row_idx: u32) -> u32 {
+        (if self.text_phase == 0 {
+            H_MOD_ITEM_NAME_P0
+        } else {
+            H_MOD_ITEM_NAME_P1
+        }) + row_idx
+    }
+
+    fn item_desc_hash(&self, row_idx: u32) -> u32 {
+        (if self.text_phase == 0 {
+            H_MOD_ITEM_DESC_P0
+        } else {
+            H_MOD_ITEM_DESC_P1
+        }) + row_idx
+    }
+
+    fn act_name_hash(&self, idx: u32) -> u32 {
+        (if self.text_phase == 0 {
+            H_MOD_ACT_NAME_P0
+        } else {
+            H_MOD_ACT_NAME_P1
+        }) + idx
+    }
+
+    fn act_desc_hash(&self, idx: u32) -> u32 {
+        (if self.text_phase == 0 {
+            H_MOD_ACT_DESC_P0
+        } else {
+            H_MOD_ACT_DESC_P1
+        }) + idx
+    }
+}
+
+fn mod_status_short_zh(item: &ModUiSnapshotItem) -> &'static str {
+    match item.status {
+        ModUiStatus::LoadedActive => "已装载/已开启",
+        ModUiStatus::EnabledPendingRestart => "已开启/需重启",
+        ModUiStatus::Disabled => "已关闭",
+        ModUiStatus::DisabledPendingRestart => "已关闭/需重启",
+        ModUiStatus::NotLoaded => "未装载",
+        ModUiStatus::PendingDelete => "待卸载/需重启",
+        ModUiStatus::Quarantined => "已隔离",
+        ModUiStatus::Incompatible => "版本不兼容",
+        ModUiStatus::LoadFailed => "加载失败",
+    }
+}
+
+fn mod_status_detail_zh(item: &ModUiSnapshotItem) -> String {
+    match item.status {
+        ModUiStatus::LoadedActive => {
+            format!("已装载 - 已开启（启动耗时 {} ms）", item.last_load_ms)
+        }
+        ModUiStatus::EnabledPendingRestart => "已开启 - 需重启游戏后生效".to_owned(),
+        ModUiStatus::Disabled => "已关闭".to_owned(),
+        ModUiStatus::DisabledPendingRestart => {
+            "已关闭 - 需重启游戏后彻底停用（本 Mod 不支持热停用）".to_owned()
+        }
+        ModUiStatus::NotLoaded => "未装载（新发现目录，可立即装载）".to_owned(),
+        ModUiStatus::PendingDelete => "待卸载 - 已停用，下次启动游戏前自动删除目录".to_owned(),
+        ModUiStatus::Quarantined => {
+            format!("已隔离（连续崩溃保护，累计崩溃 {} 次）", item.crash_count)
+        }
+        ModUiStatus::Incompatible => "版本不兼容（与当前游戏构建 1.0.2.1 或 ABI v1 不匹配）".to_owned(),
+        ModUiStatus::LoadFailed => "加载失败".to_owned(),
+    }
+}
+
+fn format_mod_text_for_hash(mods: &ModUiState, hash: u32) -> Option<String> {
+    let static_s: Option<&'static str> = match hash {
+        H_MODS_TAB_TITLE => Some("Mod 管理"),
+        H_PHONE_MOD_APP_LABEL => Some("Mod"),
+        H_MOD_GRP_QUICK => Some("快捷操作"),
+        H_MOD_GRP_LIST => Some("已发现的 Mod"),
+        H_MOD_GRP_ACTIONS => Some("当前选中项操作"),
+        H_MOD_QUICK_REFRESH_NAME => Some("刷新扫描 Mods 目录"),
+        H_MOD_QUICK_LOAD_NEW_NAME => Some("装载新发现的 Mod"),
+        H_MOD_EMPTY_NAME => Some("当前未发现任何 Mod"),
+        _ => None,
+    };
+    if let Some(s) = static_s {
+        return Some(s.to_owned());
+    }
+
+    // Quick action & empty placeholder InfoPanel descriptions (`0x7F21_xxxx` / `0x7F22_xxxx`)
+    if (H_MOD_QUICK_DESC_P0..H_MOD_QUICK_DESC_P0 + 0x1000).contains(&hash)
+        || (H_MOD_QUICK_DESC_P1..H_MOD_QUICK_DESC_P1 + 0x1000).contains(&hash)
+    {
+        let idx = hash & 0x0FFF;
+        let snap = &mods.snapshot;
+        let loaded_cnt = snap
+            .items
+            .iter()
+            .filter(|i| i.status == ModUiStatus::LoadedActive)
+            .count();
+        let quar_cnt = snap
+            .items
+            .iter()
+            .filter(|i| i.status == ModUiStatus::Quarantined)
+            .count();
+        let mut text = match idx {
+            0 => format!(
+                "重新扫描 {} 目录，识别新放入或已修复的 Mod（不会自动加载未启用项）。当前共发现 {} 项，已开启 {} 项，已隔离 {} 项，需重启 {} 项。",
+                snap.mods_dir,
+                snap.items.len(),
+                loaded_cnt,
+                quar_cnt,
+                snap.pending_restart_count
+            ),
+            1 => format!(
+                "刷新扫描 {} 并立即装载所有新放入的有效非早期 Mod（当前待装载新项：{}）。支持混合即时生效；ZIP 压缩包导入将在后续阶段提供。",
+                snap.mods_dir, snap.unloaded_new_count
+            ),
+            2 => format!(
+                "请将包含 mod.json 与 x64 DLL 的 Mod 文件夹放入 {} 后，点击上方“刷新扫描 Mods 目录”或“装载新发现的 Mod”。",
+                snap.mods_dir
+            ),
+            _ => return None,
+        };
+        if snap.bypassed {
+            text.push_str(&format!(
+                "\n[安全模式：{}] 本会话不加载任何 Mod，但可在此关闭、解除隔离或卸载故障 Mod 进行救援。",
+                snap.bypass_reason
+            ));
+        }
+        if !mods.status_note.is_empty() {
+            text.push('\n');
+            text.push_str(&mods.status_note);
+        }
+        return Some(text);
+    }
+
+    // Mod item list titles (`0x7F23_xxxx` / `0x7F24_xxxx`)
+    if (H_MOD_ITEM_NAME_P0..H_MOD_ITEM_NAME_P0 + 0x1000).contains(&hash)
+        || (H_MOD_ITEM_NAME_P1..H_MOD_ITEM_NAME_P1 + 0x1000).contains(&hash)
+    {
+        let row_idx = (hash & 0x0FFF) as usize;
+        let item = mods.snapshot.items.get(row_idx)?;
+        let badge = mod_status_short_zh(item);
+        return Some(format!(
+            "{} v{} ({})  [{}]",
+            item.name, item.version, item.author, badge
+        ));
+    }
+
+    // Mod item InfoPanel descriptions (`0x7F25_xxxx` / `0x7F26_xxxx`)
+    if (H_MOD_ITEM_DESC_P0..H_MOD_ITEM_DESC_P0 + 0x1000).contains(&hash)
+        || (H_MOD_ITEM_DESC_P1..H_MOD_ITEM_DESC_P1 + 0x1000).contains(&hash)
+    {
+        let row_idx = (hash & 0x0FFF) as usize;
+        let item = mods.snapshot.items.get(row_idx)?;
+        let hot_str = if item.supports_hot_stop {
+            "支持热停用"
+        } else {
+            "关闭需重启"
+        };
+        let mut text = format!(
+            "{} ({})\n版本：{}  作者：{}  许可：{}\n状态：{}\n加载阶段：{}  热停用：{}",
+            item.name,
+            item.id,
+            item.version,
+            item.author,
+            item.license,
+            mod_status_detail_zh(item),
+            item.load_stage,
+            hot_str
+        );
+        if !item.last_error_code.is_empty() || !item.last_error_msg.is_empty() {
+            text.push_str(&format!(
+                "\n失败/隔离原因：{} - {}",
+                item.last_error_code, item.last_error_msg
+            ));
+        }
+        if !item.description.is_empty() {
+            text.push_str("\n简介：");
+            text.push_str(&item.description);
+        }
+        text.push_str("\n提示：按 Enter/A 选中并在下方操作，按 X 快捷切换开启/关闭。");
+        if !mods.status_note.is_empty() {
+            text.push('\n');
+            text.push_str(&mods.status_note);
+        }
+        return Some(text);
+    }
+
+    // Selected Mod action row titles (`0x7F27_xxxx` / `0x7F28_xxxx`)
+    if (H_MOD_ACT_NAME_P0..H_MOD_ACT_NAME_P0 + 0x1000).contains(&hash)
+        || (H_MOD_ACT_NAME_P1..H_MOD_ACT_NAME_P1 + 0x1000).contains(&hash)
+    {
+        let idx = hash & 0x0FFF;
+        let item = mods.selected_item()?;
+        let label = match idx {
+            0 => match item.status {
+                ModUiStatus::NotLoaded => format!("装载并开启：{}", item.name),
+                ModUiStatus::Quarantined => format!("解除隔离并开启：{}", item.name),
+                ModUiStatus::PendingDelete => format!("取消待卸载：{}", item.name),
+                ModUiStatus::LoadFailed => format!("重试装载：{}", item.name),
+                ModUiStatus::Incompatible => format!("无法开启（版本不兼容）：{}", item.name),
+                ModUiStatus::LoadedActive | ModUiStatus::EnabledPendingRestart => {
+                    format!("开启：{} (当前已开启)", item.name)
+                }
+                ModUiStatus::Disabled | ModUiStatus::DisabledPendingRestart => {
+                    format!("开启：{}", item.name)
+                }
+            },
+            1 => match item.status {
+                ModUiStatus::Quarantined => {
+                    format!("仅解除隔离（保持关闭）：{}", item.name)
+                }
+                ModUiStatus::LoadedActive if item.supports_hot_stop => {
+                    format!("关闭（立即停用）：{}", item.name)
+                }
+                ModUiStatus::LoadedActive => format!("关闭（需重启生效）：{}", item.name),
+                ModUiStatus::EnabledPendingRestart => format!("关闭：{}", item.name),
+                _ => format!("关闭：{} (当前未开启)", item.name),
+            },
+            2 => {
+                if item.pending_delete {
+                    format!("卸载：{} (已标记重启清理)", item.name)
+                } else if mods.confirm_uninstall_id.as_deref() == Some(item.id.as_str()) {
+                    format!("[!] 再次按 Enter/A 确认卸载：{}", item.name)
+                } else {
+                    format!("卸载此 Mod：{}", item.name)
+                }
+            }
+            _ => return None,
+        };
+        return Some(label);
+    }
+
+    // Selected Mod action row InfoPanel descriptions (`0x7F29_xxxx` / `0x7F2A_xxxx`)
+    if (H_MOD_ACT_DESC_P0..H_MOD_ACT_DESC_P0 + 0x1000).contains(&hash)
+        || (H_MOD_ACT_DESC_P1..H_MOD_ACT_DESC_P1 + 0x1000).contains(&hash)
+    {
+        let idx = hash & 0x0FFF;
+        let item = mods.selected_item()?;
+        let mut text = match idx {
+            0 => match item.status {
+                ModUiStatus::Quarantined => format!(
+                    "解除 “{}” 的自动隔离（清零崩溃计数）并尝试重新装载。原隔离原因：{} - {}",
+                    item.name, item.last_error_code, item.last_error_msg
+                ),
+                ModUiStatus::PendingDelete => format!(
+                    "取消 “{}” 的待卸载标记，避免下次启动游戏时删除其目录。",
+                    item.name
+                ),
+                ModUiStatus::Incompatible => format!(
+                    "“{}” 与当前版本不兼容（{} - {}），请更新 Mod 后刷新。",
+                    item.name, item.last_error_code, item.last_error_msg
+                ),
+                _ => format!(
+                    "开启并立即装载 “{}”（若 load_stage=early 或需重入重启则标记重启后生效）。",
+                    item.name
+                ),
+            },
+            1 => {
+                if item.status == ModUiStatus::Quarantined {
+                    format!(
+                        "仅解除 “{}” 的崩溃隔离并清零崩溃计数，保持已关闭状态（不会立即重新装载 DLL）。",
+                        item.name
+                    )
+                } else if item.supports_hot_stop {
+                    format!(
+                        "关闭 “{}”：立即调用 Gta6ModStop 停用功能并注销回调（安全起见不调用 FreeLibrary，DLL 于退出时释放）。",
+                        item.name
+                    )
+                } else {
+                    format!(
+                        "关闭 “{}”：持久化为已关闭状态；因该 Mod 未声明热停用，本次运行期间保持稳定，下次启动不再加载。",
+                        item.name
+                    )
+                }
+            }
+            2 => {
+                if mods.confirm_uninstall_id.as_deref() == Some(item.id.as_str()) {
+                    if item.mapped_in_session {
+                        format!(
+                            "二次确认：即将卸载运行/已映射的 “{}”（{}）。确认后将停用并写入 pending_delete，下次启动前自动删除 Mods\\{} 目录。按 Enter/A 确认，按 X 或选择其他项取消。",
+                            item.name, item.id, item.id
+                        )
+                    } else {
+                        format!(
+                            "二次确认：即将立即永久删除未加载的 “{}”（Mods\\{} 目录）。按 Enter/A 确认删除，按 X 或选择其他项取消。",
+                            item.name, item.id
+                        )
+                    }
+                } else if item.pending_delete {
+                    format!(
+                        "“{}” 已排入待卸载队列，将在下次启动游戏前自动删除目录；如需撤销请点击上方“取消待卸载”。",
+                        item.name
+                    )
+                } else if item.mapped_in_session {
+                    format!(
+                        "卸载 “{}” 需要二次确认：因 DLL 本会话已映射，确认后将先停用并标记待卸载，在下次启动前自动安全删盘。",
+                        item.name
+                    )
+                } else {
+                    format!(
+                        "卸载 “{}” 需要二次确认：因本会话未映射该 DLL，确认后将立即安全删除 Mods\\{} 目录。",
+                        item.name, item.id
+                    )
+                }
+            }
+            _ => return None,
+        };
+        if !mods.status_note.is_empty() {
+            text.push('\n');
+            text.push_str(&mods.status_note);
+        }
+        return Some(text);
+    }
+
+    None
+}
+
 struct NativeSettingsState {
     selected_device: u8, // 0 = Gamepad, 1 = KBM
     session_open: bool,
@@ -531,6 +963,7 @@ struct NativeSettingsState {
     slider_ptrs: [usize; 3],
     toggle_ptr: usize,
     action_radio_ptrs: [usize; 2],
+    mods: ModUiState,
     /// Persistent UTF-8 CString cache keyed by CText hash so returned pointers stay valid
     /// across alternating text phases without dangling.
     text_cache: HashMap<u32, CString>,
@@ -554,6 +987,7 @@ impl NativeSettingsState {
             slider_ptrs: [0; 3],
             toggle_ptr: 0,
             action_radio_ptrs: [0; 2],
+            mods: ModUiState::new(),
             text_cache: HashMap::with_capacity(256),
         }
     }
@@ -569,6 +1003,7 @@ impl NativeSettingsState {
         self.slider_ptrs = [0; 3];
         self.toggle_ptr = 0;
         self.action_radio_ptrs = [0; 2];
+        self.mods.clear_ptrs();
     }
 
     fn cancel_capture_inner(&mut self, note: &str) {
@@ -608,6 +1043,9 @@ impl NativeSettingsState {
     }
 
     fn format_text_for_hash(&self, hash: u32) -> Option<String> {
+        if (MOD_HASH_NS_MIN..=MOD_HASH_NS_MAX).contains(&hash) {
+            return format_mod_text_for_hash(&self.mods, hash);
+        }
         // 1. Static headers & item names (matching GTA VI's crisp Simplified Chinese Settings style)
         let static_str: Option<&'static str> = match hash {
             H_GRP_INPUT_DEVICE => Some("输入设备"),
@@ -1382,20 +1820,114 @@ unsafe fn refresh_kbm_items_in_place_on_ui_thread(base: usize) {
     }
 }
 
+/// Refreshes all in-place Mod Management item labels, descriptions, radio dots, and InfoPanel
+/// WITHOUT resetting the list scroll position. Must be called on the UI thread!
+unsafe fn refresh_mod_items_in_place_on_ui_thread(base: usize) {
+    let (dp, quick_updates, empty_update, item_updates, action_updates) = {
+        let st = state().lock();
+        if st.current_dp == 0 {
+            return;
+        }
+        let q = [
+            (st.mods.quick_ptrs[0], st.mods.quick_desc_hash(0)),
+            (st.mods.quick_ptrs[1], st.mods.quick_desc_hash(1)),
+        ];
+        let emp = (st.mods.empty_ptr, st.mods.quick_desc_hash(2));
+        let sel_id = st.mods.selected_mod_id.as_deref();
+        let confirm_armed = sel_id.is_some()
+            && st.mods.confirm_uninstall_id.as_deref() == sel_id;
+        let mut iu = Vec::with_capacity(st.mods.item_rows.len());
+        for m in &st.mods.item_rows {
+            let is_sel = sel_id == Some(m.mod_id.as_str());
+            iu.push((
+                m.item_ptr,
+                st.mods.item_name_hash(m.row_idx),
+                st.mods.item_desc_hash(m.row_idx),
+                u8::from(is_sel),
+            ));
+        }
+        let au = [
+            (
+                st.mods.action_ptrs[0],
+                st.mods.act_name_hash(0),
+                st.mods.act_desc_hash(0),
+                0u8,
+            ),
+            (
+                st.mods.action_ptrs[1],
+                st.mods.act_name_hash(1),
+                st.mods.act_desc_hash(1),
+                0u8,
+            ),
+            (
+                st.mods.action_ptrs[2],
+                st.mods.act_name_hash(2),
+                st.mods.act_desc_hash(2),
+                u8::from(confirm_armed),
+            ),
+        ];
+        (st.current_dp, q, emp, iu, au)
+    };
+
+    unsafe {
+        for (ptr, desc_h) in quick_updates {
+            if ptr != 0 {
+                let it = &mut *(ptr as *mut NativeRadioItem);
+                if it.magic == ITEM_MAGIC_RADIO {
+                    set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
+                    set_bool_prop2(base, &mut it.value, 0, 2);
+                }
+            }
+        }
+        if empty_update.0 != 0 {
+            let it = &mut *(empty_update.0 as *mut NativeRadioItem);
+            if it.magic == ITEM_MAGIC_RADIO {
+                set_u32_prop(base, &mut it.desc_hash, empty_update.1, 2);
+                set_bool_prop2(base, &mut it.value, 0, 2);
+            }
+        }
+        for (ptr, name_h, desc_h, dot) in item_updates {
+            if ptr != 0 {
+                let it = &mut *(ptr as *mut NativeRadioItem);
+                if it.magic == ITEM_MAGIC_RADIO {
+                    set_u32_prop(base, &mut it.name_hash, name_h, 2);
+                    set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
+                    set_bool_prop2(base, &mut it.value, dot, 2);
+                }
+            }
+        }
+        for (ptr, name_h, desc_h, dot) in action_updates {
+            if ptr != 0 {
+                let it = &mut *(ptr as *mut NativeRadioItem);
+                if it.magic == ITEM_MAGIC_RADIO {
+                    set_u32_prop(base, &mut it.name_hash, name_h, 2);
+                    set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
+                    set_bool_prop2(base, &mut it.value, dot, 2);
+                }
+            }
+        }
+        call_dp_refresh(base, dp as *mut u8);
+        call_dp_on_focused(base, dp as *mut u8);
+    }
+}
+
 /// Called once per game tick from `gta6_pc_kbm_eval_and_commit` (main update thread) so any
 /// keybind capture completed on the `WndProc` Raw Input thread refreshes the native UI cleanly
 /// on the UI thread with zero cross-thread races.
 pub fn poll_ui_refresh_on_game_thread() {
-    if !PENDING_UI_REFRESH.load(Ordering::Acquire) {
-        return;
-    }
     let ui_tid = UI_THREAD_ID.load(Ordering::Acquire);
     let cur_tid = unsafe { GetCurrentThreadId() };
     if ui_tid != 0 && cur_tid != ui_tid {
         return;
     }
+    let base = exe_base();
+    if base != 0 {
+        unsafe { crate::pc_gfx_settings_ui::poll_periodic_refresh(base) };
+    }
+    if !PENDING_UI_REFRESH.load(Ordering::Acquire) {
+        return;
+    }
     if PENDING_UI_REFRESH.swap(false, Ordering::AcqRel) {
-        let base = exe_base();
         if base != 0 {
             unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
         }
@@ -1406,16 +1938,81 @@ pub fn poll_ui_refresh_on_game_thread() {
 // Exported Native Hook Entry Points (called via pe_relinker direct call sites)
 // ============================================================================
 
+/// Car Hotwire idle help prompt override (`CTaskHotwireVehicle @ 0x036f4f0e`).
+/// In PC KBM mode, replaces the Xbox dual-stick help sentence (identified unambiguously by the
+/// simultaneous presence of both `INPUTGROUP_LOCKPICK_LSTICK_ALL` and
+/// `INPUTGROUP_LOCKPICK_RSTICK_ALL` tokens in the localized CText string) with a native Hold-`R`
+/// prompt while still embedding `~INPUTGROUP_LOCKPICK_LSTICK_ALL~` so the `[R]` keycap icon comes
+/// from `pc_kbm_icons` single source of truth. In Xbox Gamepad mode, passes original text untouched.
+const HOTWIRE_HELP_ZH_NUL: &[u8] =
+    "长按 ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ 搭线启动载具。\0".as_bytes();
+const HOTWIRE_HELP_EN_NUL: &[u8] =
+    b"Hold ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ to hotwire the vehicle.\0";
+const TOK_LOCKPICK_LSTICK_NAME: &[u8] = b"INPUTGROUP_LOCKPICK_LSTICK_ALL";
+const TOK_LOCKPICK_RSTICK_NAME: &[u8] = b"INPUTGROUP_LOCKPICK_RSTICK_ALL";
+const TOK_LOCKPICK_LSTICK_HASH: &[u8] = b"INPUTGROUPHC_0xc5d72e5d";
+const TOK_LOCKPICK_RSTICK_HASH: &[u8] = b"INPUTGROUPHC_0x4f6b0e92";
+
+#[inline]
+fn bytes_contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Pure resolver for the dual-stick Car Hotwire help prompt across both CText pathways
+/// (`CText::Get 0x00b85cf0` and `LocalizedText::ExpandTokens 0x00c3fa80`).
+pub fn resolve_hotwire_help_text_override(
+    orig_bytes: &[u8],
+    show_pc_icons: bool,
+) -> Option<&'static [u8]> {
+    if !show_pc_icons || !orig_bytes.contains(&b'~') {
+        return None;
+    }
+    let has_lstick = bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_LSTICK_NAME)
+        || bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_LSTICK_HASH);
+    if !has_lstick {
+        return None;
+    }
+    let has_rstick = bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_RSTICK_NAME)
+        || bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_RSTICK_HASH);
+    if !has_rstick {
+        return None;
+    }
+    let is_cjk = std::str::from_utf8(orig_bytes)
+        .map(|s| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)))
+        .unwrap_or(false);
+    Some(if is_cjk {
+        HOTWIRE_HELP_ZH_NUL
+    } else {
+        HOTWIRE_HELP_EN_NUL
+    })
+}
+
 /// Hook for `CText::Get (0x00b85cf0)` (all 4 call/jmp sites).
 /// Fast-paths all normal game hashes straight to original `0x00b85cf0`; resolves our disjoint
-/// `0x7F00_0001..=0x7F0F_FFFF` PC KBM Settings hashes to live UTF-8 strings.
+/// `0x7F00_0001..=0x7F0F_FFFF` PC KBM Settings hashes to live UTF-8 strings, and adapts the
+/// dual-stick Car Hotwire help string to Hold-`R` when PC icons are active.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_pc_settings_ctext_get(
     text_db: *mut u8,
     label_hash: u32,
     fallback_empty: u8,
 ) -> *const c_char {
-    if (HASH_NS_MIN..=HASH_NS_MAX).contains(&label_hash) {
+    if (crate::pc_gfx_settings_ui::GFX_HASH_NS_MIN..=crate::pc_gfx_settings_ui::GFX_HASH_NS_MAX)
+        .contains(&label_hash)
+    {
+        let ptr = crate::pc_gfx_settings_ui::resolve_ctext_ptr(label_hash);
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
+    if (HASH_NS_MIN..=HASH_NS_MAX).contains(&label_hash)
+        || (MOD_HASH_NS_MIN..=MOD_HASH_NS_MAX).contains(&label_hash)
+    {
         let mut st = state().lock();
         let ptr = st.resolve_cstr_ptr(label_hash);
         if !ptr.is_null() {
@@ -1428,7 +2025,97 @@ pub unsafe extern "system" fn gta6_pc_settings_ctext_get(
     }
     type FnOrig = unsafe extern "C" fn(*mut u8, u32, u8) -> *const c_char;
     let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_CTEXT_GET_ORIG) };
-    unsafe { orig(text_db, label_hash, fallback_empty) }
+    let orig_ptr = unsafe { orig(text_db, label_hash, fallback_empty) };
+    if !orig_ptr.is_null() && crate::pc_kbm_icons::should_show_pc_icons() {
+        let bytes = unsafe { std::ffi::CStr::from_ptr(orig_ptr).to_bytes() };
+        if let Some(nul_bytes) = resolve_hotwire_help_text_override(bytes, true) {
+            if kbm_diag_enabled() {
+                let lang = if nul_bytes.as_ptr() == HOTWIRE_HELP_ZH_NUL.as_ptr() {
+                    "zh"
+                } else {
+                    "en"
+                };
+                pc_log!(
+                    "[KBM_DIAG] hotwire_help_text_override path=ctext hash=0x{label_hash:08x} lang={lang}"
+                );
+            }
+            return nul_bytes.as_ptr() as *const c_char;
+        }
+    }
+    orig_ptr
+}
+
+/// Hook at `0x00c3f4e6` (immediately before the sole `call 0x00c3fa80` inside
+/// `LocalizedText::Resolve 0x00c3f3e0`, the only other caller of `CTextDatabase::LookupRaw`).
+/// Returns the effective NUL-terminated UTF-8 string pointer (updating caller's `rdi`, `rdx`
+/// before native `ExpandTokens 0x00c3fa80` runs, so both `al == 0` borrowed/pool-copy and
+/// `al == 1` expanded ownership paths in `0x00c3f3e0` use our Hold-`R` string cleanly with zero
+/// custom pool allocation). In Xbox Gamepad mode or for any non-hotwire string, returns `raw_str`
+/// bit-identically untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_settings_expand_tokens(
+    loc_text: *mut u8,
+    raw_str: *const c_char,
+) -> *const c_char {
+    if !raw_str.is_null() && crate::pc_kbm_icons::should_show_pc_icons() {
+        let bytes = unsafe { std::ffi::CStr::from_ptr(raw_str).to_bytes() };
+        if let Some(nul_bytes) = resolve_hotwire_help_text_override(bytes, true) {
+            if kbm_diag_enabled() {
+                let label_hash = if !loc_text.is_null() {
+                    unsafe { *(loc_text.add(0x28) as *const u32) }
+                } else {
+                    0
+                };
+                let lang = if nul_bytes.as_ptr() == HOTWIRE_HELP_ZH_NUL.as_ptr() {
+                    "zh"
+                } else {
+                    "en"
+                };
+                pc_log!(
+                    "[KBM_DIAG] hotwire_help_text_override path=expand hash=0x{label_hash:08x} lang={lang}"
+                );
+            }
+            return nul_bytes.as_ptr() as *const c_char;
+        }
+    }
+    raw_str
+}
+
+/// Hook for `CText::LookupInner (0x0375d280)` at all 3 `DoesTextLabelExist*` call sites
+/// (`0x012b7d28`, `0x01cd529f`, `0x0375e623`). Ensures `fwui` label-existence checks (e.g.,
+/// Settings top tab bar measurement/visibility at `0x02a90d71` and `0x02a9d446`) recognize our
+/// disjoint PC Settings & Mod Management CText ranges (`0x7F00_0001..=0x7F0F_FFFF` and
+/// `0x7F20_0001..=0x7F2F_FFFF`) as first-class native text entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_settings_ctext_lookup_inner(
+    text_db: *mut u8,
+    label_hash: u32,
+    search_flag: u8,
+) -> *const c_char {
+    if (crate::pc_gfx_settings_ui::GFX_HASH_NS_MIN..=crate::pc_gfx_settings_ui::GFX_HASH_NS_MAX)
+        .contains(&label_hash)
+    {
+        let ptr = crate::pc_gfx_settings_ui::resolve_ctext_ptr(label_hash);
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
+    if (HASH_NS_MIN..=HASH_NS_MAX).contains(&label_hash)
+        || (MOD_HASH_NS_MIN..=MOD_HASH_NS_MAX).contains(&label_hash)
+    {
+        let mut st = state().lock();
+        let ptr = st.resolve_cstr_ptr(label_hash);
+        if !ptr.is_null() {
+            return ptr;
+        }
+    }
+    let base = exe_base();
+    if base == 0 {
+        return std::ptr::null();
+    }
+    type FnOrig = unsafe extern "C" fn(*mut u8, u32, u8) -> *const c_char;
+    let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_CTEXT_LOOKUP_INNER_ORIG) };
+    unsafe { orig(text_db, label_hash, search_flag) }
 }
 
 /// Hook for `CommitGeneralSettings (0x023a5a50)` (2 call sites: `0x0131d0f1` and `OnClose` `0x023a59eb`).
@@ -1443,19 +2130,24 @@ pub unsafe extern "system" fn gta6_pc_settings_dp_open(dp: *mut u8) {
     let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_DP_OPEN_ORIG) };
     unsafe { orig(dp) };
 
-    let mut st = state().lock();
-    if st.has_unapplied() {
-        commit_staged_and_save(&mut st, "native_commit_general_settings");
+    {
+        let mut st = state().lock();
+        if st.has_unapplied() {
+            commit_staged_and_save(&mut st, "native_commit_general_settings");
+        }
     }
+    crate::pc_gfx_settings_ui::on_commit_general_or_apply("native_commit_general_settings");
 }
 
 /// Hook for `SettingsDP_Close (0x023a5b90)` (2 call/jmp sites).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_pc_settings_dp_close(dp: *mut u8) {
     SETTINGS_OPEN_FAST.store(false, Ordering::Release);
+    crate::pc_gfx_settings_ui::on_settings_closed();
     {
         let mut st = state().lock();
         st.cancel_capture_inner("");
+        st.mods.confirm_uninstall_id = None;
         st.session_open = false;
         st.current_dp = 0;
         pc_log!("[KBM_SET] settings_close");
@@ -1467,6 +2159,38 @@ pub unsafe extern "system" fn gta6_pc_settings_dp_close(dp: *mut u8) {
     type FnOrig = unsafe extern "C" fn(*mut u8);
     let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_DP_CLOSE_ORIG) };
     unsafe { orig(dp) };
+}
+
+/// Hook for `SettingsDP_BuildCategories (0x023a5590)` (sole caller `0x023a551c`).
+/// Preserves all vanilla Settings categories and appends our native `"Mod 管理"` tab
+/// (shared by both Title Main Menu -> Settings and Pause Menu -> Settings).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_settings_build_categories(dp: *mut u8) {
+    let base = exe_base();
+    if base == 0 || dp.is_null() {
+        return;
+    }
+    type FnOrig = unsafe extern "C" fn(*mut u8);
+    let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_DP_BUILD_CATEGORIES_ORIG) };
+    unsafe { orig(dp) };
+
+    type FnAddCat = unsafe extern "C" fn(*mut u8, *const u32, u32, u32, u32);
+    let add_cat: FnAddCat = unsafe { std::mem::transmute(base + RVA_DP_ADD_CATEGORY) };
+    let count_before = unsafe { *(dp.add(0xef4) as *const u32) };
+    let cat_hash: u32 = CAT_MODS_SETTING;
+    unsafe {
+        add_cat(
+            dp,
+            &cat_hash,
+            KEY_MODS_SETTING,
+            H_MODS_TAB_TITLE,
+            LAYOUT_STANDARD_LIST,
+        );
+    }
+    let count_after = unsafe { *(dp.add(0xef4) as *const u32) };
+    pc_log!(
+        "[MOD_UI] appended native Settings category tab 'Mod 管理' (cat={CAT_MODS_SETTING:#010x} tabs={count_before}->{count_after})"
+    );
 }
 
 /// Hook for `ItemSource_PopulateForCategory (0x0239d470)` (3 call sites).
@@ -1488,8 +2212,205 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
     let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_ITEM_SRC_POPULATE_ORIG) };
 
     let cat = unsafe { *category_hash_ptr };
+    if cat == crate::pc_gfx_settings_ui::CAT_DISPLAY_SETTING
+        || cat == crate::pc_gfx_settings_ui::CAT_GRAPHICS_SETTING
+    {
+        UI_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        {
+            let mut st = state().lock();
+            st.cancel_capture_inner("");
+        }
+        unsafe {
+            crate::pc_gfx_settings_ui::populate_item_source(base, item_source, cat, orig);
+        }
+        {
+            let mut st = state().lock();
+            st.clear_owned_items();
+        }
+        return;
+    }
+
+    if cat == CAT_MODS_SETTING {
+        UI_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        unsafe { ensure_reflection_classes_initialized(base) };
+        let tbls = dispatch_tables(base);
+
+        // 1. Destroy previous groups cleanly via original `0x0239d470(item_source, &0u32)`.
+        let zero_cat: u32 = 0;
+        unsafe {
+            orig(item_source, &zero_cat);
+            *(item_source.add(0x22c) as *mut u32) = CAT_MODS_SETTING;
+        }
+
+        // 2. Fetch fresh snapshot OUTSIDE `SETTINGS_STATE` lock to prevent any lock nesting.
+        let snap = snapshot_for_ui();
+        struct ModGroupPlan {
+            subheader_hash: u32,
+            order: u32,
+            items: Vec<*mut u8>,
+        }
+        let (plans, mod_cnt, pending_cnt, unloaded_cnt): (Vec<ModGroupPlan>, usize, usize, usize) = {
+            let mut st = state().lock();
+            st.cancel_capture_inner("");
+            st.clear_owned_items();
+            if !st.session_open {
+                let cur = live_config().read().clone();
+                st.snapshot = cur.clone();
+                st.staged = cur;
+                st.session_open = true;
+                SETTINGS_OPEN_FAST.store(true, Ordering::Release);
+            }
+            st.mods.snapshot = snap;
+            st.mods.sync_selection();
+            st.mods.text_phase ^= 1;
+
+            let mod_cnt = st.mods.snapshot.items.len();
+            let pending_cnt = st.mods.snapshot.pending_restart_count;
+            let unloaded_cnt = st.mods.snapshot.unloaded_new_count;
+            let mut plans: Vec<ModGroupPlan> = Vec::with_capacity(3);
+
+            // Group 0: Quick Operations (`刷新扫描 Mods 目录` + `装载新发现的 Mod`)
+            let mut q_items = Vec::with_capacity(2);
+            let q_specs = [
+                (H_MOD_QUICK_REFRESH_NAME, 0u32),
+                (H_MOD_QUICK_LOAD_NEW_NAME, 1u32),
+            ];
+            for (i, (name_h, qid)) in q_specs.into_iter().enumerate() {
+                let desc_h = st.mods.quick_desc_hash(qid);
+                let mut r = make_radio_item(
+                    tbls,
+                    name_h,
+                    desc_h,
+                    0,
+                    false,
+                    RADIO_GRP_MOD_QUICK,
+                    qid,
+                    false,
+                    qid,
+                );
+                let ptr = r.as_ptr();
+                st.mods.quick_ptrs[i] = ptr as usize;
+                st.owned_items.push(r);
+                q_items.push(ptr);
+            }
+            plans.push(ModGroupPlan {
+                subheader_hash: H_MOD_GRP_QUICK,
+                order: 0,
+                items: q_items,
+            });
+
+            // Group 1: Discovered Mods list (or empty placeholder)
+            let mut list_items = Vec::with_capacity(mod_cnt.max(1));
+            if mod_cnt == 0 {
+                let desc_h = st.mods.quick_desc_hash(2);
+                let mut r = make_radio_item(
+                    tbls,
+                    H_MOD_EMPTY_NAME,
+                    desc_h,
+                    0,
+                    false,
+                    RADIO_GRP_MOD_EMPTY,
+                    0,
+                    false,
+                    0,
+                );
+                let ptr = r.as_ptr();
+                st.mods.empty_ptr = ptr as usize;
+                st.owned_items.push(r);
+                list_items.push(ptr);
+            } else {
+                let sel_id = st.mods.selected_mod_id.clone();
+                let ids: Vec<String> = st.mods.snapshot.items.iter().map(|i| i.id.clone()).collect();
+                for (row_i, id) in ids.into_iter().enumerate() {
+                    let row_idx = row_i as u32;
+                    let name_h = st.mods.item_name_hash(row_idx);
+                    let desc_h = st.mods.item_desc_hash(row_idx);
+                    let is_sel = sel_id.as_deref() == Some(id.as_str());
+                    let mut r = make_radio_item(
+                        tbls,
+                        name_h,
+                        desc_h,
+                        0,
+                        true,
+                        RADIO_GRP_MOD_ITEM,
+                        row_idx,
+                        is_sel,
+                        row_idx,
+                    );
+                    let ptr = r.as_ptr();
+                    st.mods.item_rows.push(ModRowMeta {
+                        row_idx,
+                        mod_id: id,
+                        item_ptr: ptr as usize,
+                    });
+                    st.owned_items.push(r);
+                    list_items.push(ptr);
+                }
+            }
+            plans.push(ModGroupPlan {
+                subheader_hash: H_MOD_GRP_LIST,
+                order: 1,
+                items: list_items,
+            });
+
+            // Group 2: Fixed 3 Action Rows for Selected Mod (in-place updatable with ZERO scroll reset)
+            if mod_cnt > 0 {
+                let confirm_armed = st.mods.selected_mod_id.is_some()
+                    && st.mods.confirm_uninstall_id == st.mods.selected_mod_id;
+                let mut act_items = Vec::with_capacity(3);
+                for act_id in 0..3u32 {
+                    let name_h = st.mods.act_name_hash(act_id);
+                    let desc_h = st.mods.act_desc_hash(act_id);
+                    let dot = act_id == 2 && confirm_armed;
+                    let mut r = make_radio_item(
+                        tbls,
+                        name_h,
+                        desc_h,
+                        0,
+                        true,
+                        RADIO_GRP_MOD_ACTION,
+                        act_id,
+                        dot,
+                        act_id,
+                    );
+                    let ptr = r.as_ptr();
+                    st.mods.action_ptrs[act_id as usize] = ptr as usize;
+                    st.owned_items.push(r);
+                    act_items.push(ptr);
+                }
+                plans.push(ModGroupPlan {
+                    subheader_hash: H_MOD_GRP_ACTIONS,
+                    order: 2,
+                    items: act_items,
+                });
+            }
+
+            (plans, mod_cnt, pending_cnt, unloaded_cnt)
+        };
+
+        // 3. Populate RAGE Groups with ZERO Mutex held (re-entrancy safe for CText::Get!).
+        let mut total_rows: u32 = 0;
+        let mut setting_count: u32 = 0;
+        for plan in &plans {
+            let grp = unsafe { create_group(base, item_source, plan.subheader_hash, plan.order) };
+            for &ptr in &plan.items {
+                unsafe { append_item_to_group(base, grp, ptr) };
+            }
+            let vis = unsafe { finalize_group(base, grp) };
+            if vis > 0 {
+                setting_count += vis;
+                total_rows += vis + 2;
+            }
+        }
+        unsafe { finalize_item_source_counts(base, item_source, total_rows, setting_count) };
+        pc_log!(
+            "[MOD_UI] populate Mods tab: mods={mod_cnt} pending_restart={pending_cnt} unloaded_new={unloaded_cnt} rows={total_rows} settings={setting_count}"
+        );
+        return;
+    }
+
     if cat != CAT_CONTROLS_SETTING {
-        // Switching away from Controls: cancel capture, let Rockstar clear old groups first, then drop our pool.
+        // Switching away from Controls/Display/Graphics: cancel capture, let Rockstar clear old groups first, then drop our pools.
         {
             let mut st = state().lock();
             st.cancel_capture_inner("");
@@ -1499,8 +2420,11 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
             let mut st = state().lock();
             st.clear_owned_items();
         }
+        crate::pc_gfx_settings_ui::clear_owned_items();
         return;
     }
+    // Switching into Controls from Display/Graphics: clear GFX pool after `orig(&0)` below.
+    crate::pc_gfx_settings_ui::clear_owned_items();
 
     UI_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     unsafe { ensure_reflection_classes_initialized(base) };
@@ -1779,8 +2703,14 @@ pub unsafe extern "system" fn gta6_pc_settings_dp_populate_cat(dp: *mut u8) {
     unsafe { orig(dp) };
 
     let cur_cat = unsafe { *(dp.add(0x1234) as *const u32) };
+    if cur_cat == crate::pc_gfx_settings_ui::CAT_DISPLAY_SETTING
+        || cur_cat == crate::pc_gfx_settings_ui::CAT_GRAPHICS_SETTING
+    {
+        unsafe { crate::pc_gfx_settings_ui::on_dp_populate_cat(base, dp, cur_cat) };
+        return;
+    }
     let kbm_mode = SELECTED_DEVICE_FAST.load(Ordering::Acquire) == 1;
-    if cur_cat == CAT_CONTROLS_SETTING && kbm_mode {
+    if (cur_cat == CAT_CONTROLS_SETTING && kbm_mode) || cur_cat == CAT_MODS_SETTING {
         unsafe {
             // Hide Xbox controller diagram (`ControlConfigVisible = 0`)
             set_bool_prop(base, dp.add(0x1b87), 0, 2);
@@ -1919,7 +2849,188 @@ pub unsafe extern "system" fn gta6_pc_settings_on_radio_pressed(dp: *mut u8) {
                 unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
             }
         }
-        _ => {}
+        RADIO_GRP_MOD_QUICK => {
+            let rep = if item_id == 0 {
+                refresh_mods_for_ui()
+            } else {
+                load_new_mods_for_ui()
+            };
+            let snap = snapshot_for_ui();
+            {
+                let mut st = state().lock();
+                st.current_dp = dp as usize;
+                st.mods.snapshot = snap;
+                st.mods.sync_selection();
+                st.mods.confirm_uninstall_id = None;
+                st.mods.status_note = rep.message_zh.clone();
+                st.mods.text_phase ^= 1;
+            }
+            pc_log!(
+                "[MOD_UI] quick_action id={item_id} ok={} list_changed={} msg={}",
+                rep.ok,
+                rep.list_changed,
+                rep.message_zh
+            );
+            if rep.list_changed {
+                unsafe {
+                    gta6_pc_settings_dp_populate_cat(dp);
+                    call_dp_on_focused(base, dp);
+                }
+            } else {
+                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+            }
+        }
+        RADIO_GRP_MOD_ITEM => {
+            let selected_info = {
+                let mut st = state().lock();
+                st.current_dp = dp as usize;
+                let picked = st
+                    .mods
+                    .item_rows
+                    .iter()
+                    .find(|m| m.row_idx == item_id)
+                    .map(|m| m.mod_id.clone());
+                if let Some(id) = picked {
+                    let display_name = st
+                        .mods
+                        .snapshot
+                        .items
+                        .iter()
+                        .find(|it| it.id == id)
+                        .map(|it| it.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    st.mods.selected_mod_id = Some(id.clone());
+                    st.mods.confirm_uninstall_id = None;
+                    st.mods.status_note =
+                        format!("已选中 “{display_name}”，可在下方执行装载/开启/关闭/卸载。");
+                    st.mods.text_phase ^= 1;
+                    Some(id)
+                } else {
+                    None
+                }
+            };
+            if let Some(id) = selected_info {
+                pc_log!("[MOD_UI] select_mod id={id} row={item_id} (in-place, no scroll reset)");
+                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+            }
+        }
+        RADIO_GRP_MOD_ACTION => {
+            let (sel_id_opt, sel_status_opt, confirm_armed) = {
+                let st = state().lock();
+                let sel = st.mods.selected_mod_id.clone();
+                let status = sel.as_deref().and_then(|id| {
+                    st.mods
+                        .snapshot
+                        .items
+                        .iter()
+                        .find(|it| it.id == id)
+                        .map(|it| (it.status, it.name.clone(), it.pending_delete))
+                });
+                let armed = sel.is_some() && st.mods.confirm_uninstall_id == sel;
+                (sel, status, armed)
+            };
+            let Some(sel_id) = sel_id_opt else {
+                return;
+            };
+            if item_id == 2 && !confirm_armed {
+                // Step 1 of 2-step Uninstall confirmation (ZERO scroll reset).
+                let is_pending = sel_status_opt.as_ref().is_some_and(|s| s.2);
+                let name = sel_status_opt
+                    .as_ref()
+                    .map(|s| s.1.clone())
+                    .unwrap_or_else(|| sel_id.clone());
+                {
+                    let mut st = state().lock();
+                    st.current_dp = dp as usize;
+                    if is_pending {
+                        st.mods.status_note =
+                            format!("“{name}” 已处于待卸载状态，下次启动将自动删除。");
+                    } else {
+                        st.mods.confirm_uninstall_id = Some(sel_id.clone());
+                        st.mods.status_note = format!(
+                            "二次确认：再次按 Enter/A 确认卸载 “{name}”；按 X 或选择其他项取消。"
+                        );
+                    }
+                    st.mods.text_phase ^= 1;
+                }
+                pc_log!("[MOD_UI] uninstall_arm_confirm id={sel_id} (in-place)");
+                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+                return;
+            }
+
+            let rep = match item_id {
+                0 => {
+                    if sel_status_opt.as_ref().is_some_and(|s| s.0 == ModUiStatus::PendingDelete) {
+                        cancel_pending_delete_for_ui(&sel_id)
+                    } else {
+                        enable_or_load_mod_for_ui(&sel_id)
+                    }
+                }
+                1 => {
+                    if sel_status_opt.as_ref().is_some_and(|s| s.0 == ModUiStatus::Quarantined) {
+                        unquarantine_mod_for_ui(&sel_id, false)
+                    } else {
+                        disable_mod_for_ui(&sel_id)
+                    }
+                }
+                2 => uninstall_mod_for_ui(&sel_id),
+                _ => return,
+            };
+            let snap = snapshot_for_ui();
+            {
+                let mut st = state().lock();
+                st.current_dp = dp as usize;
+                st.mods.snapshot = snap;
+                st.mods.sync_selection();
+                st.mods.confirm_uninstall_id = None;
+                st.mods.status_note = rep.message_zh.clone();
+                st.mods.text_phase ^= 1;
+            }
+            pc_log!(
+                "[MOD_UI] mod_action act={item_id} id={sel_id} ok={} list_changed={} needs_restart={} msg={}",
+                rep.ok,
+                rep.list_changed,
+                rep.needs_restart,
+                rep.message_zh
+            );
+            if rep.list_changed {
+                unsafe {
+                    gta6_pc_settings_dp_populate_cat(dp);
+                    call_dp_on_focused(base, dp);
+                }
+            } else {
+                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+            }
+        }
+        RADIO_GRP_MOD_EMPTY => {
+            let rep = refresh_mods_for_ui();
+            let snap = snapshot_for_ui();
+            {
+                let mut st = state().lock();
+                st.current_dp = dp as usize;
+                st.mods.snapshot = snap;
+                st.mods.sync_selection();
+                st.mods.status_note = rep.message_zh.clone();
+                st.mods.text_phase ^= 1;
+            }
+            if rep.list_changed {
+                unsafe {
+                    gta6_pc_settings_dp_populate_cat(dp);
+                    call_dp_on_focused(base, dp);
+                }
+            } else {
+                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+            }
+        }
+        _ => {
+            if group_type == crate::pc_gfx_settings_ui::RADIO_GRP_GFX_SUBPAGE
+                || group_type == crate::pc_gfx_settings_ui::RADIO_GRP_GFX_ACTION
+            {
+                let _ = unsafe {
+                    crate::pc_gfx_settings_ui::on_radio_pressed(base, dp, group_type, item_id)
+                };
+            }
+        }
     }
 }
 
@@ -1932,6 +3043,90 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_single(dp: *mut u8) {
         return;
     }
     let cur_cat = unsafe { *(dp.add(0x1234) as *const u32) };
+    if cur_cat == crate::pc_gfx_settings_ui::CAT_DISPLAY_SETTING
+        || cur_cat == crate::pc_gfx_settings_ui::CAT_GRAPHICS_SETTING
+    {
+        if unsafe { crate::pc_gfx_settings_ui::try_restore_single(base, dp) } {
+            return;
+        }
+    }
+    if cur_cat == CAT_MODS_SETTING {
+        // On Mod Management tab, `X` (Single-Option Reset) cancels armed uninstall confirmation
+        // OR quick-toggles the focused Mod row IN-PLACE without resetting scroll position.
+        let cancelled = {
+            let mut st = state().lock();
+            st.current_dp = dp as usize;
+            if st.mods.confirm_uninstall_id.take().is_some() {
+                st.mods.status_note = "已取消卸载确认。".to_owned();
+                st.mods.text_phase ^= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            pc_log!("[MOD_UI] uninstall_confirm_cancelled via X");
+            unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+            return;
+        }
+        let focused_idx = unsafe { *(dp.add(0x1b70) as *const i32) };
+        let mut out_item: *mut u8 = std::ptr::null_mut();
+        let mut out_group: *mut u8 = std::ptr::null_mut();
+        let mut out_sub: i32 = -1;
+        type FnFind = unsafe extern "C" fn(*mut u8, i32, *mut *mut u8, *mut *mut u8, *mut i32) -> u8;
+        let find: FnFind = unsafe { std::mem::transmute(base + RVA_ITEM_SRC_FIND_BY_INDEX) };
+        let found = unsafe {
+            find(
+                dp.add(0x1008),
+                focused_idx,
+                &mut out_item,
+                &mut out_group,
+                &mut out_sub,
+            )
+        };
+        if found != 0 && !out_item.is_null() {
+            let ptr_u = out_item as usize;
+            let target = {
+                let st = state().lock();
+                st.mods.item_rows.iter().find(|m| m.item_ptr == ptr_u).and_then(|m| {
+                    let status = st
+                        .mods
+                        .snapshot
+                        .items
+                        .iter()
+                        .find(|it| it.id == m.mod_id)
+                        .map(|it| it.status)?;
+                    Some((m.mod_id.clone(), status))
+                })
+            };
+            if let Some((mod_id, status)) = target {
+                let rep = match status {
+                    ModUiStatus::LoadedActive | ModUiStatus::EnabledPendingRestart => {
+                        disable_mod_for_ui(&mod_id)
+                    }
+                    ModUiStatus::PendingDelete => cancel_pending_delete_for_ui(&mod_id),
+                    _ => enable_or_load_mod_for_ui(&mod_id),
+                };
+                let snap = snapshot_for_ui();
+                {
+                    let mut st = state().lock();
+                    st.mods.snapshot = snap;
+                    st.mods.selected_mod_id = Some(mod_id.clone());
+                    st.mods.sync_selection();
+                    st.mods.status_note = rep.message_zh.clone();
+                    st.mods.text_phase ^= 1;
+                }
+                pc_log!(
+                    "[MOD_UI] quick_toggle_x id={mod_id} ok={} msg={}",
+                    rep.ok,
+                    rep.message_zh
+                );
+                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+                return;
+            }
+        }
+        return;
+    }
     if cur_cat == CAT_CONTROLS_SETTING && SELECTED_DEVICE_FAST.load(Ordering::Acquire) == 1 {
         let focused_idx = unsafe { *(dp.add(0x1b70) as *const i32) };
         let mut out_item: *mut u8 = std::ptr::null_mut();
@@ -2024,6 +3219,12 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_all(dp: *mut u8) {
     } else {
         0
     };
+    if cur_cat == crate::pc_gfx_settings_ui::CAT_DISPLAY_SETTING
+        || cur_cat == crate::pc_gfx_settings_ui::CAT_GRAPHICS_SETTING
+    {
+        unsafe { crate::pc_gfx_settings_ui::on_restore_all(base, dp) };
+        return;
+    }
     if cur_cat == CAT_CONTROLS_SETTING && SELECTED_DEVICE_FAST.load(Ordering::Acquire) == 1 {
         {
             let mut st = state().lock();
@@ -2051,7 +3252,7 @@ pub unsafe extern "system" fn gta6_pc_settings_has_unapplied_dp(dp: *mut u8) -> 
     if r != 0 {
         return 1;
     }
-    u8::from(state().lock().has_unapplied())
+    u8::from(state().lock().has_unapplied() || crate::pc_gfx_settings_ui::has_unapplied())
 }
 
 /// Hook for `GeneralHasUnapplied (0x022476b0)` (1 call site `0x027d9434`).
@@ -2067,7 +3268,7 @@ pub unsafe extern "system" fn gta6_pc_settings_has_unapplied_gen(a: *mut u8, b: 
     if r != 0 {
         return 1;
     }
-    u8::from(state().lock().has_unapplied())
+    u8::from(state().lock().has_unapplied() || crate::pc_gfx_settings_ui::has_unapplied())
 }
 
 /// Hook for `ApplyControlScheme (0x023a5ed0)` (1 call site `0x0131d0ff`, command `0xabb7d37d`).
@@ -2082,10 +3283,13 @@ pub unsafe extern "system" fn gta6_pc_settings_apply(dp: *mut u8) {
     let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_APPLY_SETTINGS_ORIG) };
     unsafe { orig(dp) };
 
-    let mut st = state().lock();
-    if st.has_unapplied() {
-        commit_staged_and_save(&mut st, "native_apply_ctrl_scheme");
+    {
+        let mut st = state().lock();
+        if st.has_unapplied() {
+            commit_staged_and_save(&mut st, "native_apply_ctrl_scheme");
+        }
     }
+    crate::pc_gfx_settings_ui::on_commit_general_or_apply("native_apply_settings");
 }
 
 /// Hook for `RevertControlScheme (0x023a71c0)` (1 call site `0x0131d0d5`, command `0x7ae93cbf`).
@@ -2110,6 +3314,7 @@ pub unsafe extern "system" fn gta6_pc_settings_apply_ctrl_scheme(dp: *mut u8) {
             false
         }
     };
+    crate::pc_gfx_settings_ui::on_discard_unapplied(base);
     type FnOrig = unsafe extern "C" fn(*mut u8);
     let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_APPLY_CTRL_SCHEME_ORIG) };
     unsafe { orig(dp) };
@@ -2129,6 +3334,7 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_prev(dp: *mut u8) {
     type FnOrig = unsafe extern "C" fn(*mut u8);
     let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_RESTORE_PREV_ORIG) };
     unsafe { orig(dp) };
+    crate::pc_gfx_settings_ui::on_commit_general_or_apply("native_apply_display_setting");
 }
 
 /// Hook for `RestorePreviousSettings (0x023a7180)` (1 call site `0x0131d0c4`, command `0x0283fdd4`).
@@ -2151,6 +3357,7 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_prev2(dp: *mut u8) {
             false
         }
     };
+    crate::pc_gfx_settings_ui::on_discard_unapplied(base);
     type FnOrig = unsafe extern "C" fn(*mut u8);
     let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_RESTORE_PREV2_ORIG) };
     unsafe { orig(dp) };
@@ -2300,5 +3507,155 @@ mod tests {
         assert_eq!(offset_of!(NativeToggleItem, step), 0x6b);
         assert_eq!(offset_of!(NativeToggleItem, index), 0x6c);
         assert_eq!(offset_of!(NativeToggleItem, range_size), 0x6d);
+    }
+
+    #[test]
+    fn test_hotwire_help_text_override_kbm_and_gamepad() {
+        let zh = "将 ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ 和 ~INPUTGROUP_LOCKPICK_RSTICK_ALL~ 一起放到正确的位置填满半圆，以此来搭线启动载具。".as_bytes();
+        let en = b"Hold ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ and ~INPUTGROUP_LOCKPICK_RSTICK_ALL~ in the right position to hotwire the vehicle.";
+        let single_lockpick =
+            b"Rotate ~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~ to unlock the door.";
+        let hashed_zh =
+            "将 ~INPUTGROUPHC_0xc5d72e5d~ 和 ~INPUTGROUPHC_0x4f6b0e92~ 搭线启动载具。".as_bytes();
+
+        // KBM (PC icons active): ZH and EN dual-stick hotwire prompts map cleanly to Hold-R
+        assert_eq!(
+            resolve_hotwire_help_text_override(zh, true),
+            Some(HOTWIRE_HELP_ZH_NUL)
+        );
+        assert_eq!(
+            resolve_hotwire_help_text_override(en, true),
+            Some(HOTWIRE_HELP_EN_NUL)
+        );
+        assert_eq!(
+            resolve_hotwire_help_text_override(hashed_zh, true),
+            Some(HOTWIRE_HELP_ZH_NUL)
+        );
+        // Xbox Gamepad mode: 100% untouched original text
+        assert_eq!(resolve_hotwire_help_text_override(zh, false), None);
+        assert_eq!(resolve_hotwire_help_text_override(en, false), None);
+        // Non-hotwire single-stick lockpick & ordinary strings: 100% untouched
+        assert_eq!(resolve_hotwire_help_text_override(single_lockpick, true), None);
+        assert_eq!(
+            resolve_hotwire_help_text_override(b"Plain UI string without tokens", true),
+            None
+        );
+    }
+
+    #[test]
+    fn test_mod_management_ctext_hashes_zero_missing_glyphs_and_confirm_flow() {
+        let mut st = NativeSettingsState::new();
+        st.mods.snapshot = ModManagerSnapshot {
+            bypassed: false,
+            bypass_reason: String::new(),
+            mods_dir: r"C:\Games\doomsday\Mods".to_owned(),
+            pending_restart_count: 1,
+            unloaded_new_count: 1,
+            items: vec![
+                ModUiSnapshotItem {
+                    id: "mod_hello".to_owned(),
+                    name: "doomsday 示例 Mod".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    author: "doomsday".to_owned(),
+                    description: "示例说明".to_owned(),
+                    license: "MIT".to_owned(),
+                    load_stage: "post_init".to_owned(),
+                    supports_hot_stop: true,
+                    status: ModUiStatus::LoadedActive,
+                    enabled: true,
+                    loaded_in_session: true,
+                    active_in_session: true,
+                    mapped_in_session: true,
+                    pending_delete: false,
+                    quarantined: false,
+                    crash_count: 0,
+                    last_load_ms: 3,
+                    last_error_code: String::new(),
+                    last_error_msg: String::new(),
+                    can_enable_or_load: false,
+                    can_disable: true,
+                    can_uninstall: true,
+                    can_cancel_pending_delete: false,
+                },
+                ModUiSnapshotItem {
+                    id: "mod_fault_test".to_owned(),
+                    name: "SEH 故障测试".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    author: "doomsday".to_owned(),
+                    description: "崩溃测试".to_owned(),
+                    license: "MIT".to_owned(),
+                    load_stage: "post_init".to_owned(),
+                    supports_hot_stop: false,
+                    status: ModUiStatus::Quarantined,
+                    enabled: false,
+                    loaded_in_session: false,
+                    active_in_session: false,
+                    mapped_in_session: true,
+                    pending_delete: false,
+                    quarantined: true,
+                    crash_count: 2,
+                    last_load_ms: 0,
+                    last_error_code: "ERR_MOD_FAULTED_START".to_owned(),
+                    last_error_msg: "SEH 0xc0000005 at 0x10".to_owned(),
+                    can_enable_or_load: true,
+                    can_disable: false,
+                    can_uninstall: true,
+                    can_cancel_pending_delete: false,
+                },
+            ],
+        };
+        st.mods.sync_selection();
+
+        // Check static tab & headers in disjoint 0x7F20_xxxx namespace
+        assert_eq!(st.format_text_for_hash(H_MODS_TAB_TITLE).as_deref(), Some("Mod 管理"));
+        assert_eq!(st.format_text_for_hash(H_PHONE_MOD_APP_LABEL).as_deref(), Some("Mod"));
+        assert_eq!(st.format_text_for_hash(H_MOD_GRP_QUICK).as_deref(), Some("快捷操作"));
+        assert_eq!(st.format_text_for_hash(H_MOD_GRP_LIST).as_deref(), Some("已发现的 Mod"));
+        assert_eq!(st.format_text_for_hash(H_MOD_GRP_ACTIONS).as_deref(), Some("当前选中项操作"));
+
+        // Verify item formatting includes name, version, author, status, and ZERO missing glyphs 「」
+        let row0 = st.format_text_for_hash(st.mods.item_name_hash(0)).unwrap();
+        assert!(row0.contains("doomsday 示例 Mod") && row0.contains("1.0.0") && row0.contains("已装载/已开启"), "got {row0}");
+        let row1 = st.format_text_for_hash(st.mods.item_name_hash(1)).unwrap();
+        assert!(row1.contains("SEH 故障测试") && row1.contains("已隔离"), "got {row1}");
+        let desc1 = st.format_text_for_hash(st.mods.item_desc_hash(1)).unwrap();
+        assert!(desc1.contains("ERR_MOD_FAULTED_START") && desc1.contains("0xc0000005"), "got {desc1}");
+
+        // Verify dual-phase alternation + 2-step uninstall confirmation text
+        let uninst_before = st.format_text_for_hash(st.mods.act_name_hash(2)).unwrap();
+        assert!(uninst_before.contains("卸载此 Mod"), "got {uninst_before}");
+        st.mods.confirm_uninstall_id = Some("mod_hello".to_owned());
+        st.mods.text_phase ^= 1;
+        let uninst_armed = st.format_text_for_hash(st.mods.act_name_hash(2)).unwrap();
+        assert!(uninst_armed.contains("再次按 Enter/A 确认卸载"), "got {uninst_armed}");
+
+        // Verify all generated strings contain ZERO forbidden missing CJK glyphs 「」
+        let check_hashes = [
+            H_MODS_TAB_TITLE,
+            H_PHONE_MOD_APP_LABEL,
+            H_MOD_GRP_QUICK,
+            H_MOD_GRP_LIST,
+            H_MOD_GRP_ACTIONS,
+            H_MOD_QUICK_REFRESH_NAME,
+            H_MOD_QUICK_LOAD_NEW_NAME,
+            H_MOD_EMPTY_NAME,
+            st.mods.quick_desc_hash(0),
+            st.mods.quick_desc_hash(1),
+            st.mods.quick_desc_hash(2),
+            st.mods.item_name_hash(0),
+            st.mods.item_name_hash(1),
+            st.mods.item_desc_hash(0),
+            st.mods.item_desc_hash(1),
+            st.mods.act_name_hash(0),
+            st.mods.act_name_hash(1),
+            st.mods.act_name_hash(2),
+            st.mods.act_desc_hash(0),
+            st.mods.act_desc_hash(1),
+            st.mods.act_desc_hash(2),
+        ];
+        for h in check_hashes {
+            let s = st.format_text_for_hash(h).unwrap();
+            assert!(!s.contains('「') && !s.contains('」'), "forbidden glyph in {h:#x}: {s}");
+        }
     }
 }

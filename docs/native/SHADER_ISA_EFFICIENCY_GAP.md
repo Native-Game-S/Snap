@@ -1,7 +1,7 @@
 ﻿# 热点着色器 PC 编译后 ISA 与原版差距分析（12 个热点，静态）
 
 - **指标行：帧耗时本轮未测（静态任务）。** 本文所有 GPU 毫秒数只来自既有 `r27_fc` 冻结城市六趟 `[3C]` 的 pass 权重分配，用于范围选择与排序，不是本轮真卡实测，也不从指令数换算毫秒。
-- 工作树：`<repo>-shaderxlat`，分支 `perf/shader-translation`，本轮提交前 HEAD `99a7470`；只新增本文档，不改转换器源码、不编包、不重跑全量审计、不新增审计列、不改主 worktree `<repo>` 的 `master`。
+- 工作树：`<worktree-repo>`，分支 `perf/shader-translation`，本轮提交前 HEAD `99a7470`；只新增本文档，不改转换器源码、不编包、不重跑全量审计、不新增审计列、不改主 worktree `<repo>` 的 `master`。
 - 输入包：`build/final_nobfrev_w64.pak`（SHA256 `ECD39179CBAEEB3853569118201162CC842785DD01DB78C28ABA4CAF040FB29C`）；原版计数取 `build/xlat_audit_final_w64.tsv`（25,899 数据行）的 `orig_*` 列；PC 计数取本轮对同一最终包这 12 个目标着色器各编译一次的 RGA gfx1201 输出：CS 用 `gfx1201_out_comp.isa/.stats`，PS 用 `gfx1201_out_pixel.isa/.stats`（PS 管线附带的 companion VS 统计全部忽略）。
 - RGA 批处理：`build/xlat/rga_inputs_gap/jobs.json`、`batch.log`；12/12 `ok=True`、`rc=0`、`bad=0`、`errors=[]`；日志编译时间合计 **85.89 s**（`cs_521283e5` 单独 66.15 s，其余 1.45–3.00 s）。静态分析；未上真卡、未跑 WARP、未运行游戏。
 

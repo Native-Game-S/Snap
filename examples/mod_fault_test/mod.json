@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "mod_fault_test",
+  "name": "SEH 故障隔离测试 Mod",
+  "version": "1.0.0",
+  "author": "doomsday",
+  "description": "仅用于 Phase 1 SEH 异常隔离验证：在 Gta6ModStart 内故意触发 0xC0000005，验证宿主拦截并继续运行。严禁随包分发。",
+  "entry": "mod_fault_test.dll",
+  "api_version": 1,
+  "game_build": ">=1.0.2.1 <1.0.3.0",
+  "load_stage": "post_init",
+  "load_order": 200,
+  "dependencies": [],
+  "conflicts": [],
+  "license": "MIT",
+  "supports_hot_stop": false,
+  "supports_hot_unload": false
+}

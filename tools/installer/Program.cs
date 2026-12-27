@@ -486,7 +486,7 @@ namespace GTA6Launcher {
             110, // 5. Movies (Media Foundation H.264, --scan-dir all RPF9 KB2 videos)
             40,  // 6. Shader compiler + cook-shaders (G6PR shaders.rpf + embedded Sh#1/Sh#2)
             10,  // 7. PE relinker (embeds Sh#1/Sh#2) + DLL sync + NVIDIA DRS profile
-            100  // 8. PSO prewarm v6 (106,564 manifest rows -> pso_cache_w{wave}_v6.bin)
+            100  // 8. PSO prewarm v6 (106,696 manifest rows -> pso_cache_w{wave}_v6.bin)
         };
 
         private static readonly string[] CookRpfs = new string[] {
@@ -1229,7 +1229,12 @@ namespace GTA6Launcher {
             string srcAssets = NormalizeDirPath(pkgAssetsDir);
             string dstAssets = NormalizeDirPath(dstAssetsDir);
             string[] requiredDlls = new string[] { "doomsday_native.dll", "doomsday_platform.dll" };
-            string[] optionalDlls = new string[] { "amd_fidelityfx_dx12.dll" };
+            string[] optionalDlls = new string[] {
+                "amd_fidelityfx_loader_dx12.dll",
+                "amd_fidelityfx_upscaler_dx12.dll",
+                "amd_fidelityfx_framegeneration_dx12.dll",
+                "amd_fidelityfx_dx12.dll"
+            };
 
             string pkgRoot = Path.GetDirectoryName(srcAssets);
             string agilitySrc = string.IsNullOrEmpty(pkgRoot) ? null : Path.Combine(pkgRoot, "d3d12", "D3D12Core.dll");

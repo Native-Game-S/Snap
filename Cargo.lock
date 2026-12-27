@@ -222,6 +222,7 @@ name = "gta6_platform"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cc",
  "opus-pure",
  "parking_lot",
  "windows",

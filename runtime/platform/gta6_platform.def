@@ -156,6 +156,7 @@ EXPORTS
     gta6_pc_kbm_resolve_group_hash_icon
     gta6_pc_kbm_format_icon_symbol
     gta6_pc_settings_ctext_get
+    gta6_pc_settings_expand_tokens
     gta6_pc_settings_dp_populate_cat
     gta6_pc_settings_item_src_populate
     gta6_pc_settings_on_radio_pressed
@@ -176,6 +177,26 @@ EXPORTS
     gta6_pc_diag_spatial_fill
     gta6_pc_diag_spatial_fill_p2
     gta6_pc_kbm_lockpick_read_sticks
+    gta6_pc_kbm_lockpick_update_progress
+    gta6_pc_kbm_lockpick_show_hud
+    gta6_pc_kbm_lockpick_update_hud
     gta6_pc_kbm_resolve_handle_icon
     gta6_pc_kbm_resolve_handle_list_icon
     gta6_pc_set_streaming_3d_active
+    gta6_pc_kbm_cam_auto_center_update
+
+    ; Native in-process Mod Loader lifecycle & protected-RVA registration (Phase 1)
+    gta6_pc_mods_register_protected_rvas
+    gta6_pc_mods_on_post_init
+    gta6_pc_mods_on_world_ready
+    gta6_pc_mods_on_frame_tick
+
+    ; Native Settings Mod Management Tab & Phase 3 Native Phone Mod Entry
+    gta6_pc_settings_build_categories
+    gta6_pc_settings_ctext_lookup_inner
+    gta6_pc_phone_bind_script_class
+    gta6_pc_phone_evq_push_event
+    gta6_pc_phone_evq_push_script_event
+
+    ; Pre-CRT startup-once embedded PC shader unpacker for W^X in-image PE relinking (SizeOfImage == 0x0b06d000)
+    gta6_pc_unpack_emb_shaders

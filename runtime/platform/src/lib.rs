@@ -12,6 +12,9 @@ mod pc_input;
 mod pc_kbm;
 mod pc_kbm_config;
 mod pc_kbm_icons;
+mod pc_gfx_settings_ui;
+mod pc_mods;
+mod pc_phone_probe;
 mod pc_settings_ui;
 #[path = "../../../tools/rpf9_cooker/src/pc_input_icons_def.rs"]
 #[allow(dead_code)]

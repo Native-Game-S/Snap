@@ -1,7 +1,7 @@
 ﻿# 着色器离线转换：静态测试基线、效率指标与实验记录（不跑实机）
 
 - **指标行：帧耗时本轮未测（静态任务）。** 本轮不跑实机、不跑 WARP、不碰游戏运行、不做 PSO/像素对比；真卡验证全部交给反重力。
-- 工作树：`<repo>-shaderxlat`，分支 `perf/shader-translation`。
+- 工作树：`<worktree-repo>`，分支 `perf/shader-translation`。
 - 起点：`2c5aa75`（转换器源码未改）；本文件所述基线在测试工具提交 `a10928d` 上采集。
 - 本轮只改离线转换器与测试工具；未改运行时、未改 pack 格式、未加按哈希特判。
 
@@ -29,7 +29,7 @@
 测试脚本：`tools/bench/run_xlat_static_test.ps1`。它调用离线转换器只编固定集合，生成实际 manifest，与 `tools/bench/xlat_static_baseline_w64.tsv` 逐字节比较；任何哈希/长度/计数变化即失败并打印首个差异。
 
 ```powershell
-cd <repo>-shaderxlat
+cd <worktree-repo>
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/bench/run_xlat_static_test.ps1 -NoBuild
 ```
 

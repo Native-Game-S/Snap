@@ -4,7 +4,7 @@
 Reads ONLY from:
   - <xbox-1.0.2.1-original-dir>/game_scarlett_master.exe (read-only, TFIT2 whitebox tables)
   - <assets-dir>/script.rpf (read-only)
-  - <assets-dir>/pack/story000/story000_script.rpf (read-only)
+  - <assets-dir>/pack\\story000\\story000_script.rpf (read-only)
   - <assets-dir>/gta6pc.exe (read-only, VM jump table 0x06553900 & 0x03de2550 ISA)
   - Optional: --live-natives <probe_summary.json> (live RAM [0x098c41e0] & [0x098c1810] native RVA table)
 
@@ -19,8 +19,8 @@ instructions across all 746 scripts, and audits:
   - Cross-reference of native handler RVAs against fwTimer::dt_game / main_ms / main_seq / WAIT/yield
 """
 from __future__ import annotations
-
 import os
+
 import argparse
 import bisect
 from collections import Counter, defaultdict

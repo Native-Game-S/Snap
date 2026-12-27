@@ -10,9 +10,10 @@ build/
 *.dmp
 *.log
 
-# Game assets & cooked outputs (NEVER commit)
+# Game assets, redistributables, user mods & cooked outputs (NEVER commit)
 assets/
 redist/
+Mods/
 *.rpf
 *.ttpf
 *.g6rg

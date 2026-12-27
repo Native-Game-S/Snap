@@ -21,8 +21,9 @@ use windows_core::{Interface, PCWSTR};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, LRESULT, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ClientToScreen, DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
+    EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -33,13 +34,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CURSOR_SHOWING, CURSORINFO, ClipCursor, CreateWindowExA, DefWindowProcA,
     DestroyWindow, GWL_STYLE, GetClientRect, GetClipCursor, GetCursorInfo, GetWindowLongPtrW,
     GetWindowRect, HMENU, HTCLIENT, HWND_NOTOPMOST, HWND_TOP, IDC_ARROW, LoadCursorW,
-    PostQuitMessage, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOOWNERZORDER,
+    PostMessageW, PostQuitMessage, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOOWNERZORDER,
     SWP_SHOWWINDOW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowCursor, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENTERSIZEMOVE,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOVE,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_MINIMIZEBOX,
-    WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENTERMENULOOP,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_MOUSEMOVE, WM_MOVE, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 use crate::{cmdlist, descriptors, device, mem_support, pipeline, retire, safety, tex_cooked, vmem};
@@ -134,6 +135,8 @@ pub fn flush_platform_input_on_exit(reason_code: u32) {
     crate::buffer::d1_audit::flush_summary();
     crate::mem_support::d2_audit::flush_summary();
     crate::cmdlist::log_t2_upscale_summary();
+    crate::fsr::log_summary();
+    crate::framegen::shutdown_and_log_summary("exit");
     type FnFlush = extern "system" fn(u32);
     static FN: OnceLock<Option<FnFlush>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
@@ -263,6 +266,20 @@ fn diag_present_pacer_cfg() -> PresentPacerCfg {
     static CFG: OnceLock<PresentPacerCfg> = OnceLock::new();
     *CFG.get_or_init(|| {
         let Ok(raw) = std::env::var("GTA6_DIAG_PRESENT_PACER") else {
+            if let Some(cap) = crate::pc_settings::fps_cap_override() {
+                if cap > 0 {
+                    let fps = (cap.clamp(30, 500)) as f64;
+                    safety::log_line(&format!(
+                        "[PcSettings] Native Present FPS limiter active: target_fps={fps:.1} period_ms={:.3}",
+                        1000.0 / fps
+                    ));
+                    return PresentPacerCfg {
+                        enabled: true,
+                        target_fps: Some(fps),
+                        only_3d: false,
+                    };
+                }
+            }
             return PresentPacerCfg {
                 enabled: false,
                 target_fps: None,
@@ -317,12 +334,32 @@ struct HighResPacer {
 }
 unsafe impl Send for HighResPacer {}
 
+static LIVE_FPS_CAP_OVERRIDE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Live-updates the WaitableTimer FPS limiter from PC Display Settings (`0` = uncapped, `30..=500` = capped).
+pub fn set_live_fps_cap(cap: u32) {
+    let clamped = if cap == 0 { 0 } else { cap.clamp(30, 500) };
+    LIVE_FPS_CAP_OVERRIDE.store(clamped, Ordering::Release);
+    safety::log_line(&format!(
+        "[PcSettings] Live Present FPS limiter updated: cap={clamped} (0=uncapped)"
+    ));
+}
+
 fn diag_present_pacer_wait(wf_cur: u64) -> f64 {
-    let cfg = diag_present_pacer_cfg();
-    let Some(target_fps) = cfg.target_fps else {
-        return 0.0;
+    let live_cap = LIVE_FPS_CAP_OVERRIDE.load(Ordering::Acquire);
+    let (target_fps, only_3d) = if live_cap != u32::MAX {
+        if live_cap == 0 {
+            return 0.0;
+        }
+        (live_cap as f64, false)
+    } else {
+        let cfg = diag_present_pacer_cfg();
+        let Some(tf) = cfg.target_fps else {
+            return 0.0;
+        };
+        (tf, cfg.only_3d)
     };
-    if cfg.only_3d && wf_cur == 0 {
+    if only_3d && wf_cur == 0 {
         return 0.0;
     }
     static PACER: OnceLock<Mutex<HighResPacer>> = OnceLock::new();
@@ -371,6 +408,48 @@ fn diag_present_pacer_wait(wf_cur: u64) -> f64 {
     }
     let q1 = qpc_now_raw();
     st.next_target_qpc = target + period_ticks;
+    ((q1.saturating_sub(q0)) as f64 * 1000.0) / freq
+}
+
+/// High-resolution half-frame pacing wait between interpolated frame `N-0.5` and real frame `N`.
+/// Returns actual elapsed wait time in milliseconds.
+fn pace_fg_half_frame(wait_ms: f64) -> f64 {
+    if !wait_ms.is_finite() || wait_ms <= 0.25 {
+        return 0.0;
+    }
+    static FG_TIMER: OnceLock<Mutex<usize>> = OnceLock::new();
+    let timer_guard = FG_TIMER
+        .get_or_init(|| {
+            let mut h = unsafe {
+                CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 0x3, 0x001F_0003)
+            };
+            if h.is_null() {
+                h = unsafe {
+                    CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 0x1, 0x001F_0003)
+                };
+            }
+            Mutex::new(h as usize)
+        })
+        .lock();
+    let timer_h = *timer_guard as *mut c_void;
+    let freq = qpc_freq_hz();
+    let q0 = qpc_now_raw();
+    let target_ticks = q0 as f64 + (wait_ms * freq / 1000.0);
+    let rem_us = wait_ms * 1000.0;
+    if rem_us > 500.0 && !timer_h.is_null() {
+        let sleep_100ns = -(((rem_us - 400.0) * 10.0) as i64);
+        if sleep_100ns < 0 {
+            unsafe {
+                if SetWaitableTimer(timer_h, &sleep_100ns, 0, std::ptr::null(), std::ptr::null(), 0) != 0 {
+                    let _ = WaitForSingleObject(timer_h, 50);
+                }
+            }
+        }
+    }
+    while (qpc_now_raw() as f64) < target_ticks {
+        std::hint::spin_loop();
+    }
+    let q1 = qpc_now_raw();
     ((q1.saturating_sub(q0)) as f64 * 1000.0) / freq
 }
 
@@ -580,7 +659,8 @@ pub fn dump_frame_times_tsv_now() {
     let settle_anc = teleport_settled_anc_sec();
     use std::io::Write;
     let tsv_path = build_dir().join("frame_times_3d.tsv");
-    if let Ok(mut f) = std::fs::File::create(&tsv_path) {
+    if let Ok(raw_f) = std::fs::File::create(&tsv_path) {
+        let mut f = std::io::BufWriter::with_capacity(256 * 1024, raw_f);
         let _ = writeln!(f, "frame\twf_idx\tt_anc_sec\tt_settle_sec\tframe_ms");
         for (idx, w) in pts.windows(2).enumerate() {
             let dt_ms = (w[1].1 - w[0].1) * 1000.0;
@@ -595,6 +675,7 @@ pub fn dump_frame_times_tsv_now() {
                 dt_ms
             );
         }
+        let _ = f.flush();
     }
 }
 
@@ -922,7 +1003,51 @@ pub fn desktop_physical_size() -> Option<(u32, u32)> {
     }
 }
 
+static LIVE_DISPLAY_WH: AtomicU64 = AtomicU64::new(0);
+static PENDING_DISPLAY_RES_WH: AtomicU64 = AtomicU64::new(0);
+static PENDING_DISPLAY_REQ: Mutex<Option<(u32, bool, u32, u32)>> = Mutex::new(None);
+
+#[derive(Clone, Debug)]
+pub struct DxgiOutputInfo {
+    pub index: u32,
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub modes: Vec<(u32, u32)>,
+}
+
+pub fn current_refresh_hz() -> u32 {
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+            && dm.dmDisplayFrequency >= 24
+            && dm.dmDisplayFrequency <= 1000
+        {
+            dm.dmDisplayFrequency
+        } else {
+            60
+        }
+    }
+}
+
+pub fn current_window_borderless() -> bool {
+    ENGINE_BORDERLESS.load(Ordering::Acquire)
+}
+
+pub fn set_live_display_size(w: u32, h: u32) {
+    let cw = (w.clamp(640, 7680)) & !1;
+    let ch = (h.clamp(360, 4320)) & !1;
+    LIVE_DISPLAY_WH.store(((cw as u64) << 32) | (ch as u64), Ordering::Release);
+}
+
 pub fn display_size() -> (u32, u32) {
+    let live = LIVE_DISPLAY_WH.load(Ordering::Acquire);
+    if live != 0 {
+        return ((live >> 32) as u32, (live & 0xFFFF_FFFF) as u32);
+    }
     static SZ: OnceLock<(u32, u32)> = OnceLock::new();
     *SZ.get_or_init(|| {
         if let Ok(v) = std::env::var("GTA6_DISPLAY_MODE") {
@@ -944,8 +1069,206 @@ pub fn display_size() -> (u32, u32) {
                 }
             }
         }
+        if let Some((w, h)) = crate::pc_settings::display_resolution_override() {
+            safety::log_line(&format!(
+                "[PcSettings] settings.json display resolution -> {w}x{h}"
+            ));
+            return (w, h);
+        }
         desktop_physical_size().unwrap_or((1920, 1080))
     })
+}
+
+/// Enumerates real Windows display outputs and hardware-supported modes via Win32 GDI
+/// (`EnumDisplayDevicesW` + `EnumDisplaySettingsW`), working identically on real GPUs and WARP.
+pub fn enumerate_dxgi_outputs_and_modes() -> Vec<DxgiOutputInfo> {
+    const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
+    let mut out = Vec::new();
+    let mut dev_idx = 0u32;
+    while dev_idx < 16 {
+        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), dev_idx, &mut dd, 0) } == 0 {
+            break;
+        }
+        dev_idx += 1;
+        if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
+            continue;
+        }
+        let mut cur_dm: DEVMODEW = unsafe { std::mem::zeroed() };
+        cur_dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(dd.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut cur_dm) } == 0 {
+            continue;
+        }
+        let (left, top) = unsafe {
+            (
+                cur_dm.Anonymous1.Anonymous2.dmPosition.x,
+                cur_dm.Anonymous1.Anonymous2.dmPosition.y,
+            )
+        };
+        let mon_w = cur_dm.dmPelsWidth & !1;
+        let mon_h = cur_dm.dmPelsHeight & !1;
+        let right = left + (mon_w as i32);
+        let bottom = top + (mon_h as i32);
+
+        let end = dd.DeviceName.iter().position(|&c| c == 0).unwrap_or(dd.DeviceName.len());
+        let raw = String::from_utf16_lossy(&dd.DeviceName[..end]);
+        let out_idx = out.len() as u32;
+        let name = format!(
+            "显示器 {} ({mon_w}x{mon_h}) {}",
+            out_idx + 1,
+            raw.trim_start_matches(r"\\.\")
+        );
+
+        let mut modes: Vec<(u32, u32)> = Vec::new();
+        let mut mode_idx = 0u32;
+        while mode_idx < 512 {
+            let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if unsafe { EnumDisplaySettingsW(dd.DeviceName.as_ptr(), mode_idx, &mut dm) } == 0 {
+                break;
+            }
+            mode_idx += 1;
+            let w = dm.dmPelsWidth & !1;
+            let h = dm.dmPelsHeight & !1;
+            if w >= 1280 && h >= 720 && w <= 7680 && h <= 4320 {
+                modes.push((w, h));
+            }
+        }
+        if mon_w >= 1280 && mon_h >= 720 {
+            modes.push((mon_w, mon_h));
+        }
+        for &(cw, ch) in &[(1280u32, 720u32), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            if mon_w == 0 || (cw <= mon_w && ch <= mon_h) {
+                modes.push((cw, ch));
+            }
+        }
+        let (cur_w, cur_h) = display_size();
+        if cur_w >= 640 && cur_h >= 360 {
+            modes.push((cur_w, cur_h));
+        }
+        modes.sort_unstable();
+        modes.dedup();
+        out.push(DxgiOutputInfo {
+            index: out_idx,
+            name,
+            left,
+            top,
+            right,
+            bottom,
+            modes,
+        });
+    }
+    if out.is_empty() {
+        let (dw, dh) = desktop_physical_size().unwrap_or_else(display_size);
+        let mut modes = vec![(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160), (dw, dh)];
+        let (cur_w, cur_h) = display_size();
+        modes.push((cur_w, cur_h));
+        modes.retain(|&(w, h)| w <= dw.max(cur_w) && h <= dh.max(cur_h));
+        modes.sort_unstable();
+        modes.dedup();
+        out.push(DxgiOutputInfo {
+            index: 0,
+            name: format!("主显示器 ({dw}x{dh})"),
+            left: 0,
+            top: 0,
+            right: dw as i32,
+            bottom: dh as i32,
+            modes,
+        });
+    }
+    out
+}
+
+/// Queues a live monitor/window-mode/resolution update to run safely on the Win32 window thread
+/// and resize the SwapChain buffers on the next Present frame.
+pub fn request_live_display_apply(output_index: u32, borderless: bool, width: u32, height: u32) {
+    let cw = (width.clamp(640, 7680)) & !1;
+    let ch = (height.clamp(360, 4320)) & !1;
+    set_live_display_size(cw, ch);
+    *PENDING_DISPLAY_REQ.lock() = Some((output_index, borderless, cw, ch));
+    PENDING_DISPLAY_RES_WH.store(((cw as u64) << 32) | (ch as u64), Ordering::Release);
+    PENDING_RESIZE_BUFFERS.store(true, Ordering::Release);
+    let raw_hwnd = ENGINE_HWND.load(Ordering::Acquire);
+    if raw_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                raw_hwnd as windows_sys::Win32::Foundation::HWND,
+                WM_APP_DISPLAY_APPLY,
+                0,
+                0,
+            );
+        }
+    }
+    safety::log_line(&format!(
+        "[PcSettings][Display] queued live display apply: output={output_index} borderless={borderless} res={cw}x{ch}"
+    ));
+}
+
+unsafe fn apply_pending_display_on_wnd_thread(hwnd: windows_sys::Win32::Foundation::HWND) {
+    let Some((output_index, borderless, req_w, req_h)) = PENDING_DISPLAY_REQ.lock().take() else {
+        return;
+    };
+    let outputs = enumerate_dxgi_outputs_and_modes();
+    let target_mon = outputs
+        .get(output_index as usize)
+        .or_else(|| outputs.first());
+    let (mx, my, mw, mh) = if let Some(m) = target_mon {
+        (m.left, m.top, (m.right - m.left).max(640), (m.bottom - m.top).max(360))
+    } else {
+        let (dw, dh) = desktop_physical_size().unwrap_or((req_w, req_h));
+        (0, 0, dw as i32, dh as i32)
+    };
+    ENGINE_BORDERLESS.store(borderless, Ordering::Release);
+    if borderless {
+        let style = (WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE) as isize;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                mx,
+                my,
+                mw,
+                mh,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+        }
+        safety::log_line(&format!(
+            "[PcSettings][Display] WndThread applied borderless on output={output_index} rect=({mx},{my} {mw}x{mh}) buf={req_w}x{req_h}"
+        ));
+    } else {
+        let style = (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize;
+        let cw = (req_w as i32).min(mw);
+        let ch = (req_h as i32).min(mh);
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: cw,
+            bottom: ch,
+        };
+        unsafe { AdjustWindowRect(&mut rc, WS_OVERLAPPEDWINDOW, 0) };
+        let ow = rc.right - rc.left;
+        let oh = rc.bottom - rc.top;
+        let wx = mx + ((mw - ow) / 2).max(0);
+        let wy = my + ((mh - oh) / 2).max(0);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                wx,
+                wy,
+                ow,
+                oh,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+        }
+        safety::log_line(&format!(
+            "[PcSettings][Display] WndThread applied windowed on output={output_index} client={cw}x{ch} outer={ow}x{oh} at ({wx},{wy})"
+        ));
+    }
+    PENDING_RESIZE_BUFFERS.store(true, Ordering::Release);
 }
 
 const RVA_ENG_OUT_W: usize = 0x08fd_c560;
@@ -1691,7 +2014,8 @@ fn enable_per_monitor_dpi_awareness() {
 
 fn compute_window_layout(width: u32, height: u32) -> (u32, u32, bool) {
     let preview_win = std::env::var("GTA6_WINDOW_PREVIEW").is_ok_and(|s| s == "1");
-    let force_windowed = std::env::var("GTA6_WINDOWED").is_ok_and(|s| s == "1");
+    let force_windowed = std::env::var("GTA6_WINDOWED").is_ok_and(|s| s == "1")
+        || crate::pc_settings::window_mode_override() == Some(crate::pc_settings::WindowMode::Windowed);
     let desk_opt = desktop_physical_size();
     if preview_win {
         (width.min(1280), height.min(720), false)
@@ -1873,16 +2197,81 @@ fn notify_platform_kbm_register_hwnd(hwnd: windows_sys::Win32::Foundation::HWND)
 /// Window message posted from `doomsday_platform::pc_kbm` whenever the engine's 3D vs UI mouse
 /// capture eligibility transitions (`wparam = 0|1`, `lparam = reason_code`).
 const WM_APP_KBM_CAPTURE_SYNC: u32 = WM_APP + 0x6B;
+const WM_APP_DISPLAY_APPLY: u32 = WM_APP + 0x6C;
 
 const CAP_REASON_3D_ACTIVE: u8 = 1;
 const CAP_REASON_NO_FOCUS: u8 = 2;
 const CAP_REASON_MINIMIZED: u8 = 3;
 const CAP_REASON_SIZE_MOVE: u8 = 4;
 const CAP_REASON_EXIT: u8 = 14;
+const CAP_REASON_MENU_LOOP: u8 = 16;
 
 static MOUSE_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WND_HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 static WND_IN_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
+static WND_IN_MENU_LOOP: AtomicBool = AtomicBool::new(false);
+
+/// Reason why the engine window is legitimately paused from producing new frames
+/// (Win32 modal menu loop, interactive drag/resize loop, or minimized state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPauseReason {
+    MenuLoop,
+    SizeMove,
+    Minimized,
+}
+
+impl WindowPauseReason {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MenuLoop => "menu_loop",
+            Self::SizeMove => "size_move",
+            Self::Minimized => "minimized",
+        }
+    }
+}
+
+/// Lock-free query for the watchdog thread: returns `Some(reason)` while the engine window
+/// is inside a Win32 modal menu loop (`WM_ENTERMENULOOP`), interactive drag/resize
+/// (`WM_ENTERSIZEMOVE`), or minimized (`SIZE_MINIMIZED`).
+#[inline]
+pub fn window_pause_reason() -> Option<WindowPauseReason> {
+    if WND_IN_MENU_LOOP.load(Ordering::Acquire) {
+        Some(WindowPauseReason::MenuLoop)
+    } else if WND_IN_SIZE_MOVE.load(Ordering::Acquire) {
+        Some(WindowPauseReason::SizeMove)
+    } else if ENGINE_MINIMIZED.load(Ordering::Acquire) {
+        Some(WindowPauseReason::Minimized)
+    } else {
+        None
+    }
+}
+
+/// Returns true for `WM_SYSKEYUP` virtual keys that would otherwise fall through to
+/// `DefWindowProcA` and synthesize `WM_SYSCOMMAND(SC_KEYMENU)`, entering a synchronous
+/// Win32 menu modal loop on `WS_SYSMENU` windows and stalling `sga::Present`.
+/// - `VK_MENU (0x12)`: standalone Alt release (Alt is bound to action `40 INPUT_CHARACTER_WHEEL`).
+///   `Alt+F4` (`WM_SYSKEYDOWN VK_F4`), `Alt+Enter` (`WM_SYSKEYDOWN VK_RETURN`), and `Alt+Tab`
+///   do not depend on `WM_SYSKEYUP(VK_MENU)`.
+/// - `VK_F10 (0x79)` and the active OSD hotkey VK are always swallowed.
+#[inline]
+pub(crate) fn should_swallow_syskeyup(wparam: usize, osd_hotkey_vk: u32) -> bool {
+    const VK_MENU: usize = 0x12;
+    const VK_F10: usize = 0x79;
+    wparam == VK_MENU || wparam == VK_F10 || wparam == osd_hotkey_vk as usize
+}
+
+/// Returns true for `WM_SYSCOMMAND` requests that activate the Win32 menu bar / system menu
+/// modal loop (`SC_KEYMENU = 0xF100`, `SC_MOUSEMENU = 0xF090`), masking the low 4 system-internal
+/// bits (`wparam & 0xFFF0`) per Win32 specification.
+/// Preserves `SC_CLOSE` (`Alt+F4` / titlebar X), `SC_MINIMIZE`, `SC_MAXIMIZE`, `SC_RESTORE`,
+/// `SC_MOVE`, `SC_SIZE`, etc.
+#[inline]
+pub(crate) fn should_swallow_syscommand(wparam: usize) -> bool {
+    const SC_MOUSEMENU: usize = 0xF090;
+    const SC_KEYMENU: usize = 0xF100;
+    matches!(wparam & 0xFFF0, SC_KEYMENU | SC_MOUSEMENU)
+}
 static CURSOR_HIDE_DEPTH: AtomicI32 = AtomicI32::new(0);
 static LAST_LOGGED_CAPTURE: AtomicU8 = AtomicU8::new(0xFF);
 static KBM_CAP_DIAG_FLAG: AtomicU8 = AtomicU8::new(0);
@@ -1919,6 +2308,7 @@ fn capture_reason_name(code: u8) -> &'static str {
         13 => "cam_idle",
         14 => "exit",
         15 => "cutscene",
+        16 => "menu_loop",
         _ => "unknown",
     }
 }
@@ -2171,18 +2561,25 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
                 CURSOR_NULL_APPLIED.store(false, Ordering::Relaxed);
             }
         }
+        WM_APP_DISPLAY_APPLY => {
+            unsafe { apply_pending_display_on_wnd_thread(hwnd) };
+            return 0;
+        }
         WM_APP_KBM_CAPTURE_SYNC => {
             let want = wparam != 0;
             let mut reason = (lparam as usize & 0xFF) as u8;
             let has_focus = WND_HAS_FOCUS.load(Ordering::Acquire);
             let minimized = ENGINE_MINIMIZED.load(Ordering::Acquire);
             let size_move = WND_IN_SIZE_MOVE.load(Ordering::Acquire);
-            let effective_want = want && has_focus && !minimized && !size_move;
+            let menu_loop = WND_IN_MENU_LOOP.load(Ordering::Acquire);
+            let effective_want = want && has_focus && !minimized && !size_move && !menu_loop;
             if want && !effective_want {
                 reason = if !has_focus {
                     CAP_REASON_NO_FOCUS
                 } else if minimized {
                     CAP_REASON_MINIMIZED
+                } else if menu_loop {
+                    CAP_REASON_MENU_LOOP
                 } else {
                     CAP_REASON_SIZE_MOVE
                 };
@@ -2191,12 +2588,14 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
             return 0;
         }
         WM_CLOSE => {
+            safety::mark_clean_exit();
             unsafe { apply_mouse_capture_on_wnd_thread(hwnd, false, CAP_REASON_EXIT, false) };
             safety::log_line("NativeSingleWindow: WM_CLOSE received — destroying window");
             unsafe { DestroyWindow(hwnd) };
             return 0;
         }
         WM_DESTROY => {
+            safety::mark_clean_exit();
             unsafe { apply_mouse_capture_on_wnd_thread(hwnd, false, CAP_REASON_EXIT, false) };
             safety::log_line("Window closed by user — exiting cleanly");
             dump_frame_times_tsv_now();
@@ -2231,11 +2630,18 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
                 let _ = crate::user_mark::request_mark();
                 return 0;
             }
+            let _ = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam);
+            return 0;
         }
         WM_KEYUP => {
             if wparam == crate::osd::hotkey_vk() as usize {
                 return 0;
             }
+            if crate::user_mark::enabled() && wparam == crate::user_mark::hotkey_vk() as usize {
+                return 0;
+            }
+            let _ = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam);
+            return 0;
         }
         WM_SYSKEYDOWN => {
             if wparam == crate::osd::hotkey_vk() as usize {
@@ -2246,6 +2652,7 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
             }
             // Alt+Enter (VK_RETURN = 0x0D, bit 29 = Alt down, bit 30 = previous key state 0)
             const VK_RETURN: usize = 0x0D;
+            const VK_F4: usize = 0x73;
             if wparam == VK_RETURN && (lparam & (1 << 29)) != 0 && (lparam & (1 << 30)) == 0 {
                 unsafe { toggle_borderless_fullscreen(hwnd) };
                 if MOUSE_CAPTURE_ACTIVE.load(Ordering::Acquire) {
@@ -2255,12 +2662,51 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
                 }
                 return 0;
             }
+            // Preserve standard Win32 Alt+F4 window close via DefWindowProcA.
+            if wparam == VK_F4 && (lparam & (1 << 29)) != 0 {
+                return unsafe { DefWindowProcA(hwnd, msg, wparam, lparam) };
+            }
+            let _ = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam);
+            return 0;
         }
         WM_SYSKEYUP => {
-            // Swallow F10 / OSD hotkey key-up so DefWindowProcA never enters Win32 menu loop.
             if wparam == crate::osd::hotkey_vk() as usize {
                 return 0;
             }
+            const VK_F4: usize = 0x73;
+            if wparam == VK_F4 && (lparam & (1 << 29)) != 0 {
+                return unsafe { DefWindowProcA(hwnd, msg, wparam, lparam) };
+            }
+            // Deliver WM_SYSKEYUP (including Alt/VK_MENU release) to pc_kbm first so held state clears
+            // cleanly when Mods overlays or WM_KEY* input is active, then swallow VK_MENU/VK_F10
+            // (and never fall through to DefWindowProcA -> SC_KEYMENU modal loop, BUG #21).
+            let _ = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam);
+            if should_swallow_syskeyup(wparam, crate::osd::hotkey_vk()) {
+                return 0;
+            }
+            return 0;
+        }
+        WM_SYSCOMMAND => {
+            // Swallow SC_KEYMENU / SC_MOUSEMENU to prevent Win32 system-menu modal loops;
+            // keep SC_CLOSE (Alt+F4 / X), SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE, SC_MOVE, SC_SIZE.
+            if should_swallow_syscommand(wparam) {
+                return 0;
+            }
+        }
+        WM_ENTERMENULOOP => {
+            WND_IN_MENU_LOOP.store(true, Ordering::Release);
+            safety::on_window_pause_enter("menu_loop");
+            unsafe { apply_mouse_capture_on_wnd_thread(hwnd, false, CAP_REASON_MENU_LOOP, false) };
+            safety::log_line(&format!(
+                "NativeSingleWindow: WM_ENTERMENULOOP (popup={wparam}) — loading watchdog paused"
+            ));
+        }
+        WM_EXITMENULOOP => {
+            WND_IN_MENU_LOOP.store(false, Ordering::Release);
+            safety::on_window_pause_exit("menu_loop");
+            safety::log_line(&format!(
+                "NativeSingleWindow: WM_EXITMENULOOP (popup={wparam}) — loading watchdog resumed"
+            ));
         }
         WM_MOUSEMOVE => {
             let _ = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam);
@@ -2274,15 +2720,18 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
         }
         WM_ENTERSIZEMOVE => {
             WND_IN_SIZE_MOVE.store(true, Ordering::Release);
+            safety::on_window_pause_enter("size_move");
             unsafe { apply_mouse_capture_on_wnd_thread(hwnd, false, CAP_REASON_SIZE_MOVE, false) };
             let _ = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam);
         }
         WM_EXITSIZEMOVE => {
             WND_IN_SIZE_MOVE.store(false, Ordering::Release);
+            safety::on_window_pause_exit("size_move");
             let want = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam) != 0;
             if want
                 && WND_HAS_FOCUS.load(Ordering::Acquire)
                 && !ENGINE_MINIMIZED.load(Ordering::Acquire)
+                && !WND_IN_MENU_LOOP.load(Ordering::Acquire)
             {
                 unsafe {
                     apply_mouse_capture_on_wnd_thread(hwnd, true, CAP_REASON_3D_ACTIVE, true)
@@ -2291,13 +2740,17 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
         }
         WM_SIZE => {
             if wparam == SIZE_MINIMIZED as usize {
-                ENGINE_MINIMIZED.store(true, Ordering::Release);
+                if !ENGINE_MINIMIZED.swap(true, Ordering::AcqRel) {
+                    safety::on_window_pause_enter("minimized");
+                }
                 unsafe {
                     apply_mouse_capture_on_wnd_thread(hwnd, false, CAP_REASON_MINIMIZED, false)
                 };
                 let _ = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam);
             } else {
-                ENGINE_MINIMIZED.store(false, Ordering::Release);
+                if ENGINE_MINIMIZED.swap(false, Ordering::AcqRel) {
+                    safety::on_window_pause_exit("minimized");
+                }
                 let cw = (lparam & 0xFFFF) as u32;
                 let ch = ((lparam >> 16) & 0xFFFF) as u32;
                 if cw >= 64 && ch >= 64 {
@@ -2306,12 +2759,15 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
                 let want = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam) != 0;
                 let has_focus = WND_HAS_FOCUS.load(Ordering::Acquire);
                 let in_sm = WND_IN_SIZE_MOVE.load(Ordering::Acquire);
-                let can_cap = want && has_focus && !in_sm;
+                let in_menu = WND_IN_MENU_LOOP.load(Ordering::Acquire);
+                let can_cap = want && has_focus && !in_sm && !in_menu;
                 if can_cap || MOUSE_CAPTURE_ACTIVE.load(Ordering::Acquire) {
                     let reason = if can_cap {
                         CAP_REASON_3D_ACTIVE
                     } else if !has_focus {
                         CAP_REASON_NO_FOCUS
+                    } else if in_menu {
+                        CAP_REASON_MENU_LOOP
                     } else if in_sm {
                         CAP_REASON_SIZE_MOVE
                     } else {
@@ -2335,6 +2791,7 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
             if want
                 && !ENGINE_MINIMIZED.load(Ordering::Acquire)
                 && !WND_IN_SIZE_MOVE.load(Ordering::Acquire)
+                && !WND_IN_MENU_LOOP.load(Ordering::Acquire)
             {
                 unsafe {
                     apply_mouse_capture_on_wnd_thread(hwnd, true, CAP_REASON_3D_ACTIVE, true)
@@ -2355,6 +2812,7 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
                 if want
                     && !ENGINE_MINIMIZED.load(Ordering::Acquire)
                     && !WND_IN_SIZE_MOVE.load(Ordering::Acquire)
+                    && !WND_IN_MENU_LOOP.load(Ordering::Acquire)
                 {
                     unsafe {
                         apply_mouse_capture_on_wnd_thread(hwnd, true, CAP_REASON_3D_ACTIVE, true)
@@ -2375,6 +2833,7 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
                 if want
                     && !ENGINE_MINIMIZED.load(Ordering::Acquire)
                     && !WND_IN_SIZE_MOVE.load(Ordering::Acquire)
+                    && !WND_IN_MENU_LOOP.load(Ordering::Acquire)
                 {
                     unsafe {
                         apply_mouse_capture_on_wnd_thread(hwnd, true, CAP_REASON_3D_ACTIVE, true)
@@ -2400,6 +2859,7 @@ fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
             return;
         }
     }
+    crate::framegen::on_resize_or_mode_change("resize_buffers");
     sc.ui_comp = None;
     sc.backbuffers.clear();
     let sc_flags = swap_chain_flags(sc.allow_tearing, sc.use_waitable);
@@ -3022,6 +3482,16 @@ fn parse_settle_cap_targets() -> Vec<f64> {
 }
 
 #[cold]
+fn parse_proc_cap_targets() -> Vec<f64> {
+    std::env::var("GTA6_PROC_CAP_SEC")
+        .map(|s| parse_cap_targets_raw(&s))
+        .unwrap_or_default()
+}
+
+static PROC_CAP_TARGETS: OnceLock<Mutex<(usize, Vec<f64>)>> = OnceLock::new();
+static PROC_CAP_T0: OnceLock<Instant> = OnceLock::new();
+
+#[cold]
 fn init_outdoor_cap_pipe(g: &device::NativeGpu, total_bytes: u64) -> Option<OutdoorCapPipe> {
     let mk_alloc = || unsafe {
         g.device
@@ -3187,15 +3657,27 @@ fn try_prepare_outdoor_cap(
     backbuf: &ID3D12Resource,
     frame: u64,
 ) -> Option<PreparedOutdoorCap> {
-    let t_anc = secs_since_world_anchor()?;
+    let t_proc = PROC_CAP_T0.get_or_init(Instant::now).elapsed().as_secs_f64();
+    let t_anc_opt = secs_since_world_anchor();
+    let t_anc = t_anc_opt.unwrap_or(t_proc);
     let mut due = false;
     {
+        let p_mtx = PROC_CAP_TARGETS.get_or_init(|| Mutex::new((0, parse_proc_cap_targets())));
+        let mut pg = p_mtx.lock();
+        if pg.0 < pg.1.len() && t_proc >= pg.1[pg.0] {
+            due = true;
+            while pg.0 < pg.1.len() && t_proc >= pg.1[pg.0] {
+                pg.0 += 1;
+            }
+        }
+    }
+    if let Some(t_a) = t_anc_opt {
         let tgt_mtx =
             OUTDOOR_CAP_TARGETS.get_or_init(|| Mutex::new((0, parse_outdoor_cap_targets())));
         let mut tg = tgt_mtx.lock();
-        if tg.0 < tg.1.len() && t_anc >= tg.1[tg.0] {
+        if tg.0 < tg.1.len() && t_a >= tg.1[tg.0] {
             due = true;
-            while tg.0 < tg.1.len() && t_anc >= tg.1[tg.0] {
+            while tg.0 < tg.1.len() && t_a >= tg.1[tg.0] {
                 tg.0 += 1;
             }
         }
@@ -4487,7 +4969,17 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             return;
         }
         let minimized = ENGINE_MINIMIZED.load(Ordering::Acquire);
-        let force_resize = !minimized && PENDING_RESIZE_BUFFERS.swap(false, Ordering::AcqRel);
+        let req_res = PENDING_DISPLAY_RES_WH.swap(0, Ordering::AcqRel);
+        if req_res != 0 {
+            let nw = (req_res >> 32) as u32;
+            let nh = (req_res & 0xFFFF_FFFF) as u32;
+            if nw >= 640 && nh >= 360 {
+                sc.width = nw;
+                sc.height = nh;
+            }
+        }
+        let force_resize =
+            !minimized && (req_res != 0 || PENDING_RESIZE_BUFFERS.swap(false, Ordering::AcqRel));
         let latest_wh = LATEST_CLIENT_WH.load(Ordering::Acquire);
         if should_resize_swap_chain(force_resize, latest_wh, sc.last_client_wh, minimized) {
             resize_swap_chain_buffers(g, sc);
@@ -4513,28 +5005,270 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                 st_waitable_us = t0.elapsed().as_micros() as u64;
             }
         }
-        let idx = (unsafe { sc.swap_chain.GetCurrentBackBufferIndex() } as usize) % 3;
+        let mut idx = (unsafe { sc.swap_chain.GetCurrentBackBufferIndex() } as usize) % 3;
         let mut st_bb_wait_us = 0u64;
         let mut st_blit_us = 0u64;
         let mut st_dxgi_us = 0u64;
         let mut pres_cl_to_exec: Option<ID3D12CommandList> = None;
         let mut pres_ts_q0: Option<u32> = None;
+        let mut fg_cap_pair_wf: Option<u64> = None;
         if let Some(src_res) = src {
-            let need_fv = sc.present_fences[idx];
-            if need_fv > 0 {
-                let _st = crate::sync_ring::ScopedThreadState::enter(
-                    crate::sync_ring::THR_SUB_PRESENT_BB_FENCE,
-                    g.main_fence.as_raw(),
-                    need_fv,
-                    frame,
-                );
-                let t_bb = st_on.then(Instant::now);
-                device::wait_queue_fence_inner(0, need_fv, false);
-                if let Some(t0) = t_bb {
-                    st_bb_wait_us = t0.elapsed().as_micros() as u64;
+            if sc.width >= 3840 && sc.height >= 2160 && wf_cur >= 1 {
+                if let Some(ui_res) = ui {
+                    static LOG_4K_UI: AtomicBool = AtomicBool::new(false);
+                    if !LOG_4K_UI.swap(true, Ordering::AcqRel) {
+                        let ud = unsafe { ui_res.GetDesc() };
+                        safety::log_line(&format!(
+                            "[NativePresent] 4K_UI_SPLIT_VERIFIED: disp={}x{} ui_present=true ui_dims={}x{} fmt={} ui_comp={}",
+                            sc.width,
+                            sc.height,
+                            ud.Width,
+                            ud.Height,
+                            ud.Format.0,
+                            u8::from(sc.ui_comp.is_some()),
+                        ));
+                    }
                 }
-                if safety::is_submission_frozen() {
-                    return;
+            }
+            let mut plist_already_open = false;
+            // Phase 4 Explicit Frame Generation (`NO_SWAPCHAIN_CONTEXT_NOTIFY`):
+            // Zero proxy swapchain, fixed max_inflight=1, strictly isolated from watchdog & §4 metrics.
+            if crate::framegen::requested_mode() == crate::framegen::FrameGenMode::Fsr3Fg && wf_cur >= 2 {
+                // Strictly enforce max_inflight = 1 before starting FG interpolation.
+                let inflight_max = sc.present_fences.iter().copied().max().unwrap_or(0);
+                if inflight_max > 0 {
+                    device::wait_queue_fence_inner(0, inflight_max, false);
+                    if safety::is_submission_frozen() {
+                        return;
+                    }
+                }
+                let palloc_fg = &sc.present_allocs[idx];
+                let plist_fg = &sc.present_list;
+                unsafe {
+                    let _ = palloc_fg.Reset();
+                    let _ = plist_fg.Reset(palloc_fg, None);
+                }
+                let fg_res = crate::framegen::record_fg_dispatch_on_present_list(
+                    plist_fg,
+                    src_res,
+                    ui.is_some(),
+                    sc.width,
+                    sc.height,
+                    wf_cur,
+                );
+                if let Some(ref interp_tex) = fg_res.interp_tex {
+                    let dst_fg = &sc.backbuffers[idx];
+                    unsafe {
+                        push_transition_barrier(
+                            plist_fg,
+                            dst_fg,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            0,
+                            8,
+                        );
+                        crate::framegen::push_legacy_transition_barrier(
+                            plist_fg,
+                            interp_tex,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        );
+                        plist_fg.CopyResource(dst_fg, interp_tex);
+                        crate::framegen::push_legacy_transition_barrier(
+                            plist_fg,
+                            interp_tex,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        );
+                        if let (Some(ui_res), Some(uc)) = (ui, sc.ui_comp.as_ref()) {
+                            push_transition_barrier(
+                                plist_fg,
+                                dst_fg,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                8,
+                                2,
+                            );
+                            push_transition_barrier(
+                                plist_fg,
+                                ui_res,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                0,
+                                6,
+                            );
+                            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2D: D3D12_TEX2D_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: 1,
+                                        ..Default::default()
+                                    },
+                                },
+                            };
+                            g.device
+                                .CreateShaderResourceView(ui_res, Some(&srv_desc), uc.srv_cpu[idx]);
+                            plist_fg.SetDescriptorHeaps(&[Some(uc.srv_heap.clone())]);
+                            plist_fg.SetGraphicsRootSignature(&uc.root_sig);
+                            plist_fg.SetPipelineState(&uc.pso);
+                            plist_fg.SetGraphicsRootDescriptorTable(0, uc.srv_gpu[idx]);
+                            plist_fg.OMSetRenderTargets(1, Some(&uc.rtv_cpu[idx]), false, None);
+                            let vp = D3D12_VIEWPORT {
+                                TopLeftX: 0.0,
+                                TopLeftY: 0.0,
+                                Width: sc.width as f32,
+                                Height: sc.height as f32,
+                                MinDepth: 0.0,
+                                MaxDepth: 1.0,
+                            };
+                            let sc_rect = windows::Win32::Foundation::RECT {
+                                left: 0,
+                                top: 0,
+                                right: sc.width as i32,
+                                bottom: sc.height as i32,
+                            };
+                            plist_fg.RSSetViewports(std::slice::from_ref(&vp));
+                            plist_fg.RSSetScissorRects(std::slice::from_ref(&sc_rect));
+                            plist_fg.IASetPrimitiveTopology(
+                                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+                            );
+                            plist_fg.DrawInstanced(3, 1, 0, 0);
+                            push_transition_barrier(
+                                plist_fg,
+                                ui_res,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                6,
+                                0,
+                            );
+                            if crate::osd::is_visible() {
+                                crate::osd::record_draw(
+                                    g,
+                                    plist_fg,
+                                    &sc.backbuffers,
+                                    idx,
+                                    sc.width,
+                                    sc.height,
+                                );
+                            }
+                            push_transition_barrier(
+                                plist_fg,
+                                dst_fg,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_PRESENT,
+                                2,
+                                0,
+                            );
+                        } else if crate::osd::is_visible() {
+                            push_transition_barrier(
+                                plist_fg,
+                                dst_fg,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                8,
+                                2,
+                            );
+                            crate::osd::record_draw(
+                                g,
+                                plist_fg,
+                                &sc.backbuffers,
+                                idx,
+                                sc.width,
+                                sc.height,
+                            );
+                            push_transition_barrier(
+                                plist_fg,
+                                dst_fg,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_PRESENT,
+                                2,
+                                0,
+                            );
+                        } else {
+                            push_transition_barrier(
+                                plist_fg,
+                                dst_fg,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_PRESENT,
+                                8,
+                                0,
+                            );
+                        }
+                        let _ = plist_fg.Close();
+                    }
+                    let fv_fg = if let Ok(cl_fg) = plist_fg.cast::<ID3D12CommandList>() {
+                        let _dq = g.direct_queue_lock.lock();
+                        unsafe { g.direct_queue.ExecuteCommandLists(&[Some(cl_fg)]) };
+                        safety::on_queue_execute(g.direct_queue_slot)
+                    } else {
+                        0
+                    };
+                    if fv_fg != 0 {
+                        device::note_queue_submit_fv(0, fv_fg);
+                        sc.present_fences[idx] = fv_fg;
+                    }
+                    // Optional default-OFF diagnostic: capture interpolated frame N-0.5 backbuffer
+                    // right before Present so it can be diffed pixel-by-pixel against real frame N.
+                    if crate::framegen::diag_capture_interp_enabled()
+                        && (wf_cur == 120 || wf_cur == 300 || wf_cur == 600)
+                    {
+                        probe_present_pixels(g, &sc.backbuffers[idx], frame, true, 90 + (wf_cur / 120) as usize);
+                        fg_cap_pair_wf = Some(wf_cur);
+                    }
+                    // Present interpolated frame N-0.5 (NEVER touches watchdog or §4 frame_times_3d.tsv!).
+                    let vsync_iv = crate::pc_settings::vsync_interval();
+                    let pres_flags = if vsync_iv == 0 && sc.allow_tearing {
+                        DXGI_PRESENT_ALLOW_TEARING
+                    } else {
+                        DXGI_PRESENT(0)
+                    };
+                    let t_fg_pres = Instant::now();
+                    let hr_fg = unsafe { sc.swap_chain.Present(vsync_iv, pres_flags) };
+                    if hr_fg.is_err() {
+                        device::check_device_removed(hr_fg.0, "swap_chain_present_fg_interp");
+                    }
+                    let fg_qpc = qpc_now_raw();
+                    crate::framegen::note_display_present(fg_qpc, qpc_freq_hz(), false, 0.0);
+
+                    // Half-frame pacing before real frame N!
+                    let pres_elapsed_ms = t_fg_pres.elapsed().as_secs_f64() * 1000.0;
+                    let target_wait = crate::framegen::compute_half_frame_wait_ms(
+                        fg_res.ema_native_ms,
+                        pres_elapsed_ms,
+                        vsync_iv,
+                    );
+                    if target_wait > 0.25 {
+                        let actual_wait = pace_fg_half_frame(target_wait);
+                        crate::framegen::note_pacing_error_ms((actual_wait - target_wait).abs());
+                    }
+                    // Advance to next swapchain backbuffer for real frame N.
+                    idx = (unsafe { sc.swap_chain.GetCurrentBackBufferIndex() } as usize) % 3;
+                } else {
+                    // Reset / history-prime frame: `plist_fg` is open and already recorded
+                    // `ffxDispatch(reset=1)` leaving `src` in COMMON; continue real frame N on it.
+                    plist_already_open = true;
+                }
+            }
+            if !plist_already_open {
+                let need_fv = sc.present_fences[idx];
+                if need_fv > 0 {
+                    let _st = crate::sync_ring::ScopedThreadState::enter(
+                        crate::sync_ring::THR_SUB_PRESENT_BB_FENCE,
+                        g.main_fence.as_raw(),
+                        need_fv,
+                        frame,
+                    );
+                    let t_bb = st_on.then(Instant::now);
+                    device::wait_queue_fence_inner(0, need_fv, false);
+                    if let Some(t0) = t_bb {
+                        st_bb_wait_us = t0.elapsed().as_micros() as u64;
+                    }
+                    if safety::is_submission_frozen() {
+                        return;
+                    }
                 }
             }
             let dst = &sc.backbuffers[idx];
@@ -4545,8 +5279,10 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             let src_lay = 0i32;
             let need_src_tr = true;
             unsafe {
-                let _ = palloc.Reset();
-                let _ = plist.Reset(palloc, None);
+                if !plist_already_open {
+                    let _ = palloc.Reset();
+                    let _ = plist.Reset(palloc, None);
+                }
                 let ts_span = crate::profile::gpu_ts_begin(
                     plist,
                     0,
@@ -4849,7 +5585,10 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             } else {
                 mesh_cnt_top > 0 && frame % 30 == 0 && frame <= 3600
             };
-            if force_cap
+            if let Some(wf_p) = fg_cap_pair_wf {
+                pre_present_probe = Some((true, 80 + (wf_p / 120) as usize));
+            }
+            if pre_present_probe.is_none() && (force_cap
                 || (probe_env_on
                     && !crate::profile::enabled()
                     && anchor_exit_sec().is_none()
@@ -4860,7 +5599,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                         || frame == 610
                         || frame == 670
                         || (frame >= 790 && frame % 120 == 70)
-                        || world_probe))
+                        || world_probe)))
             {
                 pre_present_probe = Some((force_cap, cap_view_idx));
             }
@@ -4900,6 +5639,8 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                 let on = std::env::var("GTA6_OUTDOOR_CAP_SEC")
                     .is_ok_and(|s| !s.trim().is_empty() && s.trim() != "0")
                     || std::env::var("GTA6_CAP_AFTER_SETTLE_SEC")
+                        .is_ok_and(|s| !s.trim().is_empty() && s.trim() != "0")
+                    || std::env::var("GTA6_PROC_CAP_SEC")
                         .is_ok_and(|s| !s.trim().is_empty() && s.trim() != "0");
                 OUTDOOR_CAP_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
                 if on && src.is_some() {
@@ -5000,12 +5741,13 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                 fv,
                 frame,
             );
-            let pres_flags = if sc.allow_tearing {
+            let vsync_iv = crate::pc_settings::vsync_interval();
+            let pres_flags = if vsync_iv == 0 && sc.allow_tearing {
                 DXGI_PRESENT_ALLOW_TEARING
             } else {
                 DXGI_PRESENT(0)
             };
-            unsafe { sc.swap_chain.Present(0, pres_flags) }
+            unsafe { sc.swap_chain.Present(vsync_iv, pres_flags) }
         };
         crate::sync_ring::record(
             g.direct_queue_slot as usize,
@@ -5048,6 +5790,16 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         safety::on_present_complete(frame);
     }
     drop(sc_guard);
+    {
+        let eb = crate::big0::exe_base();
+        crate::pc_settings::tick_live_runtime(eb);
+        if wf_cur > 0 {
+            crate::pc_settings::maybe_apply_native_dof(eb);
+            if let Some(anc_s) = secs_since_world_anchor() {
+                crate::pc_settings::diag_tick_live_switch(eb, wf_cur, anc_s);
+            }
+        }
+    }
     PERF_PRESENT_US.fetch_add(t_pres.elapsed().as_micros() as u64, Ordering::Relaxed);
 
     let t_post = crate::stutter::io_tex_enabled().then(Instant::now);
@@ -5080,6 +5832,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
     } else {
         0.0
     };
+    crate::framegen::note_display_present(now_qpc, qpc_freq_hz(), true, exact_1f_ms);
     if crate::osd::is_visible() {
         crate::osd::on_frame_presented(now_qpc, qpc_freq_hz(), exact_1f_ms);
     }
@@ -5088,6 +5841,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
     let draws_per_frame = cs_now.draws.saturating_sub(prev_draws_1f);
     let mesh_per_frame = mesh_now.saturating_sub(prev_mesh_1f);
     notify_platform_streaming_3d_active(wf_cur, draws_per_frame);
+    notify_platform_mods_lifecycle(frame, wf_cur, draws_per_frame, exact_1f_ms / 1000.0);
     let t_anc = secs_since_world_anchor().unwrap_or(-1.0);
     diag_record_timing_frame(frame, wf_cur, t_anc, now_qpc, prev_qpc, pacer_wait_ms);
     let mark_sub_cnts = crate::stutter::on_frame_complete(frame, wf_cur, t_anc, exact_1f_ms);
@@ -5255,6 +6009,60 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
     );
 }
 
+/// Edge-triggered and per-frame notifications to `doomsday_platform.dll` native Mod Loader.
+/// Zero graphics/bridge logic: simply notifies `post_init` (after first Present), `on_world_ready`
+/// (first active 3D frame), and per-frame tick (single relaxed atomic early return when 0 mods active).
+fn notify_platform_mods_lifecycle(frame: u64, wf_cur: u64, draws_per_frame: u64, delta_sec: f64) {
+    static POST_INIT_SENT: AtomicBool = AtomicBool::new(false);
+    static WORLD_READY_SENT: AtomicBool = AtomicBool::new(false);
+
+    if frame >= 1 && !POST_INIT_SENT.swap(true, Ordering::AcqRel) {
+        type FnVoid = extern "C" fn();
+        static FN_POST: OnceLock<Option<FnVoid>> = OnceLock::new();
+        let f_opt = *FN_POST.get_or_init(|| unsafe {
+            let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            GetProcAddress(h, b"gta6_pc_mods_on_post_init\0".as_ptr())
+                .map(|p| std::mem::transmute::<_, FnVoid>(p))
+        });
+        if let Some(f) = f_opt {
+            f();
+        }
+    }
+
+    if wf_cur > 0 && draws_per_frame >= 100 && !WORLD_READY_SENT.swap(true, Ordering::AcqRel) {
+        type FnVoid = extern "C" fn();
+        static FN_WORLD: OnceLock<Option<FnVoid>> = OnceLock::new();
+        let f_opt = *FN_WORLD.get_or_init(|| unsafe {
+            let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            GetProcAddress(h, b"gta6_pc_mods_on_world_ready\0".as_ptr())
+                .map(|p| std::mem::transmute::<_, FnVoid>(p))
+        });
+        if let Some(f) = f_opt {
+            f();
+        }
+    }
+
+    type FnTick = extern "C" fn(f64);
+    static FN_TICK: OnceLock<Option<FnTick>> = OnceLock::new();
+    let f_opt = *FN_TICK.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"gta6_pc_mods_on_frame_tick\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnTick>(p))
+    });
+    if let Some(f) = f_opt {
+        f(delta_sec);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5287,5 +6095,37 @@ mod tests {
         // Minimized suppresses both
         assert!(!should_resize_swap_chain(true, wh_1080, wh_1440, true));
         assert!(!should_resize_swap_chain(false, wh_1080, wh_1440, true));
+    }
+
+    #[test]
+    fn wnd_proc_swallows_menu_loop_triggers_and_preserves_system_shortcuts() {
+        const VK_MENU: usize = 0x12;
+        const VK_F4: usize = 0x73;
+        const VK_F10: usize = 0x79;
+        const VK_F11: usize = 0x7A;
+        const VK_RETURN: usize = 0x0D;
+        const VK_TAB: usize = 0x09;
+
+        // WM_SYSKEYUP: swallow Alt (VK_MENU), F10, and active OSD hotkey; preserve F4/Enter/Tab.
+        assert!(should_swallow_syskeyup(VK_MENU, VK_F10 as u32));
+        assert!(should_swallow_syskeyup(VK_F10, VK_F10 as u32));
+        assert!(should_swallow_syskeyup(VK_F10, VK_F11 as u32));
+        assert!(should_swallow_syskeyup(VK_F11, VK_F11 as u32));
+        assert!(!should_swallow_syskeyup(VK_F4, VK_F10 as u32));
+        assert!(!should_swallow_syskeyup(VK_RETURN, VK_F10 as u32));
+        assert!(!should_swallow_syskeyup(VK_TAB, VK_F10 as u32));
+
+        // WM_SYSCOMMAND: swallow SC_KEYMENU/SC_MOUSEMENU (including low 4 system-internal bits);
+        // preserve SC_CLOSE (Alt+F4 / X), SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE, SC_MOVE, SC_SIZE.
+        assert!(should_swallow_syscommand(0xF100)); // SC_KEYMENU
+        assert!(should_swallow_syscommand(0xF103)); // SC_KEYMENU with low-nibble internal bits
+        assert!(should_swallow_syscommand(0xF090)); // SC_MOUSEMENU
+        assert!(should_swallow_syscommand(0xF092)); // SC_MOUSEMENU with low-nibble internal bits
+        assert!(!should_swallow_syscommand(0xF060)); // SC_CLOSE
+        assert!(!should_swallow_syscommand(0xF020)); // SC_MINIMIZE
+        assert!(!should_swallow_syscommand(0xF030)); // SC_MAXIMIZE
+        assert!(!should_swallow_syscommand(0xF120)); // SC_RESTORE
+        assert!(!should_swallow_syscommand(0xF010)); // SC_MOVE
+        assert!(!should_swallow_syscommand(0xF000)); // SC_SIZE
     }
 }

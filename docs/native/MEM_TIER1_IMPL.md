@@ -1,6 +1,6 @@
 # GTA VI Windows 原生移植：Tier 1（零画质损失）内存 / 显存优化实施与验证报告
 
-> **分支 / 工作树**：`audit/ram-vram-8g-16g`（独立 linked worktree `<repo>-mem-audit`，主仓 `<repo>` 全程零修改）
+> **分支 / 工作树**：`audit/ram-vram-8g-16g`（独立 linked worktree `<worktree-repo>`，主仓 `<repo>` 全程零修改）
 > **实施基线**：R68（`8b1002c` / `pre-mem-t1-phase1`）
 > **已提交阶段**：
 > - Phase 1（Tier 1A 快赢 + 账本盲区闭合）：`2c183e2`（回滚 tag：`pre-mem-t1-phase1` → `8b1002c`）
@@ -41,7 +41,7 @@
 
 ## 2. 完整 6 趟真卡验证与 `AGENTS.md §4` 指标对比
 
-所有真卡跑测均在 `<repo>-mem-audit` 内通过 `<gpu-queue>/queue.ps1` 排队、隔离隐藏桌面 `WinSta0\gta6-bench`（`verified=HDESK+PEB`）执行，每趟前后均通过 `gpu_healthcheck 100`（`0.01 ms`）。
+所有真卡跑测均在 `<worktree-repo>` 内通过 `<gpu-queue>/queue.ps1` 排队、隔离隐藏桌面 `WinSta0\gta6-bench`（`verified=HDESK+PEB`）执行，每趟前后均通过 `gpu_healthcheck 100`（`0.01 ms`）。
 
 ### 2.1 3D 稳态帧耗时（纯 Diag-OFF 30s 窗口，RX 9070 2560×1440）
 
@@ -131,7 +131,7 @@
 - Pass A SHA-256：`9A234FCCA6672B78B953FF70C70B18BE852647417EBD6AFB4F0872EBDFD62E5F`
 - Pass B SHA-256：`9A234FCCA6672B78B953FF70C70B18BE852647417EBD6AFB4F0872EBDFD62E5F`（**完全逐字节一致**）
 - 3 处 `SetPipelineState` 原位补丁：`6B (ff 90 c8 00 00 00) -> 5B call rel32 (tramp 0xb07c520) + 1B nop`，总补丁数保持 `1,322`。
-- Phase 2 部署 `gta6_native.dll` SHA-256：`9CADBD20EF77D26219BC75F34D378E5B4CFE650B4A7BB11315B143DC512B3850`（仅部署于 `<repo>-mem-audit\{assets,build,build\assets_warp_w32}`）。
+- Phase 2 部署 `gta6_native.dll` SHA-256：`9CADBD20EF77D26219BC75F34D378E5B4CFE650B4A7BB11315B143DC512B3850`（仅部署于 `<worktree-repo>\{assets,build,build\assets_warp_w32}`）。
 
 ---
 
@@ -212,7 +212,7 @@
 
 ## 8. 补测与小修（合入 `master` 前终验）
 
-> 回滚 tag：`pre-mem-t1-followup`（打在 `bdcc2ce`）；本轮所有代码与测试均在隔离 worktree `<repo>-mem-audit` 的 `audit/ram-vram-8g-16g` 分支上完成并独立提交，**未合入 `master`**，原始证据目录位于 `build/runs/mem_tier1_followup/`。
+> 回滚 tag：`pre-mem-t1-followup`（打在 `bdcc2ce`）；本轮所有代码与测试均在隔离 worktree `<worktree-repo>` 的 `audit/ram-vram-8g-16g` 分支上完成并独立提交，**未合入 `master`**，原始证据目录位于 `build/runs/mem_tier1_followup/`。
 
 ### 8.1 本轮提交清单与类别
 
@@ -293,7 +293,7 @@
 
 - **单元测试**：`cargo test --release --offline --locked -p gta6_native -p gta6_platform -p pe_relinker` 全绿（`37 + 10 + 25 = 72/72 PASS`）。
 - **WARP 门禁**：最终 `gta6_native.dll` 通过 Wave32 WARP 75s Debug+GBV（`build/runs/mem_tier1_followup/warp_final_75s`，`WinSta0\gta6-bench`）：`ExitCode=0`、`D3D12_DEBUG_SUMMARY total=0 distinct_ids=0`、`prewarm_n=1`、`workers_rem=(bg=0,flusher=0)`。
-- **`bridge_guard`（终态）**：`--check-inventory` PASS（`4B=318`、`5B=1,322`），`runtime/` 总行数 **`84,882`**（相对 Phase 2 `84,133` 净增 `+749` 行，含 167 行新单测与 34 条实测重型 PSO 数据表；`minidump.rs=183, native=75,409, platform=9,290`），**桥特征标记总数维持 `5`**（`DepthUavBlitter: 5`）、虚拟盘符桥 `0`、Xbox 导出 `0`、EXE 补丁 `1,322`、R2 剩余 `2`。最终工作树部署 `gta6_native.dll` SHA-256：`83A05FA30142D9DA4EC8DEDB8C8B1D91001BA1780AE732A1FC21584A2071F326`（仅部署于 `<repo>-mem-audit\{assets,build,build\assets_warp_w32}`）。
+- **`bridge_guard`（终态）**：`--check-inventory` PASS（`4B=318`、`5B=1,322`），`runtime/` 总行数 **`84,882`**（相对 Phase 2 `84,133` 净增 `+749` 行，含 167 行新单测与 34 条实测重型 PSO 数据表；`minidump.rs=183, native=75,409, platform=9,290`），**桥特征标记总数维持 `5`**（`DepthUavBlitter: 5`）、虚拟盘符桥 `0`、Xbox 导出 `0`、EXE 补丁 `1,322`、R2 剩余 `2`。最终工作树部署 `gta6_native.dll` SHA-256：`83A05FA30142D9DA4EC8DEDB8C8B1D91001BA1780AE732A1FC21584A2071F326`（仅部署于 `<worktree-repo>\{assets,build,build\assets_warp_w32}`）。
 - **更新后的未测试边界（如实披露）**：
   1. 本轮 `22:28–22:56` 补测受宿主机并发运行 `PetitPlanet`（`1.6 GiB` VRAM + ~15% CPU）影响，`DXGI budget_mb` 降低 `3.55 GiB`，绝对帧耗时较空载宿主机偏高约 `+0.8..+1.8 ms/f`；空载宿主机下的全路线绝对帧率可待宿主机空闲后单趟复核（但 Phase 2 空载基准已验证 `city_walk 18.27 ms` / `drive 18.43 ms`，且本轮同载 A/B 已证明重型预热与 `cap=1024` 淘汰均无热路径退化）。
   2. `drive` 路线 `15..45s` 与 `2..32s` 稳态窗在本轮补测均已记录，但 `city_center_move` 未单独补跑（已由 `city_walk`、`veg_walk`、`coast_walk`、`suburb_walk`、`drive`、`newgame` 覆盖 6 条路线）。

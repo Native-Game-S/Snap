@@ -313,12 +313,19 @@ pub fn default_digital_bindings() -> Vec<LiveDigitalBinding> {
         d(53, "INPUT_DRAW_WEAPON", "Draw Weapon", Combat, false, MouseBtn(MOUSE_BTN_LEFT), None, World3D),
         d(89, "INPUT_RELOAD", "Reload", Combat, true, Key(b'R' as u16), None, World3D),
         d(74, "INPUT_OPEN_WHEEL_MENU", "Weapon Wheel", Combat, true, Key(KEY_TAB), None, NotUiOverlay),
+        // Weapon-wheel & quick-holster LB siblings (`72` INPUT_TOGGLE_HOLSTER 200ms tap, `73` veh
+        // holster 200ms tap, `75` wheel hold sibling) unified with `74` on Tab and atomically
+        // mirrored in `sync_derived_bindings` so they never collide with `Q` (`86` Cover / `[Q]`
+        // contextual prompts).
+        d(72, "INPUT_TOGGLE_HOLSTER", "Quick Holster", Combat, false, Key(KEY_TAB), None, World3D),
+        d(73, "INPUT_TOGGLE_HOLSTER_ALT", "Veh Quick Holster", Combat, false, Key(KEY_TAB), None, World3D),
+        d(75, "INPUT_OPEN_WHEEL_MENU_HOLD", "Weapon Wheel Hold", Combat, false, Key(KEY_TAB), None, NotUiOverlay),
         d(25, "INPUT_SELECT_ITEM_WHEEL", "Item Wheel", Combat, true, Key(b'I' as u16), None, NotUiOverlay),
         d(36, "INPUT_SELECT_NEXT_WEAPON", "Next Weapon", Combat, true, WheelDown, None, World3DWeaponCycle),
         d(37, "INPUT_SELECT_PREV_WEAPON", "Prev Weapon", Combat, true, WheelUp, None, World3DWeaponCycle),
         d(467, "INPUT_NEXT_WEAPON", "Cycle Weapon Next", Combat, false, WheelDown, None, World3DWeaponCycle),
         d(466, "INPUT_PREV_WEAPON", "Cycle Weapon Prev", Combat, false, WheelUp, None, World3DWeaponCycle),
-        d(87, "INPUT_COVER_AIM", "Cover Peek", Combat, false, Key(b'Q' as u16), None, World3D),
+        d(87, "INPUT_COVER_AIM", "Cover Peek", Combat, false, MouseBtn(MOUSE_BTN_RIGHT), None, World3D),
         d(95, "INPUT_ACCURATE_AIM", "Steady / Zoom Aim", Combat, true, Key(KEY_LSHIFT), Key(KEY_RSHIFT), World3D),
         d(103, "INPUT_WEAPON_SPECIAL", "Weapon Special", Combat, true, Key(b'X' as u16), None, World3D),
         d(104, "INPUT_WEAPON_SPECIAL_TWO", "Weapon Attachment", Combat, false, Key(b'H' as u16), None, World3D),
@@ -781,7 +788,11 @@ impl KbmConfig {
         // runtime actions & HUD prompt icons atomically.
         let mirror_pairs: &[(u32, &[u32])] = &[
             (51, &[53]),
+            (52, &[87]),
+            (56, &[58]),
+            (74, &[72, 73, 75]),
             (77, &[101, 147, 153, 533, 535, 542]),
+            (129, &[130]),
             (165, &[293]),
             (166, &[294, 259]),
             (158, &[291]),

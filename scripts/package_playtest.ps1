@@ -108,6 +108,9 @@ Copy-Item -LiteralPath 'redist/d3d12/LICENSE.txt' -Destination "$stage/d3d12/LIC
 foreach ($name in 'doomsday_native','doomsday_platform') {
     Copy-Item -LiteralPath "build/portable-target/release/$name.dll" -Destination "$stage/assets"
 }
+foreach ($ffxDll in 'amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','amd_fidelityfx_framegeneration_dx12.dll') {
+    Copy-Item -LiteralPath "redist/ffx/$ffxDll" -Destination "$stage/assets/$ffxDll"
+}
 
 # Build single-EXE Chinese High-DPI GUI installer & launcher (.NET Framework 4.8 WPF Direction H, no console window)
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'

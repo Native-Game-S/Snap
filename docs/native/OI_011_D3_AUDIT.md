@@ -2,7 +2,7 @@
 
 > **轮次**：第 35 轮（2026-12-18，基线 `master@d50d6b6`）  
 > **性质**：纯只读诊断审计（`GTA6_DIAG_R204_AUDIT=1`，默认关闭，零渲染/行为改动，不动着色器 DXIL / `tools/shader_compiler` / `tools/pe_relinker` / `run_cs211_guard` / `CS_GUARD_EI` / `cl_dispatch` 折叠分支）  
-> **设计依据**：`<repo>-static-bridges/docs/native/FROZEN_BRIDGES_PLAN.md` §3（R2-04 / OI-011）、§9.1 D3 & D5-a、§9.2 第 3 行  
+> **设计依据**：`<worktree-repo>/docs/native/FROZEN_BRIDGES_PLAN.md` §3（R2-04 / OI-011）、§9.1 D3 & D5-a、§9.2 第 3 行  
 > **代码位置**：[diag_r204_audit.rs](runtime/native/src/diag_r204_audit.rs)（接线：[lib.rs](runtime/native/src/lib.rs)、[buffer.rs](runtime/native/src/buffer.rs)、[descriptors.rs](runtime/native/src/descriptors.rs)、[cmdlist.rs](runtime/native/src/cmdlist.rs)、[pipeline.rs](runtime/native/src/pipeline.rs)、[present.rs](runtime/native/src/present.rs)）  
 > **开关约定**：`GTA6_DIAG_R204_AUDIT=1` 开启（默认关，热路径仅 1 次已初始化 `bool` 检查，关闭时开销与行为零变化）；审计全全程 `GTA6_DIAG_SAFE_INDIRECT` **未开启**；全部跑测经 [hidden_desktop.ps1](tools/bench/hidden_desktop.ps1) 在隔离桌面 `WinSta0\gta6-bench` 执行。
 

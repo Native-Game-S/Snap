@@ -2,18 +2,19 @@ doomsday — License Overview & Component Boundaries
 ==================================================
 
 This repository is open-source. Its core native Windows / D3D12 runtime,
-build-time PE relinker, offline asset/video/shader/PSO toolchains, architecture
-auditors, documentation, and scripts are licensed under the **GNU General Public
-License v3.0 (GPL-3.0)**, while the WPF launcher UI shell retains its permissive
-**MIT License**.
+build-time PE relinker, offline asset/video/shader/PSO toolchains, Mod SDK,
+architecture auditors, documentation, and scripts are licensed under the
+**GNU General Public License v3.0 (GPL-3.0)**, while the WPF launcher UI shell
+retains its permissive **MIT License**.
 
 Summary of Component Licenses:
-  1. Core Runtime & Offline Toolchain (`runtime/`, `tools/*` excluding
-     `tools/installer/`, `docs/`, `scripts/`)       — GNU GPL v3.0 (see `COPYING`)
+  1. Core Runtime, Mod SDK & Offline Toolchain (`runtime/`, `mods_sdk/`,
+     `examples/`, `tools/*` excluding `tools/installer/`, `docs/`, `scripts/`)
+                                                    — GNU GPL v3.0 (see `COPYING`)
   2. Offline Shader Compiler (`tools/shader_compiler/`)
                                                     — GNU GPL v3.0
   3. Launcher UI Shell (`tools/installer/`)         — MIT License (below)
-  4. Third-Party Permissive Components & Microsoft Redistributables
+  4. Third-Party Permissive Components & Microsoft/AMD Redistributables
                                                     — See `THIRD_PARTY_NOTICES.txt`
 
 --------------------------------------------------------------------
@@ -22,11 +23,11 @@ Summary of Component Licenses:
 
 Copyright (c) 2026 Native-Game-S
 
-All source code under `runtime/`, `tools/` (except `tools/installer/`),
-`docs/`, `scripts/`, and root workspace configuration files is free software:
-you can redistribute it and/or modify it under the terms of the GNU General
-Public License as published by the Free Software Foundation, either version 3
-of the License, or (at your option) any later version.
+All source code under `runtime/`, `mods_sdk/`, `examples/`, `tools/` (except
+`tools/installer/`), `docs/`, `scripts/`, and root workspace configuration files
+is free software: you can redistribute it and/or modify it under the terms of
+the GNU General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version.
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -67,13 +68,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------
-3. Third-Party & Microsoft Redistributable Components
+3. Third-Party & Redistributable Components
 --------------------------------------------------------------------
 
-Permissive third-party notices (MIT / Apache-2.0 / Unlicense) and Microsoft
-redistributable runtime notices (`dxil.dll`, `d3d12/D3D12Core.dll` — not
-committed as binaries in this source repository; distributed unmodified in
-binary release packages) are documented in `THIRD_PARTY_NOTICES.txt`.
+Permissive third-party notices (MIT / Apache-2.0 / Unlicense), AMD FidelityFX
+SDK 2.0 (MIT), and Microsoft redistributable runtime notices (`dxil.dll`,
+`d3d12/D3D12Core.dll` — not committed as binaries in this source repository;
+distributed unmodified in binary release packages) are documented in
+`THIRD_PARTY_NOTICES.txt`.
 
 --------------------------------------------------------------------
 4. Copyrighted Game Assets Disclaimer

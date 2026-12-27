@@ -885,6 +885,15 @@ unsafe extern "system" fn diagnostic_crash_handler(info: *mut EXCEPTION_POINTERS
             native_poll_debug_messages(true);
         }
         // Full x64 call-stack unwind via RtlLookupFunctionEntry + RtlVirtualUnwind
+        let mut blame_pcs = [0u64; 8];
+        let n_blame_pcs = unwind_ctx_raw(&*ctx, &mut blame_pcs);
+        if let Some(blame_msg) = crate::pc_mods::attribute_unhandled_crash_lockfree(
+            code,
+            rip,
+            &blame_pcs[..n_blame_pcs],
+        ) {
+            crash_log_both(&blame_msg);
+        }
         let frames = unwind_ctx_chain(&*ctx, 32);
         if !frames.is_empty() {
             crash_log_both(&format!("  Call stack (unwind): {}", frames.join(" <- ")));
@@ -954,6 +963,156 @@ pub extern "C" fn gta6_pc_early_init(temp_path_w: *mut u16) {
         });
     }
     spawn_circuit_breaker();
+    crate::pc_mods::early_init();
+    crate::pc_phone_probe::init();
+}
+
+// =============================================================================
+// Pre-CRT Startup-Once Unpacker for In-Image Compressed Embedded PC Shaders
+// =============================================================================
+
+const EMB_SH_PACK_MAGIC: u32 = 0x3148_5345; // "ESH1"
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EmbShChunk {
+    pub rva: u32,
+    pub len: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EmbShPackDesc {
+    pub magic: u32,
+    pub sh0_unpacked_len: u32,
+    pub sh0_chunk_count: u32,
+    pub sh0_chunks_rva: u32,
+    pub sh0_out_ptr_rva: u32,
+    pub sh1_unpacked_len: u32,
+    pub sh1_chunk_count: u32,
+    pub sh1_chunks_rva: u32,
+    pub sh1_out_ptr_rva: u32,
+}
+
+static EMB_SH0_UNPACKED: OnceLock<Vec<u8>> = OnceLock::new();
+static EMB_SH1_UNPACKED: OnceLock<Vec<u8>> = OnceLock::new();
+
+pub(crate) fn lz77_decompress_exact(src: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < src.len() {
+        let tag = src[i];
+        i += 1;
+        if tag < 128 {
+            let lit_len = (tag as usize) + 1;
+            if i.saturating_add(lit_len) > src.len() {
+                return None;
+            }
+            out.extend_from_slice(&src[i..i + lit_len]);
+            i += lit_len;
+        } else {
+            let match_len = ((tag & 0x7F) as usize) + 3;
+            if i.saturating_add(2) > src.len() {
+                return None;
+            }
+            let dist = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
+            i += 2;
+            if dist == 0 || dist > out.len() {
+                return None;
+            }
+            for _ in 0..match_len {
+                let b = out[out.len() - dist];
+                out.push(b);
+            }
+        }
+    }
+    if out.len() == expected_len {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+unsafe fn unpack_one_emb_shader(
+    base: usize,
+    chunks_rva: u32,
+    chunk_count: u32,
+    unpacked_len: u32,
+    out_ptr_rva: u32,
+    slot: &'static OnceLock<Vec<u8>>,
+    label: &str,
+) {
+    let buf = slot.get_or_init(|| {
+        let chunks = unsafe {
+            std::slice::from_raw_parts(
+                (base + chunks_rva as usize) as *const EmbShChunk,
+                chunk_count as usize,
+            )
+        };
+        let total_packed: usize = chunks.iter().map(|c| c.len as usize).sum();
+        let mut packed = Vec::with_capacity(total_packed);
+        for c in chunks {
+            let part = unsafe {
+                std::slice::from_raw_parts((base + c.rva as usize) as *const u8, c.len as usize)
+            };
+            packed.extend_from_slice(part);
+        }
+        lz77_decompress_exact(&packed, unpacked_len as usize).unwrap_or_else(|| {
+            panic!(
+                "gta6_pc_unpack_emb_shaders: {label} LZ77 decode failed (packed={total_packed}B, expected={unpacked_len}B, chunks={chunk_count})"
+            )
+        })
+    });
+    unsafe {
+        *((base + out_ptr_rva as usize) as *mut usize) = buf.as_ptr() as usize;
+    }
+}
+
+/// Startup-once export invoked from `doomsday.exe` EntryPoint before CRT startup.
+/// Decompresses the two cooked PC embedded shaders stored in W^X in-image RO caves
+/// and publishes their static buffer addresses into `.xbld` BSS pointer slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_pc_unpack_emb_shaders(desc_ptr: *const EmbShPackDesc) {
+    if desc_ptr.is_null() {
+        return;
+    }
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    if base == 0 {
+        return;
+    }
+    let desc = unsafe { *desc_ptr };
+    assert_eq!(
+        desc.magic, EMB_SH_PACK_MAGIC,
+        "gta6_pc_unpack_emb_shaders: bad magic {:#x}",
+        desc.magic
+    );
+    unsafe {
+        unpack_one_emb_shader(
+            base,
+            desc.sh0_chunks_rva,
+            desc.sh0_chunk_count,
+            desc.sh0_unpacked_len,
+            desc.sh0_out_ptr_rva,
+            &EMB_SH0_UNPACKED,
+            "Sh#1",
+        );
+        unpack_one_emb_shader(
+            base,
+            desc.sh1_chunks_rva,
+            desc.sh1_chunk_count,
+            desc.sh1_unpacked_len,
+            desc.sh1_out_ptr_rva,
+            &EMB_SH1_UNPACKED,
+            "Sh#2",
+        );
+    }
+    pc_log!(
+        "Unpacked in-image cooked PC embedded shaders: Sh#1={}B ({} chunks) Sh#2={}B ({} chunks)",
+        desc.sh0_unpacked_len,
+        desc.sh0_chunk_count,
+        desc.sh1_unpacked_len,
+        desc.sh1_chunk_count
+    );
 }
 
 // =============================================================================
@@ -1246,4 +1405,20 @@ pub fn is_committed_range(addr: u64, len: usize) -> bool {
         cur = reg_end;
     }
     true
+}
+
+#[cfg(test)]
+mod emb_sh_tests {
+    use super::*;
+
+    #[test]
+    fn test_lz77_decompress_exact_literals_and_backref() {
+        // Literal "ABCD" (tag=3), then back-ref match len=6 (tag=0x80|3), dist=2 ("CDCDCD")
+        let packed = [3u8, b'A', b'B', b'C', b'D', 0x83, 2, 0];
+        let out = lz77_decompress_exact(&packed, 10).expect("decode");
+        assert_eq!(out, b"ABCDCDCDCD");
+        // Truncated / length mismatch must fail cleanly (None)
+        assert!(lz77_decompress_exact(&packed, 9).is_none());
+        assert!(lz77_decompress_exact(&[0x80, 0, 0], 3).is_none());
+    }
 }

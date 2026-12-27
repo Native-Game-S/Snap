@@ -1,6 +1,6 @@
 # 第 31 轮（含静态补交）：离线着色器转换器候选清单（第 1～9 项 + E1）实现与收口报告
 
-- **工作树 / 分支**：`<repo>-shadercand` / `shader/candidates-clean`（基于 `perf/shader-translation` HEAD `4358877`，不动 `<repo>` 与 `<repo>-shaderxlat`）
+- **工作树 / 分支**：`<worktree-repo>` / `shader/candidates-clean`（基于 `perf/shader-translation` HEAD `4358877`，不动 `<repo>` 与 `<worktree-repo>`）
 - **改动类别**：离线着色器转换（着色器）
 - **指标声明**：第 31 轮补交为离线着色器静态补交，无运行时/EXE 改动，未上真卡（单项收益低于 pass 噪声，按正确性保留），7 路线帧耗时沿用上一轮基线；§5 保留上一阶段 6 项包（`0884b24`）的冻结城市真卡 pass 收口数据。
 
@@ -15,7 +15,7 @@
   - 相比 `4358877`（E3final 基线）：全量 IR `70,463,934 → 68,185,691`（**−2,278,243 / −3.23%**），DXIL 字节 `716,593,951 → 702,086,079`（**−14,507,872 B / −2.02%**），pak `721,550,021 B → 707,037,153 B`（**−14,512,868 B / −2.01%**）；`guard_select` 全量 `634,193 → 332,744`（**−47.53%**），`wave_op` `364,159 → 345,139`（**−5.22%**）。
   - 相比严格包 B（`2c5aa75`，合入 E3final + 本线 10 项累计）：全量 IR `73,083,712 → 68,185,691`（**−4,898,021 / −6.70%**），DXIL 字节 `728,117,143 → 702,086,079`（**−26,031,064 B / −3.58%**），pak `733,071,529 B → 707,037,153 B`（**−26,034,376 B / −3.55%**）。
 - **最终候选包（第 31 轮补交最终交付，`fc961d4`）**：
-  - 路径：`<repo>-shadercand\build\cand_final2_w64_r1.pak`（**`707,037,153 B`**）
+  - 路径：`<worktree-repo>\build\cand_final2_w64_r1.pak`（**`707,037,153 B`**）
   - SHA-256：**`BCE163CF470382E00792AEA3E96311F2CF39348051BF70BE56BF99D6B2C62BE0`**（`r1 == r2` 逐字节一致）
   - Manifest SHA-256：`5DD22D8AE49A9A40D0794A3D1DC2C18204AAA1B0F8922E94E0AF335345402D82`（`r1 == r2` 逐字节一致）
   - 上一阶段 6 项包（§5 真卡实测对照）：`build\cand_final_w64_r1.pak`（`707,374,481 B`，SHA-256 `4E14B7226A033D7F0A7BE90A88395367C3E2F1B40D79A5F958195C76C65304BD`）。
@@ -111,9 +111,9 @@
   - 场景：`2560×1440 Native`，`-Teleport city_center -FreezeWorld 1 -FreezeMode a -FreezeAfterMs 18000 -PedDensity 0 -VehDensity 0`，`GTA6_PROF_AFTER_SETTLE_SEC=2:30`（冻结锚定后 2s 起连续 30.0s 全量 profile 窗口，自动退出）。
   - 同一测试 EXE：`<repo>\build\testharness\gta6pc.exe`（经独立 overlay 目录 `build\gpu_assets_overlay` 仅替换 `shaders.w64.dxil.pak`，每包独立 `pso_prewarm.exe` 预热 2,682 CS + 2,335 Hot GFX/Mesh PSO，`failed=0`，绝不改动 `<repo>`）。
   - 对照包：
-    1. **严格包 B**（`fc_packB`）：`<repo>-shaderxlat\build\final_task3_w64.pak`（SHA-256 `8BC55ED12A46136DBBC3AAE97D2EF6B0517DA5ECD7D9DF5B86DBD6E80803B1D2`）
-    2. **E3final 包**（`fc_e3final`）：`<repo>-shaderxlat\build\xlat_e3g_w64_r2.pak`（SHA-256 `DC17FA768B50002FD24EC5AD24008DC7F00240C2870C715D2C2E504DB981B959`）
-    3. **最终候选包**（`fc_cand_final`）：`<repo>-shadercand\build\cand_final_w64_r1.pak`（SHA-256 `4E14B7226A033D7F0A7BE90A88395367C3E2F1B40D79A5F958195C76C65304BD`）
+    1. **严格包 B**（`fc_packB`）：`<worktree-repo>\build\final_task3_w64.pak`（SHA-256 `8BC55ED12A46136DBBC3AAE97D2EF6B0517DA5ECD7D9DF5B86DBD6E80803B1D2`）
+    2. **E3final 包**（`fc_e3final`）：`<worktree-repo>\build\xlat_e3g_w64_r2.pak`（SHA-256 `DC17FA768B50002FD24EC5AD24008DC7F00240C2870C715D2C2E504DB981B959`）
+    3. **最终候选包**（`fc_cand_final`）：`<worktree-repo>\build\cand_final_w64_r1.pak`（SHA-256 `4E14B7226A033D7F0A7BE90A88395367C3E2F1B40D79A5F958195C76C65304BD`）
   - 判据：仅按 `[3C]` 对应 pass GPU 时间对比同包波动，**不拿整帧差当判据**。
 
 ### 5.1 E3final（`xlat_e3g_w64_r2.pak`）4 项指定 Pass 结果

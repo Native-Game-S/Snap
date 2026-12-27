@@ -736,16 +736,26 @@ pub extern "C" fn apply_settings_rage(mgr: *mut c_void, settings: *mut u8, flag:
     }
     if !settings.is_null() {
         let (w, h) = present::display_size();
-        let fps_cap: u32 = if diag_console30_timing() { 30 } else { 60 };
+        let fps_cap: u32 = if diag_console30_timing() {
+            30
+        } else if let Some(cap) = crate::pc_settings::fps_cap_override() {
+            if cap == 0 { 60 } else { cap }
+        } else {
+            60
+        };
         unsafe {
+            // Capture & log full 117-field Series X `CSettings_ORIG` before ANY PC modification.
+            crate::pc_settings::capture_and_dump_csettings_orig_117(settings);
             let orig_gi = *(settings.add(0x4a8) as *const i32);
             let orig_spec = *(settings.add(0x4c4) as *const i32);
             let orig_bvh = *(settings.add(0x4f8) as *const i32);
+            let orig_lod = *(settings.add(0x524) as *const f32);
             let orig_rt_dir = *(settings.add(0x588) as *const i32);
             let orig_rt_loc = *(settings.add(0x58c) as *const i32);
             let orig_rt_lod = *settings.add(0x590);
             let orig_rt_dyn = *settings.add(0x591);
             let orig_water_ssr = *settings.add(0x5f8);
+            let orig_mip_bias = *(settings.add(0x620) as *const f32);
             let orig_ui_flag = *settings.add(0x638);
             let orig_ui_w = *(settings.add(0x63c) as *const u32);
             let orig_ui_h = *(settings.add(0x640) as *const u32);
@@ -753,25 +763,30 @@ pub extern "C" fn apply_settings_rage(mgr: *mut c_void, settings: *mut u8, flag:
             let old_h = *(settings.add(0x658) as *const u32);
             let old_fps = *(settings.add(0x660) as *const u32);
             let old_sm = *(settings.add(0x594) as *const i32);
-            *(settings.add(0x594) as *mut i32) = 0;
+            let new_sm = crate::fsr::csettings_scaling_mode();
+            *(settings.add(0x594) as *mut i32) = new_sm;
             *(settings.add(0x654) as *mut u32) = w;
             *(settings.add(0x658) as *mut u32) = h;
             *(settings.add(0x660) as *mut u32) = fps_cap;
-            let (new_ui_flag, new_ui_w, new_ui_h) = if (w, h) != (3840, 2160) {
-                (1u8, 3840u32, 2160u32)
-            } else {
-                (0u8, 0u32, 0u32)
-            };
+            let (new_ui_flag, new_ui_w, new_ui_h) =
+                if (w, h) != (3840, 2160) || crate::framegen::want_4k_ui_split() {
+                    (1u8, 3840u32, 2160u32)
+                } else {
+                    (0u8, 0u32, 0u32)
+                };
             *settings.add(0x638) = new_ui_flag;
             *(settings.add(0x63c) as *mut u32) = new_ui_w;
             *(settings.add(0x640) as *mut u32) = new_ui_h;
+            // Apply ONLY verified-active per-item overrides from `settings.json` v2 / test env
+            // (0 writes when no user config / no override is present -> 100% Series X default parity).
+            let _gfx_applied = crate::pc_settings::apply_active_graphics_to_csettings(mgr, settings);
             static LOGGED: AtomicU32 = AtomicU32::new(0);
             if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
                 safety::log_line(&format!(
-                    "Native CSettings_ORIG (untouched graphics): 0x4a8(gi)={orig_gi} 0x4c4(spec)={orig_spec} 0x4f8(bvh)={orig_bvh} 0x588(rt_dir)={orig_rt_dir} 0x58c(rt_loc)={orig_rt_loc} 0x590(rt_lod)={orig_rt_lod} 0x591(rt_dyn)={orig_rt_dyn} 0x5f8(water_ssr)={orig_water_ssr} | ui=(flag={orig_ui_flag} {orig_ui_w}x{orig_ui_h}) disp=(w={old_w} h={old_h} fps={old_fps} sm={old_sm})"
+                    "Native CSettings_ORIG (untouched graphics): 0x4a8(gi)={orig_gi} 0x4c4(spec)={orig_spec} 0x4f8(bvh)={orig_bvh} 0x524(lod)={orig_lod:.3} 0x588(rt_dir)={orig_rt_dir} 0x58c(rt_loc)={orig_rt_loc} 0x590(rt_lod)={orig_rt_lod} 0x591(rt_dyn)={orig_rt_dyn} 0x5f8(water_ssr)={orig_water_ssr} 0x620(mip_bias)={orig_mip_bias:.3} | ui=(flag={orig_ui_flag} {orig_ui_w}x{orig_ui_h}) disp=(w={old_w} h={old_h} fps={old_fps} sm={old_sm})"
                 ));
                 safety::log_line(&format!(
-                    "Native ApplySettings: resolution set to {w}x{h} @ {fps_cap}Hz, scalingMode=0 (1:1), ui_canvas=(flag={new_ui_flag} {new_ui_w}x{new_ui_h}) (was {old_w}x{old_h}, old_scalingMode={old_sm}, flag={flag})"
+                    "Native ApplySettings: resolution set to {w}x{h} @ {fps_cap}Hz, scalingMode={new_sm}, ui_canvas=(flag={new_ui_flag} {new_ui_w}x{new_ui_h}) (was {old_w}x{old_h}, old_scalingMode={old_sm}, flag={flag})"
                 ));
             }
         }

@@ -1,6 +1,6 @@
 # AMD RDNA2（RX 6000 系列，`32.0.21045` 驱动分支）第 8 步 PSO 预热 `amdxc64.dll` SC PBQP 崩溃离线修复与预热黑匣子报告（2026-12-25）
 
-- **工作区 / 分支**：`<repo>-rdna2`，分支 `fix/rdna2-pbqp`（基于 `master` `87df76d`，只在本分支提交，未碰 `master` 与其他 worktree）。
+- **工作区 / 分支**：`<worktree-repo>`，分支 `fix/rdna2-pbqp`（基于 `master` `87df76d`，只在本分支提交，未碰 `master` 与其他 worktree）。
 - **代码提交**：
   - `347d0ce`（类别：离线着色器 / 测试）：[opt.rs](../../tools/shader_compiler/gfx10_dxil/src/emit/bitcode/opt.rs)
   - `5987b25`（类别：离线转换）：[pc_rpf9_signatures.tsv](../../assets/pc_rpf9_signatures.tsv)

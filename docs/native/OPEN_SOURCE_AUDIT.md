@@ -135,4 +135,8 @@
 - **第 6 轮全量 `git grep` 复扫（原始输出已追加至 `脱敏扫描_原始输出.txt`「第 6 轮复扫」一节）**：
   - 全部真敏感项（开发机盘符绝对路径、个人用户目录、个人用户名、令牌/凭证、私服 IP/域名、内部流程目录与非公开内部模块名）均为 **0 命中**；
   - 仅剩明确允许的良性/误报项：`pso_heavy_keys.rs:287` 64-bit 十六进制哈希字面量（误报）、`LauncherDirectionH.cs:2836` 模拟 UI 预览裸盘符文字（C# 转义裸盘符，非开发机路径，已在线上公开仓）、`<gpu-queue>` 占位符及 `doomsdy` 旧名兼容迁移代码/文档说明；
-  - 复跑离线构建、核心单测、`bridge_guard.py --report --check-inventory`（`EXIT 0`）与 `/Brepro` **9/9 Release 二进制产物 SHA-256 逐字节吻合**，满足放行推送条件。
+  - 复跑离线构建、核心单测、`bridge_guard.py --report --check-inventory`（`EXIT 0`）与 `/Brepro` **9/9 Release 二进制产物 SHA-256 逐字节吻合**，满足放行推送条件；
+  - **公开仓放行推送与双平台匿名验证（均 PASS）**：
+    - `source` 分支推送至 GitHub (`Native-Game-S/doomsday`) 与 GTA HUB (`doomsday-native/doomsday`)，HEAD 一致为 **`5b975363b350a3cb67c8941c759573be3c275e2c`**（`184784e -> a797827 -> 5b97536`，未改写历史、未推送私有仓历史）；
+    - `main` 分支（`<local-workspace>/doomsday-public`）常规提交合入全部 387 个洁净源码与文档文件（`29881f7 -> e872e58250ed8ebf09fea46d92c0518ef2f66f8b`，完整保留既有提交历史与全部 28 个历史 tag 及 Release 不动），双推 GitHub 与 GTA HUB `ls-remote` 一致；
+    - 匿名 clone 验证（`GIT_TERMINAL_PROMPT=0` + `-c credential.helper=`）：GitHub `source`（`5b97536`）0 禁止二进制、0 敏感命中、`cargo build --release --offline --locked --workspace` 成功、`gta6_platform --lib 65/65` + `gta6_native --lib 118/118` 全绿、`bridge_guard.py --report --check-inventory EXIT 0`（`4B 383 / 5B 1424`）；GTA HUB `source`（`5b97536`）与 `main`（`e872e58`, 387 文件）均 0 禁止二进制、0 敏感命中、`bridge_guard.py --init && --report EXIT 0`（`runtime/ 133,832` 行 / 桥标记 `5` / `R2=2`）。

@@ -9,19 +9,40 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::fs::File;
-use std::os::windows::fs::FileExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
+use std::time::Instant;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 
 use crate::pc_log;
 use crate::pc_v2_layout::{
     self, ETPF_LEGACY_V1_MARKER, ETPF_PC_NATIVE_V2_MARKER, ParsedV2Pack, V2RejectReason,
 };
+
+const INVALID_HANDLE_VALUE_PTR: *mut c_void = (-1isize) as *mut c_void;
+const GENERIC_READ_FLAG: u32 = 0x8000_0000;
+const FILE_SHARE_ALL_READ: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+const OPEN_EXISTING_DISP: u32 = 3;
+const FILE_FLAG_RANDOM_ACCESS_BITS: u32 = 0x1000_0000;
+const FILE_FLAG_OVERLAPPED_BITS: u32 = 0x4000_0000;
+const WIN32_ERROR_HANDLE_EOF: u32 = 38;
+const WIN32_ERROR_IO_PENDING: u32 = 997;
+
+#[repr(C)]
+struct WinOverlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: *mut c_void,
+}
+
+const _: () = assert!(std::mem::size_of::<WinOverlapped>() == 32);
 
 unsafe extern "system" {
     fn GetFinalPathNameByHandleW(
@@ -30,14 +51,101 @@ unsafe extern "system" {
         cchfilepath: u32,
         dwflags: u32,
     ) -> u32;
+    fn CreateFileW(
+        lpfilename: *const u16,
+        dwdesiredaccess: u32,
+        dwsharemode: u32,
+        lpsecurityattributes: *mut c_void,
+        dwcreationdisposition: u32,
+        dwflagsandattributes: u32,
+        htemplatefile: *mut c_void,
+    ) -> *mut c_void;
+    fn ReOpenFile(
+        horiginalfile: *mut c_void,
+        dwdesiredaccess: u32,
+        dwsharemode: u32,
+        dwflagsandattributes: u32,
+    ) -> *mut c_void;
+    fn ReadFile(
+        hfile: *mut c_void,
+        lpbuffer: *mut c_void,
+        nnumberofbytestoread: u32,
+        lpnumberofbytesread: *mut u32,
+        lpoverlapped: *mut WinOverlapped,
+    ) -> i32;
+    fn GetOverlappedResult(
+        hfile: *mut c_void,
+        lpoverlapped: *const WinOverlapped,
+        lpnumberofbytestransferred: *mut u32,
+        bwait: i32,
+    ) -> i32;
+    fn CreateEventW(
+        lpeventattributes: *mut c_void,
+        bmanualreset: i32,
+        binitialstate: i32,
+        lpname: *const u16,
+    ) -> *mut c_void;
+    fn CloseHandle(hobject: *mut c_void) -> i32;
 }
 
-/// Resolves the canonical Win32 filesystem path of an already-open `File` handle
-/// via `GetFinalPathNameByHandleW` (strips `\\?\` extended-length prefix for logging).
-pub fn canonical_path_for_file(file: &File, fallback: &Path) -> String {
+/// Owned Windows file handle opened with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`.
+/// Safe to read concurrently from multiple threads via per-thread `OVERLAPPED` + `hEvent`,
+/// bypassing Windows NT's synchronous `FileObject->Lock` serialization on shared `.rpf`/`.ttpf` handles.
+struct OverlappedHandle(*mut c_void);
+unsafe impl Send for OverlappedHandle {}
+unsafe impl Sync for OverlappedHandle {}
+
+impl OverlappedHandle {
+    fn open_read_only(path: &Path) -> Result<Self, std::io::Error> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ_FLAG,
+                FILE_SHARE_ALL_READ,
+                std::ptr::null_mut(),
+                OPEN_EXISTING_DISP,
+                FILE_FLAG_OVERLAPPED_BITS | FILE_FLAG_RANDOM_ACCESS_BITS,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h == INVALID_HANDLE_VALUE_PTR {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(h))
+    }
+
+    #[inline]
+    fn raw(&self) -> *mut c_void {
+        self.0
+    }
+
+    /// Creates an independent synchronous `File` referencing the exact same kernel file object
+    /// (ZERO path re-resolution / ZERO TOCTOU) for one-time open/test validation via `Read + Seek`.
+    fn reopen_sync_file(&self) -> Result<File, std::io::Error> {
+        let h = unsafe { ReOpenFile(self.0, GENERIC_READ_FLAG, FILE_SHARE_ALL_READ, 0) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE_PTR {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(h) })
+    }
+}
+
+impl Drop for OverlappedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE_PTR {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn canonical_path_for_handle(handle: *mut c_void, fallback: &Path) -> String {
     let mut buf = vec![0u16; 1024];
     let n = unsafe {
-        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
     };
     if n == 0 {
         return fallback.to_string_lossy().into_owned();
@@ -45,7 +153,7 @@ pub fn canonical_path_for_file(file: &File, fallback: &Path) -> String {
     let len = if (n as usize) >= buf.len() {
         buf.resize((n as usize) + 1, 0);
         let n2 = unsafe {
-            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
         };
         if n2 == 0 || (n2 as usize) >= buf.len() {
             return fallback.to_string_lossy().into_owned();
@@ -56,6 +164,13 @@ pub fn canonical_path_for_file(file: &File, fallback: &Path) -> String {
     };
     let s = String::from_utf16_lossy(&buf[..len]);
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+/// Resolves the canonical Win32 filesystem path of an already-open `File` handle
+/// via `GetFinalPathNameByHandleW` (strips `\\?\` extended-length prefix for logging).
+#[allow(dead_code)]
+pub fn canonical_path_for_file(file: &File, fallback: &Path) -> String {
+    canonical_path_for_handle(file.as_raw_handle(), fallback)
 }
 
 pub type HRESULT = i32;
@@ -99,7 +214,7 @@ pub enum DsTtpfFormat {
 }
 
 pub struct DsFile {
-    file: File,
+    handle: OverlappedHandle,
     #[allow(dead_code)]
     path: String,
     #[allow(dead_code)]
@@ -138,20 +253,23 @@ fn default_ttpf_open_mode() -> TtpfOpenMode {
     }
 }
 
-/// Opens a file with explicit `.ttpf` validation policy on the single opened OS handle
-/// (zero TOCTOU between validation and I/O).
+/// Opens a file with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` and explicit `.ttpf`
+/// validation policy via `ReOpenFile` on the exact same kernel file object (zero TOCTOU).
 pub fn open_ds_file_with_mode(
     pc_path: &Path,
     mode: TtpfOpenMode,
 ) -> Result<DsFile, (HRESULT, Option<V2RejectReason>)> {
-    let mut file = File::open(pc_path).map_err(|e| (from_io_err(&e), None))?;
-    let canonical_path = canonical_path_for_file(&file, pc_path);
+    let handle = OverlappedHandle::open_read_only(pc_path).map_err(|e| (from_io_err(&e), None))?;
+    let canonical_path = canonical_path_for_handle(handle.raw(), pc_path);
     let ttpf = if !is_ttpf_path(pc_path) {
         DsTtpfFormat::NotTtpf
     } else {
+        let mut sync_file = handle
+            .reopen_sync_file()
+            .map_err(|e| (from_io_err(&e), None))?;
         match mode {
             TtpfOpenMode::StrictPcV2Only => {
-                let pack = pc_v2_layout::open_and_validate_pc_v2_ttpf_handle(&mut file)
+                let pack = pc_v2_layout::open_and_validate_pc_v2_ttpf_handle(&mut sync_file)
                     .map_err(|r| (ERROR_INVALID_DATA_HR, Some(r)))?;
                 DsTtpfFormat::PcNativeV2 {
                     pack: Arc::new(pack),
@@ -159,9 +277,9 @@ pub fn open_ds_file_with_mode(
                 }
             }
             TtpfOpenMode::LegacyDefaultWithV2Guard => {
-                match pc_v2_layout::probe_ttpf_marker_from_handle(&mut file) {
+                match pc_v2_layout::probe_ttpf_marker_from_handle(&mut sync_file) {
                     Ok(Some(ETPF_PC_NATIVE_V2_MARKER)) => {
-                        let pack = pc_v2_layout::open_and_validate_pc_v2_ttpf_handle(&mut file)
+                        let pack = pc_v2_layout::open_and_validate_pc_v2_ttpf_handle(&mut sync_file)
                             .map_err(|r| (ERROR_INVALID_DATA_HR, Some(r)))?;
                         DsTtpfFormat::PcNativeV2 {
                             pack: Arc::new(pack),
@@ -175,7 +293,7 @@ pub fn open_ds_file_with_mode(
         }
     };
     Ok(DsFile {
-        file,
+        handle,
         path: pc_path.to_string_lossy().into_owned(),
         canonical_path,
         ttpf,
@@ -197,8 +315,8 @@ pub fn validate_v2_all_chunks(ds_file: &DsFile) -> Result<(), V2RejectReason> {
         return Err(V2RejectReason::LegacyV1Marker0x50);
     };
     let mut cloned = ds_file
-        .file
-        .try_clone()
+        .handle
+        .reopen_sync_file()
         .map_err(|_| V2RejectReason::ShortRead)?;
     pc_v2_layout::validate_v2_rds5_all_chunks_handle(&mut cloned, pack)
 }
@@ -215,8 +333,8 @@ pub fn read_v2_uncomp_range(
         return Err(V2RejectReason::LegacyV1Marker0x50);
     };
     let mut cloned = ds_file
-        .file
-        .try_clone()
+        .handle
+        .reopen_sync_file()
         .map_err(|_| V2RejectReason::ShortRead)?;
     pc_v2_layout::read_v2_range_from_handle(&mut cloned, &pack.chunks, u_start, u_len)
 }
@@ -463,6 +581,7 @@ unsafe impl Send for Command {}
 struct SubmittedRead {
     req: DsRequest,
     page_vas: Option<Box<[u64]>>,
+    submitted_at: Option<Instant>,
 }
 unsafe impl Send for SubmittedRead {}
 
@@ -520,24 +639,380 @@ impl Lane {
     }
 }
 
+/// Streaming backlog burst hysteresis thresholds:
+/// - Steady-state ambient 3D gameplay queues `0..30` small requests (`< 2 MiB`): stays on gentle
+///   `2` (`<=12T`) / `3` (`>12T`) `BELOW_NORMAL` workers to protect `1% low` frame times.
+/// - Cutscene camera cuts / multi-km warps / MLO loads flood `64..3900+` requests (`8..310 MiB`):
+///   immediately unlocks the full background-core-isolated worker pool (`6` on 12T, `8` on 16T+)
+///   at `NORMAL` priority until the backlog drains back down to `<= 16` reads & `<= 2 MiB`.
+const DS_BURST_ENTER_READS: usize = 64;
+const DS_BURST_ENTER_BYTES: u64 = 8 * 1024 * 1024;
+const DS_BURST_EXIT_READS: usize = 16;
+const DS_BURST_EXIT_BYTES: u64 = 2 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn ds_burst_next_state(
+    currently_burst: bool,
+    queued_reads: usize,
+    queued_bytes: u64,
+) -> bool {
+    if !currently_burst {
+        queued_reads >= DS_BURST_ENTER_READS || queued_bytes >= DS_BURST_ENTER_BYTES
+    } else {
+        !(queued_reads <= DS_BURST_EXIT_READS && queued_bytes <= DS_BURST_EXIT_BYTES)
+    }
+}
+
+/// Chooses the next lane to service: strictly highest priority class (`2 > 1 > 0`), and among
+/// equal-priority lanes strictly the globally oldest submitted request (`min seq`), eliminating
+/// `HashMap` iteration-order starvation across RAGE's 17 equal-priority `fiDeviceDirectStorage` lanes.
+#[inline]
+pub(crate) fn pick_next_lane_id_from_iter<'a, I>(lanes: I) -> Option<u64>
+where
+    I: IntoIterator<Item = (u64, usize, Option<u64>)>,
+{
+    lanes
+        .into_iter()
+        .filter_map(|(id, class, front_seq)| front_seq.map(|seq| (id, class, seq)))
+        .max_by_key(|&(_, class, seq)| (class, std::cmp::Reverse(seq)))
+        .map(|(id, _, _)| id)
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
     next_seq: u64,
     active_workers: usize,
     sync_waiters: usize,
+    queued_reads: usize,
+    queued_bytes: u64,
+    burst_active: bool,
+}
+
+impl Lanes {
+    #[inline]
+    fn refresh_burst(&mut self) -> bool {
+        let next = ds_burst_next_state(self.burst_active, self.queued_reads, self.queued_bytes);
+        let entered = !self.burst_active && next;
+        self.burst_active = next;
+        entered
+    }
 }
 
 struct Scheduler {
     lanes: Mutex<Lanes>,
     work: Condvar,
     finished: Condvar,
+    total_workers: usize,
+    logical_cpus: usize,
 }
 
 static SCHED_GLOBAL: OnceLock<Scheduler> = OnceLock::new();
 static DS_ACTIVE_3D: AtomicBool = AtomicBool::new(false);
 
-/// Optional default-OFF diagnostic override (`GTA6_DIAG_DS_3D_WORKERS=1..4`) for A/B testing
+// =============================================================================
+// Default-OFF Streaming Queue/Latency Diagnostic (`GTA6_DIAG_DS_STREAM=1`)
+// Zero overhead when OFF (single relaxed AtomicU8 load).
+// =============================================================================
+static DIAG_DS_STREAM_STATE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=off, 2=on
+
+#[cold]
+#[inline(never)]
+fn init_diag_ds_stream() -> bool {
+    let on = std::env::var("GTA6_DIAG_DS_STREAM")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+    DIAG_DS_STREAM_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline(always)]
+fn diag_ds_stream_enabled() -> bool {
+    match DIAG_DS_STREAM_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_diag_ds_stream(),
+    }
+}
+
+struct DsStreamDiagWindow {
+    t0: Instant,
+    reqs: u64,
+    z_reqs: u64,
+    z_rfc1950: u64,
+    z_raw_fb: u64,
+    u_reqs: u64,
+    page_reqs: u64,
+    ttpf_reqs: u64,
+    rpf_reqs: u64,
+    mem_reqs: u64,
+    disk_bytes: u64,
+    dec_bytes: u64,
+    raw_bytes: u64,
+    q_wait_us_sum: u64,
+    q_wait_us_max: u64,
+    disk_us_sum: u64,
+    disk_us_max: u64,
+    zlib_us_sum: u64,
+    zlib_us_max: u64,
+    page_us_sum: u64,
+    page_us_max: u64,
+    e2e_us_sum: u64,
+    e2e_us_max: u64,
+    q_depth_peak: u64,
+    q_bytes_peak: u64,
+    lanes_active_peak: u64,
+    starve_age_us_peak: u64,
+    push_blk_cnt: u64,
+    push_blk_us: u64,
+}
+
+impl DsStreamDiagWindow {
+    fn new() -> Self {
+        Self {
+            t0: Instant::now(),
+            reqs: 0,
+            z_reqs: 0,
+            z_rfc1950: 0,
+            z_raw_fb: 0,
+            u_reqs: 0,
+            page_reqs: 0,
+            ttpf_reqs: 0,
+            rpf_reqs: 0,
+            mem_reqs: 0,
+            disk_bytes: 0,
+            dec_bytes: 0,
+            raw_bytes: 0,
+            q_wait_us_sum: 0,
+            q_wait_us_max: 0,
+            disk_us_sum: 0,
+            disk_us_max: 0,
+            zlib_us_sum: 0,
+            zlib_us_max: 0,
+            page_us_sum: 0,
+            page_us_max: 0,
+            e2e_us_sum: 0,
+            e2e_us_max: 0,
+            q_depth_peak: 0,
+            q_bytes_peak: 0,
+            lanes_active_peak: 0,
+            starve_age_us_peak: 0,
+            push_blk_cnt: 0,
+            push_blk_us: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReqDiagSample {
+    is_zlib: bool,
+    rfc1950_ok: bool,
+    raw_fb_ok: bool,
+    is_page: bool,
+    is_mem: bool,
+    is_ttpf: bool,
+    disk_bytes: u64,
+    dec_bytes: u64,
+    raw_bytes: u64,
+    disk_us: u64,
+    zlib_us: u64,
+    page_us: u64,
+}
+
+static DIAG_DS_WIN: OnceLock<Mutex<DsStreamDiagWindow>> = OnceLock::new();
+
+#[inline]
+fn diag_ds_win() -> &'static Mutex<DsStreamDiagWindow> {
+    DIAG_DS_WIN.get_or_init(|| Mutex::new(DsStreamDiagWindow::new()))
+}
+
+fn diag_ds_note_queue_snapshot(g: &Lanes, chosen_id: Option<u64>) {
+    if !diag_ds_stream_enabled() {
+        return;
+    }
+    let mut q_reads = 0u64;
+    let mut q_bytes = 0u64;
+    let mut active_lanes = 0u64;
+    let mut max_other_age_us = 0u64;
+    let now = Instant::now();
+    for (&lid, lane) in &g.lanes {
+        if !lane.reads.is_empty() {
+            active_lanes += 1;
+            q_reads += lane.reads.len() as u64;
+            for (_, sr) in &lane.reads {
+                q_bytes = q_bytes.saturating_add(sr.req.destination_size as u64);
+            }
+            if chosen_id.is_some_and(|cid| cid != lid)
+                && let Some((_, front)) = lane.reads.front()
+                && let Some(t_sub) = front.submitted_at
+            {
+                let age = now.saturating_duration_since(t_sub).as_micros() as u64;
+                if age > max_other_age_us {
+                    max_other_age_us = age;
+                }
+            }
+        }
+    }
+    let mut w = diag_ds_win().lock();
+    if q_reads > w.q_depth_peak {
+        w.q_depth_peak = q_reads;
+    }
+    if q_bytes > w.q_bytes_peak {
+        w.q_bytes_peak = q_bytes;
+    }
+    if active_lanes > w.lanes_active_peak {
+        w.lanes_active_peak = active_lanes;
+    }
+    if max_other_age_us > w.starve_age_us_peak {
+        w.starve_age_us_peak = max_other_age_us;
+    }
+}
+
+fn diag_ds_note_push_block(us: u64) {
+    if !diag_ds_stream_enabled() {
+        return;
+    }
+    let mut w = diag_ds_win().lock();
+    w.push_blk_cnt += 1;
+    w.push_blk_us = w.push_blk_us.saturating_add(us);
+}
+
+fn diag_ds_record_and_maybe_flush(
+    sample: &ReqDiagSample,
+    q_wait_us: u64,
+    e2e_us: u64,
+    cur_q_reads: u64,
+    cur_running: usize,
+    cur_cap: usize,
+    total_workers: usize,
+    sync_waiters: usize,
+    burst_active: bool,
+) {
+    if !diag_ds_stream_enabled() {
+        return;
+    }
+    let mut w = diag_ds_win().lock();
+    w.reqs += 1;
+    if sample.is_zlib {
+        w.z_reqs += 1;
+        if sample.rfc1950_ok {
+            w.z_rfc1950 += 1;
+        } else if sample.raw_fb_ok {
+            w.z_raw_fb += 1;
+        }
+    } else {
+        w.u_reqs += 1;
+    }
+    if sample.is_page {
+        w.page_reqs += 1;
+    }
+    if sample.is_mem {
+        w.mem_reqs += 1;
+    } else if sample.is_ttpf {
+        w.ttpf_reqs += 1;
+    } else {
+        w.rpf_reqs += 1;
+    }
+    w.disk_bytes += sample.disk_bytes;
+    w.dec_bytes += sample.dec_bytes;
+    w.raw_bytes += sample.raw_bytes;
+    w.q_wait_us_sum += q_wait_us;
+    if q_wait_us > w.q_wait_us_max {
+        w.q_wait_us_max = q_wait_us;
+    }
+    w.disk_us_sum += sample.disk_us;
+    if sample.disk_us > w.disk_us_max {
+        w.disk_us_max = sample.disk_us;
+    }
+    w.zlib_us_sum += sample.zlib_us;
+    if sample.zlib_us > w.zlib_us_max {
+        w.zlib_us_max = sample.zlib_us;
+    }
+    w.page_us_sum += sample.page_us;
+    if sample.page_us > w.page_us_max {
+        w.page_us_max = sample.page_us;
+    }
+    w.e2e_us_sum += e2e_us;
+    if e2e_us > w.e2e_us_max {
+        w.e2e_us_max = e2e_us;
+    }
+
+    let dt_us = w.t0.elapsed().as_micros() as u64;
+    if dt_us < 500_000 {
+        return;
+    }
+    let snap = std::mem::replace(&mut *w, DsStreamDiagWindow::new());
+    drop(w);
+
+    if snap.reqs == 0 && cur_q_reads == 0 && cur_running == 0 {
+        return;
+    }
+    let dt_s = (dt_us as f64) / 1_000_000.0;
+    let dt_ms = (dt_us as f64) / 1000.0;
+    let inv_n = if snap.reqs > 0 { 1.0 / (snap.reqs as f64) } else { 0.0 };
+    let inv_z = if snap.z_reqs > 0 { 1.0 / (snap.z_reqs as f64) } else { 0.0 };
+    let inv_pg = if snap.page_reqs > 0 { 1.0 / (snap.page_reqs as f64) } else { 0.0 };
+    let disk_mb = (snap.disk_bytes as f64) / (1024.0 * 1024.0);
+    let dec_mb = (snap.dec_bytes as f64) / (1024.0 * 1024.0);
+    let raw_mb = (snap.raw_bytes as f64) / (1024.0 * 1024.0);
+    let total_wrk_ms = (snap.disk_us_sum + snap.zlib_us_sum + snap.page_us_sum) as f64 / 1000.0;
+    let util = if dt_ms > 0.0 { total_wrk_ms / dt_ms } else { 0.0 };
+    let active_3d = u8::from(DS_ACTIVE_3D.load(Ordering::Relaxed));
+    let burst_u8 = u8::from(burst_active);
+    pc_log!(
+        "[DS_STREAM] dt={dt_ms:.0}ms 3d={active_3d} burst={burst_u8} cap={cur_cap}/{total_workers} run={cur_running} sw={sync_waiters} q_cur={cur_q_reads} q_pk={}({:.1}M) lanes_pk={} starve_pk={:.1}ms | reqs={}(z={}[rfc={},rawfb={}],u={},pg={},ttpf={},rpf={},mem={}) | disk={disk_mb:.1}M({:.1}MB/s) dec={dec_mb:.1}M({:.1}MB/s) raw={raw_mb:.1}M util={util:.2}x | q_wait={:.2}/{:.1}ms disk={:.2}/{:.1}ms({:.0}ms) zlib={:.2}/{:.1}ms({:.0}ms) page={:.2}/{:.1}ms({:.0}ms) e2e={:.2}/{:.1}ms | push_blk={}/{:.1}ms",
+        snap.q_depth_peak,
+        (snap.q_bytes_peak as f64) / (1024.0 * 1024.0),
+        snap.lanes_active_peak,
+        (snap.starve_age_us_peak as f64) / 1000.0,
+        snap.reqs,
+        snap.z_reqs,
+        snap.z_rfc1950,
+        snap.z_raw_fb,
+        snap.u_reqs,
+        snap.page_reqs,
+        snap.ttpf_reqs,
+        snap.rpf_reqs,
+        snap.mem_reqs,
+        disk_mb / dt_s,
+        dec_mb / dt_s,
+        (snap.q_wait_us_sum as f64) * inv_n / 1000.0,
+        (snap.q_wait_us_max as f64) / 1000.0,
+        (snap.disk_us_sum as f64) * inv_n / 1000.0,
+        (snap.disk_us_max as f64) / 1000.0,
+        (snap.disk_us_sum as f64) / 1000.0,
+        (snap.zlib_us_sum as f64) * inv_z / 1000.0,
+        (snap.zlib_us_max as f64) / 1000.0,
+        (snap.zlib_us_sum as f64) / 1000.0,
+        (snap.page_us_sum as f64) * inv_pg / 1000.0,
+        (snap.page_us_max as f64) / 1000.0,
+        (snap.page_us_sum as f64) / 1000.0,
+        (snap.e2e_us_sum as f64) * inv_n / 1000.0,
+        (snap.e2e_us_max as f64) / 1000.0,
+        snap.push_blk_cnt,
+        (snap.push_blk_us as f64) / 1000.0,
+    );
+}
+
+/// Pure worker pool sizing for background `pc-dstorage` threads pinned to `bg_worker_affinity_mask()`
+/// (which excludes Core 0 SMT pair `0x0003` and the `TIME_CRITICAL` audio core on `>= 8T` CPUs):
+/// - `<= 4T`: `logical_cpus.clamp(2, 4)`
+/// - `5..=8T`: `4` workers
+/// - `9..=12T` (e.g. 6C/12T Ryzen 5 5600XT, 9 bg-isolated threads): `6` workers
+/// - `> 12T` (e.g. 8C/16T+, >= 13 bg-isolated threads): `8` workers
+#[inline]
+pub(crate) fn ds_pool_worker_count(logical_cpus: usize) -> usize {
+    if logical_cpus <= 4 {
+        logical_cpus.clamp(2, 4)
+    } else if logical_cpus <= 8 {
+        4
+    } else if logical_cpus <= 12 {
+        6
+    } else {
+        8
+    }
+}
+
+/// Optional default-OFF diagnostic override (`GTA6_DIAG_DS_3D_WORKERS=1..8`) for A/B testing
 /// active-3D background decompression concurrency without recompiling.
 #[inline]
 fn diag_ds_3d_workers_override() -> Option<usize> {
@@ -546,21 +1021,23 @@ fn diag_ds_3d_workers_override() -> Option<usize> {
         std::env::var("GTA6_DIAG_DS_3D_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&v| (1..=4).contains(&v))
+            .filter(|&v| (1..=8).contains(&v))
     })
 }
 
 /// Pure concurrency policy for background `pc-dstorage` workers:
-/// - During boot, loading screens, black-screen transitions, and warps (`!active_3d`): runs all
-///   `total_workers` (up to 4) at full throughput so loading times never regress.
-/// - During live 3D gameplay (`active_3d`): bounds concurrent background `zlib` inflation to `2`
-///   on <= 12-thread CPUs (e.g. 6C/12T Ryzen 5 5600XT, leaving 10 threads for RAGE/audio while
-///   still sustaining ~700-1000 MB/s AVX2 inflate) and `3` on > 12-thread CPUs (e.g. 8C/16T+).
+/// - During boot, loading screens, black-screen transitions (`!active_3d`), synchronous waits, or
+///   heavy streaming backlogs (`burst_active`, e.g. cutscene camera cuts / multi-km warps / MLO
+///   interior loads with `>= 64` queued reads or `>= 8 MiB` queued): unlocks all `total_workers`
+///   (`6` on 12T, `8` on 16T+) for full overlapped NVMe QD + parallel AVX2 inflate.
+/// - During steady-state live 3D gameplay (`active_3d && !burst_active`): bounds concurrency to
+///   `2` on `<= 12T` CPUs and `3` on `> 12T` CPUs at `BELOW_NORMAL` to protect `1% low` frame times.
 #[inline]
 pub(crate) fn max_active_ds_workers_eval(
     total_workers: usize,
     logical_cpus: usize,
     active_3d: bool,
+    burst_active: bool,
     diag_override: Option<usize>,
 ) -> usize {
     let total = total_workers.max(1);
@@ -570,12 +1047,20 @@ pub(crate) fn max_active_ds_workers_eval(
     if let Some(ovr) = diag_override {
         return ovr.clamp(1, total);
     }
+    if burst_active {
+        return total;
+    }
     let cap = if logical_cpus <= 12 { 2 } else { 3 };
     cap.min(total).max(1)
 }
 
 #[inline]
-fn current_active_worker_cap(total_workers: usize, logical_cpus: usize, sync_waiters: usize) -> usize {
+fn current_active_worker_cap(
+    total_workers: usize,
+    logical_cpus: usize,
+    sync_waiters: usize,
+    burst_active: bool,
+) -> usize {
     if sync_waiters > 0 {
         return total_workers.max(1);
     }
@@ -583,6 +1068,7 @@ fn current_active_worker_cap(total_workers: usize, logical_cpus: usize, sync_wai
         total_workers,
         logical_cpus,
         DS_ACTIVE_3D.load(Ordering::Acquire),
+        burst_active,
         diag_ds_3d_workers_override(),
     )
 }
@@ -600,6 +1086,11 @@ pub extern "C" fn gta6_pc_set_streaming_3d_active(active: u32) {
         let _g = sched.lanes.lock();
         sched.work.notify_all();
     }
+}
+
+#[inline]
+pub(crate) fn is_streaming_3d_active() -> bool {
+    DS_ACTIVE_3D.load(Ordering::Acquire)
 }
 
 static BCPACK_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -683,24 +1174,41 @@ impl Drop for DsReqGuard {
 }
 
 fn scheduler() -> Option<&'static Scheduler> {
-    let sched = SCHED_GLOBAL.get_or_init(|| Scheduler {
-        lanes: Mutex::new(Lanes {
-            lanes: HashMap::new(),
-            next_id: 1,
-            next_seq: 1,
-            active_workers: 0,
-            sync_waiters: 0,
-        }),
-        work: Condvar::new(),
-        finished: Condvar::new(),
+    let sched = SCHED_GLOBAL.get_or_init(|| {
+        let logical_cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let total_workers = ds_pool_worker_count(logical_cpus);
+        Scheduler {
+            lanes: Mutex::new(Lanes {
+                lanes: HashMap::new(),
+                next_id: 1,
+                next_seq: 1,
+                active_workers: 0,
+                sync_waiters: 0,
+                queued_reads: 0,
+                queued_bytes: 0,
+                burst_active: false,
+            }),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            total_workers,
+            logical_cpus,
+        }
     });
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let logical_cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let workers = logical_cpus.clamp(2, 4);
-        let active_3d_cap = max_active_ds_workers_eval(
+        let logical_cpus = sched.logical_cpus;
+        let workers = sched.total_workers;
+        let steady_3d_cap = max_active_ds_workers_eval(
             workers,
             logical_cpus,
+            true,
+            false,
+            diag_ds_3d_workers_override(),
+        );
+        let burst_3d_cap = max_active_ds_workers_eval(
+            workers,
+            logical_cpus,
+            true,
             true,
             diag_ds_3d_workers_override(),
         );
@@ -710,20 +1218,23 @@ fn scheduler() -> Option<&'static Scheduler> {
                 .spawn(move || worker_loop(sched, workers, logical_cpus));
         }
         pc_log!(
-            "DStorage PC worker pool started ({workers} threads, 3D active cap={active_3d_cap}/{workers}, logical_cpus={logical_cpus}, BELOW_NORMAL, bg-core-isolated, ZERO BCPack)"
+            "DStorage PC worker pool started ({workers} threads, 3D steady={steady_3d_cap}/{workers} burst={burst_3d_cap}/{workers}, logical_cpus={logical_cpus}, OVERLAPPED+reusable-zlib+FIFO, bg-core-isolated, ZERO BCPack)"
         );
     });
     Some(sched)
 }
 
-/// Reusable per-thread scratch buffers eliminating per-request `vec![0u8; n]` heap alloc/zero/free
-/// contention during multi-thousand-request city streaming bursts. Oversized buffers (> 4 MiB) are
-/// trimmed back to `DS_SCRATCH_KEEP_CAP` immediately after the request completes.
+/// Reusable per-thread scratch buffers, Win32 overlapped I/O event, and `zlib_rs::Inflate` state
+/// eliminating per-request `vec![0u8; n]` and 42 KiB `zlib` state alloc/zero/free contention
+/// during multi-thousand-request city streaming bursts. Oversized buffers (> 4 MiB) are trimmed
+/// back to `DS_SCRATCH_KEEP_CAP` immediately after the request completes.
 const DS_SCRATCH_KEEP_CAP: usize = 4 * 1024 * 1024;
 
 struct WorkerScratch {
     comp_buf: Vec<u8>,
     page_buf: Vec<u8>,
+    inflater: Option<zlib_rs::Inflate>,
+    io_event: *mut c_void,
 }
 
 impl WorkerScratch {
@@ -731,6 +1242,8 @@ impl WorkerScratch {
         Self {
             comp_buf: Vec::new(),
             page_buf: Vec::new(),
+            inflater: None,
+            io_event: std::ptr::null_mut(),
         }
     }
 
@@ -740,6 +1253,18 @@ impl WorkerScratch {
             buf.resize(len, 0);
         }
         &mut buf[..len]
+    }
+
+    #[inline]
+    fn ensure_io_event(slot: &mut *mut c_void) -> Result<*mut c_void, HRESULT> {
+        if slot.is_null() {
+            let ev = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+            if ev.is_null() {
+                return Err(E_OUTOFMEMORY);
+            }
+            *slot = ev;
+        }
+        Ok(*slot)
     }
 
     #[inline]
@@ -757,6 +1282,52 @@ impl WorkerScratch {
     }
 }
 
+impl Drop for WorkerScratch {
+    fn drop(&mut self) {
+        if !self.io_event.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.io_event);
+            }
+            self.io_event = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Inflates `src` into `dst` using a reusable `zlib_rs::Inflate` instance (ZERO per-call heap
+/// allocation and ZERO 32 KiB sliding-window zeroing). Returns `Ok(out_len)` on `StreamEnd`,
+/// matching `zlib_rs::decompress_slice` (`uncompress2`) semantics including trailing padding bytes.
+#[inline]
+fn inflate_exact_reused(
+    inf: &mut zlib_rs::Inflate,
+    dst: &mut [u8],
+    src: &[u8],
+    zlib_header: bool,
+) -> Result<usize, zlib_rs::InflateError> {
+    inf.reset(zlib_header);
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        match inf.decompress(&src[in_pos..], &mut dst[out_pos..], zlib_rs::InflateFlush::NoFlush) {
+            Ok(zlib_rs::Status::StreamEnd) => {
+                return Ok(inf.total_out() as usize);
+            }
+            Ok(zlib_rs::Status::Ok) => {
+                let new_in = inf.total_in() as usize;
+                let new_out = inf.total_out() as usize;
+                if new_in == in_pos && new_out == out_pos {
+                    return Err(zlib_rs::InflateError::DataError);
+                }
+                in_pos = new_in;
+                out_pos = new_out;
+            }
+            Ok(zlib_rs::Status::BufError) => {
+                return Err(zlib_rs::InflateError::DataError);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 std::thread_local! {
     static IS_DS_BG_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WORKER_SCRATCH: RefCell<WorkerScratch> = const { RefCell::new(WorkerScratch::new()) };
@@ -768,36 +1339,96 @@ fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: us
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let _ = crate::pc_audio::apply_bg_worker_affinity();
+    let mut cur_prio_normal = false;
     let mut g = sched.lanes.lock();
     loop {
-        let cap = current_active_worker_cap(total_workers, logical_cpus, g.sync_waiters);
+        let cap = current_active_worker_cap(
+            total_workers,
+            logical_cpus,
+            g.sync_waiters,
+            g.burst_active,
+        );
         if g.active_workers >= cap {
+            if cur_prio_normal && !g.burst_active && g.sync_waiters == 0 {
+                drop(g);
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                cur_prio_normal = false;
+                g = sched.lanes.lock();
+                continue;
+            }
             sched.work.wait(&mut g);
             continue;
         }
-        // Pick highest priority class (2 > 1 > 0) with ready reads
-        let chosen_id = g
-            .lanes
-            .iter()
-            .filter(|(_, l)| !l.reads.is_empty())
-            .max_by_key(|(_, l)| l.class)
-            .map(|(&id, _)| id);
+        // Pick highest priority class (2 > 1 > 0), then globally oldest seq (FIFO across equal lanes).
+        let chosen_id = pick_next_lane_id_from_iter(
+            g.lanes
+                .iter()
+                .map(|(&id, l)| (id, l.class, l.reads.front().map(|&(s, _)| s))),
+        );
 
         let Some(id) = chosen_id else {
+            if cur_prio_normal && !g.burst_active && g.sync_waiters == 0 {
+                drop(g);
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                cur_prio_normal = false;
+                g = sched.lanes.lock();
+                continue;
+            }
             sched.work.wait(&mut g);
             continue;
         };
-        let Some(lane) = g.lanes.get_mut(&id) else {
+        if diag_ds_stream_enabled() {
+            diag_ds_note_queue_snapshot(&g, Some(id));
+        }
+        let popped = g
+            .lanes
+            .get_mut(&id)
+            .and_then(|lane| lane.reads.pop_front().map(|item| {
+                lane.running.insert(item.0);
+                item
+            }));
+        let Some((seq, sub_req)) = popped else {
             continue;
         };
-        let Some((seq, sub_req)) = lane.reads.pop_front() else {
-            continue;
-        };
-        lane.running.insert(seq);
+        g.queued_reads = g.queued_reads.saturating_sub(1);
+        g.queued_bytes = g
+            .queued_bytes
+            .saturating_sub(sub_req.req.destination_size as u64);
+        let _ = g.refresh_burst();
         g.active_workers += 1;
+        let want_normal = !DS_ACTIVE_3D.load(Ordering::Relaxed)
+            || g.sync_waiters > 0
+            || g.burst_active;
         drop(g);
 
-        let res = execute_request(&sub_req);
+        if want_normal != cur_prio_normal {
+            let prio = if want_normal {
+                THREAD_PRIORITY_NORMAL
+            } else {
+                THREAD_PRIORITY_BELOW_NORMAL
+            };
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), prio);
+            }
+            cur_prio_normal = want_normal;
+        }
+
+        let diag_on = diag_ds_stream_enabled();
+        let t_start = diag_on.then(Instant::now);
+        let q_wait_us = match (t_start, sub_req.submitted_at) {
+            (Some(ts), Some(t_sub)) => ts.saturating_duration_since(t_sub).as_micros() as u64,
+            _ => 0,
+        };
+        let mut diag_sample = if diag_on {
+            Some(ReqDiagSample::default())
+        } else {
+            None
+        };
+        let res = execute_request_diag(&sub_req, diag_sample.as_mut());
         if let Err(hr) = res {
             static DS_ERR_LOG: AtomicU64 = AtomicU64::new(0);
             if DS_ERR_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
@@ -808,6 +1439,9 @@ fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: us
                 );
             }
         }
+        let e2e_us = sub_req
+            .submitted_at
+            .map_or(0, |t_sub| t_sub.elapsed().as_micros() as u64);
 
         g = sched.lanes.lock();
         g.active_workers = g.active_workers.saturating_sub(1);
@@ -818,27 +1452,104 @@ fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: us
             }
             lane.flush();
         }
-        let next_cap = current_active_worker_cap(total_workers, logical_cpus, g.sync_waiters);
-        if g.active_workers + 1 < next_cap && g.lanes.values().any(|l| !l.reads.is_empty()) {
+        let next_cap = current_active_worker_cap(
+            total_workers,
+            logical_cpus,
+            g.sync_waiters,
+            g.burst_active,
+        );
+        let diag_snap = if diag_sample.is_some() {
+            Some((
+                g.queued_reads as u64,
+                g.active_workers,
+                next_cap,
+                g.sync_waiters,
+                g.burst_active,
+            ))
+        } else {
+            None
+        };
+        if g.active_workers + 1 < next_cap && g.queued_reads > 0 {
             sched.work.notify_one();
         }
         sched.finished.notify_all();
+        if let (Some(sample), Some((cur_q, cur_run, cap_now, sw_now, burst_now))) =
+            (diag_sample, diag_snap)
+        {
+            drop(g);
+            diag_ds_record_and_maybe_flush(
+                &sample,
+                q_wait_us,
+                e2e_us,
+                cur_q,
+                cur_run,
+                cap_now,
+                total_workers,
+                sw_now,
+                burst_now,
+            );
+            g = sched.lanes.lock();
+        }
     }
 }
 
-fn read_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> Result<(), HRESULT> {
+fn read_exact_at_overlapped(
+    handle: &OverlappedHandle,
+    mut offset: u64,
+    mut dst: &mut [u8],
+    io_event: *mut c_void,
+) -> Result<(), HRESULT> {
     let _disk_g = DsDiskGuard::enter();
     let total_b = dst.len() as u64;
-    let t_rd = crate::pc_platform::stutter_log_enabled().then(std::time::Instant::now);
+    let t_rd = crate::pc_platform::stutter_log_enabled().then(Instant::now);
     while !dst.is_empty() {
-        match file.seek_read(dst, offset) {
-            Ok(0) => return Err(ERROR_HANDLE_EOF_HR),
-            Ok(n) => {
-                offset += n as u64;
-                dst = &mut dst[n..];
+        let to_read = dst.len().min(0x4000_0000) as u32;
+        let mut ov = WinOverlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: offset as u32,
+            offset_high: (offset >> 32) as u32,
+            h_event: io_event,
+        };
+        let mut nread: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                handle.raw(),
+                dst.as_mut_ptr().cast(),
+                to_read,
+                &mut nread,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(0) as u32;
+            if err == WIN32_ERROR_IO_PENDING {
+                let wait_ok = unsafe { GetOverlappedResult(handle.raw(), &ov, &mut nread, 1) };
+                if wait_ok == 0 {
+                    let werr = std::io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(0) as u32;
+                    if werr == WIN32_ERROR_HANDLE_EOF {
+                        return Err(ERROR_HANDLE_EOF_HR);
+                    }
+                    return Err((0x8007_0000 | (werr & 0xFFFF)) as i32);
+                }
+            } else if err == WIN32_ERROR_HANDLE_EOF {
+                return Err(ERROR_HANDLE_EOF_HR);
+            } else {
+                return Err((0x8007_0000 | (err & 0xFFFF)) as i32);
             }
-            Err(e) => return Err(from_io_err(&e)),
+        } else if nread == 0 && ov.internal_high > 0 {
+            nread = ov.internal_high as u32;
         }
+        if nread == 0 {
+            return Err(ERROR_HANDLE_EOF_HR);
+        }
+        let n = (nread as usize).min(dst.len());
+        offset = offset.wrapping_add(n as u64);
+        dst = &mut dst[n..];
     }
     DS_DISK_COMPLETED_REQS.fetch_add(1, Ordering::Relaxed);
     DS_DISK_READ_BYTES.fetch_add(total_b, Ordering::Relaxed);
@@ -849,7 +1560,15 @@ fn read_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> Result<(),
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn execute_request(sub: &SubmittedRead) -> Result<(), HRESULT> {
+    execute_request_diag(sub, None)
+}
+
+fn execute_request_diag(
+    sub: &SubmittedRead,
+    diag: Option<&mut ReqDiagSample>,
+) -> Result<(), HRESULT> {
     let req = &sub.req;
     if (req.options & !0x0060_001F) != 0 {
         static UNK_OPT_LOG: AtomicU64 = AtomicU64::new(0);
@@ -881,16 +1600,24 @@ fn execute_request(sub: &SubmittedRead) -> Result<(), HRESULT> {
     let _req_guard = DsReqGuard::enter();
     WORKER_SCRATCH.with(|cell| {
         let mut ws = cell.borrow_mut();
-        let res = execute_request_with_scratch(sub, &mut ws);
+        let res = execute_request_with_scratch(sub, &mut ws, diag);
         ws.trim_oversized();
         res
     })
 }
 
-fn execute_request_with_scratch(sub: &SubmittedRead, ws: &mut WorkerScratch) -> Result<(), HRESULT> {
+fn execute_request_with_scratch(
+    sub: &SubmittedRead,
+    ws: &mut WorkerScratch,
+    mut diag: Option<&mut ReqDiagSample>,
+) -> Result<(), HRESULT> {
     let req = &sub.req;
     let dst_len = req.destination_size as usize;
     let is_page_dest = (req.options & OPT_PAGE_DEST) != 0;
+    if let Some(d) = diag.as_deref_mut() {
+        d.is_page = is_page_dest;
+        d.is_mem = (req.options & OPT_MEM_SRC) != 0;
+    }
 
     let _page_tmp_guard = DsScratchGuard::add(if is_page_dest { dst_len } else { 0 });
     let dst_slice: &mut [u8] = if is_page_dest {
@@ -902,6 +1629,10 @@ fn execute_request_with_scratch(sub: &SubmittedRead, ws: &mut WorkerScratch) -> 
     if req.options & OPT_ZLIB != 0 {
         // Read compressed bytes (from memory or file), then inflate with zlib-rs
         let src_len = req.source_size as usize;
+        if let Some(d) = diag.as_deref_mut() {
+            d.is_zlib = true;
+            d.dec_bytes = dst_len as u64;
+        }
         let _comp_guard: DsScratchGuard;
         let mut is_strict_pc_v2 = false;
         let src_slice: &[u8] = if req.options & OPT_MEM_SRC != 0 {
@@ -915,59 +1646,71 @@ fn execute_request_with_scratch(sub: &SubmittedRead, ws: &mut WorkerScratch) -> 
                 return Err(E_INVALIDARG);
             }
             let ds_file = unsafe { &*(req.source.cast::<DsFile>()) };
+            if let Some(d) = diag.as_deref_mut() {
+                d.is_ttpf = !matches!(ds_file.ttpf, DsTtpfFormat::NotTtpf);
+                d.disk_bytes = src_len as u64;
+            }
             if let DsTtpfFormat::PcNativeV2 { ref pack, .. } = ds_file.ttpf {
                 validate_ds_request_on_v2(pack, req.offset, src_len, dst_len, req.options)?;
                 is_strict_pc_v2 = true;
             }
             _comp_guard = DsScratchGuard::add(src_len);
             let comp_slice = WorkerScratch::acquire_slice(&mut ws.comp_buf, src_len);
-            read_exact_at(&ds_file.file, req.offset, comp_slice)?;
+            let io_ev = WorkerScratch::ensure_io_event(&mut ws.io_event)?;
+            let t_d = diag.is_some().then(Instant::now);
+            read_exact_at_overlapped(&ds_file.handle, req.offset, comp_slice, io_ev)?;
+            if let (Some(d), Some(t0)) = (diag.as_deref_mut(), t_d) {
+                d.disk_us = t0.elapsed().as_micros() as u64;
+            }
             &*comp_slice
         };
 
-        // Try RFC 1950 zlib first; for validated PC v2 `.ttpf` fail closed with ZERO raw-deflate fallback.
-        let t_dec = crate::pc_platform::stutter_log_enabled().then(std::time::Instant::now);
-        let (out_len, rc) = {
-            let (out, rc) = zlib_rs::decompress_slice(
-                dst_slice,
-                src_slice,
-                zlib_rs::InflateConfig::default(),
-            );
-            (out.len(), rc)
-        };
-        if rc != zlib_rs::ReturnCode::Ok || out_len != dst_len {
+        // Try RFC 1950 zlib first using the thread-local reusable `zlib_rs::Inflate` state (zero
+        // per-call 42 KiB heap alloc/zero/free); for validated PC v2 `.ttpf` fail closed with ZERO
+        // raw-deflate fallback.
+        let t_dec = (crate::pc_platform::stutter_log_enabled() || diag.is_some()).then(Instant::now);
+        let inf = ws
+            .inflater
+            .get_or_insert_with(|| zlib_rs::Inflate::new(true, 15));
+        let r1 = inflate_exact_reused(inf, dst_slice, src_slice, true);
+        if r1 != Ok(dst_len) {
             if is_strict_pc_v2 {
                 return Err(ERROR_INVALID_DATA_HR);
             }
-            let (out2, rc2) = zlib_rs::decompress_slice(
-                dst_slice,
-                src_slice,
-                zlib_rs::InflateConfig { window_bits: -15 },
-            );
-            if rc2 != zlib_rs::ReturnCode::Ok || out2.len() != dst_len {
+            let r2 = inflate_exact_reused(inf, dst_slice, src_slice, false);
+            if r2 != Ok(dst_len) {
                 static ZLIB_ERR_LOG: AtomicU64 = AtomicU64::new(0);
                 if ZLIB_ERR_LOG.fetch_add(1, Ordering::Relaxed) < 24 {
                     pc_log!(
-                        "WARN: DStorage ZLIB failed: rc={rc:?} out={out_len} rc2={rc2:?} out2={} dst_len={dst_len:#x} src_len={src_len:#x} off={:#x} opts={:#x}",
-                        out2.len(),
+                        "WARN: DStorage ZLIB failed: r1={r1:?} r2={r2:?} dst_len={dst_len:#x} src_len={src_len:#x} off={:#x} opts={:#x}",
                         req.offset,
                         req.options
                     );
                 }
                 return Err(ERROR_INVALID_DATA_HR);
             }
+            if let Some(d) = diag.as_deref_mut() {
+                d.raw_fb_ok = true;
+            }
+        } else if let Some(d) = diag.as_deref_mut() {
+            d.rfc1950_ok = true;
         }
         if let Some(t0) = t_dec {
-            let kind = if IS_DS_BG_WORKER.with(|c| c.get()) { 11 } else { 1 };
-            crate::pc_platform::native_note_platform_io(
-                kind,
-                dst_len as u64,
-                t0.elapsed().as_micros() as u64,
-            );
+            let us = t0.elapsed().as_micros() as u64;
+            if let Some(d) = diag.as_deref_mut() {
+                d.zlib_us = us;
+            }
+            if crate::pc_platform::stutter_log_enabled() {
+                let kind = if IS_DS_BG_WORKER.with(|c| c.get()) { 11 } else { 1 };
+                crate::pc_platform::native_note_platform_io(kind, dst_len as u64, us);
+            }
         }
     } else {
         // Uncompressed raw read directly into destination RAM
         let copy_len = dst_len.min(req.source_size as usize);
+        if let Some(d) = diag.as_deref_mut() {
+            d.raw_bytes = copy_len as u64;
+        }
         if req.options & OPT_MEM_SRC != 0 {
             if req.source.is_null() {
                 return Err(E_INVALIDARG);
@@ -984,10 +1727,19 @@ fn execute_request_with_scratch(sub: &SubmittedRead, ws: &mut WorkerScratch) -> 
                 return Err(E_INVALIDARG);
             }
             let ds_file = unsafe { &*(req.source.cast::<DsFile>()) };
+            if let Some(d) = diag.as_deref_mut() {
+                d.is_ttpf = !matches!(ds_file.ttpf, DsTtpfFormat::NotTtpf);
+                d.disk_bytes = copy_len as u64;
+            }
             if let DsTtpfFormat::PcNativeV2 { ref pack, .. } = ds_file.ttpf {
                 validate_ds_request_on_v2(pack, req.offset, req.source_size as usize, dst_len, req.options)?;
             }
-            read_exact_at(&ds_file.file, req.offset, &mut dst_slice[..copy_len])?;
+            let io_ev = WorkerScratch::ensure_io_event(&mut ws.io_event)?;
+            let t_d = diag.is_some().then(Instant::now);
+            read_exact_at_overlapped(&ds_file.handle, req.offset, &mut dst_slice[..copy_len], io_ev)?;
+            if let (Some(d), Some(t0)) = (diag.as_deref_mut(), t_d) {
+                d.disk_us = t0.elapsed().as_micros() as u64;
+            }
         }
         if is_page_dest && copy_len < dst_len {
             dst_slice[copy_len..dst_len].fill(0);
@@ -997,6 +1749,7 @@ fn execute_request_with_scratch(sub: &SubmittedRead, ws: &mut WorkerScratch) -> 
     DS_COMPLETED_REQS.fetch_add(1, Ordering::Relaxed);
     TOTAL_READ_BYTES.fetch_add(dst_len as u64, Ordering::Relaxed);
     if is_page_dest {
+        let t_pg = diag.is_some().then(Instant::now);
         const VMEM_GUARD_BATCH_PAGES: usize = 16; // 1 MiB (~20-40 us per lock hold)
         let page_vas_ptr = req.destination.cast::<u64>();
         let snap_vas = sub.page_vas.as_deref();
@@ -1042,6 +1795,9 @@ fn execute_request_with_scratch(sub: &SubmittedRead, ws: &mut WorkerScratch) -> 
                 batch_pages += 1;
             }
         }
+        if let (Some(d), Some(t0)) = (diag.as_deref_mut(), t_pg) {
+            d.page_us = t0.elapsed().as_micros() as u64;
+        }
         static PAGE_OK_LOG: AtomicU64 = AtomicU64::new(0);
         if PAGE_OK_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
             pc_log!(
@@ -1063,11 +1819,22 @@ impl Drop for DsQueue {
     fn drop(&mut self) {
         if let Some(sched) = scheduler() {
             let mut g = sched.lanes.lock();
+            let mut dropped_reads = 0usize;
+            let mut dropped_bytes = 0u64;
             if let Some(lane) = g.lanes.get_mut(&self.id) {
                 lane.closed = true;
                 lane.unsubmitted.clear();
+                dropped_reads = lane.reads.len();
+                for (_, sr) in &lane.reads {
+                    dropped_bytes = dropped_bytes.saturating_add(sr.req.destination_size as u64);
+                }
                 lane.reads.clear();
                 lane.statuses.clear();
+            }
+            if dropped_reads > 0 {
+                g.queued_reads = g.queued_reads.saturating_sub(dropped_reads);
+                g.queued_bytes = g.queued_bytes.saturating_sub(dropped_bytes);
+                let _ = g.refresh_burst();
             }
             while g.lanes.get(&self.id).is_some_and(|l| !l.running.is_empty()) {
                 sched.finished.wait(&mut g);
@@ -1087,6 +1854,7 @@ fn push_cmd(this: *const DsQueue, cmd: Command) {
     let id = unsafe { (*this).id };
     let Some(sched) = scheduler() else { return };
     let mut g = sched.lanes.lock();
+    let mut blk_t0: Option<Instant> = None;
     loop {
         let Some(lane) = g.lanes.get(&id).filter(|l| !l.closed) else {
             return;
@@ -1096,7 +1864,13 @@ fn push_cmd(this: *const DsQueue, cmd: Command) {
         {
             break;
         }
+        if blk_t0.is_none() && diag_ds_stream_enabled() {
+            blk_t0 = Some(Instant::now());
+        }
         sched.finished.wait(&mut g);
+    }
+    if let Some(t0) = blk_t0 {
+        diag_ds_note_push_block(t0.elapsed().as_micros() as u64);
     }
     // Never prematurely auto-submit before `gta6_pc_ds_submit_and_status`:
     // RAGE enqueues `OPT_PAGE_DEST` requests pointing into `PFN_TABLE` BEFORE calling
@@ -1127,6 +1901,9 @@ fn snapshot_page_vas(r: &DsRequest) -> Option<Box<[u64]>> {
 
 fn submit_locked(g: &mut Lanes, id: u64) {
     let mut next_seq = g.next_seq;
+    let mut added_reads = 0usize;
+    let mut added_bytes = 0u64;
+    let sub_now = diag_ds_stream_enabled().then(Instant::now);
     if let Some(lane) = g.lanes.get_mut(&id) {
         for cmd in std::mem::take(&mut lane.unsubmitted) {
             let seq = next_seq;
@@ -1134,7 +1911,16 @@ fn submit_locked(g: &mut Lanes, id: u64) {
             match cmd {
                 Command::Read(r) => {
                     let page_vas = snapshot_page_vas(&r);
-                    lane.reads.push_back((seq, SubmittedRead { req: r, page_vas }));
+                    added_reads += 1;
+                    added_bytes = added_bytes.saturating_add(r.destination_size as u64);
+                    lane.reads.push_back((
+                        seq,
+                        SubmittedRead {
+                            req: r,
+                            page_vas,
+                            submitted_at: sub_now,
+                        },
+                    ));
                 }
                 Command::Status(s) => lane.statuses.push_back((seq, s)),
             }
@@ -1142,6 +1928,14 @@ fn submit_locked(g: &mut Lanes, id: u64) {
         lane.flush();
     }
     g.next_seq = next_seq;
+    if added_reads > 0 {
+        g.queued_reads = g.queued_reads.saturating_add(added_reads);
+        g.queued_bytes = g.queued_bytes.saturating_add(added_bytes);
+        let _ = g.refresh_burst();
+    }
+    if sub_now.is_some() {
+        diag_ds_note_queue_snapshot(g, None);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1199,8 +1993,12 @@ pub unsafe extern "system" fn gta6_pc_ds_submit_and_status(
             }
         }
     } else {
-        let logical_cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let cap = current_active_worker_cap(logical_cpus.clamp(2, 4), logical_cpus, g.sync_waiters);
+        let cap = current_active_worker_cap(
+            sched.total_workers,
+            sched.logical_cpus,
+            g.sync_waiters,
+            g.burst_active,
+        );
         if g.active_workers < cap {
             sched.work.notify_all();
         }
@@ -1398,6 +2196,7 @@ mod pc_v2_tests {
                 name: std::ptr::null(),
             },
             page_vas: None,
+            submitted_at: None,
         };
         assert_eq!(execute_request(&sub_ok), Ok(()));
         assert_eq!(dst_buf[0], 0xAA);
@@ -1420,6 +2219,7 @@ mod pc_v2_tests {
                 name: std::ptr::null(),
             },
             page_vas: None,
+            submitted_at: None,
         };
         assert_eq!(execute_request(&sub_hdr), Ok(()));
         assert_eq!(&hdr_dst[0..4], b"ETPF");
@@ -1429,19 +2229,19 @@ mod pc_v2_tests {
         let mut bad_sub = sub_ok.req;
         bad_sub.options = OPT_BCPACK_MASK;
         assert_eq!(
-            execute_request(&SubmittedRead { req: bad_sub, page_vas: None }),
+            execute_request(&SubmittedRead { req: bad_sub, page_vas: None, submitted_at: None }),
             Err(ERROR_INVALID_DATA_HR)
         );
         let mut oob_sub = sub_ok.req;
         oob_sub.offset = pack.file_len;
         assert_eq!(
-            execute_request(&SubmittedRead { req: oob_sub, page_vas: None }),
+            execute_request(&SubmittedRead { req: oob_sub, page_vas: None, submitted_at: None }),
             Err(ERROR_HANDLE_EOF_HR)
         );
         let mut wrong_dst = sub_ok.req;
         wrong_dst.destination_size = (ch1.uncomp_len - 4096) as u32;
         assert_eq!(
-            execute_request(&SubmittedRead { req: wrong_dst, page_vas: None }),
+            execute_request(&SubmittedRead { req: wrong_dst, page_vas: None, submitted_at: None }),
             Err(ERROR_INVALID_DATA_HR)
         );
 
@@ -1706,6 +2506,7 @@ mod pc_v2_tests {
                 name: std::ptr::null(),
             },
             page_vas: None,
+            submitted_at: None,
         };
         assert_eq!(execute_request(&cz_sub), Err(ERROR_INVALID_DATA_HR));
 
@@ -1714,19 +2515,58 @@ mod pc_v2_tests {
 
     #[test]
     fn ds_active_3d_concurrency_and_bg_affinity_policy() {
-        // Loading/warp (!active_3d) always gets full 4-worker pool across all CPU sizes.
-        assert_eq!(max_active_ds_workers_eval(4, 12, false, None), 4);
-        assert_eq!(max_active_ds_workers_eval(4, 16, false, None), 4);
-        assert_eq!(max_active_ds_workers_eval(4, 8, false, None), 4);
-        // Active 3D caps <=12T (e.g. 6C/12T Ryzen 5 5600XT) to 2 and >12T (8C/16T) to 3.
-        assert_eq!(max_active_ds_workers_eval(4, 12, true, None), 2);
-        assert_eq!(max_active_ds_workers_eval(4, 8, true, None), 2);
-        assert_eq!(max_active_ds_workers_eval(4, 16, true, None), 3);
-        assert_eq!(max_active_ds_workers_eval(4, 24, true, None), 3);
-        // Explicit diagnostic override respected and clamped to total workers.
-        assert_eq!(max_active_ds_workers_eval(4, 12, true, Some(1)), 1);
-        assert_eq!(max_active_ds_workers_eval(4, 12, true, Some(4)), 4);
-        assert_eq!(max_active_ds_workers_eval(2, 4, true, Some(4)), 2);
+        // Pool sizing scales cleanly with bg-isolated logical cores (12T -> 6, 16T+ -> 8).
+        assert_eq!(ds_pool_worker_count(2), 2);
+        assert_eq!(ds_pool_worker_count(4), 4);
+        assert_eq!(ds_pool_worker_count(8), 4);
+        assert_eq!(ds_pool_worker_count(12), 6);
+        assert_eq!(ds_pool_worker_count(16), 8);
+        assert_eq!(ds_pool_worker_count(24), 8);
+
+        // Loading/warp (!active_3d) always gets full pool across all CPU sizes.
+        assert_eq!(max_active_ds_workers_eval(6, 12, false, false, None), 6);
+        assert_eq!(max_active_ds_workers_eval(8, 16, false, false, None), 8);
+        assert_eq!(max_active_ds_workers_eval(4, 8, false, false, None), 4);
+
+        // Steady-state live 3D (burst_active=false) protects 1% low: <=12T -> 2, >12T -> 3.
+        assert_eq!(max_active_ds_workers_eval(6, 12, true, false, None), 2);
+        assert_eq!(max_active_ds_workers_eval(4, 8, true, false, None), 2);
+        assert_eq!(max_active_ds_workers_eval(8, 16, true, false, None), 3);
+        assert_eq!(max_active_ds_workers_eval(8, 24, true, false, None), 3);
+
+        // Backlog burst during cutscene warps / MLO loads (burst_active=true) unlocks full pool!
+        assert_eq!(max_active_ds_workers_eval(6, 12, true, true, None), 6);
+        assert_eq!(max_active_ds_workers_eval(8, 16, true, true, None), 8);
+        assert_eq!(max_active_ds_workers_eval(4, 8, true, true, None), 4);
+
+        // Explicit diagnostic override respected (overrides burst too) and clamped to total workers.
+        assert_eq!(max_active_ds_workers_eval(6, 12, true, true, Some(1)), 1);
+        assert_eq!(max_active_ds_workers_eval(6, 12, true, false, Some(4)), 4);
+        assert_eq!(max_active_ds_workers_eval(8, 16, true, false, Some(8)), 8);
+        assert_eq!(max_active_ds_workers_eval(2, 4, true, false, Some(4)), 2);
+
+        // Burst hysteresis: enters at >=64 reads or >=8 MiB, holds until <=16 reads & <=2 MiB.
+        assert!(!ds_burst_next_state(false, 63, 7 * 1024 * 1024));
+        assert!(ds_burst_next_state(false, 64, 0));
+        assert!(ds_burst_next_state(false, 1, 8 * 1024 * 1024));
+        assert!(ds_burst_next_state(true, 32, 1024 * 1024));
+        assert!(ds_burst_next_state(true, 10, 3 * 1024 * 1024));
+        assert!(!ds_burst_next_state(true, 16, 2 * 1024 * 1024));
+        assert!(!ds_burst_next_state(true, 0, 0));
+
+        // Global FIFO cross-lane fairness: higher class always wins; equal class picks smallest seq.
+        assert_eq!(
+            pick_next_lane_id_from_iter([(1, 2, Some(500)), (2, 2, Some(12)), (3, 2, Some(99))]),
+            Some(2)
+        );
+        assert_eq!(
+            pick_next_lane_id_from_iter([(1, 1, Some(1)), (2, 2, Some(999)), (3, 2, None)]),
+            Some(2)
+        );
+        assert_eq!(
+            pick_next_lane_id_from_iter([(1, 2, None), (2, 0, None)]),
+            None
+        );
 
         // Background worker affinity excludes Core 0 SMT pair (0x0003) and audio core on >=8T CPUs.
         // 6C/12T (0x0FFF): audio=highest bit 0x0800, Core 0=0x0003 -> 0x07FC (9 logical CPUs).
@@ -1735,6 +2575,116 @@ mod pc_v2_tests {
         assert_eq!(crate::pc_audio::bg_worker_affinity_mask(0xFFFF), 0xDFFC);
         // 4C/4T (0x000F): excludes audio bit 0x0008 -> 0x0007.
         assert_eq!(crate::pc_audio::bg_worker_affinity_mask(0x000F), 0x0007);
+    }
+
+    #[test]
+    fn overlapped_concurrent_reads_and_reused_inflater_parity() {
+        let dir = temp_dir("overlapped_zlib");
+        let path = dir.join("test_overlapped.bin");
+        // Build a 1 MiB deterministic file with 32 x 32 KiB distinct blocks.
+        let mut raw = vec![0u8; 32 * 32768];
+        for blk in 0..32usize {
+            for j in 0..32768usize {
+                raw[blk * 32768 + j] = ((blk * 37 + j * 13 + (j >> 8)) & 0xFF) as u8;
+            }
+        }
+        std::fs::write(&path, &raw).unwrap();
+
+        let ds = Arc::new(
+            open_ds_file_with_mode(&path, TtpfOpenMode::LegacyDefaultWithV2Guard)
+                .expect("open overlapped DsFile"),
+        );
+        let raw_arc = Arc::new(raw);
+
+        // 8 concurrent threads issuing interleaved overlapped reads against the single DsFile handle.
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let ds_c = Arc::clone(&ds);
+            let raw_c = Arc::clone(&raw_arc);
+            handles.push(std::thread::spawn(move || {
+                let mut dst = vec![0u8; 32768];
+                for iter in 0..64usize {
+                    let blk = (tid * 7 + iter * 5) % 32;
+                    let off = (blk * 32768) as u64;
+                    let sub = SubmittedRead {
+                        req: DsRequest {
+                            options: 0,
+                            source: (&*ds_c as *const DsFile).cast(),
+                            offset: off,
+                            source_size: 32768,
+                            destination: dst.as_mut_ptr().cast(),
+                            destination_size: 32768,
+                            page_offset: 0,
+                            intermediate_size: 0,
+                            tag: 0,
+                            name: std::ptr::null(),
+                        },
+                        page_vas: None,
+                        submitted_at: None,
+                    };
+                    assert_eq!(execute_request(&sub), Ok(()));
+                    assert_eq!(&dst[..], &raw_c[blk * 32768..(blk + 1) * 32768]);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("overlapped reader thread panicked");
+        }
+
+        // EOF check past file end fails cleanly with ERROR_HANDLE_EOF_HR.
+        let mut eof_dst = vec![0u8; 4096];
+        let eof_sub = SubmittedRead {
+            req: DsRequest {
+                options: 0,
+                source: (&*ds as *const DsFile).cast(),
+                offset: raw_arc.len() as u64,
+                source_size: 4096,
+                destination: eof_dst.as_mut_ptr().cast(),
+                destination_size: 4096,
+                page_offset: 0,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            },
+            page_vas: None,
+            submitted_at: None,
+        };
+        assert_eq!(execute_request(&eof_sub), Err(ERROR_HANDLE_EOF_HR));
+
+        // Reusable Inflate handles RFC 1950 + trailing padding + raw deflate + error recovery on the SAME instance.
+        let mut inf = zlib_rs::Inflate::new(true, 15);
+        let payload_a: Vec<u8> = (0..16384).map(|i| ((i * 29) & 0xFF) as u8).collect();
+        let payload_b: Vec<u8> = (0..24576).map(|i| ((i * 53 + 7) & 0xFF) as u8).collect();
+        let mut comp_a = vec![0u8; zlib_rs::compress_bound(payload_a.len()) + 512];
+        let len_a = zlib_rs::compress_slice(&mut comp_a, &payload_a, zlib_rs::DeflateConfig::new(6))
+            .0
+            .len();
+        // Keep 256 zero-padding bytes at tail (mimicking 4KB-aligned comp_span).
+        let comp_a_padded = &comp_a[..len_a + 256];
+        let mut out_a = vec![0u8; payload_a.len()];
+        assert_eq!(inflate_exact_reused(&mut inf, &mut out_a, comp_a_padded, true), Ok(payload_a.len()));
+        assert_eq!(out_a, payload_a);
+
+        // Raw deflate (-15) stream on the exact same Inflate instance after RFC 1950!
+        let mut comp_b_raw = vec![0u8; zlib_rs::compress_bound(payload_b.len())];
+        let raw_cfg = zlib_rs::DeflateConfig {
+            window_bits: -15,
+            ..zlib_rs::DeflateConfig::new(6)
+        };
+        let len_b = zlib_rs::compress_slice(&mut comp_b_raw, &payload_b, raw_cfg)
+            .0
+            .len();
+        let mut out_b = vec![0u8; payload_b.len()];
+        assert!(inflate_exact_reused(&mut inf, &mut out_b, &comp_b_raw[..len_b], true).is_err());
+        assert_eq!(inflate_exact_reused(&mut inf, &mut out_b, &comp_b_raw[..len_b], false), Ok(payload_b.len()));
+        assert_eq!(out_b, payload_b);
+
+        // Subsequent RFC 1950 stream after raw-deflate & error recovers cleanly.
+        out_a.fill(0);
+        assert_eq!(inflate_exact_reused(&mut inf, &mut out_a, &comp_a[..len_a], true), Ok(payload_a.len()));
+        assert_eq!(out_a, payload_a);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

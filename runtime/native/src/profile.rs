@@ -4329,6 +4329,7 @@ pub fn on_present_frame(frame: u64) {
                 "PROFILE: Auto-exit triggered cleanly at Frame #{frame} (t_anc={t_anc:.2}s)"
             ));
             let _ = crate::pipeline::flush_disk_cache_bounded(std::time::Duration::from_secs(2));
+            crate::framegen::shutdown_and_log_summary("PROF_AUTO_EXIT");
             crate::pipeline::log_pso_and_com_exit_summary("PROF_AUTO_EXIT");
             present::log_debug_error_summary("PROF_AUTO_EXIT");
             crate::timer_res::shutdown("PROF_AUTO_EXIT", true);
@@ -5078,9 +5079,10 @@ pub fn finalize_and_write_report(reason: &str) {
         "================================================================================"
     );
     let _ = writeln!(out, "doomsday WINDOWS NATIVE PROFILER REPORT ({reason})");
+    let upscale_desc = crate::fsr::active_upscaler_summary(disp_w, disp_h);
     let _ = writeln!(
         out,
-        "Display: {disp_w}x{disp_h} (1:1 Native, External Upscaler=OFF, FrameGen=OFF) | Anchor=Frame #{anchor_f}"
+        "Display: {disp_w}x{disp_h} ({upscale_desc}) | Anchor=Frame #{anchor_f}"
     );
     let (eff_s0, eff_s1) = effective_window_secs().unwrap_or_else(|| (start_sec(), end_sec()));
     let _ = writeln!(

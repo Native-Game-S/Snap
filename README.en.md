@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.0.17a`)**: installable; 3D free roam, story missions, and driving work; **Targeted KBM Hotfix on top of `0.0.17`** (carries ONLY this single fix — native graphics runtime, shaders, PSO manifests, and relinked `doomsday.exe` are 100% unchanged from `0.0.17`), fixing the Chapter 1 Finale rapid-tap `[LMB]` struggle QTE (`321` behind-grapple white ring) unresponsive bug via native `ActionNode::DispatchInputEvent (0x041c6040)` event dispatch and a lossless `DigitalEdgeState` rapid-tap edge queue (verified at 10 Hz / 5 Hz on RX 9070; also restores melee combo input buffering; Xbox controller 100% untouched). Users on `0.0.17` skip ALL Steps 1–8 (zero recook, zero PSO re-prewarm) and only sync `doomsday_platform.dll`. Retains all `0.0.17` performance-closure gains (BUG #11 particle avalanche fix `19 → 62.2–66.8 fps`, 1% low command-recording optimizations, and PSO Hot-Seed Rounds 4+5 `G6SD0002` `3,251` keys with `0/0.0 ms` clean first-run `WORLD_ANCHOR` hits). Native 1440p 1:1 max quality (no upscaling): RX 9070 **`60.8–61.3 fps`** downtown (`city_1209` `16.32 ms` / `city_2148` `16.44 ms`, both `0` frames `>33.3 ms`) / **`55.8 fps`** driving (`17.91 ms`) / `72.75 fps` opening regression (`0` frames `>33.3 ms`); RTX 4060 Ti 16 GB (measured on `0.0.15`; not re-tested on `0.0.17a`) clean first run **`25.8 fps`** downtown (`25.3 fps` warm). Hardware verified on real machines so far: **AMD RX 9070 16 GB (Win11)**, **AMD RDNA2 `0x13C0` (Win11, exact `32.0.21045.35002` driver full `96,375/96,375` Step 8 prewarm verified)**, and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2)**. Roadmap: general performance optimization -> fine-grained graphics options & settings UI -> 8 GB VRAM / older-architecture support (see System Requirements). Per-release notes are below.
+> **Status (`0.0.18`)**: installable; 3D free roam, story missions, driving, in-game graphics settings, upscaling/frame generation, and native Mods work; **Major Feature & Fix Release** merging 7 branches: (1) **In-Game Native Display & Per-Item Graphics Settings UI** (66 active + 14 expert streaming settings, 15 s resolution rollback, live DXGI VRAM bar, compact/detailed OSD), **AMD FSR 3.1+ Upscaling** (render scale/RCAS sharpening; default remains native TAA2 1:1), and **AMD FSR 3 Frame Generation** (explicit dispatch, OFF by default with 0 FG DLL loads, 4K split UI RT, dual-metric OSD, bundled official signed AMD FidelityFX SDK 2.0 DLLs 83.34 MiB + 129 Ultra* PSOs in built-in hot-seed); (2) **Native Mod Loader** (`Mods/<name>/`, in-game `MOD 管理` tab with `ws_start/ws_stop` hot toggle, native Phone 11th-slot Mod icon, strict 10-section W^X PE with sorted `.reloc` restoring ASLR, Win32 `WM_KEY*` keyboard path eliminating overlay key bleed); (3) **KBM Improvements** (driving camera auto-center natively disabled for KBM, car hotwire reworked to Hold-`R` 1.80 s with 360° `[R]` ring, BUG #18 hold-`↑` phone/AI peek & BUG #19 `[TAB]` equip / `Q` conflict fixed; Xbox controller 100% untouched); (4) **BUG #20 & #21 Fixes** (overlapped async I/O + thread-local zlib + FIFO lanes cut cutscene-teleport streaming wait by >50%; `Alt`/`SC_KEYMENU`/modal-loop/clean-exit `Alt+F4` watchdog false-kill `0xDEAD6903` eliminated). Default 1440p 1:1 max quality (TAA2, FG OFF) on RX 9070: **`61.49 fps`** downtown (`16.26 ms`, `1% low 24.23 ms`) / **`56.23 fps`** driving (`17.78 ms`, `1% low 24.50 ms`, `0` frames `>33.3 ms`) / clean first run `cold_compile=0 / load_miss=0 / fg_fresh_pso=0`. Hardware verified so far: **AMD RX 9070 16 GB (Win11)**, **AMD RDNA2 `0x13C0` (Win11)**, and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2; Phase 4 verified FSR 67% + FG `Nat 30 -> Disp 60`, final merged 0.0.18 binary not re-tested remotely)**. Per-release notes are below.
 >
 > **Open-Source Release (GNU GPL v3.0)**: The **core native runtime source (`runtime/native/`, `runtime/platform/`) and full offline toolchain (`tools/pe_relinker/`, `tools/rpf9_cooker/`, `tools/bink_cooker/`, `tools/pso_prewarm/`, `tools/shader_compiler/`, `tools/arch_guard/`, etc.) are now open-source under GNU GPL v3.0**. Anyone can inspect the code, run `bridge_guard.py`, and build directly from source to independently verify our zero-forwarding, zero-translation native D3D12 architecture.
 > - GitHub: https://github.com/Native-Game-S/doomsday
@@ -28,9 +28,32 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ---
 
-## Release Notes (`0.0.17a`)
+## Release Notes (`0.0.18`)
 
-### doomsday 0.0.17a Targeted KBM Hotfix (Built on `0.0.17`, Only 1 Fix, Zero Recook / Zero Re-Prewarm)
+### doomsday 0.0.18 Major Feature & Fix Release (Upscaling / Frame Gen / Graphics Settings UI / Native Mods / KBM & BUG #18–#21)
+
+- **In-Game Native Display & Per-Item Graphics Settings UI, AMD FSR 3.1+ Upscaling, and AMD FSR 3 Frame Generation**:
+  - Added native Display & per-item Graphics Settings tabs inside Pause → Settings (66 active settings + 14 expert streaming settings, 15 s resolution rollback, live DXGI VRAM bar, and compact/detailed `F10` OSD);
+  - Integrated native **AMD FSR 3.1+ Upscaling** (render scale & RCAS sharpening; default remains native TAA2 1:1 with zero quality downgrade) and **AMD FSR 3 Frame Generation** (explicit `NO_SWAPCHAIN_CONTEXT_NOTIFY` dispatch, OFF by default with `0` FG DLL loads, 4K split UI RT, mandatory dual-metric OSD `Nat XX -> Disp ZZ [FG x2]`);
+  - Bundled official signed MIT **AMD FidelityFX SDK 2.0** runtime DLLs (`loader` + `upscaler` 55.00 MiB + `framegeneration` 28.30 MiB = 83.34 MiB total, auto-synced by the launcher) and merged 129 `Ultra*` PSOs into the built-in manifest (`106,696` rows, `3,594` seed keys, clean first run `cold_compile=0 / load_miss=0 / fg_fresh_pso=0`).
+- **Native Mod Loader & Native Phone Mod Icon**:
+  - Added `Mods/<name>/` native loader with in-game `MOD 管理` hot toggle (`ws_start`/`ws_stop`, e.g., `WorldSmith`), native 11th-slot Phone `"Mod"` icon (zero overhead when no mods are installed);
+  - Rebuilt PE output into a strict 10-section W^X layout with sorted `.reloc` restoring high-entropy ASLR, and switched keyboard capture to Win32 `WM_KEY*` so `WH_KEYBOARD_LL` overlays cleanly consume keys without game bleed-through.
+- **Native KBM Improvements (Xbox Controller 100% Untouched)**:
+  - **Driving Free-Look Camera Auto-Center Natively Disabled**: Patched `0x007c5ee1` so KBM driving camera holds its angle (`0.00°` drift) while hot-switching to Gamepad immediately restores native auto-centering;
+  - **Car Hotwire Reworked to Hold-`R` (1.80 s)**: Replaced legacy LMB/Space/Enter and synthetic dual-stick emulation with native Hold-`R` + 360° `[R]` ring and adapted help prompt; Gamepad dual-semicircle untouched;
+  - **BUG #18 & #19**: Added 250 ms `KbmKeyGestureArbiter` and hash-only `ActionNode` resolution (short-tap `↑` opens Phone, hold `↑` opens AI Peek without misfire); moved weapon-locker equip to `[TAB]`, restored `87` to `RMB`, and added `CoverPromptSuppressor` so `Q` no longer collides.
+- **Streaming & Stability Fixes (BUG #20 & #21)**:
+  - **BUG #20 (Slow Cutscene-Teleport Interior/Building Streaming)**: Added `OverlappedHandle` async overlapped reads, thread-local reusable `zlib_rs::Inflate`, FIFO fair lane scheduling, and backlog burst hysteresis in `pc_storage.rs`, cutting RX 9070 `mark_005` placement time from `7.99 s` to **`3.78 s` (`-52.7%`)**;
+  - **BUG #21 (`0xDEAD6903` Watchdog False-Kill)**: Swallowed standalone `Alt` `SC_KEYMENU`/`SC_MOUSEMENU`, paused the 15 s no-new-present watchdog during modal loops/drag/minimize (strictly keeping 3 s GPU/Present breakers untouched), added `mark_clean_exit()` + 256 KiB `BufWriter` flush on `WM_CLOSE` (`Alt` idle 20+ s unaffected, `Alt+F4` exits cleanly with `ExitCode=0`).
+- **Incremental Upgrade**:
+  - Users upgrading from `0.0.17` / `0.0.17a` automatically skip Steps 1–6 (~280 GB assets, all 789 movies, and shaders), sync the bundled FFX SDK 2.0 DLLs, and quickly refresh Steps 7–8 (executable relink + updated PSO seed).
+- **Known Issues (Honest Status)**:
+  - **Default 1440p 1:1 Max Quality (TAA2, FG OFF)**: RX 9070 steady-state measures `city_1209` **`16.26 ms (61.49 fps, 1% low 24.23 ms [1.49×], 1 >33.3 ms)`** and `drive_real` **`17.78 ms (56.23 fps, 1% low 24.50 ms [1.38×], 0 >33.3 ms)`** — `drive_real` average and 1% low ratios at native 1:1 remain above target (users can now tune graphics settings or enable FSR 3.1+ / FG in-game);
+  - **Restart-Only Graphics Settings**: `25` settings (including several `Ultra*` items) require restarting the game to take effect;
+  - **Untested Environments**: HDR (SDR swapchain read-only), dual physical monitors, physical high-refresh VRR FG pacing feel, 6-core/12-thread physical CPUs, and remote **RTX 4060 Ti** re-test on the final merged `0.0.18` binary (Phase 4 branch verified RTX 4060 Ti 1440p FSR 67% + FG `Nat 30 -> Disp 60`).
+
+### Previous Release Summary (`0.0.17a`)
 
 - **Chapter 1 Finale Rapid-Tap `[LMB]` Struggle QTE Fix (P0, Xbox Controller 100% Untouched)**:
   - **Native `ActionNode::DispatchInputEvent (0x041c6040)` Dispatch**: RAGE's struggle meter state machine (`0x04672fa0 → 0x04673b10`) and melee combo input buffer (`cb3 @ 0x04639240`) consume native action event callbacks (`cb1 @ 0x046558a0`, `cb2 @ 0x046558c0`, `cb3`) rather than polling `GetCurVal()`. Added generic zero-whitelist event dispatch adhering strictly to each `SimpleBinding`'s native trigger mode (`mode == 3` rising-edge-only 1:1 counting; `mode == 6` continuous while-down);
@@ -139,9 +162,9 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ---
 
-## System Requirements (as of `0.0.17`)
+## System Requirements (as of `0.0.18`)
 
-> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.17`** (`v0.0.17`) release, without exaggeration or omitted limitations.
+> **Honest Compatibility Notice**: All hardware and platform compatibility statements below reflect actual testing as of the **`0.0.18`** (`v0.0.18`) release, without exaggeration or omitted limitations.
 
 ### Overview
 
@@ -179,7 +202,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16), including `doomsday-0.0.16.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18), including `doomsday-0.0.18.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
 2. Double-click `doomsday启动器.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
@@ -234,11 +257,13 @@ Output artifacts in `target/release/`:
 #### Run Core Unit Tests & Architecture Guard
 
 ```powershell
+# Core unit tests (328 total across runtime + offline tools)
 cargo test --release --locked -p gta6_native --lib
 cargo test --release --locked -p gta6_platform --lib
 cargo test --release --locked -p pe_relinker
 cargo test --release --locked -p rpf9_cooker
 cargo test --release --locked -p bink_cooker
+cargo test --release --locked -p pso_prewarm
 
 # Architecture guard: verify runtime/ line count, bridge markers & 4B/5B inventory (expects EXIT 0)
 python tools/arch_guard/bridge_guard.py --report --check-inventory
@@ -254,7 +279,7 @@ $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=home$([char]31)--remap
 cargo build --release --locked --workspace
 ```
 
-With the same Rust MSVC toolchain, all 9 built artifacts (`doomsday_native.dll`, `doomsday_platform.dll`, `pe_relinker.exe`, `rpf9_cooker.exe`, `bink_cooker.exe`, `shader_compiler.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `xm_c.dll`) match the shipped `doomsday-0.0.17a.zip` **9/9 bit-for-bit by SHA-256** (see [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6).
+With the same Rust MSVC toolchain, all 9 built artifacts (`doomsday_native.dll`, `doomsday_platform.dll`, `pe_relinker.exe`, `rpf9_cooker.exe`, `bink_cooker.exe`, `shader_compiler.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `xm_c.dll`) match the shipped `doomsday-0.0.18.zip` **9/9 bit-for-bit by SHA-256** (see [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6).
 
 ---
 
@@ -359,7 +384,8 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.15` (`seq=868`, [`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
 | `doomsday-0.0.16` (`seq=881`, [`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
 | `doomsday-0.0.17` (`seq=904`, [`v0.0.17`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
-| **`doomsday-0.0.17a`** (`seq=910`, [`v0.0.17a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17a)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full core source now open-source under GPL-3.0. |
+| `doomsday-0.0.17a` (`seq=910`, [`v0.0.17a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17a)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full core source now open-source under GPL-3.0. |
+| **`doomsday-0.0.18`** (`seq=949`, [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full 0.0.18 core source synced on `main`/`source` & `v0.0.18` (GPL-3.0). |
 
 ---
 
@@ -369,12 +395,13 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 .
 ├── Cargo.toml                        # Complete 9-crate Rust workspace (runtime + all offline tools)
 ├── Cargo.lock                        # Locked Rust dependencies for offline/reproducible builds
-├── VERSION                           # Current semantic version (0.0.17a)
+├── VERSION                           # Current semantic version (0.0.18)
 ├── COPYING                           # Full GNU GPL v3.0 license text
 ├── LICENSE                           # License overview & component boundaries (GPL-3.0 core / MIT launcher)
-├── THIRD_PARTY_NOTICES.txt           # Third-party permissive & Microsoft redistributable notices
+├── THIRD_PARTY_NOTICES.txt           # Third-party permissive & Microsoft/AMD redistributable notices
 ├── AGENTS.md                         # Zero-bridge native architecture rules & verification standards
 ├── README.md / README.en.md          # Bilingual documentation, build instructions & release history
+├── mods_sdk/ / examples/             # GNU GPL v3.0: native Mod pure-C ABI header & sample mods
 ├── runtime/                          # GNU GPL v3.0: core native runtime libraries
 │   ├── minidump.rs                   # BlackBox crash minidump helper
 │   ├── native/                       # doomsday_native.dll (D3D12 native graphics/memory/sync/DXR/OSD)

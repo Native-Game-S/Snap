@@ -1,19 +1,25 @@
-//! Native PC AMD FidelityFX / FSR 3.1+ loader (`amd_fidelityfx_dx12.dll`).
+//! Native PC AMD FidelityFX / FSR 3.1+ loader and render-scale controller.
 //!
-//! Invokes official PC `amd_fidelityfx_dx12.dll` (`ffxCreateContext` / `ffxDestroyContext` /
-//! `ffxDispatch` / `ffxQuery`) directly with RAGE's native PC `ID3D12Device*`,
-//! `ID3D12GraphicsCommandList*`, and `ID3D12Resource*` pointers. When `amd_fidelityfx_dx12.dll`
-//! is absent, honestly reports `FFX_API_RETURN_ERROR_RUNTIME_ERROR` (`0` fake contexts,
-//! `0` silent no-op dispatches).
+//! Invokes official PC FidelityFX SDK 2.0 (`amd_fidelityfx_loader_dx12.dll` +
+//! sibling `amd_fidelityfx_upscaler_dx12.dll`, with fallback to legacy
+//! `amd_fidelityfx_dx12.dll`) directly using RAGE's native PC `ID3D12Device*`,
+//! `ID3D12GraphicsCommandList*`, and `ID3D12Resource*` pointers. When the
+//! official PC DLLs are absent, honestly reports unavailable (`0` fake
+//! contexts, `0` silent no-op dispatches) and falls back to native TAA2.
 
 #![allow(non_snake_case)]
 
+use parking_lot::Mutex;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LoadLibraryW,
+    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+};
 
 use crate::safety;
 
@@ -22,6 +28,55 @@ pub const FFX_API_RETURN_ERROR_PARAMETER: u32 = 1;
 pub const FFX_API_RETURN_ERROR_RUNTIME_ERROR: u32 = 2;
 
 const FFX_API_QUERY_DESC_TYPE_GETVERSIONS: u64 = 0x0000_0004;
+const FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE: u64 = 0x0001_0000;
+const FFX_API_DISPATCH_DESC_TYPE_UPSCALE: u64 = 0x0001_0001;
+
+pub const RAGE_UPSCALER_TAA2: u32 = 6;
+pub const RAGE_UPSCALER_FSR: u32 = 7;
+const AVAIL_BIT_FSR: u8 = 0x40;
+
+const LOADER_DLL_NAME: &str = "amd_fidelityfx_loader_dx12.dll";
+const UPSCALER_DLL_NAME: &str = "amd_fidelityfx_upscaler_dx12.dll";
+const LEGACY_DLL_NAME: &str = "amd_fidelityfx_dx12.dll";
+
+/// Retail `0x03e3fbf0` `scalingMode` fraction table for modes `0..=10` (50%..=100%).
+/// Modes `11..=15` (`125%..250%` SSAA) are intentionally excluded.
+pub const RETAIL_SCALING_MODES: [(u32, u32); 11] = [
+    (1, 1),   // 0: 100.00%
+    (1, 2),   // 1: 50.00%
+    (2, 3),   // 2: 66.67%
+    (3, 4),   // 3: 75.00%
+    (4, 5),   // 4: 80.00%
+    (5, 6),   // 5: 83.33%
+    (7, 8),   // 6: 87.50%
+    (9, 10),  // 7: 90.00%
+    (11, 12), // 8: 91.67%
+    (14, 15), // 9: 93.33%
+    (29, 30), // 10: 96.67%
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpscaleMode {
+    Taa2,
+    Fsr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderScaleConfig {
+    pub scale: f32,
+    pub scaling_mode: i32,
+    pub label: &'static str,
+    pub is_default: bool,
+}
+
+impl RenderScaleConfig {
+    pub const NATIVE_DEFAULT: Self = Self {
+        scale: 1.0,
+        scaling_mode: 0,
+        label: "native_100",
+        is_default: true,
+    };
+}
 
 #[repr(C)]
 pub struct FfxApiHeader {
@@ -39,6 +94,61 @@ struct FfxQueryVersions {
     version_names: *mut *const i8,
 }
 
+/// Read-only view of `ffxCreateContextDescUpscale` (`type = 0x0001_0000`) for diagnostics.
+#[repr(C)]
+struct FfxCreateContextDescUpscalePrefix {
+    header: FfxApiHeader,
+    flags: u32,
+    max_render_w: u32,
+    max_render_h: u32,
+    max_upscale_w: u32,
+    max_upscale_h: u32,
+}
+
+#[repr(C)]
+struct FfxApiResourceView {
+    resource: *mut c_void,
+    res_type: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_count: u32,
+    flags: u32,
+    usage: u32,
+    state: u32,
+    _pad: u32,
+}
+
+/// Read-only view of `ffxDispatchDescUpscale` (`type = 0x0001_0001`) for diagnostics.
+#[repr(C)]
+struct FfxDispatchDescUpscaleView {
+    header: FfxApiHeader,
+    command_list: *mut c_void,
+    color: FfxApiResourceView,
+    depth: FfxApiResourceView,
+    motion_vectors: FfxApiResourceView,
+    exposure: FfxApiResourceView,
+    reactive: FfxApiResourceView,
+    transparency_and_composition: FfxApiResourceView,
+    output: FfxApiResourceView,
+    jitter_x: f32,
+    jitter_y: f32,
+    mv_scale_x: f32,
+    mv_scale_y: f32,
+    render_w: u32,
+    render_h: u32,
+    upscale_w: u32,
+    upscale_h: u32,
+    enable_sharpening: u8,
+    _pad_sharp: [u8; 3],
+    sharpness: f32,
+    frame_time_delta: f32,
+    pre_exposure: f32,
+    reset: u8,
+    _pad_reset: [u8; 3],
+}
+
 type FnCreate = unsafe extern "system" fn(*mut *mut c_void, *mut FfxApiHeader, *const c_void) -> u32;
 type FnDestroy = unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> u32;
 type FnDispatch = unsafe extern "system" fn(*mut *mut c_void, *const FfxApiHeader) -> u32;
@@ -50,55 +160,671 @@ struct PcFfxDll {
     destroy: FnDestroy,
     dispatch: FnDispatch,
     query: FnQuery,
+    is_sdk2_loader: bool,
 }
 unsafe impl Send for PcFfxDll {}
 unsafe impl Sync for PcFfxDll {}
 
 static PC_FFX: OnceLock<Option<PcFfxDll>> = OnceLock::new();
+static UPSCALE_MODE_CFG: OnceLock<Mutex<UpscaleMode>> = OnceLock::new();
+static RENDER_SCALE_CFG: OnceLock<Mutex<RenderScaleConfig>> = OnceLock::new();
+static FSR_SHARPNESS_CFG: OnceLock<Mutex<f32>> = OnceLock::new();
+
+static CREATE_CALLS: AtomicU32 = AtomicU32::new(0);
+static CREATE_OK: AtomicU32 = AtomicU32::new(0);
+static CREATE_ERR: AtomicU32 = AtomicU32::new(0);
+static DESTROY_CALLS: AtomicU32 = AtomicU32::new(0);
+static DISPATCH_TOTAL: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_OK: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_ERR: AtomicU64 = AtomicU64::new(0);
+static FIRST_DISPATCH_ERR: AtomicU32 = AtomicU32::new(0);
+static LAST_SELECTED_MODE: AtomicU32 = AtomicU32::new(RAGE_UPSCALER_TAA2);
+
+pub fn parse_upscale_mode_str(raw: &str) -> Option<UpscaleMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "taa2" | "taa" | "native" | "off" | "default" | "6" => Some(UpscaleMode::Taa2),
+        "fsr" | "fsr3" | "fsr31" | "fsr3.1" | "fsr4" | "7" => Some(UpscaleMode::Fsr),
+        _ => None,
+    }
+}
+
+pub fn parse_scaling_mode_str(raw: &str) -> Option<RenderScaleConfig> {
+    let mode = raw.trim().parse::<usize>().ok()?;
+    let &(num, den) = RETAIL_SCALING_MODES.get(mode)?;
+    let scale = (num as f32) / (den as f32);
+    Some(RenderScaleConfig {
+        scale,
+        scaling_mode: mode as i32,
+        label: if mode == 0 { "scaling_mode_0" } else { "scaling_mode" },
+        is_default: false,
+    })
+}
+
+pub fn parse_render_scale_str(raw: &str) -> Option<RenderScaleConfig> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let norm = t.replace(['-', ' '], "_");
+    match norm.as_str() {
+        "native" | "native_aa" | "nativeaa" | "off" => {
+            return Some(RenderScaleConfig {
+                scale: 1.0,
+                scaling_mode: 0,
+                label: "native_100",
+                is_default: false,
+            });
+        }
+        "ultra_quality" | "ultraquality" | "uq" => {
+            return Some(RenderScaleConfig {
+                scale: 3.0 / 4.0,
+                scaling_mode: 3,
+                label: "ultra_quality_75",
+                is_default: false,
+            });
+        }
+        "quality" | "q" => {
+            return Some(RenderScaleConfig {
+                scale: 2.0 / 3.0,
+                scaling_mode: 2,
+                label: "quality_67",
+                is_default: false,
+            });
+        }
+        "balanced" | "bal" | "b" => {
+            return Some(RenderScaleConfig {
+                scale: 10.0 / 17.0,
+                scaling_mode: 0,
+                label: "balanced_59",
+                is_default: false,
+            });
+        }
+        "performance" | "perf" | "p" => {
+            return Some(RenderScaleConfig {
+                scale: 0.5,
+                scaling_mode: 1,
+                label: "performance_50",
+                is_default: false,
+            });
+        }
+        _ => {}
+    }
+
+    let stripped = t.strip_suffix('%').unwrap_or(&t).trim();
+    if stripped.contains('.') && !t.ends_with('%') {
+        let f = stripped.parse::<f32>().ok()?;
+        if !f.is_finite() || !(0.50..=1.00).contains(&f) {
+            return None;
+        }
+        return Some(RenderScaleConfig {
+            scale: f,
+            scaling_mode: matching_retail_scaling_mode(f),
+            label: "custom_float",
+            is_default: false,
+        });
+    }
+
+    let pct = stripped.parse::<u32>().ok()?;
+    if !(50..=100).contains(&pct) {
+        return None;
+    }
+    let (scale, sm, label) = match pct {
+        100 => (1.0, 0, "pct_100"),
+        75 => (3.0 / 4.0, 3, "pct_75"),
+        67 => (2.0 / 3.0, 2, "pct_67"),
+        59 => (10.0 / 17.0, 0, "pct_59"),
+        50 => (0.5, 1, "pct_50"),
+        _ => {
+            let s = (pct as f32) / 100.0;
+            (s, matching_retail_scaling_mode(s), "custom_pct")
+        }
+    };
+    Some(RenderScaleConfig {
+        scale,
+        scaling_mode: sm,
+        label,
+        is_default: false,
+    })
+}
+
+fn matching_retail_scaling_mode(scale: f32) -> i32 {
+    for (idx, &(num, den)) in RETAIL_SCALING_MODES.iter().enumerate() {
+        let frac = (num as f32) / (den as f32);
+        if (scale - frac).abs() < 0.0005 {
+            return idx as i32;
+        }
+    }
+    0
+}
+
+pub fn parse_sharpness_str(raw: &str) -> Option<f32> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let has_pct = t.ends_with('%');
+    let stripped = t.strip_suffix('%').unwrap_or(t).trim();
+    if stripped.contains('.') && !has_pct {
+        let f = stripped.parse::<f32>().ok()?;
+        if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+            return None;
+        }
+        return Some(f);
+    }
+    let pct = stripped.parse::<u32>().ok()?;
+    if pct > 100 {
+        return None;
+    }
+    Some((pct as f32) / 100.0)
+}
+
+pub fn compute_render_dims(display_w: u32, display_h: u32, scale: f32) -> (u32, u32) {
+    if display_w == 0 || display_h == 0 {
+        return (display_w, display_h);
+    }
+    if !scale.is_finite() || scale >= 0.9999 {
+        return (display_w, display_h);
+    }
+    let s = scale.clamp(0.50, 1.00);
+    let min_w = 320u32.min(display_w);
+    let min_h = 180u32.min(display_h);
+    let rw = (((display_w as f32) * s).round() as u32).clamp(min_w, display_w) & !1;
+    let rh = (((display_h as f32) * s).round() as u32).clamp(min_h, display_h) & !1;
+    (rw.max(2), rh.max(2))
+}
+
+pub fn select_mode_from_inputs(requested: UpscaleMode, avail_mask: u8, pc_dll_available: bool) -> u32 {
+    match requested {
+        UpscaleMode::Taa2 => RAGE_UPSCALER_TAA2,
+        UpscaleMode::Fsr => {
+            if (avail_mask & AVAIL_BIT_FSR) != 0 && pc_dll_available {
+                RAGE_UPSCALER_FSR
+            } else {
+                RAGE_UPSCALER_TAA2
+            }
+        }
+    }
+}
+
+pub fn requested_upscale_mode() -> UpscaleMode {
+    *UPSCALE_MODE_CFG
+        .get_or_init(|| {
+            let mode = match std::env::var("GTA6_UPSCALE_MODE") {
+                Ok(v) if !v.trim().is_empty() => match parse_upscale_mode_str(&v) {
+                    Some(mode) => {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] GTA6_UPSCALE_MODE='{}' -> {:?}",
+                            v.trim(),
+                            mode
+                        ));
+                        mode
+                    }
+                    None => {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] WARNING: invalid GTA6_UPSCALE_MODE='{}', falling back to Taa2",
+                            v.trim()
+                        ));
+                        UpscaleMode::Taa2
+                    }
+                },
+                _ => {
+                    if let Some(m) = crate::pc_settings::upscaling_mode_from_settings() {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] settings.json upscaling.mode -> {m:?}"
+                        ));
+                        m
+                    } else {
+                        UpscaleMode::Taa2
+                    }
+                }
+            };
+            Mutex::new(mode)
+        })
+        .lock()
+}
+
+pub fn render_scale_config() -> RenderScaleConfig {
+    *RENDER_SCALE_CFG
+        .get_or_init(|| {
+            let cfg = if let Ok(v) = std::env::var("GTA6_SCALING_MODE") {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    if let Some(cfg) = parse_scaling_mode_str(trimmed) {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] GTA6_SCALING_MODE={trimmed} -> scale={:.4} (scalingMode={})",
+                            cfg.scale, cfg.scaling_mode
+                        ));
+                        cfg
+                    } else {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] WARNING: invalid/out-of-range GTA6_SCALING_MODE='{trimmed}' (valid 0..=10, >100% SSAA disabled); using 100%"
+                        ));
+                        RenderScaleConfig::NATIVE_DEFAULT
+                    }
+                } else {
+                    RenderScaleConfig::NATIVE_DEFAULT
+                }
+            } else if let Ok(v) = std::env::var("GTA6_RENDER_SCALE") {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    if let Some(cfg) = parse_render_scale_str(trimmed) {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] GTA6_RENDER_SCALE='{trimmed}' -> {} scale={:.4} (scalingMode={})",
+                            cfg.label, cfg.scale, cfg.scaling_mode
+                        ));
+                        cfg
+                    } else {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] WARNING: invalid/out-of-range GTA6_RENDER_SCALE='{trimmed}' (valid presets or 50..=100%); using 100%"
+                        ));
+                        RenderScaleConfig::NATIVE_DEFAULT
+                    }
+                } else {
+                    RenderScaleConfig::NATIVE_DEFAULT
+                }
+            } else if let Ok(v) = std::env::var("GTA6_DIAG_RENDER_SCALE_PCT") {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(pct) = trimmed.parse::<u32>() {
+                        if (50..100).contains(&pct) {
+                            let s = (pct as f32) / 100.0;
+                            let sm = matching_retail_scaling_mode(s);
+                            safety::log_line(&format!(
+                                "[DIAG_RENDER_SCALE] GTA6_DIAG_RENDER_SCALE_PCT={pct}% -> render_scale={s:.4} (scalingMode={sm})"
+                            ));
+                            RenderScaleConfig {
+                                scale: s,
+                                scaling_mode: sm,
+                                label: "diag_pct",
+                                is_default: false,
+                            }
+                        } else {
+                            RenderScaleConfig::NATIVE_DEFAULT
+                        }
+                    } else {
+                        RenderScaleConfig::NATIVE_DEFAULT
+                    }
+                } else {
+                    RenderScaleConfig::NATIVE_DEFAULT
+                }
+            } else if let Some(cfg) = crate::pc_settings::render_scale_from_settings() {
+                safety::log_line(&format!(
+                    "[NativeUpscale] settings.json render_scale -> {} scale={:.4} (scalingMode={})",
+                    cfg.label, cfg.scale, cfg.scaling_mode
+                ));
+                cfg
+            } else {
+                RenderScaleConfig::NATIVE_DEFAULT
+            };
+            Mutex::new(cfg)
+        })
+        .lock()
+}
+
+pub fn csettings_scaling_mode() -> i32 {
+    render_scale_config().scaling_mode
+}
+
+pub fn fsr_sharpness() -> f32 {
+    *FSR_SHARPNESS_CFG
+        .get_or_init(|| {
+            let s = match std::env::var("GTA6_FSR_SHARPNESS") {
+                Ok(v) if !v.trim().is_empty() => match parse_sharpness_str(&v) {
+                    Some(s) => {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] GTA6_FSR_SHARPNESS='{}' -> RCAS sharpness={s:.3} (enabled={})",
+                            v.trim(),
+                            s > 0.0
+                        ));
+                        s
+                    }
+                    None => {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] WARNING: invalid GTA6_FSR_SHARPNESS='{}' (valid 0..=100 or 0.0..=1.0); RCAS disabled",
+                            v.trim()
+                        ));
+                        0.0
+                    }
+                },
+                _ => {
+                    if let Some(s) = crate::pc_settings::fsr_sharpness_from_settings() {
+                        safety::log_line(&format!(
+                            "[NativeUpscale] settings.json fsr_sharpness -> RCAS={s:.3}"
+                        ));
+                        s
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            Mutex::new(s)
+        })
+        .lock()
+}
+
+/// Live-updates the active upscaler mode, render scale, and RCAS sharpness from the native
+/// PC Settings UI. RAGE's native upscaler tick (`0x0290b2a0`) + `ApplyPendingSettings (0x022429d0)`
+/// picks up the updated values cleanly on the next frame boundary.
+pub fn update_live_upscale_config(mode: UpscaleMode, scale: RenderScaleConfig, sharpness: f32) {
+    let clamped_scale = RenderScaleConfig {
+        scale: scale.scale.clamp(0.50, 1.00),
+        scaling_mode: scale.scaling_mode.clamp(0, 10),
+        label: scale.label,
+        is_default: scale.is_default,
+    };
+    let clamped_sharp = if sharpness.is_finite() {
+        sharpness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // Ensure initialized before overwriting so env/boot logs never race later.
+    let _ = requested_upscale_mode();
+    let _ = render_scale_config();
+    let _ = fsr_sharpness();
+    if let Some(m) = UPSCALE_MODE_CFG.get() {
+        *m.lock() = mode;
+    }
+    if let Some(r) = RENDER_SCALE_CFG.get() {
+        *r.lock() = clamped_scale;
+    }
+    if let Some(s) = FSR_SHARPNESS_CFG.get() {
+        *s.lock() = clamped_sharp;
+    }
+    safety::log_line(&format!(
+        "[NativeUpscale] live config updated: mode={mode:?} scale={:.4}({}) sm={} rcas={clamped_sharp:.3}",
+        clamped_scale.scale, clamped_scale.label, clamped_scale.scaling_mode
+    ));
+}
+
+/// Returns `(active_is_fsr, render_w, render_h, scale_pct, rcas_pct)` for the native OSD & UI.
+pub fn active_upscaler_osd_info(display_w: u32, display_h: u32) -> (bool, u32, u32, u32, u32) {
+    let mode = LAST_SELECTED_MODE.load(Ordering::Relaxed);
+    let is_fsr = mode == RAGE_UPSCALER_FSR
+        || (mode == 0 && requested_upscale_mode() == UpscaleMode::Fsr && is_available());
+    let cfg = render_scale_config();
+    let (rw, rh) = compute_render_dims(display_w, display_h, cfg.scale);
+    let scale_pct = (cfg.scale * 100.0).round().clamp(50.0, 100.0) as u32;
+    let rcas_pct = (fsr_sharpness() * 100.0).round().clamp(0.0, 100.0) as u32;
+    (is_fsr, rw, rh, scale_pct, rcas_pct)
+}
+
+fn candidate_search_dirs() -> Vec<PathBuf> {
+    if let Ok(custom) = std::env::var("GTA6_FSR_DLL_DIR") {
+        let t = custom.trim();
+        if !t.is_empty() {
+            if matches!(
+                t.to_ascii_lowercase().as_str(),
+                "none" | "off" | "0" | "disabled"
+            ) {
+                return Vec::new();
+            }
+            return vec![PathBuf::from(t)];
+        }
+    }
+
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.iter().any(|existing: &PathBuf| existing == &p) {
+            dirs.push(p);
+        }
+    };
+
+    let build_dir = safety::build_dir();
+    push_unique(build_dir.clone());
+    push_unique(build_dir.join("fsr"));
+
+    let assets_dir = std::env::var("GTA6_ASSETS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("assets"));
+    push_unique(assets_dir.clone());
+    push_unique(assets_dir.join("fsr"));
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            push_unique(parent.to_path_buf());
+            push_unique(parent.join("fsr"));
+        }
+    }
+
+    push_unique(PathBuf::from(r"redist\fsr"));
+    push_unique(PathBuf::from("."));
+    dirs
+}
+
+unsafe fn try_load_ffx_dll(path: &Path, is_sdk2_loader: bool) -> Option<PcFfxDll> {
+    if !path.is_file() {
+        return None;
+    }
+    if is_sdk2_loader {
+        let sibling = path.parent().map(|d| d.join(UPSCALER_DLL_NAME));
+        if !sibling.as_ref().is_some_and(|s| s.is_file()) {
+            safety::log_line(&format!(
+                "NativeFSR: skipped loader {} because sibling {UPSCALER_DLL_NAME} is absent",
+                path.display()
+            ));
+            return None;
+        }
+    }
+
+    let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Strip Win32 extended-length prefix `\\?\` when possible so LoadLibraryExW handles DLL search cleanly.
+    let load_path_str = abs_path.to_string_lossy();
+    let clean_str = load_path_str.strip_prefix(r"\\?\").unwrap_or(&load_path_str);
+    let mut wide: Vec<u16> = clean_str.encode_utf16().collect();
+    wide.push(0);
+
+    let mut hmod = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+    };
+    if hmod.is_null() {
+        hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
+    }
+    if hmod.is_null() {
+        safety::log_line(&format!(
+            "NativeFSR: LoadLibraryExW failed for {}",
+            clean_str
+        ));
+        return None;
+    }
+
+    let (c, d, dp, q) = unsafe {
+        (
+            GetProcAddress(hmod, b"ffxCreateContext\0".as_ptr()),
+            GetProcAddress(hmod, b"ffxDestroyContext\0".as_ptr()),
+            GetProcAddress(hmod, b"ffxDispatch\0".as_ptr()),
+            GetProcAddress(hmod, b"ffxQuery\0".as_ptr()),
+        )
+    };
+    if let (Some(c), Some(d), Some(dp), Some(q)) = (c, d, dp, q) {
+        let kind = if is_sdk2_loader {
+            "FFX SDK 2.0 loader (+ sibling upscaler)"
+        } else {
+            "legacy single-DLL DX12"
+        };
+        safety::log_line(&format!(
+            "NativeFSR loaded official PC AMD FidelityFX ({kind}): {clean_str}"
+        ));
+        return Some(PcFfxDll {
+            _hmod: hmod,
+            create: unsafe { std::mem::transmute::<_, FnCreate>(c) },
+            destroy: unsafe { std::mem::transmute::<_, FnDestroy>(d) },
+            dispatch: unsafe { std::mem::transmute::<_, FnDispatch>(dp) },
+            query: unsafe { std::mem::transmute::<_, FnQuery>(q) },
+            is_sdk2_loader,
+        });
+    }
+
+    unsafe { FreeLibrary(hmod) };
+    safety::log_line(&format!(
+        "NativeFSR: {} missing required ffx*Context/Dispatch/Query exports",
+        clean_str
+    ));
+    None
+}
 
 fn pc_ffx() -> Option<&'static PcFfxDll> {
     PC_FFX
         .get_or_init(|| unsafe {
-            let build_dir = safety::build_dir();
-            let assets_dir = std::env::var("GTA6_ASSETS_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from(r"assets"));
-            let candidates = [
-                build_dir.join("amd_fidelityfx_dx12.dll"),
-                assets_dir.join("amd_fidelityfx_dx12.dll"),
-                PathBuf::from("amd_fidelityfx_dx12.dll"),
-            ];
-            for p in &candidates {
-                let mut wide: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().collect();
-                wide.push(0);
-                let hmod = LoadLibraryW(wide.as_ptr());
-                if hmod.is_null() {
-                    continue;
-                }
-                let (c, d, dp, q) = (
-                    GetProcAddress(hmod, b"ffxCreateContext\0".as_ptr()),
-                    GetProcAddress(hmod, b"ffxDestroyContext\0".as_ptr()),
-                    GetProcAddress(hmod, b"ffxDispatch\0".as_ptr()),
-                    GetProcAddress(hmod, b"ffxQuery\0".as_ptr()),
+            let dirs = candidate_search_dirs();
+            if dirs.is_empty() {
+                safety::log_line(
+                    "NativeFSR: disabled via GTA6_FSR_DLL_DIR — external FSR unavailable",
                 );
-                if let (Some(c), Some(d), Some(dp), Some(q)) = (c, d, dp, q) {
-                    safety::log_line(&format!(
-                        "NativeFSR loaded official PC AMD FidelityFX DX12: {}",
-                        p.display()
-                    ));
-                    return Some(PcFfxDll {
-                        _hmod: hmod,
-                        create: std::mem::transmute::<_, FnCreate>(c),
-                        destroy: std::mem::transmute::<_, FnDestroy>(d),
-                        dispatch: std::mem::transmute::<_, FnDispatch>(dp),
-                        query: std::mem::transmute::<_, FnQuery>(q),
-                    });
+                return None;
+            }
+            for dir in &dirs {
+                let p = dir.join(LOADER_DLL_NAME);
+                if let Some(dll) = try_load_ffx_dll(&p, true) {
+                    return Some(dll);
                 }
             }
-            safety::log_line("NativeFSR: amd_fidelityfx_dx12.dll not installed — external FSR unavailable");
+            for dir in &dirs {
+                let p = dir.join(LEGACY_DLL_NAME);
+                if let Some(dll) = try_load_ffx_dll(&p, false) {
+                    return Some(dll);
+                }
+            }
+            safety::log_line(&format!(
+                "NativeFSR: neither {LOADER_DLL_NAME} (+{UPSCALER_DLL_NAME}) nor {LEGACY_DLL_NAME} found — external FSR unavailable"
+            ));
             None
         })
         .as_ref()
+}
+
+pub fn is_available() -> bool {
+    pc_ffx().is_some()
+}
+
+/// Replaces `0x007e9411..0x007e9429` inside `SelectUpscalerMode` (`0x007e93f0`).
+/// Returns `6` (TAA2) by default, or `7` (FSR) only when explicitly requested,
+/// advertised in `avail_mask` (`bit 0x40`), and backed by official PC FFX DLLs.
+pub fn select_upscaler_mode(avail_mask: u8) -> u32 {
+    let req = requested_upscale_mode();
+    let dll_ok = match req {
+        UpscaleMode::Taa2 => false, // Avoid loading FSR DLLs on default native TAA2 runs.
+        UpscaleMode::Fsr => is_available(),
+    };
+    let chosen = select_mode_from_inputs(req, avail_mask, dll_ok);
+    let prev = LAST_SELECTED_MODE.swap(chosen, Ordering::Relaxed);
+    static LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+    if prev != chosen || (req == UpscaleMode::Fsr && LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 4) {
+        safety::log_line(&format!(
+            "[NativeUpscale] select_upscaler_mode: req={req:?} avail_mask={avail_mask:#04x} dll_ok={dll_ok} -> mode={chosen} ({})",
+            if chosen == RAGE_UPSCALER_FSR { "FSR" } else { "TAA2" }
+        ));
+    }
+    chosen
+}
+
+/// Replaces `FSR::vt[10]` (`0x028ef680`, `GetRenderRes`): computes internal render
+/// dimensions from the unified PC render-scale config and configures native RAGE
+/// RCAS sharpness (`[fsr_obj + 0x130]`).
+pub unsafe fn fsr_get_render_res(
+    fsr_obj: *mut u8,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    display_w: u32,
+    display_h: u32,
+) {
+    let cfg = render_scale_config();
+    let (rw, rh) = compute_render_dims(display_w, display_h, cfg.scale);
+    let scaled = rw < display_w || rh < display_h;
+    let sharp = fsr_sharpness();
+
+    if !fsr_obj.is_null() {
+        unsafe {
+            *(fsr_obj.add(0x90) as *mut u32) = u32::from(scaled);
+            *(fsr_obj.add(0x130) as *mut u32) = sharp.to_bits();
+        }
+    }
+    if !out_w.is_null() {
+        unsafe { *out_w = rw };
+    }
+    if !out_h.is_null() {
+        unsafe { *out_h = rh };
+    }
+
+    static LAST_SIG: AtomicU64 = AtomicU64::new(0);
+    let sig = ((rw as u64) << 48)
+        | ((rh as u64) << 32)
+        | ((display_w as u64) << 16)
+        | (display_h as u64);
+    if LAST_SIG.swap(sig, Ordering::Relaxed) != sig {
+        safety::log_line(&format!(
+            "[NativeFSR] GetRenderRes: render={rw}x{rh} display={display_w}x{display_h} scale={:.4} ({}) rcas_sharpness={sharp:.3} (fsr+0x90={} fsr+0x130={sharp:.3})",
+            cfg.scale,
+            cfg.label,
+            u32::from(scaled)
+        ));
+    }
+}
+
+pub fn last_selected_mode() -> u32 {
+    LAST_SELECTED_MODE.load(Ordering::Relaxed)
+}
+
+pub fn active_upscaler_summary(display_w: u32, display_h: u32) -> String {
+    let mode = LAST_SELECTED_MODE.load(Ordering::Relaxed);
+    let cfg = render_scale_config();
+    let fg_str = if crate::framegen::is_actively_generating() {
+        "ON(FSR3_Explicit)"
+    } else if crate::framegen::requested_mode() == crate::framegen::FrameGenMode::Fsr3Fg {
+        if crate::framegen::is_available() {
+            "ARMED(FSR3_Explicit)"
+        } else {
+            "UNAVAILABLE"
+        }
+    } else {
+        "OFF"
+    };
+    if mode != RAGE_UPSCALER_FSR && cfg.scaling_mode == 0 && cfg.scale >= 0.9999 {
+        return format!("1:1 Native, External Upscaler=OFF, FrameGen={fg_str}");
+    }
+    let (rw, rh) = compute_render_dims(display_w, display_h, cfg.scale);
+    if mode == RAGE_UPSCALER_FSR {
+        format!(
+            "Render={rw}x{rh} ({}, {:.2}%), Upscaler=FSR3(RCAS={:.2}), FrameGen={fg_str}",
+            cfg.label,
+            cfg.scale * 100.0,
+            fsr_sharpness()
+        )
+    } else {
+        format!(
+            "Render={rw}x{rh} ({}, {:.2}%), Upscaler=TAA2, FrameGen={fg_str}",
+            cfg.label,
+            cfg.scale * 100.0
+        )
+    }
+}
+
+pub fn log_summary() {
+    let req = requested_upscale_mode();
+    let creates = CREATE_CALLS.load(Ordering::Relaxed);
+    let dispatches = DISPATCH_TOTAL.load(Ordering::Relaxed);
+    if req == UpscaleMode::Taa2 && creates == 0 && dispatches == 0 {
+        return;
+    }
+    let cfg = render_scale_config();
+    let sharp = fsr_sharpness();
+    safety::log_line(&format!(
+        "[NativeFSR] summary: req={req:?} active_mode={} scale={:.4}({}) rcas={sharp:.3} create={}/{}(err={}) destroy={} dispatch_ok={}/{} dispatch_err={} first_err={}",
+        LAST_SELECTED_MODE.load(Ordering::Relaxed),
+        cfg.scale,
+        cfg.label,
+        CREATE_OK.load(Ordering::Relaxed),
+        creates,
+        CREATE_ERR.load(Ordering::Relaxed),
+        DESTROY_CALLS.load(Ordering::Relaxed),
+        DISPATCH_OK.load(Ordering::Relaxed),
+        dispatches,
+        DISPATCH_ERR.load(Ordering::Relaxed),
+        FIRST_DISPATCH_ERR.load(Ordering::Relaxed),
+    ));
 }
 
 #[unsafe(no_mangle)]
@@ -107,12 +833,41 @@ pub unsafe extern "system" fn gta6_native_fsr_create(
     desc: *mut FfxApiHeader,
     mem_cb: *const c_void,
 ) -> u32 {
+    CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
     if context.is_null() || desc.is_null() {
+        CREATE_ERR.fetch_add(1, Ordering::Relaxed);
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
     if let Some(dll) = pc_ffx() {
-        return unsafe { (dll.create)(context, desc, mem_cb) };
+        let mut chain_types = Vec::new();
+        let mut cur = desc as *const FfxApiHeader;
+        let mut depth = 0usize;
+        while !cur.is_null() && depth < 8 {
+            chain_types.push(format!("{:#x}", unsafe { (*cur).r#type }));
+            cur = unsafe { (*cur).p_next };
+            depth += 1;
+        }
+        let (flags, mrw, mrh, muw, muh) = if unsafe { (*desc).r#type } == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE {
+            let u = unsafe { &*(desc as *const FfxCreateContextDescUpscalePrefix) };
+            (u.flags, u.max_render_w, u.max_render_h, u.max_upscale_w, u.max_upscale_h)
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+        let res = unsafe { (dll.create)(context, desc, mem_cb) };
+        if res == FFX_API_RETURN_OK {
+            CREATE_OK.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CREATE_ERR.fetch_add(1, Ordering::Relaxed);
+        }
+        let ctx_ptr = unsafe { *context } as usize;
+        safety::log_line(&format!(
+            "[NativeFSR] ffxCreateContext: res={res} ctx={ctx_ptr:#x} sdk2_loader={} flags={flags:#x} maxRender={mrw}x{mrh} maxUpscale={muw}x{muh} chain=[{}]",
+            dll.is_sdk2_loader,
+            chain_types.join(" -> ")
+        ));
+        return res;
     }
+    CREATE_ERR.fetch_add(1, Ordering::Relaxed);
     unsafe { *context = std::ptr::null_mut() };
     FFX_API_RETURN_ERROR_RUNTIME_ERROR
 }
@@ -122,11 +877,14 @@ pub unsafe extern "system" fn gta6_native_fsr_destroy(
     context: *mut *mut c_void,
     mem_cb: *const c_void,
 ) -> u32 {
+    DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
     if context.is_null() {
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
     if let Some(dll) = pc_ffx() {
-        return unsafe { (dll.destroy)(context, mem_cb) };
+        let res = unsafe { (dll.destroy)(context, mem_cb) };
+        safety::log_line(&format!("[NativeFSR] ffxDestroyContext: res={res}"));
+        return res;
     }
     unsafe { *context = std::ptr::null_mut() };
     FFX_API_RETURN_OK
@@ -157,11 +915,134 @@ pub unsafe extern "system" fn gta6_native_fsr_dispatch(
     context: *mut *mut c_void,
     desc: *const FfxApiHeader,
 ) -> u32 {
+    let idx = DISPATCH_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
     if context.is_null() || desc.is_null() {
+        DISPATCH_ERR.fetch_add(1, Ordering::Relaxed);
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
     if let Some(dll) = pc_ffx() {
-        return unsafe { (dll.dispatch)(context, desc) };
+        let res = unsafe { (dll.dispatch)(context, desc) };
+        if res == FFX_API_RETURN_OK {
+            DISPATCH_OK.fetch_add(1, Ordering::Relaxed);
+        } else {
+            DISPATCH_ERR.fetch_add(1, Ordering::Relaxed);
+            let _ = FIRST_DISPATCH_ERR.compare_exchange(
+                0,
+                res,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        if idx == 1 || (res != FFX_API_RETURN_OK && DISPATCH_ERR.load(Ordering::Relaxed) <= 4) {
+            if unsafe { (*desc).r#type } == FFX_API_DISPATCH_DESC_TYPE_UPSCALE {
+                let d = unsafe { &*(desc as *const FfxDispatchDescUpscaleView) };
+                safety::log_line(&format!(
+                    "[NativeFSR] ffxDispatch #{idx}: res={res} render={}x{} upscale={}x{} sharp=({},{:.3}) reset={} reactive=({},st={}) trans=({},st={}) color_st={} depth_st={} mv_st={} out_st={}",
+                    d.render_w,
+                    d.render_h,
+                    d.upscale_w,
+                    d.upscale_h,
+                    d.enable_sharpening,
+                    d.sharpness,
+                    d.reset,
+                    !d.reactive.resource.is_null(),
+                    d.reactive.state,
+                    !d.transparency_and_composition.resource.is_null(),
+                    d.transparency_and_composition.state,
+                    d.color.state,
+                    d.depth.state,
+                    d.motion_vectors.state,
+                    d.output.state,
+                ));
+            } else {
+                safety::log_line(&format!(
+                    "[NativeFSR] ffxDispatch #{idx}: res={res} desc_type={:#x}",
+                    unsafe { (*desc).r#type }
+                ));
+            }
+        }
+        return res;
     }
+    DISPATCH_ERR.fetch_add(1, Ordering::Relaxed);
     FFX_API_RETURN_ERROR_RUNTIME_ERROR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upscale_mode_parsing_and_fallback() {
+        assert_eq!(parse_upscale_mode_str(""), Some(UpscaleMode::Taa2));
+        assert_eq!(parse_upscale_mode_str("taa2"), Some(UpscaleMode::Taa2));
+        assert_eq!(parse_upscale_mode_str("native"), Some(UpscaleMode::Taa2));
+        assert_eq!(parse_upscale_mode_str("off"), Some(UpscaleMode::Taa2));
+        assert_eq!(parse_upscale_mode_str("FSR"), Some(UpscaleMode::Fsr));
+        assert_eq!(parse_upscale_mode_str("fsr31"), Some(UpscaleMode::Fsr));
+        assert_eq!(parse_upscale_mode_str("fsr4"), Some(UpscaleMode::Fsr));
+        assert_eq!(parse_upscale_mode_str("dlss"), None);
+
+        // Mode selection honors both RAGE avail_mask bit 0x40 and real PC DLL presence.
+        assert_eq!(select_mode_from_inputs(UpscaleMode::Taa2, 0x60, true), RAGE_UPSCALER_TAA2);
+        assert_eq!(select_mode_from_inputs(UpscaleMode::Fsr, 0x60, true), RAGE_UPSCALER_FSR);
+        assert_eq!(select_mode_from_inputs(UpscaleMode::Fsr, 0x60, false), RAGE_UPSCALER_TAA2);
+        assert_eq!(select_mode_from_inputs(UpscaleMode::Fsr, 0x20, true), RAGE_UPSCALER_TAA2);
+    }
+
+    #[test]
+    fn scaling_mode_and_render_scale_presets_and_clamping() {
+        // Retail scalingMode 0..=10 accepted; 11..=15 (>100% SSAA) strictly rejected.
+        let m0 = parse_scaling_mode_str("0").unwrap();
+        assert!((m0.scale - 1.0).abs() < 1e-6 && m0.scaling_mode == 0);
+        let m2 = parse_scaling_mode_str("2").unwrap();
+        assert!((m2.scale - 2.0 / 3.0).abs() < 1e-6 && m2.scaling_mode == 2);
+        let m10 = parse_scaling_mode_str("10").unwrap();
+        assert!((m10.scale - 29.0 / 30.0).abs() < 1e-6 && m10.scaling_mode == 10);
+        assert!(parse_scaling_mode_str("11").is_none());
+        assert!(parse_scaling_mode_str("12").is_none());
+        assert!(parse_scaling_mode_str("-1").is_none());
+
+        // Presets
+        assert_eq!(parse_render_scale_str("native").unwrap().scaling_mode, 0);
+        assert_eq!(parse_render_scale_str("ultra_quality").unwrap().scaling_mode, 3);
+        assert_eq!(parse_render_scale_str("quality").unwrap().scaling_mode, 2);
+        assert!((parse_render_scale_str("balanced").unwrap().scale - (10.0 / 17.0)).abs() < 1e-6);
+        assert_eq!(parse_render_scale_str("performance").unwrap().scaling_mode, 1);
+
+        // Custom percentages & floats within 50..=100%
+        assert!((parse_render_scale_str("85%").unwrap().scale - 0.85).abs() < 1e-6);
+        assert!((parse_render_scale_str("0.60").unwrap().scale - 0.60).abs() < 1e-6);
+        // Out of range rejected (<50% or >100% SSAA)
+        assert!(parse_render_scale_str("49").is_none());
+        assert!(parse_render_scale_str("101").is_none());
+        assert!(parse_render_scale_str("125%").is_none());
+        assert!(parse_render_scale_str("1.25").is_none());
+        assert!(parse_render_scale_str("0.40").is_none());
+    }
+
+    #[test]
+    fn sharpness_and_even_render_dims() {
+        assert_eq!(parse_sharpness_str("0"), Some(0.0));
+        assert_eq!(parse_sharpness_str("50"), Some(0.5));
+        assert_eq!(parse_sharpness_str("50%"), Some(0.5));
+        assert_eq!(parse_sharpness_str("100"), Some(1.0));
+        assert_eq!(parse_sharpness_str("0.25"), Some(0.25));
+        assert_eq!(parse_sharpness_str("1.0"), Some(1.0));
+        assert!(parse_sharpness_str("101").is_none());
+        assert!(parse_sharpness_str("1.5").is_none());
+        assert!(parse_sharpness_str("-0.2").is_none());
+
+        // 2560x1440 presets
+        assert_eq!(compute_render_dims(2560, 1440, 1.0), (2560, 1440));
+        assert_eq!(compute_render_dims(2560, 1440, 3.0 / 4.0), (1920, 1080));
+        assert_eq!(compute_render_dims(2560, 1440, 2.0 / 3.0), (1706, 960));
+        assert_eq!(compute_render_dims(2560, 1440, 10.0 / 17.0), (1506, 846));
+        assert_eq!(compute_render_dims(2560, 1440, 0.5), (1280, 720));
+
+        // 3840x2160 presets
+        assert_eq!(compute_render_dims(3840, 2160, 1.0), (3840, 2160));
+        assert_eq!(compute_render_dims(3840, 2160, 3.0 / 4.0), (2880, 1620));
+        assert_eq!(compute_render_dims(3840, 2160, 2.0 / 3.0), (2560, 1440));
+        assert_eq!(compute_render_dims(3840, 2160, 0.5), (1920, 1080));
+    }
 }

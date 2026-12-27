@@ -16,7 +16,7 @@
 
 ## 证据口径
 
-- **已核实 / 成立**：直接来自原版 Xbox EXE 反汇编（`<xbox-1.0.2.1-original-dir>/game_scarlett_master.exe`，SHA-256 `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`，PE32+ 首选基址 `140000000`，文中 8 位小写十六进制均为 RVA）、只读 RE 库 `<repo>-re/build/re/gta6_re.sqlite`、以及当前 worktree 源码与离线构建产物。
+- **已核实 / 成立**：直接来自原版 Xbox EXE 反汇编（`<xbox-1.0.2.1-original-dir>/game_scarlett_master.exe`，SHA-256 `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`，PE32+ 首选基址 `140000000`，文中 8 位小写十六进制均为 RVA）、只读 RE 库 `<worktree-repo>/build/re/gta6_re.sqlite`、以及当前 worktree 源码与离线构建产物。
 - **需要真卡跑一趟才能定**：涉及运行时 GPU pass/draw 完整性、时域渲染器相位（TAA/GI/水面/粒子/云/发丝）、既有实体存量清除，以及野生动物分类 `3 / 4 / 5` 的具体归属；§4 给出可单趟跑完的真卡验收方案与未冻结基线取法。
 - 严格遵守 `AGENTS.md` §2 与 `并行静态任务_通用规则.md`：所有开关默认关闭，运行时只读环境变量，不引入桥特征标记、hook、VEH 或页保护陷阱；未运行游戏、未跑 WARP、未改动主 worktree 的 `assets/`。
 

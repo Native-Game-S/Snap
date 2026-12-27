@@ -26,11 +26,15 @@ use crate::pc_input_icons_def::{
     PC_ICON_UNBOUND, PC_ICON_UP, PC_ICON_WASD, PC_ICON_WS, pc_icon_by_id, pc_icon_id_for_key,
     pc_icon_id_for_xbox_fallback, pc_icon_symbol_name,
 };
+
+/// Single-source-of-truth PC keycap icon ID for Car Hotwire (`Hold R`) (`Key_R` = 131).
+pub const PC_ICON_KEY_R: u32 = PC_ICON_KEY_A + 17;
 use crate::pc_kbm::{
-    InputCond, KEY_DOWN, KEY_LEFT, KEY_NUMPAD4, KEY_NUMPAD5, KEY_NUMPAD6, KEY_NUMPAD8, KEY_RIGHT,
-    KEY_UP, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT, MOUSE_BTN_X1, MOUSE_BTN_X2,
-    MouseAxisMode, kbm_diag_enabled, kbm_diag_verbose_enabled, lookup_unnamed_analog_fallback,
-    lookup_unnamed_fallback_cond, resolve_action_id_from_handle,
+    HASH_ACTION_CELLPHONE_ZOOM, HASH_ACTION_PHONE_CAMERA, HASH_ACTION_WHEEL_SIBLING_LB, InputCond,
+    KEY_DOWN, KEY_LEFT, KEY_NUMPAD4, KEY_NUMPAD5, KEY_NUMPAD6, KEY_NUMPAD8, KEY_RIGHT, KEY_UP,
+    MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT, MOUSE_BTN_X1, MOUSE_BTN_X2, MouseAxisMode,
+    kbm_diag_enabled, kbm_diag_verbose_enabled, lookup_unnamed_analog_fallback,
+    lookup_unnamed_fallback_cond, resolve_action_hash_from_handle, resolve_action_id_from_handle,
 };
 use crate::pc_kbm_config::{
     KbmConfig, PromptIconMode, bump_config_generation, live_config, token_to_input_cond,
@@ -199,6 +203,12 @@ fn action_hash_map() -> &'static HashMap<u32, u32> {
     })
 }
 
+/// Resolves a RAGE action JOAAT hash (lower or upper table in EXE `.rdata`) to its `action_id` (`0..857`).
+#[inline]
+pub(crate) fn lookup_action_id_by_hash(hash: u32) -> Option<u32> {
+    action_hash_map().get(&hash).copied()
+}
+
 /// Converts a live `InputCond` into its PC icon ID (`100..=199`).
 pub fn pc_icon_for_input_cond(c: InputCond) -> u32 {
     match c {
@@ -281,8 +291,9 @@ pub fn resolve_pc_icon_for_action_id_with_cfg(cfg: &KbmConfig, action_id: u32) -
         6 | 7 | 512 | 513 => return Some(PC_ICON_MOUSE_MOVE),
         13 | 14 | 773 | 774 => return Some(PC_ICON_MOUSE_MOVE),
         390 => return Some(PC_ICON_MOUSE_WHEEL),
-        // Lockpick & Car Hotwire unified Hold-to-Rise / Release-to-Fall gauge (LMB / Space / Enter)
-        351 | 352 | 353 | 354 | 840 | 841 => return Some(PC_ICON_MOUSE_LMB),
+        // Car Hotwire native Hold-R (`351..=354`); single-stick door/safe lockpick (`840..=841`)
+        351 | 352 | 353 | 354 => return Some(PC_ICON_KEY_R),
+        840 | 841 => return Some(PC_ICON_MOUSE_LMB),
         // 2. Shared keys dispatched by `SharedKeyLogic` (`special` fields synced from visible actions):
         91 | 102 | 106 | 109 | 784 | 832 => {
             return Some(pc_icon_for_input_cond(cfg.special.g_action));
@@ -335,8 +346,11 @@ pub fn resolve_pc_icon_for_group_name(name: &str) -> Option<u32> {
     if !up.starts_with("INPUTGROUP_") {
         return None;
     }
-    if up.contains("LOCKPICK") {
+    if up.contains("LOCKPICK_SINGLE") {
         return Some(PC_ICON_MOUSE_LMB);
+    }
+    if up.contains("LOCKPICK") {
+        return Some(PC_ICON_KEY_R);
     }
     if up.contains("LOOK") || up.contains("CAMERA") || up.contains("WHEEL") || up.contains("AIM") {
         return Some(PC_ICON_MOUSE_MOVE);
@@ -403,8 +417,8 @@ fn group_hash_map() -> &'static HashMap<u32, u32> {
             ("INPUTGROUP_SCRIPT_DPAD_ALL", PC_ICON_ARROWS),
             ("INPUTGROUP_CURSOR", PC_ICON_MOUSE_MOVE),
             ("INPUTGROUP_CURSOR_SCROLL", PC_ICON_MOUSE_WHEEL),
-            ("INPUTGROUP_LOCKPICK_LSTICK_ALL", PC_ICON_MOUSE_LMB),
-            ("INPUTGROUP_LOCKPICK_RSTICK_ALL", PC_ICON_MOUSE_LMB),
+            ("INPUTGROUP_LOCKPICK_LSTICK_ALL", PC_ICON_KEY_R),
+            ("INPUTGROUP_LOCKPICK_RSTICK_ALL", PC_ICON_KEY_R),
             ("INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL", PC_ICON_MOUSE_LMB),
         ];
         let mut m = HashMap::with_capacity(KNOWN_GROUPS.len() * 2 + 4);
@@ -412,21 +426,31 @@ fn group_hash_map() -> &'static HashMap<u32, u32> {
             m.insert(joaat_lower_bytes(name.as_bytes()), icon);
             m.insert(joaat_exact_bytes(name.as_bytes()), icon);
         }
-        // Direct data.rpf M.0x87de1ef8 hashes for lockpick/hotwire groups
-        m.insert(0xc5d7_2e5d, PC_ICON_MOUSE_LMB);
-        m.insert(0x4f6b_0e92, PC_ICON_MOUSE_LMB);
+        // Direct data.rpf M.0x87de1ef8 hashes for car hotwire (Hold R) & single-stick lockpick
+        m.insert(0xc5d7_2e5d, PC_ICON_KEY_R);
+        m.insert(0x4f6b_0e92, PC_ICON_KEY_R);
         m.insert(0x54be_5b81, PC_ICON_MOUSE_LMB);
         m
     })
 }
 
-pub fn resolve_pc_icon_for_action_hash_val(hash: u32) -> Option<u32> {
+pub fn resolve_pc_icon_for_action_hash_val_with_cfg(cfg: &KbmConfig, hash: u32) -> Option<u32> {
+    // Non-enum `data.rpf` hash-only actions (live `ActionNode`s outside the static 0..857 table):
+    // single-source-of-truth parity with their parent rebindable actions (`56` Phone / `74` Wheel).
+    match hash {
+        HASH_ACTION_PHONE_CAMERA | HASH_ACTION_CELLPHONE_ZOOM => {
+            return resolve_pc_icon_for_action_id_with_cfg(cfg, 56);
+        }
+        HASH_ACTION_WHEEL_SIBLING_LB => {
+            return resolve_pc_icon_for_action_id_with_cfg(cfg, 74);
+        }
+        _ => {}
+    }
     let map = action_hash_map();
     if let Some(&aid) = map.get(&hash) {
-        return resolve_pc_icon_for_action_id(aid);
+        return resolve_pc_icon_for_action_id_with_cfg(cfg, aid);
     }
     if map.is_empty() {
-        let cfg = live_config().read();
         for b in &cfg.digital {
             if joaat_lower_bytes(b.name.as_bytes()) == hash
                 || joaat_exact_bytes(b.name.as_bytes()) == hash
@@ -443,11 +467,16 @@ pub fn resolve_pc_icon_for_action_hash_val(hash: u32) -> Option<u32> {
             if joaat_lower_bytes(ax.name.as_bytes()) == hash
                 || joaat_exact_bytes(ax.name.as_bytes()) == hash
             {
-                return resolve_pc_icon_for_action_id(ax.action_id);
+                return resolve_pc_icon_for_action_id_with_cfg(cfg, ax.action_id);
             }
         }
     }
     None
+}
+
+pub fn resolve_pc_icon_for_action_hash_val(hash: u32) -> Option<u32> {
+    let cfg = live_config().read();
+    resolve_pc_icon_for_action_hash_val_with_cfg(&cfg, hash)
 }
 
 /// Resolves an arbitrary `~INPUT_*~` / `INPUTHC_0x*` / `INPUTGROUP_*` token string to PC icon ID.
@@ -972,24 +1001,29 @@ pub unsafe extern "system" fn gta6_pc_kbm_resolve_handle_icon(
         Vec::new()
     };
     let aid_resolved = unsafe { resolve_action_id_from_handle(base, handle_idx, handle_gen) };
-    if let Some(aid) = aid_resolved {
-        if let Some(pc_id) = resolve_pc_icon_for_action_id(aid) {
-            PC_ICON_RESOLVES.fetch_add(1, Ordering::Relaxed);
-            if kbm_diag_enabled() && LOGGED_ICON_SAMPLES.fetch_add(1, Ordering::Relaxed) < 160 {
-                let sym = pc_icon_symbol_name(pc_id).unwrap_or("?");
-                pc_log!(
-                    "[KBM_ICONS] handle({handle_idx},{handle_gen}) -> aid={aid} pc_id={pc_id} ({sym})"
-                );
-            }
-            if kbm_diag_verbose_enabled() {
-                let sym = pc_icon_symbol_name(pc_id).unwrap_or("?");
-                diag_v_icon_log_once(
-                    format!("h:{aid}:{pc_id}:{orig_ids_v:?}"),
-                    format!("handle({handle_idx},{handle_gen}) aid={aid} orig_xbox={orig_ids_v:?} -> pc_id={pc_id} ({sym})"),
-                );
-            }
-            return unsafe { rewrite_icon_list_single(out_list, pc_id) };
+    let pc_id_opt = if let Some(aid) = aid_resolved {
+        resolve_pc_icon_for_action_id(aid)
+    } else if let Some(ahash) = unsafe { resolve_action_hash_from_handle(base, handle_idx, handle_gen) } {
+        resolve_pc_icon_for_action_hash_val(ahash)
+    } else {
+        None
+    };
+    if let Some(pc_id) = pc_id_opt {
+        PC_ICON_RESOLVES.fetch_add(1, Ordering::Relaxed);
+        if kbm_diag_enabled() && LOGGED_ICON_SAMPLES.fetch_add(1, Ordering::Relaxed) < 160 {
+            let sym = pc_icon_symbol_name(pc_id).unwrap_or("?");
+            pc_log!(
+                "[KBM_ICONS] handle({handle_idx},{handle_gen}) -> aid={aid_resolved:?} pc_id={pc_id} ({sym})"
+            );
         }
+        if kbm_diag_verbose_enabled() {
+            let sym = pc_icon_symbol_name(pc_id).unwrap_or("?");
+            diag_v_icon_log_once(
+                format!("h:{aid_resolved:?}:{pc_id}:{orig_ids_v:?}"),
+                format!("handle({handle_idx},{handle_gen}) aid={aid_resolved:?} orig_xbox={orig_ids_v:?} -> pc_id={pc_id} ({sym})"),
+            );
+        }
+        return unsafe { rewrite_icon_list_single(out_list, pc_id) };
     }
     if orig_ret > 0 {
         PC_ICON_RESOLVES.fetch_add(1, Ordering::Relaxed);
@@ -1064,7 +1098,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_resolve_handle_list_icon(
                 Some(PC_ICON_NUM46)
             } else if has(225) && has(226) {
                 Some(PC_ICON_NUM58)
-            } else if slice.iter().any(|&a| matches!(a, 351..=354 | 840 | 841)) {
+            } else if slice.iter().any(|&a| matches!(a, 351..=354)) {
+                Some(PC_ICON_KEY_R)
+            } else if slice.iter().any(|&a| matches!(a, 840 | 841)) {
                 Some(PC_ICON_MOUSE_LMB)
             } else {
                 None

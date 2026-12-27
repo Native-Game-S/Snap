@@ -1,11 +1,14 @@
-//! Native Windows Raw Input Keyboard & Mouse Platform Service.
+//! Native Windows Keyboard & Raw Input Mouse Platform Service.
 //!
 //! Pure Windows / RAGE native input pipeline (zero runtime forwarding/emulation, zero `ioPad`
 //! synthesis from keyboard or mouse):
-//! - Registers `HID_USAGE_PAGE_GENERIC` keyboard (`0x06`) and mouse (`0x02`) Raw Input on the
-//!   game HWND (`sgaWindowClass`) with `RIDEV_DEVNOTIFY`, draining `WM_INPUT` via `GetRawInputData`
-//!   + bounded `GetRawInputBuffer` batch drain.
-//! - Distinguishes L/R modifiers, `E0`/`E1` extended scancodes, and Numpad vs navigation cluster;
+//! - Registers `HID_USAGE_PAGE_GENERIC` mouse (`0x02`) Raw Input on the game HWND
+//!   (`sgaWindowClass`) with `RIDEV_DEVNOTIFY`, draining `WM_INPUT` via `GetRawInputData` +
+//!   bounded `GetRawInputBuffer` batch drain for high-DPI, acceleration-free camera deltas.
+//! - Ingests keyboard events from standard Win32 `WM_KEYDOWN`/`WM_KEYUP`/`WM_SYSKEYDOWN`/
+//!   `WM_SYSKEYUP` using hardware PS/2 Set 1 scan codes + `E0` extended flags in `lParam`
+//!   (distinguishing L/R modifiers, Numpad vs navigation cluster, and respecting standard Win32
+//!   `WH_KEYBOARD_LL` overlay/IME key suppression automatically).
 //!   handles relative vs absolute mouse streams without first-packet jumps; releases all held
 //!   keys/buttons and clears deltas on focus loss, minimize, size/move, or device hot-unplug.
 //! - Writes live-rebindable digital & axis actions (weapons, vehicles w/ progressive keyboard
@@ -18,7 +21,7 @@
 //! - Drives native Big Map client cursor tracking (`0x02323392`) and drag-pan (`0x02322ec3`).
 
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{
@@ -39,9 +42,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
     RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SIZE_MINIMIZED, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
     SM_CYSCREEN, SM_CYVIRTUALSCREEN, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KILLFOCUS,
-    WM_MOUSEMOVE, WM_SETFOCUS, WM_SIZE,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_MOUSEMOVE, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+
+unsafe extern "system" {
+    fn GetKeyState(nVirtKey: i32) -> i16;
+}
 
 const GIDC_REMOVAL: u32 = 2;
 const MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
@@ -59,6 +66,7 @@ use crate::pc_kbm_config::{
 };
 use crate::pc_kbm_icons::{
     ActiveInputDevice, icon_diag_counts, last_input_device, note_kbm_activity,
+    should_show_pc_icons,
 };
 use crate::pc_log;
 use crate::pc_settings_ui::{
@@ -129,7 +137,7 @@ pub const MOUSE_BTN_X2: u8 = 1 << 4;
 
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
 const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
-const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
+const WND_KEY_DEVICE_ID: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedKey {
@@ -680,6 +688,42 @@ impl KbmCollector {
             self.kb_action_edge[idx].on_up();
         }
         Some(decoded)
+    }
+
+    /// Translates a Win32 `WM_KEYDOWN`/`WM_KEYUP`/`WM_SYSKEYDOWN`/`WM_SYSKEYUP` message into
+    /// hardware PS/2 Set 1 scan code + `E0` flags and feeds `push_keyboard_packet`.
+    /// Because Windows suppresses `WM_KEYDOWN`/`WM_SYSKEYDOWN` whenever a `WH_KEYBOARD_LL` hook
+    /// consumes a key, standard Win32 keyboard delivery automatically honors in-process overlays,
+    /// trainers, and system hooks without any overlay-specific coupling.
+    pub fn push_wnd_key_message(
+        &mut self,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        qpc: i64,
+        swallow_vk: Option<u16>,
+    ) -> Option<DecodedKey> {
+        let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+        let lp = lparam as usize;
+        let make_code = ((lp >> 16) & 0xFF) as u16;
+        let is_e0 = ((lp >> 24) & 1) != 0;
+        let is_repeat = !is_up && ((lp & (1 << 30)) != 0);
+        let raw_vkey = (wparam & 0xFFFF) as u16;
+        // Skip synthetic IME VK_PROCESSKEY events that carry no hardware scan code.
+        if make_code == 0 && raw_vkey == 0xE5 {
+            return None;
+        }
+        let flags = (if is_up { RI_KEY_BREAK as u16 } else { 0 })
+            | (if is_e0 { RI_KEY_E0 as u16 } else { 0 });
+        if is_repeat {
+            if let Some(peek) = decode_raw_keyboard(make_code, flags, raw_vkey) {
+                let idx = peek.key as usize;
+                if idx < KEY_TABLE_LEN && self.kb_held[idx] {
+                    return Some(peek);
+                }
+            }
+        }
+        self.push_keyboard_packet(WND_KEY_DEVICE_ID, make_code, flags, raw_vkey, qpc, swallow_vk)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1372,20 +1416,12 @@ pub unsafe extern "system" fn gta6_pc_kbm_register_hwnd(hwnd: *mut c_void) {
     REGISTERED_HWND.store(hwnd_val, Ordering::Release);
     // Initialize live config eagerly on startup so logs show loaded source/path.
     let _ = live_config();
-    let devices = [
-        RAWINPUTDEVICE {
-            usUsagePage: HID_USAGE_PAGE_GENERIC,
-            usUsage: HID_USAGE_GENERIC_KEYBOARD,
-            dwFlags: RIDEV_DEVNOTIFY,
-            hwndTarget: hwnd as HWND,
-        },
-        RAWINPUTDEVICE {
-            usUsagePage: HID_USAGE_PAGE_GENERIC,
-            usUsage: HID_USAGE_GENERIC_MOUSE,
-            dwFlags: RIDEV_DEVNOTIFY,
-            hwndTarget: hwnd as HWND,
-        },
-    ];
+    let devices = [RAWINPUTDEVICE {
+        usUsagePage: HID_USAGE_PAGE_GENERIC,
+        usUsage: HID_USAGE_GENERIC_MOUSE,
+        dwFlags: RIDEV_DEVNOTIFY,
+        hwndTarget: hwnd as HWND,
+    }];
     let ok = unsafe {
         RegisterRawInputDevices(
             devices.as_ptr(),
@@ -1396,7 +1432,7 @@ pub unsafe extern "system" fn gta6_pc_kbm_register_hwnd(hwnd: *mut c_void) {
     if ok != 0 {
         RAW_INPUT_REGISTERED.store(true, Ordering::Release);
         pc_log!(
-            "[KBM] Raw Input registered on HWND={hwnd_val:#x} (keyboard+mouse, RIDEV_DEVNOTIFY)"
+            "[KBM] Raw Input registered on HWND={hwnd_val:#x} (mouse RIDEV_DEVNOTIFY + Win32 WM_KEY* keyboard)"
         );
     } else {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
@@ -1414,6 +1450,39 @@ pub unsafe extern "system" fn gta6_pc_kbm_on_wnd_msg(
     lparam: isize,
 ) -> i32 {
     match msg {
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            let qpc = query_qpc();
+            let swallow_vk = if native_user_mark_enabled() {
+                Some(native_user_mark_hotkey_vk() as u16)
+            } else {
+                None
+            };
+            let mut col = collector().lock();
+            if !col.has_focus && !WND_MINIMIZED.load(Ordering::Acquire) {
+                let hwnd = REGISTERED_HWND.load(Ordering::Acquire) as HWND;
+                if !hwnd.is_null() && unsafe { GetForegroundWindow() } == hwnd {
+                    col.on_focus_gained();
+                }
+            }
+            let _ = col.push_wnd_key_message(msg, wparam, lparam, qpc, swallow_vk);
+            // Windows omits the first WM_KEYUP when both LShift and RShift are held and one is
+            // released; sync both Shift slots against GetKeyState on any VK_SHIFT key-up.
+            if matches!(msg, WM_KEYUP | WM_SYSKEYUP) && (wparam & 0xFFFF) == 0x10 {
+                if col.kb_held[KEY_LSHIFT as usize]
+                    && (unsafe { GetKeyState(0xA0) } as u16 & 0x8000) == 0
+                {
+                    col.kb_held[KEY_LSHIFT as usize] = false;
+                    col.kb_device[KEY_LSHIFT as usize] = 0;
+                }
+                if col.kb_held[KEY_RSHIFT as usize]
+                    && (unsafe { GetKeyState(0xA1) } as u16 & 0x8000) == 0
+                {
+                    col.kb_held[KEY_RSHIFT as usize] = false;
+                    col.kb_device[KEY_RSHIFT as usize] = 0;
+                }
+            }
+            return 0;
+        }
         WM_INPUT => {
             unsafe { process_wm_input(lparam) };
             return 0;
@@ -1527,11 +1596,36 @@ const RVA_ACTION_COMMIT_DIRTY: usize = 0x0544_ac20;
 /// listeners (used by RAGE grapple/QTE struggle meter `0x04673eb0 -> 0x046558a0/0x046558c0` and
 /// melee attack input buffer `0x05e6b720 -> 0x04639240`). Verified verbatim in `0x041c5e80`.
 const RVA_ACTION_DISPATCH_INPUT_EVENT: usize = 0x041c_6040;
-/// `SimpleBinding` vtable (`RTTI 0xc5c12ea1`, `UpdateState 0x00ee8c00 -> 0x00ee9340`):
+/// `SimpleBinding` dispatch table (`RTTI 0xc5c12ea1`, `UpdateState 0x00ee8c00 -> 0x00ee9340`):
+/// `[binding + 0x08]` = `SimpleBindingDef*` (`+0x08` = arbitrate flag u8),
 /// `[binding + 0x4c]` = trigger count, `[binding + 0x50]` = trigger array (`u32 mode` at `+0x00`).
 const RVA_SIMPLE_BINDING_VT: usize = 0x065b_4c80;
+/// `SequenceBinding` dispatch table (`RTTI 0x993529bb`, `UpdateState 0x00eea0e0`):
+/// `[binding + 0x08]` = `SequenceBindingDef*` (`+0x08` = arbitrate flag u8, `+0x14` = step_cnt u32,
+/// `+0x18` = `SequenceStepDef*` stride `0x30`: `+0x04` = trig_cnt u32, `+0x08` = `SeqTrigger*`
+/// (`+0x04` = mode u32), `+0x28` = dur_ms u16, `+0x2b` = flags u8).
+const RVA_SEQUENCE_BINDING_VT: usize = 0x065b_4e00;
+/// RAGE trigger modes (`0x00ee9340` / `0x00eea177`):
+const RAGE_TRIGGER_MODE_DOWN: u32 = 1;
+const RAGE_TRIGGER_MODE_JUST_PRESSED: u32 = 3;
+const RAGE_TRIGGER_MODE_JUST_RELEASED: u32 = 5;
 /// RAGE trigger mode `6` (`0x00ee934a: cmp eax, 6`, `P.bin 0x96d04da8`) = continuous `WHILE_DOWN`.
 const RAGE_TRIGGER_MODE_WHILE_DOWN: u32 = 6;
+/// RAGE `g_PromptManager` singleton (`0x018ba5f0`, drives 12-slot bottom-right HUD prompts via
+/// `0x0059d960` -> `0x056fb6a0` / `0x02260630`) and its re-entrant lock/unlock (`0x0059da98`/`0x0059dac8`).
+const RVA_PROMPT_MGR_PTR: usize = 0x078a_ef30;
+const RVA_PROMPT_MGR_LOCK: usize = 0x0000_4b40;
+const RVA_PROMPT_MGR_UNLOCK: usize = 0x04d9_dab0;
+/// RAGE 2-slot HUD contextual prompt widget (`0x07455f40 + 0x87a18`, verified `0x004bd68c` / `0x05727160`).
+const RVA_HUD_PROMPT_WIDGET_2SLOT: usize = 0x074d_d958;
+/// Hash-only `data.rpf` `P.bin`/`M.bin` live `ActionNode` hashes (allocated inside `ActionMapper`'s
+/// `RVA_ACTION_NODES_PTR` pool outside the static `0..857` enum handle table):
+/// - `0xbd38_566b`: Phone AI Peek / Camera (`DPAD_UP`, `SequenceBinding` 250ms sustained hold, `arb=1`)
+/// - `0x8f87_bfd6`: Phone Camera Zoom (`DPAD_UP`, `SimpleBinding` `WHILE_DOWN`, `arb=0`)
+/// - `0xc294_bf44`: Quick-Select Wheel LB sibling (`LB`, `SimpleBinding` `WHILE_DOWN`, `arb=0`)
+pub(crate) const HASH_ACTION_PHONE_CAMERA: u32 = 0xbd38_566b;
+pub(crate) const HASH_ACTION_CELLPHONE_ZOOM: u32 = 0x8f87_bfd6;
+pub(crate) const HASH_ACTION_WHEEL_SIBLING_LB: u32 = 0xc294_bf44;
 
 const RVA_IS_SYSTEM_UI_SHOWING: usize = 0x0507_1940;
 /// `camInterface::IsScreenFadedOut()` (`[0x098c1444]`). Verified in EXE `0x04f862f0` / `0x0073d690`.
@@ -1559,7 +1653,17 @@ const WEAPON_HASH_UNARMED: u32 = 0xa271_9263;
 const WEAPON_GROUP_UNARMED: u32 = 0xa00f_c1e4;
 const WEAPON_GROUP_MELEE: u32 = 0xd493_21d4;
 const RVA_CAM_LOOK_UPDATE_ORIG: usize = 0x00e4_e3d0;
+const RVA_FRAME_DT: usize = 0x0a94_3774;
 const RVA_LOCKPICK_READ_STICKS_ORIG: usize = 0x036f_1e10;
+const RVA_LOCKPICK_UPDATE_PROGRESS_ORIG: usize = 0x036f_2920;
+const RVA_LOCKPICK_SHOW_HUD_ORIG: usize = 0x036f_3660;
+const RVA_LOCKPICK_UPDATE_HUD_ORIG: usize = 0x036f_36b0;
+const RVA_HUD_LOCKPICK_MGR: usize = 0x09e2_4dd8;
+const RVA_HUD_SHOW_HOLD_RING: usize = 0x0227_1f20;
+const RVA_HUD_SET_POS_PRESET: usize = 0x0227_1ff0;
+const RVA_HUD_SET_FULL_CIRCLE: usize = 0x0227_1350;
+const RVA_HUD_UPDATE_RING: usize = 0x0227_2390;
+const RVA_HUD_SET_ACTIVE_HIGHLIGHT: usize = 0x0227_2350;
 
 // Big Map native camera & cursor RVAs (verified in `MapInputHandler::Update` `0x02322ea0`):
 const RVA_MAP_GET_CAM_ORIG: usize = 0x0232_4020;
@@ -1576,7 +1680,6 @@ const HASH_UI_CELLPHONE: u32 = 0xc44a_10d7;
 const HASH_CELLPHONE_IDLE_STATE: u32 = 0x4aa6_7983;
 /// Handheld Item Inspection Text Reader UI component (`LABEL_TYPE_INSPECTTEXT_*`, EXE `0x03084940`).
 const HASH_UI_INSPECT_TEXT: u32 = 0xc2da_7498;
-const HASH_LOCKPICK_CFG_DUAL: u32 = 0x5ae9_3154;
 const HASH_LOCKPICK_CFG_SINGLE: u32 = 0x5fb1_36b9;
 
 static CAM_LOOK_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -1691,7 +1794,7 @@ pub const ESC_HOLD_THRESHOLD_MS: u32 = 250;
 pub const QUIT_460_HOLD_MS: u32 = 1000;
 const ESC_TAP_PAUSE_TICKS: u8 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InputCond {
     None,
     Key(u16),
@@ -2397,13 +2500,121 @@ fn wheel_radial() -> &'static Mutex<WheelRadialSelector> {
 // Unified Lockpick & Car Hotwire Hold-to-Rise / Release-to-Fall Gauge
 // ============================================================================
 
-/// Single unified PC KBM progress gauge for BOTH single-stick Lockpick (`mode 0/1`) and dual-stick
-/// Car Hotwire / Lockpick (`mode 2`) — ZERO special sub-states, ZERO mouse-drag stick emulation:
-/// - Hold confirm (`LMB` / `Space` / `Enter`) -> `u` rises smoothly (`0.0 -> 1.0`).
-/// - Release -> `u` falls smoothly (`1.0 -> 0.0`).
-/// - Player oscillates hold/release (`按-放-按-放`) to converge on the stage's native sweet spot
-///   while RAGE's own unmodified `0x036f2920` & HUD `0x02272390` compute real closeness/progress.
-/// - Xbox controller raw single/dual-stick input remains 100% untouched whenever pad sticks deflect.
+// ============================================================================
+// Native Car Hotwire Hold-R State Machine (`CTaskHotwireVehicle` type 5 / 6)
+// & Single-Stick Non-Hotwire Door/Safe Lockpick (`type 1..4, 7..10`)
+// ============================================================================
+
+/// `Lockpick + 0x78` type IDs spawned exclusively by `CTaskHotwireVehicle` (`0x020c4187` -> `0x036f4b00`):
+/// `5` = normal dual-stick hotwire, `6` = accessibility single-stick hotwire.
+/// Disjoint from vehicle door (`1/2`), trunk (`3/4`), and world door/safe (`7..10`).
+pub const LOCKPICK_TYPE_CAR_HOTWIRE_DUAL: u32 = 5;
+pub const LOCKPICK_TYPE_CAR_HOTWIRE_SIMPLE: u32 = 6;
+/// Continuous `R` hold duration (seconds) required to complete Car Hotwire ignition (`1800 ms`).
+pub const HOTWIRE_HOLD_DURATION_SEC: f32 = 1.80;
+/// Progress decay rate (`1/s`) when `R` is released early (matches RAGE `0x0615d484 = 2.5f`).
+pub const HOTWIRE_DECAY_PER_SEC: f32 = 2.50;
+/// RAGE action ID passed into native `0x02271f20(action_id)` Hold-Button circular HUD ring
+/// (resolves via single-source-of-truth `pc_kbm_icons` to `PC_ICON_KEY_R` = `[R]`).
+pub const HOTWIRE_HUD_ACTION_ID: u32 = 351;
+
+#[inline]
+pub fn is_car_hotwire_type(ltype: u32) -> bool {
+    matches!(
+        ltype,
+        LOCKPICK_TYPE_CAR_HOTWIRE_DUAL | LOCKPICK_TYPE_CAR_HOTWIRE_SIMPLE
+    )
+}
+
+/// Pure device-arbitration predicate for Car Hotwire: returns `true` when Xbox Gamepad must
+/// own the hotwire state machine (100% untouched original RAGE dual-stick logic & HUD).
+#[inline]
+pub fn hotwire_should_use_gamepad(device: ActiveInputDevice, pad_mag1: f32, pad_mag2: f32) -> bool {
+    device == ActiveInputDevice::Gamepad || pad_mag1 > 0.05 || pad_mag2 > 0.05
+}
+
+/// Pure KBM Hold-`R` input predicate for Car Hotwire: strictly accepts keyboard `R` (without `Alt`
+/// and while no blocking UI/focus-loss is active). Legacy `LMB` / `Space` / `Enter` are NOT read.
+#[inline]
+pub fn hotwire_eval_kbm_hold_r(keys: &[bool], ui_blocked: bool) -> bool {
+    if ui_blocked || keys.len() <= KEY_RALT as usize {
+        return false;
+    }
+    let alt = keys[KEY_LALT as usize] || keys[KEY_RALT as usize];
+    !alt && keys[b'R' as usize]
+}
+
+/// Pure native Car Hotwire Hold-`R` progress step.
+/// Returns `(next_progress, completed)`:
+/// - While `hold_r` is true, advances linearly at `1.0 / HOTWIRE_HOLD_DURATION_SEC` (`1.80 s` full hold).
+/// - While `hold_r` is false, decays back to `0.0` at `HOTWIRE_DECAY_PER_SEC` (`2.50 / s`).
+/// - Short taps (`< 1.80 s`) never complete and decay cleanly to `0.0` on release.
+#[inline]
+pub fn step_car_hotwire_hold_r(cur_progress: f32, hold_r: bool, dt_sec: f32) -> (f32, bool) {
+    let dt = dt_sec.clamp(0.0, 0.05);
+    let cur = cur_progress.clamp(0.0, 1.0);
+    if hold_r {
+        let next = (cur + dt / HOTWIRE_HOLD_DURATION_SEC).min(1.0);
+        let done = next >= 1.0 - 1e-4;
+        (if done { 1.0 } else { next }, done)
+    } else {
+        ((cur - HOTWIRE_DECAY_PER_SEC * dt).max(0.0), false)
+    }
+}
+
+/// Timestamp (`QPC`) of the latest active KBM Car Hotwire tick so `eval_and_commit` suppresses
+/// conflicting vehicle `R`-bound actions (`164/765/149/299`) strictly while hotwiring in KBM mode.
+static HOTWIRE_KBM_ACTIVE_QPC: AtomicI64 = AtomicI64::new(0);
+
+#[inline]
+fn mark_car_hotwire_kbm_active() {
+    HOTWIRE_KBM_ACTIVE_QPC.store(query_qpc(), Ordering::Release);
+}
+
+#[inline]
+fn clear_car_hotwire_kbm_active() {
+    HOTWIRE_KBM_ACTIVE_QPC.store(0, Ordering::Release);
+}
+
+#[inline]
+fn is_car_hotwire_kbm_active() -> bool {
+    let last = HOTWIRE_KBM_ACTIVE_QPC.load(Ordering::Acquire);
+    if last <= 0 {
+        return false;
+    }
+    let now = query_qpc();
+    let elapsed_ms = (((now.saturating_sub(last)) as f64) * 1000.0) / qpc_freq_hz();
+    elapsed_ms <= 120.0
+}
+
+#[derive(Default)]
+struct HotwireRuntimeState {
+    hud_instance: usize,
+    hud_is_kbm: bool,
+    last_hold_r: bool,
+    diag_ticks: u32,
+    legacy_ignored_logged: bool,
+    gamepad_logged: bool,
+}
+
+impl HotwireRuntimeState {
+    fn reset(&mut self) {
+        self.hud_instance = 0;
+        self.hud_is_kbm = false;
+        self.last_hold_r = false;
+        self.diag_ticks = 0;
+        self.legacy_ignored_logged = false;
+        self.gamepad_logged = false;
+    }
+}
+
+static HOTWIRE_RT: OnceLock<Mutex<HotwireRuntimeState>> = OnceLock::new();
+fn hotwire_rt() -> &'static Mutex<HotwireRuntimeState> {
+    HOTWIRE_RT.get_or_init(|| Mutex::new(HotwireRuntimeState::default()))
+}
+
+/// Single-stick non-hotwire Lockpick gauge (`type 1..4, 7..10`, e.g. door/safe lockpick).
+/// Car Hotwire (`type 5/6`) does NOT use this gauge and runs pure native Hold-`R` above.
 pub const LOCKPICK_RISE_PER_SEC: f32 = 0.50;
 pub const LOCKPICK_FALL_PER_SEC: f32 = 0.38;
 const LOCKPICK_TARGET_U_MIN: f32 = 0.22;
@@ -2496,8 +2707,8 @@ impl LockpickHoldGauge {
         self.u
     }
 
-    /// Evaluates single-stick lockpick / hotwire. Returns `Some((angle1, mag1, u_target))` when
-    /// active (`u > 0.005` or `hold_down`), or `None` when resting idle at `u == 0.0`.
+    /// Evaluates single-stick non-hotwire door/safe lockpick. Returns `Some((angle1, mag1, u_target))`
+    /// when active (`u > 0.005` or `hold_down`), or `None` when resting idle at `u == 0.0`.
     pub fn eval_single_stick(
         &mut self,
         hold_down: bool,
@@ -2526,45 +2737,6 @@ impl LockpickHoldGauge {
             Some((angle1, 1.0, u_target))
         }
     }
-
-    /// Evaluates dual-stick car hotwire / lockpick with ONE unified gauge `u`. Returns
-    /// `Some((angle1, angle2, mag, u_target))` when active, or `None` when resting idle.
-    #[allow(clippy::too_many_arguments)]
-    pub fn eval_dual_stick(
-        &mut self,
-        hold_down: bool,
-        dt_sec: f32,
-        instance: usize,
-        stage: u32,
-        arc1_start: f32,
-        arc1_end: f32,
-        target1: f32,
-        arc2_start: f32,
-        arc2_end: f32,
-        target2: f32,
-    ) -> Option<(f32, f32, f32, f32)> {
-        self.sync_instance_and_stage(instance, stage, dt_sec);
-        let u = self.step(hold_down, dt_sec);
-        if !hold_down && u <= 0.005 {
-            return None;
-        }
-        let (a0_1, span1) = lockpick_arc_span(arc1_start, arc1_end);
-        let (a0_2, span2) = lockpick_arc_span(arc2_start, arc2_end);
-        let t1 = (wrap_2pi(target1 - a0_1) / span1).clamp(0.0, 1.0);
-        let t2 = (wrap_2pi(target2 - a0_2) / span2).clamp(0.0, 1.0);
-        let u_target = (0.5 * (t1 + t2)).clamp(LOCKPICK_TARGET_U_MIN, LOCKPICK_TARGET_U_MAX);
-        let angle1 = if span1 >= std::f32::consts::TAU - 0.1 {
-            wrap_2pi(wrap_2pi(target1 - u_target * span1) + u * span1)
-        } else {
-            map_gauge_to_arc(u, u_target, a0_1, span1, target1)
-        };
-        let angle2 = if span2 >= std::f32::consts::TAU - 0.1 {
-            wrap_2pi(wrap_2pi(target2 - u_target * span2) + u * span2)
-        } else {
-            map_gauge_to_arc(u, u_target, a0_2, span2, target2)
-        };
-        Some((angle1, angle2, 1.0, u_target))
-    }
 }
 
 static LOCKPICK_GAUGE: OnceLock<Mutex<LockpickHoldGauge>> = OnceLock::new();
@@ -2574,6 +2746,8 @@ fn lockpick_gauge() -> &'static Mutex<LockpickHoldGauge> {
 
 fn reset_state_machines_on_focus_lost() {
     shared_key_logic().lock().reset_on_focus_lost();
+    key_gesture_arbiter().lock().reset();
+    cover_prompt_suppressor().lock().reset();
     let mut wr = wheel_radial().lock();
     wr.active = false;
     wr.x = 0.0;
@@ -2582,6 +2756,8 @@ fn reset_state_machines_on_focus_lost() {
     WHEEL_WAS_ACTIVE.store(false, Ordering::Release);
     veh_ramp().lock().0.reset();
     lockpick_gauge().lock().reset();
+    clear_car_hotwire_kbm_active();
+    hotwire_rt().lock().reset();
     cam_frame_mouse().lock().reset();
     KBM_WROTE_LOOK_MASK.store(0, Ordering::Release);
     KBM_LOOK_NORM_XY_BITS.store(0, Ordering::Release);
@@ -2612,6 +2788,7 @@ fn cond_source_tag(c: InputCond) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 pub fn eval_live_digital(b: &LiveDigitalBinding, snap: &ActionInputSnapshot, ctx: &EvalCtx) -> (f32, &'static str) {
     if !ctx.allows(b.gate) {
@@ -3046,7 +3223,7 @@ pub(crate) fn flush_diag_on_exit(reason_code: u32) {
         .map(|(id, c)| format!("{id}:{c}"))
         .collect();
     pc_log!(
-        "[KBM_DIAG_SUMMARY] reason={reason_code} reg={} hwnd={:#x} raw_kb={} raw_mouse={} raw_buf_drain={} raw_hz={:.1} eval_ticks={} cam_ticks={} look=(w:{},a:{},d:{}) kb_writes={} ev_disp={} pad_wins={} blocked_ctx={} blocked_dis={} mouse_applied_ticks={} sum_dx={} sum_dy={} sum_dyaw_deg={:.2} sum_dpitch_deg={:.2} discard_cnt={} discard_d=({},{}) focus_loss={}({}) unplug={}({}) cap=(in:{},out:{},cur:{},last:{}) key_to_act_ms=(n:{},min:{:.2},avg:{:.2},max:{:.2}) cam_scale=({:.2},{:.2}) map=(cur:{},pan:{}) icons=(pc:{},xbox:{},sym:{},sw:{},dev:{:?},mode:{}) cats=(aim:{},atk:{},rld:{},wsw:{},whl:{},mel:{},veh:{},air:{},boat:{},skip:{},ent:{},pku:{},ctx:{},cov:{},dck:{},phn:{},map:{}) keys=[{}] first_actions=[{}]",
+        "[KBM_DIAG_SUMMARY] reason={reason_code} reg={} hwnd={:#x} raw_kb={} raw_mouse={} raw_buf_drain={} raw_hz={:.1} eval_ticks={} cam_ticks={} look=(w:{},a:{},d:{}) kb_writes={} ev_disp={} pad_wins={} blocked_ctx={} blocked_dis={} mouse_applied_ticks={} sum_dx={} sum_dy={} sum_dyaw_deg={:.2} sum_dpitch_deg={:.2} discard_cnt={} discard_d=({},{}) focus_loss={}({}) unplug={}({}) cap=(in:{},out:{},cur:{},last:{}) key_to_act_ms=(n:{},min:{:.2},avg:{:.2},max:{:.2}) cam_scale=({:.2},{:.2}) map=(cur:{},pan:{}) icons=(pc:{},xbox:{},sym:{},sw:{},dev:{:?},mode:{}) veh_ac=({}) cats=(aim:{},atk:{},rld:{},wsw:{},whl:{},mel:{},veh:{},air:{},boat:{},skip:{},ent:{},pku:{},ctx:{},cov:{},dck:{},phn:{},map:{}) keys=[{}] first_actions=[{}]",
         RAW_INPUT_REGISTERED.load(Ordering::Relaxed),
         REGISTERED_HWND.load(Ordering::Relaxed),
         col.raw_kb_events,
@@ -3093,11 +3270,12 @@ pub(crate) fn flush_diag_on_exit(reason_code: u32) {
         dev_sw,
         last_dev,
         pmode.as_str(),
+        veh_auto_center_diag_summary(),
         cnt(&[52, 87]),
         cnt(&[51, 53]),
         cnt(&[89]),
         cnt(&[36, 37, 466, 467, 364, 365, 366, 367, 368, 369, 370, 371, 372]),
-        cnt(&[74, 25, 24, 13, 14, 773, 774, 775, 776, 777, 778, 779, 780, 781, 784, 789, 793, 794, 795, 796]),
+        cnt(&[72, 73, 74, 75, HASH_ACTION_WHEEL_SIBLING_LB, 25, 24, 13, 14, 773, 774, 775, 776, 777, 778, 779, 780, 781, 784, 789, 793, 794, 795, 796]),
         cnt(&[
             307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323,
             324, 325,
@@ -3111,7 +3289,7 @@ pub(crate) fn flush_diag_on_exit(reason_code: u32) {
         cnt(&[101, 102, 832, 147, 148, 149, 150, 151, 152, 153, 528, 529, 532, 533]),
         cnt(&[86]),
         cnt(&[71]),
-        cnt(&[56, 58, 375]),
+        cnt(&[56, 58, 375, HASH_ACTION_PHONE_CAMERA, HASH_ACTION_CELLPHONE_ZOOM]),
         cnt(&[362, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526, 422]),
         key_seq.join(","),
         first_acts.join(","),
@@ -3364,6 +3542,108 @@ pub(crate) unsafe fn resolve_action_id_from_handle(base: usize, idx: u16, hgen: 
     None
 }
 
+/// Resolves a RAGE `(idx, gen)` action handle to its live `[ActionNode + 0x128]` JOAAT name hash
+/// via RAGE's own `0x0501bdd0` lookup (covers hash-only nodes outside the `0..857` enum table).
+#[inline]
+pub(crate) unsafe fn resolve_action_hash_from_handle(
+    base: usize,
+    idx: u16,
+    hgen: u8,
+) -> Option<u32> {
+    if base == 0 || idx == 0 || hgen == 0 {
+        return None;
+    }
+    let count = unsafe { *((base + RVA_ACTION_COUNT) as *const u32) };
+    let nodes_ptr = unsafe { *((base + RVA_ACTION_NODES_PTR) as *const *mut u8) };
+    if count == 0 || nodes_ptr.is_null() || (idx as u32) >= count {
+        return None;
+    }
+    let mapper_gen = unsafe { *((base + RVA_ACTION_GEN_BYTE) as *const u8) };
+    let lookup: unsafe extern "C" fn(*mut u8, u8, u16, u8) -> *mut u8 =
+        unsafe { std::mem::transmute(base + RVA_ACTION_LOOKUP) };
+    let node = unsafe { lookup(nodes_ptr, mapper_gen, idx, hgen) };
+    if node.is_null() {
+        return None;
+    }
+    let hash = unsafe { *(node.add(0x128) as *const u32) };
+    if hash != 0 { Some(hash) } else { None }
+}
+
+/// Generation-cached lookup from `[ActionNode + 0x128]` JOAAT name hash -> `(node, handle_u32)`
+/// inside RAGE's live `RVA_ACTION_NODES_PTR` pool (stride `0x160`, verified `0x01405380` / `0x014054c5`).
+#[derive(Default)]
+struct HashActionNodeCache {
+    nodes_addr: usize,
+    count: u32,
+    mapper_gen: u8,
+    by_hash: HashMap<u32, u32>,
+}
+
+static HASH_ACTION_NODE_CACHE: OnceLock<Mutex<HashActionNodeCache>> = OnceLock::new();
+fn hash_action_node_cache() -> &'static Mutex<HashActionNodeCache> {
+    HASH_ACTION_NODE_CACHE.get_or_init(|| Mutex::new(HashActionNodeCache::default()))
+}
+
+unsafe fn resolve_action_node_by_hash(base: usize, name_hash: u32) -> Option<(*mut u8, u32)> {
+    if base == 0 || name_hash == 0 {
+        return None;
+    }
+    let count = unsafe { *((base + RVA_ACTION_COUNT) as *const u32) };
+    let nodes_ptr = unsafe { *((base + RVA_ACTION_NODES_PTR) as *const *mut u8) };
+    if count == 0 || nodes_ptr.is_null() {
+        return None;
+    }
+    let mapper_gen = unsafe { *((base + RVA_ACTION_GEN_BYTE) as *const u8) };
+    let handle_u32 = {
+        let mut cache = hash_action_node_cache().lock();
+        if cache.nodes_addr != (nodes_ptr as usize)
+            || cache.count != count
+            || cache.mapper_gen != mapper_gen
+        {
+            cache.by_hash.clear();
+            let lim = (count as usize).min(4096);
+            for i in 1..lim {
+                let n = unsafe { nodes_ptr.add(i * 0x160) };
+                let nh = unsafe { *(n.add(0x128) as *const u32) };
+                let idx = unsafe { *(n.add(0x12c) as *const u16) };
+                let hgen = unsafe { *n.add(0x12e) };
+                if nh != 0 && idx != 0 && hgen != 0 && (idx as u32) < count {
+                    let h = (idx as u32) | ((hgen as u32) << 16);
+                    cache.by_hash.entry(nh).or_insert(h);
+                }
+            }
+            cache.nodes_addr = nodes_ptr as usize;
+            cache.count = count;
+            cache.mapper_gen = mapper_gen;
+        }
+        *cache.by_hash.get(&name_hash)?
+    };
+    let idx = (handle_u32 & 0xFFFF) as u16;
+    let hgen = ((handle_u32 >> 16) & 0xFF) as u8;
+    let lookup: unsafe extern "C" fn(*mut u8, u8, u16, u8) -> *mut u8 =
+        unsafe { std::mem::transmute(base + RVA_ACTION_LOOKUP) };
+    let node = unsafe { lookup(nodes_ptr, mapper_gen, idx, hgen) };
+    if node.is_null() {
+        None
+    } else {
+        Some((node, handle_u32 & 0x00FF_FFFF))
+    }
+}
+
+#[inline]
+unsafe fn is_action_node_enabled(base: usize, node: *const u8) -> bool {
+    if node.is_null() {
+        return false;
+    }
+    let flags = unsafe { *node.add(0x158) };
+    if (flags & 2) == 0 {
+        return false;
+    }
+    let is_en: unsafe extern "C" fn(*const u8) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_ACTION_IS_ENABLED) };
+    unsafe { is_en(node.add(0xd0)) != 0 }
+}
+
 #[inline]
 unsafe fn is_cutscene_skip_active(base: usize) -> bool {
     unsafe {
@@ -3445,15 +3725,27 @@ unsafe fn is_local_ped_in_vehicle(base: usize, ped_ptr: usize) -> bool {
 #[cold]
 unsafe fn diag_log_active_actions(base: usize, tag: &str) {
     const PROBE_IDS: &[u32] = &[
-        13, 14, 24, 25, 36, 37, 38, 39, 48, 49, 50, 51, 52, 53, 55, 56, 59, 71, 74, 77, 79, 86,
-        87, 89, 101, 154, 162, 163, 165, 166, 168, 169, 170, 173, 177, 178, 191, 218, 224, 230,
-        274, 277, 280, 290, 293, 294, 309, 362, 375, 400, 401, 422, 460, 517, 518, 526, 773, 774,
-        775, 776, 777,
+        13, 14, 24, 25, 36, 37, 38, 39, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 71, 72, 73,
+        74, 75, 77, 79, 86, 87, 89, 101, 129, 130, 148, 154, 162, 163, 165, 166, 168, 169, 170,
+        173, 177, 178, 191, 218, 224, 230, 274, 277, 280, 290, 293, 294, 309, 362, 375, 400, 401,
+        422, 460, 517, 518, 526, 532, 541, 560, 705, 746, 747, 773, 774, 775, 776, 777,
     ];
     let mut active = Vec::new();
     for &id in PROBE_IDS {
         if unsafe { is_action_enabled(base, id) } {
             active.push(id.to_string());
+        }
+    }
+    for &(h, lbl) in &[
+        (HASH_ACTION_PHONE_CAMERA, "h:0xbd38566b"),
+        (HASH_ACTION_CELLPHONE_ZOOM, "h:0x8f87bfd6"),
+        (HASH_ACTION_WHEEL_SIBLING_LB, "h:0xc294bf44"),
+    ] {
+        if let Some((node, _)) = unsafe { resolve_action_node_by_hash(base, h) } {
+            if unsafe { is_action_node_enabled(base, node) } {
+                let spec = unsafe { read_node_native_binding_spec(base, node) };
+                active.push(format!("{lbl}({:?},arb={})", spec.kind, u8::from(spec.arbitrate)));
+            }
         }
     }
     pc_log!("[KBM_DIAG] active_actions[{tag}]=[{}]", active.join(","));
@@ -3523,6 +3815,756 @@ unsafe fn is_action_node_continuous_trigger(base: usize, node: *const u8) -> boo
     false
 }
 
+/// Pure classification of a RAGE `ActionNode`'s live `[node + 0x04 / +0x08]` trigger semantics,
+/// read directly from RAGE's own `SimpleBinding` (`0x065b4c80`) and `SequenceBinding` (`0x065b4e00`)
+/// definitions with ZERO hardcoded action IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeTriggerKind {
+    /// Immediate passthrough while pressed (`SimpleBinding` `DOWN`/`JUST_PRESSED`/`WHILE_DOWN`,
+    /// menu auto-repeat sequences, or 0 ms sequences).
+    Immediate,
+    /// Pure release-edge trigger (`SimpleBinding` `mode == 5 JUST_RELEASED`).
+    JustReleased,
+    /// Short-tap release trigger (`SequenceBinding`: `step[0]=JUST_PRESSED`,
+    /// `step[1]=JUST_RELEASED` with `dur_ms > 0`, e.g. `72/73/347` 200ms, `310/323` 300ms).
+    TapRelease { max_tap_ms: u16 },
+    /// Hold-threshold trigger (`SequenceBinding`: `step[0]=JUST_PRESSED` + `step[1]=DOWN(dur_ms)`
+    /// or 1-step `DOWN(dur_ms)`, e.g. `INPUT_PHONE_CAMERA 0xbd38566b` 250ms, `74` 150ms, `130` 250ms,
+    /// `747` 200ms, `311/324` 300ms).
+    Hold { hold_ms: u16, sustained: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeBindingSpec {
+    pub kind: NativeTriggerKind,
+    /// RAGE `[BindingDef + 0x08] != 0`: participates in `0x00eeae10` per-input priority arbitration.
+    pub arbitrate: bool,
+}
+
+impl Default for NativeBindingSpec {
+    fn default() -> Self {
+        Self {
+            kind: NativeTriggerKind::Immediate,
+            arbitrate: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawSeqStep {
+    pub mode: u32,
+    pub dur_ms: u16,
+    pub flags_2b: u8,
+}
+
+/// Pure, unit-testable classifier decoding RAGE's `SequenceStepDef` array (`stride 0x30`,
+/// verified in `0x00eea0e0..0x00eea1f0`) into `NativeTriggerKind`.
+#[inline]
+pub fn classify_sequence_steps(steps: &[RawSeqStep]) -> NativeTriggerKind {
+    if steps.len() >= 2 {
+        let s0 = steps[0];
+        let s1 = steps[1];
+        // Checking `(s0.flags_2b & 0x04) == 0` keeps menu auto-repeat (`0x63e25320`, `s0.flags_2b == 0x04`)
+        // and 0ms aim sequences (`0x254b1c19`, `s1.dur_ms == 0`) on 0 ms `Immediate` passthrough.
+        if s0.mode == RAGE_TRIGGER_MODE_JUST_PRESSED
+            && (s0.flags_2b & 0x04) == 0
+            && s1.dur_ms > 0
+        {
+            if s1.mode == RAGE_TRIGGER_MODE_JUST_RELEASED {
+                return NativeTriggerKind::TapRelease {
+                    max_tap_ms: s1.dur_ms,
+                };
+            }
+            if s1.mode == RAGE_TRIGGER_MODE_DOWN {
+                return NativeTriggerKind::Hold {
+                    hold_ms: s1.dur_ms,
+                    sustained: (s1.flags_2b & 0x04) != 0,
+                };
+            }
+        }
+    } else if steps.len() == 1 {
+        let s0 = steps[0];
+        if s0.mode == RAGE_TRIGGER_MODE_DOWN && (s0.flags_2b & 0x04) == 0 && s0.dur_ms > 0 {
+            return NativeTriggerKind::Hold {
+                hold_ms: s0.dur_ms,
+                sustained: (s0.flags_2b & 0x04) != 0,
+            };
+        }
+    }
+    NativeTriggerKind::Immediate
+}
+
+#[inline]
+fn trigger_kind_rank(k: NativeTriggerKind) -> u8 {
+    match k {
+        NativeTriggerKind::Immediate => 0,
+        NativeTriggerKind::JustReleased => 1,
+        NativeTriggerKind::TapRelease { .. } => 2,
+        NativeTriggerKind::Hold { .. } => 3,
+    }
+}
+
+/// Reads an `ActionNode`'s live native binding spec directly from `[node + 0x04 / +0x08]`
+/// (`SimpleBinding 0x065b4c80` & `SequenceBinding 0x065b4e00`). Zero hardcoded action IDs.
+unsafe fn read_node_native_binding_spec(base: usize, node: *const u8) -> NativeBindingSpec {
+    if base == 0 || node.is_null() {
+        return NativeBindingSpec::default();
+    }
+    let binding_cnt = unsafe { *(node.add(0x04) as *const u32) }.min(16);
+    if binding_cnt == 0 {
+        return NativeBindingSpec::default();
+    }
+    let bindings_ptr = unsafe { *(node.add(0x08) as *const *const *const u8) };
+    if bindings_ptr.is_null() {
+        return NativeBindingSpec::default();
+    }
+    let simple_vt = base + RVA_SIMPLE_BINDING_VT;
+    let seq_vt = base + RVA_SEQUENCE_BINDING_VT;
+    let mut best = NativeBindingSpec::default();
+    for i in 0..(binding_cnt as usize) {
+        let binding = unsafe { *bindings_ptr.add(i) };
+        if binding.is_null() {
+            continue;
+        }
+        let vt = unsafe { *(binding as *const usize) };
+        let cand = if vt == simple_vt {
+            let def = unsafe { *(binding.add(0x08) as *const *const u8) };
+            let arb = !def.is_null() && unsafe { *def.add(0x08) != 0 };
+            let trig_cnt = unsafe { *(binding.add(0x4c) as *const u32) };
+            let trig_ptr = unsafe { *(binding.add(0x50) as *const *const u32) };
+            let kind = if trig_cnt > 0 && !trig_ptr.is_null() {
+                let mode = unsafe { *trig_ptr };
+                if mode == RAGE_TRIGGER_MODE_JUST_RELEASED {
+                    NativeTriggerKind::JustReleased
+                } else {
+                    NativeTriggerKind::Immediate
+                }
+            } else {
+                NativeTriggerKind::Immediate
+            };
+            NativeBindingSpec {
+                kind,
+                arbitrate: arb,
+            }
+        } else if vt == seq_vt {
+            let def = unsafe { *(binding.add(0x08) as *const *const u8) };
+            if def.is_null() {
+                continue;
+            }
+            let arb = unsafe { *def.add(0x08) != 0 };
+            let step_cnt = (unsafe { *(def.add(0x14) as *const u32) }).min(4) as usize;
+            let steps_ptr = unsafe { *(def.add(0x18) as *const *const u8) };
+            let kind = if step_cnt > 0 && !steps_ptr.is_null() {
+                let mut raw = [RawSeqStep {
+                    mode: 0,
+                    dur_ms: 0,
+                    flags_2b: 0,
+                }; 4];
+                for (s, dst) in raw.iter_mut().enumerate().take(step_cnt) {
+                    let step = unsafe { steps_ptr.add(s * 0x30) };
+                    let tcnt = unsafe { *(step.add(0x04) as *const u32) };
+                    let tptr = unsafe { *(step.add(0x08) as *const *const u8) };
+                    let mode = if tcnt > 0 && !tptr.is_null() {
+                        unsafe { *(tptr.add(0x04) as *const u32) }
+                    } else {
+                        0
+                    };
+                    dst.mode = mode;
+                    dst.dur_ms = unsafe { *(step.add(0x28) as *const u16) };
+                    dst.flags_2b = unsafe { *step.add(0x2b) };
+                }
+                classify_sequence_steps(&raw[..step_cnt])
+            } else {
+                NativeTriggerKind::Immediate
+            };
+            NativeBindingSpec {
+                kind,
+                arbitrate: arb,
+            }
+        } else {
+            continue;
+        };
+        if trigger_kind_rank(cand.kind) > trigger_kind_rank(best.kind) {
+            best.kind = cand.kind;
+            best.arbitrate |= cand.arbitrate;
+        } else if trigger_kind_rank(cand.kind) == trigger_kind_rank(best.kind) {
+            best.arbitrate |= cand.arbitrate;
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GestureCandidate {
+    pub node_key: u32,
+    pub spec: NativeBindingSpec,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureEvent {
+    None,
+    LatchStart,
+    HoldWin,
+    TapRelease,
+    JustReleased,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ActiveKeyGesture {
+    pressed_since_ms: u32,
+    arb_engaged: bool,
+    hold_won: bool,
+    saw_just_released: bool,
+    latched_taps: Vec<(u32, u16)>,
+    fired_oneshot_holds: Vec<u32>,
+}
+
+/// Pure, unit-testable per-key gesture arbiter mirroring RAGE's native `0x00eeae10` per-input
+/// priority arbitration driven 100% by each `ActionNode`'s live `NativeBindingSpec`:
+/// - When a PC key has BOTH an active `arb=true Hold` and at least one other active `arb=true`
+///   competitor (`Immediate` / `TapRelease`) on the SAME PC key (e.g. `KEY_UP`: `0xbd38566b` 250ms
+///   Hold vs `56` Phone; `Tab`: `74` 150ms Hold vs `72/73` Tap 200ms; `Z`: `130` 250ms vs `129`;
+///   `Q`: `747` 200ms vs `746`), latches the tap competitor until release while timing the hold:
+///   - Release before `hold_ms` -> emits latched tap cleanly on release (`TapRelease`), hold never fires.
+///   - Held `>= hold_ms` -> wipes latched taps (`HoldWin`), emits hold sustained until physical release
+///     (even if the competitor disables mid-hold when Phone Camera / Weapon Wheel opens).
+/// - When PC separated Xbox-shared bindings onto different keys (no competing `arb=true Hold` on the
+///   same PC key, e.g. `LMB` melee vs `R` heavy melee, or `56` alone in missions), passes through at
+///   0 ms latency.
+/// - Pure `JustReleased` (`SimpleBinding mode == 5`) always fires strictly on physical falling edge.
+#[derive(Clone, Debug, Default)]
+pub struct KbmKeyGestureArbiter {
+    active: BTreeMap<InputCond, ActiveKeyGesture>,
+}
+
+impl KbmKeyGestureArbiter {
+    pub fn reset(&mut self) {
+        self.active.clear();
+    }
+
+    pub fn tracked_keys(&self, out: &mut [InputCond; 16]) -> usize {
+        let mut n = 0usize;
+        for &k in self.active.keys() {
+            if n >= out.len() {
+                break;
+            }
+            out[n] = k;
+            n += 1;
+        }
+        n
+    }
+
+    pub fn eval_key(
+        &mut self,
+        key: InputCond,
+        phys_down: bool,
+        now_ms: u32,
+        candidates: &[GestureCandidate],
+        out_emit: &mut Vec<u32>,
+    ) -> (GestureEvent, u32) {
+        out_emit.clear();
+        if !phys_down {
+            let Some(entry) = self.active.remove(&key) else {
+                return (GestureEvent::None, 0);
+            };
+            let elapsed = now_ms.wrapping_sub(entry.pressed_since_ms);
+            let mut ev = GestureEvent::None;
+            if entry.saw_just_released {
+                for c in candidates {
+                    if c.spec.kind == NativeTriggerKind::JustReleased
+                        && !out_emit.contains(&c.node_key)
+                    {
+                        out_emit.push(c.node_key);
+                        ev = GestureEvent::JustReleased;
+                    }
+                }
+            }
+            if entry.arb_engaged && !entry.hold_won {
+                for &(latched_key, max_tap_ms) in &entry.latched_taps {
+                    let still_valid = candidates.iter().any(|c| c.node_key == latched_key);
+                    if still_valid
+                        && (max_tap_ms == 0 || elapsed <= (max_tap_ms as u32))
+                        && !out_emit.contains(&latched_key)
+                    {
+                        out_emit.push(latched_key);
+                        ev = GestureEvent::TapRelease;
+                    }
+                }
+            }
+            return (ev, elapsed);
+        }
+
+        let has_arb_hold = candidates.iter().any(|c| {
+            c.spec.arbitrate && matches!(c.spec.kind, NativeTriggerKind::Hold { .. })
+        });
+        let has_arb_comp = candidates.iter().any(|c| {
+            c.spec.arbitrate && !matches!(c.spec.kind, NativeTriggerKind::Hold { .. })
+        });
+        let has_just_rel = candidates
+            .iter()
+            .any(|c| c.spec.kind == NativeTriggerKind::JustReleased);
+        let arb_now = has_arb_hold && has_arb_comp;
+
+        let is_new = !self.active.contains_key(&key);
+        if is_new && !arb_now && !has_just_rel {
+            for c in candidates {
+                if !out_emit.contains(&c.node_key) {
+                    out_emit.push(c.node_key);
+                }
+            }
+            return (GestureEvent::None, 0);
+        }
+
+        let entry = self.active.entry(key).or_insert_with(|| ActiveKeyGesture {
+            pressed_since_ms: now_ms,
+            arb_engaged: arb_now,
+            hold_won: false,
+            saw_just_released: has_just_rel,
+            latched_taps: Vec::new(),
+            fired_oneshot_holds: Vec::new(),
+        });
+        if has_just_rel {
+            entry.saw_just_released = true;
+        }
+        if arb_now {
+            entry.arb_engaged = true;
+        }
+        let mut ev = if is_new && arb_now {
+            GestureEvent::LatchStart
+        } else {
+            GestureEvent::None
+        };
+        if entry.arb_engaged && !entry.hold_won && !has_arb_hold {
+            // Competing hold disabled mid-press before winning: drop arbitration and pass through.
+            entry.arb_engaged = false;
+            entry.latched_taps.clear();
+        }
+        let elapsed = now_ms.wrapping_sub(entry.pressed_since_ms);
+
+        if entry.arb_engaged {
+            for c in candidates {
+                if c.spec.arbitrate {
+                    if let NativeTriggerKind::Hold { hold_ms, .. } = c.spec.kind {
+                        if elapsed >= (hold_ms as u32) && !entry.hold_won {
+                            entry.hold_won = true;
+                            entry.latched_taps.clear();
+                            ev = GestureEvent::HoldWin;
+                        }
+                    }
+                }
+            }
+        }
+
+        for c in candidates {
+            if c.spec.kind == NativeTriggerKind::JustReleased {
+                continue;
+            }
+            if !entry.arb_engaged || !c.spec.arbitrate {
+                if !out_emit.contains(&c.node_key) {
+                    out_emit.push(c.node_key);
+                }
+                continue;
+            }
+            match c.spec.kind {
+                NativeTriggerKind::Hold { hold_ms, sustained } => {
+                    if elapsed >= (hold_ms as u32) {
+                        if sustained {
+                            if !out_emit.contains(&c.node_key) {
+                                out_emit.push(c.node_key);
+                            }
+                        } else if !entry.fired_oneshot_holds.contains(&c.node_key) {
+                            entry.fired_oneshot_holds.push(c.node_key);
+                            if !out_emit.contains(&c.node_key) {
+                                out_emit.push(c.node_key);
+                            }
+                        }
+                    }
+                }
+                NativeTriggerKind::Immediate => {
+                    if !entry.hold_won
+                        && !entry.latched_taps.iter().any(|&(k, _)| k == c.node_key)
+                    {
+                        entry.latched_taps.push((c.node_key, 0));
+                    }
+                }
+                NativeTriggerKind::TapRelease { max_tap_ms } => {
+                    if !entry.hold_won
+                        && !entry.latched_taps.iter().any(|&(k, _)| k == c.node_key)
+                    {
+                        entry.latched_taps.push((c.node_key, max_tap_ms));
+                    }
+                }
+                NativeTriggerKind::JustReleased => {}
+            }
+        }
+        (ev, elapsed)
+    }
+}
+
+static KEY_GESTURE_ARBITER: OnceLock<Mutex<KbmKeyGestureArbiter>> = OnceLock::new();
+fn key_gesture_arbiter() -> &'static Mutex<KbmKeyGestureArbiter> {
+    KEY_GESTURE_ARBITER.get_or_init(|| Mutex::new(KbmKeyGestureArbiter::default()))
+}
+
+/// Pure, unit-testable release-required latch suppressing `86 INPUT_COVER` whenever an active
+/// on-screen contextual prompt shares `86`'s PC key (`Q` by default).
+///
+/// Guarantees:
+/// 1. When no conflicting on-screen prompt is visible, `Q` triggers `86 INPUT_COVER` at 0 ms.
+/// 2. When a conflicting prompt (e.g. Gun Shop Weapon Locker `[Q] 装备`) IS visible on screen,
+///    pressing/holding `Q` suppresses `86` AND latches `require_release = true` until `Q` is
+///    physically released — so even after `[Q] 装备`'s hold ring completes and disappears while
+///    `Q` is still held, the ped never snaps into cover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoverPromptSuppressor {
+    pub require_release: bool,
+}
+
+impl CoverPromptSuppressor {
+    #[inline]
+    pub fn reset(&mut self) {
+        self.require_release = false;
+    }
+
+    #[inline]
+    pub fn should_suppress(
+        &mut self,
+        cover_key_down: bool,
+        conflicting_prompt_visible: bool,
+    ) -> bool {
+        if !cover_key_down {
+            self.require_release = false;
+            return false;
+        }
+        if conflicting_prompt_visible {
+            self.require_release = true;
+            return true;
+        }
+        self.require_release
+    }
+}
+
+static COVER_PROMPT_SUPPRESSOR: OnceLock<Mutex<CoverPromptSuppressor>> = OnceLock::new();
+fn cover_prompt_suppressor() -> &'static Mutex<CoverPromptSuppressor> {
+    COVER_PROMPT_SUPPRESSOR.get_or_init(|| Mutex::new(CoverPromptSuppressor::default()))
+}
+
+#[inline]
+fn action_matches_cond(cfg: &KbmConfig, aid: u32, target: InputCond) -> bool {
+    if target == InputCond::None {
+        return false;
+    }
+    if let Some(&idx) = cfg.action_index.get(&aid) {
+        let b = &cfg.digital[idx];
+        return b.primary == target || b.secondary == target;
+    }
+    for grp in UNNAMED_P_DIGITAL_FALLBACKS {
+        if grp.ids.contains(&aid) {
+            return grp.primary == target || grp.secondary == target;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PromptSnapshotItem {
+    hash_d4: u32,
+    idx_d0: u16,
+    gen_d2: u8,
+    en_10: u8,
+    text_len: u8,
+    text: [u8; 64],
+}
+
+/// Parses `~INPUT_...~` / `~INPUTHC_0x...~` tokens from a prompt label and returns the first
+/// resolved `action_id != exclude_aid` whose live PC binding matches `target_cond`.
+fn match_prompt_text_tokens(
+    cfg: &KbmConfig,
+    text: &[u8],
+    target_cond: InputCond,
+    exclude_aid: u32,
+) -> Option<u32> {
+    let mut i = 0usize;
+    while i < text.len() {
+        if text[i] != b'~' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < text.len() && text[end] != b'~' && text[end] != 0 {
+            end += 1;
+        }
+        if end < text.len() && text[end] == b'~' && end > start {
+            if let Ok(tok) = std::str::from_utf8(&text[start..end]) {
+                let t = tok.split('|').next().unwrap_or("").trim();
+                let hash = if t.len() > 10 && t[..10].eq_ignore_ascii_case("INPUTHC_0x") {
+                    u32::from_str_radix(&t[10..], 16).ok()
+                } else if t.len() > 6 && t[..6].eq_ignore_ascii_case("INPUT_") {
+                    Some(crate::pc_kbm_icons::joaat_lower_bytes(t.as_bytes()))
+                } else {
+                    None
+                };
+                if let Some(h) = hash {
+                    if let Some(aid) = crate::pc_kbm_icons::lookup_action_id_by_hash(h) {
+                        if aid != exclude_aid && action_matches_cond(cfg, aid, target_cond) {
+                            return Some(aid);
+                        }
+                    }
+                }
+            }
+            i = end + 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Inspects RAGE's native active on-screen contextual prompt state ONLY when `cover_key_down` is
+/// true:
+/// 1. `g_PromptManager` (`0x078aef30`, locked briefly via `0x00004b40` / `0x04d9dab0` as a pure leaf
+///    lock with zero nested `ActionMapper` calls) — checks top layer of every group in both `atMap`
+///    tables matching `0x0059d960` / `0x056fb6a0` (`visible == 1 && text[0] != 0`).
+/// 2. 2-slot HUD prompt widget (`0x074dd958`, verified `0x05727160`, visible iff `[+0x165] == 1`).
+/// 3. Script LB fallback (`705 INPUT_SCRIPT_LB`, which is disabled in normal free roam).
+/// Returns `Some((source_tag, matched_aid))` iff any visible prompt (`aid != exclude_aid`) shares
+/// `target_cond`.
+unsafe fn find_active_prompt_sharing_cond(
+    base: usize,
+    cfg: &KbmConfig,
+    target_cond: InputCond,
+    exclude_aid: u32,
+    log_diag: bool,
+) -> Option<(&'static str, u32)> {
+    if base == 0 || target_cond == InputCond::None {
+        return None;
+    }
+
+    // 1. Copy visible prompts out of `g_PromptManager` under its leaf lock (zero calls into
+    //    `ActionMapper` while holding `mgr + 0x58` to guarantee zero lock-order inversion).
+    let mut items = [PromptSnapshotItem {
+        hash_d4: 0,
+        idx_d0: 0,
+        gen_d2: 0,
+        en_10: 0,
+        text_len: 0,
+        text: [0u8; 64],
+    }; 16];
+    let mut item_cnt = 0usize;
+    let mgr = unsafe { *((base + RVA_PROMPT_MGR_PTR) as *const *mut u8) };
+    if !mgr.is_null() {
+        let lock_fn: unsafe extern "C" fn(*mut u8) =
+            unsafe { std::mem::transmute(base + RVA_PROMPT_MGR_LOCK) };
+        let unlock_fn: unsafe extern "C" fn(*mut u8) =
+            unsafe { std::mem::transmute(base + RVA_PROMPT_MGR_UNLOCK) };
+        let cs_ptr = unsafe { mgr.add(0x58) };
+        unsafe { lock_fn(cs_ptr) };
+        let maps: [(usize, usize); 2] = [(0x08, 0x10), (0x40, 0x48)];
+        for (buckets_off, count_off) in maps {
+            if item_cnt >= items.len() {
+                break;
+            }
+            let buckets = unsafe { *(mgr.add(buckets_off) as *const *const *const u8) };
+            let nbuckets = (unsafe { *(mgr.add(count_off) as *const u32) }).min(256) as usize;
+            if buckets.is_null() || nbuckets == 0 {
+                continue;
+            }
+            for b in 0..nbuckets {
+                let mut node = unsafe { *buckets.add(b) };
+                let mut chain_guard = 0usize;
+                while !node.is_null() && chain_guard < 32 && item_cnt < items.len() {
+                    chain_guard += 1;
+                    let group = unsafe { *(node.add(0x08) as *const *const u8) };
+                    node = unsafe { *(node.add(0x10) as *const *const u8) };
+                    if group.is_null() {
+                        continue;
+                    }
+                    let sub_arr = unsafe { *(group.add(0x08) as *const *const u8) };
+                    let sub_cnt = unsafe { *(group.add(0x10) as *const u16) } as usize;
+                    if sub_arr.is_null() || sub_cnt == 0 || sub_cnt > 64 {
+                        continue;
+                    }
+                    // Top active layer (`0x00cabcc0`: `top = sub_arr + (sub_cnt - 1) * 0x18`)
+                    let top = unsafe { sub_arr.add((sub_cnt - 1) * 0x18) };
+                    let filter_hash = unsafe { *(top as *const u32) };
+                    let prompt_ptrs = unsafe { *(top.add(0x08) as *const *const *const u8) };
+                    let prompt_cnt =
+                        (unsafe { *(top.add(0x10) as *const u16) } as usize).min(32);
+                    if prompt_ptrs.is_null() || prompt_cnt == 0 {
+                        continue;
+                    }
+                    for j in 0..prompt_cnt {
+                        if item_cnt >= items.len() {
+                            break;
+                        }
+                        let p = unsafe { *prompt_ptrs.add(j) };
+                        if p.is_null() {
+                            continue;
+                        }
+                        if filter_hash != 0 && unsafe { *(p.add(0x0c) as *const u32) } != filter_hash
+                        {
+                            continue;
+                        }
+                        // Exact HUD filter (`0x056fb6af..0x056fb6bd`): `visible == 1 && text[0] != 0`
+                        let vis = unsafe { *p.add(0xdc) };
+                        let first_ch = unsafe { *p.add(0x1a) };
+                        if vis != 1 || first_ch == 0 {
+                            continue;
+                        }
+                        let en_10 = unsafe { *p.add(0x10) };
+                        let mut text = [0u8; 64];
+                        let mut tlen = 0usize;
+                        while tlen < text.len() {
+                            let c = unsafe { *p.add(0x1a + tlen) };
+                            if c == 0 {
+                                break;
+                            }
+                            text[tlen] = c;
+                            tlen += 1;
+                        }
+                        items[item_cnt] = PromptSnapshotItem {
+                            hash_d4: unsafe { *(p.add(0xd4) as *const u32) },
+                            idx_d0: unsafe { *(p.add(0xd0) as *const u16) },
+                            gen_d2: unsafe { *p.add(0xd2) },
+                            en_10,
+                            text_len: tlen as u8,
+                            text,
+                        };
+                        item_cnt += 1;
+                    }
+                }
+            }
+        }
+        unsafe { unlock_fn(cs_ptr) };
+    }
+
+    if log_diag {
+        let mut desc = Vec::new();
+        for it in &items[..item_cnt] {
+            let txt = std::str::from_utf8(&it.text[..it.text_len as usize])
+                .unwrap_or("")
+                .replace('\n', " ");
+            let aid_h = if it.hash_d4 != 0 {
+                crate::pc_kbm_icons::lookup_action_id_by_hash(it.hash_d4)
+            } else if it.idx_d0 != 0 && it.gen_d2 != 0 {
+                unsafe { resolve_action_id_from_handle(base, it.idx_d0, it.gen_d2) }
+            } else {
+                None
+            };
+            desc.push(format!(
+                "(d4={:#x},h={}:{:#x},en={},aid={:?},txt='{}')",
+                it.hash_d4, it.idx_d0, it.gen_d2, it.en_10, aid_h, txt
+            ));
+        }
+        let w2 = (base + RVA_HUD_PROMPT_WIDGET_2SLOT) as *const u8;
+        let w2_vis = unsafe { *w2.add(0x165) };
+        let w2_k0 = unsafe { *(w2.add(0x1d4) as *const u32) };
+        let w2_k1 = unsafe { *(w2.add(0x204) as *const u32) };
+        pc_log!(
+            "[KBM_DIAG] prompt_scan target={target_cond:?} mgr_vis_cnt={item_cnt} items=[{}] w2=(vis={w2_vis},k0={w2_k0},k1={w2_k1}) en705={}",
+            desc.join(";"),
+            u8::from(unsafe { is_action_enabled(base, 705) })
+        );
+    }
+
+    for it in &items[..item_cnt] {
+        // Require enabled (`en_10 == 1`, verified in `0x02254fd5`) so greyed-out/inactive prompts
+        // never lock out Cover.
+        if it.en_10 != 1 {
+            continue;
+        }
+        let resolved_aid = if it.hash_d4 != 0 {
+            crate::pc_kbm_icons::lookup_action_id_by_hash(it.hash_d4)
+        } else if it.idx_d0 != 0 && it.gen_d2 != 0 {
+            unsafe { resolve_action_id_from_handle(base, it.idx_d0, it.gen_d2) }
+        } else {
+            None
+        };
+        if let Some(aid) = resolved_aid {
+            if aid != exclude_aid
+                && action_matches_cond(cfg, aid, target_cond)
+                && unsafe { is_action_enabled(base, aid) }
+            {
+                return Some(("prompt_mgr", aid));
+            }
+        }
+        if let Some(aid) = match_prompt_text_tokens(
+            cfg,
+            &it.text[..it.text_len as usize],
+            target_cond,
+            exclude_aid,
+        ) {
+            if unsafe { is_action_enabled(base, aid) } {
+                return Some(("prompt_mgr_tok", aid));
+            }
+        }
+    }
+
+    // 2. RAGE 2-slot HUD contextual prompt widget (`0x074dd958`, verified `0x05727160`):
+    let widget = (base + RVA_HUD_PROMPT_WIDGET_2SLOT) as *const u8;
+    if unsafe { *widget.add(0x165) } == 1 {
+        let slots: [(usize, usize, usize, usize); 2] = [
+            (0x1d4, 0x1ac, 0x1c8, 0x1d0),
+            (0x204, 0x1dc, 0x1f8, 0x200),
+        ];
+        for (kind_off, list_off, hash_off, aid_off) in slots {
+            let kind = unsafe { *(widget.add(kind_off) as *const u32) };
+            match kind {
+                1 => {
+                    let list = unsafe { widget.add(list_off) };
+                    let cnt = (unsafe { *(list.add(0x18) as *const i32) }).clamp(0, 6) as usize;
+                    for k in 0..cnt {
+                        let idx = unsafe { *(list.add(k * 4) as *const u16) };
+                        let hgen = unsafe { *list.add(k * 4 + 2) };
+                        if let Some(aid) = unsafe { resolve_action_id_from_handle(base, idx, hgen) }
+                        {
+                            if aid != exclude_aid
+                                && action_matches_cond(cfg, aid, target_cond)
+                                && unsafe { is_action_enabled(base, aid) }
+                            {
+                                return Some(("hud_2slot_list", aid));
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    let hash = unsafe { *(widget.add(hash_off) as *const u32) };
+                    if let Some(aid) = crate::pc_kbm_icons::lookup_action_id_by_hash(hash) {
+                        if aid != exclude_aid
+                            && action_matches_cond(cfg, aid, target_cond)
+                            && unsafe { is_action_enabled(base, aid) }
+                        {
+                            return Some(("hud_2slot_hash", aid));
+                        }
+                    }
+                }
+                4 => {
+                    let aid = unsafe { *(widget.add(aid_off) as *const u32) };
+                    if aid < MAX_ACTION_ID
+                        && aid != exclude_aid
+                        && action_matches_cond(cfg, aid, target_cond)
+                        && unsafe { is_action_enabled(base, aid) }
+                    {
+                        return Some(("hud_2slot_id", aid));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. Script LB fallback (`705 INPUT_SCRIPT_LB`, strictly disabled in normal free roam).
+    if exclude_aid != 705
+        && action_matches_cond(cfg, 705, target_cond)
+        && unsafe { is_action_enabled(base, 705) }
+    {
+        return Some(("script_lb_705", 705));
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn apply_native_kbm_action(
     base: usize,
@@ -3538,6 +4580,40 @@ unsafe fn apply_native_kbm_action(
     let Some((node, handle_u32)) = (unsafe { resolve_action_node(base, action_id) }) else {
         return false;
     };
+    unsafe {
+        apply_native_kbm_node(
+            base,
+            node,
+            handle_u32,
+            action_id,
+            name,
+            kbm_val,
+            source_tag,
+            tick_byte,
+            read_flag,
+            edge_qpc,
+            diag_on,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_native_kbm_node(
+    base: usize,
+    node: *mut u8,
+    handle_u32: u32,
+    diag_id: u32,
+    name: &'static str,
+    kbm_val: f32,
+    source_tag: &'static str,
+    tick_byte: u8,
+    read_flag: u32,
+    edge_qpc: i64,
+    diag_on: bool,
+) -> bool {
+    if node.is_null() {
+        return false;
+    }
     let flags = unsafe { *node.add(0x158) };
     if (flags & 2) == 0 {
         if diag_on {
@@ -3668,13 +4744,13 @@ unsafe fn apply_native_kbm_action(
             if diag_on {
                 let mut d = kbm_diag().lock();
                 d.input_event_dispatches += 1;
-                let ec = d.per_action_events.entry(action_id).or_insert(0);
+                let ec = d.per_action_events.entry(diag_id).or_insert(0);
                 *ec += 1;
                 let ec_val = *ec;
                 drop(d);
                 if kbm_diag_verbose_enabled() && (ec_val <= 12 || ec_val % 25 == 0) {
                     pc_log!(
-                        "[KBM_DIAG_V] INPUT_EVENT aid={action_id} name={name} cnt={listener_cnt} cont={} prev0={} ev#={ec_val}",
+                        "[KBM_DIAG_V] INPUT_EVENT aid={diag_id} name={name} cnt={listener_cnt} cont={} prev0={} ev#={ec_val}",
                         u8::from(continuous),
                         u8::from(prev_was_zero),
                     );
@@ -3684,12 +4760,12 @@ unsafe fn apply_native_kbm_action(
         if diag_on {
             let mut d = kbm_diag().lock();
             d.kb_action_writes += 1;
-            d.note_action_write(action_id, name, kbm_val, source_tag, edge_qpc);
+            d.note_action_write(diag_id, name, kbm_val, source_tag, edge_qpc);
         }
     } else if diag_on && pad_won_val != 0.0 {
         let mut d = kbm_diag().lock();
         d.pad_action_wins += 1;
-        d.note_first_action(action_id, name, pad_won_val, "pad");
+        d.note_first_action(diag_id, name, pad_won_val, "pad");
     }
     wrote_any
 }
@@ -3761,13 +4837,13 @@ const UNNAMED_P_DIGITAL_FALLBACKS: &[UnnamedFallbackGroup] = &[
         ids: UNNAMED_B_IDS,
     },
     // LB -> Q (verified against `data.rpf P` default preset `0xf130222b` `LB = 0x74a40aee`;
-    // includes `738` & `747` whose sole P.bin records are `LB`)
+    // `72/73/75` moved to `pc_kbm_config.rs` synced with `74` Tab so Q never opens Weapon Wheel blur)
     UnnamedFallbackGroup {
         primary: InputCond::Key(b'Q' as u16),
         secondary: InputCond::None,
         gate: ContextGate::World3D,
         tag: "UNNAMED_LB",
-        ids: &[72, 73, 75, 127, 139, 347, 560, 636, 738, 746, 747, 825, 842, 843, 855],
+        ids: &[127, 139, 347, 560, 636, 738, 746, 747, 825, 842, 843, 855],
     },
     // RB -> E (verified against `data.rpf P` default preset `0xf130222b` `RB = 0x6b3df5f2`)
     UnnamedFallbackGroup {
@@ -4110,6 +5186,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
     let sys_ui = unsafe { is_system_ui_showing(base) };
     let map_open = unsafe { is_map_menu_active(base) };
     let phone_open = unsafe { is_phone_ui_active(base) };
+    // Native Phase 3 Phone "Mod" app tile injection & Settings deep-link launch on the Main Update Thread
+    // (1 relaxed atomic fast-path when phone is closed).
+    crate::pc_phone_probe::poll_on_game_thread(phone_open);
     let wheel_open = unsafe { is_wheel_menu_active(base) };
     let cutscene_active = unsafe { is_cutscene_skip_active(base) };
     let mut settings_open = is_settings_open();
@@ -4343,7 +5422,11 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             | (u32::from(snap.keys[b'D' as usize]) << 13)
             | (u32::from(snap.keys[KEY_LEFT as usize]) << 14)
             | (u32::from(snap.keys[KEY_RIGHT as usize]) << 15)
-            | (u32::from(snap.keys[b'Y' as usize]) << 16);
+            | (u32::from(snap.keys[b'Y' as usize]) << 16)
+            | (u32::from(snap.keys[b'Q' as usize]) << 17)
+            | (u32::from(snap.keys[KEY_UP as usize]) << 18)
+            | (u32::from(snap.keys[KEY_TAB as usize]) << 19)
+            | (u32::from(snap.keys[b'Z' as usize]) << 20);
         let rising = {
             let mut v = kbm_diag_v().lock();
             let r = watch_bits & !v.prev_watch_keys;
@@ -4351,9 +5434,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             r
         };
         if rising != 0 {
-            const NAMES: [&str; 17] = [
+            const NAMES: [&str; 21] = [
                 "X", "R", "E", "F", "ENTER", "SPACE", "ESC", "BKSP", "LMB", "RMB", "W", "A", "S",
-                "D", "LEFT", "RIGHT", "Y",
+                "D", "LEFT", "RIGHT", "Y", "Q", "UP", "TAB", "Z",
             ];
             let mut hit = Vec::new();
             for (i, nm) in NAMES.iter().enumerate() {
@@ -4697,7 +5780,17 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             }
         }
 
-        // 4. All live rebindable digital bindings
+        // 4. Unified native digital dispatch across `cfg.digital`, `UNNAMED_P_DIGITAL_FALLBACKS`,
+        //    and hash-only `ActionNode`s (`0xbd38566b`, `0x8f87bfd6`, `0xc294bf44`), routed through
+        //    `KbmKeyGestureArbiter` (100% driven by live RAGE `[ActionNode + 0x04/+0x08]` trigger
+        //    specs) and `CoverPromptSuppressor` (native `g_PromptManager` + 2-slot widget).
+        // Strictly during active KBM Car Hotwire (`CTaskHotwireVehicle`), keep `R` exclusive to
+        // native Hold-R ignition so holding `R` never leaks into `164/765/149/299` vehicle actions;
+        // on-foot/combat/post-ignition `R` bindings remain 100% untouched.
+        let mut snap = snap;
+        if in_vehicle && is_car_hotwire_kbm_active() && !pause_open && !map_open && !phone_open {
+            snap.keys[b'R' as usize] = false;
+        }
         let is_esc_or_bksp_pair = |b: &LiveDigitalBinding| -> bool {
             let is_eb = |c: InputCond| {
                 matches!(c, InputCond::Key(KEY_ESCAPE) | InputCond::Key(KEY_BACKSPACE) | InputCond::None)
@@ -4713,10 +5806,70 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
         let esc_managed_id = |b: &LiveDigitalBinding| -> bool {
             matches!(b.action_id, 387 | 397 | 426 | 460 | 650 | 704) && is_esc_or_bksp_pair(b)
         };
+
+        // 4a. Native Cover (`86 INPUT_COVER`) suppression when an active on-screen contextual
+        //     prompt shares `86`'s live PC key (`Q`), with release-required latch.
+        let cover_86_suppressed = {
+            static PREV_COVER_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+            let cover_cond = cfg.action_index.get(&86).and_then(|&i| {
+                let b = &cfg.digital[i];
+                if !eval_ctx.allows(b.gate) {
+                    None
+                } else if eval_input_cond(b.primary, &snap) {
+                    Some(b.primary)
+                } else if eval_input_cond(b.secondary, &snap) {
+                    Some(b.secondary)
+                } else {
+                    None
+                }
+            });
+            let cover_down = cover_cond.is_some();
+            let prev_down = PREV_COVER_KEY_DOWN.swap(cover_down, Ordering::AcqRel);
+            let hit_prompt = if let Some(cc) = cover_cond {
+                unsafe {
+                    find_active_prompt_sharing_cond(base, cfg, cc, 86, diag_on && !prev_down)
+                }
+            } else {
+                None
+            };
+            let mut sup = cover_prompt_suppressor().lock();
+            let was_latched = sup.require_release;
+            let suppressed = sup.should_suppress(cover_down, hit_prompt.is_some());
+            drop(sup);
+            if diag_on && suppressed && !was_latched {
+                if let Some((psrc, paid)) = hit_prompt {
+                    pc_log!(
+                        "[KBM_DIAG] cover_86_suppressed cond={:?} prompt_src={psrc} prompt_aid={paid}",
+                        cover_cond.unwrap_or(InputCond::None)
+                    );
+                }
+            }
+            suppressed
+        };
+
+        #[derive(Clone, Copy)]
+        struct DigitalCandidate {
+            cond: InputCond,
+            node: *mut u8,
+            handle_u32: u32,
+            diag_id: u32,
+            name: &'static str,
+            src: &'static str,
+            spec: NativeBindingSpec,
+        }
+
+        let mut tracked_keys = [InputCond::None; 16];
+        let tracked_len = key_gesture_arbiter().lock().tracked_keys(&mut tracked_keys);
+        let is_tracked = |c: InputCond| -> bool {
+            c != InputCond::None && tracked_len > 0 && tracked_keys[..tracked_len].contains(&c)
+        };
+        let mut digital_cands: Vec<DigitalCandidate> = Vec::new();
+
         for b in &cfg.digital {
             if is_custom_dispatched_digital(b.action_id, in_vehicle)
                 || (b.action_id == 394 && pause_uses_esc)
                 || esc_managed_id(b)
+                || (b.action_id == 86 && cover_86_suppressed)
             {
                 continue;
             }
@@ -4749,10 +5902,22 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             {
                 continue;
             }
-            let (val, src) = eval_live_digital(b, &snap, &eval_ctx);
-            if verbose_on && val == 0.0 && !eval_ctx.allows(b.gate) {
-                let raw_hit = eval_input_cond(b.primary, &snap) || eval_input_cond(b.secondary, &snap);
-                if raw_hit && unsafe { is_action_enabled(base, b.action_id) } {
+            let active_cond = if eval_input_cond(b.primary, &snap) {
+                Some((b.primary, true))
+            } else if eval_input_cond(b.secondary, &snap) {
+                Some((b.secondary, true))
+            } else if is_tracked(b.primary) {
+                Some((b.primary, false))
+            } else if is_tracked(b.secondary) {
+                Some((b.secondary, false))
+            } else {
+                None
+            };
+            let Some((cond, phys_down)) = active_cond else {
+                continue;
+            };
+            if !eval_ctx.allows(b.gate) {
+                if verbose_on && phys_down && unsafe { is_action_enabled(base, b.action_id) } {
                     let mut v = kbm_diag_v().lock();
                     let now_ms = v.t0.elapsed().as_millis() as u64;
                     let prev = v.last_gate_block_ms.get(&b.action_id).copied().unwrap_or(0);
@@ -4776,20 +5941,28 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
                         );
                     }
                 }
+                continue;
             }
-            if val != 0.0 {
-                unsafe {
-                    apply_native_kbm_action(
-                        base,
-                        b.action_id,
-                        b.name,
-                        val,
-                        src,
-                        tick_byte,
-                        read_flag,
-                        snap.last_edge_qpc,
-                        diag_on,
-                    );
+            if let Some((node, handle_u32)) = unsafe { resolve_action_node(base, b.action_id) } {
+                if unsafe { is_action_node_enabled(base, node) } {
+                    let spec = unsafe { read_node_native_binding_spec(base, node) };
+                    digital_cands.push(DigitalCandidate {
+                        cond,
+                        node,
+                        handle_u32,
+                        diag_id: b.action_id,
+                        name: b.name,
+                        src: cond_source_tag(cond),
+                        spec,
+                    });
+                } else if diag_on && phys_down {
+                    let flags = unsafe { *node.add(0x158) };
+                    let mut d = kbm_diag().lock();
+                    if (flags & 2) == 0 {
+                        d.blocked_inactive_ctx += 1;
+                    } else {
+                        d.blocked_disabled += 1;
+                    }
                 }
             }
         }
@@ -4908,8 +6081,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             }
         }
 
-        // 4c. Unnamed contextual/script/minigame/inspect `data.rpf P` fallback actions
-        // (1:1 parity with `pc_icon_id_for_xbox_fallback`; gated by RAGE's own `is_action_enabled`).
+        // 4c. Unnamed contextual/script/minigame/inspect `data.rpf P` fallback actions + hash-only
+        //     live `ActionNode`s (`0xbd38566b`, `0x8f87bfd6`, `0xc294bf44`), arbitrated together
+        //     with `cfg.digital` per `InputCond` via `KbmKeyGestureArbiter`.
         for grp in UNNAMED_P_DIGITAL_FALLBACKS {
             if grp.tag == "UNNAMED_B" {
                 continue;
@@ -4918,15 +6092,22 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             if phone_open && matches!(grp.tag, "UNNAMED_LT" | "UNNAMED_RT") {
                 continue;
             }
-            let (pressed, src) = if eval_input_cond(grp.primary, &snap) {
-                (true, cond_source_tag(grp.primary))
+            let active_cond = if eval_input_cond(grp.primary, &snap) {
+                Some((grp.primary, true))
             } else if eval_input_cond(grp.secondary, &snap) {
-                (true, cond_source_tag(grp.secondary))
+                Some((grp.secondary, true))
+            } else if is_tracked(grp.primary) {
+                Some((grp.primary, false))
+            } else if is_tracked(grp.secondary) {
+                Some((grp.secondary, false))
             } else {
-                (false, "keyboard")
+                None
+            };
+            let Some((cond, phys_down)) = active_cond else {
+                continue;
             };
             if !eval_ctx.allows(grp.gate) {
-                if verbose_on && pressed {
+                if verbose_on && phys_down {
                     for &aid in grp.ids {
                         if unsafe { is_action_enabled(base, aid) } {
                             let mut v = kbm_diag_v().lock();
@@ -4952,20 +6133,168 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
                 }
                 continue;
             }
-            if pressed {
-                for &aid in grp.ids {
-                    unsafe {
-                        apply_native_kbm_action(
-                            base,
-                            aid,
-                            grp.tag,
-                            1.0,
+            let src = cond_source_tag(cond);
+            for &aid in grp.ids {
+                if let Some((node, handle_u32)) = unsafe { resolve_action_node(base, aid) } {
+                    if unsafe { is_action_node_enabled(base, node) } {
+                        let spec = unsafe { read_node_native_binding_spec(base, node) };
+                        digital_cands.push(DigitalCandidate {
+                            cond,
+                            node,
+                            handle_u32,
+                            diag_id: aid,
+                            name: grp.tag,
                             src,
-                            tick_byte,
-                            read_flag,
-                            snap.last_edge_qpc,
-                            diag_on,
-                        );
+                            spec,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4d. Hash-only `data.rpf` live `ActionNode`s following their parent rebindable actions
+        //     (`56` Phone -> `0xbd38566b` Phone AI Peek/Camera & `0x8f87bfd6` Zoom; `74` Wheel ->
+        //     `0xc294bf44` Wheel LB sibling) so rebinding `56` or `74` moves them atomically.
+        let hash_bindings: &[(u32, &'static str, u32, ContextGate)] = &[
+            (HASH_ACTION_PHONE_CAMERA, "INPUT_PHONE_CAMERA", 56, ContextGate::World3D),
+            (HASH_ACTION_CELLPHONE_ZOOM, "INPUT_CELLPHONE_ZOOM", 56, ContextGate::World3D),
+            (
+                HASH_ACTION_WHEEL_SIBLING_LB,
+                "INPUT_OPEN_WHEEL_MENU_SIBLING",
+                74,
+                ContextGate::NotUiOverlay,
+            ),
+        ];
+        for &(nhash, hname, parent_aid, hgate) in hash_bindings {
+            if !eval_ctx.allows(hgate) {
+                continue;
+            }
+            let Some(&pidx) = cfg.action_index.get(&parent_aid) else {
+                continue;
+            };
+            let pb = &cfg.digital[pidx];
+            let active_cond = if eval_input_cond(pb.primary, &snap) {
+                Some(pb.primary)
+            } else if eval_input_cond(pb.secondary, &snap) {
+                Some(pb.secondary)
+            } else if is_tracked(pb.primary) {
+                Some(pb.primary)
+            } else if is_tracked(pb.secondary) {
+                Some(pb.secondary)
+            } else {
+                None
+            };
+            let Some(cond) = active_cond else {
+                continue;
+            };
+            if let Some((node, handle_u32)) = unsafe { resolve_action_node_by_hash(base, nhash) } {
+                if unsafe { is_action_node_enabled(base, node) } {
+                    let spec = unsafe { read_node_native_binding_spec(base, node) };
+                    digital_cands.push(DigitalCandidate {
+                        cond,
+                        node,
+                        handle_u32,
+                        diag_id: nhash,
+                        name: hname,
+                        src: cond_source_tag(cond),
+                        spec,
+                    });
+                }
+            }
+        }
+
+        // 4e. Arbitrate per active/tracked `InputCond` and commit winning actions to RAGE.
+        if !digital_cands.is_empty() || tracked_len > 0 {
+            let mut active_conds: [InputCond; 24] = [InputCond::None; 24];
+            let mut active_cond_cnt = 0usize;
+            for &tk in &tracked_keys[..tracked_len] {
+                if tk != InputCond::None
+                    && !active_conds[..active_cond_cnt].contains(&tk)
+                    && active_cond_cnt < active_conds.len()
+                {
+                    active_conds[active_cond_cnt] = tk;
+                    active_cond_cnt += 1;
+                }
+            }
+            for c in &digital_cands {
+                if !active_conds[..active_cond_cnt].contains(&c.cond)
+                    && active_cond_cnt < active_conds.len()
+                {
+                    active_conds[active_cond_cnt] = c.cond;
+                    active_cond_cnt += 1;
+                }
+            }
+            let mut g_cands: Vec<GestureCandidate> = Vec::with_capacity(16);
+            let mut emit_keys: Vec<u32> = Vec::with_capacity(16);
+            for &cond in &active_conds[..active_cond_cnt] {
+                let phys_down = eval_input_cond(cond, &snap);
+                g_cands.clear();
+                for c in &digital_cands {
+                    if c.cond == cond {
+                        g_cands.push(GestureCandidate {
+                            node_key: c.diag_id,
+                            spec: c.spec,
+                        });
+                    }
+                }
+                let (gev, elapsed_ms) = key_gesture_arbiter().lock().eval_key(
+                    cond,
+                    phys_down,
+                    timestamp_ms,
+                    &g_cands,
+                    &mut emit_keys,
+                );
+                if diag_on && gev != GestureEvent::None {
+                    let em_str: Vec<String> = emit_keys
+                        .iter()
+                        .map(|&k| {
+                            if k >= MAX_ACTION_ID {
+                                format!("{k:#010x}")
+                            } else {
+                                k.to_string()
+                            }
+                        })
+                        .collect();
+                    let sp_str: Vec<String> = g_cands
+                        .iter()
+                        .filter(|g| g.spec.arbitrate || g.spec.kind != NativeTriggerKind::Immediate)
+                        .map(|g| {
+                            let id_s = if g.node_key >= MAX_ACTION_ID {
+                                format!("{:#010x}", g.node_key)
+                            } else {
+                                g.node_key.to_string()
+                            };
+                            format!(
+                                "{id_s}:{:?}(arb={})",
+                                g.spec.kind,
+                                u8::from(g.spec.arbitrate)
+                            )
+                        })
+                        .collect();
+                    pc_log!(
+                        "[KBM_DIAG] gesture cond={cond:?} ev={gev:?} elapsed_ms={elapsed_ms} emit=[{}] specs=[{}]",
+                        em_str.join(","),
+                        sp_str.join(",")
+                    );
+                }
+                for &ek in &emit_keys {
+                    if let Some(dc) = digital_cands.iter().find(|c| c.cond == cond && c.diag_id == ek)
+                    {
+                        unsafe {
+                            apply_native_kbm_node(
+                                base,
+                                dc.node,
+                                dc.handle_u32,
+                                dc.diag_id,
+                                dc.name,
+                                1.0,
+                                dc.src,
+                                tick_byte,
+                                read_flag,
+                                snap.last_edge_qpc,
+                                diag_on,
+                            );
+                        }
                     }
                 }
             }
@@ -5470,8 +6799,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_camera_look_update(
     }
 
     if sum_dx == 0 && sum_dy == 0 {
-        // Leave `[look_state+0x10/+0x8c/+0x90/+0x94/+0x3c0]` untouched when mouse is idle so RAGE's
-        // native vehicle follow-cam auto-centers naturally behind moving vehicles!
+        // Leave `[look_state+0x10/+0x8c/+0x90/+0x94/+0x3c0]` untouched when mouse is idle so Gamepad
+        // and on-foot cameras stay 100% native; KBM vehicle auto-center is controlled natively in
+        // `gta6_pc_kbm_cam_auto_center_update` (`0x007c5ee1 -> 0x00b69900`).
         return;
     }
 
@@ -5560,9 +6890,10 @@ pub unsafe extern "system" fn gta6_pc_kbm_camera_look_update(
 }
 
 /// Build-time replacement for `0x036f1a1a: call 0x036f1e10` inside `Lockpick::Update` (`0x036f1970`).
-/// Drives BOTH single-stick Lockpick (`mode 0/1`) and dual-stick Car Hotwire / Lockpick (`mode 2`)
-/// on PC KBM via ONE unified Hold-to-Rise / Release-to-Fall gauge (`LMB` / `Space` / `Enter`),
-/// leaving Xbox controller raw single/dual-stick behavior 100% untouched whenever pad sticks deflect.
+/// - For **Car Hotwire (`type 5/6`)**: calls original `0x036f1e10` ONLY (reads real Xbox gamepad
+///   sticks untouched; ZERO fake stick synthesis and ZERO legacy `LMB`/`Space`/`Enter` trigger).
+/// - For **non-hotwire single-stick Lockpick (`type 1..4, 7..10`)**: preserves single-stick PC KBM
+///   progress control while yielding 100% to Xbox controller sticks whenever pad deflects.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_pc_kbm_lockpick_read_sticks(
     this_ptr: *mut u8,
@@ -5575,6 +6906,13 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_read_sticks(
     let orig: unsafe extern "C" fn(*mut u8, *mut u8) =
         unsafe { std::mem::transmute(base + RVA_LOCKPICK_READ_STICKS_ORIG) };
     unsafe { orig(this_ptr, ped_ptr) };
+
+    // Car Hotwire (`type 5/6`) runs pure native Hold-R in `gta6_pc_kbm_lockpick_update_progress`
+    // with zero synthesized stick vectors and zero legacy LMB/Space/Enter path.
+    let ltype = unsafe { *(this_ptr.add(0x78) as *const u32) };
+    if is_car_hotwire_type(ltype) {
+        return;
+    }
 
     // Always yield 100% to Xbox controller whenever either pad stick deflects.
     let pad_mag1 = unsafe { *(this_ptr.add(0x100) as *const f32) };
@@ -5591,7 +6929,6 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_read_sticks(
         return;
     }
 
-    // Read KBM hold state (`LMB` primary matching HUD `[LMB]`, or `Space` / `Enter` confirm).
     let (has_focus, hold_down) = {
         let col = collector().lock();
         let alt = col.kb_held[KEY_LALT as usize] || col.kb_held[KEY_RALT as usize];
@@ -5621,15 +6958,14 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_read_sticks(
     g.last_qpc = now_qpc;
 
     let stage_idx = stage.min(num_stages - 1) as usize;
-    let cfg_vtbl = unsafe { *(cfg_ptr as *const *const usize) };
-    if cfg_vtbl.is_null() {
+    let cfg_dispatch = unsafe { *(cfg_ptr as *const *const usize) };
+    if cfg_dispatch.is_null() {
         return;
     }
     let is_cfg_type: unsafe extern "C" fn(*const u8, u32) -> u8 =
-        unsafe { std::mem::transmute(*cfg_vtbl.add(1)) };
-    let is_dual = unsafe { is_cfg_type(cfg_ptr, HASH_LOCKPICK_CFG_DUAL) != 0 };
-    let is_single = !is_dual && unsafe { is_cfg_type(cfg_ptr, HASH_LOCKPICK_CFG_SINGLE) != 0 };
-    if !is_dual && !is_single {
+        unsafe { std::mem::transmute(*cfg_dispatch.add(1)) };
+    let is_single = unsafe { is_cfg_type(cfg_ptr, HASH_LOCKPICK_CFG_SINGLE) != 0 };
+    if !is_single {
         return;
     }
 
@@ -5643,66 +6979,7 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_read_sticks(
     let target1 = unsafe { *targets1_ptr.add(stage_idx) };
 
     let diag_on = kbm_diag_enabled();
-    if is_dual {
-        let targets2_ptr = unsafe { *(this_ptr.add(0x158) as *const *const f32) };
-        let arr2_ptr = unsafe { *(cfg_ptr.add(0x18) as *const *const u8) };
-        if targets2_ptr.is_null() || arr2_ptr.is_null() {
-            return;
-        }
-        let arc2_start = unsafe { *(arr2_ptr.add(stage_idx * 0x40 + 0x04) as *const f32) };
-        let arc2_end = unsafe { *(arr2_ptr.add(stage_idx * 0x40 + 0x08) as *const f32) };
-        let target2 = unsafe { *targets2_ptr.add(stage_idx) };
-        if let Some((a1, a2, mag, u_tgt)) = g.eval_dual_stick(
-            effective_hold,
-            dt_sec,
-            this_ptr as usize,
-            stage,
-            arc1_start,
-            arc1_end,
-            target1,
-            arc2_start,
-            arc2_end,
-            target2,
-        ) {
-            let (x1, y1) = lockpick_stick_xy(a1, mag);
-            let (x2, y2) = lockpick_stick_xy(a2, mag);
-            let m2 = mag * mag;
-            unsafe {
-                *(this_ptr.add(0x108) as *mut f32) = x1;
-                *(this_ptr.add(0x10c) as *mut f32) = y1;
-                *(this_ptr.add(0x110) as *mut f32) = x1;
-                *(this_ptr.add(0x114) as *mut f32) = y1;
-                *(this_ptr.add(0xf8) as *mut f32) = m2;
-                *(this_ptr.add(0xfc) as *mut f32) = m2;
-                *(this_ptr.add(0x100) as *mut f32) = mag;
-                *(this_ptr.add(0x104) as *mut f32) = a1;
-
-                *(this_ptr.add(0x128) as *mut f32) = x2;
-                *(this_ptr.add(0x12c) as *mut f32) = y2;
-                *(this_ptr.add(0x130) as *mut f32) = x2;
-                *(this_ptr.add(0x134) as *mut f32) = y2;
-                *(this_ptr.add(0x118) as *mut f32) = m2;
-                *(this_ptr.add(0x11c) as *mut f32) = m2;
-                *(this_ptr.add(0x120) as *mut f32) = mag;
-                *(this_ptr.add(0x124) as *mut f32) = a2;
-            }
-            if diag_on {
-                g.diag_samples += 1;
-                if g.diag_samples <= 12 || g.diag_samples % 30 == 0 {
-                    let prog = unsafe { *(this_ptr.add(0x40) as *const f32) };
-                    pc_log!(
-                        "[KBM_DIAG] lockpick_dual stg={stage}/{num_stages} hold={} u={:.3} u_tgt={:.3} a1={:.2} a2={:.2} prog={:.3}",
-                        u8::from(effective_hold),
-                        g.u,
-                        u_tgt,
-                        a1,
-                        a2,
-                        prog
-                    );
-                }
-            }
-        }
-    } else if let Some((a1, mag, u_tgt)) = g.eval_single_stick(
+    if let Some((a1, mag, u_tgt)) = g.eval_single_stick(
         effective_hold,
         dt_sec,
         this_ptr as usize,
@@ -5738,6 +7015,271 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_read_sticks(
             }
         }
     }
+}
+
+/// Build-time replacement for `0x036f1a2d: call 0x036f2920` (`Lockpick::UpdateSweetSpotAndProgress`).
+/// - For **Car Hotwire (`type 5/6`) in KBM mode**: drives native RAGE `Lockpick` progress fields
+///   directly from keyboard **Hold `R`** (`HOTWIRE_HOLD_DURATION_SEC = 1.80 s`, decay `2.50 / s`),
+///   writing zero fake stick vectors and completely rejecting legacy `LMB` / `Space` / `Enter`.
+/// - For **Xbox Gamepad mode** (`last_input_device() == Gamepad` or any pad stick deflection) and
+///   all non-hotwire lockpick types (`1..4, 7..10`): calls original `0x036f2920` 100% untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_progress(
+    this_ptr: *mut u8,
+    ped_ptr: *mut u8,
+) {
+    let base = exe_base();
+    if base == 0 || this_ptr.is_null() {
+        return;
+    }
+    let orig: unsafe extern "C" fn(*mut u8, *mut u8) =
+        unsafe { std::mem::transmute(base + RVA_LOCKPICK_UPDATE_PROGRESS_ORIG) };
+
+    let ltype = unsafe { *(this_ptr.add(0x78) as *const u32) };
+    if !is_car_hotwire_type(ltype) {
+        unsafe { orig(this_ptr, ped_ptr) };
+        return;
+    }
+
+    let num_stages = unsafe { *(this_ptr.add(0x144) as *const u32) };
+    let stage = unsafe { *(this_ptr.add(0x10) as *const u32) };
+    let finish_start_ms = unsafe { *(this_ptr.add(0x8c) as *const i32) };
+    let session_in_progress = num_stages > 0 && stage < num_stages && finish_start_ms < 0;
+
+    // Real Xbox gamepad stick magnitudes read by unmodified `0x036f1e10`.
+    let pad_mag1 = unsafe { *(this_ptr.add(0x100) as *const f32) };
+    let pad_mag2 = unsafe { *(this_ptr.add(0x120) as *const f32) };
+    let dev = last_input_device();
+    if hotwire_should_use_gamepad(dev, pad_mag1, pad_mag2) {
+        // Keep session flag armed while hotwire is running so hot-switching from Gamepad to
+        // keyboard Hold-R never leaks `R` into `164/765` on the very first KBM frame.
+        if session_in_progress {
+            mark_car_hotwire_kbm_active();
+        } else {
+            clear_car_hotwire_kbm_active();
+        }
+        if kbm_diag_enabled() {
+            let mut rt = hotwire_rt().lock();
+            if !rt.gamepad_logged {
+                rt.gamepad_logged = true;
+                drop(rt);
+                pc_log!(
+                    "[KBM_DIAG] hotwire_gamepad_passthrough type={ltype} dev={dev:?} pad_mag=({pad_mag1:.2},{pad_mag2:.2})"
+                );
+            }
+        }
+        unsafe { orig(this_ptr, ped_ptr) };
+        return;
+    }
+
+    // Guard conditions matching RAGE `0x036f298d..0x036f29e6`.
+    let cfg_0x160 = unsafe { *(this_ptr.add(0x160) as *const *const u8) };
+    let cfg_0x168 = unsafe { *(this_ptr.add(0x168) as *const *const u8) };
+    if cfg_0x160.is_null() || cfg_0x168.is_null() || !session_in_progress {
+        clear_car_hotwire_kbm_active();
+        return;
+    }
+
+    mark_car_hotwire_kbm_active();
+
+    let (has_focus, hold_r_raw, legacy_held) = {
+        let col = collector().lock();
+        let ui_hold = hotwire_eval_kbm_hold_r(&col.kb_held, false);
+        let legacy = (col.mouse_buttons_held & MOUSE_BTN_LEFT) != 0
+            || col.kb_held[KEY_SPACE as usize]
+            || col.kb_held[KEY_ENTER as usize]
+            || col.kb_held[KEY_NUMPAD_ENTER as usize];
+        (col.has_focus, ui_hold, legacy)
+    };
+    let ui_blocked = !has_focus
+        || is_settings_open()
+        || is_capture_guard_active()
+        || unsafe { is_system_ui_showing(base) }
+        || unsafe { is_pause_menu_open(base) }
+        || unsafe { is_map_menu_active(base) };
+    let hold_r = hold_r_raw && !ui_blocked;
+
+    let dt_sec = unsafe { *((base + RVA_FRAME_DT) as *const f32) };
+    let cur_p = unsafe { *(this_ptr.add(0x50) as *const f32) };
+    let prev_prog = unsafe { *(this_ptr.add(0x40) as *const f32) };
+    let (next_p, completed) = step_car_hotwire_hold_r(cur_p, hold_r, dt_sec);
+
+    // Directly update RAGE's native `Lockpick` progress, audio/spark VFX, and completion fields.
+    unsafe {
+        *(this_ptr.add(0x50) as *mut f32) = next_p;
+        *(this_ptr.add(0x6c) as *mut f32) = prev_prog;
+        *(this_ptr.add(0x70) as *mut f32) = -1.0f32;
+        *(this_ptr.add(0x84) as *mut u32) = 0xffff_ffff; // keep inactivity timeout disarmed
+        if hold_r {
+            *(this_ptr.add(0x35) as *mut u8) = 1;
+            *(this_ptr.add(0x74) as *mut u8) = 1;
+            *(this_ptr.add(0xac) as *mut f32) = 1.0f32;
+            *(this_ptr.add(0xb0) as *mut f32) = 1.0f32;
+            *(this_ptr.add(0x5c) as *mut f32) = 0.0f32;
+            *(this_ptr.add(0x60) as *mut f32) = 1.0f32;
+            *(this_ptr.add(0x64) as *mut f32) = 0.0f32;
+            *(this_ptr.add(0x68) as *mut f32) = 1.0f32;
+        } else {
+            *(this_ptr.add(0x30) as *mut u8) = 0;
+            *(this_ptr.add(0x35) as *mut u8) = 0;
+            *(this_ptr.add(0x74) as *mut u8) = 0;
+            *(this_ptr.add(0xac) as *mut f32) = 0.0f32;
+            *(this_ptr.add(0xb0) as *mut f32) = 0.0f32;
+            *(this_ptr.add(0x5c) as *mut f32) = std::f32::consts::PI;
+            *(this_ptr.add(0x60) as *mut f32) = 1.0f32;
+            *(this_ptr.add(0x64) as *mut f32) = std::f32::consts::PI;
+            *(this_ptr.add(0x68) as *mut f32) = 1.0f32;
+        }
+
+        if completed {
+            *(this_ptr.add(0x50) as *mut f32) = 1.0f32;
+            *(this_ptr.add(0x10) as *mut u32) = num_stages;
+            *(this_ptr.add(0x30) as *mut u8) = 1;
+            let finish_sec = *(cfg_0x160.add(4) as *const f32);
+            let finish_ms = (finish_sec * 1000.0).clamp(0.0, 5000.0) as u32;
+            let game_ms = *((base + RVA_GAME_TIME_MS) as *const u32);
+            *(this_ptr.add(0x88) as *mut u32) = finish_ms;
+            *(this_ptr.add(0x8c) as *mut u32) = game_ms;
+            clear_car_hotwire_kbm_active();
+            if kbm_diag_enabled() {
+                pc_log!(
+                    "[KBM_DIAG] hotwire_hold_r COMPLETE type={ltype} stages={num_stages} finish_ms={finish_ms} prog=1.000"
+                );
+            }
+        } else {
+            *(this_ptr.add(0x10) as *mut u32) = 0;
+        }
+    }
+
+    if kbm_diag_enabled() {
+        let mut rt = hotwire_rt().lock();
+        rt.gamepad_logged = false;
+        let edge = hold_r != rt.last_hold_r;
+        rt.last_hold_r = hold_r;
+        rt.diag_ticks = rt.diag_ticks.wrapping_add(1);
+        let should_log_prog = edge || (next_p > 0.0 && rt.diag_ticks % 15 == 0);
+        let log_legacy = legacy_held && !hold_r && !rt.legacy_ignored_logged;
+        if log_legacy {
+            rt.legacy_ignored_logged = true;
+        }
+        if !legacy_held {
+            rt.legacy_ignored_logged = false;
+        }
+        let ticks = rt.diag_ticks;
+        drop(rt);
+        if should_log_prog {
+            pc_log!(
+                "[KBM_DIAG] hotwire_hold_r type={ltype} hold_r={} prog={next_p:.3} dt={dt_sec:.4} tick={ticks}",
+                u8::from(hold_r)
+            );
+        }
+        if log_legacy {
+            pc_log!(
+                "[KBM_DIAG] hotwire_legacy_ignored type={ltype} prog={next_p:.3} (LMB/Space/Enter disabled in KBM)"
+            );
+        }
+    }
+}
+
+/// Build-time replacement for `Lockpick::ShowHud (0x036f3660)` at `0x036f3f8d` and `0x036f1a67`.
+/// - For **Car Hotwire (`type 5/6`) in PC icon mode**: invokes RAGE's native single Hold-Button
+///   circular ring (`0x02271f20(351)` centered via `0x02271ff0(hud_mgr, 0)`), whose icon resolves
+///   via single-source-of-truth `gta6_pc_kbm_resolve_action_id_icon(351)` -> `PC_ICON_KEY_R` (`[R]`).
+/// - For **Xbox Gamepad mode** or non-hotwire lockpick: calls original `0x036f3660` 100% untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_lockpick_show_hud(this_ptr: *mut u8) {
+    let base = exe_base();
+    if base == 0 || this_ptr.is_null() {
+        return;
+    }
+    let ltype = unsafe { *(this_ptr.add(0x78) as *const u32) };
+    let use_kbm_hud = is_car_hotwire_type(ltype) && should_show_pc_icons();
+    if use_kbm_hud {
+        let show_hold_ring: unsafe extern "C" fn(u32) =
+            unsafe { std::mem::transmute(base + RVA_HUD_SHOW_HOLD_RING) };
+        unsafe { show_hold_ring(HOTWIRE_HUD_ACTION_ID) };
+        // Center the single `[R]` ring above the vehicle (`preset = 0` -> `(0.0, 0.0)`) and set
+        // slot 0 `[+0xba] = 1` (`0x02271350`, same native full-circle property used by `0x022722a0`)
+        // so Hold-R sweeps a complete 360-degree circular progress ring around `[R]`.
+        let hud_mgr = unsafe { *((base + RVA_HUD_LOCKPICK_MGR) as *const *mut u8) };
+        if !hud_mgr.is_null() {
+            let set_pos: unsafe extern "C" fn(*mut u8, u32) =
+                unsafe { std::mem::transmute(base + RVA_HUD_SET_POS_PRESET) };
+            let set_full_circle: unsafe extern "C" fn(*mut u8, u8, u8) =
+                unsafe { std::mem::transmute(base + RVA_HUD_SET_FULL_CIRCLE) };
+            unsafe {
+                set_pos(hud_mgr, 0);
+                set_full_circle(hud_mgr.add(8), 0, 1);
+            }
+        }
+        unsafe {
+            *(this_ptr.add(0x38) as *mut u8) = 0;
+        }
+        mark_car_hotwire_kbm_active();
+        {
+            let mut rt = hotwire_rt().lock();
+            rt.hud_instance = this_ptr as usize;
+            rt.hud_is_kbm = true;
+        }
+        if kbm_diag_enabled() {
+            pc_log!(
+                "[KBM_DIAG] hotwire_hud_show mode=kbm_hold_r type={ltype} action_id={HOTWIRE_HUD_ACTION_ID} icon=Key_R"
+            );
+        }
+        return;
+    }
+
+    if is_car_hotwire_type(ltype) {
+        let mut rt = hotwire_rt().lock();
+        rt.hud_instance = this_ptr as usize;
+        rt.hud_is_kbm = false;
+        if kbm_diag_enabled() {
+            drop(rt);
+            pc_log!("[KBM_DIAG] hotwire_hud_show mode=xbox_native type={ltype}");
+        }
+    }
+    let orig: unsafe extern "C" fn(*mut u8) =
+        unsafe { std::mem::transmute(base + RVA_LOCKPICK_SHOW_HUD_ORIG) };
+    unsafe { orig(this_ptr) };
+}
+
+/// Build-time replacement for `Lockpick::UpdateHud (0x036f36b0)` at `0x036f1a76`.
+/// Hot-swaps Car Hotwire HUD live on KBM <-> Xbox Gamepad switches; in KBM mode updates slot 0
+/// circular ring fill (`0.0..1.0`) and `[R]` active highlight natively without stick vectors.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_hud(this_ptr: *mut u8) {
+    let base = exe_base();
+    if base == 0 || this_ptr.is_null() {
+        return;
+    }
+    let ltype = unsafe { *(this_ptr.add(0x78) as *const u32) };
+    if is_car_hotwire_type(ltype) {
+        let want_kbm = should_show_pc_icons();
+        let need_resync = {
+            let rt = hotwire_rt().lock();
+            rt.hud_instance != (this_ptr as usize) || rt.hud_is_kbm != want_kbm
+        };
+        if need_resync {
+            unsafe { gta6_pc_kbm_lockpick_show_hud(this_ptr) };
+        }
+        if want_kbm {
+            let prog = unsafe { *(this_ptr.add(0x40) as *const f32) };
+            let closeness = unsafe { *(this_ptr.add(0xac) as *const f32) };
+            let zero_vec: [f32; 2] = [0.0, 0.0];
+            let update_ring: unsafe extern "C" fn(u32, f32, f32, *const [f32; 2]) =
+                unsafe { std::mem::transmute(base + RVA_HUD_UPDATE_RING) };
+            let set_active: unsafe extern "C" fn(u8) =
+                unsafe { std::mem::transmute(base + RVA_HUD_SET_ACTIVE_HIGHLIGHT) };
+            unsafe {
+                update_ring(0, prog, closeness, &zero_vec);
+                set_active(u8::from(closeness > 0.5));
+            }
+            return;
+        }
+    }
+    let orig: unsafe extern "C" fn(*mut u8) =
+        unsafe { std::mem::transmute(base + RVA_LOCKPICK_UPDATE_HUD_ORIG) };
+    unsafe { orig(this_ptr) };
 }
 
 /// Replaces `0x02322ec3` (`call 0x02324020` in `MapInputHandler::Update`).
@@ -5804,6 +7346,214 @@ pub unsafe extern "system" fn gta6_pc_kbm_map_set_cursor(map_handler: *mut u8, n
     type FnSetCur = unsafe extern "system" fn(*mut u8, *mut f32);
     let orig: FnSetCur = unsafe { std::mem::transmute(base + RVA_MAP_SET_CURSOR_ORIG) };
     unsafe { orig(map_handler, norm_xy) };
+}
+
+// ============================================================================
+// Native PC KBM Vehicle Follow-Camera Auto-Center Control (`0x007c5ee1 -> 0x00b69900`)
+// ============================================================================
+
+/// RAGE `camOrbitOrientationComponent` auto-orient / follow-cam auto-center update (`0x00b69900`).
+/// Sole callsite in `game_scarlett_master.exe` v1.0.2.1: `0x007c5ee1` inside `0x007c5dc0` <-
+/// `0x007c5c40` <- `0x0420a176` (`camOrbitOrientationComponent::Update`).
+const RVA_CAM_AUTO_CENTER_ORIG: usize = 0x00b6_9900;
+/// `camInterface::GetDominantRenderedDirector()` (`mov rax, [base + 0x098c14e8]; ret`).
+const RVA_CAM_GET_DOMINANT_DIRECTOR: usize = 0x050e_a1c0;
+/// `camInterface::GetGameplayDirector()` (`mov rax, [base + 0x099fece8]; ret`).
+const RVA_CAM_GET_GAMEPLAY_DIRECTOR: usize = 0x0507_3c10;
+
+/// Policy for vehicle follow-camera auto-center while playing with PC keyboard + mouse.
+///
+/// Default is `Off` so mouse free-look while driving never snaps back behind the vehicle.
+/// Xbox gamepad mode always bypasses suppression and keeps 100% native console auto-center.
+/// Optional diagnostic override: `GTA6_KBM_VEH_AUTO_CENTER=on` restores console auto-center in KBM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VehicleAutoCenterMode {
+    Off,
+    On,
+}
+
+impl VehicleAutoCenterMode {
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    pub fn parse_env(val: Option<&str>) -> Self {
+        match val.map(str::trim) {
+            Some(s)
+                if s.eq_ignore_ascii_case("1")
+                    || s.eq_ignore_ascii_case("on")
+                    || s.eq_ignore_ascii_case("true")
+                    || s.eq_ignore_ascii_case("xbox") =>
+            {
+                Self::On
+            }
+            _ => Self::Off,
+        }
+    }
+}
+
+static VEH_AUTO_CENTER_MODE: OnceLock<VehicleAutoCenterMode> = OnceLock::new();
+static VEH_AC_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+static VEH_AC_ORIG_PAD: AtomicU64 = AtomicU64::new(0);
+static VEH_AC_ORIG_FOOT: AtomicU64 = AtomicU64::new(0);
+static VEH_AC_ORIG_NON_GP: AtomicU64 = AtomicU64::new(0);
+static VEH_AC_ORIG_OTHER: AtomicU64 = AtomicU64::new(0);
+static VEH_AC_LAST_VERBOSE_STATE: AtomicU8 = AtomicU8::new(0xFF);
+
+#[inline]
+fn veh_auto_center_mode() -> VehicleAutoCenterMode {
+    *VEH_AUTO_CENTER_MODE.get_or_init(|| {
+        let raw = std::env::var("GTA6_KBM_VEH_AUTO_CENTER").ok();
+        VehicleAutoCenterMode::parse_env(raw.as_deref())
+    })
+}
+
+fn veh_auto_center_diag_summary() -> String {
+    format!(
+        "mode:{},sup:{},pad:{},foot:{},nongp:{},other:{}",
+        veh_auto_center_mode().as_str(),
+        VEH_AC_SUPPRESSED.load(Ordering::Relaxed),
+        VEH_AC_ORIG_PAD.load(Ordering::Relaxed),
+        VEH_AC_ORIG_FOOT.load(Ordering::Relaxed),
+        VEH_AC_ORIG_NON_GP.load(Ordering::Relaxed),
+        VEH_AC_ORIG_OTHER.load(Ordering::Relaxed),
+    )
+}
+
+/// Pure decision predicate for suppressing RAGE's vehicle follow-camera auto-center springs.
+///
+/// Returns `true` ONLY when all of the following hold:
+/// - RAGE itself did not request a reset/locked update (`reset_or_locked == 0`),
+/// - PC KBM vehicle auto-center mode is `Off` (default),
+/// - Active input device is `ActiveInputDevice::Kbm` (never `Gamepad`),
+/// - Local ped is inside a vehicle (`in_vehicle == true`),
+/// - `camGameplayDirector` is the dominant rendered director (`is_gameplay_director == true`,
+///   guaranteeing `0x00b699a2..0x00b699be` takes the spring-reset branch and NEVER snaps to
+///   `[auto_orient + 0x100/+0x108]` during cutscenes/cinematics),
+/// - No blocking UI overlay (Settings/System/Pause/Map/CutsceneSkip) is active.
+#[inline]
+pub fn should_suppress_vehicle_auto_center(
+    reset_or_locked: u8,
+    active_dev: ActiveInputDevice,
+    in_vehicle: bool,
+    is_gameplay_director: bool,
+    ui_blocked: bool,
+    mode: VehicleAutoCenterMode,
+) -> bool {
+    reset_or_locked == 0
+        && mode == VehicleAutoCenterMode::Off
+        && active_dev == ActiveInputDevice::Kbm
+        && in_vehicle
+        && is_gameplay_director
+        && !ui_blocked
+}
+
+#[inline]
+unsafe fn is_gameplay_director_dominant(base: usize) -> bool {
+    let get_dom: unsafe extern "C" fn() -> usize =
+        unsafe { std::mem::transmute(base + RVA_CAM_GET_DOMINANT_DIRECTOR) };
+    let get_gp: unsafe extern "C" fn() -> usize =
+        unsafe { std::mem::transmute(base + RVA_CAM_GET_GAMEPLAY_DIRECTOR) };
+    let dom = unsafe { get_dom() };
+    let gp = unsafe { get_gp() };
+    dom != 0 && dom == gp
+}
+
+/// Native PC callsite replacement for `0x007c5ee1: call 0x00b69900(auto_orient, reset_or_locked)`.
+///
+/// Inside `0x00b69900`:
+/// - `0x00b69907..0x00b69945` copies the player's current desired `(yaw, pitch)` from
+///   `(*[+0xd8], *[+0xe0])` to `*[+0xe8]` and `[+0xf0]`.
+/// - When `dl == 0`: runs `0x00b69a10` + `0x00b69e10`, blending/springing `*[+0xe8]` back toward
+///   vehicle heading once the vehicle moves and look input goes idle.
+/// - When `dl == 1` and `dom_dir == gp_dir` (`0x00b699a2..0x00b699be`): leaves `*[+0xe8]` and
+///   `[+0xf0]` untouched at the player's exact `(yaw, pitch)` and jumps to `0x00b6a610`, cleanly
+///   zeroing all 4 auto-center springs (`+0x48/+0x64/+0x80/+0x9c`) and `[+0x178]`.
+///
+/// Because `0x00b6a4f0` re-seeds spring position from `*[+0xd8]` on the first active tick and
+/// all velocities/blends stay zeroed, switching back to Xbox gamepad resumes native auto-center
+/// smoothly with zero camera snap or discontinuity.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_kbm_cam_auto_center_update(
+    auto_orient: *mut u8,
+    reset_or_locked: u8,
+) {
+    let base = exe_base();
+    if base == 0 {
+        return;
+    }
+    type FnAutoCenter = unsafe extern "system" fn(*mut u8, u8);
+    let orig: FnAutoCenter = unsafe { std::mem::transmute(base + RVA_CAM_AUTO_CENTER_ORIG) };
+    if auto_orient.is_null() {
+        unsafe { orig(auto_orient, reset_or_locked) };
+        return;
+    }
+
+    let mode = veh_auto_center_mode();
+    let active_dev = last_input_device();
+    let in_vehicle = LAST_IN_VEHICLE.load(Ordering::Relaxed);
+    let is_gp_dir = unsafe { is_gameplay_director_dominant(base) };
+    let ui_blocked = if in_vehicle && reset_or_locked == 0 && active_dev == ActiveInputDevice::Kbm {
+        is_settings_open()
+            || unsafe {
+                is_system_ui_showing(base)
+                    || is_pause_menu_open(base)
+                    || is_map_menu_active(base)
+                    || is_cutscene_skip_active(base)
+            }
+    } else {
+        false
+    };
+
+    let suppress = should_suppress_vehicle_auto_center(
+        reset_or_locked,
+        active_dev,
+        in_vehicle,
+        is_gp_dir,
+        ui_blocked,
+        mode,
+    );
+
+    if kbm_diag_enabled() {
+        if suppress {
+            VEH_AC_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        } else if !in_vehicle {
+            VEH_AC_ORIG_FOOT.fetch_add(1, Ordering::Relaxed);
+        } else if active_dev != ActiveInputDevice::Kbm {
+            VEH_AC_ORIG_PAD.fetch_add(1, Ordering::Relaxed);
+        } else if !is_gp_dir {
+            VEH_AC_ORIG_NON_GP.fetch_add(1, Ordering::Relaxed);
+        } else {
+            VEH_AC_ORIG_OTHER.fetch_add(1, Ordering::Relaxed);
+        }
+        if kbm_diag_verbose_enabled() {
+            let state_bits = (u8::from(suppress))
+                | (u8::from(active_dev == ActiveInputDevice::Kbm) << 1)
+                | (u8::from(in_vehicle) << 2)
+                | (u8::from(is_gp_dir) << 3)
+                | (u8::from(ui_blocked) << 4)
+                | (u8::from(reset_or_locked != 0) << 5);
+            if VEH_AC_LAST_VERBOSE_STATE.swap(state_bits, Ordering::Relaxed) != state_bits {
+                pc_log!(
+                    "[KBM_DIAG_V] VEH_AUTO_CENTER suppress={} dev={:?} in_veh={} gp_dir={} ui={} rst={} mode={}",
+                    u8::from(suppress),
+                    active_dev,
+                    u8::from(in_vehicle),
+                    u8::from(is_gp_dir),
+                    u8::from(ui_blocked),
+                    reset_or_locked,
+                    mode.as_str(),
+                );
+            }
+        }
+    }
+
+    let effective_dl = if suppress { 1u8 } else { reset_or_locked };
+    unsafe { orig(auto_orient, effective_dl) };
 }
 
 // ============================================================================
@@ -6355,6 +8105,21 @@ fn maybe_tick_kbm_test_script() {
     }
 }
 
+#[inline]
+pub(crate) fn registered_hwnd() -> *mut c_void {
+    REGISTERED_HWND.load(Ordering::Acquire) as *mut c_void
+}
+
+/// Read-only phone UI open status for `pc_phone_probe` (Phase 3 diagnostic probe, OFF by default).
+#[inline]
+pub(crate) fn is_phone_ui_active_for_diag() -> bool {
+    let base = exe_base();
+    if base == 0 {
+        return false;
+    }
+    unsafe { is_phone_ui_active(base) }
+}
+
 // ============================================================================
 // Comprehensive Unit Tests
 // ============================================================================
@@ -6848,70 +8613,206 @@ mod tests {
     #[test]
     fn test_lockpick_and_hotwire_hold_rise_release_fall_gauge() {
         let mut g = LockpickHoldGauge::default();
-        // 1. Hold rises monotonically; release falls monotonically
+        // 1. Single-stick non-hotwire lockpick gauge: hold rises, release falls, hits sweet spot.
         let u1 = g.step(true, 0.05);
         let u2 = g.step(true, 0.05);
         assert!(u2 > u1 && u1 > 0.0);
         let u3 = g.step(false, 0.05);
         assert!(u3 < u2 && u3 > 0.0);
 
-        // 2. Dual-stick car hotwire: oscillating hold/release reaches BOTH random targets simultaneously!
         let mut g2 = LockpickHoldGauge::default();
         let target1 = 0.8f32;
-        let target2 = 4.9f32;
         let mut best_err = f32::INFINITY;
         for _ in 0..60 {
-            if let Some((a1, a2, mag, u_tgt)) = g2.eval_dual_stick(
-                true,
-                0.03,
-                0x1234,
-                0,
-                0.0,
-                std::f32::consts::PI,
-                target1,
-                std::f32::consts::PI,
-                std::f32::consts::TAU - 0.01,
-                target2,
-            ) {
+            if let Some((a1, mag, u_tgt)) =
+                g2.eval_single_stick(true, 0.03, 0x1234, 0, 0.0, std::f32::consts::PI, target1)
+            {
                 assert!((mag - 1.0).abs() < 1e-5);
                 let e1 = wrap_2pi(a1 - target1).min(wrap_2pi(target1 - a1));
-                let e2 = wrap_2pi(a2 - target2).min(wrap_2pi(target2 - a2));
-                best_err = best_err.min(e1.max(e2));
+                best_err = best_err.min(e1);
                 assert!(u_tgt >= LOCKPICK_TARGET_U_MIN && u_tgt <= LOCKPICK_TARGET_U_MAX);
-                // Verify stick XY inverse matches RAGE atan2(-x, y)
                 let (x1, y1) = lockpick_stick_xy(a1, mag);
                 let recovered = wrap_2pi((-x1).atan2(y1));
                 let d_ang = wrap_2pi(recovered - a1).min(wrap_2pi(a1 - recovered));
                 assert!(d_ang < 1e-4);
             }
         }
-        assert!(best_err < 0.10, "dual-stick gauge must hit both targets cleanly, best_err={best_err}");
+        assert!(
+            best_err < 0.10,
+            "single-stick lockpick gauge must hit target cleanly, best_err={best_err}"
+        );
 
-        // 3. Stage transition resets gauge u -> 0.0 cleanly
+        // 2. Stage transition resets gauge u -> 0.0 cleanly
         assert!(g2.u > 0.5);
         let _ = g2.eval_single_stick(false, 0.016, 0x1234, 1, 0.0, std::f32::consts::TAU, 2.0);
         assert_eq!(g2.u, 0.0);
 
-        // 4. Verify PC prompt icons for all lockpick/hotwire actions & groups
-        for aid in [351u32, 352, 353, 354, 840, 841] {
+        // 3. Single-source-of-truth prompt icons: Car Hotwire (351..=354, LSTICK/RSTICK) -> Key_R;
+        //    non-hotwire single-stick lockpick (840..=841, SINGLE_STICK) -> Mouse_LMB.
+        let key_r = crate::pc_kbm_icons::PC_ICON_KEY_R;
+        for aid in [351u32, 352, 353, 354] {
+            assert_eq!(resolve_pc_icon_for_action_id(aid), Some(key_r));
+        }
+        for aid in [840u32, 841] {
             assert_eq!(resolve_pc_icon_for_action_id(aid), Some(PC_ICON_MOUSE_LMB));
         }
         assert_eq!(
-            resolve_pc_icon_for_token("~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~"),
-            Some(PC_ICON_MOUSE_LMB)
-        );
-        assert_eq!(
             resolve_pc_icon_for_token("~INPUTGROUP_LOCKPICK_LSTICK_ALL~"),
-            Some(PC_ICON_MOUSE_LMB)
+            Some(key_r)
         );
         assert_eq!(
             resolve_pc_icon_for_token("~INPUTGROUP_LOCKPICK_RSTICK_ALL~"),
+            Some(key_r)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_token("INPUTGROUPHC_0xc5d72e5d"),
+            Some(key_r)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_token("INPUTGROUPHC_0x4f6b0e92"),
+            Some(key_r)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_token("~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~"),
             Some(PC_ICON_MOUSE_LMB)
         );
         assert_eq!(
             resolve_pc_icon_for_token("INPUTGROUPHC_0x54be5b81"),
             Some(PC_ICON_MOUSE_LMB)
         );
+    }
+
+    #[test]
+    fn test_car_hotwire_native_hold_r_state_machine_and_gamepad_passthrough() {
+        // 1. Disjoint task type classification: only 5/6 are Car Hotwire (`CTaskHotwireVehicle`).
+        assert!(is_car_hotwire_type(LOCKPICK_TYPE_CAR_HOTWIRE_DUAL));
+        assert!(is_car_hotwire_type(LOCKPICK_TYPE_CAR_HOTWIRE_SIMPLE));
+        for non_hotwire in [0u32, 1, 2, 3, 4, 7, 8, 9, 10] {
+            assert!(!is_car_hotwire_type(non_hotwire));
+        }
+
+        // 2. Strictly Hold-R input: R triggers, while Alt+R, UI-blocked, Space, Enter do NOT!
+        let mut keys = [false; KEY_TABLE_LEN];
+        assert!(!hotwire_eval_kbm_hold_r(&keys, false));
+        keys[KEY_SPACE as usize] = true;
+        keys[KEY_ENTER as usize] = true;
+        keys[KEY_NUMPAD_ENTER as usize] = true;
+        assert!(
+            !hotwire_eval_kbm_hold_r(&keys, false),
+            "legacy Space/Enter must NEVER trigger Car Hotwire"
+        );
+        keys[b'R' as usize] = true;
+        assert!(hotwire_eval_kbm_hold_r(&keys, false));
+        assert!(!hotwire_eval_kbm_hold_r(&keys, true));
+        keys[KEY_LALT as usize] = true;
+        assert!(!hotwire_eval_kbm_hold_r(&keys, false));
+
+        // 3. Short tap R (200 ms, 500 ms, 1.50 s) NEVER completes and decays back to 0 on release!
+        let dt = 1.0f32 / 60.0;
+        let mut p = 0.0f32;
+        for _ in 0..12 {
+            // 200 ms tap
+            let (np, done) = step_car_hotwire_hold_r(p, true, dt);
+            assert!(!done, "200ms short tap R must NOT complete hotwire");
+            p = np;
+        }
+        assert!(p > 0.08 && p < 0.15, "200ms tap expected ~0.111, got {p}");
+        for _ in 0..20 {
+            let (np, done) = step_car_hotwire_hold_r(p, false, dt);
+            assert!(!done);
+            p = np;
+        }
+        assert_eq!(p, 0.0, "released short tap must decay cleanly back to 0.0");
+
+        // 1.50 s hold (< 1.80 s threshold) still incomplete
+        for _ in 0..90 {
+            let (np, done) = step_car_hotwire_hold_r(p, true, dt);
+            assert!(!done, "1.50s hold must stay below 1.80s completion threshold");
+            p = np;
+        }
+        assert!(p > 0.80 && p < 0.90, "1.50s progress expected ~0.833, got {p}");
+
+        // 4. Continuous Hold-R >= 1.80 s (110 frames @ 60 fps = 1.833 s) completes cleanly!
+        p = 0.0;
+        let mut completed_at: Option<u32> = None;
+        for frame in 1..=120u32 {
+            let (np, done) = step_car_hotwire_hold_r(p, true, dt);
+            assert!(np >= p, "Hold-R progress must be monotonic");
+            p = np;
+            if done {
+                completed_at = Some(frame);
+                break;
+            }
+        }
+        assert_eq!(p, 1.0);
+        let cf = completed_at.expect("1.80s Hold-R must complete");
+        assert!(
+            (106..=110).contains(&cf),
+            "expected completion around frame 108 (1.80s @ 60fps), got frame {cf}"
+        );
+
+        // 5. Xbox Gamepad mode ALWAYS passes through to original RAGE dual-stick hotwire untouched!
+        assert!(hotwire_should_use_gamepad(
+            ActiveInputDevice::Gamepad,
+            0.0,
+            0.0
+        ));
+        assert!(hotwire_should_use_gamepad(
+            ActiveInputDevice::Kbm,
+            0.25,
+            0.0
+        ));
+        assert!(hotwire_should_use_gamepad(
+            ActiveInputDevice::Kbm,
+            0.0,
+            0.30
+        ));
+        assert!(!hotwire_should_use_gamepad(
+            ActiveInputDevice::Kbm,
+            0.0,
+            0.0
+        ));
+
+        // 6. CText/LocalizedText help prompt override: KBM shows single Hold-R prompt (zh & en);
+        // Gamepad untouched; single-stick lockpick untouched.
+        let orig_zh = "将 ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ 和 ~INPUTGROUP_LOCKPICK_RSTICK_ALL~ 一起放到正确的位置填满半圆，以此来搭线启动载具。".as_bytes();
+        let orig_en = b"Hold ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ and ~INPUTGROUP_LOCKPICK_RSTICK_ALL~ in the right spot to hotwire the vehicle.";
+        let zh = crate::pc_settings_ui::resolve_hotwire_help_text_override(orig_zh, true)
+            .expect("KBM zh override");
+        let zh_s = std::str::from_utf8(&zh[..zh.len() - 1]).unwrap();
+        assert!(zh_s.contains("长按") && zh_s.contains("~INPUTGROUP_LOCKPICK_LSTICK_ALL~"));
+        assert!(!zh_s.contains("RSTICK"));
+        let en = crate::pc_settings_ui::resolve_hotwire_help_text_override(orig_en, true)
+            .expect("KBM en override");
+        let en_s = std::str::from_utf8(&en[..en.len() - 1]).unwrap();
+        assert!(en_s.contains("Hold") && en_s.contains("~INPUTGROUP_LOCKPICK_LSTICK_ALL~"));
+        assert!(!en_s.contains("RSTICK"));
+        assert!(
+            crate::pc_settings_ui::resolve_hotwire_help_text_override(orig_zh, false).is_none(),
+            "Xbox Gamepad mode must pass original CText string untouched"
+        );
+
+        // 7. Existing R key bindings on foot & combat/vehicle remain 100% intact.
+        let cfg = KbmConfig::defaults();
+        let key_r = crate::pc_kbm_icons::PC_ICON_KEY_R;
+        for aid in [89u32, 149, 164, 211, 311, 324, 765, 836] {
+            assert_eq!(
+                cfg.lookup_action_cond(aid),
+                Some(InputCond::Key(b'R' as u16)),
+                "existing R binding aid={aid} must stay intact"
+            );
+            assert_eq!(
+                crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg(&cfg, aid),
+                Some(key_r)
+            );
+        }
+        for aid in [299u32, 683] {
+            assert_eq!(
+                lookup_unnamed_fallback_cond(aid),
+                Some(InputCond::Key(b'R' as u16)),
+                "existing unnamed R binding aid={aid} must stay intact"
+            );
+        }
     }
 
     #[test]
@@ -7197,8 +9098,9 @@ mod tests {
                 b.secondary
             };
             let expected_icon = match b.action_id {
-                // Lockpick / custom compound overrides
-                351..=354 | 840 | 841 => PC_ICON_MOUSE_LMB,
+                // Car Hotwire (Hold R) & single-stick lockpick overrides
+                351..=354 => crate::pc_kbm_icons::PC_ICON_KEY_R,
+                840 | 841 => PC_ICON_MOUSE_LMB,
                 _ => pc_icon_for_input_cond(expected_cond),
             };
             assert_eq!(
@@ -7210,10 +9112,10 @@ mod tests {
             );
         }
 
-        // 2. Every unnamed fallback action (`UNNAMED_P_DIGITAL_FALLBACKS`, 244 actions) resolves
+        // 2. Every unnamed fallback action (`UNNAMED_P_DIGITAL_FALLBACKS`, 241 actions) resolves
         // directly from the exact same `InputCond` that `eval_and_commit` executes (ZERO drift!)
         let entries = unnamed_fallback_entries();
-        assert_eq!(entries.len(), 244);
+        assert_eq!(entries.len(), 241);
         for (aid, pri, sec, _gate, tag) in entries {
             let expected_cond = if pri != InputCond::None { pri } else { sec };
             let want = pc_icon_for_input_cond(expected_cond);
@@ -7957,5 +9859,444 @@ mod tests {
         assert!(should_dispatch_action_input_event(1, true, true, 1.0, true, true));
         assert!(should_dispatch_action_input_event(1, true, true, 1.0, false, true));
         assert!(!should_dispatch_action_input_event(1, true, false, 1.0, false, true));
+    }
+
+    #[test]
+    fn test_r10_veh_auto_center_mode_env_parsing() {
+        assert_eq!(VehicleAutoCenterMode::parse_env(None), VehicleAutoCenterMode::Off);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some("")), VehicleAutoCenterMode::Off);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some("off")), VehicleAutoCenterMode::Off);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some("0")), VehicleAutoCenterMode::Off);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some("false")), VehicleAutoCenterMode::Off);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some("unknown")), VehicleAutoCenterMode::Off);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some("on")), VehicleAutoCenterMode::On);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some(" ON ")), VehicleAutoCenterMode::On);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some("1")), VehicleAutoCenterMode::On);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some("true")), VehicleAutoCenterMode::On);
+        assert_eq!(VehicleAutoCenterMode::parse_env(Some("xbox")), VehicleAutoCenterMode::On);
+        assert_eq!(VehicleAutoCenterMode::Off.as_str(), "off");
+        assert_eq!(VehicleAutoCenterMode::On.as_str(), "on");
+    }
+
+    #[test]
+    fn test_r10_should_suppress_vehicle_auto_center_policy() {
+        // KBM + in vehicle + gameplay director dominant + no UI + normal tick + default Off -> suppress
+        assert!(should_suppress_vehicle_auto_center(
+            0,
+            ActiveInputDevice::Kbm,
+            true,
+            true,
+            false,
+            VehicleAutoCenterMode::Off,
+        ));
+
+        // Xbox gamepad MUST remain 100% untouched (never suppressed)
+        assert!(!should_suppress_vehicle_auto_center(
+            0,
+            ActiveInputDevice::Gamepad,
+            true,
+            true,
+            false,
+            VehicleAutoCenterMode::Off,
+        ));
+
+        // On-foot camera MUST remain 100% untouched (walk / run / aim / cover)
+        assert!(!should_suppress_vehicle_auto_center(
+            0,
+            ActiveInputDevice::Kbm,
+            false,
+            true,
+            false,
+            VehicleAutoCenterMode::Off,
+        ));
+
+        // Cutscene / cinematic / scripted camera (dominant director != gameplay director) MUST pass through
+        assert!(!should_suppress_vehicle_auto_center(
+            0,
+            ActiveInputDevice::Kbm,
+            true,
+            false,
+            false,
+            VehicleAutoCenterMode::Off,
+        ));
+
+        // Blocking UI (pause / settings / map / system UI / cutscene skip) MUST pass through
+        assert!(!should_suppress_vehicle_auto_center(
+            0,
+            ActiveInputDevice::Kbm,
+            true,
+            true,
+            true,
+            VehicleAutoCenterMode::Off,
+        ));
+
+        // Native RAGE reset/locked flag (`reset_or_locked != 0`) MUST pass through verbatim
+        assert!(!should_suppress_vehicle_auto_center(
+            1,
+            ActiveInputDevice::Kbm,
+            true,
+            true,
+            false,
+            VehicleAutoCenterMode::Off,
+        ));
+        assert!(!should_suppress_vehicle_auto_center(
+            2,
+            ActiveInputDevice::Kbm,
+            true,
+            true,
+            false,
+            VehicleAutoCenterMode::Off,
+        ));
+
+        // Diagnostic A/B switch (`VehicleAutoCenterMode::On`) restores native Xbox auto-center in KBM
+        assert!(!should_suppress_vehicle_auto_center(
+            0,
+            ActiveInputDevice::Kbm,
+            true,
+            true,
+            false,
+            VehicleAutoCenterMode::On,
+        ));
+    }
+
+    #[test]
+    fn test_r12_bug18_classify_sequence_steps_all_rage_patterns() {
+        // 0x9c275d02 (`INPUT_PHONE_CAMERA` 0xbd38566b): 250ms sustained Hold
+        assert_eq!(
+            classify_sequence_steps(&[
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_JUST_PRESSED, dur_ms: 0, flags_2b: 0 },
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_DOWN, dur_ms: 250, flags_2b: 0x06 },
+            ]),
+            NativeTriggerKind::Hold { hold_ms: 250, sustained: true }
+        );
+        // 0x3514be4e (`74 INPUT_OPEN_WHEEL_MENU`): 150ms sustained Hold
+        assert_eq!(
+            classify_sequence_steps(&[
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_JUST_PRESSED, dur_ms: 0, flags_2b: 0 },
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_DOWN, dur_ms: 150, flags_2b: 0x04 },
+            ]),
+            NativeTriggerKind::Hold { hold_ms: 150, sustained: true }
+        );
+        // One-shot Hold (`sustained: false`, e.g. 200ms / 300ms non-sustained)
+        assert_eq!(
+            classify_sequence_steps(&[
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_JUST_PRESSED, dur_ms: 0, flags_2b: 0 },
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_DOWN, dur_ms: 200, flags_2b: 0x00 },
+            ]),
+            NativeTriggerKind::Hold { hold_ms: 200, sustained: false }
+        );
+        // 1-step Hold (`460 INPUT_QUIT` 1000ms)
+        assert_eq!(
+            classify_sequence_steps(&[
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_DOWN, dur_ms: 1000, flags_2b: 0x00 },
+            ]),
+            NativeTriggerKind::Hold { hold_ms: 1000, sustained: false }
+        );
+        // 0xac2fcc52 (`72/73 INPUT_TOGGLE_HOLSTER` 200ms TapRelease)
+        assert_eq!(
+            classify_sequence_steps(&[
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_JUST_PRESSED, dur_ms: 0, flags_2b: 0 },
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_JUST_RELEASED, dur_ms: 200, flags_2b: 0x00 },
+            ]),
+            NativeTriggerKind::TapRelease { max_tap_ms: 200 }
+        );
+        // Menu auto-repeat (`0x63e25320`, `s0.flags_2b == 0x04`) -> Immediate (0ms latency)
+        assert_eq!(
+            classify_sequence_steps(&[
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_JUST_PRESSED, dur_ms: 0, flags_2b: 0x04 },
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_DOWN, dur_ms: 300, flags_2b: 0x04 },
+            ]),
+            NativeTriggerKind::Immediate
+        );
+        // 0ms aim sequence (`0x254b1c19`, `s1.dur_ms == 0`) -> Immediate (0ms latency)
+        assert_eq!(
+            classify_sequence_steps(&[
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_JUST_PRESSED, dur_ms: 0, flags_2b: 0 },
+                RawSeqStep { mode: RAGE_TRIGGER_MODE_DOWN, dur_ms: 0, flags_2b: 0x04 },
+            ]),
+            NativeTriggerKind::Immediate
+        );
+    }
+
+    #[test]
+    fn test_r12_bug18_key_gesture_arbiter_phone_up_wheel_tab_and_passthrough() {
+        let mut arb = KbmKeyGestureArbiter::default();
+        let mut emit = Vec::new();
+        let up = InputCond::Key(KEY_UP);
+        let phone_cands = [
+            GestureCandidate {
+                node_key: 56,
+                spec: NativeBindingSpec { kind: NativeTriggerKind::Immediate, arbitrate: true },
+            },
+            GestureCandidate {
+                node_key: 58,
+                spec: NativeBindingSpec { kind: NativeTriggerKind::Immediate, arbitrate: false },
+            },
+            GestureCandidate {
+                node_key: HASH_ACTION_PHONE_CAMERA,
+                spec: NativeBindingSpec {
+                    kind: NativeTriggerKind::Hold { hold_ms: 250, sustained: true },
+                    arbitrate: true,
+                },
+            },
+        ];
+
+        // 1. Short tap `KEY_UP` (80ms < 250ms): 56 latched while down, fires cleanly on release;
+        //    0xbd38566b NEVER fires; non-arbitrated 58 passes through while down.
+        let (ev0, _) = arb.eval_key(up, true, 1000, &phone_cands, &mut emit);
+        assert_eq!(ev0, GestureEvent::LatchStart);
+        assert_eq!(emit, vec![58]);
+        let (ev1, _) = arb.eval_key(up, true, 1064, &phone_cands, &mut emit);
+        assert_eq!(ev1, GestureEvent::None);
+        assert_eq!(emit, vec![58]);
+        let (ev2, el2) = arb.eval_key(up, false, 1080, &phone_cands, &mut emit);
+        assert_eq!((ev2, el2), (GestureEvent::TapRelease, 80));
+        assert_eq!(emit, vec![56]);
+        // Subsequent idle tick emits nothing
+        let (ev3, _) = arb.eval_key(up, false, 1096, &phone_cands, &mut emit);
+        assert_eq!(ev3, GestureEvent::None);
+        assert!(emit.is_empty());
+
+        // 2. Long hold `KEY_UP` (800ms >= 250ms): 56 NEVER fires (neither during hold nor release);
+        //    0xbd38566b fires at >= 250ms and stays sustained until release.
+        arb.eval_key(up, true, 2000, &phone_cands, &mut emit);
+        assert!(!emit.contains(&56) && !emit.contains(&HASH_ACTION_PHONE_CAMERA));
+        arb.eval_key(up, true, 2240, &phone_cands, &mut emit);
+        assert!(!emit.contains(&56) && !emit.contains(&HASH_ACTION_PHONE_CAMERA));
+        let (ev_win, el_win) = arb.eval_key(up, true, 2250, &phone_cands, &mut emit);
+        assert_eq!((ev_win, el_win), (GestureEvent::HoldWin, 250));
+        assert!(emit.contains(&HASH_ACTION_PHONE_CAMERA));
+        assert!(!emit.contains(&56));
+        // Still sustained at 2600ms even if 56 disabled mid-hold
+        let hold_only = [phone_cands[1], phone_cands[2]];
+        arb.eval_key(up, true, 2600, &hold_only, &mut emit);
+        assert!(emit.contains(&HASH_ACTION_PHONE_CAMERA));
+        assert!(!emit.contains(&56));
+        // Release at 2800ms must NOT fire 56!
+        let (ev_rel, _) = arb.eval_key(up, false, 2800, &phone_cands, &mut emit);
+        assert_eq!(ev_rel, GestureEvent::None);
+        assert!(emit.is_empty());
+
+        // 3. Mission context where 0xbd38566b is disabled: 56 fires at 0ms latency!
+        let phone_only = [phone_cands[0]];
+        let (ev_m, _) = arb.eval_key(up, true, 3000, &phone_only, &mut emit);
+        assert_eq!(ev_m, GestureEvent::None);
+        assert_eq!(emit, vec![56]);
+
+        // 4. `Tab` Wheel (74 Hold 150ms sustained) vs Quick Holster (72 TapRelease 200ms):
+        let tab = InputCond::Key(KEY_TAB);
+        let tab_cands = [
+            GestureCandidate {
+                node_key: 74,
+                spec: NativeBindingSpec {
+                    kind: NativeTriggerKind::Hold { hold_ms: 150, sustained: true },
+                    arbitrate: true,
+                },
+            },
+            GestureCandidate {
+                node_key: 72,
+                spec: NativeBindingSpec {
+                    kind: NativeTriggerKind::TapRelease { max_tap_ms: 200 },
+                    arbitrate: true,
+                },
+            },
+            GestureCandidate {
+                node_key: 75,
+                spec: NativeBindingSpec { kind: NativeTriggerKind::Immediate, arbitrate: false },
+            },
+        ];
+        // Short tap Tab (80ms) -> 72 Quick Holster on release, never 74
+        arb.eval_key(tab, true, 4000, &tab_cands, &mut emit);
+        assert_eq!(emit, vec![75]);
+        let (ev_t, _) = arb.eval_key(tab, false, 4080, &tab_cands, &mut emit);
+        assert_eq!(ev_t, GestureEvent::TapRelease);
+        assert_eq!(emit, vec![72]);
+        // Hold Tab (>= 150ms) -> 74 wins, stays sustained even when wheel_open disables 72!
+        arb.eval_key(tab, true, 5000, &tab_cands, &mut emit);
+        assert_eq!(emit, vec![75]);
+        let (ev_w, _) = arb.eval_key(tab, true, 5150, &tab_cands, &mut emit);
+        assert_eq!(ev_w, GestureEvent::HoldWin);
+        assert!(emit.contains(&74) && !emit.contains(&72));
+        // Now wheel_open=true removes 72 (World3D) from candidates while Tab stays held
+        let wheel_open_cands = [tab_cands[0], tab_cands[2]];
+        arb.eval_key(tab, true, 5300, &wheel_open_cands, &mut emit);
+        assert!(emit.contains(&74) && emit.contains(&75));
+        arb.eval_key(tab, false, 5600, &tab_cands, &mut emit);
+        assert!(emit.is_empty(), "releasing Tab after Weapon Wheel must never trigger 72");
+
+        // 5. Separated PC keys (`LMB` light melee `309/310` with no hold; `R` heavy melee `311`
+        //    with no arb=1 competitor): 0ms immediate passthrough!
+        let lmb = InputCond::MouseBtn(MOUSE_BTN_LEFT);
+        let lmb_cands = [
+            GestureCandidate {
+                node_key: 309,
+                spec: NativeBindingSpec { kind: NativeTriggerKind::Immediate, arbitrate: true },
+            },
+            GestureCandidate {
+                node_key: 310,
+                spec: NativeBindingSpec {
+                    kind: NativeTriggerKind::TapRelease { max_tap_ms: 300 },
+                    arbitrate: true,
+                },
+            },
+        ];
+        arb.eval_key(lmb, true, 6000, &lmb_cands, &mut emit);
+        assert_eq!(emit, vec![309, 310]);
+        let key_r = InputCond::Key(b'R' as u16);
+        let r_cands = [GestureCandidate {
+            node_key: 311,
+            spec: NativeBindingSpec {
+                kind: NativeTriggerKind::Hold { hold_ms: 300, sustained: false },
+                arbitrate: true,
+            },
+        }];
+        arb.eval_key(key_r, true, 6100, &r_cands, &mut emit);
+        assert_eq!(emit, vec![311]);
+
+        // 6. Pure `JustReleased` (mode == 5): suppressed while down, fires strictly on release
+        let key_j = InputCond::Key(b'J' as u16);
+        let jr_cands = [GestureCandidate {
+            node_key: 555,
+            spec: NativeBindingSpec { kind: NativeTriggerKind::JustReleased, arbitrate: false },
+        }];
+        arb.eval_key(key_j, true, 7000, &jr_cands, &mut emit);
+        assert!(emit.is_empty());
+        let (ev_jr, _) = arb.eval_key(key_j, false, 7050, &jr_cands, &mut emit);
+        assert_eq!(ev_jr, GestureEvent::JustReleased);
+        assert_eq!(emit, vec![555]);
+
+        // 7. Focus loss clears tracked arbitration cleanly
+        arb.eval_key(up, true, 8000, &phone_cands, &mut emit);
+        arb.reset();
+        let (ev_fl, _) = arb.eval_key(up, false, 8050, &phone_cands, &mut emit);
+        assert_eq!(ev_fl, GestureEvent::None);
+        assert!(emit.is_empty());
+    }
+
+    #[test]
+    fn test_r12_bug19_wheel_holster_cover_aim_bindings_icons_and_cover_suppressor() {
+        use crate::pc_input_icons_def::{PC_ICON_MOUSE_RMB, PC_ICON_TAB, PC_ICON_UP};
+        use crate::pc_kbm_icons::{
+            resolve_pc_icon_for_action_hash_val_with_cfg, resolve_pc_icon_for_action_id_with_cfg,
+        };
+
+        let mut cfg = KbmConfig::defaults();
+
+        // 1. 72/73/75 moved out of UNNAMED_LB (Q) onto Tab synced with 74; 87 restored to RMB synced with 52.
+        for aid in [72u32, 73, 75] {
+            assert_eq!(lookup_unnamed_fallback_cond(aid), None, "action {aid} must be removed from UNNAMED_LB");
+            assert_eq!(cfg.lookup_action_cond(aid), Some(InputCond::Key(KEY_TAB)));
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(PC_ICON_TAB));
+        }
+        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::MouseBtn(MOUSE_BTN_RIGHT)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 87), Some(PC_ICON_MOUSE_RMB));
+
+        // Hash-only icon single-source-of-truth parity:
+        assert_eq!(
+            resolve_pc_icon_for_action_hash_val_with_cfg(&cfg, HASH_ACTION_PHONE_CAMERA),
+            Some(PC_ICON_UP)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_hash_val_with_cfg(&cfg, HASH_ACTION_CELLPHONE_ZOOM),
+            Some(PC_ICON_UP)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_hash_val_with_cfg(&cfg, HASH_ACTION_WHEEL_SIBLING_LB),
+            Some(PC_ICON_TAB)
+        );
+
+        // 2. Atomic mirroring when rebinding 74 (Wheel), 52 (Aim), 56 (Phone), 129 (Radar):
+        let _ = cfg.rebind_action(74, false, InputCond::Key(b'K' as u16));
+        for aid in [72u32, 73, 74, 75] {
+            assert_eq!(cfg.lookup_action_cond(aid), Some(InputCond::Key(b'K' as u16)));
+            assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(PC_ICON_KEY_A + 10));
+        }
+        assert_eq!(
+            resolve_pc_icon_for_action_hash_val_with_cfg(&cfg, HASH_ACTION_WHEEL_SIBLING_LB),
+            Some(PC_ICON_KEY_A + 10)
+        );
+        let _ = cfg.rebind_action(52, false, InputCond::Key(b'O' as u16));
+        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::Key(b'O' as u16)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 87), Some(PC_ICON_KEY_A + 14));
+        let _ = cfg.rebind_action(56, false, InputCond::Key(b'U' as u16));
+        assert_eq!(cfg.lookup_action_cond(58), Some(InputCond::Key(b'U' as u16)));
+        assert_eq!(
+            resolve_pc_icon_for_action_hash_val_with_cfg(&cfg, HASH_ACTION_PHONE_CAMERA),
+            Some(PC_ICON_KEY_A + 20)
+        );
+        let _ = cfg.rebind_action(129, false, InputCond::Key(b'L' as u16));
+        assert_eq!(cfg.lookup_action_cond(130), Some(InputCond::Key(b'L' as u16)));
+
+        // 3. `CoverPromptSuppressor` release-required latch:
+        let mut sup = CoverPromptSuppressor::default();
+        // Free roam with no [Q] prompt -> 86 Cover fires at 0ms
+        assert!(!sup.should_suppress(true, false));
+        assert!(!sup.should_suppress(false, false));
+        // Gun Shop Weapon Locker with [Q] Equip prompt visible -> suppress 86 AND latch!
+        assert!(sup.should_suppress(true, true));
+        // Prompt ring completes & disappears while Q is still held -> MUST stay suppressed!
+        assert!(sup.should_suppress(true, false));
+        assert!(sup.should_suppress(true, false));
+        // Physical release clears latch; next press in free roam takes cover cleanly!
+        assert!(!sup.should_suppress(false, false));
+        assert!(!sup.should_suppress(true, false));
+        // Focus loss clears latch
+        assert!(sup.should_suppress(true, true));
+        sup.reset();
+        assert!(!sup.should_suppress(true, false));
+    }
+
+    #[test]
+    fn test_wnd_key_message_decodes_scancodes_e0_syskey_ime_and_repeat() {
+        let mut col = KbmCollector::new();
+        // 1. Standard WM_KEYDOWN for 'W' (scan 0x11) + auto-repeat does not double-count.
+        let lp_w = (0x11usize << 16) as isize;
+        let dec = col
+            .push_wnd_key_message(WM_KEYDOWN, b'W' as usize, lp_w, 100, None)
+            .expect("W down");
+        assert_eq!(dec.key, b'W' as u16);
+        assert!(dec.pressed);
+        assert!(col.kb_held[b'W' as usize]);
+        let ev_after_first = col.raw_kb_events;
+        let _ = col.push_wnd_key_message(
+            WM_KEYDOWN,
+            b'W' as usize,
+            ((0x11usize << 16) | (1 << 30)) as isize,
+            120,
+            None,
+        );
+        assert_eq!(col.raw_kb_events, ev_after_first, "auto-repeat must not spam collector");
+        let _ = col.push_wnd_key_message(WM_KEYUP, b'W' as usize, lp_w, 140, None);
+        assert!(!col.kb_held[b'W' as usize]);
+
+        // 2. Extended E0 arrow Up (scan 0x48, bit 24 = 1) vs Numpad 8 (bit 24 = 0).
+        let lp_up = ((0x48usize << 16) | (1 << 24)) as isize;
+        let dec_up = col
+            .push_wnd_key_message(WM_KEYDOWN, KEY_UP as usize, lp_up, 200, None)
+            .expect("Up down");
+        assert_eq!(dec_up.key, KEY_UP);
+        assert!(dec_up.is_e0);
+        assert!(col.kb_held[KEY_UP as usize]);
+        let _ = col.push_wnd_key_message(WM_KEYUP, KEY_UP as usize, lp_up, 220, None);
+        assert!(!col.kb_held[KEY_UP as usize]);
+
+        // 3. WM_SYSKEYDOWN / WM_SYSKEYUP for Left Alt (scan 0x38, E0=0) vs Right Alt (E0=1).
+        let lp_lalt = (0x38usize << 16) as isize;
+        let dec_lalt = col
+            .push_wnd_key_message(WM_SYSKEYDOWN, 0x12, lp_lalt, 300, None)
+            .expect("LAlt syskeydown");
+        assert_eq!(dec_lalt.key, KEY_LALT);
+        assert!(col.kb_held[KEY_LALT as usize]);
+        let _ = col.push_wnd_key_message(WM_SYSKEYUP, 0x12, lp_lalt, 320, None);
+        assert!(!col.kb_held[KEY_LALT as usize]);
+
+        // 4. Chinese IME VK_PROCESSKEY (0xE5) with real hardware scan code 0x11 still maps to 'W';
+        //    synthetic VK_PROCESSKEY with scan code 0 is ignored.
+        let dec_ime = col
+            .push_wnd_key_message(WM_KEYDOWN, 0xE5, lp_w, 400, None)
+            .expect("IME W with scan code");
+        assert_eq!(dec_ime.key, b'W' as u16);
+        assert!(col.kb_held[b'W' as usize]);
+        assert!(col.push_wnd_key_message(WM_KEYDOWN, 0xE5, 0, 410, None).is_none());
     }
 }

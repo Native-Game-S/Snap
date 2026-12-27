@@ -520,6 +520,22 @@ namespace GTA6Launcher
             logs = 0;
             LauncherForm.SyncRuntimeDllsStatic(pkgAssets, dstAssets, delegate { logs++; });
             Assert(logs == 0, "core_dll_sync_idempotent");
+            // Optional AMD FidelityFX SDK 2.0 DLLs must sync when present and remain idempotent
+            File.WriteAllText(Path.Combine(pkgAssets, "amd_fidelityfx_loader_dx12.dll"), "ffx_loader_v2");
+            File.WriteAllText(Path.Combine(pkgAssets, "amd_fidelityfx_upscaler_dx12.dll"), "ffx_upscaler_v2");
+            File.WriteAllText(Path.Combine(pkgAssets, "amd_fidelityfx_framegeneration_dx12.dll"), "ffx_fg_v2");
+            logs = 0;
+            LauncherForm.SyncRuntimeDllsStatic(pkgAssets, dstAssets, delegate { logs++; });
+            Assert(
+                logs == 3 &&
+                File.Exists(Path.Combine(dstAssets, "amd_fidelityfx_loader_dx12.dll")) &&
+                File.Exists(Path.Combine(dstAssets, "amd_fidelityfx_upscaler_dx12.dll")) &&
+                File.Exists(Path.Combine(dstAssets, "amd_fidelityfx_framegeneration_dx12.dll")),
+                "core_dll_sync_optional_ffx_sdk2"
+            );
+            logs = 0;
+            LauncherForm.SyncRuntimeDllsStatic(pkgAssets, dstAssets, delegate { logs++; });
+            Assert(logs == 0, "core_dll_sync_optional_ffx_sdk2_idempotent");
             // Same-dir output (pkgAssets == dstAssets) must still sync d3d12\D3D12Core.dll into assets\d3d12\
             logs = 0;
             LauncherForm.SyncRuntimeDllsStatic(pkgAssets, pkgAssets, delegate { logs++; });

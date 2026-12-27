@@ -8297,6 +8297,23 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             suffix: &[],
         },
     },
+    // Immediately before sole `call 0x00c3fa80` (`0x00c3f4ec`) inside `LocalizedText::Resolve
+    // (0x00c3f3e0)`: filters `rdi`/`rdx` so KBM mode receives the native Hold-`R` Car Hotwire help
+    // string (preserving all native `al==0` borrowed/pool-copy & `al==1` ownership paths), while
+    // Xbox Gamepad & all other text pass bit-identically untouched.
+    FnPatchSpec {
+        label: "kbm_settings_expand_tokens_0x0c3f4e6",
+        phase: "Plat",
+        rva: 0x00c3_f4e6,
+        expected: &[0x48, 0x89, 0xf1, 0x48, 0x89, 0xfa],
+        action: PatchAction::CallExportJmpBack {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_expand_tokens",
+            prefix: &[0x48, 0x89, 0xf1, 0x48, 0x89, 0xfa], // mov rcx, rsi; mov rdx, rdi
+            suffix: &[0x48, 0x89, 0xc7, 0x48, 0x89, 0xf1, 0x48, 0x89, 0xc2], // mov rdi, rax; mov rcx, rsi; mov rdx, rax
+            resume_rva: 0x00c3_f4ec,
+        },
+    },
     // All 4 call/jmp sites of `SettingsDP_PopulateCat (0x0239d1b0)`:
     FnPatchSpec {
         label: "kbm_settings_dp_pop_0x239d19e",
@@ -8749,9 +8766,13 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             resume_rva: 0x043a_e4a8,
         },
     },
-    // Native PC KBM Lockpick & Car Hotwire unified Hold-to-Rise / Release-to-Fall gauge
-    // (replaces `0x036f1a1a: call 0x036f1e10` inside `Lockpick::Update` `0x036f1970`;
-    // preserves Xbox controller raw single/dual-stick behavior untouched when pad sticks deflect).
+    // Native PC KBM Lockpick & Car Hotwire state machine (replaces `0x036f1a1a`, `0x036f1a2d`,
+    // `0x036f1a67`, `0x036f1a76`, `0x036f3f8d` inside `Lockpick::Update` / `Lockpick::Init`):
+    // - Car Hotwire (`type 5/6`, `CTaskHotwireVehicle 0x036f4b00`): pure native Hold-R progress
+    //   state machine + single centered `[R]` Hold-Button HUD ring (`0x02271f20(351)`), legacy
+    //   LMB/Space/Enter and fake stick synthesis removed; Xbox Gamepad mode runs original RAGE
+    //   dual-stick logic and HUD 100% untouched.
+    // - Non-hotwire single-stick Lockpick (`type 1..4, 7..10`): preserves single-stick support.
     FnPatchSpec {
         label: "kbm_lockpick_read_sticks_0x36f1a1a",
         phase: "Plat",
@@ -8762,6 +8783,50 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             symbol: "gta6_pc_kbm_lockpick_read_sticks",
             prefix: &[],
             suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "kbm_lockpick_update_progress_0x36f1a2d",
+        phase: "Plat",
+        rva: 0x036f_1a2d,
+        expected: &[0xe8, 0xee, 0x0e, 0x00, 0x00],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_kbm_lockpick_update_progress",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "kbm_lockpick_show_hud_0x36f1a67",
+        phase: "Plat",
+        rva: 0x036f_1a67,
+        expected: &[0xe8, 0xf4, 0x1b, 0x00, 0x00],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_kbm_lockpick_show_hud",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "kbm_lockpick_update_hud_0x36f1a76",
+        phase: "Plat",
+        rva: 0x036f_1a76,
+        expected: &[0xe9, 0x35, 0x1c, 0x00, 0x00],
+        action: PatchAction::JumpToExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_kbm_lockpick_update_hud",
+        },
+    },
+    FnPatchSpec {
+        label: "kbm_lockpick_show_hud_init_0x36f3f8d",
+        phase: "Plat",
+        rva: 0x036f_3f8d,
+        expected: &[0xe9, 0xce, 0xf6, 0xff, 0xff],
+        action: PatchAction::JumpToExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_kbm_lockpick_show_hud",
         },
     },
     // Native PC Mip streaming record retention (A1): replaces RAGE's 500 ms out-of-frustum expiry
@@ -9148,12 +9213,181 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             resume_rva: 0x032b_e739,
         },
     },
+    // Round 10 KBM P1: Native vehicle follow-cam auto-center control (`0x007c5ee1 -> 0x00b69900`).
+    // In PC KBM gameplay inside a vehicle (gameplay director dominant), passes `dl = 1` to RAGE's
+    // native `0x00b69900` so player free-look `(yaw, pitch)` stays untouched and springs reset cleanly;
+    // Xbox gamepad, on-foot cameras, cutscenes/cinematics, and UI states pass through 100% verbatim.
+    FnPatchSpec {
+        label: "kbm_cam_auto_center_0x7c5ee1",
+        phase: "Plat",
+        rva: 0x007c_5ee1,
+        expected: &[0xe8, 0x1a, 0x3a, 0x3a, 0x00],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_kbm_cam_auto_center_update",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    // Native Settings Menu "Mod 管理" top-level category tab (Phase 2, shared by Main Menu & Pause Menu):
+    // Sole caller of `SettingsDP_BuildCategories (0x023a5590)` at `0x023a551c`:
+    FnPatchSpec {
+        label: "mods_settings_build_cats_0x23a551c",
+        phase: "Plat",
+        rva: 0x023a_551c,
+        expected: &[0xe8, 0x6f, 0x00, 0x00, 0x00],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_build_categories",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    // =========================================================================
+    // Phase 1 Upscaling: PC Native AMD FidelityFX FSR 3.1+ & Render Scale
+    // =========================================================================
+    // 1. Switch FFX backend header from BACKEND_XBOX (0x0100_0002) to BACKEND_DX12 (0x0000_0002).
+    FnPatchSpec {
+        label: "fsr_backend_dx12_0x28ef287",
+        phase: "P3.2",
+        rva: 0x028e_f287,
+        expected: &[0x48, 0xc7, 0x02, 0x02, 0x00, 0x00, 0x01],
+        action: PatchAction::RawBytes(&[0x48, 0xc7, 0x02, 0x02, 0x00, 0x00, 0x00]),
+    },
+    // 2. Unlock PC upscaler selection inside 0x007e93f0 (defaults to TAA2=6; selects FSR=7 only
+    //    when explicitly configured, advertised in avail_mask bit 0x40, and official FFX DLLs load).
+    FnPatchSpec {
+        label: "upscaler_select_mode_0x7e9411",
+        phase: "P3.2",
+        rva: 0x007e_9411,
+        expected: &[
+            0x80, 0xe1, 0x40, 0x80, 0xf9, 0x01, 0xb9, 0x07, 0x00, 0x00, 0x00, 0x83, 0xd9, 0x00,
+            0x84, 0xc0, 0xb8, 0x06, 0x00, 0x00, 0x00, 0x0f, 0x45, 0xc1,
+        ],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Native,
+            symbol: "gta6_native_select_upscaler_mode",
+            prefix: &[0x0f, 0xb6, 0xc9], // movzx ecx, cl
+            suffix: &[],
+        },
+    },
+    // 3. Replace FSR::vt[10] (0x028ef680) so PC FSR honors unified render-scale config and
+    //    writes native RAGE RCAS sharpness into [fsr_obj + 0x130] (instead of IsLockhart 1.0 vs 2/3).
+    FnPatchSpec {
+        label: "fsr_get_render_res_0x28ef680",
+        phase: "P3.2",
+        rva: 0x028e_f680,
+        expected: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28],
+        action: PatchAction::JumpToExport {
+            dll: TargetDll::Gta6Native,
+            symbol: "gta6_native_fsr_get_render_res",
+        },
+    },
+    // =========================================================================
+    // Phase 4 Frame Generation: Explicit Dispatch (NO_SWAPCHAIN_CONTEXT_NOTIFY)
+    // =========================================================================
+    // Wrap the single universal Upscaler::Dispatch call site (`0x017be982: call 0x0290b0a0`) so
+    // explicit FFX Frame Generation PrepareV2 (`0x0002_000c`) captures native Depth, Motion Vectors,
+    // Jitter, Near/Far, FOV, DeltaTime, Reset, and World Camera Basis uniformly for both TAA2 and FSR
+    // (0-cost single AtomicBool fast path when FG is OFF).
+    FnPatchSpec {
+        label: "upscaler_dispatch_fg_prepare_0x17be982",
+        phase: "P3.2",
+        rva: 0x017b_e982,
+        expected: &[0xe8, 0x19, 0xc7, 0x14, 0x01],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Native,
+            symbol: "gta6_native_upscaler_dispatch_hook",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    // Phase 3 Native Phone "Mod" Entry (Scheme C-1b) & Default-OFF Probe:
+    // 1. `BindScriptClassToUI (0x059d4340)` sole caller `0x044ccf63` (`UiHomeScreenApp` registration)
+    // 2. `uiFocusedScriptEventBehavior::SendFocusEvent (0x0233a700)` -> `fwuiScriptEventQueue::PushEvent (0x01b96760)` at `0x0233a7bf`
+    // 3. `ScriptEventOp::Execute (0x022f8eb0)` -> `fwuiScriptEventQueue::PushEvent (0x01b96760)` at `0x022f8f90` (`LaunchFocusedApp`)
+    FnPatchSpec {
+        label: "phone_bind_script_class_0x44ccf63",
+        phase: "Plat",
+        rva: 0x044c_cf63,
+        expected: &[0xe8, 0xd8, 0x73, 0x50, 0x01],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_phone_bind_script_class",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "phone_focus_script_event_0x233a7bf",
+        phase: "Plat",
+        rva: 0x0233_a7bf,
+        expected: &[0xe8, 0x9c, 0xbf, 0x85, 0xff],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_phone_evq_push_event",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "phone_script_event_op_0x22f8f90",
+        phase: "Plat",
+        rva: 0x022f_8f90,
+        expected: &[0xe8, 0xcb, 0xd7, 0x89, 0xff],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_phone_evq_push_script_event",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    // Native CText label-existence checks (`DoesTextLabelExist*` inner calls to `0x0375d280`):
+    // Ensures `fwui` text measurement/visibility (`0x02a90d71`, `0x02a9d446`) recognizes our
+    // disjoint PC Settings & Mod Management CText ranges (`0x7F00_0001..` / `0x7F20_0001..`).
+    FnPatchSpec {
+        label: "ctext_lookup_inner_0x12b7d28",
+        phase: "Plat",
+        rva: 0x012b_7d28,
+        expected: &[0xe8, 0x53, 0x55, 0x4a, 0x02],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_ctext_lookup_inner",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "ctext_lookup_inner_0x1cd529f",
+        phase: "Plat",
+        rva: 0x01cd_529f,
+        expected: &[0xe8, 0xdc, 0x7f, 0xa8, 0x01],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_ctext_lookup_inner",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "ctext_lookup_inner_0x375e623",
+        phase: "Plat",
+        rva: 0x0375_e623,
+        expected: &[0xe8, 0x58, 0xec, 0xff, 0xff],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_ctext_lookup_inner",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
 ];
 
 mod agility_exports;
 mod f02_weathering_patches;
 mod f03_windnew_patches;
 mod f15_cloth_patches;
+mod in_image_arena;
 mod r2_09_pc_v2_patches;
 mod r65_exe_cleanup_patches;
 mod r68_p2_tail_patches;
@@ -9389,58 +9623,68 @@ fn main() -> Result<()> {
     anyhow::ensure!(magic == 0x20b, "expected PE32+ (0x20b), got {magic:#x}");
 
     let orig_entry_rva = read_u32(&pe, opt_off + 16);
+    let orig_size_of_image = read_u32(&pe, opt_off + 56);
     let sec_align = read_u32(&pe, opt_off + 32);
     let file_align = read_u32(&pe, opt_off + 36);
-    let size_of_headers = read_u32(&pe, opt_off + 60) as usize;
-
-    let new_sec_hdr_off = sec_tbl_off + num_sec * 40;
-    anyhow::ensure!(
-        new_sec_hdr_off + 40 <= size_of_headers,
-        "no room in PE header for .gta6pc section header"
-    );
 
     let mut sections = Vec::with_capacity(num_sec);
-    let mut max_vend = 0u32;
-    let mut max_raw_end = 0u32;
+    let mut sec_names = Vec::with_capacity(num_sec);
     for i in 0..num_sec {
         let so = sec_tbl_off + i * 40;
+        let name_end = pe[so..so + 8].iter().position(|&b| b == 0).unwrap_or(8);
+        let name = String::from_utf8_lossy(&pe[so..so + name_end]).into_owned();
         let s = Section {
             vsize: read_u32(&pe, so + 8),
             vaddr: read_u32(&pe, so + 12),
             raw_size: read_u32(&pe, so + 16),
             raw_ptr: read_u32(&pe, so + 20),
         };
-        max_vend = max_vend.max(align_up(s.vaddr + s.vsize.max(s.raw_size), sec_align));
-        max_raw_end = max_raw_end.max(align_up(s.raw_ptr + s.raw_size, file_align));
+        sec_names.push(name);
         sections.push(s);
     }
 
     let dd_import_off = opt_off + 112 + 8;
     let orig_imp_rva = read_u32(&pe, dd_import_off);
+    let orig_imp_size = read_u32(&pe, dd_import_off + 4);
     let orig_imp_file_off = rva_to_off(&sections, orig_imp_rva).context("import dir RVA unmapped")?;
 
     let mut orig_descs: Vec<[u8; 20]> = Vec::new();
+    let mut orig_desc_names: Vec<String> = Vec::new();
     let mut pos = orig_imp_file_off;
     loop {
         let d: [u8; 20] = pe[pos..pos + 20].try_into()?;
         if d.iter().all(|&b| b == 0) {
             break;
         }
+        let name_rva = u32::from_le_bytes(d[12..16].try_into()?);
+        let name_off = rva_to_off(&sections, name_rva).context("import DLL name unmapped")?;
+        orig_desc_names.push(read_cstr(&pe, name_off));
         orig_descs.push(d);
         pos += 20;
     }
     println!(
-        "Parsed PE32+: {} sections, {} import descriptors, orig_entry={:#x}",
+        "Parsed PE32+: {} sections, SizeOfImage={:#x}, {} import descriptors, orig_entry={:#x}",
         num_sec,
+        orig_size_of_image,
         orig_descs.len(),
         orig_entry_rva
     );
+
+    let active_patches = all_patches(cpu_profile, cli.test_harness, cli.pc_ttpf_v2);
 
     // Collect all extra imports needed per DLL (preserving deterministic ordering).
     let mut dll_syms: BTreeMap<TargetDll, Vec<&'static str>> = BTreeMap::new();
     dll_syms.entry(TargetDll::Gta6Native).or_default().push("gta6_native_early_init");
     dll_syms.entry(TargetDll::Gta6Platform).or_default().push("gta6_pc_early_init");
-    for p in all_patches(cpu_profile, cli.test_harness, cli.pc_ttpf_v2) {
+    dll_syms
+        .entry(TargetDll::Gta6Platform)
+        .or_default()
+        .push("gta6_pc_mods_register_protected_rvas");
+    dll_syms
+        .entry(TargetDll::Gta6Platform)
+        .or_default()
+        .push("gta6_pc_unpack_emb_shaders");
+    for p in &active_patches {
         if let PatchAction::JumpToExport { dll, symbol }
         | PatchAction::CallExport { dll, symbol, .. }
         | PatchAction::CallExportTrampPrefix { dll, symbol, .. }
@@ -9498,67 +9742,695 @@ fn main() -> Result<()> {
         }
     }
 
-    // Build `.gta6pc` section content
-    let new_sec_rva = max_vend;
-    let new_sec_raw_ptr = max_raw_end.max(align_up(pe.len() as u32, file_align));
-    let mut sec_buf: Vec<u8> = Vec::with_capacity(0x10000);
+    // =========================================================================
+    // W^X In-Image Relinking (ZERO `.gta6pc` section, SizeOfImage == 0x0b06d000)
+    // =========================================================================
+    // 0. Discover dead `.text` caves & dropped Xbox DLL `.rdata` caves on pristine PE first.
+    let rx_caves = in_image_arena::discover_dead_text_caves(
+        &pe,
+        opt_off,
+        &sections,
+        &active_patches,
+        orig_entry_rva,
+    )?;
+    let rdata_drop_caves =
+        in_image_arena::discover_dropped_import_rdata_caves(&pe, opt_off, &sections, &orig_descs)?;
 
-    let push_bytes = |buf: &mut Vec<u8>, data: &[u8], align: usize| -> u32 {
-        while buf.len() % align != 0 {
-            buf.push(0);
-        }
-        let rva = new_sec_rva + buf.len() as u32;
-        buf.extend_from_slice(data);
-        rva
+    // Locate unused Xbox/linker metadata sections (verified 0 LOAD_CONFIG/runtime refs).
+    let find_sec = |target: &str, which: usize| -> Result<usize> {
+        sec_names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.as_str() == target)
+            .nth(which)
+            .map(|(i, _)| i)
+            .with_context(|| format!("missing PE section '{target}' #{which}"))
     };
+    let retplne_idx = find_sec(".retplne", 0)?;
+    let voltbl_idx = find_sec(".voltbl", 0)?;
+    let xbld1_idx = find_sec(".xbld", 0)?;
+    let xbld2_idx = find_sec(".xbld", 1)?;
 
-    // 1. DLL name strings + RW UTF-16 `g_TempPathW` buffer (256 wchars) for PC temp/crashlog root
-    let gta6_native_name_rva = push_bytes(&mut sec_buf, TargetDll::Gta6Native.filename(), 4);
-    let gta6_platform_name_rva = push_bytes(&mut sec_buf, TargetDll::Gta6Platform.filename(), 4);
-    let user32_name_rva = push_bytes(&mut sec_buf, b"USER32.dll\0", 4);
-    let temp_path_w_rva = push_bytes(&mut sec_buf, &[0u8; 512], 8);
-    let big0_meta_rva = push_bytes(&mut sec_buf, &[0u8; 64], 8);
-    let db_state_rva = push_bytes(&mut sec_buf, &[0u8; 8], 8);
-    let emb_dir = std::env::var_os("GTA6_EMB_SH_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("build/r41"));
-    let emb_sh0 = std::fs::read(emb_dir.join("embedded_sh0_w64.bin"))
-        .with_context(|| format!("reading {}/embedded_sh0_w64.bin", emb_dir.display()))?;
-    let emb_sh1 = std::fs::read(emb_dir.join("embedded_sh1_w64.bin"))
-        .with_context(|| format!("reading {}/embedded_sh1_w64.bin", emb_dir.display()))?;
-    let emb_sh0_rva = push_bytes(&mut sec_buf, &emb_sh0, 16);
-    let emb_sh0_len = emb_sh0.len() as u32;
-    let emb_sh1_rva = push_bytes(&mut sec_buf, &emb_sh1, 16);
-    let emb_sh1_len = emb_sh1.len() as u32;
-    println!(
-        "  Embedded cooked PC Sh#1 ({emb_sh0_len}B @ {emb_sh0_rva:#x}) & Sh#2 ({emb_sh1_len}B @ {emb_sh1_rva:#x})"
+    // Validate `.xbld` #2 is the exact last section on disk and ends at `orig_size_of_image`.
+    anyhow::ensure!(
+        xbld2_idx == num_sec - 1
+            && align_up(sections[xbld2_idx].vaddr + 0x1000, sec_align) == orig_size_of_image,
+        ".xbld #2 layout mismatch (idx={xbld2_idx}/{num_sec}, va={:#x}, img={orig_size_of_image:#x})",
+        sections[xbld2_idx].vaddr
+    );
+    let xbld2_new_raw_end = align_up(sections[xbld2_idx].raw_ptr + 0x1000, file_align) as usize;
+    if pe.len() < xbld2_new_raw_end {
+        pe.resize(xbld2_new_raw_end, 0);
+    }
+
+    // Update section headers in-place for strict W^X permissions (zero discardable/RWX flags!).
+    // `.retplne`: 512B RO initialized (`0x4000_0040`)
+    {
+        let so = sec_tbl_off + retplne_idx * 40;
+        let rs = sections[retplne_idx].raw_size;
+        sections[retplne_idx].vsize = rs;
+        write_u32(&mut pe, so + 8, rs);
+        write_u32(&mut pe, so + 36, 0x4000_0040);
+        let rp = sections[retplne_idx].raw_ptr as usize;
+        pe[rp..rp + rs as usize].fill(0);
+    }
+    // `.voltbl`: 2048B RO initialized (`0x4000_0040`)
+    {
+        let so = sec_tbl_off + voltbl_idx * 40;
+        let rs = sections[voltbl_idx].raw_size;
+        sections[voltbl_idx].vsize = rs;
+        write_u32(&mut pe, so + 8, rs);
+        write_u32(&mut pe, so + 36, 0x4000_0040);
+        let rp = sections[voltbl_idx].raw_ptr as usize;
+        pe[rp..rp + rs as usize].fill(0);
+    }
+    // `.xbld` #1: 2048B initialized RW + 2048B zero-BSS RW (`vsize=0x1000`, `0xC000_0040`)
+    {
+        let so = sec_tbl_off + xbld1_idx * 40;
+        let rs = sections[xbld1_idx].raw_size;
+        anyhow::ensure!(rs == 0x800, "unexpected .xbld #1 raw_size {rs:#x}");
+        sections[xbld1_idx].vsize = 0x1000;
+        write_u32(&mut pe, so + 8, 0x1000);
+        write_u32(&mut pe, so + 36, 0xC000_0040);
+        let rp = sections[xbld1_idx].raw_ptr as usize;
+        pe[rp..rp + rs as usize].fill(0);
+    }
+    // `.xbld` #2: extended in-place to 4096B initialized RW (`vsize=0x1000, raw_size=0x1000`, `0xC000_0040`, non-discardable!)
+    {
+        let so = sec_tbl_off + xbld2_idx * 40;
+        sections[xbld2_idx].vsize = 0x1000;
+        sections[xbld2_idx].raw_size = 0x1000;
+        write_u32(&mut pe, so + 8, 0x1000);
+        write_u32(&mut pe, so + 16, 0x1000);
+        write_u32(&mut pe, so + 36, 0xC000_0040);
+        let rp = sections[xbld2_idx].raw_ptr as usize;
+        pe[rp..rp + 0x1000].fill(0);
+    }
+
+    // Build W^X arenas:
+    // - `rx_arena`: clean `.text` dead function caves (`0xCC` pad)
+    // - `rw_init_arena`: `.xbld` #2 (4096B RW initialized, holds new IATs)
+    // - `rw_bss_arena`: `.xbld` #1 BSS tail (`0x0af40800..0x0af41000`, 2048B RW zero-init)
+    let mut rx_arena = in_image_arena::CavePool::new("rx_text", rx_caves, 0xCC);
+    let mut rw_init_arena = in_image_arena::CavePool::new(
+        "rw_init_xbld2",
+        vec![in_image_arena::Cave::disk(
+            "xbld2",
+            sections[xbld2_idx].vaddr,
+            sections[xbld2_idx].raw_ptr as usize,
+            0x1000,
+        )],
+        0x00,
+    );
+    let mut rw_bss_arena = in_image_arena::CavePool::new(
+        "rw_bss_xbld1",
+        vec![in_image_arena::Cave::bss(
+            "xbld1_bss",
+            sections[xbld1_idx].vaddr + 0x800,
+            0x800,
+        )],
+        0x00,
     );
 
-    // 2. Per-DLL extra Hint/Name, ILT, IAT tables + IAT slot map
-    let mut iat_slot_rvas: BTreeMap<(TargetDll, &'static str), u32> = BTreeMap::new();
-    let mut extra_descriptors: Vec<[u8; 20]> = Vec::new();
+    // 1. Allocate zero-initialized RW globals in `.xbld` #1 BSS (`0x0af40800..0x0af41000`)
+    let temp_path_w_rva = rw_bss_arena.alloc_bss(512, 8)?;
+    let big0_meta_rva = rw_bss_arena.alloc_bss(64, 8)?;
+    let f01_trail_cache_rva = rw_bss_arena.alloc_bss(64, 8)?;
+    let db_state_rva = rw_bss_arena.alloc_bss(8, 8)?;
+    let emb_sh0_ptr_rva = rw_bss_arena.alloc_bss(8, 8)?;
+    let emb_sh1_ptr_rva = rw_bss_arena.alloc_bss(8, 8)?;
 
+    // 2. Reserve IAT arrays in `.xbld` #2 (`rw_init_arena`) FIRST so executable stubs know every IAT slot RVA!
+    let mut iat_slot_rvas: BTreeMap<(TargetDll, &'static str), u32> = BTreeMap::new();
+    let mut dll_iat_allocs: Vec<(TargetDll, u32, usize)> = Vec::new();
     for (&dll, syms) in &dll_syms {
+        let table_bytes = ((syms.len() + 1) * 8) as u32;
+        let (iat_rva, iat_off) = rw_init_arena.reserve_bytes(&mut pe, table_bytes, 8)?;
+        for (idx, &sym) in syms.iter().enumerate() {
+            iat_slot_rvas.insert((dll, sym), iat_rva + (idx as u32) * 8);
+        }
+        dll_iat_allocs.push((dll, iat_rva, iat_off));
+    }
+
+    // 3. Reserve exact 70-byte EntryPoint trampoline slot in `rx_arena` (filled once `prot_rvas` & `emb_desc` are finalized).
+    const ENTRY_TRAMP_LEN: u32 = 70;
+    let (new_entry_rva, new_entry_off) = rx_arena.reserve_bytes(&mut pe, ENTRY_TRAMP_LEN, 16)?;
+
+    // 4. Emit all executable IAT trampolines & x64 stubs into `rx_arena` (verified dead `.text` caves, strictly RX!).
+    let mut tramp_rvas: BTreeMap<(TargetDll, &'static str), u32> = BTreeMap::new();
+    let mut stub_rvas: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut sync_after_helper_rva: Option<u32> = None;
+    let mut non_dsv_helper_rva: Option<u32> = None;
+    let mut r203_trifan_helper_rva: Option<u32> = None;
+    let mut r203_quadlist_helper_rva: Option<u32> = None;
+    let mut pc_big0_raw_srv_rva: Option<u32> = None;
+    let mut pc_big0_srv_rva: Option<u32> = None;
+    let mut pc_big0_uav_rva: Option<u32> = None;
+    let mut pc_bind_inline_rva: Option<u32> = None;
+    let mut pc_tag_cg_helper_rva: Option<u32> = None;
+    for &p in &active_patches {
+        match p.action {
+            PatchAction::PcBig0RawSrv { kind, resume_rva } => {
+                let helper_rva = match pc_big0_raw_srv_rva {
+                    Some(r) => r,
+                    None => {
+                        let big0_raw_iat =
+                            iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_big0_raw_srv")];
+                        let r = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                            r2_05_desc_helpers::emit_pc_create_big0_raw_srv(
+                                rva,
+                                big0_meta_rva,
+                                big0_raw_iat,
+                            )
+                        })?;
+                        pc_big0_raw_srv_rva = Some(r);
+                        r
+                    }
+                };
+                let is_4d9f34e = p.rva == 0x04d9f34e;
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    if kind == 5 {
+                        r2_05_desc_helpers::emit_big0_lazy_srv_call_stub(
+                            rva, helper_rva, resume_rva, is_4d9f34e,
+                        )
+                    } else {
+                        r2_05_desc_helpers::emit_cbv_inline_call_stub(
+                            rva, helper_rva, resume_rva, kind,
+                        )
+                    }
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcBig0Srv {
+                size_in_rax,
+                resume_rva,
+            } => {
+                let helper_rva = match pc_big0_srv_rva {
+                    Some(r) => r,
+                    None => {
+                        let big0_raw_iat =
+                            iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_big0_raw_srv")];
+                        let clr_iat =
+                            iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_clear_ctx_slot")];
+                        let r = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                            r2_05_desc_helpers::emit_pc_create_big0_srv(
+                                rva,
+                                big0_meta_rva,
+                                big0_raw_iat,
+                                clr_iat,
+                            )
+                        })?;
+                        pc_big0_srv_rva = Some(r);
+                        r
+                    }
+                };
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r2_05_desc_helpers::emit_big0_srv_call_stub(
+                        rva,
+                        helper_rva,
+                        resume_rva,
+                        size_in_rax,
+                    )
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcBig0Uav { is_gfx, resume_rva } => {
+                let helper_rva = match pc_big0_uav_rva {
+                    Some(r) => r,
+                    None => {
+                        let clr_iat =
+                            iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_clear_ctx_slot")];
+                        let r = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                            r2_05_desc_helpers::emit_pc_create_big0_uav(
+                                rva,
+                                big0_meta_rva,
+                                clr_iat,
+                            )
+                        })?;
+                        pc_big0_uav_rva = Some(r);
+                        r
+                    }
+                };
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r2_05_desc_helpers::emit_big0_uav_call_stub(rva, helper_rva, resume_rva, is_gfx)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcBindInline {
+                prefix,
+                suffix,
+                resume_rva,
+            } => {
+                let helper_rva = match pc_bind_inline_rva {
+                    Some(r) => r,
+                    None => {
+                        let r = rx_arena
+                            .alloc_code_fn(&mut pe, 16, r2_05_desc_helpers::emit_pc_bind_inline)?;
+                        pc_bind_inline_rva = Some(r);
+                        r
+                    }
+                };
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r2_05_desc_helpers::emit_pc_bind_inline_stub(
+                        rva, helper_rva, prefix, suffix, resume_rva,
+                    )
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcStartupNullCbv { resume_rva } => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r2_05_desc_helpers::emit_startup_null_cbv_stub(rva, resume_rva)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcStructToRaw { site, resume_rva } => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r2_05_desc_helpers::emit_persistent_struct_to_raw_stub(rva, resume_rva, site)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcTagCompactGeom { site, resume_rva } => {
+                let helper_rva = match pc_tag_cg_helper_rva {
+                    Some(r) => r,
+                    None => {
+                        let iat = iat_slot_rvas
+                            [&(TargetDll::Gta6Native, "gta6_native_compact_geom_tag_bufs")];
+                        let r = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                            oi_017_helpers::emit_pc_call_tag_compact_geom(rva, iat)
+                        })?;
+                        pc_tag_cg_helper_rva = Some(r);
+                        r
+                    }
+                };
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    oi_017_helpers::emit_tag_compact_geom_stub(rva, helper_rva, resume_rva, site)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcSetBvhRecordVb { site } => {
+                let sym = if site == 1 {
+                    "gta6_native_bvh_record_set_vb_buf"
+                } else {
+                    "gta6_native_bvh_record_set_vb_from_cg"
+                };
+                let iat = iat_slot_rvas[&(TargetDll::Gta6Native, sym)];
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    oi_017_helpers::emit_set_bvh_record_vb_stub(rva, iat, site)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcStaticBlasLruLookup => {
+                let iat = iat_slot_rvas
+                    [&(TargetDll::Gta6Native, "gta6_native_rtas_static_lru_lookup")];
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    oi_017_helpers::emit_static_blas_lru_lookup_stub(rva, iat)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcR210DsNorm => {
+                let stub_rva =
+                    rx_arena.alloc_code_fn(&mut pe, 16, r2_10_patches::emit_ds_norm_stub)?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcR210StreamFixup => {
+                let iat = iat_slot_rvas
+                    [&(TargetDll::Gta6Native, "gta6_native_depth_bounds_supported")];
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r2_10_patches::emit_stream_fixup_stub(rva, db_state_rva, iat)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcR210ZeroAlloc { bytes, resume_rva } => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r2_10_patches::emit_zero_alloc_stub(rva, bytes, resume_rva)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcR210DepthBoundsCall => {
+                let iat = iat_slot_rvas
+                    [&(TargetDll::Gta6Native, "gta6_native_depth_bounds_supported")];
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r2_10_patches::emit_depth_bounds_call_stub(rva, db_state_rva, iat)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcR210EmbeddedSh { .. } => {}
+            PatchAction::PcR203DrawTriFanIndexed => {
+                if r203_trifan_helper_rva.is_none() {
+                    let helper_rva = rx_arena.alloc_code_fn(
+                        &mut pe,
+                        16,
+                        r2_03_patches::emit_draw_trifan_indexed_helper,
+                    )?;
+                    r203_trifan_helper_rva = Some(helper_rva);
+                }
+            }
+            PatchAction::PcR203DrawQuadListIndexed => {
+                if r203_quadlist_helper_rva.is_none() {
+                    let helper_rva = rx_arena.alloc_code_fn(
+                        &mut pe,
+                        16,
+                        r2_03_patches::emit_draw_quadlist_indexed_helper,
+                    )?;
+                    r203_quadlist_helper_rva = Some(helper_rva);
+                }
+            }
+            PatchAction::PcF15Cloth(kind) => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    f15_cloth_patches::emit_f15_cloth_stub(rva, kind)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcF02WeatheringCbDecay => {
+                let stub_rva = rx_arena.alloc_code_fn(
+                    &mut pe,
+                    16,
+                    f02_weathering_patches::emit_f02_weathering_cb_decay,
+                )?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcF03WindNew(kind) => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    f03_windnew_patches::emit_f03_windnew_stub(rva, kind)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcR65ExeCleanup(kind) => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r65_exe_cleanup_patches::emit_r65_exe_cleanup_stub(rva, kind)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcR68P2Tail(kind) => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    r68_p2_tail_patches::emit_r68_p2_tail_stub(rva, kind, f01_trail_cache_rva)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcVeh2LyrPool(kind) => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    veh_2lyr_pool_patches::emit_veh_2lyr_pool_stub(rva, kind)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::CallSyncAfterHelper => {
+                if sync_after_helper_rva.is_none() {
+                    let helper_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                        let mut b = Vec::with_capacity(17);
+                        b.extend_from_slice(&[0x66, 0x83, 0xF9, 0x1C, 0x74, 0x05]);
+                        let next_jmp = rva + b.len() as u32 + 5;
+                        let rel = i32::try_from(0x04e3_a780i64 - i64::from(next_jmp))?;
+                        b.push(0xE9);
+                        b.extend_from_slice(&rel.to_le_bytes());
+                        b.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+                        Ok(b)
+                    })?;
+                    sync_after_helper_rva = Some(helper_rva);
+                }
+            }
+            PatchAction::CallNonDsvTargetHelper => {
+                if non_dsv_helper_rva.is_none() {
+                    let helper_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                        let mut b = Vec::with_capacity(96);
+                        b.extend_from_slice(&[
+                            0x48, 0x83, 0xec, 0x58,
+                            0x45, 0x0f, 0xb6, 0x51, 0x0d,
+                            0x4c, 0x8b, 0x9c, 0x24, 0x80, 0x00, 0x00, 0x00,
+                            0x48, 0x8d, 0x44, 0x24, 0x50,
+                            0xc6, 0x44, 0x24, 0x40, 0x00,
+                            0xc6, 0x44, 0x24, 0x28, 0x01,
+                            0x48, 0x89, 0x10,
+                            0x31, 0xd2,
+                            0x48, 0x89, 0x54, 0x24, 0x48,
+                            0x48, 0x89, 0x54, 0x24, 0x30,
+                            0x48, 0x89, 0xc2,
+                            0x41, 0x83, 0xe2, 0x10,
+                            0x4c, 0x89, 0x5c, 0x24, 0x20,
+                            0x41, 0xc1, 0xe2, 0x03,
+                            0x44, 0x0b, 0x94, 0x24, 0x88, 0x00, 0x00, 0x00,
+                            0x41, 0x83, 0xca, 0x08,
+                            0x44, 0x89, 0x54, 0x24, 0x38,
+                        ]);
+                        let next_call = rva + b.len() as u32 + 5;
+                        let rel = i32::try_from(0x00cc_2520i64 - i64::from(next_call))?;
+                        b.push(0xE8);
+                        b.extend_from_slice(&rel.to_le_bytes());
+                        b.extend_from_slice(&[0x48, 0x83, 0xc4, 0x58, 0xc3]);
+                        Ok(b)
+                    })?;
+                    non_dsv_helper_rva = Some(helper_rva);
+                }
+            }
+            PatchAction::JumpToExport { dll, symbol }
+            | PatchAction::CallExport { dll, symbol, .. }
+            | PatchAction::TailJumpExport { dll, symbol, .. }
+            | PatchAction::LeaRegExport { dll, symbol, .. } => {
+                if !tramp_rvas.contains_key(&(dll, symbol)) {
+                    let slot_rva = iat_slot_rvas[&(dll, symbol)];
+                    let tramp_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                        let disp = (slot_rva as i64 - (rva as i64 + 6)) as i32;
+                        let mut b = Vec::with_capacity(6);
+                        b.extend_from_slice(&[0xFF, 0x25]);
+                        b.extend_from_slice(&disp.to_le_bytes());
+                        Ok(b)
+                    })?;
+                    tramp_rvas.insert((dll, symbol), tramp_rva);
+                }
+            }
+            PatchAction::CallExportTrampPrefix {
+                dll,
+                symbol,
+                tramp_prefix,
+            } => {
+                let slot_rva = iat_slot_rvas[&(dll, symbol)];
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    let mut b = Vec::with_capacity(tramp_prefix.len() + 6);
+                    b.extend_from_slice(tramp_prefix);
+                    let jmp_rva = rva + b.len() as u32;
+                    let disp = (slot_rva as i64 - (jmp_rva as i64 + 6)) as i32;
+                    b.extend_from_slice(&[0xFF, 0x25]);
+                    b.extend_from_slice(&disp.to_le_bytes());
+                    Ok(b)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::FinishVertexCopy { load, failure } => {
+                let expected = p.expected;
+                let site_rva = p.rva;
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    let mut b = Vec::with_capacity(64);
+                    for (bytes, branch, dest) in [
+                        (load, &[0xe8][..], 0x00f83bd0u32),
+                        (&[0x84, 0xc0][..], &[0x0f, 0x84][..], failure),
+                        (expected, &[0xe9][..], site_rva + expected.len() as u32),
+                    ] {
+                        b.extend_from_slice(bytes);
+                        b.extend_from_slice(branch);
+                        let rel =
+                            i32::try_from(i64::from(dest) - i64::from(rva) - b.len() as i64 - 4)?;
+                        b.extend_from_slice(&rel.to_le_bytes());
+                    }
+                    Ok(b)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::EmitStub(code) => {
+                let stub_rva = rx_arena.alloc_bytes(&mut pe, code, 16)?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::EmitStubJmpBack { code, resume_rva } => {
+                let label = p.label;
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    let mut b = Vec::with_capacity(code.len() + 5);
+                    b.extend_from_slice(code);
+                    let jmp_rva = rva + b.len() as u32;
+                    let back_rel = (resume_rva as i64) - ((jmp_rva as i64) + 5);
+                    anyhow::ensure!(
+                        back_rel >= i32::MIN as i64 && back_rel <= i32::MAX as i64,
+                        "patch '{label}' resume rel32 out of range: {back_rel:#x}"
+                    );
+                    b.push(0xE9);
+                    b.extend_from_slice(&(back_rel as i32).to_le_bytes());
+                    Ok(b)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::CallExportJmpBack {
+                dll,
+                symbol,
+                prefix,
+                suffix,
+                resume_rva,
+            } => {
+                let slot_rva = iat_slot_rvas[&(dll, symbol)];
+                let label = p.label;
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    let mut b = Vec::with_capacity(prefix.len() + 6 + suffix.len() + 5);
+                    b.extend_from_slice(prefix);
+                    let call_rva = rva + b.len() as u32;
+                    let disp = (slot_rva as i64 - (call_rva as i64 + 6)) as i32;
+                    b.extend_from_slice(&[0xFF, 0x15]);
+                    b.extend_from_slice(&disp.to_le_bytes());
+                    b.extend_from_slice(suffix);
+                    let jmp_rva = rva + b.len() as u32;
+                    let back_rel = (resume_rva as i64) - ((jmp_rva as i64) + 5);
+                    anyhow::ensure!(
+                        back_rel >= i32::MIN as i64 && back_rel <= i32::MAX as i64,
+                        "patch '{label}' resume rel32 out of range: {back_rel:#x}"
+                    );
+                    b.push(0xE9);
+                    b.extend_from_slice(&(back_rel as i32).to_le_bytes());
+                    Ok(b)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcGetDeviceRouter => {
+                const PREFIX_MATCH_LEAF: &[u8] = &[
+                    0x0f, 0xb6, 0x02, 0x84, 0xc0, 0x74, 0x55, 0x0f, 0xb6, 0x02, 0x84, 0xc0, 0x74,
+                    0x4b, 0x44, 0x0f, 0xb6, 0x01, 0x3c, 0x5c, 0x75, 0x02, 0xb0, 0x2f, 0x41, 0x80,
+                    0xf8, 0x5c, 0x75, 0x03, 0x41, 0xb0, 0x2f, 0x45, 0x84, 0xc0, 0x75, 0x0c, 0x3c,
+                    0x2f, 0x75, 0x32, 0x80, 0x7a, 0x01, 0x00, 0x74, 0x29, 0xeb, 0x2a, 0x44, 0x8d,
+                    0x48, 0xbf, 0x41, 0x80, 0xf9, 0x19, 0x77, 0x02, 0x0c, 0x20, 0x45, 0x8d, 0x48,
+                    0xbf, 0x41, 0x80, 0xf9, 0x19, 0x77, 0x04, 0x41, 0x80, 0xc8, 0x20, 0x44, 0x38,
+                    0xc0, 0x75, 0x0b, 0x48, 0xff, 0xc1, 0x48, 0xff, 0xc2, 0xeb, 0xae, 0xb0, 0x01,
+                    0xc3, 0x31, 0xc0, 0xc3,
+                ];
+                let helper_rva = rx_arena.alloc_bytes(&mut pe, PREFIX_MATCH_LEAF, 16)?;
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    let mut b = Vec::with_capacity(96);
+                    b.extend_from_slice(&[0x48, 0x89, 0xC7]);
+                    for (prefix_rva, match_target_rva) in [
+                        (0x0745_30b0u32, 0x0096_866au32),
+                        (0x06cb_4ba0u32, 0x0096_864du32),
+                        (0x078d_5690u32, 0x0096_864du32),
+                    ] {
+                        b.extend_from_slice(&[0x48, 0x89, 0xF1]);
+                        let next_lea = rva + b.len() as u32 + 7;
+                        let disp_p = i32::try_from(i64::from(prefix_rva) - i64::from(next_lea))?;
+                        b.extend_from_slice(&[0x48, 0x8D, 0x15]);
+                        b.extend_from_slice(&disp_p.to_le_bytes());
+                        let next_call = rva + b.len() as u32 + 5;
+                        let disp_c = i32::try_from(i64::from(helper_rva) - i64::from(next_call))?;
+                        b.push(0xE8);
+                        b.extend_from_slice(&disp_c.to_le_bytes());
+                        b.extend_from_slice(&[0x84, 0xC0, 0x0F, 0x85]);
+                        let next_jnz = rva + b.len() as u32 + 4;
+                        let disp_j =
+                            i32::try_from(i64::from(match_target_rva) - i64::from(next_jnz))?;
+                        b.extend_from_slice(&disp_j.to_le_bytes());
+                    }
+                    let next_jmp = rva + b.len() as u32 + 5;
+                    let disp_m = i32::try_from(0x0096_8633i64 - i64::from(next_jmp))?;
+                    b.push(0xE9);
+                    b.extend_from_slice(&disp_m.to_le_bytes());
+                    Ok(b)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            _ => {}
+        }
+    }
+
+    // 5. Emit Agility SDK exports into `.retplne` (`0x0af3c000`, 512B RO) + in-place `.reloc` DIR64.
+    let retplne_rva = sections[retplne_idx].vaddr;
+    let retplne_off = sections[retplne_idx].raw_ptr as usize;
+    let retplne_raw_size = sections[retplne_idx].raw_size;
+    let mut agility_buf: Vec<u8> = Vec::with_capacity(256);
+    let agility_exp = agility_exports::emit_agility_sdk_exports(
+        &mut pe,
+        opt_off,
+        sec_tbl_off,
+        &sections,
+        retplne_rva,
+        &mut agility_buf,
+    )?;
+    anyhow::ensure!(
+        agility_exp.reloc_in_place,
+        "Agility SDK DIR64 relocation did not fit in .reloc slack"
+    );
+    anyhow::ensure!(
+        agility_buf.len() <= retplne_raw_size as usize,
+        "Agility SDK exports ({}B) exceeded .retplne ({retplne_raw_size}B)",
+        agility_buf.len()
+    );
+    pe[retplne_off..retplne_off + agility_buf.len()].copy_from_slice(&agility_buf);
+    println!(
+        "  Agility SDK exports: D3D12SDKVersion={} (@ {:#x}), D3D12SDKPath='.\\d3d12\\' (ptr @ {:#x} -> str @ {:#x}), export_dir={:#x} ({}B, {} funcs / {} names), reloc=in-place ({:#x}, {}B)",
+        agility_exports::D3D12_AGILITY_SDK_VERSION,
+        agility_exp.sdk_ver_rva,
+        agility_exp.sdk_path_ptr_rva,
+        agility_exp.sdk_path_str_rva,
+        agility_exp.export_dir_rva,
+        agility_exp.export_dir_size,
+        agility_exp.num_functions,
+        agility_exp.num_names,
+        agility_exp.reloc_dir_rva,
+        agility_exp.reloc_dir_size,
+    );
+
+    // 6. Build `ro_arena` from dead Xbox Sh#2, `.voltbl`, `.xbld` #1 raw, dropped `.rdata` caves,
+    //    unused tails of `.retplne` / `.xbld` #2, and unused tails of `rx_arena` (~44+ KiB total!).
+    let mut ro_caves: Vec<in_image_arena::Cave> = Vec::new();
+    let dead_sh1_off = rva_to_off(&sections, in_image_arena::DEAD_XBOX_SH1_RVA)
+        .context("dead Xbox Sh#2 RVA unmapped")?;
+    pe[dead_sh1_off..dead_sh1_off + in_image_arena::DEAD_XBOX_SH1_LEN as usize].fill(0);
+    ro_caves.push(in_image_arena::Cave::disk(
+        "dead_sh2",
+        in_image_arena::DEAD_XBOX_SH1_RVA,
+        dead_sh1_off,
+        in_image_arena::DEAD_XBOX_SH1_LEN,
+    ));
+    ro_caves.push(in_image_arena::Cave::disk(
+        "voltbl",
+        sections[voltbl_idx].vaddr,
+        sections[voltbl_idx].raw_ptr as usize,
+        sections[voltbl_idx].raw_size,
+    ));
+    ro_caves.push(in_image_arena::Cave::disk(
+        "xbld1_raw",
+        sections[xbld1_idx].vaddr,
+        sections[xbld1_idx].raw_ptr as usize,
+        sections[xbld1_idx].raw_size,
+    ));
+    let retplne_tail_start = align_up(agility_buf.len() as u32, 16);
+    if retplne_raw_size.saturating_sub(retplne_tail_start) >= 32 {
+        ro_caves.push(in_image_arena::Cave::disk(
+            "retplne_tail",
+            retplne_rva + retplne_tail_start,
+            retplne_off + retplne_tail_start as usize,
+            retplne_raw_size - retplne_tail_start,
+        ));
+    }
+    ro_caves.extend(rw_init_arena.drain_remaining_tails(&mut pe, 16, 32));
+    ro_caves.extend(rdata_drop_caves);
+    ro_caves.extend(rx_arena.drain_remaining_tails(&mut pe, 16, 32));
+    let mut ro_arena = in_image_arena::CavePool::new("ro_in_image", ro_caves, 0x00);
+
+    // 7. Allocate DLL names, Hint/Name strings, and ILTs in `ro_arena`, populating both ILT and IAT.
+    let gta6_native_name_rva = ro_arena.alloc_bytes(&mut pe, TargetDll::Gta6Native.filename(), 4)?;
+    let gta6_platform_name_rva =
+        ro_arena.alloc_bytes(&mut pe, TargetDll::Gta6Platform.filename(), 4)?;
+    let user32_name_rva = ro_arena.alloc_bytes(&mut pe, b"USER32.dll\0", 4)?;
+
+    let mut extra_descriptors: Vec<[u8; 20]> = Vec::new();
+    for (dll, iat_rva, iat_off) in &dll_iat_allocs {
+        let syms = &dll_syms[dll];
         let mut ibn_rvas = Vec::with_capacity(syms.len());
         for &sym in syms {
             let mut ibn = Vec::with_capacity(2 + sym.len() + 1);
             ibn.extend_from_slice(&[0u8, 0u8]);
             ibn.extend_from_slice(sym.as_bytes());
             ibn.push(0);
-            ibn_rvas.push(push_bytes(&mut sec_buf, &ibn, 2));
+            ibn_rvas.push(ro_arena.alloc_bytes(&mut pe, &ibn, 2)?);
         }
 
-        let table_bytes = (syms.len() + 1) * 8;
-        let ilt_rva = push_bytes(&mut sec_buf, &vec![0u8; table_bytes], 8);
-        let iat_rva = push_bytes(&mut sec_buf, &vec![0u8; table_bytes], 8);
-        let ilt_off = (ilt_rva - new_sec_rva) as usize;
-        let iat_off = (iat_rva - new_sec_rva) as usize;
-
-        for (idx, (&sym, &ibn_rva)) in syms.iter().zip(&ibn_rvas).enumerate() {
-            write_u64(&mut sec_buf, ilt_off + idx * 8, ibn_rva as u64);
-            write_u64(&mut sec_buf, iat_off + idx * 8, ibn_rva as u64);
-            iat_slot_rvas.insert((dll, sym), iat_rva + (idx as u32) * 8);
+        let mut ilt_bytes = vec![0u8; (syms.len() + 1) * 8];
+        for (idx, &ibn_rva) in ibn_rvas.iter().enumerate() {
+            write_u64(&mut ilt_bytes, idx * 8, ibn_rva as u64);
+            write_u64(&mut pe, iat_off + idx * 8, ibn_rva as u64);
         }
+        write_u64(&mut pe, iat_off + syms.len() * 8, 0);
+        let ilt_rva = ro_arena.alloc_bytes(&mut pe, &ilt_bytes, 8)?;
 
         let name_rva = match dll {
             TargetDll::Gta6Native => gta6_native_name_rva,
@@ -9571,20 +10443,17 @@ fn main() -> Result<()> {
         extra_descriptors.push(desc);
     }
 
-    // 4. Rewrite existing import descriptors (dropping eliminated Xbox DLLs)
+    // 8. Rewrite existing import descriptors IN-PLACE at `orig_imp_rva` using pre-read pristine DLL names
+    //    (dropping 14 Xbox DLLs frees 280B; must NOT re-read dropped DLL names after `ro_arena` reuses `.rdata`).
     let mut relinked_native = 0usize;
     let mut relinked_platform = 0usize;
     let mut relinked_user32 = 0usize;
-    let mut dropped_dlls = 0usize;
-    let mut kept_descs: Vec<[u8; 20]> = Vec::with_capacity(orig_descs.len() + extra_descriptors.len() + 1);
-    for mut d in orig_descs {
-        let name_rva = u32::from_le_bytes(d[12..16].try_into()?);
-        let name_off = rva_to_off(&sections, name_rva).context("import DLL name unmapped")?;
-        let dll_name = read_cstr(&pe, name_off);
+    let mut kept_descs: Vec<[u8; 20]> =
+        Vec::with_capacity(orig_descs.len() + extra_descriptors.len() + 1);
+    for (mut d, dll_name) in orig_descs.into_iter().zip(orig_desc_names.into_iter()) {
         let lower = dll_name.to_ascii_lowercase();
 
         if XBOX_DLLS_DROPPED.iter().any(|&x| x == lower) {
-            dropped_dlls += 1;
             println!("  Dropped eliminated Xbox import DLL: {dll_name}");
             continue;
         }
@@ -9600,612 +10469,265 @@ fn main() -> Result<()> {
         }
         kept_descs.push(d);
     }
-    let _ = dropped_dlls;
-
     for desc in extra_descriptors {
         kept_descs.push(desc);
     }
     kept_descs.push([0u8; 20]);
 
-    let new_imp_rva = push_bytes(&mut sec_buf, &[], 8);
+    let new_imp_rva = orig_imp_rva;
     let new_imp_size = (kept_descs.len() * 20) as u32;
-    for d in &kept_descs {
-        sec_buf.extend_from_slice(d);
+    anyhow::ensure!(
+        new_imp_size <= orig_imp_size,
+        "rewritten import directory ({new_imp_size}B) exceeds in-place slot ({orig_imp_size}B)"
+    );
+    pe[orig_imp_file_off..orig_imp_file_off + orig_imp_size as usize].fill(0);
+    for (idx, d) in kept_descs.iter().enumerate() {
+        let o = orig_imp_file_off + idx * 20;
+        pe[o..o + 20].copy_from_slice(d);
     }
 
-    // 5. Build Early EntryPoint trampoline in `.gta6pc`:
-    //    sub rsp, 0x28
-    //    lea rcx, [rip + disp_big0_meta]                 ; &g_pc_big0_meta (64B RW in .gta6pc)
-    //    call qword ptr [rip + disp_native_early_init]   ; gta6_native.dll!gta6_native_early_init(rcx)
-    //    lea rcx, [rip + disp_temp_path_w]               ; &g_TempPathW (256 wchars in .gta6pc)
-    //    call qword ptr [rip + disp_platform_early_init] ; gta6_platform.dll!gta6_pc_early_init(rcx)
-    //    add rsp, 0x28
-    //    jmp orig_entry_rva
-    while sec_buf.len() % 16 != 0 {
-        sec_buf.push(0xCC);
-    }
-    let new_entry_rva = new_sec_rva + sec_buf.len() as u32;
-    sec_buf.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
-
+    // Post-write import table integrity self-check (catches any cave overlap before emitting EXE).
     {
-        let next_rva = new_sec_rva + sec_buf.len() as u32 + 7;
-        let disp = (big0_meta_rva as i64 - next_rva as i64) as i32;
-        sec_buf.extend_from_slice(&[0x48, 0x8D, 0x0D]); // lea rcx, [rip + disp32]
-        sec_buf.extend_from_slice(&disp.to_le_bytes());
-    }
-    {
-        let slot_rva = iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_early_init")];
-        let next_rva = new_sec_rva + sec_buf.len() as u32 + 6;
-        let disp = (slot_rva as i64 - next_rva as i64) as i32;
-        sec_buf.extend_from_slice(&[0xFF, 0x15]); // call qword ptr [rip + disp32]
-        sec_buf.extend_from_slice(&disp.to_le_bytes());
-    }
-    {
-        let next_rva = new_sec_rva + sec_buf.len() as u32 + 7;
-        let disp = (temp_path_w_rva as i64 - next_rva as i64) as i32;
-        sec_buf.extend_from_slice(&[0x48, 0x8D, 0x0D]); // lea rcx, [rip + disp32]
-        sec_buf.extend_from_slice(&disp.to_le_bytes());
-    }
-    {
-        let slot_rva = iat_slot_rvas[&(TargetDll::Gta6Platform, "gta6_pc_early_init")];
-        let next_rva = new_sec_rva + sec_buf.len() as u32 + 6;
-        let disp = (slot_rva as i64 - next_rva as i64) as i32;
-        sec_buf.extend_from_slice(&[0xFF, 0x15]); // call qword ptr [rip + disp32]
-        sec_buf.extend_from_slice(&disp.to_le_bytes());
+        let mut saw_native = false;
+        let mut saw_platform = false;
+        for idx in 0..(kept_descs.len() - 1) {
+            let o = orig_imp_file_off + idx * 20;
+            let name_rva = read_u32(&pe, o + 12);
+            let name_off = rva_to_off(&sections, name_rva)
+                .with_context(|| format!("final import[{idx}] name RVA {name_rva:#x} unmapped"))?;
+            let nm = read_cstr(&pe, name_off);
+            let low = nm.to_ascii_lowercase();
+            anyhow::ensure!(
+                low.ends_with(".dll"),
+                "final import[{idx}] corrupted DLL name '{nm}' (rva={name_rva:#x})"
+            );
+            anyhow::ensure!(
+                !XBOX_DLLS_DROPPED.iter().any(|&x| x == low),
+                "final import[{idx}] retained dropped Xbox DLL '{nm}'"
+            );
+            if low == "doomsday_native.dll" {
+                saw_native = true;
+            } else if low == "doomsday_platform.dll" {
+                saw_platform = true;
+            }
+        }
+        anyhow::ensure!(
+            saw_native && saw_platform,
+            "final import directory missing doomsday_native.dll ({saw_native}) or doomsday_platform.dll ({saw_platform})"
+        );
     }
 
-    sec_buf.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
-    let jmp_next_rva = new_sec_rva + sec_buf.len() as u32 + 5;
-    let disp_orig = (orig_entry_rva as i64 - jmp_next_rva as i64) as i32;
-    sec_buf.push(0xE9); // jmp rel32
-    sec_buf.extend_from_slice(&disp_orig.to_le_bytes());
+    // 9. Compress & store cooked PC embedded Sh#1 & Sh#2 chunked in `ro_arena` + emit `EmbShPackDesc`.
+    let emb_dir = std::env::var_os("GTA6_EMB_SH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("build/r41"));
+    let emb_sh0 = std::fs::read(emb_dir.join("embedded_sh0_w64.bin"))
+        .with_context(|| format!("reading {}/embedded_sh0_w64.bin", emb_dir.display()))?;
+    let emb_sh1 = std::fs::read(emb_dir.join("embedded_sh1_w64.bin"))
+        .with_context(|| format!("reading {}/embedded_sh1_w64.bin", emb_dir.display()))?;
+    let emb_sh0_len = emb_sh0.len() as u32;
+    let emb_sh1_len = emb_sh1.len() as u32;
+    let emb_sh0_packed = in_image_arena::lz77_compress(&emb_sh0);
+    let emb_sh1_packed = in_image_arena::lz77_compress(&emb_sh1);
+    anyhow::ensure!(
+        in_image_arena::lz77_decompress(&emb_sh0_packed, emb_sh0.len()).as_deref()
+            == Some(emb_sh0.as_slice()),
+        "LZ77 self-check failed for embedded Sh#1"
+    );
+    anyhow::ensure!(
+        in_image_arena::lz77_decompress(&emb_sh1_packed, emb_sh1.len()).as_deref()
+            == Some(emb_sh1.as_slice()),
+        "LZ77 self-check failed for embedded Sh#2"
+    );
+    let sh0_chunks = ro_arena.alloc_chunked(&mut pe, &emb_sh0_packed, 4)?;
+    let sh1_chunks = ro_arena.alloc_chunked(&mut pe, &emb_sh1_packed, 4)?;
+    let encode_chunks = |chunks: &[(u32, u32)]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(chunks.len() * 8);
+        for &(rva, len) in chunks {
+            b.extend_from_slice(&rva.to_le_bytes());
+            b.extend_from_slice(&len.to_le_bytes());
+        }
+        b
+    };
+    let sh0_chunks_rva = ro_arena.alloc_bytes(&mut pe, &encode_chunks(&sh0_chunks), 4)?;
+    let sh1_chunks_rva = ro_arena.alloc_bytes(&mut pe, &encode_chunks(&sh1_chunks), 4)?;
+    let mut desc_bytes = Vec::with_capacity(36);
+    for w in [
+        in_image_arena::EMB_SH_PACK_MAGIC,
+        emb_sh0_len,
+        sh0_chunks.len() as u32,
+        sh0_chunks_rva,
+        emb_sh0_ptr_rva,
+        emb_sh1_len,
+        sh1_chunks.len() as u32,
+        sh1_chunks_rva,
+        emb_sh1_ptr_rva,
+    ] {
+        desc_bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let emb_desc_rva = ro_arena.alloc_bytes(&mut pe, &desc_bytes, 4)?;
+    println!(
+        "  Embedded cooked PC Sh#1 ({emb_sh0_len}B -> {}B LZ77 in {} chunks, ptr @ {emb_sh0_ptr_rva:#x}) & Sh#2 ({emb_sh1_len}B -> {}B LZ77 in {} chunks, ptr @ {emb_sh1_ptr_rva:#x}), desc @ {emb_desc_rva:#x}",
+        emb_sh0_packed.len(),
+        sh0_chunks.len(),
+        emb_sh1_packed.len(),
+        sh1_chunks.len()
+    );
 
-    // 5b. Emit indirect IAT tail-jump trampolines for every JumpToExport / CallExport entry in FN_PATCH_TABLE
-    let mut tramp_rvas: BTreeMap<(TargetDll, &'static str), u32> = BTreeMap::new();
-    let mut stub_rvas: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut sync_after_helper_rva: Option<u32> = None;
-    let mut non_dsv_helper_rva: Option<u32> = None;
-    let mut r203_trifan_helper_rva: Option<u32> = None;
-    let mut r203_quadlist_helper_rva: Option<u32> = None;
-    let mut pc_big0_raw_srv_rva: Option<u32> = None;
-    let mut pc_big0_srv_rva: Option<u32> = None;
-    let mut pc_big0_uav_rva: Option<u32> = None;
-    let mut pc_bind_inline_rva: Option<u32> = None;
-    let mut pc_tag_cg_helper_rva: Option<u32> = None;
-    for p in all_patches(cpu_profile, cli.test_harness, cli.pc_ttpf_v2) {
-        match p.action {
-            PatchAction::PcBig0RawSrv { kind, resume_rva } => {
-                let helper_rva = match pc_big0_raw_srv_rva {
-                    Some(r) => r,
-                    None => {
-                        while sec_buf.len() % 16 != 0 {
-                            sec_buf.push(0xCC);
-                        }
-                        let r = new_sec_rva + sec_buf.len() as u32;
-                        let big0_raw_iat = iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_big0_raw_srv")];
-                        let code = r2_05_desc_helpers::emit_pc_create_big0_raw_srv(r, big0_meta_rva, big0_raw_iat)?;
-                        sec_buf.extend_from_slice(&code);
-                        pc_big0_raw_srv_rva = Some(r);
-                        r
-                    }
-                };
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = if kind == 5 {
-                    r2_05_desc_helpers::emit_big0_lazy_srv_call_stub(stub_rva, helper_rva, resume_rva, p.rva == 0x04d9f34e)?
-                } else {
-                    r2_05_desc_helpers::emit_cbv_inline_call_stub(stub_rva, helper_rva, resume_rva, kind)?
-                };
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcBig0Srv { size_in_rax, resume_rva } => {
-                let helper_rva = match pc_big0_srv_rva {
-                    Some(r) => r,
-                    None => {
-                        while sec_buf.len() % 16 != 0 {
-                            sec_buf.push(0xCC);
-                        }
-                        let r = new_sec_rva + sec_buf.len() as u32;
-                        let big0_raw_iat = iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_big0_raw_srv")];
-                        let clr_iat = iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_clear_ctx_slot")];
-                        let code = r2_05_desc_helpers::emit_pc_create_big0_srv(r, big0_meta_rva, big0_raw_iat, clr_iat)?;
-                        sec_buf.extend_from_slice(&code);
-                        pc_big0_srv_rva = Some(r);
-                        r
-                    }
-                };
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = r2_05_desc_helpers::emit_big0_srv_call_stub(stub_rva, helper_rva, resume_rva, size_in_rax)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcBig0Uav { is_gfx, resume_rva } => {
-                let helper_rva = match pc_big0_uav_rva {
-                    Some(r) => r,
-                    None => {
-                        while sec_buf.len() % 16 != 0 {
-                            sec_buf.push(0xCC);
-                        }
-                        let r = new_sec_rva + sec_buf.len() as u32;
-                        let clr_iat = iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_clear_ctx_slot")];
-                        let code = r2_05_desc_helpers::emit_pc_create_big0_uav(r, big0_meta_rva, clr_iat)?;
-                        sec_buf.extend_from_slice(&code);
-                        pc_big0_uav_rva = Some(r);
-                        r
-                    }
-                };
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = r2_05_desc_helpers::emit_big0_uav_call_stub(stub_rva, helper_rva, resume_rva, is_gfx)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcBindInline { prefix, suffix, resume_rva } => {
-                let helper_rva = match pc_bind_inline_rva {
-                    Some(r) => r,
-                    None => {
-                        while sec_buf.len() % 16 != 0 {
-                            sec_buf.push(0xCC);
-                        }
-                        let r = new_sec_rva + sec_buf.len() as u32;
-                        let code = r2_05_desc_helpers::emit_pc_bind_inline(r)?;
-                        sec_buf.extend_from_slice(&code);
-                        pc_bind_inline_rva = Some(r);
-                        r
-                    }
-                };
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = r2_05_desc_helpers::emit_pc_bind_inline_stub(
-                    stub_rva,
-                    helper_rva,
-                    prefix,
-                    suffix,
-                    resume_rva,
-                )?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcStartupNullCbv { resume_rva } => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = r2_05_desc_helpers::emit_startup_null_cbv_stub(stub_rva, resume_rva)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcStructToRaw { site, resume_rva } => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = r2_05_desc_helpers::emit_persistent_struct_to_raw_stub(stub_rva, resume_rva, site)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcTagCompactGeom { site, resume_rva } => {
-                let helper_rva = match pc_tag_cg_helper_rva {
-                    Some(r) => r,
-                    None => {
-                        while sec_buf.len() % 16 != 0 {
-                            sec_buf.push(0xCC);
-                        }
-                        let r = new_sec_rva + sec_buf.len() as u32;
-                        let iat = iat_slot_rvas
-                            [&(TargetDll::Gta6Native, "gta6_native_compact_geom_tag_bufs")];
-                        let code = oi_017_helpers::emit_pc_call_tag_compact_geom(r, iat)?;
-                        sec_buf.extend_from_slice(&code);
-                        pc_tag_cg_helper_rva = Some(r);
-                        r
-                    }
-                };
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = oi_017_helpers::emit_tag_compact_geom_stub(
-                    stub_rva,
-                    helper_rva,
-                    resume_rva,
-                    site,
-                )?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcSetBvhRecordVb { site } => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let sym = if site == 1 {
-                    "gta6_native_bvh_record_set_vb_buf"
-                } else {
-                    "gta6_native_bvh_record_set_vb_from_cg"
-                };
-                let iat = iat_slot_rvas[&(TargetDll::Gta6Native, sym)];
-                let code = oi_017_helpers::emit_set_bvh_record_vb_stub(stub_rva, iat, site)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcStaticBlasLruLookup => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let iat = iat_slot_rvas
-                    [&(TargetDll::Gta6Native, "gta6_native_rtas_static_lru_lookup")];
-                let code = oi_017_helpers::emit_static_blas_lru_lookup_stub(stub_rva, iat)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcR210DsNorm => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = r2_10_patches::emit_ds_norm_stub(stub_rva)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcR210StreamFixup => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let iat = iat_slot_rvas
-                    [&(TargetDll::Gta6Native, "gta6_native_depth_bounds_supported")];
-                let code = r2_10_patches::emit_stream_fixup_stub(stub_rva, db_state_rva, iat)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcR210ZeroAlloc { bytes, resume_rva } => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = r2_10_patches::emit_zero_alloc_stub(stub_rva, bytes, resume_rva)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcR210DepthBoundsCall => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let iat = iat_slot_rvas
-                    [&(TargetDll::Gta6Native, "gta6_native_depth_bounds_supported")];
-                let code = r2_10_patches::emit_depth_bounds_call_stub(stub_rva, db_state_rva, iat)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcR210EmbeddedSh { .. } => {}
-            PatchAction::PcR203DrawTriFanIndexed => {
-                if r203_trifan_helper_rva.is_none() {
-                    while sec_buf.len() % 16 != 0 {
-                        sec_buf.push(0xCC);
-                    }
-                    let helper_rva = new_sec_rva + sec_buf.len() as u32;
-                    let code = r2_03_patches::emit_draw_trifan_indexed_helper(helper_rva)?;
-                    sec_buf.extend_from_slice(&code);
-                    r203_trifan_helper_rva = Some(helper_rva);
-                }
-            }
-            PatchAction::PcR203DrawQuadListIndexed => {
-                if r203_quadlist_helper_rva.is_none() {
-                    while sec_buf.len() % 16 != 0 {
-                        sec_buf.push(0xCC);
-                    }
-                    let helper_rva = new_sec_rva + sec_buf.len() as u32;
-                    let code = r2_03_patches::emit_draw_quadlist_indexed_helper(helper_rva)?;
-                    sec_buf.extend_from_slice(&code);
-                    r203_quadlist_helper_rva = Some(helper_rva);
-                }
-            }
-            PatchAction::PcF15Cloth(kind) => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = f15_cloth_patches::emit_f15_cloth_stub(stub_rva, kind)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcF02WeatheringCbDecay => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = f02_weathering_patches::emit_f02_weathering_cb_decay(stub_rva)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcF03WindNew(kind) => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = f03_windnew_patches::emit_f03_windnew_stub(stub_rva, kind)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcR65ExeCleanup(kind) => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = r65_exe_cleanup_patches::emit_r65_exe_cleanup_stub(stub_rva, kind)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcR68P2Tail(kind) => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = r68_p2_tail_patches::emit_r68_p2_tail_stub(stub_rva, kind)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcVeh2LyrPool(kind) => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                let code = veh_2lyr_pool_patches::emit_veh_2lyr_pool_stub(stub_rva, kind)?;
-                sec_buf.extend_from_slice(&code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::CallSyncAfterHelper => {
-                if sync_after_helper_rva.is_none() {
-                    while sec_buf.len() % 16 != 0 {
-                        sec_buf.push(0xCC);
-                    }
-                    let helper_rva = new_sec_rva + sec_buf.len() as u32;
-                    // cmp cx, 0x1c; je +5; jmp 0x04e3a780; mov eax, 1; ret
-                    sec_buf.extend_from_slice(&[0x66, 0x83, 0xF9, 0x1C, 0x74, 0x05]);
-                    let next_jmp = new_sec_rva + sec_buf.len() as u32 + 5;
-                    let rel = i32::try_from(0x04e3_a780i64 - i64::from(next_jmp))?;
-                    sec_buf.push(0xE9);
-                    sec_buf.extend_from_slice(&rel.to_le_bytes());
-                    sec_buf.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
-                    sync_after_helper_rva = Some(helper_rva);
-                }
-            }
-            PatchAction::CallNonDsvTargetHelper => {
-                if non_dsv_helper_rva.is_none() {
-                    while sec_buf.len() % 16 != 0 {
-                        sec_buf.push(0xCC);
-                    }
-                    let helper_rva = new_sec_rva + sec_buf.len() as u32;
-                    // Exact copy of `0x01d962a0` (`CreateDepthTarget`) except `or r10d, 0x08`
-                    // instead of `0x48` (clears `0x40` DSV so `0x00cc2520` builds native non-DSV
-                    // `RTV | SRV | UAV` with zero companions).
-                    sec_buf.extend_from_slice(&[
-                        0x48, 0x83, 0xec, 0x58, // sub rsp, 0x58
-                        0x45, 0x0f, 0xb6, 0x51, 0x0d, // movzx r10d, byte ptr [r9 + 0xd]
-                        0x4c, 0x8b, 0x9c, 0x24, 0x80, 0x00, 0x00, 0x00, // mov r11, [rsp + 0x80]
-                        0x48, 0x8d, 0x44, 0x24, 0x50, // lea rax, [rsp + 0x50]
-                        0xc6, 0x44, 0x24, 0x40, 0x00, // mov byte ptr [rsp + 0x40], 0
-                        0xc6, 0x44, 0x24, 0x28, 0x01, // mov byte ptr [rsp + 0x28], 1
-                        0x48, 0x89, 0x10, // mov [rax], rdx
-                        0x31, 0xd2, // xor edx, edx
-                        0x48, 0x89, 0x54, 0x24, 0x48, // mov [rsp + 0x48], rdx
-                        0x48, 0x89, 0x54, 0x24, 0x30, // mov [rsp + 0x30], rdx
-                        0x48, 0x89, 0xc2, // mov rdx, rax
-                        0x41, 0x83, 0xe2, 0x10, // and r10d, 0x10
-                        0x4c, 0x89, 0x5c, 0x24, 0x20, // mov [rsp + 0x20], r11
-                        0x41, 0xc1, 0xe2, 0x03, // shl r10d, 3
-                        0x44, 0x0b, 0x94, 0x24, 0x88, 0x00, 0x00, 0x00, // or r10d, [rsp + 0x88]
-                        0x41, 0x83, 0xca, 0x08, // or r10d, 0x08 (SRV only; NO 0x40 DSV!)
-                        0x44, 0x89, 0x54, 0x24, 0x38, // mov [rsp + 0x38], r10d
-                    ]);
-                    let next_call = new_sec_rva + sec_buf.len() as u32 + 5;
-                    let rel = i32::try_from(0x00cc_2520i64 - i64::from(next_call))?;
-                    sec_buf.push(0xE8); // call 0x00cc2520
-                    sec_buf.extend_from_slice(&rel.to_le_bytes());
-                    sec_buf.extend_from_slice(&[0x48, 0x83, 0xc4, 0x58, 0xc3]); // add rsp, 0x58; ret
-                    non_dsv_helper_rva = Some(helper_rva);
-                }
-            }
-            PatchAction::JumpToExport { dll, symbol }
-            | PatchAction::CallExport { dll, symbol, .. }
-            | PatchAction::TailJumpExport { dll, symbol, .. }
-            | PatchAction::LeaRegExport { dll, symbol, .. } => {
-                tramp_rvas.entry((dll, symbol)).or_insert_with(|| {
-                    while sec_buf.len() % 16 != 0 {
-                        sec_buf.push(0xCC);
-                    }
-                    let tramp_rva = new_sec_rva + sec_buf.len() as u32;
-                    let slot_rva = iat_slot_rvas[&(dll, symbol)];
-                    let disp = (slot_rva as i64 - (tramp_rva as i64 + 6)) as i32;
-                    sec_buf.extend_from_slice(&[0xFF, 0x25]); // jmp qword ptr [rip + disp32]
-                    sec_buf.extend_from_slice(&disp.to_le_bytes());
-                    tramp_rva
-                });
-            }
-            PatchAction::CallExportTrampPrefix {
-                dll,
-                symbol,
-                tramp_prefix,
-            } => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                sec_buf.extend_from_slice(tramp_prefix);
-                let jmp_rva = new_sec_rva + sec_buf.len() as u32;
-                let slot_rva = iat_slot_rvas[&(dll, symbol)];
-                let disp = (slot_rva as i64 - (jmp_rva as i64 + 6)) as i32;
-                sec_buf.extend_from_slice(&[0xFF, 0x25]); // jmp qword ptr [rip + disp32]
-                sec_buf.extend_from_slice(&disp.to_le_bytes());
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::FinishVertexCopy { load, failure } => {
-                while sec_buf.len() % 16 != 0 { sec_buf.push(0xcc); }
-                stub_rvas.insert(p.rva, new_sec_rva + sec_buf.len() as u32);
-                // Both original functions still have their aligned frame and shadow space.
-                for (bytes, branch, dest) in [
-                    (load, &[0xe8][..], 0x00f83bd0), // call create_buffer
-                    (&[0x84,0xc0][..], &[0x0f,0x84][..], failure), // test al,al; jz cleanup
-                    (p.expected, &[0xe9][..], p.rva + p.expected.len() as u32),
-                ] {
-                    sec_buf.extend_from_slice(bytes);
-                    sec_buf.extend_from_slice(branch);
-                    let rel = i32::try_from(i64::from(dest) - i64::from(new_sec_rva) - sec_buf.len() as i64 - 4)?;
-                    sec_buf.extend_from_slice(&rel.to_le_bytes());
-                }
-            }
-            PatchAction::EmitStub(code) => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                sec_buf.extend_from_slice(code);
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::EmitStubJmpBack { code, resume_rva } => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                sec_buf.extend_from_slice(code);
-                let jmp_rva = new_sec_rva + sec_buf.len() as u32;
-                let back_rel = (resume_rva as i64) - ((jmp_rva as i64) + 5);
+    // 10. Shrink `.pdata` `EndAddress` to `fn_begin + 1` for every used dead-`.text` cave so
+    //     emitted stubs unwind as leaf frames (no stale `__GSHandlerCheck` / `UNWIND_INFO`).
+    let pdata_shrunk = rx_arena.shrink_used_pdata(&mut pe) + ro_arena.shrink_used_pdata(&mut pe);
+    {
+        let dd_exc_off = opt_off + 112 + 3 * 8;
+        let pd_rva = read_u32(&pe, dd_exc_off);
+        let pd_sz = read_u32(&pe, dd_exc_off + 4) as usize;
+        let pd_off = rva_to_off(&sections, pd_rva).context(".pdata RVA unmapped")?;
+        let mut prev_begin = 0u32;
+        let mut prev_end = 0u32;
+        let mut o = pd_off;
+        while o + 12 <= pd_off + pd_sz {
+            let b = read_u32(&pe, o);
+            let e = read_u32(&pe, o + 4);
+            if b != 0 {
                 anyhow::ensure!(
-                    back_rel >= i32::MIN as i64 && back_rel <= i32::MAX as i64,
-                    "patch '{}' resume rel32 out of range: {back_rel:#x}",
-                    p.label
+                    e > b && b >= prev_begin && b >= prev_end,
+                    "invalid .pdata ordering at off={o:#x}: [{b:#x}, {e:#x}) after [{prev_begin:#x}, {prev_end:#x})"
                 );
-                sec_buf.push(0xE9);
-                sec_buf.extend_from_slice(&(back_rel as i32).to_le_bytes());
-                stub_rvas.insert(p.rva, stub_rva);
+                prev_begin = b;
+                prev_end = e;
             }
-            PatchAction::CallExportJmpBack {
-                dll,
-                symbol,
-                prefix,
-                suffix,
-                resume_rva,
-            } => {
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                sec_buf.extend_from_slice(prefix);
-                let call_rva = new_sec_rva + sec_buf.len() as u32;
-                let slot_rva = iat_slot_rvas[&(dll, symbol)];
-                let disp = (slot_rva as i64 - (call_rva as i64 + 6)) as i32;
-                sec_buf.extend_from_slice(&[0xFF, 0x15]); // call qword ptr [rip + disp32]
-                sec_buf.extend_from_slice(&disp.to_le_bytes());
-                sec_buf.extend_from_slice(suffix);
-                let jmp_rva = new_sec_rva + sec_buf.len() as u32;
-                let back_rel = (resume_rva as i64) - ((jmp_rva as i64) + 5);
-                anyhow::ensure!(
-                    back_rel >= i32::MIN as i64 && back_rel <= i32::MAX as i64,
-                    "patch '{}' resume rel32 out of range: {back_rel:#x}",
-                    p.label
-                );
-                sec_buf.push(0xE9);
-                sec_buf.extend_from_slice(&(back_rel as i32).to_le_bytes());
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            PatchAction::PcGetDeviceRouter => {
-                // Pure x64 leaf helper: rcx=path, rdx=prefix -> al=1 if non-empty prefix matches
-                // (ASCII case-insensitive, '\'=='/', trailing '/' optional at exact end).
-                const PREFIX_MATCH_LEAF: &[u8] = &[
-                    0x0f, 0xb6, 0x02, 0x84, 0xc0, 0x74, 0x55, 0x0f, 0xb6, 0x02, 0x84, 0xc0, 0x74,
-                    0x4b, 0x44, 0x0f, 0xb6, 0x01, 0x3c, 0x5c, 0x75, 0x02, 0xb0, 0x2f, 0x41, 0x80,
-                    0xf8, 0x5c, 0x75, 0x03, 0x41, 0xb0, 0x2f, 0x45, 0x84, 0xc0, 0x75, 0x0c, 0x3c,
-                    0x2f, 0x75, 0x32, 0x80, 0x7a, 0x01, 0x00, 0x74, 0x29, 0xeb, 0x2a, 0x44, 0x8d,
-                    0x48, 0xbf, 0x41, 0x80, 0xf9, 0x19, 0x77, 0x02, 0x0c, 0x20, 0x45, 0x8d, 0x48,
-                    0xbf, 0x41, 0x80, 0xf9, 0x19, 0x77, 0x04, 0x41, 0x80, 0xc8, 0x20, 0x44, 0x38,
-                    0xc0, 0x75, 0x0b, 0x48, 0xff, 0xc1, 0x48, 0xff, 0xc2, 0xeb, 0xae, 0xb0, 0x01,
-                    0xc3, 0x31, 0xc0, 0xc3,
-                ];
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let helper_rva = new_sec_rva + sec_buf.len() as u32;
-                sec_buf.extend_from_slice(PREFIX_MATCH_LEAF);
-                while sec_buf.len() % 16 != 0 {
-                    sec_buf.push(0xCC);
-                }
-                let stub_rva = new_sec_rva + sec_buf.len() as u32;
-                // mov rdi, rax ; preserve fiDeviceLocal* (0x078f5eb0)
-                sec_buf.extend_from_slice(&[0x48, 0x89, 0xC7]);
-                for (prefix_rva, match_target_rva) in [
-                    (0x0745_30b0u32, 0x0096_866au32), // g_RootPath  -> fiDeviceDirectStorage
-                    (0x06cb_4ba0u32, 0x0096_864du32), // g_TempPath  -> fiDeviceLocal
-                    (0x078d_5690u32, 0x0096_864du32), // g_SavesPath -> fiDeviceLocal
-                ] {
-                    // mov rcx, rsi
-                    sec_buf.extend_from_slice(&[0x48, 0x89, 0xF1]);
-                    // lea rdx, [rip + disp(prefix_rva)]
-                    let next_lea = new_sec_rva + sec_buf.len() as u32 + 7;
-                    let disp_p = i32::try_from(i64::from(prefix_rva) - i64::from(next_lea))?;
-                    sec_buf.extend_from_slice(&[0x48, 0x8D, 0x15]);
-                    sec_buf.extend_from_slice(&disp_p.to_le_bytes());
-                    // call helper_rva
-                    let next_call = new_sec_rva + sec_buf.len() as u32 + 5;
-                    let disp_c = i32::try_from(i64::from(helper_rva) - i64::from(next_call))?;
-                    sec_buf.push(0xE8);
-                    sec_buf.extend_from_slice(&disp_c.to_le_bytes());
-                    // test al, al; jnz rel32(match_target_rva)
-                    sec_buf.extend_from_slice(&[0x84, 0xC0, 0x0F, 0x85]);
-                    let next_jnz = new_sec_rva + sec_buf.len() as u32 + 4;
-                    let disp_j = i32::try_from(i64::from(match_target_rva) - i64::from(next_jnz))?;
-                    sec_buf.extend_from_slice(&disp_j.to_le_bytes());
-                }
-                // jmp 0x0096_8633 (RAGE mount table 0x028c8ec0)
-                let next_jmp = new_sec_rva + sec_buf.len() as u32 + 5;
-                let disp_m = i32::try_from(0x0096_8633i64 - i64::from(next_jmp))?;
-                sec_buf.push(0xE9);
-                sec_buf.extend_from_slice(&disp_m.to_le_bytes());
-                stub_rvas.insert(p.rva, stub_rva);
-            }
-            _ => {}
+            o += 12;
         }
     }
 
-    // 5c. Emit D3D12 Agility SDK data exports (`D3D12SDKVersion`, `D3D12SDKPath`),
-    //     rebuild IMAGE_EXPORT_DIRECTORY preserving existing exports, and append ASLR DIR64 reloc.
-    let agility_exp = agility_exports::emit_agility_sdk_exports(
-        &mut pe,
-        opt_off,
-        sec_tbl_off,
-        &sections,
-        new_sec_rva,
-        &mut sec_buf,
-    )?;
+    // 11. Emit sorted, merged protected-RVA denylist contiguously into dead Xbox Sh#1 (`0x0688e110`, 14,532B):
+    //     covers PE headers [0, 0x1000), every declarative patch site, and every in-image W^X cave used.
+    let mut raw_prot: Vec<(u32, u32)> = Vec::with_capacity(2048);
+    raw_prot.push((0u32, 0x1000u32));
+    for p in &active_patches {
+        let len = (p.expected.len() as u32).max(1);
+        raw_prot.push((p.rva, len));
+    }
+    raw_prot.extend(rx_arena.used_ranges());
+    raw_prot.extend(rw_init_arena.used_ranges());
+    raw_prot.extend(rw_bss_arena.used_ranges());
+    raw_prot.extend(ro_arena.used_ranges());
+    raw_prot.push((retplne_rva, agility_buf.len() as u32));
+    raw_prot.push((new_imp_rva, new_imp_size));
+    raw_prot.push((
+        in_image_arena::DEAD_XBOX_SH0_RVA,
+        in_image_arena::DEAD_XBOX_SH0_LEN,
+    ));
+    raw_prot.sort_unstable_by_key(|&(rva, len)| (rva, std::cmp::Reverse(len)));
+    let mut merged_prot: Vec<(u32, u32)> = Vec::with_capacity(raw_prot.len());
+    for (rva, len) in raw_prot {
+        if len == 0 {
+            continue;
+        }
+        let end = rva.saturating_add(len);
+        if let Some(last) = merged_prot.last_mut() {
+            let last_end = last.0.saturating_add(last.1);
+            if rva <= last_end {
+                let new_end = last_end.max(end);
+                last.1 = new_end.saturating_sub(last.0);
+                continue;
+            }
+        }
+        merged_prot.push((rva, len));
+    }
+    let mut prot_bytes = Vec::with_capacity(merged_prot.len() * 8);
+    for &(rva, len) in &merged_prot {
+        prot_bytes.extend_from_slice(&rva.to_le_bytes());
+        prot_bytes.extend_from_slice(&len.to_le_bytes());
+    }
+    anyhow::ensure!(
+        prot_bytes.len() <= in_image_arena::DEAD_XBOX_SH0_LEN as usize,
+        "g_pc_protected_rvas ({}B) exceeds dead Xbox Sh#1 cave ({}B)",
+        prot_bytes.len(),
+        in_image_arena::DEAD_XBOX_SH0_LEN
+    );
+    let dead_sh0_off = rva_to_off(&sections, in_image_arena::DEAD_XBOX_SH0_RVA)
+        .context("dead Xbox Sh#1 RVA unmapped")?;
+    pe[dead_sh0_off..dead_sh0_off + in_image_arena::DEAD_XBOX_SH0_LEN as usize].fill(0);
+    pe[dead_sh0_off..dead_sh0_off + prot_bytes.len()].copy_from_slice(&prot_bytes);
+    let prot_rvas_rva = in_image_arena::DEAD_XBOX_SH0_RVA;
+    let prot_rvas_count = merged_prot.len() as u32;
     println!(
-        "  Agility SDK exports: D3D12SDKVersion={} (@ {:#x}), D3D12SDKPath='.\\d3d12\\' (ptr @ {:#x} -> str @ {:#x}), export_dir={:#x} ({}B, {} funcs / {} names), reloc={} ({:#x}, {}B)",
-        agility_exports::D3D12_AGILITY_SDK_VERSION,
-        agility_exp.sdk_ver_rva,
-        agility_exp.sdk_path_ptr_rva,
-        agility_exp.sdk_path_str_rva,
-        agility_exp.export_dir_rva,
-        agility_exp.export_dir_size,
-        agility_exp.num_functions,
-        agility_exp.num_names,
-        if agility_exp.reloc_in_place { "in-place" } else { "section" },
-        agility_exp.reloc_dir_rva,
-        agility_exp.reloc_dir_size,
+        "  Embedded Mod SDK protected-RVA table: {} merged ranges ({}B / {}B @ {prot_rvas_rva:#x})",
+        prot_rvas_count,
+        prot_bytes.len(),
+        in_image_arena::DEAD_XBOX_SH0_LEN
     );
 
-    let new_sec_vsize = sec_buf.len() as u32;
-    let new_sec_raw_size = align_up(new_sec_vsize.max(0x1000), file_align);
-    sec_buf.resize(new_sec_raw_size as usize, 0);
+    // 11. Populate the reserved 70-byte EntryPoint trampoline in `rx_arena`:
+    //     sub rsp, 0x28
+    //     lea rcx, [rip + big0_meta_rva] ; call gta6_native_early_init
+    //     lea rcx, [rip + prot_rvas_rva] ; mov edx, prot_rvas_count ; call gta6_pc_mods_register_protected_rvas
+    //     lea rcx, [rip + temp_path_w_rva] ; call gta6_pc_early_init
+    //     lea rcx, [rip + emb_desc_rva] ; call gta6_pc_unpack_emb_shaders
+    //     add rsp, 0x28
+    //     jmp orig_entry_rva
+    {
+        let mut eb = Vec::with_capacity(ENTRY_TRAMP_LEN as usize);
+        eb.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+        let emit_lea_rcx = |buf: &mut Vec<u8>, target: u32| {
+            let next_rva = new_entry_rva + buf.len() as u32 + 7;
+            let disp = (target as i64 - next_rva as i64) as i32;
+            buf.extend_from_slice(&[0x48, 0x8D, 0x0D]);
+            buf.extend_from_slice(&disp.to_le_bytes());
+        };
+        let emit_call_iat = |buf: &mut Vec<u8>, slot: u32| {
+            let next_rva = new_entry_rva + buf.len() as u32 + 6;
+            let disp = (slot as i64 - next_rva as i64) as i32;
+            buf.extend_from_slice(&[0xFF, 0x15]);
+            buf.extend_from_slice(&disp.to_le_bytes());
+        };
+        emit_lea_rcx(&mut eb, big0_meta_rva);
+        emit_call_iat(
+            &mut eb,
+            iat_slot_rvas[&(TargetDll::Gta6Native, "gta6_native_early_init")],
+        );
+        emit_lea_rcx(&mut eb, prot_rvas_rva);
+        eb.push(0xBA);
+        eb.extend_from_slice(&prot_rvas_count.to_le_bytes());
+        emit_call_iat(
+            &mut eb,
+            iat_slot_rvas[&(TargetDll::Gta6Platform, "gta6_pc_mods_register_protected_rvas")],
+        );
+        emit_lea_rcx(&mut eb, temp_path_w_rva);
+        emit_call_iat(
+            &mut eb,
+            iat_slot_rvas[&(TargetDll::Gta6Platform, "gta6_pc_early_init")],
+        );
+        emit_lea_rcx(&mut eb, emb_desc_rva);
+        emit_call_iat(
+            &mut eb,
+            iat_slot_rvas[&(TargetDll::Gta6Platform, "gta6_pc_unpack_emb_shaders")],
+        );
+        eb.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+        let jmp_next_rva = new_entry_rva + eb.len() as u32 + 5;
+        let disp_orig = (orig_entry_rva as i64 - jmp_next_rva as i64) as i32;
+        eb.push(0xE9);
+        eb.extend_from_slice(&disp_orig.to_le_bytes());
+        anyhow::ensure!(
+            eb.len() == ENTRY_TRAMP_LEN as usize,
+            "EntryPoint trampoline length mismatch: {} != {ENTRY_TRAMP_LEN}",
+            eb.len()
+        );
+        pe[new_entry_off..new_entry_off + eb.len()].copy_from_slice(&eb);
+    }
+
+    println!(
+        "  W^X In-Image Arenas (0 new sections, SizeOfImage={orig_size_of_image:#x}): rx_text={}/{}B rw_iat={}/{}B rw_bss={}/{}B ro={}/{}B pdata_shrunk={pdata_shrunk}",
+        rx_arena.total_used(),
+        rx_arena.total_capacity(),
+        rw_init_arena.total_used(),
+        rw_init_arena.total_capacity(),
+        rw_bss_arena.total_used(),
+        rw_bss_arena.total_capacity(),
+        ro_arena.total_used(),
+        ro_arena.total_capacity(),
+    );
 
     // 6. Apply declarative table-driven `.text` / `.rdata` patches with exact original-byte verification
     println!(
@@ -10538,18 +11060,19 @@ fn main() -> Result<()> {
                 );
             }
             PatchAction::PcR210EmbeddedSh { which } => {
-                let (target_rva, len) = if which == 0 {
-                    (emb_sh0_rva, emb_sh0_len)
+                let (ptr_slot_rva, len) = if which == 0 {
+                    (emb_sh0_ptr_rva, emb_sh0_len)
                 } else {
-                    (emb_sh1_rva, emb_sh1_len)
+                    (emb_sh1_ptr_rva, emb_sh1_len)
                 };
-                let disp = i32::try_from(i64::from(target_rva) - (i64::from(p.rva) + 7))?;
-                pe[off..off + 3].copy_from_slice(&[0x4c, 0x8d, 0x05]);
+                let disp = i32::try_from(i64::from(ptr_slot_rva) - (i64::from(p.rva) + 7))?;
+                // mov r8, qword ptr [rip + disp32] (loads static unpacked buffer ptr from .xbld #1 BSS)
+                pe[off..off + 3].copy_from_slice(&[0x4c, 0x8b, 0x05]);
                 write_u32(&mut pe, off + 3, disp as u32);
                 pe[off + 7..off + 9].copy_from_slice(&[0x41, 0xb9]);
                 write_u32(&mut pe, off + 9, len);
                 println!(
-                    "  [{}] {:#010x} {:<28} -> embedded Sh#{} ({len}B @ {target_rva:#x})",
+                    "  [{}] {:#010x} {:<28} -> embedded Sh#{} ({len}B via ptr @ {ptr_slot_rva:#x})",
                     p.phase, p.rva, p.label, which + 1
                 );
             }
@@ -10625,20 +11148,9 @@ fn main() -> Result<()> {
         }
     }
 
-    // 7. Write `.gta6pc` section header & update PE Optional Header
-    let mut sh = [0u8; 40];
-    sh[0..8].copy_from_slice(b".gta6pc\0");
-    write_u32(&mut sh, 8, new_sec_vsize);
-    write_u32(&mut sh, 12, new_sec_rva);
-    write_u32(&mut sh, 16, new_sec_raw_size);
-    write_u32(&mut sh, 20, new_sec_raw_ptr);
-    write_u32(&mut sh, 36, 0xE000_0060);
-    pe[new_sec_hdr_off..new_sec_hdr_off + 40].copy_from_slice(&sh);
-
-    write_u16(&mut pe, coff_off + 2, (num_sec + 1) as u16);
+    // 7. Update PE Optional Header IN-PLACE (ZERO new sections; SizeOfImage preserved verbatim!)
     write_u32(&mut pe, opt_off + 16, new_entry_rva);
-    let new_size_of_image = align_up(new_sec_rva + new_sec_vsize.max(new_sec_raw_size), sec_align);
-    write_u32(&mut pe, opt_off + 56, new_size_of_image);
+    write_u32(&mut pe, opt_off + 56, orig_size_of_image);
     write_u32(&mut pe, opt_off + 64, 0);
     write_u32(&mut pe, dd_import_off, new_imp_rva);
     write_u32(&mut pe, dd_import_off + 4, new_imp_size);
@@ -10646,8 +11158,11 @@ fn main() -> Result<()> {
     write_u32(&mut pe, dd_bound_off, 0);
     write_u32(&mut pe, dd_bound_off + 4, 0);
 
-    pe.resize(new_sec_raw_ptr as usize, 0);
-    pe.extend_from_slice(&sec_buf);
+    anyhow::ensure!(
+        read_u16(&pe, coff_off + 2) as usize == num_sec
+            && read_u32(&pe, opt_off + 56) == orig_size_of_image,
+        "in-image PE header invariant violated"
+    );
 
     if let Some(parent) = cli.dst.parent() {
         std::fs::create_dir_all(parent)?;

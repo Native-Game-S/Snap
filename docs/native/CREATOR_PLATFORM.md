@@ -1,7 +1,7 @@
 # 创作平台离线底座 · 第 1 步：ParCodeGen 反射表提取与三类数据验证
 
 - 日期：2026-12-22（Asia/Shanghai）
-- 分支 / 工作区：`feat/creator-tooling`（基线 `master` `b831602`），工作区 `<repo>-creator`
+- 分支 / 工作区：`feat/creator-tooling`（基线 `master` `b831602`），工作区 `<worktree-repo>`
 - 范围边界：**纯离线分析与离线工具**。未启动游戏、未跑 WARP/真卡、未触及 `runtime/`、`tools/pe_relinker/` 或游戏 EXE；所有原始 Xbox 文件仅以 `rb` 只读打开；零 GPL 代码复制；`bridge_guard` 指标与基线 `b831602` 保持一致（`runtime/` 91,008 行，桥特征标记 5）。
 - 原始 EXE：`<xbox-1.0.2.1-original-dir>/game_scarlett_master.exe`（镜像基址 `0x140000000`，SHA-256 `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`）。
 
@@ -50,8 +50,8 @@
 
 ## 2. 提取目录规模与定量指标
 
-产物：[reflection_catalog.json](file:///<repo>-creator/build/runs/r_creator_p0/reflection_catalog.json)（66,662,077 字节）。  
-工具：[extract_reflection.py](file:///<repo>-creator/tools/creator/extract_reflection.py) + [par_types.py](file:///<repo>-creator/tools/creator/par_types.py) + [test_creator.py](file:///<repo>-creator/tools/creator/tests/test_creator.py)（9/9 单元测试通过）。  
+产物：[reflection_catalog.json](<local-dev-artifact>)（66,662,077 字节）。  
+工具：[extract_reflection.py](<local-dev-artifact>) + [par_types.py](<local-dev-artifact>) + [test_creator.py](<local-dev-artifact>)（9/9 单元测试通过）。  
 确定性验证：连续两次独立运行输出逐字节一致，SHA-256 均为 `b9b20740bfcaa623f2e606eccf9dd4a79ff023e5c24c47fdefa47c7083529968`（单次提取耗时 ~9.2 s）。
 
 | 指标 | 实测数值 | 比例 / 说明 |
@@ -79,19 +79,19 @@
 
 ## 3. 三类真实数据交叉验证与往返测试结果
 
-验证工具：[validate_samples.py](file:///<repo>-creator/tools/creator/validate_samples.py)（使用通用反射编解码器 [codec.py](file:///<repo>-creator/tools/creator/codec.py) 与只读 RPF9 读取器 [rpf9_reader.py](file:///<repo>-creator/tools/creator/rpf9_reader.py)，**解码字段全程不读取文件内嵌的 `LSCH`/`p28` schema，严格仅用 EXE `reflection_catalog.json` 驱动**）。  
-机器可读总报告：[validation_summary.json](file:///<repo>-creator/build/runs/r_creator_p0/validation_summary.json)（经 `<gpu-queue>/queue.ps1` 排队执行，总耗时 310.35 s，累计校验 **32,920** 份文件）。
+验证工具：[validate_samples.py](<local-dev-artifact>)（使用通用反射编解码器 [codec.py](<local-dev-artifact>) 与只读 RPF9 读取器 [rpf9_reader.py](<local-dev-artifact>)，**解码字段全程不读取文件内嵌的 `LSCH`/`p28` schema，严格仅用 EXE `reflection_catalog.json` 驱动**）。  
+机器可读总报告：[validation_summary.json](<local-dev-artifact>)（经 `<gpu-queue>/queue.ps1` 排队执行，总耗时 310.35 s，累计校验 **32,920** 份文件）。
 
 ### 3.1 逐格式读写往返与布局一致性总表
 
 | 数据源与格式 | 样本量（占全包比例） | `LSCH`/`p28` vs EXE 布局一致性 | 严格零初始化逐字节往返 | 保留填充逐字节往返 | 覆盖字节差异文件数 | 加权字节覆盖率 | 样本 JSON 证据 |
 |---|---:|---|---:|---:|---:|---:|---|
-| **v73 `CMapData`**（`levels.rpf` 29 子包：16 目标 + 步长 150 分层） | **26,035**（15.68% / 166,072） | 114/114 匹配；**0 缺失，0 尺寸/偏移/成员差异** | **26,035 / 26,035（100.0%）** | **26,035 / 26,035（100.0%）** | **0** | 93.185%（余 6.815% 全零对齐填充） | [sample_v73_cmapdata.json](file:///<repo>-creator/build/runs/r_creator_p0/sample_v73_cmapdata.json) |
-| **v74 `CMapTypes`**（同上 29 子包） | **1,283**（20.34% / 6,308） | 84/84 匹配；**0 缺失，0 尺寸/偏移/成员差异** | **1,283 / 1,283（100.0%）** | **1,283 / 1,283（100.0%）** | **0** | 89.313%（余 10.687% 全零对齐填充） | [sample_v74_cmaptypes.json](file:///<repo>-creator/build/runs/r_creator_p0/sample_v74_cmaptypes.json) |
-| **PSIN `script.rpf`**（根 `0xde396fe2`） | **1,012**（100.0% 穷举） | 4/4 匹配；**0 缺失，0 差异** | **1,012 / 1,012（100.0%）** | **1,012 / 1,012（100.0%）** | **0** | 92.198%（0 非零未覆盖） | [sample_psin_script.json](file:///<repo>-creator/build/runs/r_creator_p0/sample_psin_script.json) |
-| **PSIN `story000_script.rpf`**（根 `0xf4fc446b`） | **2,309**（100.0% 穷举） | 55/55 匹配；0 缺失；1 处位域对齐差（`0x1a5c6829` `+0x64` vs `+0x68`） | **2,309 / 2,309（100.0%）** | **2,309 / 2,309（100.0%）** | **0** | 58.434%（余 41.566% 为空 SwissTable 槽与零填充） | [sample_psin_story.json](file:///<repo>-creator/build/runs/r_creator_p0/sample_psin_story.json) |
+| **v73 `CMapData`**（`levels.rpf` 29 子包：16 目标 + 步长 150 分层） | **26,035**（15.68% / 166,072） | 114/114 匹配；**0 缺失，0 尺寸/偏移/成员差异** | **26,035 / 26,035（100.0%）** | **26,035 / 26,035（100.0%）** | **0** | 93.185%（余 6.815% 全零对齐填充） | [sample_v73_cmapdata.json](<local-dev-artifact>) |
+| **v74 `CMapTypes`**（同上 29 子包） | **1,283**（20.34% / 6,308） | 84/84 匹配；**0 缺失，0 尺寸/偏移/成员差异** | **1,283 / 1,283（100.0%）** | **1,283 / 1,283（100.0%）** | **0** | 89.313%（余 10.687% 全零对齐填充） | [sample_v74_cmaptypes.json](<local-dev-artifact>) |
+| **PSIN `script.rpf`**（根 `0xde396fe2`） | **1,012**（100.0% 穷举） | 4/4 匹配；**0 缺失，0 差异** | **1,012 / 1,012（100.0%）** | **1,012 / 1,012（100.0%）** | **0** | 92.198%（0 非零未覆盖） | [sample_psin_script.json](<local-dev-artifact>) |
+| **PSIN `story000_script.rpf`**（根 `0xf4fc446b`） | **2,309**（100.0% 穷举） | 55/55 匹配；0 缺失；1 处位域对齐差（`0x1a5c6829` `+0x64` vs `+0x68`） | **2,309 / 2,309（100.0%）** | **2,309 / 2,309（100.0%）** | **0** | 58.434%（余 41.566% 为空 SwissTable 槽与零填充） | [sample_psin_story.json](<local-dev-artifact>) |
 | **PSIN `data.rpf` 嵌套子包**（14 种根类型） | **1,906**（100.0% 穷举） | 1,214/1,214 匹配；0 缺失；1 处 `__BANK` 尺寸差（`0xa560bed1` 40B vs 16B） | **1,885 / 1,906（98.898%）** | **1,906 / 1,906（100.0%）** | **0** | 86.774%（21 份含 `__BANK` 调试串如 `"cam_..."`） | — |
-| **PSIN `data.rpf` 顶层**（189 种 PSO2 根类型 + 56 旧版 PSO1） | **375**（100.0% 穷举：319 PSO2 + 56 PSO1） | 2,925/2,943 匹配；**18 缺失**；168 尺寸差；547 偏移差；241 盘上多余成员；20 EXE 多余成员 | **277 / 294（94.218%）**（另有 25 份因布局漂移越界异常） | **294 / 294（100.0%）**（占 319 份 PSO2 的 **92.16%**） | **0** | 71.129% | [sample_psin_data.json](file:///<repo>-creator/build/runs/r_creator_p0/sample_psin_data.json) |
+| **PSIN `data.rpf` 顶层**（189 种 PSO2 根类型 + 56 旧版 PSO1） | **375**（100.0% 穷举：319 PSO2 + 56 PSO1） | 2,925/2,943 匹配；**18 缺失**；168 尺寸差；547 偏移差；241 盘上多余成员；20 EXE 多余成员 | **277 / 294（94.218%）**（另有 25 份因布局漂移越界异常） | **294 / 294（100.0%）**（占 319 份 PSO2 的 **92.16%**） | **0** | 71.129% | [sample_psin_data.json](<local-dev-artifact>) |
 
 ### 3.2 与既有离线成果的跨源字段一致性核对
 

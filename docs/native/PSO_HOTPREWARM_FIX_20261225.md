@@ -1,17 +1,17 @@
 # BUG #1 专项：PSO 热集预热时机、写回断链、`CS_RaytracingResolve` 种子缺口与驱动缓存体积审计（`fix/pso-hotprewarm`）
 
-> **分支与回滚基线**：第 1+2 轮 `fix/pso-hotprewarm`（已合入 `master 0.0.15`，回滚 tag **`pre-pso-hotfix = 03e1f5f`** / **`pre-pso-hotfix-r2 = 9b2895f`**）；第 3+4+5 轮 **`fix/pso-hotprewarm2`**（独立 worktree `<repo>-psohotfix2`，基于 `master 23e7526`，回滚 tag **`pre-pso-hotfix-r3 = 23e7526`** / **`pre-pso-hotfix-r4 = 5589e60`** / **`pre-pso-hotfix-r5 = 6bea83f`**）  
+> **分支与回滚基线**：第 1+2 轮 `fix/pso-hotprewarm`（已合入 `master 0.0.15`，回滚 tag **`pre-pso-hotfix = 03e1f5f`** / **`pre-pso-hotfix-r2 = 9b2895f`**）；第 3+4+5 轮 **`fix/pso-hotprewarm2`**（独立 worktree `<worktree-repo>`，基于 `master 23e7526`，回滚 tag **`pre-pso-hotfix-r3 = 23e7526`** / **`pre-pso-hotfix-r4 = 5589e60`** / **`pre-pso-hotfix-r5 = 6bea83f`**）  
 > **提交链**：第 1 轮 `a2bc3dd`（原生后端 / 诊断）→ `a01919f`（离线转换 / 原生后端）→ `5c5bc04`（诊断 / 注释）→ `9b2895f`（文档）；第 2 轮 `5ab2df7`（离线转换 / 原生后端 / 单测）→ `83201aa`（文档）；第 3 轮 `38316f0`（离线转换 / 原生后端 / 单测）→ `5589e60`（文档）；第 4 轮 `1af5303`（原生后端 / 随包预热清单 / 诊断 / 单测）→ `b78478b` / `6bea83f`（文档）；**第 5 轮 `14404c5`（原生后端 / 离线预热 / 单测）→ `cdb7f7f`（原生后端 / 单测）→ `ead4806`（原生后端 / 单测）→ 本文档提交**  
 > **取证原始日志**：玩家 BUG #1 反馈（RTX 4070, 24T CPU, 32 GiB, `0.0.11 → 0.0.13`, `pso_cache_w32_v6.bin 693.87 MiB`）+ **玩家 BUG #13 反馈**（`a0001`, RX 9070, `0.0.14`, `<local-workspace>/证据_BUG单_20261225\13_a0001\extracted\doomsday_native.log`）  
 > **本地/双卡验证证据目录**：
-> - 第 1 轮 Wave32 WARP 75 s Debug+GBV：`<repo>-psohotfix\build\gta6_native_warp_psohotfix_c2_75s.log`；第 2 轮：`<repo>-psohotfix\build\gta6_native_warp_psohotfix_r2_75s.log`；第 3 轮：`<repo>-psohotfix2\build\gta6_native_warp_psohotfix_r3_75s.log`；第 4 轮：`<repo>-psohotfix2\build\gta6_native_warp_psohotfix_r4_75s.log`；**第 5 轮**：`<repo>-psohotfix2\build\gta6_native_warp_psohotfix_r5_75s.log`
-> - 第 1 轮 RX 9070 A/B & 稳态/视觉：`<repo>-psohotfix\build\runs\20261225_psohotfix_rx9070_{ab,steady}\`
-> - 第 1 轮 RTX 4060 Ti 16 GB A/B：`<repo>-psohotfix\build\runs\20261225_psohotfix_nv4060ti_ab\`
-> - 第 2 轮干净 Step 8 → 干净首局（S1）+ 3 趟稳态非回归（RX 9070）：`<repo>-psohotfix\build\runs\20261225_psohotfix_r2_rx9070\`
-> - 第 2 轮干净 Step 8 → 干净首局（S1/S2）（RTX 4060 Ti `nvgpu`）：`<repo>-psohotfix\build\runs\20261225_psohotfix_r2_nv4060ti\`
-> - 第 3 轮 BUG #13 `mark_003` Nine1Nine 前后对照 + 干净 Step 8 → 5 路线干净 S1 + 3 路线 3 趟稳态非回归（RX 9070）：`<repo>-psohotfix2\build\runs\20261226_psohotfix_r3_rx9070\`
-> - 第 4 轮 `G6SD0001` 动态延迟蓝图预加载 + `bp_id=74204` 收口（RX 9070 干净 Step 8 + 11 趟验收）：`<repo>-psohotfix2\build\runs\20261226_psohotfix_r4_rx9070\`
-> - **第 5 轮 `G6SD0002` 动态 Gfx 只读 `shaders.rpf` 借用收口 B 类残余（RX 9070 干净 Step 8 + 11 趟验收）**：`<repo>-psohotfix2\build\runs\20261226_psohotfix_r5_rx9070\`
+> - 第 1 轮 Wave32 WARP 75 s Debug+GBV：`<worktree-repo>\build\gta6_native_warp_psohotfix_c2_75s.log`；第 2 轮：`<worktree-repo>\build\gta6_native_warp_psohotfix_r2_75s.log`；第 3 轮：`<worktree-repo>\build\gta6_native_warp_psohotfix_r3_75s.log`；第 4 轮：`<worktree-repo>\build\gta6_native_warp_psohotfix_r4_75s.log`；**第 5 轮**：`<worktree-repo>\build\gta6_native_warp_psohotfix_r5_75s.log`
+> - 第 1 轮 RX 9070 A/B & 稳态/视觉：`<worktree-repo>\build\runs\20261225_psohotfix_rx9070_{ab,steady}\`
+> - 第 1 轮 RTX 4060 Ti 16 GB A/B：`<worktree-repo>\build\runs\20261225_psohotfix_nv4060ti_ab\`
+> - 第 2 轮干净 Step 8 → 干净首局（S1）+ 3 趟稳态非回归（RX 9070）：`<worktree-repo>\build\runs\20261225_psohotfix_r2_rx9070\`
+> - 第 2 轮干净 Step 8 → 干净首局（S1/S2）（RTX 4060 Ti `nvgpu`）：`<worktree-repo>\build\runs\20261225_psohotfix_r2_nv4060ti\`
+> - 第 3 轮 BUG #13 `mark_003` Nine1Nine 前后对照 + 干净 Step 8 → 5 路线干净 S1 + 3 路线 3 趟稳态非回归（RX 9070）：`<worktree-repo>\build\runs\20261226_psohotfix_r3_rx9070\`
+> - 第 4 轮 `G6SD0001` 动态延迟蓝图预加载 + `bp_id=74204` 收口（RX 9070 干净 Step 8 + 11 趟验收）：`<worktree-repo>\build\runs\20261226_psohotfix_r4_rx9070\`
+> - **第 5 轮 `G6SD0002` 动态 Gfx 只读 `shaders.rpf` 借用收口 B 类残余（RX 9070 干净 Step 8 + 11 趟验收）**：`<worktree-repo>\build\runs\20261226_psohotfix_r5_rx9070\`
 
 ---
 
@@ -386,7 +386,7 @@
 1. **编译、单测、架构守卫与 Wave32 WARP 75 s Debug+GBV**：
    - `cargo check --offline -p pso_prewarm` PASS；`cargo test --offline -p gta6_native --lib` **`114 passed; 0 failed`**（含新增 `hot_seed_descs_g6sd0002_v1_compat_and_rpf_borrow_fail_closed`、`dyn_preload_rpf_borrow_load_pipeline_warp_zero_leak`、`dyn_preload_two_pass_gate_decision_and_rpf_borrow_timing`）；
    - `python tools/arch_guard/bridge_guard.py --report --check-inventory`：**`EXIT 0`**，`runtime/ 总行数 = 131,657`（`minidump.rs=183, native=104,279, platform=27,195`），**桥特征标记总数 = `5`**（`DepthUavBlitter: 5`，0 新增），`4B 382 / 5B 1424`，`R2 = 2`；
-   - **Wave32 WARP 75 s Debug+GBV**（`<repo>-psohotfix2\build\gta6_native_warp_psohotfix_r5_75s.log`，`[HIDDEN_DESKTOP] pid=3900 desktop='WinSta0\gta6-bench' verified=HDESK+PEB`）：**`WARP_EXIT = 0`**，**`D3D12_DEBUG_SUMMARY[WATCHDOG_MAX_SECONDS]: total=0 distinct_ids=0 warp_id622_wave32_gt4=0`**，`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`，**`COM_NATIVE_RELEASE_AUDIT: plib=(released=1, rc_after=0, skipped=0) dyn_released=0 dyn_destroyed_to_0=0`**，`cold_compile=0`，`load_miss=0`，`D3DSCache: 36.56M(749f)->36.56M(749f)[+0.00M,+0f]`。
+   - **Wave32 WARP 75 s Debug+GBV**（`<worktree-repo>\build\gta6_native_warp_psohotfix_r5_75s.log`，`[HIDDEN_DESKTOP] pid=3900 desktop='WinSta0\gta6-bench' verified=HDESK+PEB`）：**`WARP_EXIT = 0`**，**`D3D12_DEBUG_SUMMARY[WATCHDOG_MAX_SECONDS]: total=0 distinct_ids=0 warp_id622_wave32_gt4=0`**，`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`，**`COM_NATIVE_RELEASE_AUDIT: plib=(released=1, rc_after=0, skipped=0) dyn_released=0 dyn_destroyed_to_0=0`**，`cold_compile=0`，`load_miss=0`，`D3DSCache: 36.56M(749f)->36.56M(749f)[+0.00M,+0f]`。
 2. **RX 9070 干净 Step 8（`--prewarm-pso --fresh --wave 64 --threads 12`）实证**：
    - PRE/POST HC `0.02 / 0.03 ms PASS`，总墙钟 **`20.0 s`**（`Prepared 93,811` GM [`106,567` 行清单] + `2,565` CS = `96,376` 编译，`PREWARM v6 DONE in 1.6 s`, `13.60 MiB`, `failed=0`）；
    - 产物 **`pso_hot_seed_w64_v6.bin`**：`G6HK0002`, `g6pr_hash=0x794b393b46a736f9`, **`3,251` 键（`52,032 B`）**；

@@ -3189,28 +3189,14 @@ pub unsafe fn t2_depth_upscale_ps(src_img: *mut u8, dst_rt: *mut u8, gfx_ctx: *m
 }
 
 /// Replaces `0x028f1e70` (`TAA2` scale init): locks native 1:1 (`1.0f`) by default, or honors
-/// default-OFF diagnostic `GTA6_DIAG_RENDER_SCALE_PCT=50..99` to exercise T2 dynamic resolution.
+/// default-OFF `GTA6_SCALING_MODE` / `GTA6_RENDER_SCALE` / `GTA6_DIAG_RENDER_SCALE_PCT`.
 pub unsafe fn taa2_init_scale(taa2_obj: *mut u8) {
     if taa2_obj.is_null() {
         return;
     }
-    static SCALE_BITS: OnceLock<u32> = OnceLock::new();
-    let bits = *SCALE_BITS.get_or_init(|| {
-        if let Ok(v) = std::env::var("GTA6_DIAG_RENDER_SCALE_PCT") {
-            if let Ok(pct) = v.trim().parse::<u32>() {
-                if (50..100).contains(&pct) {
-                    let s = (pct as f32) / 100.0;
-                    safety::log_line(&format!(
-                        "[DIAG_RENDER_SCALE] GTA6_DIAG_RENDER_SCALE_PCT={pct}% -> TAA2 render_scale(+0x90)={s:.4}, max_scale(+0x94)=1.0000"
-                    ));
-                    return s.to_bits();
-                }
-            }
-        }
-        1.0f32.to_bits()
-    });
+    let cfg = crate::fsr::render_scale_config();
     unsafe {
-        *(taa2_obj.add(0x90) as *mut u32) = bits;
+        *(taa2_obj.add(0x90) as *mut u32) = cfg.scale.to_bits();
         *(taa2_obj.add(0x94) as *mut u32) = 1.0f32.to_bits();
     }
 }

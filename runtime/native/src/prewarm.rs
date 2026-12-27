@@ -1295,6 +1295,7 @@ fn load_manifest_rows(path: &Path) -> Result<Vec<ManifestRow>, String> {
 struct PreparedGfx {
     is_mesh: bool,
     is_builtin_hot: bool,
+    col0_key: [u8; 16],
     rts0_idx: u32,
     disk_key: [u8; 16],
     wname: [u16; 34],
@@ -1437,6 +1438,7 @@ fn prepare_gfx_stream(
         return Ok(PreparedGfx {
             is_mesh: true,
             is_builtin_hot: pso_heavy_keys::is_hot_manifest_col0(&row.col0_key),
+            col0_key: row.col0_key,
             rts0_idx,
             disk_key,
             wname,
@@ -1491,6 +1493,7 @@ fn prepare_gfx_stream(
     Ok(PreparedGfx {
         is_mesh: false,
         is_builtin_hot: pso_heavy_keys::is_hot_manifest_col0(&row.col0_key),
+        col0_key: row.col0_key,
         rts0_idx,
         disk_key,
         wname,
@@ -2473,6 +2476,24 @@ fn run_inner() -> Result<i32, String> {
                     gfx_e.len(),
                     cli.selfcheck_align_game,
                 ));
+                if std::env::var("GTA6_PREWARM_DUMP_MATCHES").as_deref() == Ok("1") {
+                    for &pos in &cs_e {
+                        let ent = &store.entries[cs_compile_indices[pos]];
+                        let hi64 = pso_heavy_keys::key16_hi64(&ent.orig_key);
+                        logger.info(&format!(
+                            "SEED_MATCH_CS orig_hi64={hi64:#018x} pc_hash={:#018x} name={}",
+                            ent.pc_hash, ent.name
+                        ));
+                    }
+                    for &idx in mesh_e.iter().chain(gfx_e.iter()) {
+                        let it = &gfx_items[idx];
+                        let hi64 = pso_heavy_keys::key16_hi64(&it.col0_key);
+                        logger.info(&format!(
+                            "SEED_MATCH_GM col0_hi64={hi64:#018x} is_mesh={} label={}",
+                            it.is_mesh, it.label
+                        ));
+                    }
+                }
                 let lbl = if cli.selfcheck_align_game {
                     "standalone_keys_aligned"
                 } else {

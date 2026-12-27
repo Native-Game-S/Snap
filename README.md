@@ -4,7 +4,7 @@
 
 > **项目定位**：`doomsday` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.0.17a`）**：可安装、可进入 3D 自由漫游、主线任务与驾驶；本版为基于 `0.0.17` 的**键鼠热修小版本（仅含 1 项修复，其余图形/着色器/PSO/主程序与 `0.0.17` 完全一致）**，根治第一章终局《游客陷阱》需要“狂点左键”的挣扎 QTE（背后擒抱白环）点不动的问题（补齐原生 `ActionNode::DispatchInputEvent (0x041c6040)` 回调派发并落地无损 `DigitalEdgeState` 连点边沿队列，实测 10 Hz / 5 Hz 狂点顺畅拉满挣脱反杀，同时恢复常规近战连击输入缓冲；Xbox 手柄保持 100% 原样透传）；`0.0.17` 老用户升级跳过全部第 1–8 步，仅更新启动器与 `doomsday_platform.dll` 秒进游戏。完整保留 `0.0.17` 性能收口成果（BUG #11 追杀区粒子雪崩根治 `19 → 62.2–66.8 fps`、`1% low` 录制尾帧治理、PSO 热集第 4+5 轮 `G6SD0002` `3,251` 键干净首局 `WORLD_ANCHOR=0/0.0 ms`）。1440p 1:1 最高画质无升采样实测：RX 9070 市中心 **`60.8–61.3 fps`**（`city_1209` `16.32 ms` / `city_2148` `16.44 ms`，均 `>33.3 ms = 0`）/ 驾驶 **`55.8 fps`**（`17.91 ms`）/ 新档固定帧 `72.75 fps`（`>33.3 ms = 0`）；RTX 4060 Ti 16 GB（`0.0.15` 实测，本版未追加远程复测）干净首局市区 **`25.8 fps`**（暖局 `25.3 fps`）。已完成实机验证的硬件：**AMD RX 9070 16 GB（Win11）**、**AMD RDNA2 集显 `0x13C0`（Win11，同款 `32.0.21045.35002` 驱动第 8 步 `96,375/96,375` 全通）**、**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2）**；路线图：通用性能优化 → 细分画质选项与设置页 → 8 GB 显存 / 老架构适配（详见配置要求）。每版更新公告见下方。
+> **当前状态（`0.0.18`）**：可安装、可进入 3D 自由漫游、主线任务与驾驶；本版为**画质设置 / 超分与帧生成 / 原生 Mod / 键鼠与稳定性大版本**，合入全部 7 支特性与修复分支：① **游戏内原生「显示设置 / 画质设置」页**（逐项画质可调、15 秒回滚确认、实时 DXGI 显存条、精简/详细 OSD）、**AMD FSR 3.1+ 超分**（可调渲染比例/锐化，默认 TAA2 1:1 不变）与 **AMD FSR 3 帧生成**（显式派发，默认关闭 0 DLL 加载，4K 独立 UI RT，随包内置官方签名 AMD FidelityFX SDK 2.0 运行库 83.34 MiB，补录极高预设 129 条 PSO 入内置热集）；② **原生 Mod 加载器**（`Mods/<名称>/`，设置页「MOD 管理」支持 `ws_start/ws_stop` 热启停，手机主屏第 11 格原生 Mod 图标，严格 10 节 W^X PE 修复 `.reloc` 升序恢复 ASLR，键盘改走 `WM_KEY*` 消除浮层按键穿透）；③ **键鼠体验升级**（驾驶自由视角不再强制自动回正、偷车打火改成长按 `R` 1.8 s + 360° `[R]` 环、修复 BUG #18 长按 `↑` 手机 AI 窥视与 BUG #19 武器柜 `[TAB]` 装备/`Q` 不冲突；Xbox 手柄 100% 原样透传）；④ **BUG #20/21 根治**（异步重叠 I/O + 线程局部解压 + FIFO 调度使剧情切镜落位提速超 50%；修复 `Alt`/系统菜单/最小化/长局 `Alt+F4` 被看门狗误杀 `0xDEAD6903`）。1440p 1:1 最高画质默认档（TAA2 1:1、帧生成关）RX 9070 实测：市中心 **`61.49 fps`**（`16.26 ms`, `1% low 24.23 ms`）/ 驾驶 **`56.23 fps`**（`17.78 ms`, `1% low 24.50 ms`, `>33.3 ms = 0`）/ 干净首局 `cold_compile=0 / load_miss=0 / fg_fresh_pso=0`。已完成实机验证的硬件：**AMD RX 9070 16 GB（Win11）**、**AMD RDNA2 集显 `0x13C0`（Win11）**、**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2，Phase 4 验证 FSR 67% + FG 达 `Nat 30 -> Disp 60`，合入终版未追加远程复测）**。每版更新公告见下方。
 >
 > **开源声明（GNU GPL v3.0）**：本项目的**核心原生运行库源码（`runtime/native/`、`runtime/platform/`）与离线转译工具链源码（`tools/pe_relinker/`、`tools/rpf9_cooker/`、`tools/bink_cooker/`、`tools/pso_prewarm/`、`tools/shader_compiler/`、`tools/arch_guard/` 等）现已全面以 GNU GPL v3.0 开源**，欢迎任何人审阅源码、运行 `bridge_guard.py` 并自行从源码构建，独立验证“零运行时转发、零翻译、纯原生 D3D12”。
 > - GitHub 仓库：https://github.com/Native-Game-S/doomsday
@@ -28,9 +28,32 @@
 
 ---
 
-## 更新公告（`0.0.17a`）
+## 更新公告（`0.0.18`）
 
-### doomsday 0.0.17a 键鼠热修小版本（基于 `0.0.17`，仅含此 1 项修复，零重译免预热）
+### doomsday 0.0.18 大版本更新（超分 / 帧生成 / 逐项画质设置页 / 原生 Mod / 键鼠与 BUG #18–#21）
+
+- **新增游戏内「显示设置 / 画质设置」原生页、AMD FSR 3.1+ 超分与 AMD FSR 3 帧生成**：
+  - 暂停菜单新增逐项可调的显示与画质设置页（66 项活跃画质项 + 14 项专家流送项，15 秒分辨率确认回滚、实时 DXGI 显存条、`F10` 精简/详细双口径 OSD）；
+  - 原生集成 **AMD FSR 3.1+ 超分**（可调渲染比例与 RCAS 锐化，默认保持 TAA2 1:1 零画质降级）与 **AMD FSR 3 帧生成**（显式派发 `NO_SWAPCHAIN_CONTEXT_NOTIFY`，设置页手动开启、默认关闭时 `0` 次加载 FG DLL，支持 4K 独立 UI 渲染目标，OSD 强制双口径 `Nat XX -> Disp ZZ [FG x2]`）；
+  - 随发布包内置官方签名 **AMD FidelityFX SDK 2.0** 三个 MIT 运行库（`loader` + `upscaler` 55.00 MiB + `framegeneration` 28.30 MiB，合计 83.34 MiB）并由启动器自动同步至转译目录，同时补录极高预设 129 条 PSO 入随包内置热集（清单 `106,696` 行、热种子 `3,594` 键、干净首局 `cold_compile=0 / load_miss=0 / fg_fresh_pso=0`）。
+- **新增原生 Mod 加载器与手机 Mod 图标**：
+  - 支持扫描 `Mods/<名称>/` 目录与 `ws_start`/`ws_stop` 热启停修改器（如 `WorldSmith`），在设置页提供原生 **「MOD 管理」** 顶栏页签并在手机主屏第 11 格注入原生 **「Mod」** 图标入口（无 Mod 时零开销）；
+  - 重构为严格 10 节 W^X PE 布局并修复 `.reloc` 页升序恢复 ASLR，同时键盘采集改走标准 Win32 `WM_KEY*` 路径原生遵循 `WH_KEYBOARD_LL` 消除浮层按键穿透。
+- **键鼠体验专项修复（Xbox 手柄 100% 原样透传）**：
+  - **驾驶自由视角不再强制自动回正**：构建期改写 `camOrbitOrientationComponent`（`0x007c5ee1`），键鼠驾车停手零漂移，切手柄瞬间恢复原版自动回正；
+  - **偷车打火改成长按 `R` 1.80 s**：砍掉旧左键/空格/回车与假双摇杆模拟，直驱 360° `[R]` 进度环与教学文案，松手回落，手柄双半圆原样透传；
+  - **BUG #18 & #19**：新增 250 ms 按键手势仲裁器与仅哈希 `ActionNode` 解析（短按 `↑` 开手机、长按 `↑` 进 AI 窥视互不误触）；武器柜迁至 `[TAB] 装备`、`87` 复归 `RMB` 并新增活跃提示掩体抑制（`Q` 不再冲突）。
+- **核心流送加载与稳定性修复（BUG #20 & #21）**：
+  - **BUG #20（剧情切镜建筑与室内加载慢）**：`pc_storage.rs` 落地 `FILE_FLAG_OVERLAPPED` 异步重叠读、线程局部可复用 `zlib` 解压、跨队列 FIFO 公平调度与积压滞回突发并发，RX 9070 实测 `mark_005` 切镜落位耗时由 `7.99 s` 降至 **`3.78 s`（提速 `-52.7%`）**；
+  - **BUG #21（看门狗 `0xDEAD6903` 误杀）**：吞并独立 `Alt` 触发的 `SC_KEYMENU` / `SC_MOUSEMENU` 系统菜单激活，在模态循环/拖拽/最小化期间暂停 15 秒无新帧看门狗（绝不放松 3 秒 GPU/Present 熔断），`WM_CLOSE` 置干净退出标志并改 `256 KiB BufWriter` 刷盘，`Alt` 静置 20+ s 稳态不中断、`Alt+F4` 干净退出 `ExitCode=0`。
+- **增量升级说明**：
+  - 已完成 `0.0.17` / `0.0.17a` 转译的用户升级后自动跳过约 280 GB 大文件、全部 789 条视频与着色器（Steps 1–6），仅自动同步 FFX 运行库并快速重跑第 7 步主程序重链接与第 8 步最新 PSO 种子（约数秒至十余秒）即可游玩。
+- **已知问题（诚实说明）**：
+  - **均帧与 1% low 倍率（默认 1440p 1:1 最高画质、TAA2、帧生成关）**：RX 9070 稳态实测 `city_1209` **`16.26 ms (61.49 fps, 1% low 24.23 ms [1.49×], >33.3=1)`**、`drive_real` **`17.78 ms (56.23 fps, 1% low 24.50 ms [1.38×], >33.3=0)`**——默认 1:1 下 `drive_real` 均帧与 1% low 倍率仍未全线达目标线（可通过新开放的画质设置页 / FSR 3.1+ 超分或帧生成按需调节）；
+  - **需重启生效画质项**：画质页中 `25` 项（含部分极高预设项）属于 `Restart-Only`，修改后需重启游戏生效；
+  - **未覆盖硬件与环境**：HDR（当前 SDR 交换链置灰）、双实体屏跨屏切换、高刷物理 VRR 屏肉眼帧生成手感、6 核 12 线程物理机及合入终版在远程 **RTX 4060 Ti** 上的回归未在本轮重测（Phase 4 独立分支已验证 RTX 4060 Ti 1440p FSR 67% + FG `Nat 30 -> Disp 60`）。
+
+### 历史版本摘要（`0.0.17a`）
 
 - **第一章终局《游客陷阱》「狂点左键」挣扎 QTE 点不动修复（P0，Xbox 手柄 100% 原样透传）**：
   - **纯原生补齐 `ActionNode::DispatchInputEvent (0x041c6040)` 事件派发**：RAGE 挣扎条状态机（`0x04672fa0 → 0x04673b10`）与近战连击输入缓冲（`cb3 @ 0x04639240`）不轮询通道当前值，只依赖动作节点回调事件（`cb1 @ 0x046558a0`、`cb2 @ 0x046558c0`、`cb3`）；补齐无白名单通用派发并严格按 `SimpleBinding` 原生触发模式分流（`mode == 3` 上升沿 1:1 计次，`mode == 6` 按住连发）；
@@ -139,9 +162,9 @@
 
 ---
 
-## 配置要求（以 `0.0.17` 时点为准）
+## 配置要求（以 `0.0.18` 时点为准）
 
-> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.17`**（tag `v0.0.17`）的实测状态为准，不夸大、不隐瞒已知限制。
+> **诚实说明**：以下硬件与系统兼容性结论均以当前正式发布版本 **`0.0.18`**（tag `v0.0.18`）的实测状态为准，不夸大、不隐瞒已知限制。
 
 ### 配置一览
 
@@ -179,7 +202,7 @@
 
 ## 下载与转译使用说明
 
-1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)，含 `doomsday-0.0.16.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
+1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)，含 `doomsday-0.0.18.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
 2. 双击 `doomsday启动器.exe`，依次指定：
    - **游戏本体位置**：你合法自备的 Xbox Series 原版文件目录（版本 `1.0.2.1`，程序对其严格只读）；
    - **游戏转译目录**：独立、可写、剩余空间 **≥ 320 GB** 的固态硬盘目录（例如 `E:\doomsday`）。
@@ -234,12 +257,13 @@ cargo build --release --locked --workspace
 #### 运行核心单元测试与架构守卫
 
 ```powershell
-# 原生图形后端单测（118 项）与平台服务/键鼠单测（65 项）
+# 原生图形后端单测（135 项）、平台服务/键鼠单测（97 项）与工具单测（合计 328 项）
 cargo test --release --locked -p gta6_native --lib
 cargo test --release --locked -p gta6_platform --lib
 cargo test --release --locked -p pe_relinker
 cargo test --release --locked -p rpf9_cooker
 cargo test --release --locked -p bink_cooker
+cargo test --release --locked -p pso_prewarm
 
 # 架构守卫：校验 runtime/ 行数、桥特征标记与 4B/5B 逐项清单（期望 EXIT 0）
 python tools/arch_guard/bridge_guard.py --report --check-inventory
@@ -255,7 +279,7 @@ $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=home$([char]31)--remap
 cargo build --release --locked --workspace
 ```
 
-在同版本 Rust 工具链下，上述命令生成的 `doomsday_native.dll`、`doomsday_platform.dll`、`pe_relinker.exe`、`rpf9_cooker.exe`、`bink_cooker.exe`、`shader_compiler.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`xm_c.dll` 与 `doomsday-0.0.17a.zip` 内发布产物 **9/9 逐字节 SHA-256 完全一致**（详见 [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6）。
+在同版本 Rust 工具链下，上述命令生成的 `doomsday_native.dll`、`doomsday_platform.dll`、`pe_relinker.exe`、`rpf9_cooker.exe`、`bink_cooker.exe`、`shader_compiler.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`xm_c.dll` 与 `doomsday-0.0.18.zip` 内发布产物 **9/9 逐字节 SHA-256 完全一致**（详见 [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6）。
 
 ---
 
@@ -360,7 +384,8 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `doomsday-0.0.15`（`seq=868`，[`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
 | `doomsday-0.0.16`（`seq=881`，[`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
 | `doomsday-0.0.17`（`seq=904`，[`v0.0.17`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
-| **`doomsday-0.0.17a`**（`seq=910`，[`v0.0.17a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17a)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；核心源码现已全面以 GPL-3.0 开源。 |
+| `doomsday-0.0.17a`（`seq=910`，[`v0.0.17a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17a)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；核心源码现已全面以 GPL-3.0 开源。 |
+| **`doomsday-0.0.18`**（`seq=949`，[`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；全部 0.0.18 核心源码同步于 `main`/`source` 与 `v0.0.18`（GPL-3.0）。 |
 
 ---
 
@@ -370,12 +395,13 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 .
 ├── Cargo.toml                        # 完整 9-crate Rust 工作区（runtime + 全部离线工具）
 ├── Cargo.lock                        # 锁定 Rust 依赖版本，支持离线/可复现构建
-├── VERSION                           # 当前语义化版本号（0.0.17a）
+├── VERSION                           # 当前语义化版本号（0.0.18）
 ├── COPYING                           # GNU GPL v3.0 完整正文
 ├── LICENSE                           # 组件许可边界总览（核心 GPL-3.0 / 启动器 MIT）
-├── THIRD_PARTY_NOTICES.txt           # 第三方宽松许可与微软可再分发组件声明
+├── THIRD_PARTY_NOTICES.txt           # 第三方宽松许可与微软/AMD 可再分发组件声明
 ├── AGENTS.md                         # 零桥原生移植架构约束与验收规则
 ├── README.md / README.en.md          # 中英文项目说明、构建指南与发版记录
+├── mods_sdk/ / examples/             # GNU GPL v3.0：原生 Mod 纯 C ABI 头文件与示例 Mod
 ├── runtime/                          # GNU GPL v3.0：原生核心运行库源码
 │   ├── minidump.rs                   # 黑匣子崩溃转储辅助
 │   ├── native/                       # doomsday_native.dll（D3D12 原生图形/内存/同步/DXR/OSD）

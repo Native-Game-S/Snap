@@ -238,3 +238,11 @@ EXPORTS
     gta6_native_frame_elapsed_ge_lag
     gta6_native_frame_elapsed_rva_ge_lag
     gta6_native_frame_elapsed_rva_ge_lag_signed
+    gta6_native_select_upscaler_mode
+    gta6_native_fsr_get_render_res
+    gta6_native_settings_get_flat
+    gta6_native_settings_apply_flat
+    gta6_native_settings_display_rollback_cmd
+    gta6_native_settings_query_status
+    gta6_native_settings_get_displays_text
+    gta6_native_upscaler_dispatch_hook

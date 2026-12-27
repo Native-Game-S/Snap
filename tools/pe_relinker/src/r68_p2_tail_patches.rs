@@ -165,7 +165,11 @@ impl CodeBuf {
     }
 }
 
-pub(crate) fn emit_r68_p2_tail_stub(stub_rva: u32, kind: R68P2TailStub) -> Result<Vec<u8>> {
+pub(crate) fn emit_r68_p2_tail_stub(
+    stub_rva: u32,
+    kind: R68P2TailStub,
+    f01_cache_rva: u32,
+) -> Result<Vec<u8>> {
     match kind {
         R68P2TailStub::F10MatDecayExp => emit_f10_mat_decay_exp_impl(
             stub_rva,
@@ -187,9 +191,14 @@ pub(crate) fn emit_r68_p2_tail_stub(stub_rva: u32, kind: R68P2TailStub) -> Resul
         R68P2TailStub::F17PedDirtThrottleDt => {
             emit_f17_ped_dirt_throttle_dt_impl(stub_rva, 0x0296_9682, 0x0296_979d)
         }
-        R68P2TailStub::F01DisturberTrail30HzGate => {
-            emit_f01_disturber_trail_30hz_gate_impl(stub_rva, 0x00aa_2caf, 0x2d2e4, 0x34, 0x2d1c0)
-        }
+        R68P2TailStub::F01DisturberTrail30HzGate => emit_f01_disturber_trail_30hz_gate_impl(
+            stub_rva,
+            0x00aa_2caf,
+            0x2d2e4,
+            0x34,
+            0x2d1c0,
+            Some(f01_cache_rva),
+        ),
         R68P2TailStub::F15SecMoKa4Dec => emit_f15_secmo_ka_dec_impl(
             stub_rva,
             RVA_SYS_DT,
@@ -425,14 +434,17 @@ fn emit_f17_ped_dirt_throttle_dt_impl(
 /// per-grid `swe_30hz_seq` change (`[rbx + seq_off]`) or reset (`[rbx + rst0] | [rbx + rst1]`).
 /// Runs AFTER all D3D12 SRV/UAV barriers and grid-shift `0x5a760` in `0x00aa2af0` so resource
 /// states are 100% identical whether dispatched or skipped.
-/// Uses an inline 4-slot RW table (`(u64 grid_ptr, u32 last_seq, u32 pad)`) inside `.gta6pc`
-/// (`0xE000_0060` RWX section). Clobbers only dead GPRs `rax, rcx, rdx, r8, r9`.
+/// Uses a 4-slot RW table (`(u64 grid_ptr, u32 last_seq, u32 pad)`, 64 B zero-initialized):
+/// when `slot_table_rva` is `Some(rva)` (production W^X build), points RIP-relatively into the
+/// RW BSS arena (`rw_bss_arena`) so the emitted stub is strictly RX; when `None` (legacy test),
+/// appends the 64 B table inline. Clobbers only dead GPRs `rax, rcx, rdx, r8, r9`.
 fn emit_f01_disturber_trail_30hz_gate_impl(
     stub_rva: u32,
     dispatch_epilogue_rva: u32,
     seq_off: u32,
     rst0_off: u8,
     rst1_off: u32,
+    slot_table_rva: Option<u32>,
 ) -> Result<Vec<u8>> {
     let mut cb = CodeBuf::new(stub_rva);
 
@@ -446,9 +458,15 @@ fn emit_f01_disturber_trail_30hz_gate_impl(
     cb.emit(&rst1_off.to_le_bytes());
 
     // lea rdx, [rip + slot_table]
-    cb.emit(&[0x48, 0x8D, 0x15]);
-    let lea_disp_off = cb.code.len();
-    cb.emit(&[0, 0, 0, 0]);
+    let inline_lea_disp_off = if let Some(table_rva) = slot_table_rva {
+        cb.emit_rip_rva(&[0x48, 0x8D, 0x15], table_rva);
+        None
+    } else {
+        cb.emit(&[0x48, 0x8D, 0x15]);
+        let off = cb.code.len();
+        cb.emit(&[0, 0, 0, 0]);
+        Some(off)
+    };
 
     // mov r8d, 4
     cb.emit(&[0x41, 0xB8, 0x04, 0x00, 0x00, 0x00]);
@@ -520,13 +538,15 @@ fn emit_f01_disturber_trail_30hz_gate_impl(
         0xC3,                   // ret
     ]);
 
-    // 8-byte aligned inline 4-slot RW table (64 B zero-initialized)
-    while cb.code.len() % 8 != 0 {
-        cb.code.push(0xCC);
+    if let Some(lea_disp_off) = inline_lea_disp_off {
+        // 8-byte aligned inline 4-slot RW table (64 B zero-initialized)
+        while cb.code.len() % 8 != 0 {
+            cb.code.push(0xCC);
+        }
+        let table_off = cb.code.len();
+        cb.patch_rel32_local(lea_disp_off, table_off)?;
+        cb.code.extend_from_slice(&[0u8; 64]);
     }
-    let table_off = cb.code.len();
-    cb.patch_rel32_local(lea_disp_off, table_off)?;
-    cb.code.extend_from_slice(&[0u8; 64]);
 
     cb.finish()
 }
@@ -656,6 +676,8 @@ mod tests {
 
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
     const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
     unsafe extern "system" {
@@ -665,6 +687,12 @@ mod tests {
             alloc_type: u32,
             protect: u32,
         ) -> *mut std::ffi::c_void;
+        fn VirtualProtect(
+            addr: *mut std::ffi::c_void,
+            size: usize,
+            new_protect: u32,
+            old_protect: *mut u32,
+        ) -> i32;
         fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, free_type: u32) -> i32;
     }
 
@@ -1052,8 +1080,8 @@ mod tests {
         ];
         mem[0x080..0x080 + epilogue.len()].copy_from_slice(epilogue);
 
-        // Emit stub at 0x100 with FakeGrid offsets: seq=8, rst0=0, rst1=4
-        let stub = emit_f01_disturber_trail_30hz_gate_impl(0x100, 0x080, 8, 0, 4).unwrap();
+        // Emit stub at 0x100 with FakeGrid offsets: seq=8, rst0=0, rst1=4 (inline table)
+        let stub = emit_f01_disturber_trail_30hz_gate_impl(0x100, 0x080, 8, 0, 4, None).unwrap();
         mem[0x100..0x100 + stub.len()].copy_from_slice(&stub);
 
         // Harness matching 0x00aa2af0 prologue (rcx=grid*, rdx=cmd*, r8d=groups):
@@ -1148,6 +1176,110 @@ mod tests {
                 "fps={fps}: steps={steps} (expected ~300 in 10s)"
             );
         }
+    }
+
+    #[test]
+    fn f01_disturber_trail_30hz_gate_strict_wx_rx_code_rw_bss() {
+        #[repr(C)]
+        struct FakeGrid {
+            rst0: u8,
+            _pad0: [u8; 3],
+            rst1: u8,
+            _pad1: [u8; 3],
+            seq: u32,
+        }
+        #[repr(C)]
+        struct FakeCmdVtbl {
+            pad: [usize; 0x160 / 8],
+            dispatch: usize,
+        }
+        #[repr(C)]
+        struct FakeCmd {
+            vtbl: *const FakeCmdVtbl,
+            calls: u32,
+        }
+        extern "win64" fn fake_dispatch(cmd: *mut FakeCmd, _x: u32, _y: u32, _z: u32) {
+            unsafe {
+                (*cmd).calls += 1;
+            }
+        }
+
+        // Allocate 2 adjacent 4 KiB pages: page 0 = strictly RX code, page 1 = strictly RW BSS!
+        let buf = ExecBuf::new(8192);
+        let mem = unsafe { std::slice::from_raw_parts_mut(buf.ptr, 8192) };
+        mem[..4096].fill(0xCC);
+        mem[4096..].fill(0x00);
+
+        let epilogue: &[u8] = &[
+            0x48, 0x83, 0xC4, 0x38,
+            0x5B, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5E, 0x41, 0x5F,
+            0x48, 0xFF, 0xE0,
+        ];
+        mem[0x080..0x080 + epilogue.len()].copy_from_slice(epilogue);
+
+        // Emit stub at 0x100 pointing its 64B slot table to 0x1000 (RW page 1)
+        let stub =
+            emit_f01_disturber_trail_30hz_gate_impl(0x100, 0x080, 8, 0, 4, Some(0x1000)).unwrap();
+        let stub_inline =
+            emit_f01_disturber_trail_30hz_gate_impl(0x100, 0x080, 8, 0, 4, None).unwrap();
+        assert!(
+            stub.len() + 64 <= stub_inline.len(),
+            "W^X stub must omit inline 64B mutable table"
+        );
+        mem[0x100..0x100 + stub.len()].copy_from_slice(&stub);
+
+        let mut h = vec![
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53,
+            0x48, 0x83, 0xEC, 0x38,
+            0x48, 0x89, 0xCB,
+            0x48, 0x89, 0xD6,
+            0x44, 0x89, 0xC7,
+            0xE9,
+        ];
+        let d100 = (0x100i32) - ((h.len() as i32) + 4);
+        h.extend_from_slice(&d100.to_le_bytes());
+        mem[0x000..h.len()].copy_from_slice(&h);
+
+        // Enforce hardware W^X via VirtualProtect: page 0 = PAGE_EXECUTE_READ, page 1 = PAGE_READWRITE!
+        let mut old = 0u32;
+        assert_ne!(
+            unsafe { VirtualProtect(buf.ptr as *mut _, 4096, PAGE_EXECUTE_READ, &mut old) },
+            0
+        );
+        assert_ne!(
+            unsafe {
+                VirtualProtect(
+                    buf.ptr.add(4096) as *mut _,
+                    4096,
+                    PAGE_READWRITE,
+                    &mut old,
+                )
+            },
+            0
+        );
+
+        let run: extern "win64" fn(*const FakeGrid, *mut FakeCmd, u32) =
+            unsafe { std::mem::transmute(buf.ptr) };
+        let vtbl = FakeCmdVtbl {
+            pad: [0; 0x160 / 8],
+            dispatch: fake_dispatch as *const () as usize,
+        };
+        let mut cmd = FakeCmd { vtbl: &vtbl, calls: 0 };
+        let mut g0 = FakeGrid { rst0: 0, _pad0: [0; 3], rst1: 0, _pad1: [0; 3], seq: 42 };
+
+        run(&g0, &mut cmd, 16);
+        assert_eq!(cmd.calls, 1);
+        run(&g0, &mut cmd, 16);
+        assert_eq!(cmd.calls, 1);
+        g0.seq = 43;
+        run(&g0, &mut cmd, 16);
+        assert_eq!(cmd.calls, 2);
+
+        // Verify the slot table in RW page 1 recorded g0's pointer and seq=43
+        let recorded_ptr = unsafe { (buf.ptr.add(4096) as *const usize).read() };
+        let recorded_seq = unsafe { (buf.ptr.add(4096 + 8) as *const u32).read() };
+        assert_eq!(recorded_ptr, (&g0 as *const FakeGrid) as usize);
+        assert_eq!(recorded_seq, 43);
     }
 
     #[test]

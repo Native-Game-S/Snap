@@ -195,6 +195,13 @@ pub fn emit_agility_sdk_exports(
     write_u32(pe, dd_export_off + 4, export_dir_size);
 
     // 5. Emit IMAGE_REL_BASED_DIR64 base relocation for `D3D12SDKPath` (8-byte VA pointer).
+    //
+    // CRITICAL Windows PE/ASLR invariant: `ntoskrnl!NtCreateSection(SEC_IMAGE)` requires every
+    // base-relocation block in `DataDirectory[5]` (`.reloc`) to appear in strictly ascending
+    // `VirtualAddress` page order with no duplicate page blocks. An out-of-order block (e.g.
+    // appending `.retplne` page `0x0af3c000` after `.tls` page `0x0af3e000`) causes Windows to
+    // silently disable ASLR + HIGH_ENTROPY_VA and pin the EXE to its preferred `ImageBase`,
+    // saturating low VA space right below `0x140000000`. Always insert/merge in sorted page order.
     let dd_reloc_off = opt_off + 112 + 5 * 8;
     let orig_reloc_rva = read_u32(pe, dd_reloc_off);
     let orig_reloc_size = read_u32(pe, dd_reloc_off + 4);
@@ -216,20 +223,65 @@ pub fn emit_agility_sdk_exports(
                 orig_end <= pe.len(),
                 "existing base relocation directory exceeds PE file size"
             );
-            // Validate existing reloc block chain terminates cleanly on `orig_end`.
+            // Parse & validate existing reloc blocks, then insert/merge `reloc_entry` in strictly
+            // ascending `VirtualAddress` order so Windows ASLR / HIGH_ENTROPY_VA remains active.
+            let mut blocks: Vec<(u32, Vec<u8>)> = Vec::new();
             let mut cursor = orig_reloc_off;
             while cursor < orig_end {
                 anyhow::ensure!(
                     cursor + 8 <= orig_end,
                     "truncated base relocation block header at file offset {cursor:#x}"
                 );
+                let blk_va = read_u32(pe, cursor);
                 let blk_size = read_u32(pe, cursor + 4) as usize;
                 anyhow::ensure!(
                     blk_size >= 8 && blk_size % 4 == 0 && cursor + blk_size <= orig_end,
                     "invalid base relocation block size {blk_size} at file offset {cursor:#x}"
                 );
+                blocks.push((blk_va, pe[cursor..cursor + blk_size].to_vec()));
                 cursor += blk_size;
             }
+            if let Some((_, existing_blk)) = blocks.iter_mut().find(|(va, _)| *va == reloc_page_rva)
+            {
+                let mut entries: Vec<u16> = existing_blk[8..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .filter(|&e| (e >> 12) != 0)
+                    .collect();
+                if !entries.contains(&reloc_entry) {
+                    entries.push(reloc_entry);
+                }
+                entries.sort_by_key(|&e| (e & 0xFFF, e >> 12));
+                if entries.len() % 2 != 0 {
+                    entries.push(0); // IMAGE_REL_BASED_ABSOLUTE 4-byte alignment padding
+                }
+                let merged_sz = 8 + entries.len() * 2;
+                let mut merged = Vec::with_capacity(merged_sz);
+                merged.extend_from_slice(&reloc_page_rva.to_le_bytes());
+                merged.extend_from_slice(&(merged_sz as u32).to_le_bytes());
+                for e in entries {
+                    merged.extend_from_slice(&e.to_le_bytes());
+                }
+                *existing_blk = merged;
+            } else {
+                blocks.push((reloc_page_rva, reloc_block.to_vec()));
+            }
+            blocks.sort_by_key(|(va, _)| *va);
+            for win in blocks.windows(2) {
+                anyhow::ensure!(
+                    win[0].0 < win[1].0,
+                    "non-monotonic base relocation page order: {:#x} then {:#x}",
+                    win[0].0,
+                    win[1].0
+                );
+            }
+            let total_bytes: usize = blocks.iter().map(|(_, b)| b.len()).sum();
+            let mut rebuilt = Vec::with_capacity(total_bytes);
+            for (_, b) in &blocks {
+                rebuilt.extend_from_slice(b);
+            }
+            let new_reloc_size = u32::try_from(rebuilt.len())
+                .context("rebuilt base relocation directory exceeds u32")?;
 
             let reloc_sec_idx = sections
                 .iter()
@@ -239,24 +291,26 @@ pub fn emit_agility_sdk_exports(
                 })
                 .context("existing base relocation section not found")?;
             let reloc_sec = sections[reloc_sec_idx];
-            let end_in_sec = (orig_reloc_rva - reloc_sec.vaddr) + orig_reloc_size;
-            let new_reloc_size = orig_reloc_size + 12;
+            let new_end_in_sec = (orig_reloc_rva - reloc_sec.vaddr) + new_reloc_size;
+            let new_end_off = orig_reloc_off + rebuilt.len();
+            let slack_is_zero = if new_end_off > orig_end {
+                new_end_off <= pe.len() && pe[orig_end..new_end_off].iter().all(|&b| b == 0)
+            } else {
+                true
+            };
+            let can_write_in_place = new_end_in_sec <= reloc_sec.raw_size && slack_is_zero;
 
-            let can_append_in_place = end_in_sec + 12 <= reloc_sec.raw_size
-                && orig_end + 12 <= pe.len()
-                && pe[orig_end..orig_end + 12].iter().all(|&b| b == 0);
-
-            if can_append_in_place {
-                pe[orig_end..orig_end + 12].copy_from_slice(&reloc_block);
+            if can_write_in_place {
+                pe[orig_reloc_off..new_end_off].copy_from_slice(&rebuilt);
+                if new_end_off < orig_end {
+                    pe[new_end_off..orig_end].fill(0);
+                }
                 write_u32(pe, dd_reloc_off + 4, new_reloc_size);
-                let new_vsize = reloc_sec.vsize.max(end_in_sec + 12);
+                let new_vsize = reloc_sec.vsize.max(new_end_in_sec);
                 write_u32(pe, sec_tbl_off + reloc_sec_idx * 40 + 8, new_vsize);
                 (true, orig_reloc_rva, new_reloc_size)
             } else {
-                let mut combined = Vec::with_capacity(new_reloc_size as usize);
-                combined.extend_from_slice(&pe[orig_reloc_off..orig_end]);
-                combined.extend_from_slice(&reloc_block);
-                let new_rva = push_bytes(sec_buf, new_sec_rva, &combined, 4);
+                let new_rva = push_bytes(sec_buf, new_sec_rva, &rebuilt, 4);
                 write_u32(pe, dd_reloc_off, new_rva);
                 write_u32(pe, dd_reloc_off + 4, new_reloc_size);
                 (false, new_rva, new_reloc_size)
@@ -440,5 +494,84 @@ mod tests {
         assert_eq!(read_u32(&sec_buf, rel_off + 12), summary.sdk_path_ptr_rva & !0xFFF);
         assert_eq!(read_u32(&sec_buf, rel_off + 16), 12);
         assert_eq!(read_u16(&sec_buf, rel_off + 20) >> 12, IMAGE_REL_BASED_DIR64);
+    }
+
+    #[test]
+    fn inserts_reloc_block_in_strict_ascending_page_order_for_aslr() {
+        // Mirror real 10-section PE layout where Agility SDK exports land in `.retplne` (e.g. page
+        // `0x3000`) BEFORE the final existing `.reloc` page (e.g. `.tls` page `0x5000`).
+        // Windows `NtCreateSection(SEC_IMAGE)` silently disables ASLR if `.reloc` is out of order!
+        let (mut pe, opt_off, sec_tbl_off, mut sections, _new_sec_rva) =
+            build_synthetic_pe(false, 64);
+        // Write 2 existing reloc blocks: page 0x1000 (12B) followed by page 0x5000 (12B).
+        write_u32(&mut pe, 0x800, 0x1000);
+        write_u32(&mut pe, 0x804, 12);
+        write_u16(&mut pe, 0x808, (IMAGE_REL_BASED_DIR64 << 12) | 0x10);
+        write_u16(&mut pe, 0x80A, 0);
+        write_u32(&mut pe, 0x80C, 0x5000);
+        write_u32(&mut pe, 0x810, 12);
+        write_u16(&mut pe, 0x814, (IMAGE_REL_BASED_DIR64 << 12) | 0x20);
+        write_u16(&mut pe, 0x816, 0);
+        write_u32(&mut pe, opt_off + 112 + 5 * 8 + 4, 24);
+        sections[1].vsize = 24;
+        write_u32(&mut pe, sec_tbl_off + 40 + 8, 24);
+
+        let mut sec_buf = Vec::new();
+        let summary = emit_agility_sdk_exports(
+            &mut pe,
+            opt_off,
+            sec_tbl_off,
+            &sections,
+            0x3000,
+            &mut sec_buf,
+        )
+        .expect("emit_agility_sdk_exports sorted insert");
+
+        assert!(summary.reloc_in_place);
+        assert_eq!(summary.reloc_dir_rva, 0x2000);
+        assert_eq!(summary.reloc_dir_size, 36);
+        // Resulting blocks MUST be strictly ascending: 0x1000 < 0x3000 < 0x5000.
+        assert_eq!(read_u32(&pe, 0x800), 0x1000);
+        assert_eq!(read_u32(&pe, 0x804), 12);
+        assert_eq!(read_u32(&pe, 0x80C), 0x3000);
+        assert_eq!(read_u32(&pe, 0x810), 12);
+        assert_eq!(read_u16(&pe, 0x814) >> 12, IMAGE_REL_BASED_DIR64);
+        assert_eq!(u32::from(read_u16(&pe, 0x814) & 0xFFF), summary.sdk_path_ptr_rva & 0xFFF);
+        assert_eq!(read_u32(&pe, 0x818), 0x5000);
+        assert_eq!(read_u32(&pe, 0x81C), 12);
+        assert_eq!(read_u16(&pe, 0x820), (IMAGE_REL_BASED_DIR64 << 12) | 0x20);
+    }
+
+    #[test]
+    fn merges_reloc_entry_into_existing_page_block_without_duplicate_pages() {
+        let (mut pe, opt_off, sec_tbl_off, sections, _new_sec_rva) =
+            build_synthetic_pe(false, 64);
+        // Existing block already covers page 0x3000 with one entry at +0x100 (padded with 0).
+        write_u32(&mut pe, 0x800, 0x3000);
+        write_u32(&mut pe, 0x804, 12);
+        write_u16(&mut pe, 0x808, (IMAGE_REL_BASED_DIR64 << 12) | 0x100);
+        write_u16(&mut pe, 0x80A, 0);
+
+        let mut sec_buf = Vec::new();
+        let summary = emit_agility_sdk_exports(
+            &mut pe,
+            opt_off,
+            sec_tbl_off,
+            &sections,
+            0x3000,
+            &mut sec_buf,
+        )
+        .expect("emit_agility_sdk_exports merge");
+
+        assert!(summary.reloc_in_place);
+        // Two DIR64 entries fit into the exact same 12-byte block (replacing the 0 padding slot!).
+        assert_eq!(summary.reloc_dir_size, 12);
+        assert_eq!(read_u32(&pe, 0x800), 0x3000);
+        assert_eq!(read_u32(&pe, 0x804), 12);
+        let e0 = read_u16(&pe, 0x808);
+        let e1 = read_u16(&pe, 0x80A);
+        assert_eq!(e0 >> 12, IMAGE_REL_BASED_DIR64);
+        assert_eq!(u32::from(e0 & 0xFFF), summary.sdk_path_ptr_rva & 0xFFF);
+        assert_eq!(e1, (IMAGE_REL_BASED_DIR64 << 12) | 0x100);
     }
 }

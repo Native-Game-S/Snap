@@ -190,6 +190,7 @@ static SUBMISSION_FROZEN: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_EXITING: AtomicBool = AtomicBool::new(false);
 static LAST_PRESENT_FRAME: AtomicU64 = AtomicU64::new(0);
 static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WINDOW_PAUSE_EXIT_MS: AtomicU64 = AtomicU64::new(0);
 static IN_PRESENT_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static GPU_WD_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_FENCE_ADVANCE_MS: AtomicU64 = AtomicU64::new(0);
@@ -747,6 +748,10 @@ pub fn loading_pso_max_ms() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoadingWatchdogDecision {
     Ok,
+    WindowPaused {
+        reason: &'static str,
+        elapsed_ms: u64,
+    },
     CompilingShaders {
         elapsed_ms: u64,
         since_last_pso_ms: u64,
@@ -760,8 +765,16 @@ pub(crate) enum LoadingWatchdogDecision {
 }
 
 /// Pure decision function for between-Present loading stall checks (`in_present == false`).
-/// Resets the loading timer to `last_pso_complete_ms` ONLY when GPU fences are healthy and
-/// foreground PSO compilation is actively making progress, bounded by `pso_max_ms` (default 180s).
+/// - Pauses the 15s between-Present loading timer when the window is legitimately in a Win32
+///   modal menu loop, interactive drag/resize (`WM_ENTERSIZEMOVE`), or minimized state AND all
+///   GPU queues are healthy (`gpu_fences_all_ok == true`). Never relaxes GPU fence (>3s),
+///   `inside_present` (>3s), or `DeviceRemoved` circuit breakers.
+/// - After exiting such a pause, measures stall time from `max(last_present_ms, last_window_pause_exit_ms)`
+///   so resuming from a >15s pause never false-trips before the next frame presents, while a real
+///   post-resume hang still trips at `load_lim_ms`.
+/// - Resets the loading timer to `last_pso_complete_ms` ONLY when GPU fences are healthy and
+///   foreground PSO compilation is actively making progress, bounded by `pso_max_ms` (default 180s).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_loading_watchdog(
     now_ms: u64,
     last_present_ms: u64,
@@ -771,32 +784,44 @@ pub(crate) fn eval_loading_watchdog(
     pso_fg_calls: u64,
     last_pso_complete_ms: u64,
     gpu_fences_all_ok: bool,
+    window_pause_reason: Option<&'static str>,
+    last_window_pause_exit_ms: u64,
 ) -> LoadingWatchdogDecision {
     let since_present = now_ms.saturating_sub(last_present_ms);
-    if since_present < load_lim_ms {
+    if gpu_fences_all_ok {
+        if let Some(reason) = window_pause_reason {
+            return LoadingWatchdogDecision::WindowPaused {
+                reason,
+                elapsed_ms: since_present,
+            };
+        }
+    }
+    let effective_last_ms = last_present_ms.max(last_window_pause_exit_ms);
+    let since_effective = now_ms.saturating_sub(effective_last_ms);
+    if since_effective < load_lim_ms {
         return LoadingWatchdogDecision::Ok;
     }
     let has_recent_pso = last_pso_complete_ms >= last_present_ms && last_pso_complete_ms > 0;
     let since_last_pso = if has_recent_pso {
         now_ms.saturating_sub(last_pso_complete_ms)
     } else {
-        since_present
+        since_effective
     };
     let actively_compiling = gpu_fences_all_ok
         && pso_fg_calls > 0
         && has_recent_pso
         && (pso_busy > 0 || since_last_pso <= 1_000);
     if actively_compiling {
-        if pso_max_ms > 0 && since_present >= pso_max_ms {
+        if pso_max_ms > 0 && since_effective >= pso_max_ms {
             return LoadingWatchdogDecision::Trip {
                 reason: "no_new_present_loading_pso_cap",
-                stalled_ms: since_present,
+                stalled_ms: since_effective,
                 limit_ms: pso_max_ms,
             };
         }
         if since_last_pso < load_lim_ms {
             return LoadingWatchdogDecision::CompilingShaders {
-                elapsed_ms: since_present,
+                elapsed_ms: since_effective,
                 since_last_pso_ms: since_last_pso,
                 pso_calls: pso_fg_calls,
             };
@@ -809,7 +834,7 @@ pub(crate) fn eval_loading_watchdog(
     }
     LoadingWatchdogDecision::Trip {
         reason: "no_new_present_loading",
-        stalled_ms: since_present,
+        stalled_ms: since_effective,
         limit_ms: load_lim_ms,
     }
 }
@@ -957,6 +982,7 @@ pub fn on_present_complete(frame: u64) {
     let now = elapsed_ms().max(1);
     IN_PRESENT_SINCE_MS.store(0, Ordering::Release);
     LAST_PRESENT_MS.store(now, Ordering::Release);
+    LAST_WINDOW_PAUSE_EXIT_MS.store(0, Ordering::Release);
     LAST_PRESENT_FRAME.store(frame, Ordering::Release);
     EXEC_CL_SINCE_PRESENT.store(0, Ordering::Relaxed);
     NEW_TEX_SINCE_PRESENT.store(0, Ordering::Relaxed);
@@ -968,6 +994,26 @@ pub fn on_present_complete(frame: u64) {
     CPU_DECOMP_CALLS_SINCE_PRESENT.store(0, Ordering::Relaxed);
     DSTORAGE_IO_SINCE_PRESENT.store(0, Ordering::Relaxed);
     crate::present::set_loading_title(None);
+}
+
+/// Called when the engine window enters a Win32 modal menu loop, interactive drag/resize
+/// (`WM_ENTERSIZEMOVE`), or minimized state (`SIZE_MINIMIZED`).
+#[inline]
+pub fn on_window_pause_enter(_reason: &'static str) {}
+
+/// Called when the engine window exits a modal menu loop, drag/resize, or minimized state.
+/// Refreshes the loading-watchdog baseline so exiting a >15s pause does not trip
+/// `no_new_present_loading` before the next rendered frame completes `Present`.
+#[inline]
+pub fn on_window_pause_exit(_reason: &'static str) {
+    LAST_WINDOW_PAUSE_EXIT_MS.store(elapsed_ms().max(1), Ordering::Release);
+}
+
+/// Marks a user-initiated clean window shutdown (`WM_CLOSE` / `WM_DESTROY`) so shutdown disk
+/// flushes cannot race with the 15s between-Present loading watchdog (`0xDEAD6903`).
+#[inline]
+pub fn mark_clean_exit() {
+    WATCHDOG_EXITING.store(true, Ordering::SeqCst);
 }
 
 #[inline]
@@ -2141,6 +2187,9 @@ fn spawn_watchdog_thread() {
                                     && now_ms.saturating_sub(qs0) >= 1_000)
                             })
                         });
+                    let window_pause_reason =
+                        crate::present::window_pause_reason().map(|r| r.as_str());
+                    let last_pause_exit_ms = LAST_WINDOW_PAUSE_EXIT_MS.load(Ordering::Acquire);
                     let load_decision = if load_lim > 0 && last_f > 0 {
                         eval_loading_watchdog(
                             now_ms,
@@ -2151,60 +2200,84 @@ fn spawn_watchdog_thread() {
                             pso_fg_n_now,
                             last_pso_ms_now,
                             gpu_fences_all_ok,
+                            window_pause_reason,
+                            last_pause_exit_ms,
                         )
                     } else {
                         LoadingWatchdogDecision::Ok
                     };
 
-                    // Periodic non-blocking slow-loading / active PSO compilation notice & title hint
+                    // Periodic non-blocking slow-loading / active PSO compilation / window-paused notice
                     if in_pres_ms == 0
                         && last_f > 0
                         && hard_lim > 0
                         && load_lim > hard_lim
                     {
                         let since_pres = now_ms.saturating_sub(last_ms);
-                        let is_pso_compiling_notice = matches!(
-                            load_decision,
-                            LoadingWatchdogDecision::CompilingShaders { .. }
-                        ) || (since_pres >= hard_lim && pso_busy_now > 0 && pso_fg_n_now > 0);
-                        if since_pres >= hard_lim
-                            && (since_pres < load_lim || is_pso_compiling_notice)
+                        if let LoadingWatchdogDecision::WindowPaused {
+                            reason: pause_reason,
+                            elapsed_ms: pause_elapsed,
+                        } = load_decision
                         {
-                            let need_log = last_slow_log_frame != last_f
-                                || now_ms.saturating_sub(last_slow_log_ms) >= 3_000;
-                            if need_log {
-                                last_slow_log_frame = last_f;
-                                last_slow_log_ms = now_ms;
-                                let pso_busy = crate::pipeline::pso_compiling_count();
-                                let decomp_busy = CPU_DECOMP_ACTIVE.load(Ordering::Relaxed);
-                                let decomp_n = CPU_DECOMP_CALLS_SINCE_PRESENT.load(Ordering::Relaxed);
-                                let ds_n = DSTORAGE_IO_SINCE_PRESENT.load(Ordering::Relaxed);
-                                let ecl_n = EXEC_CL_SINCE_PRESENT.load(Ordering::Relaxed);
-                                let newt_n = NEW_TEX_SINCE_PRESENT.load(Ordering::Relaxed);
-                                let pso_fg_ms = PSO_FG_US_SINCE_PRESENT.load(Ordering::Relaxed) as f64 / 1000.0;
-                                let (hot_done, hot_queued) = crate::pipeline::hot_prewarm_progress();
-                                let fadv_age = if fence_adv_ms > 0 {
-                                    now_ms.saturating_sub(fence_adv_ms)
-                                } else {
-                                    0
-                                };
-                                if is_pso_compiling_notice {
-                                    let shown_n = pso_fg_n_now.saturating_add(hot_done);
-                                    crate::present::set_loading_title(Some(&format!(
-                                        "doomsday — 正在编译着色器 ({shown_n} 条)"
-                                    )));
-                                    let since_last_pso = if last_pso_ms_now > 0 {
-                                        now_ms.saturating_sub(last_pso_ms_now)
+                            if pause_elapsed >= hard_lim {
+                                let need_log = last_slow_log_frame != last_f
+                                    || now_ms.saturating_sub(last_slow_log_ms) >= 10_000;
+                                if need_log {
+                                    last_slow_log_frame = last_f;
+                                    last_slow_log_ms = now_ms;
+                                    log_fatal_nonblocking(&format!(
+                                        "INFO [WATCHDOG-WINDOW-PAUSED]: frame #{last_f} loading watchdog paused ({pause_reason}, elapsed={pause_elapsed}ms, in_present=false, gpu_fences_ok=true)"
+                                    ));
+                                }
+                            }
+                        } else {
+                            let effective_since =
+                                now_ms.saturating_sub(last_ms.max(last_pause_exit_ms));
+                            let is_pso_compiling_notice = matches!(
+                                load_decision,
+                                LoadingWatchdogDecision::CompilingShaders { .. }
+                            ) || (effective_since >= hard_lim
+                                && pso_busy_now > 0
+                                && pso_fg_n_now > 0);
+                            if effective_since >= hard_lim
+                                && (effective_since < load_lim || is_pso_compiling_notice)
+                            {
+                                let need_log = last_slow_log_frame != last_f
+                                    || now_ms.saturating_sub(last_slow_log_ms) >= 3_000;
+                                if need_log {
+                                    last_slow_log_frame = last_f;
+                                    last_slow_log_ms = now_ms;
+                                    let pso_busy = crate::pipeline::pso_compiling_count();
+                                    let decomp_busy = CPU_DECOMP_ACTIVE.load(Ordering::Relaxed);
+                                    let decomp_n = CPU_DECOMP_CALLS_SINCE_PRESENT.load(Ordering::Relaxed);
+                                    let ds_n = DSTORAGE_IO_SINCE_PRESENT.load(Ordering::Relaxed);
+                                    let ecl_n = EXEC_CL_SINCE_PRESENT.load(Ordering::Relaxed);
+                                    let newt_n = NEW_TEX_SINCE_PRESENT.load(Ordering::Relaxed);
+                                    let pso_fg_ms = PSO_FG_US_SINCE_PRESENT.load(Ordering::Relaxed) as f64 / 1000.0;
+                                    let (hot_done, hot_queued) = crate::pipeline::hot_prewarm_progress();
+                                    let fadv_age = if fence_adv_ms > 0 {
+                                        now_ms.saturating_sub(fence_adv_ms)
                                     } else {
-                                        since_pres
+                                        0
                                     };
-                                    log_fatal_nonblocking(&format!(
-                                        "INFO [WATCHDOG-PSO-COMPILE]: 正在编译着色器 ({shown_n} 条, frame #{last_f}, elapsed={since_pres}ms / pso_cap={pso_max_lim}ms, since_last_pso={since_last_pso}ms / {load_lim}ms, gpu_fences_ok={gpu_fences_all_ok}, pso_busy={pso_busy}, pso_fg={pso_fg_n_now}/{pso_fg_ms:.0}ms, hot_prewarm={hot_done}/{hot_queued})"
-                                    ));
-                                } else {
-                                    log_fatal_nonblocking(&format!(
-                                        "INFO [WATCHDOG-SLOW-LOAD]: frame #{last_f} slow loading {since_pres}ms / {load_lim}ms (in_present=false, gpu_fences_ok, fence_adv_age={fadv_age}ms, pso_busy={pso_busy}, decomp_busy={decomp_busy}, since_pres=(ecl={ecl_n} new_tex={newt_n} decomp={decomp_n} dstorage={ds_n} pso_fg={pso_fg_n_now}/{pso_fg_ms:.0}ms))"
-                                    ));
+                                    if is_pso_compiling_notice {
+                                        let shown_n = pso_fg_n_now.saturating_add(hot_done);
+                                        crate::present::set_loading_title(Some(&format!(
+                                            "doomsday — 正在编译着色器 ({shown_n} 条)"
+                                        )));
+                                        let since_last_pso = if last_pso_ms_now > 0 {
+                                            now_ms.saturating_sub(last_pso_ms_now)
+                                        } else {
+                                            since_pres
+                                        };
+                                        log_fatal_nonblocking(&format!(
+                                            "INFO [WATCHDOG-PSO-COMPILE]: 正在编译着色器 ({shown_n} 条, frame #{last_f}, elapsed={since_pres}ms / pso_cap={pso_max_lim}ms, since_last_pso={since_last_pso}ms / {load_lim}ms, gpu_fences_ok={gpu_fences_all_ok}, pso_busy={pso_busy}, pso_fg={pso_fg_n_now}/{pso_fg_ms:.0}ms, hot_prewarm={hot_done}/{hot_queued})"
+                                        ));
+                                    } else {
+                                        log_fatal_nonblocking(&format!(
+                                            "INFO [WATCHDOG-SLOW-LOAD]: frame #{last_f} slow loading {effective_since}ms / {load_lim}ms (in_present=false, gpu_fences_ok, fence_adv_age={fadv_age}ms, pso_busy={pso_busy}, decomp_busy={decomp_busy}, since_pres=(ecl={ecl_n} new_tex={newt_n} decomp={decomp_n} dstorage={ds_n} pso_fg={pso_fg_n_now}/{pso_fg_ms:.0}ms))"
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -2254,13 +2327,15 @@ fn spawn_watchdog_thread() {
                             None
                         }
                     } else if load_lim > 0
+                        && !gpu_wd_exiting
                         && last_f == 0
                         && in_pres_ms == 0
-                        && now_ms >= load_lim.max(15_000)
+                        && !(gpu_fences_all_ok && window_pause_reason.is_some())
+                        && now_ms.saturating_sub(last_pause_exit_ms) >= load_lim.max(15_000)
                     {
                         Some((
                             "boot_before_frame1",
-                            now_ms,
+                            now_ms.saturating_sub(last_pause_exit_ms),
                             load_lim.max(15_000),
                             0xDEAD_6903,
                             false,
@@ -2926,12 +3001,12 @@ mod tests {
     fn loading_watchdog_extends_only_with_active_pso_progress_and_respects_cap() {
         // 1. Under 15s -> Ok regardless of PSO state.
         assert_eq!(
-            eval_loading_watchdog(20_000, 10_000, 15_000, 180_000, 0, 0, 0, true),
+            eval_loading_watchdog(20_000, 10_000, 15_000, 180_000, 0, 0, 0, true, None, 0),
             LoadingWatchdogDecision::Ok
         );
         // 2. Over 15s with NO PSO progress -> trips standard 15s loading watchdog.
         assert_eq!(
-            eval_loading_watchdog(25_000, 10_000, 15_000, 180_000, 0, 0, 0, true),
+            eval_loading_watchdog(25_000, 10_000, 15_000, 180_000, 0, 0, 0, true, None, 0),
             LoadingWatchdogDecision::Trip {
                 reason: "no_new_present_loading",
                 stalled_ms: 15_000,
@@ -2940,7 +3015,7 @@ mod tests {
         );
         // 3. Over 15s with active advancing PSOs (last finished 500ms ago) and healthy GPU fences -> CompilingShaders.
         assert_eq!(
-            eval_loading_watchdog(55_000, 10_000, 15_000, 180_000, 1, 200, 54_500, true),
+            eval_loading_watchdog(55_000, 10_000, 15_000, 180_000, 1, 200, 54_500, true, None, 0),
             LoadingWatchdogDecision::CompilingShaders {
                 elapsed_ms: 45_000,
                 since_last_pso_ms: 500,
@@ -2949,7 +3024,7 @@ mod tests {
         );
         // 4. Over 15s with tiny inter-PSO gap (pso_busy==0 momentarily, last finished 200ms ago) -> CompilingShaders.
         assert_eq!(
-            eval_loading_watchdog(55_000, 10_000, 15_000, 180_000, 0, 200, 54_800, true),
+            eval_loading_watchdog(55_000, 10_000, 15_000, 180_000, 0, 200, 54_800, true, None, 0),
             LoadingWatchdogDecision::CompilingShaders {
                 elapsed_ms: 45_000,
                 since_last_pso_ms: 200,
@@ -2958,7 +3033,7 @@ mod tests {
         );
         // 5. Over 15s with PSO stuck inside a single compile for >= 15s without finishing -> trips.
         assert_eq!(
-            eval_loading_watchdog(70_000, 10_000, 15_000, 180_000, 1, 200, 55_000, true),
+            eval_loading_watchdog(70_000, 10_000, 15_000, 180_000, 1, 200, 55_000, true, None, 0),
             LoadingWatchdogDecision::Trip {
                 reason: "no_new_present_loading",
                 stalled_ms: 15_000,
@@ -2967,7 +3042,7 @@ mod tests {
         );
         // 6. Over 15s with active PSOs but GPU fence NOT healthy -> never extends, trips immediately.
         assert_eq!(
-            eval_loading_watchdog(30_000, 10_000, 15_000, 180_000, 1, 50, 29_900, false),
+            eval_loading_watchdog(30_000, 10_000, 15_000, 180_000, 1, 50, 29_900, false, None, 0),
             LoadingWatchdogDecision::Trip {
                 reason: "no_new_present_loading",
                 stalled_ms: 20_000,
@@ -2976,11 +3051,70 @@ mod tests {
         );
         // 7. Continuous PSO progress exceeding overall 180s cap -> trips pso_cap.
         assert_eq!(
-            eval_loading_watchdog(190_000, 10_000, 15_000, 180_000, 1, 1500, 189_900, true),
+            eval_loading_watchdog(190_000, 10_000, 15_000, 180_000, 1, 1500, 189_900, true, None, 0),
             LoadingWatchdogDecision::Trip {
                 reason: "no_new_present_loading_pso_cap",
                 stalled_ms: 180_000,
                 limit_ms: 180_000,
+            }
+        );
+    }
+
+    #[test]
+    fn loading_watchdog_pauses_only_for_modal_or_minimized_with_healthy_gpu_and_resumes_cleanly() {
+        // 1. Menu loop / size-move / minimized >20s with healthy GPU fences -> WindowPaused (no kill).
+        for reason in ["menu_loop", "size_move", "minimized"] {
+            assert_eq!(
+                eval_loading_watchdog(
+                    35_000,
+                    10_000,
+                    15_000,
+                    180_000,
+                    0,
+                    0,
+                    0,
+                    true,
+                    Some(reason),
+                    0
+                ),
+                LoadingWatchdogDecision::WindowPaused {
+                    reason,
+                    elapsed_ms: 25_000,
+                }
+            );
+        }
+        // 2. Real GPU fence stall while minimized/menu_loop -> NEVER exempted, trips immediately.
+        assert_eq!(
+            eval_loading_watchdog(
+                35_000,
+                10_000,
+                15_000,
+                180_000,
+                0,
+                0,
+                0,
+                false,
+                Some("menu_loop"),
+                0
+            ),
+            LoadingWatchdogDecision::Trip {
+                reason: "no_new_present_loading",
+                stalled_ms: 25_000,
+                limit_ms: 15_000,
+            }
+        );
+        // 3. Immediately after exiting a 25s modal/minimized pause (before next Present completes) -> Ok.
+        assert_eq!(
+            eval_loading_watchdog(35_200, 10_000, 15_000, 180_000, 0, 0, 0, true, None, 35_100),
+            LoadingWatchdogDecision::Ok
+        );
+        // 4. Genuine hang AFTER exiting modal/minimized pause (15s with no Present) -> trips cleanly.
+        assert_eq!(
+            eval_loading_watchdog(50_100, 10_000, 15_000, 180_000, 0, 0, 0, true, None, 35_100),
+            LoadingWatchdogDecision::Trip {
+                reason: "no_new_present_loading",
+                stalled_ms: 15_000,
+                limit_ms: 15_000,
             }
         );
     }

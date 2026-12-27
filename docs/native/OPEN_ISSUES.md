@@ -1094,3 +1094,165 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - **测试期间未改动 `0.0.17` `doomsday_native.dll` 上观测到的 1 次死亡读检查点淡出 `DeviceRemoved (0x887a0006)`**：在中间脚本 `kbm_ch1_grapple321_hold_neg_v2` 角色死亡按 `SPACE` 重载检查点黑屏淡出瞬间（`124.957s`, `Frame #27720 draws=2 mesh=0`, `Q_DIRECT_0 sub=78681 last=78678 stall=2418ms`），`doomsday_native.dll`（与已发布 `0.0.17` 0 行代码差异）触发 1 次 `0x887a0006` 熔断（`POST gpu_healthcheck 0.03 ms PASS`）；已严格按 AGENTS §6.4 符号化分析 `blackbox_exit-20261226-204236-164.txt`、在 `aa7ba5e` 补齐 `run_teleport_run.ps1` 熔断 `SYNC_RING`/队列栅栏摘要并通过熔断后 Wave32 WARP 75 s Debug+GBV（`total=0`）后继续验收，后续 `v3`/`v4` 均 `0` 熔断。该低概率读检查点淡出 GPU 停滞属既有原生后端偶发问题，暂记入本页待后续复现时凭 `breaker_triage.txt` 抓 `SYNC_RING` 深入定位。
    - **其它章节同类狂点 QTE 与玩家人工手测**：实机仅用第一章终局存档 `SARC0015` 闭环验证（其余章节 `313/317/48` 经 EXE 反汇编证实共用同一 `0x04673eb0 → 0x041c6040` 链路）；待玩家群 `"5600xt 9070 32g"` 升级 `0.0.17a` 实机确认手感闭环。
    - **跨卡与 `0.0.17` 既有性能边界**：本热修未改动任何图形/着色器/PSO 代码，未追加远程 NVIDIA RTX 4060 Ti 复测（已两次通过 Wave32 WARP 75 s Debug+GBV `total=0`）；`drive_real` 均帧与三路线 `1% low` 倍率（`1.48×–1.63×`）、BUG #11 原剧情追逐点位、键鼠 `#12/#14/#16` 原剧情点位、6C/12T 与 320 Hz + Adrenalin 叠加层长局边界与 `0.0.17` 相同，继续在后续版本线跟进。
+
+---
+
+## 2026-12-26 键鼠第 10 轮：驾驶视角自动回正原生治理与诚实遗留边界（独立分支 `fix/kbm-r10`，代码提交 `59031dd`，回滚 tag `pre-kbm-r10 = 18898c9`，详证见 [`KBM_IMPL.md`](KBM_IMPL.md) §18）
+
+1. **[已闭环并经 RX 9070 + Wave32 WARP 75 s + 67/67 单测实证]**：
+   - 定位全 EXE 唯一载具跟随视角自动回正调用点 `0x007c5ee1`（`call 0x00b69900`）并经 `pe_relinker` 构建期替换至原生 `gta6_pc_kbm_cam_auto_center_update`；仅在键鼠模式、乘载具、`camGameplayDirector` 主导（`0x050ea1c0 == 0x05073c10`）、非阻塞 UI 且 `rst == 0` 时走 RAGE 原生 `dl = 1` 分支（`0x00b699a2 → 0x00b6a610`）保持玩家视角并清零 4 组弹簧；Xbox 手柄、步行、过场/电影镜头、UI 与 `rst != 0` 全部原样透传（`bridge_guard EXIT 0`，桥标记严格保持 `5`）。
+   - RX 9070 实机实证：汽车静止（`0.0 m/s`）、低速转向（`2.6–10.5 m/s` + `93°` 拐弯 5.1 s）与中高速（`13.2 m/s`）均零自动回正（对照未改基线 1 s 回拉 `101°–115°`、`AB_ON` 2 s 回拉 `104°`）；两轮车（自行车）`11.2 m/s` 全速 5 s `0.00°` 漂移且行驶中触发 `PAD_ACTIVE` 切回手柄后 +1.5 s 即由原生弹簧平滑回正 `176°` 贴合车尾 `2.98° → 0.25°`；`C` 回头看、`RMB` 车内瞄准、`F` 上下车与步行/瞄准均无回归。
+2. **[诚实留档的未证实边界与后续演进（无隐瞒）]**：
+   - **高速长直道与全载具类型覆盖**：本轮自动化实测涵盖汽车（静止 `0.0 m/s`、低速转向 `2.6–10.5 m/s`、中高速 `13.2 m/s` [`48 km/h`]）与两轮自行车（全速 `11.2 m/s` [`40 km/h`]）；未单独在自动化脚本中跑 `>25 m/s`（`>90 km/h`）汽车长直道巡航，也未实测摩托、船只与飞机（静态反汇编已证实 `dl = 1` 分支完全跳过速度相关弹簧更新且 `CPedVehicleComponent` 与 `0x007c5ee1` 为全载具共用，但仍标注为未实机覆验）。
+   - **实体 Xbox 手柄硬件与可见桌面主观手测**：本轮通过隐藏桌面 `PAD_ACTIVE` 实机验证了 `KBM ↔ Gamepad` 运行时无缝切换与原生回正恢复（`pad=412`），未接入实体 Xbox 物理手柄及玩家可见桌面直接手玩评估真实弯道手感。
+   - **游戏内设置项与可选“延长空闲延迟”档位**：本轮默认采用“键鼠模式关闭”并提供诊断环境变量 `GTA6_KBM_VEH_AUTO_CENTER=on|off`，尚未在游戏内原生设置 UI（`pc_settings_ui.rs`）暴露可视化选项，也未实现“空闲 N 秒后再缓慢回正”中间档；若玩家手玩后提出需要可选项，可在 `gta6_pc_kbm_cam_auto_center_update` 与 `pc_kbm_config.rs` 平滑扩展。
+   - **合入与发版影响（供主窗口决策）**：本轮新增 1 条 `pe_relinker` 补丁（`kbm_cam_auto_center_0x7c5ee1`），升级需要重链接 `doomsday.exe`（区别于 `0.0.17a` 纯 DLL 跳过全部步骤的热修；启动器仅需重跑轻量的 Step 7 重链接，无需重译着色器或重跑 Step 8 PSO 预热）；且本分支当前尚未合入 `master`、未跑 `city_1209`/`city_2148`/`drive_real` 30 s 稳态全量矩阵与远程 RTX 4060 Ti，建议在主窗口合入 `0.0.18` 时一并纳入全量回归验收。
+
+---
+
+## 2026-12-27 第 11 轮键鼠 P1：偷车打火原生改成长按 `R` 键诚实遗留边界（独立分支 `fix/kbm-r11`，代码提交 `9192d67`，详证见 [`KBM_IMPL.md`](KBM_IMPL.md) §18 与 [`archive/progress/PROGRESS_2026-12-27.md`](archive/progress/PROGRESS_2026-12-27.md)）
+
+1. **[未接入物理 Xbox 手柄摇杆实操]**：本机未物理插入 Xbox 手柄，无法做物理手柄摇杆推拉点火手测；Xbox 手柄模式 100% 原生透传（`0x036f1e10` / `0x036f2920` / `0x036f3660` / `0x036f36b0`）及双半圆 HUD `(L►)/(◄R)` 实时热切已由代码审查、单元测试（`67/67 PASS`）及 RX 9070 `r11_after_hotwire_v7`（`PAD_ACTIVE` 实机切至 `hotwire_gamepad_passthrough` + `hotwire_hud_show mode=xbox_native` 截图 `out_f30946_t46.4s.png`）交叉验证；物理手柄实操与英文语言环境下的左上角英文文案 `"Hold [R] to hotwire the vehicle."` 留待合入发版前或手测复核（英文分支已由 `test_hotwire_help_text_override_kbm_and_gamepad` 单测覆盖）。
+2. **[按本轮定向验收范围未重跑非相关重型回归]**：本轮改动仅涉 `runtime/platform/src/{pc_kbm.rs,pc_kbm_icons.rs,pc_settings_ui.rs}`、`gta6_platform.def` 与 `tools/pe_relinker/src/main.rs` 5 处逻辑/UI 补丁（`runtime/native/` 与 `tools/shader_compiler/` 0 行改动），按《GPU队列纪律》与任务要求未重跑无关的 2560×1440 30 s 稳态全路线、固定回归帧 `"是为了我妈才偷的"` 与 Wave32 WARP 75 s；上述全量回归与跨卡复测留待主窗口合入 `master` 发版前统一验收。
+3. **[非偷车单摇杆门锁/保险箱（`type 1..4, 7..10`）实机存档缺口]**：本地存档库无单摇杆撬门/保险箱存档，本轮已确认 `type != 5 && type != 6` 100% 走原单摇杆路径且图标保留 `Mouse_LMB`（`840..=841`、`0x54be5b81`）并通过单测回归，未做实体门锁场景实机抓拍。
+4. **[分支状态]**：所有改动仅提交在独立工作树 `<worktree-repo>` 分支 `fix/kbm-r11`（回滚 tag `pre-kbm-r11 = 5397e5e`），尚未合入 `master`、未推远端、未发版。
+
+---
+
+## 2026-12-27 键鼠第 12 轮（分支 `fix/kbm-r12`，待合入 `master`）：BUG #18 长按 `↑` 手机 AI爽窥与 BUG #19 武器柜 `Q`/`Tab` 重叠修复及诚实遗留边界（回滚 tag `pre-kbm-r12 = 5397e5e`，代码提交 `e3bf141`，详证见 [`KBM_IMPL.md`](KBM_IMPL.md) §18 与 [`archive/progress/PROGRESS_2026-12-27.md`](archive/progress/PROGRESS_2026-12-27.md)）
+
+1. **[已以纯原生通用机制闭合并经 RX 9070 6 趟前后对照 + 68/68 单测实证]**：
+   - **BUG #18**：新增按哈希解析非句柄表 `ActionNode`（`0xbd38_566b` / `0x8f87_bfd6` / `0xc294_bf44`）与实时读取 `[ActionNode+0x04/+0x08]` `SequenceBinding`（`0x065b_4e00`）的通用 `KbmKeyGestureArbiter`（零 per-action 白名单），实机证实短按 `↑`（`75 ms`）开常规手机、长按 `↑`（`>=250 ms`）进「AI爽窥」且 `56:INPUT_PHONE` 零误触，同时 `Tab` 短按拔枪 / 长按开轮盘正常无回归。
+   - **BUG #19**：实机 verbose 日志证实枪店武器柜「装备」即动作 `75`（`INPUTHC_0x16b3b441`），将 `72/73/75` + `0xc294_bf44` 迁至 `Tab`（镜像 `74`）、`87 INPUT_COVER_AIM` 复归 `RMB`（镜像 `52`），武器柜提示自动变为 `[F] 管理武器 / [TAB] 装备` 且长按 `Tab` 干净打开武器柜完整装备轮盘（`cov:0`）；同时新增原生 `g_PromptManager (0x078a_ef30)` + 2 槽 HUD (`0x074d_d958`) + `705` 只读扫描 `CoverPromptSuppressor`（松手锁存），在手机「AI爽窥」长按 `Q` 实证触发 `cover_86_suppressed aid=547 (cov:0)` 并完成车辆扫描。
+2. **[诚实留档的未覆盖/遗留边界（无隐瞒）]**：
+   - **物理 Xbox 手柄热插拔未实机接入**：本机测试环境未接物理 Xbox 手柄，仅通过代码审查与单测确证全部新增仲裁/抑制逻辑严格运行于 KBM 写入分支且与 `pc_input.rs` 原生手柄路径完全解耦（手柄 100% 透传）；合入发版前/后若有手柄可做一键切换手测。
+   - **非 `g_PromptManager` 3D 空间 `[Q]` 提示**：`CoverPromptSuppressor` 覆盖全部经 `g_PromptManager (0x078a_ef30)`、2 槽 HUD 组件 (`0x074d_d958`) 与 `705` 注册的活跃提示（已覆盖 AI爽窥 `[Q]` 及通用 HUD 提示），而武器柜 `[Q] 装备` 已由根本键位归位 (`75 -> Tab`) 彻底消除冲突；若后续极个别剧情/迷你游戏存在不走这三条原生通道的 3D 世界悬浮 `[Q]` 提示且邻近掩体，需抓具体动作 ID 再排查，不在无依据时盲目全局屏蔽 `86`。
+   - **`R` 键持枪非满弹靠近 `[R]` 场景提示的轻微共享**：`Q/E/F/R` 系统审计发现 `89 INPUT_RELOAD`（原 Xbox `B`）与场景动作 `149/703/UNNAMED_X`（原 Xbox `X`）共绑 `R`（PC 习惯换弹键），在手持非满弹枪械且贴近 `[R]` 交互点按 `R` 时可能顺带触发换弹；属于既有键位设计权衡，暂不贸然拆键，记录备查。
+   - **1440p 30 s 稳态非回归与 Wave32 WARP 75 s Debug+GBV**：本轮仅改动 `runtime/platform/src/pc_kbm*.rs`（未动 `runtime/native/`、`pe_relinker`、着色器与 PSO），按第 12 轮定点验证范围仅在 RX 9070 跑 6 趟 1080p 功能与回归实测（全部 `ExitCode=0 / d3d12_errors=0 / 搬运全 0 / magenta=0`），1440p 30 s 稳态与 Wave32 WARP 75 s 留待合入 `master` / 发版门禁统一补齐。
+
+---
+
+## 2026-12-27 BUG #20（分支 `fix/bug20-streaming`，`pre-bug20 = 5397e5e` → `ae98a8a`）：剧情切镜/多公里传送建筑室内未加载专项定性与诚实未证实边界（详证见 [`archive/progress/PROGRESS_2026-12-27.md`](archive/progress/PROGRESS_2026-12-27.md)）
+
+1. **[已实证根治四层平台存储流送瓶颈并大幅压缩黑洞时长，仍保留约 1.5–2.0 s 冷传送物理流送下界]**：
+   - RX 9070 同点位验证证实 `ae98a8a` 将 `mark_005` 落位从 `7.99 s (W=2) / 5.42 s (W=4)` 压至 **`3.12 s (-61.0% / -42.4%)`**（黑洞 `5.5–6.5 s → 1.5–2.0 s`，峰值解压 `449 → 1,303 MB/s`，`q_wait_max 707.4 → 118.7 ms`），`mark_001` 从 `6.31 s (W=2) / 4.74 s (W=4)` 压至 **`2.67 s (-57.7% / -43.7%)`**（`cap=6` 模拟 12T 档 `+3.11 s` 排空 `1,032 MB/s`）。
+   - **物理与架构剩余边界**：单次 2+ km 冷传送需要从磁盘读取 `~1.26–1.36 GiB` 并 CPU 解压 `~2.77–3.01 GiB`（约 `3.85–4.28` 万个 RFC 1950 小块）且穿越 RAGE 自身 ~8–10 级顺序依赖链（`ymap → ytyp → ydr → ytd → MLO interior → props`）；在当前 `~1.0–1.3 GB/s` 突发 CPU 吞吐下，跨城冷切镜仍存在约 **`1.5–2.0 s`** 的物理加载窗口（较 Xbox Series X 硬件解压 `2.4–4.8 GB/s` 仍有约 `2–3×` CPU 解压硬件代差；若后续需进一步逼近 1 s 以内，需评估无锁批读/预取或多请求聚合，但不得以假 pin/跳过可见性等桥手段换取）。
+2. **[待玩家 6C/12T 物理机与真实剧情连跳存档最终闭环]**：
+   - 本机为 8C/16T CPU，已通过 `GTA6_DIAG_DS_3D_WORKERS=6` 验证 12T 突发并发档（`mark_001` 流送 `+3.11 s` 排空、峰值 `1,032 MB/s`），但未在 6C/12T Ryzen 5 5600XT 物理机 80–90% 实机 CPU 负载下直接跑过原任务剧情连续 4 跳（`mark_001` 6 秒 4 次多公里切镜）与旧货店劫案剧情（`mark_005`）存档，亦未验证 `MEM_PRESSURE=MODERATE` 长局叠加场景；合入发版后须由玩家 `a0001` 实机回传确认 6C/12T 上突发 `NORMAL` 优先级（仍严格排除 Core 0 SMT 与音频核）是否出现 CPU 抢占卡顿或残余延迟。
+3. **[诊断工具既有现象留档（非本轮引入）]**：
+   - `mark_001` 的 `@raw:` 预设带 `snap=1` 且坐标位于便利店室内，从安全屋室内原点 `(-2353.66, -5527.43)` 发起时偶发 `CWarpManager` 地面探测 `20 s` 超时（`p1_m001_w2_warm` 与 `p2_m001_fix_cap6` 均录得 `plc=+20.07 s`，而视觉与 `[DS_STREAM]` 分别于 `+6.55 s` / `+3.11 s` 实际完成加载）；系原版 `CWarpManager` 室内 `snap=1` 行为，不影响游戏正常剧情切镜。
+4. **[AGENTS §4 三线与未覆盖项]**：
+   - `city_1209` 30 s 纯净稳态 `16.76 ms/f (59.68 fps, 1% low 25.95 ms [1.548×], max 30.99 ms, >33.3=0)` 较 `0.0.17` 3 趟均值（`16.95 ms / 25.11 ms / >33.3=0`）无退步且 `warp_wait` 由 `10.65 → 6.37 s (-40.2%)`；但既有 `1% low / avg` 倍率仍高于 §4 `1.25×` 参照线，且本轮按《GPU 队列纪律》未重跑 `city_2148` / `drive_real` / `newgame` / Wave32 WARP 75 s / RTX 4060 Ti（未改动任何 `runtime/native/` 渲染、着色器或同步路径）。
+
+---
+
+## 2026-12-27 主窗口第 7 轮：BUG #21 剧情途中“闪退”（实为 `0xDEAD6903` 误杀 Win32 模态循环）与 5 小时退出竞态修复（分支 `fix/bug21-watchdog`，`pre-bug21 = 5397e5e`，提交 `874e109`，待 `0.0.18` 合入，详证见 [`archive/progress/PROGRESS_2026-12-27.md`](archive/progress/PROGRESS_2026-12-27.md)）
+
+1. **[已在 `fix/bug21-watchdog` (`874e109`) 以纯原生方式闭环并通过单测 / `bridge_guard` / RX 9070 正负对照验收] 双根因 `0xDEAD6903` 误杀**：
+   - **根因 1（`0.0.17` Dump #1 `crash-20261226-212025-12156.dmp`, `tid=6192`）**：反汇编随包 `doomsday_native.dll+0x368c37` 与栈帧寄存器还原 100% 实锤为左 `Alt` 释放 `WM_SYSKEYUP(0x0105, VK_MENU=0x12, lparam=0xC0380001)` 穿透 `DefWindowProcA` → 重入 `WM_SYSCOMMAND(0x0112, SC_KEYMENU=0xF100)` → Win32 同步模态系统菜单循环把 `sga::Present` 卡死 `15,030 ms`（8 条 GPU 队列全空闲），且 `eval_loading_watchdog` 未感知模态循环/拖拽/最小化状态而强杀 `0xDEAD6903`。
+   - **根因 2（`0.0.16` Dump #2 `crash-20261226-202245-8124.dmp`, `tid=13024`, 5 小时 / `1,768,473` 帧）**：反汇编 `doomsday_native.dll+0x35f227/+0x35ee9c/+0x35f318` 实锤为用户关闭窗口 `WM_SYSCOMMAND(SC_CLOSE=0xF060) → WM_CLOSE → WM_DESTROY` 时，`dump_frame_times_tsv_now()` 无缓冲逐行写 176 万行 `frame_times_3d.tsv` 超 15 s 且未置位 `WATCHDOG_EXITING`，被看门狗在正常退出中途误杀 `0xDEAD6903`。
+   - **修复与验收**：`874e109` 在 `present.rs` 吞掉独立 `VK_MENU`/`VK_F10`/OSD 热键 `WM_SYSKEYUP` 与 `SC_KEYMENU`/`SC_MOUSEMENU`（保留 `Alt+F4`/`Alt+Enter`/`Alt+Tab`/`SC_CLOSE`/`SC_MINIMIZE`/`SC_MOVE`/`SC_SIZE`）、新增 `WND_IN_MENU_LOOP` 并联动释放鼠标捕获与看门狗暂停、`WM_CLOSE`/`WM_DESTROY` 置 `WATCHDOG_EXITING` 且 `frame_times_3d.tsv` 改用 256 KiB `BufWriter`；在 `safety.rs` 仅于 `gpu_fences_all_ok && window_pause_reason.is_some()` 时暂停 15 s `no_new_present_loading`（绝不放松 3 s 队列 fence / `inside_present` / `DeviceRemoved` 熔断）。`gta6_native 120/120 (+2)`、`gta6_platform 65/65`、`bridge_guard EXIT 0`（桥标记 `5`）；RX 9070 `WinSta0\gta6-bench` Session A（Dump #1 Alt+21.5 s `16.12 ms/62.05 fps`、真实 `WM_CONTEXTMENU` 22 s、`SC_MOVE` 21.5 s、`SW_MINIMIZE` 21.5 s、Raw Input `LALT` `id=41`、`113.6 MB` MP4）+ Session D（`Alt+Enter`/`Alt+Tab`/`Alt+F4 ExitCode=0`）+ 两条负对照（`between_present 15,002 ms → 0xDEAD6903`、`inside_present 3,006 ms → 0xDEAD6901`）全部通过。
+2. **[诚实留档的未证实项（待 `0.0.18` 合入发版后闭环）]**：
+   - **双主角存档中角色轮盘 `40 INPUT_CHARACTER_WHEEL` 实景弹窗**：本机已验证 `LALT` 经 `WM_INPUT (0x00FF)`（与 `WM_SYSKEYUP`/`WM_SYSCOMMAND` 完全解耦）完整进入 `pc_kbm` 并写入同键绑定的 `id=41 INPUT_SELECT_CHARACTER_MICHAEL`（`pc_kbm_config.rs:236-237` 同绑 `40` 与 `41`），但测试用第一章单人存档 `SARC0015` 剧情尚未解锁切人功能，引擎侧 `is_action_enabled(40) == 0`，实际双主角存档按住 `Alt` 弹出角色轮盘 UI 留待双主角存档或 `0.0.18` 玩家实测复核。
+   - **真实物理键盘在可见桌面手玩剧情与第三方叠加层交互**：自动化均在隐藏隔离桌面 `WinSta0\gta6-bench` 以 `PostMessageA` + `WM_CONTEXTMENU` + `SC_MOVE` + `ShowWindow` + `GTA6_KBM_TEST_SCRIPT` 覆盖等价 Win32 消息路径；可见桌面物理键盘 `Alt+Tab` 切窗及玩家 `a0001` 实机剧情长局（含 5 小时 176 万帧 `Alt+F4` 关窗）待 `0.0.18` 合入发版后由玩家实机闭环。
+   - **跨卡与全路线 30 s 稳态**：按第 7 轮范围（窗口消息/看门狗逻辑改动，不触及 GPU 渲染路径）未跑 WARP 75 s、三路线 30 s 矩阵、固定回归帧与 NVIDIA RTX 4060 Ti 复测；合入 `0.0.18` 发版前由主窗口按发版流程统一补齐。
+
+
+---
+
+
+---
+
+## 2026-12-26 超分/画质 Phase 2（分支 `features/upscale-settings-design`，未合入 `master`）安全封顶项、机制发现与诚实未覆盖边界（详证见 [`UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md`](UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md) §D.6）
+
+1. **[真卡捕获并已硬封顶 `0..=2`] `global_illumination_quality = 3`（`CSettings+0x4a8`）霓虹绿反射错乱与未预热 PSO 暴增**：
+   - **证据**：RX 9070 `build/runs/phase2_ab_rx9070/gi_3/` 实测 GI Pass 从 `2.87 → 7.88 ms`（整帧 GPU `+6.26 ms`，平均帧时 `23.90 ms / 41.8 fps`），新增 `100` 条未在默认清单热集中的 PSO，且截屏 `gi_3/captures/out_f23647_t31.6s.png` 肉眼可见建筑玻璃窗与车身表面出现大面积**霓虹绿色反射错乱**；同机位 `gi=0/1/2` 均 100% 干净无瑕疵。
+   - **处置**：已在 `runtime/native/src/pc_settings.rs` 硬夹紧 `global_illumination_quality` 至 `0..=2`（带单测），Phase 3 UI 严禁开放 `3` 档，待后续离线排查 GI 3 档专用着色器后再评估。
+2. **[真卡捕获并已硬锁定 `=2`] `water_surface_wave_sim_quality = 1`（`CSettings+0x608`）进 3D 确定性访问违规崩溃**：
+   - **证据**：RX 9070 `build/runs/phase2_ab_rx9070/wat_wave_1/` 在 `0x608=1` 下进入 3D 瞬间确定性触发 `0xc0000005`（`READ target=0xffffffffffffffff`），黑匣子栈回溯为 `doomsday.exe+0x2f19014 <- 0x2f1581a <- 0x21c2278 <- 0x21c26cd`（`blackbox_exit-20261226-214743-4164.txt`）；Series X 默认值 `2` 全程稳定。
+   - **处置**：已在 `runtime/native/src/pc_settings.rs` 将 `water_surface_wave_sim_quality` 强制锁定为 `2`（带单测），Phase 3 UI 严禁暴露 `=1` 降档。
+3. **[`bridge_guard.py` 静态子串误报说明] `runtime/native/src/pc_settings.rs` 含 `54` 处 `shadow` 键名字面匹配**：
+   - `tools/arch_guard/bridge_guard.py` 对 `runtime/**/*.rs` 的 `shadow` 特征标记做字面子串统计。`pc_settings.rs` 内部 Rust 结构体字段均已规避 `shadow` 命名（采用 `csm_quality` / `loc_shad_quality` 等），但 Schema v2 `settings.json` 规范键名（如 `"directional_shadow_quality"`、`"rt_directional_shadows"` 等）与 `GTA6_GFX_OVERRIDE` 解析键必须保持字面可读，产生 `54` 处误报；`runtime/` 真实桥特征标记数仍严格为 **`5`（`DepthUavBlitter: 5`，0 新增，0 UMA 影子拷贝）**，且未改动 `bridge_guard.py`。
+4. **[高显存组合瞬时 `MEM_PRESSURE MODERATE` 触发 `PSO_LRU` 驱逐] `p2_final_tier_high_shad` 微秒级 `plib` 回读现象**：
+   - 最终干净首局 `p2_final_tier_high_shad`（`locShad=3 + GI=2 + RT Loc=1`，显存 `9,044 MiB`）在 `WORLD_ANCHOR` 达到 `fg_disk_hit = 0 / 0.0 ms`，但 `t=57.86s` 时宿主机 DXGI 预算短暂由 `15,419.5 MiB` 下探至 `12,370.3 MiB`（`75.1%`）触发 `11.7 s` `MEM_PRESSURE MODERATE`，导致 `PSO_LRU` 驱逐 `1,681` 条已预热 PSO，随后绑定其中 `549` 条时自内存 `ID3D12PipelineLibrary1` 回读（`p50=16 µs`，总计 `9.7 ms`，`max=0.44 ms`，`cold_compile=0`，`ge20ms=0`）；离线核键证实 **`544/546`（99.63%）本就在随包热种子内**（真正 `not_in_seed=2`）。后续如需在 `MODERATE` 压力下减少回读，可单独评估 `PSO_LRU` 软压力驱逐阈值（Phase 2 不改现有内存压力框架）。
+5. **[诚实未覆盖边界与 AGENTS §4 现况]**：
+   - **HDR 与多显示器**：当前交换链为 SDR `RGBA8_UNORM`，4 项 HDR 滑块与多显示器物理切换（`output_index`）未在真 HDR 显示器/双屏桌面实测；
+   - **特定时段/环境独占画质项**：夜间多局部光源（`locShad` / `rt_local_shadows`）、高速雨夜粒子/爆炸（`ptfx` / `ptfx_lit` / `decal`）、动物皮毛特写（`fur_display_quality`）及 8 GB 显存长时间跑图下 `0x52c..0x560` 专家贴图流送长尾压力，在本次白天标准外景 10–30 s 窗口中仅验证了稳定性、0 报错与 0 伪影，视觉/性能极端差异幅值待专项场景与 8 GB 实卡进一步补采；
+   - **AGENTS §4 参照线**：本轮未修改默认 1440p 1:1 稳态渲染吞吐，RX 9070 默认 0 env 30 s 稳态测得 `r18_city_walk 17.09 ms (58.5 fps, >33.3=0)`、`r18_veg_walk 16.74 ms (59.7 fps)`、`r18_drive 17.70 ms (56.5 fps)`，原生 1:1 仍未全路线达 `<=16.67 ms` / `1% low <= 1.25×` 参照线（开启 FSR 67% 或组合降档即可稳定 `>60–72 fps`，详见 `UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md` §D.6）。
+
+---
+
+## 2026-12-27 超分/画质 Phase 3（分支 `features/upscale-settings-design`，未合入 `master`）诚实未证实项与收口边界（详证见 [`UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md`](UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md) §D.7）
+
+1. **[本 Xbox 开发版无独立标题主菜单设置页，仅实测 3D 暂停菜单入口]**：
+   - `r3c_main_menu_probe`、`r3c_main_menu_after_signin` 与 `r3b_clean_first_run`（`out_f22925_t17.5s.png`）截屏实证：本 Xbox Series X 开发版（`930.048.020`）在账号登录提示（`选择账户 [Y] <dev-user> [ENTER]`）确认后直接载入 3D 剧情，无独立前导主菜单；且暂停菜单 `游戏` 子项仅有 `保存游戏 / 加载游戏 / 新游戏`，无 `"退出至标题界面"`。因此本轮仅在 3D 暂停菜单 `设置 → 显示` 完整实测（底层复接全局 `SettingsMenuDataProvider`，若其他构建含主菜单设置页将天然共用同一套实现）。
+2. **[25 项 `Restart-Only` 运行期边界（遵循 `§D.5.2` 安全阀）]**：
+   - 5 项启动池（`bvh_quality`/`ped_prop_max_texture_quality`/`vehicle_max_texture_quality`/`vehicle_hd_count`/`weapon_max_texture_quality`）+ 2 项光追阴影初始化项（`rt_dir_shad`/`rt_loc_shad`）+ 3 项毛发预算/曲面细分项（`hair_gpu_memory_budget`/`water_tessellation_quality`/`tree_tessellation_enabled`）+ 15 项尚未逐项完成运行期帧重建压测的 `NeedsReset (0x022448c0)` 字段当前统一标记为 `需重启游戏`，运行期由 `IN_LIVE_RUNTIME_APPLY` + `present::current_frame() > 0` 禁止写入活体 `CSettings`（保存 `settings.json` v2 后冷启动 100% 生效）。初版 `r2_gfx_live_debug_v2` 曾暴露在未隔离时运行期直写启动表项导致退暂停于 `doomsday.exe+0x4eab97e` 访问违规，隔离后 `r2_gfx_live_debug_v3` 与 `r3a` 全程 0 崩溃、`D3D12_DEBUG_SUMMARY: total=0`。后续若需将 15 项 `NeedsReset` 逐项开放运行期热切，须逐项通过 `GTA6_D3D12_DEBUG=1` 连续压测后再放宽。
+3. **[Phase 4 已收口 `129` 条 `Ultra*` 冷编 PSO 入清单与随包热集，干净首局冷编由 `129 → 1 (0.1 ms)`]**：
+   - Phase 4 经干净 Step 8 + `GTA6_PSO_CAPTURE_COLD=1` 捕获 `129` 条（`gfx=6, mesh=123`）`Ultra*` 热切冷编至 `G6TC` 并全部回环合入 `tools/pso_prewarm/gfx_pso_manifest.tsv.gz`（`106,567 → 106,696`）与 `runtime/native/src/pso_heavy_keys.rs`（`RAGE 2,406→2,487`, `MANIFEST 3,172→3,573`, `CS_ORIG 1,784→1,799`）。重跑干净 Step 8（`96,505` PSO / `3,594` 键）后，`p4_b4_default_city`、`p4_b4_default_drive`、`p4_b4_fg_on_dbg` 全部达到 **`cold_compile=0 / load_miss(fg)=0 / fg_fresh_pso=0`**；`p4_b4_ultra_clean_v2`（`Ultra*` 热切干净首局）冷编由 `129 (6.1 ms)` 降至 **`1` 条随机车流/场景 mesh（`0.1 ms`，`-99.2%`，0 卡顿帧 `>50 ms`）**，残余 1 条极微小动态变体留待 Phase 5 全路线扫尾一并纳入。
+4. **[实体多显示器 / 真 HDR / N 卡复测 / 30 s 稳态矩阵留待后续阶段]**：
+   - 本机自动化桌面 `WinSta0\gta6-bench` 未实际插接双物理显示器实测跨屏移动窗口（`output_index` 枚举列表在 UI 中实证显示 `1 / 2` 但未在双实体屏切换），HDR 在当前 SDR `RGBA8_UNORM` 交换链下诚实保持只读置灰；RTX 4060 Ti 已于 Phase 4 补齐 1440p FG OFF / TAA2+FG / FSR67+FG 3 趟冒烟，完整 7 路线 30 s 稳态回归归入 Phase 5。
+
+---
+
+## 2026-12-27 超分/画质 Phase 4：帧生成显式派发（分支 `features/upscale-settings-design`，未合入 `master`）诚实未证实项与收口边界（详证见 [`UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md`](UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md) §B.5）
+
+1. **[实体高刷屏（120/144/200 Hz VRR/非 VRR）肉眼流畅度与半帧节拍体感待实机手玩确认]**：
+   - 自动化验证均运行于隐藏隔离桌面 `WinSta0\gta6-bench`（`ALLOW_TEARING` 无锁帧，实测半帧节拍误差 `fg_pacing_err_ms = 0.024–0.027 ms` [RX 9070] / `0.140–0.158 ms` [RTX 4060 Ti]，且经像素对 `MAE 1.22–2.36` 证实真实插帧输出）。但隐藏桌面无物理高刷 VRR 面板扫描输出，高刷物理屏下开启 VSync / 帧率上限与无 VSync 时的实际撕裂/体感平滑度、及 `max_inflight=1` 下约 `+1` 帧操作延迟体感须合入后在可见桌面实体高刷屏手玩确认。
+2. **[热切/切分辨率动态重建 FG 上下文与 4K NVIDIA 真卡未单独脚本化覆盖]**：
+   - 代码已在 `present.rs::on_resize_or_mode_change` 实现 GPU 排空→销毁→按新尺寸重建 FG 上下文（失败安全回退 OFF）及设置页即时开关 FG（非重启项）；本轮实测覆盖了 RX 9070 1440p TAA2/FSR67/`drive`、RX 9070 4K FSR67 + 暂停菜单复位、缺 DLL 置灰 UI、可用态 UI 与 RTX 4060 Ti 1440p FG OFF/TAA2/FSR67，未在运行期开启 FG 时脚本化连续 `Alt+Enter`/分辨率切换压测，亦未在 RTX 4060 Ti 上单独跑 4K FG（4K 16 GB 65 ms 原生帧率过低，官方建议原生 ≥45 fps 开启）。
+3. **[`amd_fidelityfx_framegeneration_dx12.dll` 发版包体体积与打开设置页单次可用性探测说明]**：
+   - 官方 MIT `amd_fidelityfx_framegeneration_dx12.dll`（v4.0.2.4555）体积为 `29,679,376 B`（`28.30 MiB`），连同 `upscaler`（`55.00 MiB`）合计约 `83.34 MiB`，发版打包（`0.0.18`）需决策随包分发或按需下载（缺失时已实证诚实置灰零报错）。
+   - 默认 FG OFF 正常游玩（`p4_b4_default_city` / `p4_b4_default_drive`）严格 **`0` 次加载 FG DLL**（`FG_MENTIONS=0`）；仅当玩家主动打开暂停菜单 `设置 → 显示/画质` 页时，UI 为判定 `AMD FSR 帧生成` 行是否置灰会探测加载一次 DLL（不创建任何 GPU 上下文、不分配任何显存、0 派发，关闭退出零残留）。
+4. **[AGENTS §4 参照线现况（严格按 FG OFF 原生真实帧口径）]**：
+   - Phase 4 干净首局默认 FG OFF 30 s 稳态测得：RX 9070 1440p `r18_city_walk 17.71 ms (56.5 fps, 1% low 27.15 ms [1.53×], >33.3=1)`、`r18_drive 15.81 ms (63.2 fps, 1% low 23.62 ms [1.49×], >33.3=0)`；`drive` 均帧与 `>33.3 ms` 已达 §4 两条线，1% low 倍率及 `city_walk` 原生 1:1 均帧仍受既有渲染/流送尾帧制约（本轮未修改原生 1:1 渲染吞吐，且插帧绝不计入 §4 指标）。
+5. **[`p4_b4_ultra_clean_v2` 残余 1 条 `0.1 ms` 动态 mesh 冷编]**：
+   - 经 `129` 条 `G6TC` 随包收口后，`Ultra*` 热切干净首局冷编已由 `129 (6.1 ms)` 降至 `1 (0.1 ms)`、`fg_disk_hit` 由 `19 (2.9 ms)` 降至 `1 (1.3 ms)`；残余 1 条 `0.1 ms` 非确定性开放世界动态 mesh 留待 Phase 5 全路线回归扫尾。
+
+---
+
+## 2026-12-26 Mod 系统 Phase 1（独立分支 `features/mods-design` `779643c`，tag `pre-mods-phase1` = `7715a80`，未合入 `master`）诚实未实测与阶段边界
+
+1. **[WARP 菜单期门禁 vs 真卡 3D 全链]**：受既有 `OI-004`（WARP 软光栅无法稳定进 3D）限制，Wave32 WARP Debug+GBV 75 s（`mod_hello`）与 30 s（`mod_fault_test` 实弹 `0xC0000005` SEH 隔离）仅覆盖加载期与菜单期（验证 `protected_rvas=1420`、`post_init`、帧 Tick、RVA 读写与禁区拦截、SEH 异常隔离及 `mods_state.json` 落盘）；`Gta6ModOnWorldReady` 及 3D 稳态验证是在 RX 9070 实机 `p1_mod_hello_city_1209`（`local_ped=0x2a00ecf86c0`）完成的。
+2. **[单趟真卡波动与 `master` 既有 §4 差距]**：RX 9070 1440p 1:1 30 s 单趟实测无 Mod `city_1209 15.92 ms`（与 `master` `15.92 ms` 持平，1% low `21.28 ms` 优 `-2.62 ms`）、`city_2148 15.93 ms`（优 `-0.30 ms`）、`drive_real 17.93 ms`（较 `master` `17.65 ms` 高 `+0.28 ms` 单趟波动），带 `mod_hello` `city_1209 16.29 ms`（较无 Mod 高 `+0.37 ms` 单趟波动），全趟运行时搬运为 `0`、`>33.3 ms = 0`；未对无 Mod vs `mod_hello` 做多趟重复配对测量，且 `master` 既有 `drive_real > 16.67 ms` 与全路线 1% low `1.34×–1.44×` 差距不在 Phase 1 治理范围内，原样保留。
+3. **[Phase 1 刻意未实现项与未覆盖硬件]**：
+   - `Gta6ModHostApiV1` 中的 `hook_install` / `hook_remove` 于 Phase 1 保持预留（对禁区 RVA 返回 `GTA6_MOD_ERR_PROTECTED_RVA`，对其余 RVA 返回 `GTA6_MOD_ERR_UNSUPPORTED`），无默认开启的第三方内联 Hook 引擎；
+   - Phase 2（崩溃归因自动隔离、混合即时管理后端、主菜单/暂停菜单原生管理页）、Phase 3（1 趟真卡 `GTA6_DIAG_PHONE_PROBE=1` 探针 + 手机原生 `"Mod"` 图标与管理页）与 Phase 4（`.zip`/目录导入安装）严格留待后续阶段实施；
+   - 远程 NVIDIA RTX 4060 Ti（`nvgpu`）Wave32 真卡未在本阶段实测（已通过 Wave32 WARP 75 s/30 s Debug+GBV `total=0`）。
+
+---
+
+## 2026-12-26 Mod 系统 Phase 2（独立分支 `features/mods-design` `04d0194`，tag `pre-mods-phase2` = `3da2117`，未合入 `master`）诚实未实测与阶段边界
+
+1. **[启动直入 3D 故事模式与共享 `SettingsMenuDataProvider` 入口边界]**：GTA VI Xbox Series `v1.0.2.1` 当前流程在账户选择页（`选择账户 [Y] | <dev-user> [ENTER]`）按下确认后直接载入 3D 故事模式，不存在独立于 3D 之外的二级主菜单“设置”落脚页；但全 EXE 仅存在唯一共享的 `SettingsMenuDataProvider`（`0x02350ee0 -> 0x023512b0 -> 0x023a5490 -> 0x023a5590`），任何原版设置入口（含暂停菜单 `设置`）均自动呈现原生 `MOD 管理` 顶栏页签。若用户在进 3D 前即因问题 Mod 崩溃，须使用已实证的 `--no-mods` / `GTA6_NO_MODS=1` 安全模式进入 3D 后打开暂停菜单 `设置 -> MOD 管理` 禁用或卸载（连续 2 次故障亦会自动隔离并跳过）。
+2. **[未处理后台线程硬崩溃归因的真卡实弹边界]**：SEH 边界内故障（`mod_fault_test` `0xC0000005`）的连续 2 次自动隔离、重启跳过与双路径解除隔离均已在 RX 9070 实机全链验证；而 Mod 私有后台线程绕过 SEH 的未处理异常归因（`diagnostic_crash_handler` 查 `MOD_RANGE_SLOTS` 写 `<state_path>.blame` → 下次启动合并并隔离）目前通过 Rust 单测 `pc_mods::tests::test_phase2_crash_blame_auto_quarantine_and_unquarantine` 覆盖，未在真卡上刻意让游戏进程以未处理异常强退实测。
+3. **[非回归 5 趟与最终 3 处 `DoesTextLabelExist*` 补丁的先后关系]**：5 趟 1440p 1:1 稳态非回归（`p2_nomod_*` + `p2_mod_hello_city_1209`）跑于追加 3 处 `CText::LookupInner (0x0375d280)` 补丁之前（`1,427` 补丁版，`protected_rvas=1423`）；追加该 3 处纯 UI 文本查询补丁后的最终 `1,430` 补丁版（`protected_rvas=1426`, `doomsday.exe` `FAF4E0F3...F11A`）已完整通过 2-pass 逐字节一致、`221/221` 单测、`bridge_guard EXIT 0`、最终 Wave32 WARP 75 s Debug+GBV `total=0` 及全部 5 趟 RX 9070 1440p 1:1 UI/生命周期/安全模式 E2E（且 `git diff pre-mods-phase2..HEAD -- runtime/native/` 为 0 行，零渲染管线改动）。非回归单趟录得 `p2_nomod_city_1209` 1 次非 PSO 宿主机毛刺（`max 94.66 ms`）与 `city_2148`/`drive_real` 单趟波动（`16.92 / 18.68 ms`），`master` 既有 §4 `drive_real` 与 1% low 差距未变更。
+4. **[Phase 3/4 刻意未实施与跨卡边界]**：
+   - `GTA6_DIAG_PHONE_PROBE=1` 只读手机探针按 Phase 2 规则保持默认关闭、未在真卡运行，未改动手机原版图标与 `data.rpf`，留待 Phase 3 启动时单趟真卡采证后实施 C-1b；
+   - Phase 4 的 `.zip`/目录导入与启动器入口留待后续阶段；
+   - 远程 NVIDIA RTX 4060 Ti（`nvgpu`）Wave32 真卡未在本阶段实测（已通过最终产物 Wave32 WARP 75 s Debug+GBV `total=0`）。
+
+---
+
+## 2026-12-27 Mod 系统 Phase 3（独立分支 `features/mods-design` `dc9c0b8`，tag `pre-mods-phase3` = `657ca59`，未合入 `master`）诚实未实测与阶段边界
+
+> **开源致谢与许可声明（GPL-3.0 §7(b)）**：本阶段 Track A 验证使用第三方开源修改器 **`WorldSmith`**（原作者 `worldsmithh`，**GPL-3.0-or-later**）未修改二进制作为外部运行期测试样本；本仓库零源码复制、零二进制/配置入仓、零运行时兼容层。
+
+1. **[隐藏隔离桌面下 `WorldSmith` 独立浮层与热键限制]**：按 `AGENTS.md §6.8`，全部自动化真卡跑测均在隐藏隔离桌面 `WinSta0\gta6-bench` 执行。`WorldSmith` 自身菜单依赖 `GetAsyncKeyState` / 桌面热键（`Insert`/`F11`）及独立 Win32 `UpdateLayeredWindow` 浮层，在非激活隔离桌面下无法接收跨桌面热键合成或正常合成透明顶层窗；因此 Track A 在 `p3_worldsmith_e2e_v3` 中通过其原版 `settings.txt` 自动恢复机制实证了未修改 `forge_core.dll` 对原版 `1.0.2.1` 10 节 PE 的零误差识别、11 项修改器开关真实生效（冲刺耐力条保持 `100%`）以及 `MOD 管理` 调用 `ws_stop()` 即时热停用（回 3D 冲刺耐力自然消耗至 `~70%`）。用户交互桌面（`Play_User.bat` / `Default` 桌面）下按 `Insert`/`F11` 呼出 `WorldSmith` 浮层菜单的手感留待用户手玩验证。
+2. **[RX 9070 稳态非回归按范围界定未重跑]**：按第 4 步约束，Phase 3 在 RX 9070 上仅执行与 Phase 3 和 `WorldSmith` 直接相关的 E2E（`p3_worldsmith_e2e_v3` 与 `p3_phone_mod_app_e2e`，均含菜单/手机切换交互而非纯 30 s 稳态，期间搬运全 `0`、`d3d12_errors=0`、`cold_compile=0`、`load_miss=0`、`8/8` PNG `magenta=0`），刻意未重跑 `city_1209`/`city_2148`/`drive_real`/`newgame` 30 s 稳态；已核实 `git diff pre-mods-phase3..HEAD -- runtime/native/` 为 **0 行**（零渲染/流送改动）。
+3. **[手机 `"Mod"` 图标复用原版纹理与后续阶段留白]**：Phase 3 采用已拍板方案 C-1b，手机第 11 格 `"Mod"` 图标复用原版设置齿轮 `TiledTextureId`（`0x6fc7906f07ce87ba`，零 `data.rpf` 重打包）并在点击后自动收起手机直达原生设置页第 9 页签 `MOD 管理`；专属定制图标纹理烘焙、停留在手机窄屏内的方案 C-1a 子页，以及 Phase 4 的游戏内 `.zip`/目录导入与启动器入口留待后续阶段实施。
+4. **[跨卡边界]**：远程 NVIDIA RTX 4060 Ti（`nvgpu`）Wave32 真卡未在本阶段实测（最终 10 节 W^X + 手机 C-1b 产物已通过常规双 Mod 与 `GTA6_NO_MODS=1` 安全模式两趟 Wave32 WARP 75 s Debug+GBV `total=0 / srv=0 uav=0 / plib rc_after=0`）。
+
+---
+
+## 2026-12-27 Mod 系统第 5 步：WorldSmith 实机可用性修复（独立分支 `features/mods-design` `bd04579`，tag `pre-mods-phase3-fix` = `656807f`，未合入 `master`）闭环与诚实边界
+
+> **开源致谢与许可声明（GPL-3.0 §7(b)）**：本轮实机定位与验证使用第三方开源修改器 **`WorldSmith`**（原作者 `worldsmithh`，**GPL-3.0-or-later**）未修改发布二进制 `forge_core.dll` 作为外部黑盒验证样本；本仓库零源码复制、零二进制/配置入仓、未修改 `forge_core.dll`、零 Forge/Darner 兼容层、零合成输入。
+
+1. **[已闭环修复并实机证实的两项根因]**：
+   - **P0（ASLR 静默失效导致 `vmhook1..4` 全败）**：Phase 3 `dc9c0b8` 在 `.reloc` 末尾 `.tls (0x0af3e000)` 之后直接追加 `.retplne (0x0af3c000)` 破坏升序页序，致 Windows 内核关闭 ASLR 把 `doomsday.exe` 钉死在 `0x140000000`、`[0x100000000..0x140000000)` 0 个 64 KiB 空闲槽、`vmhook1_ok=0`、`vmhook2_ok=0`、`wallet` 连续 43 次失败。提交 `bd04579` 修复 `.reloc` 严格升序页合并后，RX 9070 `rx9070_ws_after_fix` + `rx9070_ws_hotrestart` 实证 `doomsday.exe = 0x7ff7dd4a0000`（`15,998` 个 64 KiB 空闲槽）、`ws_forge.log` 原声记录 **`gamethread: installed`**、**`scriptthread: 6820 commands bound, hook true`**、**`wallet: cap lifted -> cap restored (ok) -> cap lifted`**，且 `vmhook1/2` 与目标原字节完整通过 `1 -> 0 -> 1` 热停用/热重启闭环。
+   - **P1（Raw Input 键盘绕过 `WH_KEYBOARD_LL` 致浮层键穿透游戏）**：提交 `bd04579` 将键盘切换至标准 Win32 `WM_KEYDOWN/WM_KEYUP/WM_SYSKEYDOWN/WM_SYSKEYUP` 扫描码路径（鼠标保持 Raw Input `RIDEV_DEVNOTIFY`，保留中文 IME `VK_PROCESSKEY`、自动重复去重与双 Shift 同步），已通过单测、WARP 75 s 及 RX 9070 两趟实机键鼠交互验证，零浮层特判即可原生遵循标准 Win32 `WH_KEYBOARD_LL` 吞键。
+2. **[诚实未证实项与手动验收边界]**：
+   - **可见桌面（`Default`）物理键盘按 `Insert` 呼出浮层目检与实操**：因 `AGENTS.md §6.8` 禁止自动化在可见桌面启动窗口，本轮未在 `Default` 桌面自动注入或目检 `Insert`/`F5`/`F7`/`F8`/`F10`/`F11` 物理键盘交互、浮层 DWM 叠加视觉以及 `WH_KEYBOARD_LL` 吞键后的实际游戏手感；同时须注意 `<local-workspace>/Play_User.bat` 启动的是不含 Mod 系统的 `master` 目录 `<repo>`，用户手测须将未修改 `forge_core.dll` 放至 `<worktree-repo>\Mods\WorldSmith\forge\` 并运行 `<worktree-repo>\Play_GTA6.bat`。
+   - **可选按需钩子 `vmhook3`/`vmhook4`**：`vmhook3`（体型物理 `0x05089540`）与 `vmhook4`（Timecycle `0x00494c90`）仅在用户打开菜单主动拨动对应选项时按需安装（静态确认目标字节与 `protected_rvas` 零冲突、且同享已恢复的 `15,998` 个低位 64 KiB 槽），自动化未在隐藏桌面合成菜单按键触发二者。
+   - **纯 30 s 稳态非回归与跨卡覆盖**：本轮仅改动 `.reloc` 排序与窗口键盘消息转发（零渲染/流送/着色器改动），RX 9070 仅执行针对性 WorldSmith E2E（含 `MOD 管理` 切换交互，期间 `>33.3 ms = 0`、`d3d12_errors = 0`、搬运全 `0`），未重跑 `city_1209`/`city_2148`/`drive_real`/`newgame` 纯 30 s 稳态路线；远程 RTX 4060 Ti（`nvgpu`）Wave32 未实测（已过 Wave32 WARP 75 s Debug+GBV `total=0`）。

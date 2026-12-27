@@ -10,7 +10,7 @@
 > 2. 通用修法 `fold_empty_edges`：移除单可达前驱的空 `br` 过渡块并把 join phi 前驱改指真实前驱，cs5212 DXIL 4,062→1,743 块、空边块 2,408→89；53 primary Σcore 491,806→490,709（-1,097）、ΣRFL 24,811→24,177（-634）、ΣVOPD 21,406→19,699（-1,707）。提交 `2365b96`。
 > 3. 严格语义下恢复整数 Bfrev 常量折叠（不写任何 FastMathFlags）并与 `fold_empty_edges` 组合：cs5212 core 90,164→**85,397**，beat 旧 `full6a1` 86,717 达 **-1,320**，`s_xor_b32` 从 `noflags` 的 16,459 回落到 10；53 primary Σcore 485,942（相对严格基线 -5,864，相对 noflags -16,265）。w64/w32 全量包均 25,899/25,899 通过；帧耗时本轮未测（离线任务）。
 
-- **工作树与分支**：`<repo>-shaderxlat`，分支 `perf/shader-translation`，基线 `e15b7cd`。只在本分支提交，未修改 `<repo>` 的 `master` 工作区或历史。
+- **工作树与分支**：`<worktree-repo>`，分支 `perf/shader-translation`，基线 `e15b7cd`。只在本分支提交，未修改 `<repo>` 的 `master` 工作区或历史。
 - **参考原件（只读）**：`<xbox-1.0.2.1-original-dir>/shaders.rpf`、`<xbox-1.0.2.1-original-dir>/game_scarlett_master.exe`。
 - **本轮交付**：
   1. 通用修复 #1：原生 wave32 compute 在支持 wave64 的宿主包中显式写入 `WaveSize(32)`（w64 包；w32 包不写）。
@@ -57,7 +57,7 @@
 ### 1.3 复现命令
 
 ```powershell
-# 工作目录：<repo>-shaderxlat
+# 工作目录：<worktree-repo>
 cargo build --release -p shader_compiler
 
 target/release/shader_compiler.exe `

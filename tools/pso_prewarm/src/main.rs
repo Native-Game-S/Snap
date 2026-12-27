@@ -1007,7 +1007,15 @@ fn capture_record_to_manifest_tsv_line(
     }
 
     // Resolve each stage DXIL back to its original 16B Xbox DXBC digest (and detect baked RectList GS).
-    let mut stage_toks: Vec<String> = Vec::with_capacity(rec.stages.len());
+    // Note: multiple distinct Xbox DXBC shaders can compile to byte-identical PC DXIL (`idxs.len() > 1`),
+    // so we collect all candidate `(manifest_st, idxs)` per stage and pick a combination whose
+    // `pc_hash` tuple resolves cleanly in `G6PR`.
+    struct StageCand<'a> {
+        manifest_st: u8,
+        g6pr_slot: Option<usize>, // 0=VS/MS, 1=PS, 2=GS, 3=HS, 4=DS/AS
+        idxs: &'a [usize],
+    }
+    let mut stage_cands_list: Vec<StageCand<'_>> = Vec::with_capacity(rec.stages.len());
     let mut vs_entry_idxs: Vec<usize> = Vec::new();
     let mut pending_gs: Option<&pso_stream_key::CapturedStageBlob> = None;
     for st in &rec.stages {
@@ -1015,13 +1023,13 @@ fn capture_record_to_manifest_tsv_line(
             pending_gs = Some(st);
             continue;
         }
-        let manifest_st: u8 = match st.tag {
-            1 => 0,
-            2 => 1,
-            25 => 3,
-            3 => 5,
-            4 => 6,
-            24 => 7,
+        let (manifest_st, g6pr_slot): (u8, Option<usize>) = match st.tag {
+            1 => (0, Some(0)),  // VS
+            2 => (1, Some(1)),  // PS
+            25 => (3, Some(0)), // MS
+            3 => (5, Some(4)),  // DS
+            4 => (6, Some(3)),  // HS
+            24 => (7, Some(4)), // AS
             other => bail!("unsupported stage tag {other}"),
         };
         let idxs = store
@@ -1038,21 +1046,29 @@ fn capture_record_to_manifest_tsv_line(
         if st.tag == 1 {
             vs_entry_idxs.extend_from_slice(idxs);
         }
-        let orig_key = store.entries[idxs[0]].orig_key;
-        stage_toks.push(format!("{manifest_st}:{}", hex16(&orig_key)));
+        stage_cands_list.push(StageCand {
+            manifest_st,
+            g6pr_slot,
+            idxs,
+        });
     }
+    let mut baked_rect_gs_hashes: Vec<u64> = Vec::new();
     if let Some(gs) = pending_gs {
         if let Some(idxs) = store.lookup_by_dxil_blake3(&gs.dxil_blake3) {
-            let orig_key = store.entries[idxs[0]].orig_key;
-            stage_toks.push(format!("4:{}", hex16(&orig_key)));
-        } else {
-            let is_baked_rect = vs_entry_idxs.iter().any(|&vi| {
-                store.entries[vi]
-                    .rect_gs
-                    .as_ref()
-                    .is_some_and(|(_, b)| b.as_slice() == gs.dxil.as_slice())
+            stage_cands_list.push(StageCand {
+                manifest_st: 4,
+                g6pr_slot: Some(2),
+                idxs,
             });
-            if is_baked_rect {
+        } else {
+            for &vi in &vs_entry_idxs {
+                if let Some((gs_h, ref gs_dxil)) = store.entries[vi].rect_gs {
+                    if gs_dxil.as_slice() == gs.dxil.as_slice() {
+                        baked_rect_gs_hashes.push(gs_h);
+                    }
+                }
+            }
+            if !baked_rect_gs_hashes.is_empty() {
                 topo_type = 19;
             } else {
                 bail!(
@@ -1063,6 +1079,68 @@ fn capture_record_to_manifest_tsv_line(
             }
         }
     }
+
+    // Deduplicate candidate entries per stage by `orig_key`, then pick the first combo
+    // that resolves in `G6PR` (falling back to index 0 if every combo fails).
+    let uniq_per_stage: Vec<Vec<[u8; 16]>> = stage_cands_list
+        .iter()
+        .map(|sc| {
+            let mut out = Vec::new();
+            for &ei in sc.idxs {
+                let ok = store.entries[ei].orig_key;
+                if !out.contains(&ok) {
+                    out.push(ok);
+                }
+            }
+            out
+        })
+        .collect();
+    let mut chosen_keys: Vec<[u8; 16]> = uniq_per_stage.iter().map(|v| v[0]).collect();
+    let total_combos: usize = uniq_per_stage
+        .iter()
+        .try_fold(1usize, |acc, v| acc.checked_mul(v.len()))
+        .unwrap_or(usize::MAX);
+    if total_combos > 1 && total_combos <= 4096 {
+        let mut cur_keys = vec![[0u8; 16]; stage_cands_list.len()];
+        let mut found = false;
+        let mut combo_idx = 0usize;
+        while combo_idx < total_combos {
+            let mut rem = combo_idx;
+            let mut g6pr_cands: [Vec<u64>; 5] = Default::default();
+            if !baked_rect_gs_hashes.is_empty() {
+                g6pr_cands[2].extend_from_slice(&baked_rect_gs_hashes);
+            }
+            for (si, sc) in stage_cands_list.iter().enumerate() {
+                let n = uniq_per_stage[si].len();
+                let pick = rem % n;
+                rem /= n;
+                let ok = uniq_per_stage[si][pick];
+                cur_keys[si] = ok;
+                if let Some(slot) = sc.g6pr_slot {
+                    if let Some(all_ei) = store.lookup_orig_all(&ok) {
+                        for &ei in all_ei {
+                            let h = store.entries[ei].pc_hash;
+                            if !g6pr_cands[slot].contains(&h) {
+                                g6pr_cands[slot].push(h);
+                            }
+                        }
+                    }
+                }
+            }
+            if store.resolve_gfx_rts0_idx(&g6pr_cands).is_ok() {
+                chosen_keys.copy_from_slice(&cur_keys);
+                found = true;
+                break;
+            }
+            combo_idx += 1;
+        }
+        let _ = found;
+    }
+    let stage_toks: Vec<String> = stage_cands_list
+        .iter()
+        .enumerate()
+        .map(|(si, sc)| format!("{}:{}", sc.manifest_st, hex16(&chosen_keys[si])))
+        .collect();
 
     let rtv_str = rtv_fmts
         .iter()

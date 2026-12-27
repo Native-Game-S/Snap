@@ -38,6 +38,29 @@ const STATE_UNINIT: u8 = 0;
 const STATE_OFF: u8 = 1;
 const STATE_ON: u8 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OsdMode {
+    Compact = 0,
+    Detailed = 1,
+}
+
+impl OsdMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" | "simple" | "mini" => Some(Self::Compact),
+            "detailed" | "full" | "detail" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Detailed => "detailed",
+        }
+    }
+}
+
 pub const DEFAULT_OSD_VK: u32 = 0x79; // VK_F10
 pub const FPS_SMOOTH_WINDOW_SEC: f64 = 0.5;
 pub const LOW1_WINDOW_SEC: f64 = 30.0;
@@ -50,6 +73,7 @@ const MAX_VERTS: usize = MAX_QUADS * 6;
 const OSD_MARGIN_PX: i32 = 16;
 
 static OSD_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
+static OSD_MODE: AtomicU8 = AtomicU8::new(2); // 0=Compact, 1=Detailed, 2=Uninit
 static OSD_GEN: AtomicU64 = AtomicU64::new(1);
 
 // =============================================================================
@@ -93,16 +117,60 @@ fn log_snap_enabled() -> bool {
 
 #[cold]
 #[inline(never)]
+fn init_osd_mode() -> OsdMode {
+    let mode = std::env::var("GTA6_OSD_MODE")
+        .ok()
+        .and_then(|s| OsdMode::parse(&s))
+        .or_else(crate::pc_settings::osd_mode_from_settings)
+        .unwrap_or(OsdMode::Detailed);
+    let _ = OSD_MODE.compare_exchange(2, mode as u8, Ordering::AcqRel, Ordering::Acquire);
+    match OSD_MODE.load(Ordering::Acquire) {
+        0 => OsdMode::Compact,
+        _ => OsdMode::Detailed,
+    }
+}
+
+#[inline]
+pub fn current_mode() -> OsdMode {
+    match OSD_MODE.load(Ordering::Relaxed) {
+        0 => OsdMode::Compact,
+        1 => OsdMode::Detailed,
+        _ => init_osd_mode(),
+    }
+}
+
+pub fn set_mode(mode: OsdMode, source: &str) {
+    let prev = OSD_MODE.swap(mode as u8, Ordering::AcqRel);
+    if prev != mode as u8 {
+        OSD_GEN.fetch_add(1, Ordering::AcqRel);
+        safety::log_line(&format!(
+            "OSD: mode={} (source={source})",
+            mode.as_str()
+        ));
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn init_osd_state() -> bool {
-    let start_on = std::env::var("GTA6_OSD_START")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+    let _ = current_mode();
+    let env_start = std::env::var("GTA6_OSD_START")
+        .ok()
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+    let start_on = env_start
+        .or_else(crate::pc_settings::osd_enabled_from_settings)
+        .unwrap_or(false);
     let target = if start_on { STATE_ON } else { STATE_OFF };
     if OSD_STATE
         .compare_exchange(STATE_UNINIT, target, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
         if start_on {
-            on_turned_on("env_start");
+            on_turned_on(if env_start == Some(true) {
+                "env_start"
+            } else {
+                "settings_json"
+            });
         }
         return start_on;
     }
@@ -118,8 +186,22 @@ pub fn is_visible() -> bool {
     }
 }
 
+pub fn set_visible(enabled: bool, source: &str) -> bool {
+    let _ = is_visible();
+    let target = if enabled { STATE_ON } else { STATE_OFF };
+    let prev = OSD_STATE.swap(target, Ordering::AcqRel);
+    if prev != target {
+        if enabled {
+            on_turned_on(source);
+        } else {
+            on_turned_off(source);
+        }
+    }
+    enabled
+}
+
 pub fn toggle_visible(source: &str) -> bool {
-    // Ensure initialized from env before toggling.
+    // Ensure initialized from env/settings before toggling.
     let _ = is_visible();
     let new_on = loop {
         let cur = OSD_STATE.load(Ordering::Acquire);
@@ -136,6 +218,7 @@ pub fn toggle_visible(source: &str) -> bool {
     } else {
         on_turned_off(source);
     }
+    crate::pc_settings::sync_osd_enabled_from_hotkey(new_on);
     new_on
 }
 
@@ -1097,6 +1180,20 @@ pub fn query_gpu_hw_sensors_oneshot() -> GpuHwSensorSnapshot {
     snap
 }
 
+/// Fast direct DXGI LOCAL VRAM query `(current_usage_mb, budget_mb)` for Settings UI InfoPanel.
+pub fn query_dxgi_vram_mb() -> Option<(u32, u32)> {
+    let g = device::try_gpu()?;
+    let mut vmi = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    unsafe {
+        g.adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut vmi)
+            .ok()?;
+    }
+    let used_mb = (vmi.CurrentUsage / (1024 * 1024)) as u32;
+    let budget_mb = (vmi.Budget / (1024 * 1024)) as u32;
+    Some((used_mb, budget_mb))
+}
+
 struct TelemetryWorker {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -1211,6 +1308,105 @@ impl OsdLine {
     pub fn char_len(&self) -> usize {
         self.label.len() + self.value.len()
     }
+}
+
+pub fn format_osd_lines_with_mode(
+    fs: &FrameWindowStats,
+    hw: &HardwareTelemetry,
+    mode: OsdMode,
+    upscale_line: Option<String>,
+) -> Vec<OsdLine> {
+    format_osd_lines_with_mode_and_fg(
+        fs,
+        hw,
+        mode,
+        upscale_line,
+        crate::framegen::FrameGenOsdSnapshot::default(),
+    )
+}
+
+/// Formats OSD lines with mandatory dual-metric FPS display whenever Frame Generation is active:
+/// ALWAYS displays native real-frame FPS/ms alongside display FPS `[FG x2]` (never display-only FPS!),
+/// and keeps `1% low` / `>33.3ms` strictly on native real frames (`AGENTS.md §4`).
+pub fn format_osd_lines_with_mode_and_fg(
+    fs: &FrameWindowStats,
+    hw: &HardwareTelemetry,
+    mode: OsdMode,
+    upscale_line: Option<String>,
+    fg: crate::framegen::FrameGenOsdSnapshot,
+) -> Vec<OsdLine> {
+    let fps_line = if fg.active {
+        let nat_str = match fs.fps_05s {
+            Some(f) => format!("{:>3}", f.round().clamp(0.0, 9999.0) as u32),
+            None => " --".to_string(),
+        };
+        let ms_str = match fs.avg_frame_ms_05s {
+            Some(m) => format!("{m:>4.1}"),
+            None => "  --".to_string(),
+        };
+        let disp_fps = fg.display_fps_05s.or_else(|| fs.fps_05s.map(|f| f * 2.0));
+        let disp_str = match disp_fps {
+            Some(f) => format!("{:>3}", f.round().clamp(0.0, 9999.0) as u32),
+            None => " --".to_string(),
+        };
+        OsdLine {
+            label: "FPS   ".to_string(),
+            value: format!("Nat {nat_str} ({ms_str}ms) -> Disp {disp_str} [FG x2]"),
+        }
+    } else {
+        let fps_str = match fs.fps_05s {
+            Some(f) => format!("{:>4}", f.round().clamp(0.0, 9999.0) as u32),
+            None => "  --".to_string(),
+        };
+        let ms_str = match fs.avg_frame_ms_05s {
+            Some(m) => format!("{m:>5.1}"),
+            None => "   --".to_string(),
+        };
+        OsdLine {
+            label: "FPS   ".to_string(),
+            value: format!("{fps_str}  frame {ms_str} ms"),
+        }
+    };
+
+    if mode == OsdMode::Compact {
+        let mut lines = Vec::with_capacity(2);
+        lines.push(fps_line);
+        let low1_str = match fs.low1_ms_30s {
+            Some(m) => format!("{m:>5.1}"),
+            None => "   --".to_string(),
+        };
+        lines.push(OsdLine {
+            label: "1% low".to_string(),
+            value: format!(" {low1_str} ms  >33.3ms {:>3}", fs.gt_33_3_count_30s),
+        });
+        return lines;
+    }
+
+    let mut lines = format_osd_lines(fs, hw);
+    if !lines.is_empty() && fg.active {
+        lines[0] = fps_line;
+    }
+    if let Some(up_val) = upscale_line {
+        let full_up = if fg.active {
+            format!("{up_val} | FG x2")
+        } else {
+            up_val
+        };
+        lines.push(OsdLine {
+            label: "UPSC  ".to_string(),
+            value: full_up,
+        });
+    }
+    if fg.active {
+        lines.push(OsdLine {
+            label: "FG    ".to_string(),
+            value: format!(
+                " gen={} disp {:.1}ms pace_err {:.1}ms",
+                fg.generated_frames, fg.last_dispatch_ms, fg.last_pacing_err_ms
+            ),
+        });
+    }
+    lines
 }
 
 pub fn format_osd_lines(fs: &FrameWindowStats, hw: &HardwareTelemetry) -> Vec<OsdLine> {
@@ -1989,7 +2185,21 @@ pub fn record_draw(
                 hw.ram_total_gb = Some(t);
             }
         }
-        let lines = format_osd_lines(&fstats, &hw);
+        let mode = current_mode();
+        let upscale_line = if mode == OsdMode::Detailed {
+            let (is_fsr, rw, rh, scale_pct, rcas_pct) =
+                crate::fsr::active_upscaler_osd_info(width, height);
+            let s = if is_fsr {
+                format!(" FSR3 {scale_pct:>3}% RCAS {rcas_pct:>3}%  {rw}x{rh}->{width}x{height}")
+            } else {
+                format!(" TAA2 {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
+            };
+            Some(s)
+        } else {
+            None
+        };
+        let fg_snap = crate::framegen::osd_snapshot();
+        let lines = format_osd_lines_with_mode_and_fg(&fstats, &hw, mode, upscale_line, fg_snap);
         let hdr_linear = rtv_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
         let (verts, rect) = build_osd_vertices(&lines, width, height, hdr_linear);
         if log_snap_enabled() {
@@ -2209,6 +2419,48 @@ mod tests {
             amd_lines[5].full_text(),
             "GPU    temp 61C  clk 2712MHz  pwr 240W"
         );
+
+        let compact = format_osd_lines_with_mode(&fs, &hw_amd, OsdMode::Compact, None);
+        assert_eq!(compact.len(), 2);
+        assert_eq!(compact[0].full_text(), "FPS     71  frame  14.0 ms");
+        assert_eq!(compact[1].full_text(), "1% low  29.0 ms  >33.3ms   2");
+
+        let detailed = format_osd_lines_with_mode(
+            &fs,
+            &hw_core,
+            OsdMode::Detailed,
+            Some(" FSR3  67% RCAS  50%  1706x960->2560x1440".into()),
+        );
+        assert_eq!(detailed.len(), 6);
+        assert_eq!(
+            detailed[5].full_text(),
+            "UPSC   FSR3  67% RCAS  50%  1706x960->2560x1440"
+        );
+
+        // Dual-metric OSD when Frame Generation is active (NEVER display-only FPS!).
+        let fg_on = crate::framegen::FrameGenOsdSnapshot {
+            active: true,
+            display_fps_05s: Some(141.0),
+            generated_frames: 320,
+            last_dispatch_ms: 0.7,
+            last_pacing_err_ms: 0.3,
+        };
+        let fg_compact = format_osd_lines_with_mode_and_fg(&fs, &hw_core, OsdMode::Compact, None, fg_on);
+        assert_eq!(fg_compact.len(), 2);
+        assert_eq!(fg_compact[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG x2]");
+        assert_eq!(fg_compact[1].full_text(), "1% low  29.0 ms  >33.3ms   2");
+
+        let fg_det = format_osd_lines_with_mode_and_fg(
+            &fs,
+            &hw_core,
+            OsdMode::Detailed,
+            Some(" FSR3  67% RCAS  50%  1706x960->2560x1440".into()),
+            fg_on,
+        );
+        assert_eq!(fg_det.len(), 7);
+        assert_eq!(fg_det[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG x2]");
+        assert_eq!(fg_det[5].full_text(), "UPSC   FSR3  67% RCAS  50%  1706x960->2560x1440 | FG x2");
+        assert_eq!(fg_det[6].full_text(), "FG     gen=320 disp 0.7ms pace_err 0.3ms");
     }
 
     #[test]
