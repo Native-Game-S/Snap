@@ -43,6 +43,7 @@ try {
         "/out:$guiExe" `
         (Join-Path $installerDir 'Program.cs') `
         (Join-Path $installerDir 'LauncherDirectionH.cs') `
+        (Join-Path $installerDir 'LauncherLocalization.cs') `
         (Join-Path $installerDir 'NvProfile.cs')
     if ($LASTEXITCODE -ne 0) { throw "Launcher UI shell csc build failed (exit $LASTEXITCODE)" }
     $guiSize = (Get-Item -LiteralPath $guiExe).Length
@@ -63,6 +64,7 @@ try {
         (Join-Path $installerDir 'tests\LauncherRegressionTests.cs') `
         (Join-Path $installerDir 'Program.cs') `
         (Join-Path $installerDir 'LauncherDirectionH.cs') `
+        (Join-Path $installerDir 'LauncherLocalization.cs') `
         (Join-Path $installerDir 'NvProfile.cs')
     if ($LASTEXITCODE -ne 0) { throw "LauncherRegressionTests csc build failed (exit $LASTEXITCODE)" }
 

@@ -133,6 +133,7 @@ $guiExe = Join-Path $stage 'doomsday启动器.exe'
     "/out:$guiExe" `
     (Join-Path $root 'tools\installer\Program.cs') `
     (Join-Path $root 'tools\installer\LauncherDirectionH.cs') `
+    (Join-Path $root 'tools\installer\LauncherLocalization.cs') `
     (Join-Path $root 'scripts\portable\NvProfile.cs')
 if ($LASTEXITCODE) { throw 'GUI installer C# build failed' }
 

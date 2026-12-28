@@ -313,10 +313,10 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 ## Download & Usage Guide
 
 1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18), including `doomsday-0.0.18.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
-2. Double-click `doomsday启动器.exe` and configure:
+2. Double-click `doomsday启动器.exe` (the button at the top right of the Home page switches between English and Chinese) and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
    - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
-3. Click **Start Translation** (`开始转译`). The launcher runs the bundled 8-step local cooking pipeline (invoking the open-source GPL-3.0 `tools/shader_compiler.exe` alongside the closed-source offline tools) and PSO prewarming; once complete, click **Play** (`开始游戏`).
+3. Click **Start conversion** (`开始转译`). The launcher runs the bundled 8-step local cooking pipeline (invoking the open-source GPL-3.0 `tools/shader_compiler.exe` alongside the closed-source offline tools) and PSO prewarming; once complete, click **Play** (`开始游戏`).
 4. Detailed controls (native keyboard/mouse, Xbox controller, `F9` issue marker, `F10` performance OSD) and troubleshooting are provided in the bundled `使用教程.txt` and the launcher's built-in Controls & Requirements dialog.
 
 > **Update Channel**: Launcher builds compiled from this repository check GitHub Releases by default (`https://github.com/Native-Game-S/doomsday/releases/latest/download/latest.json`). This can be overridden via `--update-feed <url>` or the `GTA6_UPDATE_FEED` environment variable. Auto-updates replace only the small launcher directory files and never touch the ~290 GB translated game directory or user preferences.
@@ -414,6 +414,7 @@ $wpf = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
     /out:doomsday启动器.exe `
     tools\installer\Program.cs `
     tools\installer\LauncherDirectionH.cs `
+    tools\installer\LauncherLocalization.cs `
     tools\installer\NvProfile.cs
 ```
 

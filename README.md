@@ -313,7 +313,7 @@
 ## 下载与转译使用说明
 
 1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)，含 `doomsday-0.0.18.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
-2. 双击 `doomsday启动器.exe`，依次指定：
+2. 双击 `doomsday启动器.exe`（启动页右上角按钮可切换中文 / English），依次指定：
    - **游戏本体位置**：你合法自备的 Xbox Series 原版文件目录（版本 `1.0.2.1`，程序对其严格只读）；
    - **游戏转译目录**：独立、可写、剩余空间 **≥ 320 GB** 的固态硬盘目录（例如 `E:\doomsday`）。
 3. 点击 **开始转译**，启动器将调用发布包内附带的离线转译工具链（含开源 GPL-3.0 `tools/shader_compiler.exe` 与闭源离线工具）完成本地 8 步转换与 PSO 预热；完成后点击 **开始游戏** 即可启动。
@@ -414,6 +414,7 @@ $wpf = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
     /out:doomsday启动器.exe `
     tools\installer\Program.cs `
     tools\installer\LauncherDirectionH.cs `
+    tools\installer\LauncherLocalization.cs `
     tools\installer\NvProfile.cs
 ```
 
