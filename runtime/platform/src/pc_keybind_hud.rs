@@ -13,6 +13,7 @@
 //!   consumed by `doomsday_native.dll::keybind_hud` so steady-state frames do ZERO text formatting
 //!   and ZERO texture uploads.
 
+use crate::ui_lang::tr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -79,15 +80,15 @@ impl HudMode {
     pub fn header_zh(self) -> &'static str {
         match self {
             Self::Hidden => "",
-            Self::OnFoot => "步行操作",
-            Self::Aiming => "战斗瞄准",
-            Self::VehicleCar => "载具驾驶",
-            Self::VehicleBike => "骑行操作",
-            Self::VehicleAircraft => "飞行操控",
-            Self::VehicleBoat => "水上航行",
-            Self::VehicleSub => "潜艇操控",
-            Self::Swimming => "游泳 / 潜水",
-            Self::Parachute => "跳伞操控",
+            Self::OnFoot => tr("步行操作", "On Foot"),
+            Self::Aiming => tr("战斗瞄准", "Combat"),
+            Self::VehicleCar => tr("载具驾驶", "Driving"),
+            Self::VehicleBike => tr("骑行操作", "Cycling"),
+            Self::VehicleAircraft => tr("飞行操控", "Flying"),
+            Self::VehicleBoat => tr("水上航行", "Boating"),
+            Self::VehicleSub => tr("潜艇操控", "Submarine"),
+            Self::Swimming => tr("游泳 / 潜水", "Swimming / Diving"),
+            Self::Parachute => tr("跳伞操控", "Parachute"),
         }
     }
 }
@@ -215,6 +216,11 @@ pub fn update_gameplay_context(inp: HudContextInputs) {
     }
 }
 
+/// 界面语言变化后让 HUD 重新生成文案（`ui_lang` 调用）。
+pub fn on_language_changed() {
+    LIVE_HUD_LOCAL_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
 fn copy_utf8_cstr<const N: usize>(dst: &mut [u8; N], s: &str) {
     dst.fill(0);
     let b = s.as_bytes();
@@ -235,7 +241,7 @@ fn cond_to_badge(c: InputCond) -> (u8, String) {
         InputCond::MouseBtn(MOUSE_BTN_X1) => (KEY_KIND_MOUSE_X1, "M4".to_string()),
         InputCond::MouseBtn(MOUSE_BTN_X2) => (KEY_KIND_MOUSE_X2, "M5".to_string()),
         InputCond::MouseBtn(_) => (KEY_KIND_MOUSE_LMB, "LMB".to_string()),
-        InputCond::WheelUp | InputCond::WheelDown => (KEY_KIND_MOUSE_WHEEL, "滚轮".to_string()),
+        InputCond::WheelUp | InputCond::WheelDown => (KEY_KIND_MOUSE_WHEEL, tr("滚轮", "Wheel").to_string()),
         InputCond::ShiftPlus(k) => {
             let (_, s) = key_code_to_badge(k);
             (KEY_KIND_KEY, format!("SHIFT+{s}"))
@@ -368,101 +374,101 @@ pub fn build_hud_snapshot_for_mode(
         HudMode::Hidden => {}
         HudMode::OnFoot => {
             if is_default_wasd(cfg) {
-                push_row(&mut snap.rows, &mut n, "移动", key("WASD"), none());
+                push_row(&mut snap.rows, &mut n, tr("移动", "Move"), key("WASD"), none());
             } else {
-                push_row(&mut snap.rows, &mut n, "前 / 后移动", act(67), act(68));
+                push_row(&mut snap.rows, &mut n, tr("前 / 后移动", "Forward / Back"), act(67), act(68));
             }
-            push_row(&mut snap.rows, &mut n, "冲刺", act(48), none());
-            push_row(&mut snap.rows, &mut n, "跳跃 / 攀爬", act(49), none());
-            push_row(&mut snap.rows, &mut n, "蹲伏 / 潜行", act(71), none());
-            push_row(&mut snap.rows, &mut n, "寻找掩体", act(86), none());
-            push_row(&mut snap.rows, &mut n, "互动 / 拾取", act(77), none());
-            push_row(&mut snap.rows, &mut n, "进入载具", act(50), none());
-            push_row(&mut snap.rows, &mut n, "武器轮盘", act(74), none());
-            push_row(&mut snap.rows, &mut n, "瞄准 / 开火", act(52), act(51));
-            push_row(&mut snap.rows, &mut n, "打开手机", act(56), none());
-            push_row(&mut snap.rows, &mut n, "大地图 / 视角", act(362), act(1));
+            push_row(&mut snap.rows, &mut n, tr("冲刺", "Sprint"), act(48), none());
+            push_row(&mut snap.rows, &mut n, tr("跳跃 / 攀爬", "Jump / Climb"), act(49), none());
+            push_row(&mut snap.rows, &mut n, tr("蹲伏 / 潜行", "Crouch / Stealth"), act(71), none());
+            push_row(&mut snap.rows, &mut n, tr("寻找掩体", "Take Cover"), act(86), none());
+            push_row(&mut snap.rows, &mut n, tr("互动 / 拾取", "Interact / Pick Up"), act(77), none());
+            push_row(&mut snap.rows, &mut n, tr("进入载具", "Enter Vehicle"), act(50), none());
+            push_row(&mut snap.rows, &mut n, tr("武器轮盘", "Weapon Wheel"), act(74), none());
+            push_row(&mut snap.rows, &mut n, tr("瞄准 / 开火", "Aim / Fire"), act(52), act(51));
+            push_row(&mut snap.rows, &mut n, tr("打开手机", "Open Phone"), act(56), none());
+            push_row(&mut snap.rows, &mut n, tr("大地图 / 视角", "Map / Camera"), act(362), act(1));
         }
         HudMode::Aiming => {
-            push_row(&mut snap.rows, &mut n, "开火", act(51), none());
-            push_row(&mut snap.rows, &mut n, "瞄准", act(52), none());
-            push_row(&mut snap.rows, &mut n, "精准瞄准", act(95), none());
-            push_row(&mut snap.rows, &mut n, "换弹", act(89), none());
+            push_row(&mut snap.rows, &mut n, tr("开火", "Fire"), act(51), none());
+            push_row(&mut snap.rows, &mut n, tr("瞄准", "Aim"), act(52), none());
+            push_row(&mut snap.rows, &mut n, tr("精准瞄准", "Precision Aim"), act(95), none());
+            push_row(&mut snap.rows, &mut n, tr("换弹", "Reload"), act(89), none());
             push_row(
                 &mut snap.rows,
                 &mut n,
-                "切换武器",
-                (KEY_KIND_MOUSE_WHEEL, "滚轮".to_string()),
+                tr("切换武器", "Switch Weapon"),
+                (KEY_KIND_MOUSE_WHEEL, tr("滚轮", "Wheel").to_string()),
                 none(),
             );
-            push_row(&mut snap.rows, &mut n, "武器轮盘", act(74), none());
-            push_row(&mut snap.rows, &mut n, "快速投掷", act(109), none());
-            push_row(&mut snap.rows, &mut n, "掩体 / 蹲伏", act(86), act(71));
-            push_row(&mut snap.rows, &mut n, "切换视角", act(1), none());
+            push_row(&mut snap.rows, &mut n, tr("武器轮盘", "Weapon Wheel"), act(74), none());
+            push_row(&mut snap.rows, &mut n, tr("快速投掷", "Quick Throw"), act(109), none());
+            push_row(&mut snap.rows, &mut n, tr("掩体 / 蹲伏", "Cover / Crouch"), act(86), act(71));
+            push_row(&mut snap.rows, &mut n, tr("切换视角", "Change Camera"), act(1), none());
         }
         HudMode::VehicleCar => {
-            push_row(&mut snap.rows, &mut n, "油门 / 刹车", act(165), act(166));
-            push_row(&mut snap.rows, &mut n, "左转 / 右转", act(158), act(159));
-            push_row(&mut snap.rows, &mut n, "手刹", act(170), none());
-            push_row(&mut snap.rows, &mut n, "喇叭 / 警笛", act(177), none());
-            push_row(&mut snap.rows, &mut n, "车灯 / 车顶", act(168), none());
-            push_row(&mut snap.rows, &mut n, "切换电台", act(174), act(173));
-            push_row(&mut snap.rows, &mut n, "车内瞄准 / 射击", act(162), act(163));
-            push_row(&mut snap.rows, &mut n, "俯身躲避", act(167), none());
-            push_row(&mut snap.rows, &mut n, "离开载具", act(50), none());
-            push_row(&mut snap.rows, &mut n, "视角 / 大地图", act(1), act(362));
+            push_row(&mut snap.rows, &mut n, tr("油门 / 刹车", "Gas / Brake"), act(165), act(166));
+            push_row(&mut snap.rows, &mut n, tr("左转 / 右转", "Steer Left / Right"), act(158), act(159));
+            push_row(&mut snap.rows, &mut n, tr("手刹", "Handbrake"), act(170), none());
+            push_row(&mut snap.rows, &mut n, tr("喇叭 / 警笛", "Horn / Siren"), act(177), none());
+            push_row(&mut snap.rows, &mut n, tr("车灯 / 车顶", "Lights / Roof"), act(168), none());
+            push_row(&mut snap.rows, &mut n, tr("切换电台", "Change Station"), act(174), act(173));
+            push_row(&mut snap.rows, &mut n, tr("车内瞄准 / 射击", "Aim / Fire"), act(162), act(163));
+            push_row(&mut snap.rows, &mut n, tr("俯身躲避", "Duck"), act(167), none());
+            push_row(&mut snap.rows, &mut n, tr("离开载具", "Leave Vehicle"), act(50), none());
+            push_row(&mut snap.rows, &mut n, tr("视角 / 大地图", "Camera / Map"), act(1), act(362));
         }
         HudMode::VehicleBike => {
-            push_row(&mut snap.rows, &mut n, "蹬踏 / 冲刺", act(255), act(257));
-            push_row(&mut snap.rows, &mut n, "前刹 / 后刹", act(259), act(260));
-            push_row(&mut snap.rows, &mut n, "转向", act(158), act(159));
-            push_row(&mut snap.rows, &mut n, "车铃", act(261), none());
-            push_row(&mut snap.rows, &mut n, "兔跳", act(192), none());
-            push_row(&mut snap.rows, &mut n, "离开自行车", act(50), none());
-            push_row(&mut snap.rows, &mut n, "视角 / 大地图", act(1), act(362));
+            push_row(&mut snap.rows, &mut n, tr("蹬踏 / 冲刺", "Pedal / Sprint"), act(255), act(257));
+            push_row(&mut snap.rows, &mut n, tr("前刹 / 后刹", "Front / Rear Brake"), act(259), act(260));
+            push_row(&mut snap.rows, &mut n, tr("转向", "Steer"), act(158), act(159));
+            push_row(&mut snap.rows, &mut n, tr("车铃", "Bell"), act(261), none());
+            push_row(&mut snap.rows, &mut n, tr("兔跳", "Bunny Hop"), act(192), none());
+            push_row(&mut snap.rows, &mut n, tr("离开自行车", "Leave Bicycle"), act(50), none());
+            push_row(&mut snap.rows, &mut n, tr("视角 / 大地图", "Camera / Map"), act(1), act(362));
         }
         HudMode::VehicleAircraft => {
-            push_row(&mut snap.rows, &mut n, "油门升 / 降", key("W"), key("S"));
-            push_row(&mut snap.rows, &mut n, "偏航左 / 右", key("A"), key("D"));
-            push_row(&mut snap.rows, &mut n, "俯仰", act(226), act(225));
-            push_row(&mut snap.rows, &mut n, "滚转", act(219), act(220));
-            push_row(&mut snap.rows, &mut n, "机载武器", act(230), none());
-            push_row(&mut snap.rows, &mut n, "垂直起降", act(237), none());
-            push_row(&mut snap.rows, &mut n, "离开载具", act(50), none());
-            push_row(&mut snap.rows, &mut n, "大地图", act(362), none());
+            push_row(&mut snap.rows, &mut n, tr("油门升 / 降", "Throttle Up / Down"), key("W"), key("S"));
+            push_row(&mut snap.rows, &mut n, tr("偏航左 / 右", "Yaw Left / Right"), key("A"), key("D"));
+            push_row(&mut snap.rows, &mut n, tr("俯仰", "Pitch"), act(226), act(225));
+            push_row(&mut snap.rows, &mut n, tr("滚转", "Roll"), act(219), act(220));
+            push_row(&mut snap.rows, &mut n, tr("机载武器", "Aircraft Weapons"), act(230), none());
+            push_row(&mut snap.rows, &mut n, tr("垂直起降", "Vertical Flight"), act(237), none());
+            push_row(&mut snap.rows, &mut n, tr("离开载具", "Leave Vehicle"), act(50), none());
+            push_row(&mut snap.rows, &mut n, tr("大地图", "Map"), act(362), none());
         }
         HudMode::VehicleBoat => {
-            push_row(&mut snap.rows, &mut n, "加速 / 倒退", act(165), act(166));
-            push_row(&mut snap.rows, &mut n, "转向", act(158), act(159));
-            push_row(&mut snap.rows, &mut n, "瞄准 / 射击", act(162), act(163));
-            push_row(&mut snap.rows, &mut n, "离开船只", act(50), none());
-            push_row(&mut snap.rows, &mut n, "视角 / 大地图", act(1), act(362));
+            push_row(&mut snap.rows, &mut n, tr("加速 / 倒退", "Accelerate / Reverse"), act(165), act(166));
+            push_row(&mut snap.rows, &mut n, tr("转向", "Steer"), act(158), act(159));
+            push_row(&mut snap.rows, &mut n, tr("瞄准 / 射击", "Aim / Fire"), act(162), act(163));
+            push_row(&mut snap.rows, &mut n, tr("离开船只", "Leave Boat"), act(50), none());
+            push_row(&mut snap.rows, &mut n, tr("视角 / 大地图", "Camera / Map"), act(1), act(362));
         }
         HudMode::VehicleSub => {
-            push_row(&mut snap.rows, &mut n, "前进 / 后退", act(249), act(250));
-            push_row(&mut snap.rows, &mut n, "转向", act(244), act(245));
-            push_row(&mut snap.rows, &mut n, "上浮 / 下潜", act(251), act(252));
-            push_row(&mut snap.rows, &mut n, "俯仰", act(248), act(247));
-            push_row(&mut snap.rows, &mut n, "离开潜艇", act(50), none());
-            push_row(&mut snap.rows, &mut n, "切换视角", act(1), none());
+            push_row(&mut snap.rows, &mut n, tr("前进 / 后退", "Forward / Back"), act(249), act(250));
+            push_row(&mut snap.rows, &mut n, tr("转向", "Steer"), act(244), act(245));
+            push_row(&mut snap.rows, &mut n, tr("上浮 / 下潜", "Surface / Dive"), act(251), act(252));
+            push_row(&mut snap.rows, &mut n, tr("俯仰", "Pitch"), act(248), act(247));
+            push_row(&mut snap.rows, &mut n, tr("离开潜艇", "Leave Submarine"), act(50), none());
+            push_row(&mut snap.rows, &mut n, tr("切换视角", "Change Camera"), act(1), none());
         }
         HudMode::Swimming => {
             if is_default_wasd(cfg) {
-                push_row(&mut snap.rows, &mut n, "游动", key("WASD"), none());
+                push_row(&mut snap.rows, &mut n, tr("游动", "Swim"), key("WASD"), none());
             } else {
-                push_row(&mut snap.rows, &mut n, "游动", act(67), act(68));
+                push_row(&mut snap.rows, &mut n, tr("游动", "Swim"), act(67), act(68));
             }
-            push_row(&mut snap.rows, &mut n, "加速游动", act(724), none());
-            push_row(&mut snap.rows, &mut n, "潜水 / 下潜", act(105), act(71));
-            push_row(&mut snap.rows, &mut n, "切换视角", act(1), none());
-            push_row(&mut snap.rows, &mut n, "大地图", act(362), none());
+            push_row(&mut snap.rows, &mut n, tr("加速游动", "Swim Faster"), act(724), none());
+            push_row(&mut snap.rows, &mut n, tr("潜水 / 下潜", "Dive"), act(105), act(71));
+            push_row(&mut snap.rows, &mut n, tr("切换视角", "Change Camera"), act(1), none());
+            push_row(&mut snap.rows, &mut n, tr("大地图", "Map"), act(362), none());
         }
         HudMode::Parachute => {
-            push_row(&mut snap.rows, &mut n, "转向", act(338), act(339));
-            push_row(&mut snap.rows, &mut n, "滑翔俯仰", act(342), act(341));
-            push_row(&mut snap.rows, &mut n, "左 / 右减速", act(343), act(344));
-            push_row(&mut snap.rows, &mut n, "精准着陆", act(346), none());
-            push_row(&mut snap.rows, &mut n, "彩烟", act(345), none());
+            push_row(&mut snap.rows, &mut n, tr("转向", "Steer"), act(338), act(339));
+            push_row(&mut snap.rows, &mut n, tr("滑翔俯仰", "Glide Pitch"), act(342), act(341));
+            push_row(&mut snap.rows, &mut n, tr("左 / 右减速", "Left / Right Brake"), act(343), act(344));
+            push_row(&mut snap.rows, &mut n, tr("精准着陆", "Precision Landing"), act(346), none());
+            push_row(&mut snap.rows, &mut n, tr("彩烟", "Smoke Trail"), act(345), none());
         }
     }
 
@@ -635,5 +641,32 @@ mod tests {
     fn test_keybind_hud_distinguishes_lalt_and_ralt() {
         assert_eq!(key_code_to_badge(KEY_LALT), (KEY_KIND_KEY, "LALT".to_string()));
         assert_eq!(key_code_to_badge(KEY_RALT), (KEY_KIND_KEY, "RALT".to_string()));
+    }
+
+    #[test]
+    fn test_english_hud_labels_fit_and_cover_every_mode() {
+        use crate::ui_lang::{assert_english_ui_text, set_test_english};
+        let cfg = KbmConfig::defaults();
+        for m in 1..=9 {
+            let mode = HudMode::from_u8(m);
+            let zh = build_hud_snapshot_for_mode(&cfg, mode, 1);
+            set_test_english(true);
+            let en = build_hud_snapshot_for_mode(&cfg, mode, 1);
+            set_test_english(false);
+            // `doomsday_native.dll` picks its `[F1]` hint language from the header.
+            let text = |b: &[u8]| {
+                std::ffi::CStr::from_bytes_until_nul(b).unwrap().to_str().unwrap().to_owned()
+            };
+            assert!(!text(&zh.header_utf8).is_ascii());
+            assert!(text(&en.header_utf8).is_ascii());
+            assert_english_ui_text(&text(&en.header_utf8));
+            assert_eq!(en.row_count, zh.row_count);
+            for r in &en.rows[..en.row_count as usize] {
+                let label = text(&r.label_utf8);
+                assert_english_ui_text(&label);
+                assert!(label.len() <= 20, "{label}");
+                assert!(text(&r.key1_utf8).is_ascii() && text(&r.key2_utf8).is_ascii());
+            }
+        }
     }
 }
