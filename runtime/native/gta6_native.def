@@ -246,3 +246,4 @@ EXPORTS
     gta6_native_settings_query_status
     gta6_native_settings_get_displays_text
     gta6_native_upscaler_dispatch_hook
+    gta6_native_reflex_sim_start

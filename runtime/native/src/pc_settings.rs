@@ -27,8 +27,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FILTER_ANISOTROPIC, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_SAMPLER_DESC,
 };
 
+use crate::framegen::FrameGenMode;
 use crate::fsr::{RenderScaleConfig, UpscaleMode};
 use crate::safety;
+use crate::streamline::{self, DlssPreset, NvFeature, ReflexMode};
 
 pub const SCHEMA_VERSION_V2: u32 = 2;
 pub const CSETTINGS_SIZE: usize = 0x6F8;
@@ -354,6 +356,12 @@ pub struct PcSettingsV2 {
     pub display: DisplaySettings,
     pub upscaling: UpscalingSettings,
     pub frame_generation: FrameGenSettings,
+    /// `nvidia.reflex`: off / on / boost.
+    pub reflex: Option<ReflexMode>,
+    /// `nvidia.dlss_preset`: default / j / k / l / m.
+    pub dlss_preset: Option<DlssPreset>,
+    /// `nvidia.mfg_unlocker`: load the user's third-party MFGUnlocker.dll at startup.
+    pub mfg_unlocker: Option<bool>,
     pub graphics: GraphicsSettings,
     pub osd: OsdSettings,
 }
@@ -365,6 +373,9 @@ impl Default for PcSettingsV2 {
             display: DisplaySettings::default(),
             upscaling: UpscalingSettings::default(),
             frame_generation: FrameGenSettings::default(),
+            reflex: None,
+            dlss_preset: None,
+            mfg_unlocker: None,
             graphics: GraphicsSettings::default(),
             osd: OsdSettings::default(),
         }
@@ -709,6 +720,7 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
             cfg.upscaling.mode = match s.trim().to_ascii_lowercase().as_str() {
                 "native_taa" | "taa2" | "native" | "off" => Some(UpscaleMode::Taa2),
                 "fsr3" | "fsr" | "fsr31" | "fsr3.1" | "fsr4" => Some(UpscaleMode::Fsr),
+                "dlss" | "dlaa" => Some(UpscaleMode::Dlss),
                 _ => None,
             };
         }
@@ -737,6 +749,16 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
                 .unwrap_or(crate::framegen::FrameGenMode::Off);
             cfg.frame_generation.mode = Some(parsed.as_str().to_string());
         }
+    }
+
+    if let Some(nv) = root.get("nvidia") {
+        if let Some(s) = nv.get("reflex").and_then(JsonVal::as_str) {
+            cfg.reflex = ReflexMode::parse(s);
+        }
+        if let Some(s) = nv.get("dlss_preset").and_then(JsonVal::as_str) {
+            cfg.dlss_preset = DlssPreset::parse(s);
+        }
+        cfg.mfg_unlocker = nv.get("mfg_unlocker").and_then(JsonVal::as_bool);
     }
 
     if let Some(g) = root.get("graphics") {
@@ -1099,10 +1121,7 @@ pub fn serialize_settings_json(cfg: &PcSettingsV2) -> String {
     // upscaling
     let mut u = Vec::new();
     if let Some(v) = cfg.upscaling.mode {
-        let m = match v {
-            UpscaleMode::Taa2 => "native_taa",
-            UpscaleMode::Fsr => "fsr3",
-        };
+        let m = v.as_str();
         u.push(("mode".into(), json_str_lit(m)));
     }
     if let Some(v) = cfg.upscaling.quality {
@@ -1126,6 +1145,23 @@ pub fn serialize_settings_json(cfg: &PcSettingsV2) -> String {
     s.push_str("  \"frame_generation\": {\n");
     push_kv_list(&mut s, "    ", &fg);
     s.push_str("  },\n");
+
+    // nvidia (only once the user has touched it)
+    let mut nv = Vec::new();
+    if let Some(r) = cfg.reflex {
+        nv.push(("reflex".into(), json_str_lit(r.as_str())));
+    }
+    if let Some(p) = cfg.dlss_preset {
+        nv.push(("dlss_preset".into(), json_str_lit(p.as_str())));
+    }
+    if let Some(b) = cfg.mfg_unlocker {
+        nv.push(("mfg_unlocker".into(), b.to_string()));
+    }
+    if !nv.is_empty() {
+        s.push_str("  \"nvidia\": {\n");
+        push_kv_list(&mut s, "    ", &nv);
+        s.push_str("  },\n");
+    }
 
     // graphics
     let g = &cfg.graphics;
@@ -1757,6 +1793,18 @@ pub fn fsr_sharpness_from_settings() -> Option<f32> {
         .map(|p| (p.min(100) as f32) / 100.0)
 }
 
+pub fn reflex_mode_from_settings() -> Option<ReflexMode> {
+    active_settings().reflex
+}
+
+pub fn dlss_preset_from_settings() -> Option<DlssPreset> {
+    active_settings().dlss_preset
+}
+
+pub fn mfg_unlocker_from_settings() -> bool {
+    active_settings().mfg_unlocker.unwrap_or(false)
+}
+
 pub fn frame_gen_mode_from_settings() -> Option<crate::framegen::FrameGenMode> {
     active_settings()
         .frame_generation
@@ -2358,7 +2406,7 @@ unsafe fn apply_single_cfg_to_raw(settings: *mut u8, cfg: &PcSettingsV2) {
 // Phase 3: Cross-DLL C-ABI, Live Apply Queue, 15s Rollback & DXGI VRAM Budget
 // =============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 3;
+pub const PC_SETTINGS_CABI_VER: u32 = 5;
 
 pub const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 pub const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
@@ -2387,11 +2435,11 @@ pub struct PcSettingsFlatC {
     pub osd_mode: u8, // 0=Compact, 1=Detailed
     pub _pad_disp: [u8; 2],
     // Upscaling, Frame Generation & Preset (6)
-    pub upscale_mode: u32,      // 0=Taa2, 1=Fsr
+    pub upscale_mode: u32,      // `UpscaleMode`: 0=Taa2, 1=Fsr, 2=Dlss
     pub upscale_quality: u32,   // 0=NativeAa..5=Custom
     pub render_scale_pct: u32,  // 50..=100
     pub fsr_sharpness_pct: u32, // 0..=100
-    pub frame_gen_mode: u32,    // 0=Off (default), 1=Fsr3Fg (explicit dispatch)
+    pub frame_gen_mode: u32,    // `FrameGenMode`: 0=Off (default), 1=Fsr3Fg, 2..=6=DLSS-G x2..x6
     pub preset_id: u32,         // 0=Custom, 1=Low, 2=Med, 3=HighSeriesX, 4=Ultra
     // Antialiasing & Sharpen (3)
     pub taa_quality: i32,
@@ -2485,6 +2533,9 @@ pub struct PcSettingsFlatC {
     pub exp_slod4: f32,
     pub exp_small_cull: f32,
     pub exp_max_upgrades: i32,
+    pub reflex_mode: u32, // `ReflexMode`: 0=Off (default), 1=On, 2=On + Boost
+    pub dlss_preset: u32, // `DlssPreset`: 0=NVIDIA default, 1=J, 2=K, 3=L, 4=M
+    pub mfg_unlocker: u32, // 1 = load the third-party MFGUnlocker.dll at startup (default 0)
 }
 
 #[repr(C)]
@@ -2513,6 +2564,15 @@ pub struct PcSettingsRuntimeStatusC {
     pub _pad_ffx_ver: [u8; 2],
     pub fsr_ver_str: [u8; 16],
     pub fg_ver_str: [u8; 16],
+    // NVIDIA (Streamline)
+    pub dlss_available: u8,
+    pub dlssg_available: u8,
+    pub reflex_available: u8,
+    pub nv_unavail_reason: u8, // `streamline::Unavail`
+    pub dlssg_max_generated: u8,
+    pub mfg_unlocker_present: u8,
+    pub mfg_unlocker_loaded: u8,
+    pub _pad_nv: u8,
 }
 
 fn encode_cstr_fixed_16(s: &str) -> [u8; 16] {
@@ -2628,6 +2688,9 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         exp_slod4: 1.0,
         exp_small_cull: 1.0,
         exp_max_upgrades: 5,
+        reflex_mode: 0,
+        dlss_preset: 0,
+        mfg_unlocker: 0,
     };
     if let Some(snap) = CSETTINGS_ORIG_SNAPSHOT.get() {
         let u8_at = |o: usize| -> u8 { u8::from(snap[o] != 0) };
@@ -2807,7 +2870,7 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
         .upscaling
         .mode
         .unwrap_or_else(crate::fsr::requested_upscale_mode);
-    f.upscale_mode = u32::from(up_mode == UpscaleMode::Fsr);
+    f.upscale_mode = up_mode as u32;
     if let Some(q) = cfg.upscaling.quality {
         f.upscale_quality = upscale_quality_to_u32(q);
     }
@@ -2829,6 +2892,13 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
         .and_then(crate::framegen::FrameGenMode::parse)
         .unwrap_or_else(crate::framegen::requested_mode);
     f.frame_gen_mode = fg_m as u32;
+    f.reflex_mode = cfg
+        .reflex
+        .unwrap_or_else(crate::streamline::requested_reflex_mode) as u32;
+    f.dlss_preset = cfg
+        .dlss_preset
+        .unwrap_or_else(crate::streamline::requested_dlss_preset) as u32;
+    f.mfg_unlocker = u32::from(cfg.mfg_unlocker.unwrap_or(false));
 
     let g = &cfg.graphics;
     let e = &g.expert_texture_lod;
@@ -2926,11 +2996,14 @@ pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.vsync = f.vsync.min(2);
     f.osd_enabled = u8::from(f.osd_enabled != 0);
     f.osd_mode = f.osd_mode.min(1);
-    f.upscale_mode = f.upscale_mode.min(1);
+    f.upscale_mode = f.upscale_mode.min(2);
     f.upscale_quality = f.upscale_quality.min(5);
     f.render_scale_pct = f.render_scale_pct.clamp(50, 100); // NO >100% SSAA
     f.fsr_sharpness_pct = f.fsr_sharpness_pct.min(100);
-    f.frame_gen_mode = f.frame_gen_mode.min(1);
+    f.frame_gen_mode = f.frame_gen_mode.min(6);
+    f.reflex_mode = f.reflex_mode.min(2);
+    f.dlss_preset = f.dlss_preset.min(4);
+    f.mfg_unlocker = f.mfg_unlocker.min(1);
     f.preset_id = f.preset_id.min(4);
     f.taa_quality = f.taa_quality.clamp(1, 2);
     f.sharpen_enabled = u8::from(f.sharpen_enabled != 0);
@@ -3028,22 +3101,18 @@ pub fn flat_to_settings_v2(flat: &PcSettingsFlatC, defaults: &PcSettingsFlatC) -
     cfg.display.fps_cap = Some(flat.fps_cap);
     cfg.display.vsync = Some(flat.vsync);
 
-    cfg.upscaling.mode = Some(if flat.upscale_mode == 1 {
-        UpscaleMode::Fsr
-    } else {
-        UpscaleMode::Taa2
-    });
+    cfg.upscaling.mode = Some(UpscaleMode::from_u32(flat.upscale_mode));
     cfg.upscaling.quality = Some(u32_to_upscale_quality(flat.upscale_quality));
     cfg.upscaling.render_scale_pct = Some(flat.render_scale_pct);
     cfg.upscaling.fsr_sharpness_pct = Some(flat.fsr_sharpness_pct);
-    cfg.frame_generation.mode = Some(
-        if flat.frame_gen_mode == 1 {
-            "fsr3_fg"
-        } else {
-            "off"
-        }
-        .to_string(),
-    );
+    cfg.frame_generation.mode =
+        Some(FrameGenMode::from_u32(flat.frame_gen_mode).as_str().to_string());
+    // Written only when it differs from the default, like the graphics items.
+    cfg.reflex = (flat.reflex_mode != defaults.reflex_mode)
+        .then(|| ReflexMode::from_u32(flat.reflex_mode));
+    cfg.dlss_preset = (flat.dlss_preset != defaults.dlss_preset)
+        .then(|| DlssPreset::from_u32(flat.dlss_preset));
+    cfg.mfg_unlocker = (flat.mfg_unlocker != defaults.mfg_unlocker).then_some(flat.mfg_unlocker != 0);
 
     cfg.osd.enabled = Some(flat.osd_enabled != 0);
     cfg.osd.mode = Some(
@@ -3165,6 +3234,8 @@ pub fn flat_to_settings_v2(flat: &PcSettingsFlatC, defaults: &PcSettingsFlatC) -
 pub fn compute_restart_required(cur: &PcSettingsFlatC, boot: &PcSettingsFlatC) -> bool {
     // 5 boot static-pool fields
     cur.bvh_quality != boot.bvh_quality
+        // The third-party DLL is loaded before Streamline and cannot be unloaded.
+        || cur.mfg_unlocker != boot.mfg_unlocker
         || (cur.global_illumination_quality == 3) != (boot.global_illumination_quality == 3)
         || cur.ped_prop_max_texture_quality != boot.ped_prop_max_texture_quality
         || cur.vehicle_max_texture_quality != boot.vehicle_max_texture_quality
@@ -3223,7 +3294,7 @@ pub fn estimate_vram_delta_mb(draft: &PcSettingsFlatC, baseline: &PcSettingsFlat
     delta += (draft.ped_prop_max_texture_quality - baseline.ped_prop_max_texture_quality) as f32 * 30.0;
     let wat_px = |f: &PcSettingsFlatC| (f.water_reflection_res_x * f.water_reflection_res_y) as f32;
     delta += ((wat_px(draft) - wat_px(baseline)) / (512.0 * 256.0)) * 24.0;
-    delta += (i32::from(draft.frame_gen_mode == 1) - i32::from(baseline.frame_gen_mode == 1)) as f32 * 120.0;
+    delta += (i32::from(draft.frame_gen_mode != 0) - i32::from(baseline.frame_gen_mode != 0)) as f32 * 120.0;
     delta.round() as i32
 }
 
@@ -3608,10 +3679,22 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     if flat.upscale_mode == 1 && !crate::fsr::is_available() {
         flat.upscale_mode = 0;
     }
+    if flat.upscale_mode == 2 && !streamline::selectable(NvFeature::Dlss).0 {
+        flat.upscale_mode = 0;
+    }
     // If AMD FFX Frame Generation is unavailable (missing DLL, WARP, 4K no UI split, init fail),
     // honestly force OFF with zero fake/duplicate frames.
     if flat.frame_gen_mode == 1 && !crate::framegen::is_available() {
         flat.frame_gen_mode = 0;
+    }
+    if flat.frame_gen_mode >= 2 && !streamline::selectable(NvFeature::DlssFrameGen).0 {
+        flat.frame_gen_mode = 0;
+    }
+    if flat.reflex_mode != 0 && !streamline::selectable(NvFeature::Reflex).0 {
+        flat.reflex_mode = 0;
+    }
+    if flat.mfg_unlocker != 0 && !streamline::mfg_unlocker_state().0 {
+        flat.mfg_unlocker = 0;
     }
 
     let defs = series_x_defaults_flat();
@@ -3654,19 +3737,13 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     crate::osd::set_visible(flat.osd_enabled != 0, "settings_ui");
 
     // Apply live Frame Generation mode immediately (default OFF; zero restart required).
-    crate::framegen::set_live_mode(if flat.frame_gen_mode == 1 {
-        crate::framegen::FrameGenMode::Fsr3Fg
-    } else {
-        crate::framegen::FrameGenMode::Off
-    });
+    crate::framegen::set_live_mode(FrameGenMode::from_u32(flat.frame_gen_mode));
+    streamline::set_live_reflex_mode(ReflexMode::from_u32(flat.reflex_mode));
+    streamline::set_live_dlss_preset(DlssPreset::from_u32(flat.dlss_preset));
 
     // Update live FSR / render scale config
     if upscale_changed {
-        let mode = if flat.upscale_mode == 1 {
-            UpscaleMode::Fsr
-        } else {
-            UpscaleMode::Taa2
-        };
+        let mode = UpscaleMode::from_u32(flat.upscale_mode);
         let scale_cfg = u32_to_upscale_quality(flat.upscale_quality)
             .to_render_scale_config()
             .or_else(|| crate::fsr::parse_render_scale_str(&format!("{}%", flat.render_scale_pct)))
@@ -3685,9 +3762,9 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
                     "[PcSettings] saved Schema v2 settings atomically to {} (preset={}, upscale={}, scale={}%, fg={}, res={}x{})",
                     p.display(),
                     preset_id_to_str(flat.preset_id),
-                    if flat.upscale_mode == 1 { "fsr3" } else { "native_taa" },
+                    UpscaleMode::from_u32(flat.upscale_mode).as_str(),
                     flat.render_scale_pct,
-                    if flat.frame_gen_mode == 1 { "fsr3_fg" } else { "off" },
+                    FrameGenMode::from_u32(flat.frame_gen_mode).as_str(),
                     flat.width,
                     flat.height
                 ));
@@ -3816,6 +3893,8 @@ pub fn c_abi_query_status(
     } else {
         (0, String::new())
     };
+    let (dlss_ok, nv_reason) = streamline::selectable(NvFeature::Dlss);
+    let (unlocker_present, unlocker_loaded) = streamline::mfg_unlocker_state();
     let st = PcSettingsRuntimeStatusC {
         abi_version: PC_SETTINGS_CABI_VER,
         struct_size: std::mem::size_of::<PcSettingsRuntimeStatusC>() as u32,
@@ -3840,6 +3919,14 @@ pub fn c_abi_query_status(
         _pad_ffx_ver: [0; 2],
         fsr_ver_str: encode_cstr_fixed_16(&fsr_ver_name),
         fg_ver_str: encode_cstr_fixed_16(&fg_ver_name),
+        dlss_available: u8::from(dlss_ok),
+        dlssg_available: u8::from(streamline::selectable(NvFeature::DlssFrameGen).0),
+        reflex_available: u8::from(streamline::selectable(NvFeature::Reflex).0),
+        nv_unavail_reason: nv_reason as u8,
+        dlssg_max_generated: streamline::dlssg_max_generated().min(5) as u8,
+        mfg_unlocker_present: u8::from(unlocker_present),
+        mfg_unlocker_loaded: u8::from(unlocker_loaded),
+        _pad_nv: 0,
     };
     unsafe { *out_status = st };
     1
@@ -3948,9 +4035,52 @@ mod tests {
         assert_eq!(estimate_vram_delta_mb(&flat, &defs), 120);
         flat.frame_gen_mode = 99;
         clamp_flat_safety(&mut flat);
-        assert_eq!(flat.frame_gen_mode, 1);
+        assert_eq!(flat.frame_gen_mode, 6);
+        flat.frame_gen_mode = 1;
         let back = flat_to_settings_v2(&flat, &defs);
         assert_eq!(back.frame_generation.mode.as_deref(), Some("fsr3_fg"));
+    }
+
+    #[test]
+    fn nvidia_settings_roundtrip_and_apply_live() {
+        let defs = series_x_defaults_flat();
+        assert_eq!((defs.upscale_mode, defs.frame_gen_mode, defs.reflex_mode), (0, 0, 0));
+        // Defaults write no NVIDIA section at all.
+        assert!(!serialize_settings_json(&flat_to_settings_v2(&defs, &defs)).contains("nvidia"));
+
+        let mut f = defs;
+        f.upscale_mode = 2;
+        f.frame_gen_mode = 3;
+        f.reflex_mode = 2;
+        f.dlss_preset = 2;
+        f.mfg_unlocker = 1;
+        let json = serialize_settings_json(&flat_to_settings_v2(&f, &defs));
+        let (parsed, _) = parse_settings_json(&json).expect("nvidia settings must parse");
+        assert_eq!(parsed.upscaling.mode, Some(UpscaleMode::Dlss));
+        assert_eq!(parsed.frame_generation.mode.as_deref(), Some("dlssg_x3"));
+        assert_eq!(parsed.reflex, Some(ReflexMode::Boost));
+        let back = settings_v2_to_flat(&parsed, &defs);
+        assert_eq!((back.upscale_mode, back.frame_gen_mode, back.reflex_mode), (2, 3, 2));
+        assert_eq!((back.dlss_preset, back.mfg_unlocker), (2, 1));
+
+        // Every NVIDIA choice is applied live, including the first one.
+        let with = |up, fg, rx| {
+            let mut f = defs;
+            (f.upscale_mode, f.frame_gen_mode, f.reflex_mode) = (up, fg, rx);
+            f
+        };
+        for (up, fg, rx) in [(2, 0, 0), (0, 0, 1), (2, 2, 1), (2, 4, 2), (1, 1, 0)] {
+            assert!(!compute_restart_required(&with(up, fg, rx), &defs));
+            assert!(!compute_restart_required(&defs, &with(up, fg, rx)));
+        }
+        let mut preset = defs;
+        preset.dlss_preset = 4;
+        assert!(!compute_restart_required(&preset, &defs));
+        // The exception: the third-party unlocker is loaded once, at startup.
+        let mut unlocker = defs;
+        unlocker.mfg_unlocker = 1;
+        assert!(compute_restart_required(&unlocker, &defs));
+        assert!(compute_restart_required(&defs, &unlocker));
     }
 
     #[test]
@@ -4225,8 +4355,8 @@ mod tests {
 
     #[test]
     fn runtime_status_cabi_layout_and_fixed_cstr() {
-        assert_eq!(PC_SETTINGS_CABI_VER, 3);
-        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 84);
+        assert_eq!(PC_SETTINGS_CABI_VER, 5);
+        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 92);
         let b = encode_cstr_fixed_16("4.1.2");
         assert_eq!(&b[..6], b"4.1.2\0");
         let long = encode_cstr_fixed_16("12345678901234567890");

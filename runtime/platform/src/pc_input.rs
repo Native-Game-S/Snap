@@ -168,6 +168,26 @@ pub(crate) fn native_anchor_elapsed_ms() -> i64 {
     f_opt.map_or(-1, |f| f())
 }
 
+/// Tells the native renderer a main update starts, right before input is sampled, so NVIDIA
+/// Reflex can delay it. The native side returns after one atomic load when Reflex is not in use.
+fn native_reflex_sim_start() {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    type FnSimStart = extern "C" fn();
+    static FN: OnceLock<Option<FnSimStart>> = OnceLock::new();
+    let f_opt = *FN.get_or_init(|| unsafe {
+        let mut name_w: Vec<u16> = "doomsday_native.dll\0".encode_utf16().collect();
+        let h = GetModuleHandleW(name_w.as_mut_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"gta6_native_reflex_sim_start\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnSimStart>(p))
+    });
+    if let Some(f) = f_opt {
+        f();
+    }
+}
+
 pub(crate) fn native_teleport_settled_elapsed_ms() -> i64 {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     type FnSettleMs = extern "C" fn() -> i64;
@@ -690,6 +710,8 @@ pub unsafe extern "system" fn gta6_pc_kb_update() {
     if base == 0 {
         return;
     }
+    // Before any lock: Reflex may sleep here.
+    native_reflex_sim_start();
     unsafe {
         let rage_lock: unsafe extern "C" fn(*mut c_void) =
             std::mem::transmute(base + RVA_RAGE_LOCK);

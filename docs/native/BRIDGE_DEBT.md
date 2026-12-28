@@ -18,7 +18,8 @@
 
 | ID | 引入阶段 | 涉及文件 | 衔接内容与原因 | 计划删除阶段 | 状态 |
 |---|---|---|---|---|---|
-| *（无）* | — | — | 全部已建账临时衔接项已清零；长期架构桥见 `BRIDGE_INVENTORY.md` 与 `OPEN_ISSUES.md` | — | **0 活跃** |
+| **BD-018** | NVIDIA 接入（2026-12-28） | `runtime/native/src/streamline.rs`、`device.rs`、`present.rs`、`fsr.rs` | 仅当 N 卡且用户自行放入 Streamline DLL 时建立会话（启动时即建立，以便即时开关）：Direct 队列与交换链经 Streamline 代理创建；DLSS 复用 RAGE 的外部超分槽，由 FFX 描述符逐字段转成 Streamline 输入。原因：DLSS 帧生成强制要求经手 `CreateCommandQueue` 与 `Present`，无原生替代。三项功能默认关闭；无 DLL 时零加载、走原生路径。有 DLL 但帧生成未选中时，其插件被卸载，交换链仍有一层 SDK 轻代理。详见 [`NVIDIA_STREAMLINE.md`](NVIDIA_STREAMLINE.md) | ① 引擎超分调用点（`0x028f0380` 一带）构建期改为直接提交原生输入后，删除 FFX→DLSS 描述符转换；② NVIDIA 提供不需代理的帧生成接口后删除交换链代理 | **活跃（仅在用户放入 DLL 时）** |
+| **BD-019** | NVIDIA 接入（2026-12-28） | `runtime/native/src/streamline.rs`（`load_mfg_unlocker`） | 应用户要求，可在启动时加载其自备的第三方 `MFGUnlocker.dll`，以解锁更高的 DLSS 帧生成倍数。该 DLL 运行时 hook 并修改 NVIDIA 代码，属于 `AGENTS.md` §1.3 所列机制；本项目只有加载代码，不含、不分发该文件。默认关闭，须用户放入文件并在设置中开启 | 不再需要该第三方解锁时，删除加载函数、设置项与菜单行；开启它的运行不得用于任何验收 | **活跃（仅在用户放入并开启时）** |
 
 ## 第 23 轮每帧桥开销与冻结清单（RX 9070 / 9800X3D，1440p，`pre-perf-r23` `c41eaac` → `7450fd6`）
 

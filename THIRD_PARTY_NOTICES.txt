@@ -203,7 +203,15 @@ PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
    THE SOFTWARE.
 
-7. Rust Crate Dependencies
+7. NVIDIA Streamline (interface declarations only) — MIT License
+   Used by: `assets/doomsday_native.dll` (`streamline`)
+   Source: https://github.com/NVIDIA-RTX/Streamline
+   Structure layouts and constants follow the public Streamline 2.14 headers,
+   Copyright (c) 2022-2023 NVIDIA CORPORATION, under the same MIT terms as item 6.
+   No NVIDIA binaries are distributed. The optional `sl.*.dll` and `nvngx_*.dll`
+   files are supplied by the user under NVIDIA's own licence terms.
+
+8. Rust Crate Dependencies
    All third-party Rust crates compiled into the distributed binaries use
    permissive licenses only (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause,
    Zlib, ISC, Unicode-3.0, CC0-1.0, BSL-1.0). Zero copyleft crates are linked.

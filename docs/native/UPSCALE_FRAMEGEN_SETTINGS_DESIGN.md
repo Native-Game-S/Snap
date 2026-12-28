@@ -13,6 +13,8 @@
 
 ---
 
+> **2026-12-28 补充**：新增 NVIDIA DLSS / DLAA、DLSS 帧生成与 Reflex 选项，见 [`NVIDIA_STREAMLINE.md`](NVIDIA_STREAMLINE.md)。本文其余部分描述 TAA2 与 AMD FSR。
+
 ## 目录
 
 - [A. 超分（Upscaling）完整设计](#a-超分upscaling完整设计)

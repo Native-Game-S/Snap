@@ -1638,6 +1638,13 @@ fn create_gpu_overlay(
     }
 }
 
+/// See `osd::invalidate_backbuffer_views`.
+pub fn invalidate_backbuffer_views() {
+    if let Some(ov) = GPU_OVERLAY.lock().as_mut() {
+        ov.rtv_raw_ptrs = [0; 3];
+    }
+}
+
 /// Records the contextual right-side Keybind Guide HUD onto `backbuffers[idx]`.
 ///
 /// Caller contract (`present.rs`):

@@ -276,6 +276,7 @@ pub extern "C" fn queue_exec_rage(
     );
     assert!(count != 0 && !lists.is_null(), "0x24821dd: queue={queue_raw:p} count={count} lists={lists:p}");
     crate::sync_ring::note_submission_thread();
+    crate::streamline::note_render_submit();
     ensure_core_queues_registered();
     let g = device::gpu().expect("0x24821dd: no GPU");
     let nq = unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue_raw) }

@@ -371,6 +371,13 @@ pub extern "C" fn gta6_native_note_platform_io(kind: u32, bytes: u64, us: u64) {
     stutter::note_platform_io(kind, bytes, us);
 }
 
+/// Called by `doomsday_platform` once per main update, right before input is sampled.
+/// One atomic load unless an NVIDIA Reflex session is live.
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_native_reflex_sim_start() {
+    streamline::on_simulation_start();
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_native_anchor_elapsed_ms() -> i64 {
     present::anchor_elapsed_ms()
@@ -1130,6 +1137,7 @@ pub unsafe extern "C" fn gta6_native_fsr_get_render_res(
 
 mod pc_settings;
 mod framegen;
+mod streamline;
 
 // =============================================================================
 // Shared UI Language Query Helpers (`doomsday_platform.dll` single source of truth)

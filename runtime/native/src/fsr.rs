@@ -60,6 +60,49 @@ pub const RETAIL_SCALING_MODES: [(u32, u32); 11] = [
 pub enum UpscaleMode {
     Taa2,
     Fsr,
+    /// NVIDIA DLSS Super Resolution / DLAA through `streamline.rs`.
+    Dlss,
+}
+
+impl UpscaleMode {
+    /// Value stored in settings.json.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Taa2 => "native_taa",
+            Self::Fsr => "fsr3",
+            Self::Dlss => "dlss",
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Fsr,
+            2 => Self::Dlss,
+            _ => Self::Taa2,
+        }
+    }
+}
+
+/// Backend behind the live RAGE slot-7 upscaler context (`0` = no context).
+static LIVE_BACKEND: AtomicU32 = AtomicU32::new(BACKEND_NONE);
+const BACKEND_NONE: u32 = 0;
+const BACKEND_FFX: u32 = 1;
+const BACKEND_DLSS: u32 = 2;
+
+/// Address used as the context handle for DLSS: Streamline keeps its own state, the engine only
+/// needs a non-null handle that can be told apart from an FFX context.
+static DLSS_CONTEXT_TAG: u8 = 0;
+/// `ffxCreateContextDescUpscale::flags` of the live DLSS context.
+static DLSS_CREATE_FLAGS: AtomicU32 = AtomicU32::new(0);
+const FFX_UPSCALE_FLAG_HDR: u32 = 1 << 0;
+const FFX_UPSCALE_FLAG_MV_JITTER_CANCELLATION: u32 = 1 << 2;
+
+fn dlss_context() -> *mut c_void {
+    (&raw const DLSS_CONTEXT_TAG).cast_mut().cast()
+}
+
+unsafe fn is_dlss_context(context: *mut *mut c_void) -> bool {
+    !context.is_null() && unsafe { *context } == dlss_context()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,6 +193,26 @@ struct FfxDispatchDescUpscaleView {
     _pad_reset: [u8; 3],
 }
 
+#[repr(C)]
+struct FfxQueryJitterPhaseCount {
+    header: FfxApiHeader,
+    render_width: u32,
+    display_width: u32,
+    out_phase_count: *mut i32,
+}
+
+#[repr(C)]
+struct FfxQueryJitterOffset {
+    header: FfxApiHeader,
+    index: i32,
+    phase_count: i32,
+    out_x: *mut f32,
+    out_y: *mut f32,
+}
+
+const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT: u64 = 0x0001_0004;
+const FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET: u64 = 0x0001_0005;
+
 type FnCreate = unsafe extern "system" fn(*mut *mut c_void, *mut FfxApiHeader, *const c_void) -> u32;
 type FnDestroy = unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> u32;
 type FnDispatch = unsafe extern "system" fn(*mut *mut c_void, *const FfxApiHeader) -> u32;
@@ -186,6 +249,7 @@ pub fn parse_upscale_mode_str(raw: &str) -> Option<UpscaleMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "taa2" | "taa" | "native" | "off" | "default" | "6" => Some(UpscaleMode::Taa2),
         "fsr" | "fsr3" | "fsr31" | "fsr3.1" | "fsr4" | "7" => Some(UpscaleMode::Fsr),
+        "dlss" | "dlaa" => Some(UpscaleMode::Dlss),
         _ => None,
     }
 }
@@ -335,16 +399,28 @@ pub fn compute_render_dims(display_w: u32, display_h: u32, scale: f32) -> (u32, 
     (rw.max(2), rh.max(2))
 }
 
-pub fn select_mode_from_inputs(requested: UpscaleMode, avail_mask: u8, pc_dll_available: bool) -> u32 {
+/// `backend_ready`: the PC backend for `requested` can run (FFX DLLs, or a live DLSS session).
+/// DLSS runs in RAGE's external-upscaler slot, the same one FSR uses.
+pub fn select_mode_from_inputs(requested: UpscaleMode, avail_mask: u8, backend_ready: bool) -> u32 {
     match requested {
         UpscaleMode::Taa2 => RAGE_UPSCALER_TAA2,
-        UpscaleMode::Fsr => {
-            if (avail_mask & AVAIL_BIT_FSR) != 0 && pc_dll_available {
+        UpscaleMode::Fsr | UpscaleMode::Dlss => {
+            if (avail_mask & AVAIL_BIT_FSR) != 0 && backend_ready {
                 RAGE_UPSCALER_FSR
             } else {
                 RAGE_UPSCALER_TAA2
             }
         }
+    }
+}
+
+/// FSR and DLSS share one RAGE slot, so the engine would not recreate its context when the user
+/// switches between them. Selecting TAA2 until the old context is destroyed forces it to.
+fn must_recreate_context(requested: UpscaleMode, live_backend: u32) -> bool {
+    match requested {
+        UpscaleMode::Taa2 => false,
+        UpscaleMode::Fsr => live_backend == BACKEND_DLSS,
+        UpscaleMode::Dlss => live_backend == BACKEND_FFX,
     }
 }
 
@@ -538,16 +614,31 @@ pub fn update_live_upscale_config(mode: UpscaleMode, scale: RenderScaleConfig, s
     ));
 }
 
-/// Returns `(active_is_fsr, render_w, render_h, scale_pct, rcas_pct)` for the native OSD & UI.
-pub fn active_upscaler_osd_info(display_w: u32, display_h: u32) -> (bool, u32, u32, u32, u32) {
+/// Returns `(active_mode, render_w, render_h, scale_pct, rcas_pct)` for the native OSD & UI.
+pub fn active_upscaler_osd_info(display_w: u32, display_h: u32) -> (UpscaleMode, u32, u32, u32, u32) {
     let mode = LAST_SELECTED_MODE.load(Ordering::Relaxed);
-    let is_fsr = mode == RAGE_UPSCALER_FSR
-        || (mode == 0 && requested_upscale_mode() == UpscaleMode::Fsr && is_available());
+    let active = match mode {
+        RAGE_UPSCALER_FSR => active_external_mode(),
+        0 => match requested_upscale_mode() {
+            UpscaleMode::Fsr if is_available() => UpscaleMode::Fsr,
+            _ => UpscaleMode::Taa2,
+        },
+        _ => UpscaleMode::Taa2,
+    };
     let cfg = render_scale_config();
     let (rw, rh) = compute_render_dims(display_w, display_h, cfg.scale);
     let scale_pct = (cfg.scale * 100.0).round().clamp(50.0, 100.0) as u32;
     let rcas_pct = (fsr_sharpness() * 100.0).round().clamp(0.0, 100.0) as u32;
-    (is_fsr, rw, rh, scale_pct, rcas_pct)
+    (active, rw, rh, scale_pct, rcas_pct)
+}
+
+/// Which backend drives RAGE's external-upscaler slot.
+fn active_external_mode() -> UpscaleMode {
+    match LIVE_BACKEND.load(Ordering::Relaxed) {
+        BACKEND_DLSS => UpscaleMode::Dlss,
+        BACKEND_FFX => UpscaleMode::Fsr,
+        _ => requested_upscale_mode(),
+    }
 }
 
 fn candidate_search_dirs() -> Vec<PathBuf> {
@@ -848,14 +939,23 @@ pub fn select_upscaler_mode(avail_mask: u8) -> u32 {
     let dll_ok = match req {
         UpscaleMode::Taa2 => false, // Avoid loading FSR DLLs on default native TAA2 runs.
         UpscaleMode::Fsr => is_available(),
+        UpscaleMode::Dlss => crate::streamline::dlss_ready(),
     };
-    let chosen = select_mode_from_inputs(req, avail_mask, dll_ok);
+    let chosen = if must_recreate_context(req, LIVE_BACKEND.load(Ordering::Acquire)) {
+        RAGE_UPSCALER_TAA2
+    } else {
+        select_mode_from_inputs(req, avail_mask, dll_ok)
+    };
     let prev = LAST_SELECTED_MODE.swap(chosen, Ordering::Relaxed);
     static LOG_COUNT: AtomicU32 = AtomicU32::new(0);
-    if prev != chosen || (req == UpscaleMode::Fsr && LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 4) {
+    if prev != chosen || (req != UpscaleMode::Taa2 && LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 4) {
         safety::log_line(&format!(
             "[NativeUpscale] select_upscaler_mode: req={req:?} avail_mask={avail_mask:#04x} dll_ok={dll_ok} -> mode={chosen} ({})",
-            if chosen == RAGE_UPSCALER_FSR { "FSR" } else { "TAA2" }
+            match (chosen == RAGE_UPSCALER_FSR, req) {
+                (true, UpscaleMode::Dlss) => "DLSS",
+                (true, _) => "FSR",
+                _ => "TAA2",
+            }
         ));
     }
     chosen
@@ -911,7 +1011,17 @@ pub fn last_selected_mode() -> u32 {
 pub fn active_upscaler_summary(display_w: u32, display_h: u32) -> String {
     let mode = LAST_SELECTED_MODE.load(Ordering::Relaxed);
     let cfg = render_scale_config();
-    let fg_str = if crate::framegen::is_actively_generating() {
+    let fg_mode = crate::framegen::requested_mode();
+    let fg_str = if fg_mode.is_dlssg() {
+        let state = if crate::streamline::dlssg_live().0 {
+            "ON"
+        } else if crate::streamline::dlssg_loaded() {
+            "ARMED"
+        } else {
+            "UNAVAILABLE"
+        };
+        format!("{state}({})", fg_mode.as_str())
+    } else if crate::framegen::is_actively_generating() {
         let (fg_maj, fg_ver) = crate::framegen::detected_fg_version();
         match (fg_maj, fg_ver.is_empty()) {
             (4..=9, false) => format!("ON(FSR4_ML_FG {fg_ver})"),
@@ -939,7 +1049,14 @@ pub fn active_upscaler_summary(display_w: u32, display_h: u32) -> String {
         return format!("1:1 Native, External Upscaler=OFF, FrameGen={fg_str}");
     }
     let (rw, rh) = compute_render_dims(display_w, display_h, cfg.scale);
-    if mode == RAGE_UPSCALER_FSR {
+    if mode == RAGE_UPSCALER_FSR && active_external_mode() == UpscaleMode::Dlss {
+        let tag = if (rw, rh) == (display_w, display_h) { "DLAA" } else { "DLSS" };
+        format!(
+            "Render={rw}x{rh} ({}, {:.2}%), Upscaler={tag}, FrameGen={fg_str}",
+            cfg.label,
+            cfg.scale * 100.0
+        )
+    } else if mode == RAGE_UPSCALER_FSR {
         let (fsr_maj, fsr_ver) = detected_upscaler_version();
         let tag = upscaler_short_tag_for_major(fsr_maj);
         if fsr_ver.is_empty() {
@@ -1002,6 +1119,19 @@ pub unsafe extern "system" fn gta6_native_fsr_create(
         CREATE_ERR.fetch_add(1, Ordering::Relaxed);
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
+    if requested_upscale_mode() == UpscaleMode::Dlss && crate::streamline::dlss_ready() {
+        let flags = if unsafe { (*desc).r#type } == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE {
+            unsafe { (*(desc as *const FfxCreateContextDescUpscalePrefix)).flags }
+        } else {
+            0
+        };
+        DLSS_CREATE_FLAGS.store(flags, Ordering::Release);
+        LIVE_BACKEND.store(BACKEND_DLSS, Ordering::Release);
+        unsafe { *context = dlss_context() };
+        CREATE_OK.fetch_add(1, Ordering::Relaxed);
+        safety::log_line(&format!("[NativeUpscale] DLSS context created (engine flags={flags:#x})"));
+        return FFX_API_RETURN_OK;
+    }
     if let Some(dll) = pc_ffx() {
         let mut chain_types = Vec::new();
         let mut cur = desc as *const FfxApiHeader;
@@ -1020,6 +1150,7 @@ pub unsafe extern "system" fn gta6_native_fsr_create(
         let res = unsafe { (dll.create)(context, desc, mem_cb) };
         if res == FFX_API_RETURN_OK {
             CREATE_OK.fetch_add(1, Ordering::Relaxed);
+            LIVE_BACKEND.store(BACKEND_FFX, Ordering::Release);
         } else {
             CREATE_ERR.fetch_add(1, Ordering::Relaxed);
         }
@@ -1047,6 +1178,12 @@ pub unsafe extern "system" fn gta6_native_fsr_destroy(
     if context.is_null() {
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
+    LIVE_BACKEND.store(BACKEND_NONE, Ordering::Release);
+    if unsafe { is_dlss_context(context) } {
+        // Streamline owns and retires its resources; there is nothing to free here.
+        unsafe { *context = std::ptr::null_mut() };
+        return FFX_API_RETURN_OK;
+    }
     if let Some(dll) = pc_ffx() {
         // Ensure all already-submitted Direct CLs referencing this FSR context finish on GPU
         // before `ffxDestroyContext` frees internal D3D12 heaps/textures (prevents 0x887A0006
@@ -1066,6 +1203,94 @@ pub unsafe extern "system" fn gta6_native_fsr_destroy(
     FFX_API_RETURN_OK
 }
 
+/// Answers the engine's jitter queries for DLSS. Anything else is reported as unsupported.
+unsafe fn dlss_query(desc: *mut FfxApiHeader) -> u32 {
+    match unsafe { (*desc).r#type } {
+        FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT => {
+            let q = unsafe { &*desc.cast::<FfxQueryJitterPhaseCount>() };
+            if q.out_phase_count.is_null() {
+                return FFX_API_RETURN_ERROR_PARAMETER;
+            }
+            unsafe {
+                *q.out_phase_count =
+                    crate::streamline::jitter_phase_count(q.render_width, q.display_width)
+            };
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET => {
+            let q = unsafe { &*desc.cast::<FfxQueryJitterOffset>() };
+            if q.out_x.is_null() || q.out_y.is_null() {
+                return FFX_API_RETURN_ERROR_PARAMETER;
+            }
+            let (x, y) = crate::streamline::jitter_offset(q.index, q.phase_count);
+            unsafe {
+                *q.out_x = x;
+                *q.out_y = y;
+            }
+            FFX_API_RETURN_OK
+        }
+        FFX_API_QUERY_DESC_TYPE_GETVERSIONS => {
+            let q = unsafe { &mut *desc.cast::<FfxQueryVersions>() };
+            if !q.output_count.is_null() {
+                unsafe { *q.output_count = 0 };
+            }
+            FFX_API_RETURN_ERROR_RUNTIME_ERROR
+        }
+        _ => FFX_API_RETURN_ERROR_RUNTIME_ERROR,
+    }
+}
+
+/// `FfxApiResourceStates` -> `D3D12_RESOURCE_STATES`.
+fn d3d12_state_from_ffx(state: u32) -> u32 {
+    // (FFX bit, D3D12 bits): UAV, compute read, pixel read, copy src, copy dest, indirect, RT.
+    const MAP: [(u32, u32); 7] = [
+        (1 << 1, 0x8),
+        (1 << 2, 0x40),
+        (1 << 3, 0x80),
+        (1 << 4, 0x800),
+        (1 << 5, 0x400),
+        (1 << 6, 0x200),
+        (1 << 8, 0x4),
+    ];
+    MAP.iter()
+        .filter(|(f, _)| state & f != 0)
+        .fold(0, |acc, (_, d)| acc | d)
+}
+
+unsafe fn dlss_dispatch(desc: *const FfxApiHeader) -> bool {
+    if unsafe { (*desc).r#type } != FFX_API_DISPATCH_DESC_TYPE_UPSCALE {
+        return false;
+    }
+    let d = unsafe { &*(desc as *const FfxDispatchDescUpscaleView) };
+    let tex = |v: &FfxApiResourceView| crate::streamline::Texture {
+        resource: v.resource,
+        state: d3d12_state_from_ffx(v.state),
+    };
+    let flags = DLSS_CREATE_FLAGS.load(Ordering::Acquire);
+    // `upscaleSize` is optional in FFX: 0 means the output texture size.
+    let upscale = if d.upscale_w == 0 || d.upscale_h == 0 {
+        (d.output.width, d.output.height)
+    } else {
+        (d.upscale_w, d.upscale_h)
+    };
+    crate::streamline::evaluate_dlss(&crate::streamline::DlssInputs {
+        command_list: d.command_list,
+        color: tex(&d.color),
+        depth: tex(&d.depth),
+        motion_vectors: tex(&d.motion_vectors),
+        exposure: (!d.exposure.resource.is_null()).then(|| tex(&d.exposure)),
+        output: tex(&d.output),
+        render: (d.render_w, d.render_h),
+        upscale,
+        jitter: (d.jitter_x, d.jitter_y),
+        mv_scale: (d.mv_scale_x, d.mv_scale_y),
+        mv_jittered: flags & FFX_UPSCALE_FLAG_MV_JITTER_CANCELLATION != 0,
+        pre_exposure: d.pre_exposure,
+        hdr: flags & FFX_UPSCALE_FLAG_HDR != 0,
+        reset: d.reset != 0,
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_native_fsr_query(
     context: *mut *mut c_void,
@@ -1073,6 +1298,9 @@ pub unsafe extern "system" fn gta6_native_fsr_query(
 ) -> u32 {
     if desc.is_null() {
         return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    if unsafe { is_dlss_context(context) } || LIVE_BACKEND.load(Ordering::Acquire) == BACKEND_DLSS {
+        return unsafe { dlss_query(desc) };
     }
     if let Some(dll) = pc_ffx() {
         return unsafe { (dll.query)(context, desc) };
@@ -1095,6 +1323,16 @@ pub unsafe extern "system" fn gta6_native_fsr_dispatch(
     if context.is_null() || desc.is_null() {
         DISPATCH_ERR.fetch_add(1, Ordering::Relaxed);
         return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    if unsafe { is_dlss_context(context) } {
+        let ok = unsafe { dlss_dispatch(desc) };
+        let counter = if ok { &DISPATCH_OK } else { &DISPATCH_ERR };
+        counter.fetch_add(1, Ordering::Relaxed);
+        return if ok {
+            FFX_API_RETURN_OK
+        } else {
+            FFX_API_RETURN_ERROR_RUNTIME_ERROR
+        };
     }
     if let Some(dll) = pc_ffx() {
         let res = unsafe { (dll.dispatch)(context, desc) };
@@ -1156,13 +1394,59 @@ mod tests {
         assert_eq!(parse_upscale_mode_str("FSR"), Some(UpscaleMode::Fsr));
         assert_eq!(parse_upscale_mode_str("fsr31"), Some(UpscaleMode::Fsr));
         assert_eq!(parse_upscale_mode_str("fsr4"), Some(UpscaleMode::Fsr));
-        assert_eq!(parse_upscale_mode_str("dlss"), None);
+        assert_eq!(parse_upscale_mode_str("dlss"), Some(UpscaleMode::Dlss));
+        assert_eq!(parse_upscale_mode_str("xess"), None);
+        for v in 0..=2 {
+            let m = UpscaleMode::from_u32(v);
+            assert_eq!(m as u32, v);
+        }
 
         // Mode selection honors both RAGE avail_mask bit 0x40 and real PC DLL presence.
         assert_eq!(select_mode_from_inputs(UpscaleMode::Taa2, 0x60, true), RAGE_UPSCALER_TAA2);
         assert_eq!(select_mode_from_inputs(UpscaleMode::Fsr, 0x60, true), RAGE_UPSCALER_FSR);
         assert_eq!(select_mode_from_inputs(UpscaleMode::Fsr, 0x60, false), RAGE_UPSCALER_TAA2);
         assert_eq!(select_mode_from_inputs(UpscaleMode::Fsr, 0x20, true), RAGE_UPSCALER_TAA2);
+        assert_eq!(select_mode_from_inputs(UpscaleMode::Dlss, 0x60, true), RAGE_UPSCALER_FSR);
+        assert_eq!(select_mode_from_inputs(UpscaleMode::Dlss, 0x60, false), RAGE_UPSCALER_TAA2);
+
+        // FSR <-> DLSS must pass through a context teardown; everything else is direct.
+        assert!(must_recreate_context(UpscaleMode::Dlss, BACKEND_FFX));
+        assert!(must_recreate_context(UpscaleMode::Fsr, BACKEND_DLSS));
+        assert!(!must_recreate_context(UpscaleMode::Dlss, BACKEND_DLSS));
+        assert!(!must_recreate_context(UpscaleMode::Dlss, BACKEND_NONE));
+        assert!(!must_recreate_context(UpscaleMode::Taa2, BACKEND_DLSS));
+    }
+
+    #[test]
+    fn dlss_answers_engine_jitter_queries() {
+        let mut n = 0i32;
+        let mut q = FfxQueryJitterPhaseCount {
+            header: FfxApiHeader {
+                r#type: FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT,
+                p_next: std::ptr::null_mut(),
+            },
+            render_width: 1280,
+            display_width: 2560,
+            out_phase_count: &mut n,
+        };
+        assert_eq!(unsafe { dlss_query(&mut q.header) }, FFX_API_RETURN_OK);
+        assert_eq!(n, 32);
+        let (mut x, mut y) = (9.0f32, 9.0f32);
+        let mut q = FfxQueryJitterOffset {
+            header: FfxApiHeader {
+                r#type: FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET,
+                p_next: std::ptr::null_mut(),
+            },
+            index: 0,
+            phase_count: n,
+            out_x: &mut x,
+            out_y: &mut y,
+        };
+        assert_eq!(unsafe { dlss_query(&mut q.header) }, FFX_API_RETURN_OK);
+        assert_eq!((x, y), crate::streamline::jitter_offset(0, 32));
+        assert_eq!(d3d12_state_from_ffx(0x0c), 0xc0);
+        assert_eq!(d3d12_state_from_ffx(2), 0x8);
+        assert_eq!(d3d12_state_from_ffx(1), 0);
     }
 
     #[test]

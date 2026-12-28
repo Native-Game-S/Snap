@@ -262,6 +262,13 @@ static DETECTED_FG_VER: OnceLock<(u8, String)> = OnceLock::new();
 pub enum FrameGenMode {
     Off = 0,
     Fsr3Fg = 1,
+    /// NVIDIA DLSS Frame Generation, 1 generated frame per rendered frame.
+    DlssG2 = 2,
+    /// DLSS Multi Frame Generation, 2 to 5 generated frames (as far as the driver allows).
+    DlssG3 = 3,
+    DlssG4 = 4,
+    DlssG5 = 5,
+    DlssG6 = 6,
 }
 
 impl FrameGenMode {
@@ -270,6 +277,11 @@ impl FrameGenMode {
             "" | "off" | "0" | "false" | "disabled" | "none" => Some(Self::Off),
             "fsr3_fg" | "fsr4_fg" | "fsr_fg" | "fsr3" | "fsr4" | "fsr" | "fg" | "on" | "1"
             | "true" => Some(Self::Fsr3Fg),
+            "dlssg_x2" | "dlssg" | "dlss_g" | "dlss_fg" | "dlss" => Some(Self::DlssG2),
+            "dlssg_x3" => Some(Self::DlssG3),
+            "dlssg_x4" => Some(Self::DlssG4),
+            "dlssg_x5" => Some(Self::DlssG5),
+            "dlssg_x6" => Some(Self::DlssG6),
             _ => None,
         }
     }
@@ -278,6 +290,39 @@ impl FrameGenMode {
         match self {
             Self::Off => "off",
             Self::Fsr3Fg => "fsr3_fg",
+            Self::DlssG2 => "dlssg_x2",
+            Self::DlssG3 => "dlssg_x3",
+            Self::DlssG4 => "dlssg_x4",
+            Self::DlssG5 => "dlssg_x5",
+            Self::DlssG6 => "dlssg_x6",
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Fsr3Fg,
+            2 => Self::DlssG2,
+            3 => Self::DlssG3,
+            4 => Self::DlssG4,
+            5 => Self::DlssG5,
+            6 => Self::DlssG6,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn is_dlssg(self) -> bool {
+        self.dlssg_generated_frames() > 0
+    }
+
+    /// Generated frames per rendered frame (0 unless a DLSS mode).
+    pub fn dlssg_generated_frames(self) -> u32 {
+        match self {
+            Self::Off | Self::Fsr3Fg => 0,
+            Self::DlssG2 => 1,
+            Self::DlssG3 => 2,
+            Self::DlssG4 => 3,
+            Self::DlssG5 => 4,
+            Self::DlssG6 => 5,
         }
     }
 }
@@ -311,6 +356,12 @@ impl FrameGenUnavailReason {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameGenOsdSnapshot {
     pub active: bool,
+    /// DLSS Frame Generation: frames shown per rendered frame as reported by the driver (0 = FSR).
+    pub dlssg_shown: u32,
+    /// DLSS Frame Generation: the same, averaged over the last half second (0 = not measured yet).
+    pub dlssg_shown_avg: f64,
+    /// DLSS Frame Generation: `sl::DLSSGStatus` bits (0 = OK).
+    pub dlssg_status: u32,
     pub display_fps_05s: Option<f64>,
     pub generated_frames: u64,
     pub last_dispatch_ms: f64,
@@ -590,7 +641,7 @@ fn fill_ffx_resource_from_d3d12(
 // =============================================================================
 
 static FG_DLL: OnceLock<Option<PcFgDll>> = OnceLock::new();
-static FG_MODE_ATOMIC: AtomicU32 = AtomicU32::new(0); // 0=Off, 1=Fsr3Fg
+static FG_MODE_ATOMIC: AtomicU32 = AtomicU32::new(0); // `FrameGenMode` as u32
 static FG_MODE_INIT: OnceLock<()> = OnceLock::new();
 static FG_CTX_INIT_FAILED: AtomicBool = AtomicBool::new(false);
 static FG_4K_UI_SPLIT_UNVERIFIED: AtomicBool = AtomicBool::new(false);
@@ -699,11 +750,7 @@ fn init_requested_mode() {
 
 pub fn requested_mode() -> FrameGenMode {
     init_requested_mode();
-    if FG_MODE_ATOMIC.load(Ordering::Acquire) == 1 {
-        FrameGenMode::Fsr3Fg
-    } else {
-        FrameGenMode::Off
-    }
+    FrameGenMode::from_u32(FG_MODE_ATOMIC.load(Ordering::Acquire))
 }
 
 pub fn set_live_mode(mode: FrameGenMode) {
@@ -712,10 +759,10 @@ pub fn set_live_mode(mode: FrameGenMode) {
     if prev != mode as u32 {
         safety::log_line(&format!(
             "[NativeFG] live mode changed: {} -> {}",
-            if prev == 1 { "fsr3_fg" } else { "off" },
+            FrameGenMode::from_u32(prev).as_str(),
             mode.as_str()
         ));
-        if mode == FrameGenMode::Off {
+        if mode != FrameGenMode::Fsr3Fg {
             FG_ACTIVE_GENERATING.store(false, Ordering::Release);
             // NEVER destroy `ctx` / `input_tex` / `output_tex` synchronously on the UI thread!
             // RAGE's render thread may still have an open or in-flight Direct CL referencing
@@ -1604,6 +1651,184 @@ pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
     let orig: unsafe extern "C" fn(*mut c_void, *const u8) =
         unsafe { std::mem::transmute(base + RVA_UPSCALER_DISPATCH_WRAP) };
 
+    if !crate::streamline::session_live() || params.is_null() {
+        unsafe { dispatch_with_ffx_fg(base, orig, out_result, params) };
+        return;
+    }
+    let sl = unsafe { nv_before_upscaler(base, params) };
+    unsafe { dispatch_with_ffx_fg(base, orig, out_result, params) };
+    unsafe { nv_after_upscaler(base, params, sl) };
+}
+
+type FnUpscalerDispatch = unsafe extern "C" fn(*mut c_void, *const u8);
+
+/// `ID3D12Resource*` behind an `sga::ImageView*` (null when unusable).
+unsafe fn image_view_resource(view: *const u8) -> *mut c_void {
+    if view.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let img = *(view.add(0x08) as *const *const u8);
+        if (img as usize) < 0x10000 {
+            std::ptr::null_mut()
+        } else {
+            *(img.add(0x20) as *const *mut c_void)
+        }
+    }
+}
+
+/// Flushes pending RAGE sub-context barriers and returns `(sga_ctx, open Direct command list)`
+/// (exact protocol from FSR::Dispatch 0x028f0380..0x028f0427).
+unsafe fn rage_open_direct_cl(base: usize, tls0: *mut u8) -> Option<(*mut u8, *mut c_void)> {
+    let sga_ctx = unsafe { *(tls0.add(0x12a8) as *const *mut u8) };
+    if (sga_ctx as usize) < 0x10000 {
+        return None;
+    }
+    let subctx = unsafe { sga_ctx.add(0x12780) };
+    unsafe {
+        *sga_ctx.add(0x121a4) = 1;
+        let flush_barriers: unsafe extern "C" fn(*mut u8) =
+            std::mem::transmute(base + RVA_SUBCTX_FLUSH_BARRIERS);
+        flush_barriers(subctx);
+    }
+    let mut cl_raw = unsafe { *(sga_ctx.add(0x127c8) as *const *mut c_void) };
+    if cl_raw.is_null() {
+        unsafe {
+            let ensure_cl: unsafe extern "C" fn(*mut u8) =
+                std::mem::transmute(base + RVA_SUBCTX_ENSURE_CL);
+            ensure_cl(subctx);
+            cl_raw = *(sga_ctx.add(0x127c8) as *const *mut c_void);
+        }
+    }
+    (!cl_raw.is_null()).then_some((sga_ctx, cl_raw))
+}
+
+/// Restores RAGE's descriptor heaps & pipeline state after foreign commands (`0x04e8a9e0`).
+unsafe fn rage_restore_cl_state(base: usize, sga_ctx: *mut u8) {
+    unsafe {
+        let restore_state: unsafe extern "C" fn(*mut u8) =
+            std::mem::transmute(base + RVA_CTX_RESTORE_STATE);
+        restore_state(sga_ctx);
+    }
+}
+
+fn clamp_fov(fov_rad: f32) -> f32 {
+    if fov_rad.is_finite() && fov_rad > 0.05 && fov_rad < 3.0 {
+        fov_rad
+    } else {
+        50.0f32.to_radians()
+    }
+}
+
+/// `(near, far)` whatever order RAGE stored them in (reversed depth swaps them).
+fn sorted_near_far(a: f32, b: f32) -> (f32, f32) {
+    let a = if a.is_finite() && a > 0.0 { a } else { 0.15 };
+    let b = if b.is_finite() && b > 0.0 { b } else { 10000.0 };
+    let (n, f) = (a.min(b), a.max(b));
+    (n, f.max(n * 2.0))
+}
+
+struct NvFrame {
+    tls0: *mut u8,
+    jitter: (f32, f32),
+    interpolate: bool,
+}
+
+/// Opens the Streamline render frame: camera, cuts and pause state, read before the upscaler.
+unsafe fn nv_before_upscaler(base: usize, params: *const u8) -> Option<NvFrame> {
+    static PREV: Mutex<(Option<(CameraBasis, f32)>, bool)> = Mutex::new((None, false));
+    let tls0 = unsafe { read_rage_tls_slot0() };
+    let basis = unsafe { read_rage_camera_basis(base) }?;
+    let bypass = unsafe { *params.add(0x3c) } != 0;
+    let rage_reset = unsafe { *params.add(0x3d) } != 0;
+    let (c0, c1, fov) = unsafe {
+        (
+            *(params.add(0x40) as *const f32),
+            *(params.add(0x44) as *const f32),
+            *(params.add(0x48) as *const f32),
+        )
+    };
+    let fov = clamp_fov(fov);
+    let (near, far) = sorted_near_far(c0, c1);
+    let (dw, dh) = crate::present::display_size();
+    let (paused, faded) = unsafe { read_rage_pause_and_fade(base) };
+    let reset = {
+        let mut p = PREV.lock();
+        let cut = p.0.is_none() || detect_camera_discontinuity(p.0, basis, fov);
+        let resumed = p.1 && !paused;
+        *p = (Some((basis, fov)), paused);
+        rage_reset || cut || resumed
+    };
+    crate::streamline::begin_render_frame(
+        crate::streamline::Camera {
+            basis,
+            near,
+            far,
+            fov_y: fov,
+            aspect: dw.max(1) as f32 / dh.max(1) as f32,
+        },
+        reset,
+    );
+    Some(NvFrame {
+        tls0,
+        jitter: unsafe { read_rage_jitter(base, tls0) },
+        // Camera cuts are signalled through `Constants::reset`, not by toggling the feature.
+        interpolate: !(bypass || paused || faded),
+    })
+}
+
+/// Hands depth and motion vectors to DLSS Frame Generation (when loaded) and closes the frame.
+unsafe fn nv_after_upscaler(base: usize, params: *const u8, frame: Option<NvFrame>) {
+    let Some(frame) = frame else { return };
+    let inputs = (|| {
+        if !requested_mode().is_dlssg()
+            || !crate::streamline::dlssg_loaded()
+            || frame.tls0.is_null()
+        {
+            return None;
+        }
+        let (depth, mv) = unsafe {
+            (
+                image_view_resource(*(params.add(0x08) as *const *const u8)),
+                image_view_resource(*(params.add(0x28) as *const *const u8)),
+            )
+        };
+        if depth.is_null() || mv.is_null() {
+            return None;
+        }
+        // Borrowed, not owned.
+        let d = unsafe { std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(depth)).GetDesc() };
+        let render = (d.Width as u32, d.Height);
+        if render.0 < 320 || render.1 < 180 {
+            return None;
+        }
+        let (ctx, cl) = unsafe { rage_open_direct_cl(base, frame.tls0) }?;
+        Some((ctx, depth, mv, render, cl))
+    })();
+    let Some((ctx, depth, motion_vectors, render, command_list)) = inputs else {
+        crate::streamline::end_render_frame(None);
+        return;
+    };
+    crate::streamline::end_render_frame(Some(crate::streamline::FrameGenInputs {
+        command_list,
+        depth,
+        motion_vectors,
+        // The upscaler leaves both in `PIXEL_COMPUTE_READ` (0x0c in FFX terms).
+        state: (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32,
+        render,
+        jitter: frame.jitter,
+        interpolate: frame.interpolate,
+    }));
+    unsafe { rage_restore_cl_state(base, ctx) };
+}
+
+unsafe fn dispatch_with_ffx_fg(
+    base: usize,
+    orig: FnUpscalerDispatch,
+    out_result: *mut c_void,
+    params: *const u8,
+) {
     // Fast path: FG disabled -> zero extra memory reads or locks.
     if requested_mode() != FrameGenMode::Fsr3Fg || params.is_null() {
         unsafe { orig(out_result, params) };
@@ -1656,22 +1881,8 @@ pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
         return;
     };
 
-    let depth_res_ptr = unsafe {
-        let img = *(depth_view.add(0x08) as *const *const u8);
-        if (img as usize) < 0x10000 {
-            std::ptr::null_mut()
-        } else {
-            *(img.add(0x20) as *const *mut c_void)
-        }
-    };
-    let mv_res_ptr = unsafe {
-        let img = *(mv_view.add(0x08) as *const *const u8);
-        if (img as usize) < 0x10000 {
-            std::ptr::null_mut()
-        } else {
-            *(img.add(0x20) as *const *mut c_void)
-        }
-    };
+    let depth_res_ptr = unsafe { image_view_resource(depth_view) };
+    let mv_res_ptr = unsafe { image_view_resource(mv_view) };
     if depth_res_ptr.is_null() || mv_res_ptr.is_null() {
         return;
     }
@@ -1696,31 +1907,9 @@ pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
     };
     let (paused_or_menu, screen_faded) = unsafe { read_rage_pause_and_fade(base) };
 
-    // Flush pending RAGE sub-context barriers & fetch active Direct ID3D12GraphicsCommandList*
-    // (exact protocol from FSR::Dispatch 0x028f0380..0x028f0427).
-    let sga_ctx = unsafe { *(tls0.add(0x12a8) as *const *mut u8) };
-    if (sga_ctx as usize) < 0x10000 {
+    let Some((sga_ctx, cl_raw)) = (unsafe { rage_open_direct_cl(base, tls0) }) else {
         return;
-    }
-    let subctx = unsafe { sga_ctx.add(0x12780) };
-    unsafe {
-        *sga_ctx.add(0x121a4) = 1;
-        let flush_barriers: unsafe extern "C" fn(*mut u8) =
-            std::mem::transmute(base + RVA_SUBCTX_FLUSH_BARRIERS);
-        flush_barriers(subctx);
-    }
-    let mut cl_raw = unsafe { *(sga_ctx.add(0x127c8) as *const *mut c_void) };
-    if cl_raw.is_null() {
-        unsafe {
-            let ensure_cl: unsafe extern "C" fn(*mut u8) =
-                std::mem::transmute(base + RVA_SUBCTX_ENSURE_CL);
-            ensure_cl(subctx);
-            cl_raw = *(sga_ctx.add(0x127c8) as *const *mut c_void);
-        }
-    }
-    if cl_raw.is_null() {
-        return;
-    }
+    };
 
     let (disp_w, disp_h) = crate::present::display_size();
     let Some(dll) = pc_fg_dll() else {
@@ -1750,11 +1939,7 @@ pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
         // Match FSR::Dispatch swapped order for reversed depth: (far_val, near_val) -> FFX sorts.
         (b, a)
     };
-    let fov_clamped = if fov_rad.is_finite() && fov_rad > 0.05 && fov_rad < 3.0 {
-        fov_rad
-    } else {
-        50.0f32.to_radians()
-    };
+    let fov_clamped = clamp_fov(fov_rad);
     let dt_ms = if dt_raw.is_finite() && dt_raw > 0.1 && dt_raw < 500.0 {
         dt_raw
     } else {
@@ -1865,11 +2050,7 @@ pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
     let prep_res = unsafe { (dll.dispatch)(&mut ctx_handle, &prep_desc.header) };
 
     // Step 3: ALWAYS restore RAGE command list descriptor heaps & pipeline state (`0x04e8a9e0`)!
-    unsafe {
-        let restore_state: unsafe extern "C" fn(*mut u8) =
-            std::mem::transmute(base + RVA_CTX_RESTORE_STATE);
-        restore_state(sga_ctx);
-    }
+    unsafe { rage_restore_cl_state(base, sga_ctx) };
 
     if prep_res == FFX_API_RETURN_OK {
         let ok_n = FG_PREPARE_OK.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2172,6 +2353,17 @@ pub fn note_pacing_error_ms(err_ms: f64) {
 }
 
 pub fn osd_snapshot() -> FrameGenOsdSnapshot {
+    if let Some(d) = crate::streamline::dlssg_stats() {
+        return FrameGenOsdSnapshot {
+            active: true,
+            dlssg_shown: d.shown,
+            dlssg_shown_avg: d.rate.map_or(0.0, |r| r.1),
+            dlssg_status: d.status,
+            display_fps_05s: d.rate.map(|r| r.0),
+            generated_frames: d.generated_total,
+            ..FrameGenOsdSnapshot::default()
+        };
+    }
     let active = FG_ACTIVE_GENERATING.load(Ordering::Acquire);
     if !active {
         return FrameGenOsdSnapshot::default();
@@ -2180,6 +2372,9 @@ pub fn osd_snapshot() -> FrameGenOsdSnapshot {
     let (ver_major, _) = detected_fg_version();
     FrameGenOsdSnapshot {
         active: true,
+        dlssg_shown: 0,
+        dlssg_shown_avg: 0.0,
+        dlssg_status: 0,
         display_fps_05s: disp_fps,
         generated_frames: FG_GENERATED_FRAMES.load(Ordering::Relaxed),
         last_dispatch_ms: FG_DISPATCH_US_LAST.load(Ordering::Relaxed) as f64 / 1000.0,
@@ -2200,7 +2395,7 @@ pub fn poll_deferred_destroy(frame: u64) {
         let mut st = FG_RUNTIME.lock();
         if st.creating {
             false
-        } else if !st.pending_destroy_for_resize && requested_mode() != FrameGenMode::Off {
+        } else if !st.pending_destroy_for_resize && requested_mode() == FrameGenMode::Fsr3Fg {
             st.pending_destroy_after_frame = None;
             st.pending_destroy_reason = "";
             FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
@@ -2227,7 +2422,7 @@ pub fn poll_deferred_destroy(frame: u64) {
     let mut st = FG_RUNTIME.lock();
     let should_destroy = !st.creating
         && st.pending_destroy_after_frame.is_some()
-        && (st.pending_destroy_for_resize || requested_mode() == FrameGenMode::Off);
+        && (st.pending_destroy_for_resize || requested_mode() != FrameGenMode::Fsr3Fg);
     if should_destroy {
         let reason = if st.pending_destroy_reason.is_empty() {
             if st.pending_destroy_for_resize {
@@ -2299,13 +2494,14 @@ pub fn shutdown_and_log_summary(reason: &str) {
     while FG_RUNTIME.lock().creating && t_wait.elapsed() < Duration::from_millis(2000) {
         std::thread::sleep(Duration::from_millis(5));
     }
+    crate::streamline::log_summary();
     let req = requested_mode();
     let gen_frames = FG_GENERATED_FRAMES.load(Ordering::Relaxed);
     let disp_ok = FG_DISPATCH_OK.load(Ordering::Relaxed);
     let disp_err = FG_DISPATCH_ERR.load(Ordering::Relaxed);
     let prep_ok = FG_PREPARE_OK.load(Ordering::Relaxed);
     let prep_err = FG_PREPARE_ERR.load(Ordering::Relaxed);
-    if req == FrameGenMode::Off
+    if req != FrameGenMode::Fsr3Fg
         && gen_frames == 0
         && disp_ok == 0
         && disp_err == 0
@@ -2488,6 +2684,15 @@ mod tests {
     fn half_frame_pacing_and_mode_parsing() {
         assert_eq!(FrameGenMode::parse("off"), Some(FrameGenMode::Off));
         assert_eq!(FrameGenMode::parse("fsr3_fg"), Some(FrameGenMode::Fsr3Fg));
+        for v in 0..=6 {
+            let m = FrameGenMode::from_u32(v);
+            assert_eq!(m as u32, v);
+            assert_eq!(FrameGenMode::parse(m.as_str()), Some(m));
+            assert_eq!(m.dlssg_generated_frames(), v.saturating_sub(1));
+        }
+        assert_eq!(FrameGenMode::from_u32(99), FrameGenMode::Off);
+        assert_eq!(sorted_near_far(10_000.0, 0.15), (0.15, 10_000.0));
+        assert_eq!(sorted_near_far(f32::NAN, -1.0), (0.15, 10_000.0));
         assert_eq!(FrameGenMode::parse("bogus"), None);
 
         // 60 fps native (16.67 ms) -> ~8.33 ms half-frame target

@@ -345,7 +345,20 @@ pub fn set_live_fps_cap(cap: u32) {
     ));
 }
 
+/// Frame rate limit in force (settings or `GTA6_DIAG_PRESENT_PACER`), if any.
+pub fn active_fps_cap() -> Option<f64> {
+    match LIVE_FPS_CAP_OVERRIDE.load(Ordering::Acquire) {
+        u32::MAX => diag_present_pacer_cfg().target_fps,
+        0 => None,
+        cap => Some(f64::from(cap)),
+    }
+}
+
 fn diag_present_pacer_wait(wf_cur: u64) -> f64 {
+    // Reflex applies the same limit before input sampling instead of right before Present.
+    if crate::streamline::reflex_limits_fps() {
+        return 0.0;
+    }
     let live_cap = LIVE_FPS_CAP_OVERRIDE.load(Ordering::Acquire);
     let (target_fps, only_3d) = if live_cap != u32::MAX {
         if live_cap == 0 {
@@ -1683,6 +1696,73 @@ struct UiCompositeState {
     pso: ID3D12PipelineState,
 }
 
+/// Swapchain-sized copy of the UI layer (premultiplied RGBA8), which DLSS Frame Generation keeps
+/// apart from the interpolated scene. Rests in `COMMON`. Drawn with the existing UI composite PSO.
+struct DlssgUiTarget {
+    tex: ID3D12Resource,
+    _rtv_heap: ID3D12DescriptorHeap,
+    rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+const DLSSG_UI_CLEAR: [f32; 4] = [0.0; 4];
+
+fn create_dlssg_ui_target(device: &ID3D12Device, w: u32, h: u32) -> Option<DlssgUiTarget> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(w),
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let clear = D3D12_CLEAR_VALUE {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Anonymous: D3D12_CLEAR_VALUE_0 {
+            Color: DLSSG_UI_CLEAR,
+        },
+    };
+    unsafe {
+        let mut tex: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                Some(&clear),
+                &mut tex,
+            )
+            .ok()?;
+        let tex = tex?;
+        let rtv_heap: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .ok()?;
+        if crate::vram_ledger::enabled() {
+            crate::vram_ledger::track_resource(device, &tex, crate::vram_ledger::Cat::Swapchain);
+            crate::vram_ledger::track_desc_heap(device, &rtv_heap, crate::vram_ledger::Cat::DescHeap);
+        }
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        device.CreateRenderTargetView(&tex, None, rtv);
+        Some(DlssgUiTarget {
+            tex,
+            _rtv_heap: rtv_heap,
+            rtv,
+        })
+    }
+}
+
 fn create_ui_composite_state(
     device: &ID3D12Device,
     backbuffers: &[ID3D12Resource],
@@ -1852,6 +1932,8 @@ struct SwapChainState {
     present_list: ID3D12GraphicsCommandList,
     present_fences: [u64; 3],
     ui_comp: Option<UiCompositeState>,
+    /// UI layer at swapchain size for DLSS Frame Generation (created on first use).
+    dlssg_ui: Option<DlssgUiTarget>,
     width: u32,
     height: u32,
     last_client_wh: u64,
@@ -2866,7 +2948,8 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
     unsafe { DefWindowProcA(hwnd, msg, wparam, lparam) }
 }
 
-fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
+/// Waits until the GPU is done with the swapchain. `false` = submission is frozen, do nothing.
+fn drain_swap_chain(sc: &SwapChainState) -> bool {
     let mut drain_fv = sc.present_fences.iter().copied().max().unwrap_or(0);
     if !safety::is_submission_frozen() {
         let cur_fv = device::signal_main_fence();
@@ -2877,12 +2960,56 @@ fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
     if drain_fv > 0 {
         device::wait_queue_fence_inner(0, drain_fv, false);
         if safety::is_submission_frozen() {
-            return;
+            return false;
         }
     }
-    crate::framegen::on_resize_or_mode_change("resize_buffers", sc.width, sc.height);
+    true
+}
+
+/// Drops every reference to the back buffers (the GPU must be idle).
+fn release_back_buffers(sc: &mut SwapChainState) {
     sc.ui_comp = None;
+    sc.dlssg_ui = None;
     sc.backbuffers.clear();
+    crate::osd::invalidate_backbuffer_views();
+    crate::keybind_hud::invalidate_backbuffer_views();
+}
+
+/// DLSS Frame Generation was switched on or off: its plugin may only be loaded or unloaded without
+/// a swapchain. Releases the current one; `ensure_swap_chain` then creates the replacement with the
+/// returned size. Generated and native presents never share a swapchain.
+fn switch_dlssg_swap_chain() -> Option<(u32, u32)> {
+    if !crate::streamline::dlssg_switch_pending() || ENGINE_MINIMIZED.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut sc_guard = SWAP_CHAIN.lock();
+    let sc = sc_guard.as_mut()?;
+    if !drain_swap_chain(sc) {
+        return None;
+    }
+    let size = (sc.width, sc.height);
+    crate::streamline::stop_generation(false);
+    release_back_buffers(sc);
+    let waitable = sc.waitable_obj;
+    *sc_guard = None;
+    if !waitable.0.is_null() {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(waitable.0) };
+    }
+    crate::streamline::apply_dlssg_switch();
+    safety::log_line(&format!(
+        "NativeSingleWindow: swapchain {}x{} released for a live DLSS-G switch",
+        size.0, size.1
+    ));
+    Some(size)
+}
+
+fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
+    if !drain_swap_chain(sc) {
+        return;
+    }
+    crate::framegen::on_resize_or_mode_change("resize_buffers", sc.width, sc.height);
+    crate::streamline::stop_generation(true);
+    release_back_buffers(sc);
     let sc_flags = swap_chain_flags(sc.allow_tearing, sc.use_waitable);
     let hr = unsafe {
         sc.swap_chain.ResizeBuffers(
@@ -2966,10 +3093,13 @@ fn ensure_swap_chain(g: &device::NativeGpu, width: u32, height: u32) -> bool {
         Flags: sc_flags,
     };
     unsafe {
-        let Ok(sc1) = g
-            .factory
-            .CreateSwapChainForHwnd(&g.direct_queue, hwnd, &desc, None, None)
-        else {
+        let sc1 = match crate::streamline::create_swap_chain(&g.factory, hwnd, &desc) {
+            Some(proxy) => Ok(proxy),
+            None => g
+                .factory
+                .CreateSwapChainForHwnd(&g.direct_queue, hwnd, &desc, None, None),
+        };
+        let Ok(sc1) = sc1 else {
             safety::log_line("WARN: CreateSwapChainForHwnd failed");
             return false;
         };
@@ -3061,6 +3191,7 @@ fn ensure_swap_chain(g: &device::NativeGpu, width: u32, height: u32) -> bool {
             present_list: plist,
             present_fences: [0, 0, 0],
             ui_comp,
+            dlssg_ui: None,
             width,
             height,
             last_client_wh: init_client_wh,
@@ -4949,6 +5080,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
     } else {
         display_size()
     };
+    let (w, h) = switch_dlssg_swap_chain().unwrap_or((w, h));
     if !ensure_swap_chain(g, w, h) {
         return;
     }
@@ -5034,6 +5166,27 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         let mut pres_ts_q0: Option<u32> = None;
         let mut fg_cap_pair_wf: Option<u64> = None;
         let draw_keybind_hud = crate::keybind_hud::poll_visible();
+        // NVIDIA session only: identify this frame and decide whether it carries generated ones.
+        let nv_frame = crate::streamline::begin_present();
+        let nv_generate = nv_frame.as_ref().is_some_and(|f| {
+            f.wants_generation(
+                wf_cur >= 2
+                    && !minimized
+                    && crate::pc_settings::vsync_interval() <= 1
+                    && (ui.is_none() || sc.ui_comp.is_some())
+                    && src.is_some_and(|s| {
+                        let d = unsafe { s.GetDesc() };
+                        // The HUD-less image must match the back buffer exactly.
+                        d.Width == u64::from(sc.width)
+                            && d.Height == sc.height
+                            && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                    }),
+            )
+        });
+        if nv_generate && ui.is_some() && sc.dlssg_ui.is_none() {
+            sc.dlssg_ui = create_dlssg_ui_target(&g.device, sc.width, sc.height);
+        }
+        let nv_generate = nv_generate && (ui.is_none() || sc.dlssg_ui.is_some());
         if let Some(src_res) = src {
             if sc.width >= 3840 && sc.height >= 2160 && wf_cur >= 1 {
                 if let Some(ui_res) = ui {
@@ -5055,7 +5208,11 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             let mut plist_already_open = false;
             // Phase 4 Explicit Frame Generation (`NO_SWAPCHAIN_CONTEXT_NOTIFY`):
             // Zero proxy swapchain, fixed max_inflight=1, strictly isolated from watchdog & §4 metrics.
-            if crate::framegen::requested_mode() == crate::framegen::FrameGenMode::Fsr3Fg && wf_cur >= 2 {
+            // While the DLSS-G plugin still owns the swapchain it must not see FSR's extra presents.
+            if crate::framegen::requested_mode() == crate::framegen::FrameGenMode::Fsr3Fg
+                && wf_cur >= 2
+                && !crate::streamline::dlssg_loaded()
+            {
                 // Strictly enforce max_inflight = 1 before starting FG interpolation.
                 let inflight_max = sc.present_fences.iter().copied().max().unwrap_or(0);
                 if inflight_max > 0 {
@@ -5439,6 +5596,16 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                     if crate::diag_gpu_audit::enabled() {
                         crate::diag_gpu_audit::note_present_ui_comp();
                     }
+                    if let (true, Some(t)) = (nv_generate, sc.dlssg_ui.as_ref()) {
+                        // Same draw again onto a transparent target: UI colour + alpha alone.
+                        let (common, rt) =
+                            (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        push_transition_barrier(plist, &t.tex, common, rt, 0, 2);
+                        plist.OMSetRenderTargets(1, Some(&t.rtv), false, None);
+                        plist.ClearRenderTargetView(t.rtv, &DLSSG_UI_CLEAR, None);
+                        plist.DrawInstanced(3, 1, 0, 0);
+                        push_transition_barrier(plist, &t.tex, rt, common, 2, 0);
+                    }
                     push_transition_barrier(
                         plist,
                         ui_res,
@@ -5790,6 +5957,15 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         if let Some(t0) = t_sub {
             st_blit_us = t0.elapsed().as_micros() as u64;
         }
+        if let Some(f) = &nv_frame {
+            f.configure_generation(
+                nv_generate,
+                src,
+                ui.and(sc.dlssg_ui.as_ref()).map(|t| &t.tex),
+                (sc.width, sc.height),
+            );
+            f.mark_present_start();
+        }
         let t_dxgi = st_on.then(Instant::now);
         let hr = {
             let _bb_pres = crate::blackbox::ScopedThreadOp::enter_fmt(
@@ -5814,6 +5990,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             };
             unsafe { sc.swap_chain.Present(vsync_iv, pres_flags) }
         };
+        if let Some(f) = &nv_frame {
+            f.mark_present_end();
+        }
         crate::sync_ring::record(
             g.direct_queue_slot as usize,
             crate::sync_ring::OP_PRESENT,
