@@ -194,9 +194,15 @@ EXPORTS
     ; Native Settings Mod Management Tab & Phase 3 Native Phone Mod Entry
     gta6_pc_settings_build_categories
     gta6_pc_settings_ctext_lookup_inner
+    gta6_pc_settings_find_value_converter
+    gta6_pc_settings_on_flow_op
     gta6_pc_phone_bind_script_class
     gta6_pc_phone_evq_push_event
     gta6_pc_phone_evq_push_script_event
 
     ; Pre-CRT startup-once embedded PC shader unpacker for W^X in-image PE relinking (SizeOfImage == 0x0b06d000)
     gta6_pc_unpack_emb_shaders
+
+    ; PUBG-style right-side contextual PC Keybind Guide HUD snapshot & F1 toggle
+    gta6_pc_kbm_get_hud_snapshot
+    gta6_pc_kbm_toggle_keybind_hud

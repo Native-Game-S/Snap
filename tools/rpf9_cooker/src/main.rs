@@ -5,6 +5,7 @@ mod bcpack;
 mod cityhash;
 mod cook_geom;
 mod cook_input_icons;
+mod cook_pc_ui_prefabs;
 mod cook_rsc;
 mod cook_shaders;
 mod cook_ttpf;
@@ -267,6 +268,9 @@ enum Cmd {
         orig_shaders_rpf: PathBuf,
         #[arg(long)]
         dxil_pak: PathBuf,
+        /// Optional clean-room override G6DX v2 pack (`shaders.w{64,32}.src.pak`): checked before `--dxil-pak`
+        #[arg(long)]
+        override_pak: Option<PathBuf>,
         #[arg(long)]
         emb_dxil_pak: Option<PathBuf>,
         #[arg(long)]
@@ -292,6 +296,14 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Export deterministic build-time graphics program `gfx_prog_hash (u64) -> VS/MS|PS|GS shader names` TSV (`G6GN1`)
+    /// directly from a cooked `shaders.rpf` / `shaders.w32.rpf` (`G6PR` + `SGD0`/`SGD2` effects/passes)
+    ExportGfxNames {
+        #[arg(long)]
+        rpf: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Offline embed 100 original vector PC keycap & mouse icons (`pc.input_icons.<Sym>` +
     /// `platform_xbsx.input_icons.Main_Button_<100..199>`) into `input_icons.gfx` inside a cooked
     /// `data.rpf` (preserving all 38 Xbox icons and all other files untouched; never modifies `src`)
@@ -303,6 +315,18 @@ enum Cmd {
     },
     /// Independently verify cooked `input_icons.gfx` inside a `data.rpf` (checks all 38 Xbox icons + all 100 PC icons)
     VerifyInputIcons {
+        rpf: PathBuf,
+    },
+    /// Offline cook PC Settings UI `RBF0` prefabs (`< Value >` steppers without X/Y counters and
+    /// right-aligned keycap/value column on `settings_list_item_value_link`) inside a cooked `data.rpf`
+    CookPcUiPrefabs {
+        src: PathBuf,
+        dst: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        level: i32,
+    },
+    /// Independently verify cooked PC Settings UI `RBF0` prefabs inside a `data.rpf`
+    VerifyPcUiPrefabs {
         rpf: PathBuf,
     },
 }
@@ -1911,6 +1935,7 @@ fn main() -> Result<()> {
         Cmd::CookShaders {
             orig_shaders_rpf,
             dxil_pak,
+            override_pak,
             emb_dxil_pak,
             manifest,
             out_rpf,
@@ -1923,6 +1948,7 @@ fn main() -> Result<()> {
                 &orig_shaders_rpf,
                 &cli.exe,
                 &dxil_pak,
+                override_pak.as_deref(),
                 emb_dxil_pak.as_deref(),
                 &manifest,
                 &out_rpf,
@@ -1942,6 +1968,11 @@ fn main() -> Result<()> {
             cook_shaders::export_comp_names_from_rpf(&rpf, &out)?;
             println!("ExportCompNames OK in {:.2}s", t0.elapsed().as_secs_f64());
         }
+        Cmd::ExportGfxNames { rpf, out } => {
+            let t0 = Instant::now();
+            cook_shaders::export_gfx_names_from_rpf(&rpf, &out)?;
+            println!("ExportGfxNames OK in {:.2}s", t0.elapsed().as_secs_f64());
+        }
         Cmd::CookInputIcons { src, dst, level } => {
             let t0 = Instant::now();
             let cooked = rpf9::cook_input_icons_in_rpf(&src, &dst, level)?;
@@ -1958,6 +1989,26 @@ fn main() -> Result<()> {
             println!(
                 "VerifyInputIcons OK in {:.2}s: xbox_icons={xbox_ok} pc_icons={pc_ok} total_sprites={sprites} ({})",
                 t0.elapsed().as_secs_f64(),
+                rpf.display()
+            );
+        }
+        Cmd::CookPcUiPrefabs { src, dst, level } => {
+            let t0 = Instant::now();
+            let cooked = rpf9::cook_pc_ui_prefabs_in_rpf(&src, &dst, &cli.exe, level)?;
+            println!(
+                "CookPcUiPrefabs OK in {:.2}s: cooked {} UI prefab(s) -> {}",
+                t0.elapsed().as_secs_f64(),
+                cooked,
+                dst.display()
+            );
+        }
+        Cmd::VerifyPcUiPrefabs { rpf } => {
+            let t0 = Instant::now();
+            let verified = rpf9::verify_pc_ui_prefabs_in_rpf(&rpf, Some(&cli.exe))?;
+            println!(
+                "VerifyPcUiPrefabs OK in {:.2}s: verified {} PC Settings UI prefab(s) ({})",
+                t0.elapsed().as_secs_f64(),
+                verified,
                 rpf.display()
             );
         }

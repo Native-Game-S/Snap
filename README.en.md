@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.0.18`)**: installable; 3D free roam, story missions, driving, in-game graphics settings, upscaling/frame generation, and native Mods work; **Major Feature & Fix Release** merging 7 branches: (1) **In-Game Native Display & Per-Item Graphics Settings UI** (66 active + 14 expert streaming settings, 15 s resolution rollback, live DXGI VRAM bar, compact/detailed OSD), **AMD FSR 3.1+ Upscaling** (render scale/RCAS sharpening; default remains native TAA2 1:1), and **AMD FSR 3 Frame Generation** (explicit dispatch, OFF by default with 0 FG DLL loads, 4K split UI RT, dual-metric OSD, bundled official signed AMD FidelityFX SDK 2.0 DLLs 83.34 MiB + 129 Ultra* PSOs in built-in hot-seed); (2) **Native Mod Loader** (`Mods/<name>/`, in-game `MOD 管理` tab with `ws_start/ws_stop` hot toggle, native Phone 11th-slot Mod icon, strict 10-section W^X PE with sorted `.reloc` restoring ASLR, Win32 `WM_KEY*` keyboard path eliminating overlay key bleed); (3) **KBM Improvements** (driving camera auto-center natively disabled for KBM, car hotwire reworked to Hold-`R` 1.80 s with 360° `[R]` ring, BUG #18 hold-`↑` phone/AI peek & BUG #19 `[TAB]` equip / `Q` conflict fixed; Xbox controller 100% untouched); (4) **BUG #20 & #21 Fixes** (overlapped async I/O + thread-local zlib + FIFO lanes cut cutscene-teleport streaming wait by >50%; `Alt`/`SC_KEYMENU`/modal-loop/clean-exit `Alt+F4` watchdog false-kill `0xDEAD6903` eliminated). Default 1440p 1:1 max quality (TAA2, FG OFF) on RX 9070: **`61.49 fps`** downtown (`16.26 ms`, `1% low 24.23 ms`) / **`56.23 fps`** driving (`17.78 ms`, `1% low 24.50 ms`, `0` frames `>33.3 ms`) / clean first run `cold_compile=0 / load_miss=0 / fg_fresh_pso=0`. Hardware verified so far: **AMD RX 9070 16 GB (Win11)**, **AMD RDNA2 `0x13C0` (Win11)**, and **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2; Phase 4 verified FSR 67% + FG `Nat 30 -> Disp 60`, final merged 0.0.18 binary not re-tested remotely)**. Per-release notes are below.
+> **Status (`0.1.0`)**: **Milestone Release** merging 5 major graphics, architecture, performance, and KBM upgrades: (1) **Full-Resolution RT Specular Reflections (`gi=3`)** added as an optional Global Illumination level ("Ultra / Full-Res RT", fixing the unfinished console `gi=3` path while keeping the Series X default preset at `gi=1`); (2) **PSO Create-Time Refactor Step 3** (`GTA6_PSO_EAGER=1` enabled by default, `-2,214` lines of legacy hot-prewarm pool removed, +5 measured cold-compile hot keys added — clean first run hits `fg_fresh_pso=0 / load_miss(fg)=0 / fg_disk_hit=0` on both AMD and NVIDIA); (3) **First 16 Clean-Room HLSL Source Shaders** (`shaders_src/` + offline DXC compiler `tools/shader_src_compiler/`, overriding BilateralGrid / FinalGather / TAA2_Resolve / Disocclusion / DepthProcessingHBO / CompositeNMB etc. offline with zero runtime bridge, deterministic dual-wave 25,905 validation pass); (4) **NVIDIA Generic Performance Round 1** (offline `lane_pairs`/DXIL compiler passes + `StagedDefault` VRAM backing for non-ReBAR GPUs); (5) **KBM PC Redesign Batch 1 + Audio & VRAM-Pressure Fixes** (Partner/Character Wheel reworked to Hold Left-Alt + Mouse Left/Right + Release to confirm, Right-Alt silent by default, 101 v2 keycaps with independent `LALT`/`RALT` icons & auto v1→v2 config migration while preserving 0.0.19 Big Map mouse & frameless Keybind HUD; fixed BUG #29 Nitro `E`/icon, #23 Key Cloner 2D steering, #27 Scissor Lift `Shift`/`Ctrl`, #24 Subway LMB intimidation, #22 phone-call DSP buzz, and #26 VRAM-pressure stutter; `0.0.18`–`0.0.19` users skip ~250 GB & all 789 movies automatically, running only Steps 6–8 plus ~1 s in-place `data.rpf` icons v2 upgrade). Native 2560×1440 1:1 default max quality (no upscaling, FG OFF) verified on hardware: **AMD RX 9070 16 GB (Win11)** downtown **`63.31 fps`** (`15.79 ms`, `1% low 25.28 ms`, **`>33.3 ms = 0`**), `gi=3` **`43.60 fps`** (`22.94 ms`, `>50 ms = 0`); **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2, non-ReBAR)** downtown **`26.37 fps`** (`37.92 ms`, `1% low 47.62 ms [1.256×]`), clean first run `cold_compile=0 / load_miss(fg)=0 / fg_disk_hit=0 / d3d12_errors=0 / magenta=0`. Per-release notes and honest known issues are below.
 >
 > **Open-Source Release (GNU GPL v3.0)**: The **core native runtime source (`runtime/native/`, `runtime/platform/`) and full offline toolchain (`tools/pe_relinker/`, `tools/rpf9_cooker/`, `tools/bink_cooker/`, `tools/pso_prewarm/`, `tools/shader_compiler/`, `tools/arch_guard/`, etc.) are now open-source under GNU GPL v3.0**. Anyone can inspect the code, run `bridge_guard.py`, and build directly from source to independently verify our zero-forwarding, zero-translation native D3D12 architecture.
 > - GitHub: https://github.com/Native-Game-S/doomsday
@@ -28,9 +28,99 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ---
 
-## Release Notes (`0.0.18`)
+## Showcase (native PC quality, beyond console presets)
 
-### doomsday 0.0.18 Major Feature & Fix Release (Upscaling / Frame Gen / Graphics Settings UI / Native Mods / KBM & BUG #18–#21)
+- All in-game captures below are **native PC renders at 2560×1440 on an AMD RX 9070 16 GB**, tuned per item in the native Graphics Settings UI (including PC-exclusive options beyond console presets: Far Heightmap Shadows `0–100`, Anisotropic Filtering `16×`, Ray-Traced Local Shadows, Ray-Traced Sun Shadows `8 RPP`, and AMD FSR 4 upscaling / frame generation); the top bar is the built-in performance OSD.
+- The in-game Graphics Settings UI exposes **87 individually tunable settings**; items marked "Requires restart" take effect on the next launch.
+- These screenshots are provided solely to demonstrate native PC rendering and settings; this repository still contains **zero original game files, copyrighted assets, or keys**.
+
+### In-Game Captures (2560×1440, 0.0.18)
+
+![In-game capture — Wooden deck & character (2560×1440, OSD 48 fps, GPU 99%)](docs/media/showcase/ingame_1440p_deck.webp)
+
+![In-game capture — Waterfront house & palms (2560×1440, OSD 43 fps)](docs/media/showcase/ingame_1440p_waterfront.webp)
+
+![In-game capture — Gravel road & pickup truck (2560×1440, OSD 58 fps)](docs/media/showcase/ingame_1440p_gravel.webp)
+
+### In-Game Graphics Settings UI (87 Per-Item Controls, 0.0.18)
+
+![Graphics settings — Upscaling (detected AMD FSR 4 4.1.2) / Render Scale / Frame Generation / Anti-Aliasing Quality](docs/media/showcase/settings_upscale_framegen.webp)
+
+![Graphics settings — RT Sun Shadows (High 8 RPP) / RT Local Shadows (High) / RT Geometry Detail](docs/media/showcase/settings_rt_local_shadows.webp)
+
+![Graphics settings — Far Heightmap Shadows 100 / Screen-Space Contact Shadows / Grass Shadows / Alpha Shadows](docs/media/showcase/settings_far_height_shadows.webp)
+
+---
+
+## Release Notes (`0.1.0`)
+
+### doomsday 0.1.0 Milestone Release (`gi=3` Full-Res RT + PSO Architecture Refactor + First 16 Clean-Room HLSL Shaders + NVIDIA Perf R1 + KBM Redesign Batch 1)
+
+- **Graphics & PSO Architecture**:
+  - **Full-Resolution Ray-Traced Specular Reflections (`gi=3`)**: Added optional Global Illumination "Ultra (Full-Res RT, `gi=3`)" tier fixing the unfinished console `gi=3` path while preserving the Series X default preset (`gi=1`; requires restart after toggling in Graphics Settings);
+  - **PSO Create-Time Refactor Step 3**: Enabled eager create-time materialization (`GTA6_PSO_EAGER=1`) by default, deleted `-2,214` lines of legacy hot-prewarm pool code, and added 5 measured cold-compile PSO keys; both AMD RX 9070 and NVIDIA RTX 4060 Ti 16 GB achieve `fg_fresh_pso=0 / load_miss(fg)=0 / fg_disk_hit=0` on clean first runs.
+- **First 16 Clean-Room HLSL Source Shaders & NVIDIA Generic Performance R1**:
+  - Shipped the first **16 clean-room HLSL source shaders** ([`shaders_src/`](shaders_src/), covering `BilateralGrid`, `FinalGather`, `TAA2_Resolve`, `Disocclusion`, `DepthProcessingHBO`, `CompositeNMB`, etc.) compiled offline via [`tools/shader_src_compiler/`](tools/shader_src_compiler/) + Windows SDK `dxcompiler.dll` with zero runtime bridge;
+  - Merged **NVIDIA Generic Performance Round 1** (offline `lane_pairs`/DXIL compiler optimizations + `StagedDefault` VRAM backing on non-ReBAR GPUs);
+  - **Native 2560×1440 1:1 Default Max Quality (No Upscaling, FG OFF) Hardware Benchmarks**:
+    - **AMD RX 9070 16 GB**: downtown steady **`15.79 ms / 63.31 fps`** (`1% low 25.28 ms`, `>33.3 ms = 0`, `-1.34 ms` faster vs `17.13 ms` baseline); `gi=3` full-res RT **`22.94 ms / 43.60 fps`** (`>50 ms = 0`);
+    - **NVIDIA RTX 4060 Ti 16 GB (Win10 22H2, non-ReBAR)**: downtown steady **`37.92 ms / 26.37 fps`** (`1% low 47.62 ms / 21.00 fps [1.256×]`, `-3.30 ms` faster vs `41.22 ms`), active `Q_COPY_0` VRAM DMA, `d3d12_errors=0 / DeviceRemoved=0`.
+- **KBM PC Redesign Batch 1 & KBM Bug Fixes** (fully preserving 0.0.19 Big Map mouse & frameless Keybind HUD):
+  - **Partner / Character Wheel PC Redesign**: Hold Left-`Alt` + move mouse left/right to select + release to confirm (locks 3D camera while open; Right-`Alt` silent by default); upgraded offline keycaps to 101 v2 icons with independent `LALT`/`RALT` glyphs and automatic `v1 -> v2` config migration;
+  - Fixed Vehicle Nitro `E` key/icon mismatch (#29), Key Cloner 2D steering & accidental kick prevention (#23), Scissor Lift `Shift`/`Ctrl` controls (#27), Subway LMB intimidation (#24), and audited `F` vehicle entry/exit (#32F).
+- **Audio & VRAM-Pressure Fixes**:
+  - **Fixed Phone-Call DSP Buzz (#22)**: Corrected partitioned convolution overlap-add boundaries eliminating the `46.875 Hz` earpiece buzz (`|d2|>0.08` spikes `323 -> 0`);
+  - **Fixed Low-Density District / WDDM Budget VRAM-Pressure Stutter (#26)**: Added absolute headroom hysteresis and decoupled F9 capture from heavy CPU profiling.
+- **Incremental Upgrade**: Existing `0.0.18`–`0.0.19` installs automatically skip ~250 GB of bulk assets and all 789 movies (Steps 1–5), running only Step 6 (updated shaders + 16 clean-room HLSL overrides), Step 7 (relink + ~1 s in-place `data.rpf` icons v2 upgrade), and Step 8 (fresh PSO prewarm).
+- **Honest Known Issues**:
+  - 8 GB VRAM GPUs remain below the 12 GB minimum spec (1440p default max quality uses ~7.1–7.7 GiB local VRAM);
+  - Other NVIDIA GPU SKUs and some mid-story mission checkpoints remain to be re-tested on hardware;
+  - Frame Generation crash fixes remain under development on a separate branch and are NOT in `0.1.0` (default FG OFF is unaffected);
+  - 1% low ratio at native 1440p 1:1 continues to be optimized; vanilla `1.0.2.1` butterfly-door supercar teleport-fallback after repair (#33) was audited as unmodified vanilla engine behavior.
+
+### Previous Release Summary (`0.0.19`)
+
+- **PC-Native Settings UI Overhaul, Frameless Keybind HUD, Full Big Map Mouse & Menu Wheel/RMB**: Split out top-level Graphics tab and re-cooked settings RBF0 prefabs (centered `< option >` steppers, no console `1 / 4` counters); left-aligned action names + right-aligned vector PC keycap icons; PUBG-style frameless context Keybind HUD (`F1` toggle); full Big Map mouse cursor, click waypoint, 1:1 drag pan, cursor-anchored wheel zoom, and RMB back; pause/settings mouse wheel scroll and RMB back.
+
+### Previous Release Summary (`0.0.18d`)
+
+### doomsday 0.0.18d Runtime FSR / Frame Generation Auto-Detection Update (Based on 0.0.18c, Zero Re-Cook / Zero Prewarm)
+
+- **Replaced hardcoded "AMD FSR 3.1+" / "FSR3" / "FG x2" labels with genuine runtime version detection**:
+  - **Context**: The bundled official signed AMD FidelityFX SDK 2.0 DLLs (`upscaler 4.1.2.4555` + `framegeneration 4.0.2.4555`) already select **FSR 4 (`4.1.2`)** and **ML Frame Generation (`4.0.2`)** on RDNA4 GPUs (e.g., RX 9070), but the settings UI, OSD, and logs previously showed hardcoded `AMD FSR 3.1+` / `FSR3` / `FG x2` strings.
+  - **Change**: Added official `ffxQuery(FFX_API_QUERY_DESC_TYPE_GETVERSIONS)` probing against the live PC `ID3D12Device*` in `fsr.rs` and `framegen.rs` and extended the cross-DLL status C-ABI (`PC_SETTINGS_CABI_VER=3`) to expose the real active provider version to the Graphics Settings UI, OSD, and logs:
+    - **AMD RX 9000 (RDNA4)**: displays **`AMD FSR 4 (4.1.2)`** / **`AMD FSR 4 帧生成 (4.0.2)`** in settings and **`FSR4`** / **`[FG4 x2]`** on the OSD;
+    - **AMD RX 6000/7000 & NVIDIA RTX**: honestly displays **`AMD FSR 3.1 (3.1.6)`** / **`AMD FSR 3 帧生成 (3.1.6)`** in settings and **`FSR3`** / **`[FG3 x2]`** on the OSD;
+    - Preserves 100% `settings.json` Schema v2 backward compatibility and zero FFX DLL loads on default TAA2 1:1 + FG OFF runs.
+- **Zero-Recook Upgrade**: Users already on `0.0.18`–`0.0.18c` automatically skip all Steps 1–8 and launch immediately after updating.
+
+### Previous Release Summary (`0.0.18c`)
+
+- **Fixed P0 GPU hang `0xDEADD312` (`0x887A0006 DXGI_ERROR_DEVICE_HUNG`) when disabling AMD FSR 3 Frame Generation or toggling upscalers live**:
+  - **Root cause**: `framegen::set_live_mode(Off)` synchronously called `ffxDestroyContext` on the UI thread while Direct command lists were still executing on the GPU, freeing in-use FFX heaps; `dims_changed`, swapchain resize, and `gta6_native_fsr_destroy` also lacked an explicit Direct queue drain.
+  - **Fix**: Deferred FFX FG context teardown to `present_resource` (`frame >= F0 + 2`) with a lock-free `Q_DIRECT_0` fence drain, and drained `Q_DIRECT_0` prior to `dims_changed`, swapchain buffer resize, and `gta6_native_fsr_destroy`.
+- **Fixed P0 `0xC0000005` NULL render-target crash (`doomsday.exe+0x7b5799`, `READ 0x8`) when switching graphics presets or toggling FSR/FG in 3D**:
+  - **Root cause**: `pc_settings.rs` called `ApplyPendingSettings (0x022429d0)` directly on the Present thread, racing with render worker threads and bypassing all 48 `ExecuteDeviceReset (0x02473560)` subsystem rebuild callbacks (including `cb#11 0x03292f80 -> 0x00cc38a0` which creates/destroys the CSM alpha/ptfx shadow RT `[0x084dcc18]`); `NeedsReset (0x022448c0)` also omitted fields `0x59c / 0x5a0 / 0x5a9`.
+  - **Fix**: Routed live Frame Reset through native `RequestDeviceReset (0x02473670)` so RAGE pauses worker threads at the frame barrier, waits GPU idle, and runs all 48 reset callbacks atomically in order; added explicit detection for the 3 CSM RT fields (verified on RX 9070 across 4 consecutive live 3D cycles with `ExitCode=0`).
+- **Improved Controls "Input Device" selector**: Replaced the two separate radio rows with a single mutually-exclusive `<KBM>/<Gamepad>` native stepper.
+- **Zero-Recook Upgrade**: Users already on `0.0.18` / `0.0.18a` / `0.0.18b` automatically skip all Steps 1–8 and launch immediately after updating.
+
+### Previous Release Summary (`0.0.18b`)
+
+- **Fixed P0 Display/Graphics Settings subpage & Apply collision (making AMD FSR 3.1+ upscaling & AMD FSR 3 Frame Generation unreachable)**:
+  - **Root cause**: Merging the Mod Management UI in `0.0.18` left both `RADIO_GRP_MOD_QUICK/ITEM` (`pc_settings_ui.rs`) and `RADIO_GRP_GFX_SUBPAGE/ACTION` (`pc_gfx_settings_ui.rs`) using IDs `10` and `11`, causing clicks on "Graphics Settings" or "Apply & Save Changes" to be hijacked by Mod quick-refresh / selection handlers.
+  - **Fix**: Reassigned `RADIO_GRP_GFX_SUBPAGE/ACTION` to disjoint IDs `20` and `21`, promoted them to explicit top-level `match` arms (compile-time collision check), fixed GFX owned-item teardown ordering when switching to Mods/Controls, tightened KBM's `CText` namespace ceiling to `0x7F09_FFFF`, and added `test_settings_ui_namespaces_and_radio_groups_strictly_disjoint`.
+- **Zero-Recook Upgrade**: Users already on `0.0.18` / `0.0.18a` automatically skip all Steps 1–8 and launch immediately after updating.
+
+### Previous Release Summary (`0.0.18a`)
+
+- **Fixed deterministic `0xDEAD0001` startup crash (~5–6 s) on 16 GB RAM PCs (P0)**:
+  - **Root cause**: Both `safety.rs` and `pc_platform.rs` tripped `TerminateProcess(0xDEAD0001)` immediately (`streak = 0`) whenever `GlobalMemoryStatusEx().ullAvailPageFile < 2 GiB`, ignoring >5 GiB free physical RAM and killing the game before Windows Memory Manager could auto-expand a system-managed `pagefile.sys`.
+  - **Fix**: Replaced the immediate 2 GiB cut with a two-tier sustained commit-exhaustion breaker (`< 512 MiB` sustained for `4.0 s`, or `< 256 MiB` sustained for `1.5 s`, preserving a `+1.5 s` head start for `doomsday_native.dll` on both commit and physical RAM floors). Added `AvailPageFile` commit-headroom awareness to `mem_pressure.rs` (`< 2.0 / 1.5 / 1.0 GiB` trims idle/warm caches proactively) and `PSO_HOT_PREWARM` (lossless pre-anchor pause while commit is tight, auto-resuming once Windows expands the pagefile).
+  - **Actionable Launcher Guidance**: If a host genuinely exhausts RAM or a tiny fixed pagefile (`0xDEAD0001`), the launcher now displays clear guidance to enable Windows automatic paging file management.
+- **Zero-Recook Upgrade**: Users already on `0.0.18` automatically skip all Steps 1–8 and can click Play immediately after updating.
+
+### Previous Release Summary (`0.0.18`)
 
 - **In-Game Native Display & Per-Item Graphics Settings UI, AMD FSR 3.1+ Upscaling, and AMD FSR 3 Frame Generation**:
   - Added native Display & per-item Graphics Settings tabs inside Pause → Settings (66 active settings + 14 expert streaming settings, 15 s resolution rollback, live DXGI VRAM bar, and compact/detailed `F10` OSD);
@@ -242,7 +332,7 @@ See the root [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NO
 #### Build All Core DLLs & Offline Tools
 
 ```powershell
-# Build all 9 workspace crates in release mode (add --offline when crates are cached)
+# Build all 11 workspace crates in release mode (add --offline when crates are cached)
 cargo build --release --locked --workspace
 ```
 
@@ -250,20 +340,21 @@ Output artifacts in `target/release/`:
 - `doomsday_native.dll` — native D3D12 graphics/memory/sync/DXR backend
 - `doomsday_platform.dll` — native Windows platform services (Raw Input KBM, audio/XMA2/Opus, DirectStorage, saves, video)
 - `pe_relinker.exe` — build-time PE relinker & engine patcher
-- `rpf9_cooker.exe`, `bink_cooker.exe`, `xm_c.dll`, `shader_compiler.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `gpu_healthcheck.exe`, `r209_audit.exe` — offline cooking & verification tools
+- `rpf9_cooker.exe`, `bink_cooker.exe`, `xm_c.dll`, `shader_compiler.exe`, `shader_src_compiler.exe`, `shader_verify.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `gpu_healthcheck.exe`, `r209_audit.exe` — offline cooking, clean-room HLSL compiler & verification tools
 
-> Note: Offline shader signing uses `dxil.dll` from the Windows SDK; running on Windows 10 or packaging requires the unmodified Microsoft `Microsoft.Direct3D.D3D12` (Agility SDK `1.621.0`) `D3D12Core.dll` placed under `d3d12/` (neither Microsoft binary is committed to this source repo; see [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)).
+> Note: Offline shader signing and clean-room HLSL compilation use `dxil.dll` and `dxcompiler.dll` from the Windows SDK; running on Windows 10 or packaging requires the unmodified Microsoft `Microsoft.Direct3D.D3D12` (Agility SDK `1.621.0`) `D3D12Core.dll` placed under `d3d12/` (none of these Microsoft binaries are committed to this source repo; see [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)).
 
 #### Run Core Unit Tests & Architecture Guard
 
 ```powershell
-# Core unit tests (328 total across runtime + offline tools)
+# Core unit tests (396 total across runtime + offline tools)
 cargo test --release --locked -p gta6_native --lib
 cargo test --release --locked -p gta6_platform --lib
 cargo test --release --locked -p pe_relinker
 cargo test --release --locked -p rpf9_cooker
 cargo test --release --locked -p bink_cooker
-cargo test --release --locked -p pso_prewarm
+cargo test --release --locked -p shader_src_compiler
+cargo test --release --locked -p shader_verify
 
 # Architecture guard: verify runtime/ line count, bridge markers & 4B/5B inventory (expects EXIT 0)
 python tools/arch_guard/bridge_guard.py --report --check-inventory
@@ -279,7 +370,7 @@ $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=home$([char]31)--remap
 cargo build --release --locked --workspace
 ```
 
-With the same Rust MSVC toolchain, all 9 built artifacts (`doomsday_native.dll`, `doomsday_platform.dll`, `pe_relinker.exe`, `rpf9_cooker.exe`, `bink_cooker.exe`, `shader_compiler.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `xm_c.dll`) match the shipped `doomsday-0.0.18.zip` **9/9 bit-for-bit by SHA-256** (see [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6).
+With the same Rust MSVC toolchain, all 10 built release artifacts (`doomsday_native.dll`, `doomsday_platform.dll`, `pe_relinker.exe`, `rpf9_cooker.exe`, `bink_cooker.exe`, `shader_compiler.exe`, `shader_src_compiler.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `xm_c.dll`) match the shipped `doomsday-0.1.0.zip` **bit-for-bit by SHA-256** (see [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6).
 
 ---
 
@@ -385,7 +476,9 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.16` (`seq=881`, [`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
 | `doomsday-0.0.17` (`seq=904`, [`v0.0.17`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
 | `doomsday-0.0.17a` (`seq=910`, [`v0.0.17a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17a)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full core source now open-source under GPL-3.0. |
-| **`doomsday-0.0.18`** (`seq=949`, [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full 0.0.18 core source synced on `main`/`source` & `v0.0.18` (GPL-3.0). |
+| `doomsday-0.0.18` (`seq=949`, [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full 0.0.18 core source synced on `main`/`source` & `v0.0.18` (GPL-3.0). |
+| `doomsday-0.0.18a`–`0.0.19` (`seq=953`–`967`) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`, reusing `shader-compiler-c3f61d5`. |
+| **`doomsday-0.1.0`** (`seq=1055`, [`v0.1.0`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.0)) | `FB5FEC8BA516A7782FF6021E3F5A1AD321B458C21066439CB1F42522A1012754` | [`shader-compiler-3d13fd6`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-3d13fd6) | Added `sr_fullres.rs` (`gi=3` full-resolution RT specular reflections with deterministic `BTreeSet`), NVIDIA Generic Perf R1 offline `lane_pairs`/DXIL passes, and `split_lds` hardening; full 0.1.0 core source & first 16 clean-room HLSL shaders synced on `main`/`source` & `v0.1.0` (GPL-3.0). |
 
 ---
 
@@ -393,15 +486,16 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 
 ```text
 .
-├── Cargo.toml                        # Complete 9-crate Rust workspace (runtime + all offline tools)
+├── Cargo.toml                        # Complete 11-crate Rust workspace (runtime + all offline tools)
 ├── Cargo.lock                        # Locked Rust dependencies for offline/reproducible builds
-├── VERSION                           # Current semantic version (0.0.18)
+├── VERSION                           # Current semantic version (0.1.0)
 ├── COPYING                           # Full GNU GPL v3.0 license text
 ├── LICENSE                           # License overview & component boundaries (GPL-3.0 core / MIT launcher)
 ├── THIRD_PARTY_NOTICES.txt           # Third-party permissive & Microsoft/AMD redistributable notices
 ├── AGENTS.md                         # Zero-bridge native architecture rules & verification standards
 ├── README.md / README.en.md          # Bilingual documentation, build instructions & release history
 ├── mods_sdk/ / examples/             # GNU GPL v3.0: native Mod pure-C ABI header & sample mods
+├── shaders_src/                      # GNU GPL v3.0: clean-room HLSL source shaders (first 16 + manifest)
 ├── runtime/                          # GNU GPL v3.0: core native runtime libraries
 │   ├── minidump.rs                   # BlackBox crash minidump helper
 │   ├── native/                       # doomsday_native.dll (D3D12 native graphics/memory/sync/DXR/OSD)
@@ -411,13 +505,15 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 │   ├── rpf9_cooker/                  # GNU GPL v3.0: offline asset/texture/signature cooker
 │   ├── bink_cooker/                  # GNU GPL v3.0: D3D12 hardware offline video encoder
 │   ├── shader_compiler/              # GNU GPL v3.0: GFX10.3 → SM 6.6 DXIL offline compiler
+│   ├── shader_src_compiler/          # GNU GPL v3.0: clean-room HLSL → G6DX offline compiler (DXC)
+│   ├── shader_verify/                # GNU GPL v3.0: offline shader snapshot replay & numerical verifier
 │   ├── pso_prewarm/                  # GNU GPL v3.0: PSO manifest & prewarm utility
 │   ├── arch_guard/                   # GNU GPL v3.0: zero-bridge architecture guard (bridge_guard.py)
 │   ├── gpu_healthcheck/              # GNU GPL v3.0: D3D12 GPU healthcheck utility
 │   ├── r209_audit/                   # GNU GPL v3.0: offline texture layout auditor
 │   ├── installer/                    # MIT License: single-EXE WPF launcher UI shell & regression tests
 │   └── bench/ / creator/ / frame_census/ / routes/ / user_mark/
-├── docs/                             # GNU GPL v3.0: ABI boundary, bridge inventory, audit & design docs
+├── docs/                             # GNU GPL v3.0: ABI boundary, bridge inventory, audit, showcase & design docs
 ├── scripts/                          # GNU GPL v3.0: playtest, build, packaging & portable scripts
 └── config/                           # Default runtime settings template
 ```

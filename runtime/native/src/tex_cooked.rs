@@ -530,10 +530,12 @@ fn tex_size_class(need_blocks: u32) -> u8 {
 }
 
 #[inline]
-fn idle_heap_floor_eval(level: crate::mem_pressure::PressureLevel, local_vram_tight: bool) -> u64 {
+fn idle_heap_floor_eval(level: crate::mem_pressure::PressureLevel, _local_vram_tight: bool) -> u64 {
     match level {
         crate::mem_pressure::PressureLevel::Normal => 2,
-        crate::mem_pressure::PressureLevel::Moderate if !local_vram_tight => 1,
+        // Retain 1 idle heap on `Moderate` (even when local VRAM is tight) to prevent the
+        // 30-frame CreateHeap/DestroyHeap sawtooth storm during streaming; `High`/`Critical` drop to 0.
+        crate::mem_pressure::PressureLevel::Moderate => 1,
         _ => 0,
     }
 }
@@ -3523,6 +3525,12 @@ fn emit_linear_upload_barrier(
                         pTextureBarriers: &tb,
                     },
                 };
+                if crate::diag_shader_capture::enabled() {
+                    crate::diag_shader_capture::note_tex_barrier(
+                        res.as_raw() as usize,
+                        windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT(after_lay),
+                    );
+                }
                 unsafe {
                     cl7.Barrier(std::slice::from_ref(&grp));
                     std::mem::ManuallyDrop::drop(&mut tb.pResource);
@@ -4945,9 +4953,10 @@ pub fn trim_idle_heaps_for_pressure(level: crate::mem_pressure::PressureLevel) {
     let placed_spare_cap = spare_heap_target_eval(level, gpu_vram_ge_12g(), vram_tight, false);
     let tile_spare_cap = spare_heap_target_eval(level, gpu_vram_ge_12g(), vram_tight, true);
     let mut dead_heaps: Vec<ID3D12Heap> = Vec::new();
-    if level >= crate::mem_pressure::PressureLevel::High
-        || (level == crate::mem_pressure::PressureLevel::Moderate && vram_tight)
-    {
+    // Only drain `PLACED_RES_POOL` & `SPARE_SMALL_HEAP` on `High`/`Critical` so genuine `Moderate`
+    // pressure trims spare/excess idle heaps smoothly without forcing synchronous CreatePlacedResource
+    // / CreateHeap storms on the next frame.
+    if level >= crate::mem_pressure::PressureLevel::High {
         let drained_res = drain_placed_res_pool();
         if !drained_res.is_empty() {
             send_placed_reclaim_msg(PlacedReclaimMsg::DestroyPlaced(drained_res));
@@ -9672,11 +9681,12 @@ mod freeze_safety_tests {
         assert_eq!(spare_heap_target_eval(PressureLevel::Moderate, true, false, false), 1);
         assert_eq!(spare_heap_target_eval(PressureLevel::Moderate, true, false, true), 1);
         assert_eq!(idle_heap_floor_eval(PressureLevel::Moderate, false), 1);
-        // VRAM-tight Moderate or High/Critical or <12 GiB VRAM drops to 0 spares / 0 idle.
+        // VRAM-tight Moderate drops spare preallocs to 0 while keeping 1 idle heap to avoid
+        // CreateHeap/DestroyHeap sawtooth; High/Critical or <12 GiB VRAM drops to 0 spares / 0 idle.
         assert_eq!(spare_heap_target_eval(PressureLevel::Moderate, true, true, true), 0);
         assert_eq!(spare_heap_target_eval(PressureLevel::High, true, false, true), 0);
         assert_eq!(spare_heap_target_eval(PressureLevel::Normal, false, false, true), 0);
-        assert_eq!(idle_heap_floor_eval(PressureLevel::Moderate, true), 0);
+        assert_eq!(idle_heap_floor_eval(PressureLevel::Moderate, true), 1);
         assert_eq!(idle_heap_floor_eval(PressureLevel::High, false), 0);
 
         // MappedUploadPool cap scales cleanly with VRAM tightness and pressure.

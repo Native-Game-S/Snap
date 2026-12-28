@@ -69,14 +69,60 @@ struct ThreadEntry32 {
 }
 
 /// Soft OOM circuit-breaker floors ([NO_CAP_COUNT]):
-/// trip on commit exhaustion (`AvailPageFile < 2 GiB`), sustained severe physical starvation
-/// (pagefile-aware: `< 128 MiB` when `AvailPageFile >= 4 GiB`, else `< 256 MiB`, yielding a
-/// +1.5s head start to `doomsday_native.dll`'s `host_ram_breaker` so GPU submissions freeze and
-/// OOM ballast is released before `MiniDumpWriteDump`), or an explicit `GTA6_MIN_FREE_RAM_MB` floor.
-const MIN_AVAIL_PAGEFILE_BYTES: u64 = 2u64 * 1024 * 1024 * 1024;
+/// trip on sustained commit/pagefile exhaustion (`< 256 MiB` for 1.5s or `< 512 MiB` for 4.0s —
+/// giving Windows time to auto-expand a system-managed pagefile on 16 GiB PCs), sustained severe
+/// physical starvation (pagefile-aware: `< 128 MiB` when `AvailPageFile >= 4 GiB`, else `< 256 MiB`),
+/// or an explicit `GTA6_MIN_FREE_RAM_MB` floor. Always yields a +1.5s head start to
+/// `doomsday_native.dll`'s `host_ram_breaker` so GPU submissions freeze and OOM ballast is released
+/// before `MiniDumpWriteDump`.
+const MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES: u64 = 512u64 * 1024 * 1024;
+const MIN_AVAIL_PAGEFILE_CRITICAL_BYTES: u64 = 256u64 * 1024 * 1024;
 const COMFORTABLE_PAGEFILE_BYTES: u64 = 4u64 * 1024 * 1024 * 1024;
 const LOW_PHYS_EMERGENCY_BYTES: u64 = 256u64 * 1024 * 1024;
 const LOW_PHYS_DEEP_EMERGENCY_BYTES: u64 = 128u64 * 1024 * 1024;
+
+/// Pure backup OOM evaluator (250 ms tick cadence). Gives `doomsday_native.dll`'s
+/// `host_ram_breaker` a +1.5 s (+6 tick) head start on BOTH commit and physical floors.
+fn eval_platform_ram_breaker(
+    avail_phys: u64,
+    avail_pagefile: u64,
+    total_pagefile: u64,
+    native_handles_ram: bool,
+    low_phys_streak: &mut u32,
+    low_pf_streak: &mut u32,
+    crit_pf_streak: &mut u32,
+) -> bool {
+    let (phys_floor, need_phys) = if avail_pagefile >= COMFORTABLE_PAGEFILE_BYTES {
+        (LOW_PHYS_DEEP_EMERGENCY_BYTES, if native_handles_ram { 22u32 } else { 16u32 })
+    } else {
+        (LOW_PHYS_EMERGENCY_BYTES, if native_handles_ram { 14u32 } else { 8u32 })
+    };
+    if avail_phys < phys_floor {
+        *low_phys_streak = low_phys_streak.saturating_add(1);
+    } else {
+        *low_phys_streak = 0;
+    }
+
+    let (need_pf_low, need_pf_crit) = if native_handles_ram {
+        (22u32, 12u32)
+    } else {
+        (16u32, 6u32)
+    };
+    if total_pagefile > 0 && avail_pagefile < MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES {
+        *low_pf_streak = low_pf_streak.saturating_add(1);
+    } else {
+        *low_pf_streak = 0;
+    }
+    if total_pagefile > 0 && avail_pagefile < MIN_AVAIL_PAGEFILE_CRITICAL_BYTES {
+        *crit_pf_streak = crit_pf_streak.saturating_add(1);
+    } else {
+        *crit_pf_streak = 0;
+    }
+
+    *low_phys_streak >= need_phys
+        || *low_pf_streak >= need_pf_low
+        || *crit_pf_streak >= need_pf_crit
+}
 
 fn explicit_min_free_ram_bytes() -> Option<u64> {
     std::env::var("GTA6_MIN_FREE_RAM_MB")
@@ -425,6 +471,8 @@ fn spawn_circuit_breaker() {
         .spawn(move || {
             let t0 = Instant::now();
             let mut low_phys_streak: u32 = 0;
+            let mut low_pf_streak: u32 = 0;
+            let mut crit_pf_streak: u32 = 0;
             loop {
                 std::thread::sleep(Duration::from_millis(250));
                 let elapsed = t0.elapsed().as_secs();
@@ -443,26 +491,22 @@ fn spawn_circuit_breaker() {
                 if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
                     let explicit_trip = explicit_min_free_ram_bytes()
                         .is_some_and(|floor| ms.ullAvailPhys < floor);
-                    let low_pf = ms.ullAvailPageFile < MIN_AVAIL_PAGEFILE_BYTES;
                     let native_handles_ram = native_api().bb_cap.is_some();
-                    // Give native `host_ram_breaker` a +1.5s head start (6 ticks @ 250ms) so native
-                    // always freezes GPU submissions and releases the 128 MiB OOM ballast cleanly;
-                    // platform stays armed as a backup if native is absent or wedged.
-                    let (phys_floor, need_streak) = if ms.ullAvailPageFile >= COMFORTABLE_PAGEFILE_BYTES {
-                        (LOW_PHYS_DEEP_EMERGENCY_BYTES, if native_handles_ram { 22u32 } else { 16u32 })
-                    } else {
-                        (LOW_PHYS_EMERGENCY_BYTES, if native_handles_ram { 14u32 } else { 8u32 })
-                    };
-                    if ms.ullAvailPhys < phys_floor {
-                        low_phys_streak += 1;
-                    } else {
-                        low_phys_streak = 0;
-                    }
-                    if explicit_trip || low_pf || low_phys_streak >= need_streak {
+                    let ram_trip = eval_platform_ram_breaker(
+                        ms.ullAvailPhys,
+                        ms.ullAvailPageFile,
+                        ms.ullTotalPageFile,
+                        native_handles_ram,
+                        &mut low_phys_streak,
+                        &mut low_pf_streak,
+                        &mut crit_pf_streak,
+                    );
+                    if explicit_trip || ram_trip {
                         pc_log!(
-                            "CIRCUIT BREAKER TRIPPED [NO_CAP_COUNT]: AvailPhys={:.2} GiB AvailPageFile={:.2} GiB streak={low_phys_streak} — killing process to protect Windows!",
+                            "CIRCUIT BREAKER TRIPPED [NO_CAP_COUNT]: AvailPhys={:.2} GiB AvailPageFile={:.2}/{:.2} GiB phys_streak={low_phys_streak} pf_streak=({low_pf_streak}/{crit_pf_streak}) — killing process to protect Windows!",
                             ms.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0),
-                            ms.ullAvailPageFile as f64 / (1024.0 * 1024.0 * 1024.0)
+                            ms.ullAvailPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
+                            ms.ullTotalPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
                         );
                         if !native_blackbox_capture(3, 0xDEAD_0001, std::ptr::null_mut()) {
                             unsafe { minidump::capture(std::ptr::null_mut(), crash_log_both) };
@@ -1420,5 +1464,66 @@ mod emb_sh_tests {
         // Truncated / length mismatch must fail cleanly (None)
         assert!(lz77_decompress_exact(&packed, 9).is_none());
         assert!(lz77_decompress_exact(&[0x80, 0, 0], 3).is_none());
+    }
+
+    #[test]
+    fn test_platform_ram_breaker_pagefile_headstart_and_no_false_trip() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let (mut ps, mut pfl, mut pfc) = (0u32, 0u32, 0u32);
+        // 16 GB PC with 5.22 GiB free RAM & 1.40 GiB AvailPageFile before Windows auto-grow: never trips.
+        for _ in 0..40 {
+            assert!(!eval_platform_ram_breaker(
+                5345 * MIB,
+                1433 * MIB,
+                24 * GIB,
+                true,
+                &mut ps,
+                &mut pfl,
+                &mut pfc,
+            ));
+        }
+        assert_eq!((ps, pfl, pfc), (0, 0, 0));
+        // Critical commit (< 256 MiB): with native present, waits 12 ticks (3.0s = +1.5s head start).
+        for tick in 1..=12 {
+            let tripped = eval_platform_ram_breaker(
+                5 * GIB,
+                200 * MIB,
+                24 * GIB,
+                true,
+                &mut ps,
+                &mut pfl,
+                &mut pfc,
+            );
+            assert_eq!(tripped, tick == 12);
+        }
+        // Without native, trips at 6 ticks (1.5s).
+        (ps, pfl, pfc) = (0, 0, 0);
+        for tick in 1..=6 {
+            let tripped = eval_platform_ram_breaker(
+                5 * GIB,
+                200 * MIB,
+                24 * GIB,
+                false,
+                &mut ps,
+                &mut pfl,
+                &mut pfc,
+            );
+            assert_eq!(tripped, tick == 6);
+        }
+        // Sustained emergency (< 512 MiB): with native present, trips at 22 ticks (5.5s).
+        (ps, pfl, pfc) = (0, 0, 0);
+        for tick in 1..=22 {
+            let tripped = eval_platform_ram_breaker(
+                5 * GIB,
+                400 * MIB,
+                24 * GIB,
+                true,
+                &mut ps,
+                &mut pfl,
+                &mut pfc,
+            );
+            assert_eq!(tripped, tick == 22);
+        }
     }
 }

@@ -31,6 +31,13 @@ PART B — MICROSOFT REDISTRIBUTABLE COMPONENTS (`tools/dxil.dll`, `d3d12/D3D12C
    unmodified pursuant to the Microsoft Windows SDK Distributable Code license
    terms.
 
+   `tools/dxcompiler.dll`
+   Unmodified redistributable component of the Microsoft Windows SDK
+   (`Redist\D3D\x64\dxcompiler.dll`, Copyright (c) Microsoft Corporation), used
+   strictly for offline HLSL-to-DXIL compilation of our clean-room source shaders
+   (`shaders_src/`), redistributed unmodified pursuant to the Microsoft Windows
+   SDK Distributable Code license terms.
+
 2. `d3d12/D3D12Core.dll`
    Unmodified x64 redistributable runtime component of the Microsoft Direct3D 12
    Agility SDK (`Microsoft.Direct3D.D3D12` 1.621.0, official NuGet source

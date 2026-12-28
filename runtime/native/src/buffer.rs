@@ -117,6 +117,333 @@ static STAGED_UAV_DMA_BYTES: AtomicU64 = AtomicU64::new(0);
 static STAGED_UAV_DMA_WIN_OPS: AtomicU64 = AtomicU64::new(0);
 static STAGED_UAV_DMA_WIN_BYTES: AtomicU64 = AtomicU64::new(0);
 static STAGED_UAV_MAP_WAITS: AtomicU64 = AtomicU64::new(0);
+static STAGED_CLASS_A_DMA_OPS: AtomicU64 = AtomicU64::new(0);
+static STAGED_CLASS_A_DMA_BYTES: AtomicU64 = AtomicU64::new(0);
+static STAGED_CLASS_A_DMA_WIN_OPS: AtomicU64 = AtomicU64::new(0);
+static STAGED_CLASS_A_DMA_WIN_BYTES: AtomicU64 = AtomicU64::new(0);
+static STAGED_CLASS_A_MAP_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum logical allocation size (16 KiB) for migrating non-UAV Class-A (`cpu_access == 1`,
+/// `!is_cbv`) buffers into independent native `DEFAULT` VRAM resources (`PlacedDefaultBufPool`)
+/// with lazy persistent-mapped `UPLOAD` staging on non-ReBAR (`!gpu_upload_heap_supported`) GPUs.
+const STAGED_CLASS_A_MIN_BYTES: u64 = 16 * 1024;
+
+#[inline]
+fn should_stage_class_a(is_cbv: bool, cpu_access: u8, alloc_size: u64, staged_vram: bool) -> bool {
+    staged_vram && !is_cbv && cpu_access == 1 && alloc_size >= STAGED_CLASS_A_MIN_BYTES
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct UpClassAKey {
+    size: u64,
+    elem_stride: u16,
+    usage_flags: u16,
+    mem_flags: u16,
+    /// 0 = UploadDedicated, 1 = UploadSlab, 2 = StagedDefault VRAM
+    alloc_kind: u8,
+    has_init_data: bool,
+    caller_rva: u64,
+    caller_chain: String,
+}
+
+struct UpClassAProfEntry {
+    key: UpClassAKey,
+    alloc_size: u64,
+    map_total: u64,
+    map_in_win: u64,
+    unmap_total: u64,
+    unmap_in_win: u64,
+    unmap_with_range: u64,
+    max_extra_off: u64,
+    max_written_end: u64,
+}
+
+#[derive(Default)]
+struct UpClassAProfState {
+    total_created: u64,
+    live: FxHashMap<usize, UpClassAProfEntry>,
+    /// Folded stats of destroyed entries:
+    /// `(destroyed_cnt, map_total, map_in_win, unmap_total, unmap_in_win, unmap_with_range, max_extra_off, max_written_end)`.
+    destroyed_grouped: FxHashMap<UpClassAKey, (u64, u64, u64, u64, u64, u64, u64, u64)>,
+}
+
+static UP_CLASS_A_PROF: OnceLock<Mutex<UpClassAProfState>> = OnceLock::new();
+
+fn prof_class_a_record_create(
+    buf_obj: usize,
+    size: u64,
+    alloc_size: u64,
+    elem_stride: u16,
+    usage_flags: u16,
+    mem_flags: u16,
+    alloc_kind: u8,
+    has_init_data: bool,
+) {
+    if !crate::profile::enabled() {
+        return;
+    }
+    let (_, caller_rva, caller_chain) = crate::profile::unwind_current_ia_caller();
+    let entry = UpClassAProfEntry {
+        key: UpClassAKey {
+            size,
+            elem_stride,
+            usage_flags,
+            mem_flags,
+            alloc_kind,
+            has_init_data,
+            caller_rva,
+            caller_chain,
+        },
+        alloc_size,
+        map_total: 0,
+        map_in_win: 0,
+        unmap_total: 0,
+        unmap_in_win: 0,
+        unmap_with_range: 0,
+        max_extra_off: 0,
+        max_written_end: 0,
+    };
+    let mut st = UP_CLASS_A_PROF
+        .get_or_init(|| Mutex::new(UpClassAProfState::default()))
+        .lock();
+    st.total_created += 1;
+    if let Some(old) = st.live.insert(buf_obj, entry) {
+        let g = st
+            .destroyed_grouped
+            .entry(old.key)
+            .or_insert((0, 0, 0, 0, 0, 0, 0, 0));
+        g.0 += 1;
+        g.1 += old.map_total;
+        g.2 += old.map_in_win;
+        g.3 += old.unmap_total;
+        g.4 += old.unmap_in_win;
+        g.5 += old.unmap_with_range;
+        g.6 = g.6.max(old.max_extra_off);
+        g.7 = g.7.max(old.max_written_end);
+    }
+}
+
+fn prof_class_a_record_destroy(buf_obj: usize) {
+    if !crate::profile::enabled() {
+        return;
+    }
+    let Some(mtx) = UP_CLASS_A_PROF.get() else {
+        return;
+    };
+    let mut st = mtx.lock();
+    if let Some(old) = st.live.remove(&buf_obj) {
+        let g = st
+            .destroyed_grouped
+            .entry(old.key)
+            .or_insert((0, 0, 0, 0, 0, 0, 0, 0));
+        g.0 += 1;
+        g.1 += old.map_total;
+        g.2 += old.map_in_win;
+        g.3 += old.unmap_total;
+        g.4 += old.unmap_in_win;
+        g.5 += old.unmap_with_range;
+        g.6 = g.6.max(old.max_extra_off);
+        g.7 = g.7.max(old.max_written_end);
+    }
+}
+
+fn prof_class_a_record_map(buf_obj: usize, extra_off: u64) {
+    if !crate::profile::enabled() {
+        return;
+    }
+    let Some(mtx) = UP_CLASS_A_PROF.get() else {
+        return;
+    };
+    let mut st = mtx.lock();
+    if let Some(e) = st.live.get_mut(&buf_obj) {
+        e.map_total += 1;
+        if crate::profile::in_window() {
+            e.map_in_win += 1;
+        }
+        if extra_off > e.max_extra_off {
+            e.max_extra_off = extra_off;
+        }
+    }
+}
+
+fn prof_class_a_record_unmap(buf_obj: usize, wend: u64) {
+    if !crate::profile::enabled() {
+        return;
+    }
+    let Some(mtx) = UP_CLASS_A_PROF.get() else {
+        return;
+    };
+    let mut st = mtx.lock();
+    if let Some(e) = st.live.get_mut(&buf_obj) {
+        e.unmap_total += 1;
+        if crate::profile::in_window() {
+            e.unmap_in_win += 1;
+        }
+        if wend > 0 {
+            e.unmap_with_range += 1;
+            if wend > e.max_written_end {
+                e.max_written_end = wend;
+            }
+        }
+    }
+}
+
+fn append_prof_up_class_a_report(out: &mut String, nf: f64) {
+    use std::fmt::Write as _;
+    let Some(mtx) = UP_CLASS_A_PROF.get() else {
+        return;
+    };
+    let st = mtx.lock();
+    if st.total_created == 0 {
+        return;
+    }
+    let mut live_slab_cnt = 0usize;
+    let mut live_slab_bytes = 0u64;
+    let mut live_ded_cnt = 0usize;
+    let mut live_ded_bytes = 0u64;
+    let mut live_stg_cnt = 0usize;
+    let mut live_stg_bytes = 0u64;
+    let mut live_0map_cnt = 0usize;
+    let mut live_0map_bytes = 0u64;
+    let mut live_cbv_cpu0_cnt = 0usize;
+    let mut live_cbv_cpu0_bytes = 0u64;
+    let mut total_win_maps = 0u64;
+    let mut total_win_unmaps = 0u64;
+    // (tot_created, live_cnt, live_bytes, map_tot, map_win, unmap_tot, unmap_win, unmap_rng, max_off, max_end)
+    let mut grouped: FxHashMap<UpClassAKey, (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64)> =
+        FxHashMap::default();
+    for (k, d) in &st.destroyed_grouped {
+        total_win_maps += d.2;
+        total_win_unmaps += d.4;
+        grouped.insert(k.clone(), (d.0, 0, 0, d.1, d.2, d.3, d.4, d.5, d.6, d.7));
+    }
+    for e in st.live.values() {
+        match e.key.alloc_kind {
+            1 => {
+                live_slab_cnt += 1;
+                live_slab_bytes += e.alloc_size;
+            }
+            2 => {
+                live_stg_cnt += 1;
+                live_stg_bytes += e.alloc_size;
+            }
+            _ => {
+                live_ded_cnt += 1;
+                live_ded_bytes += e.alloc_size;
+            }
+        }
+        if e.map_total == 0 {
+            live_0map_cnt += 1;
+            live_0map_bytes += e.alloc_size;
+        }
+        let is_cbv = (e.key.usage_flags & 0x0004) != 0;
+        let cpu_access = ((e.key.mem_flags >> 3) & 3) as u8;
+        if is_cbv && cpu_access == 0 {
+            live_cbv_cpu0_cnt += 1;
+            live_cbv_cpu0_bytes += e.alloc_size;
+        }
+        total_win_maps += e.map_in_win;
+        total_win_unmaps += e.unmap_in_win;
+        let g = grouped
+            .entry(e.key.clone())
+            .or_insert((0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        g.0 += 1;
+        g.1 += 1;
+        g.2 += e.alloc_size;
+        g.3 += e.map_total;
+        g.4 += e.map_in_win;
+        g.5 += e.unmap_total;
+        g.6 += e.unmap_in_win;
+        g.7 += e.unmap_with_range;
+        g.8 = g.8.max(e.max_extra_off);
+        g.9 = g.9.max(e.max_written_end);
+    }
+    let staged_mode = device::try_gpu().is_some_and(use_staged_default_uav);
+    let _ = writeln!(
+        out,
+        "\n  [2F] Class-A Upload Buffer (`UploadSlab` + `DED_KIND_UP` + `StagedDefault`) Census (total_created={}, live={}, slab={} / {:.2}MiB, ded={} / {:.2}MiB, staged_vram={} / {:.2}MiB, live_0map={} / {:.2}MiB, cbv_cpu0={} / {:.2}MiB, win_map={:.2}/f, win_unmap={:.2}/f, ReBAR={}, staged_mode={staged_mode}, dma_win={:.2} ops/f {:.2} MiB/f, dma_tot={} ops / {:.1} MiB, map_waits={}):",
+        st.total_created,
+        st.live.len(),
+        live_slab_cnt,
+        live_slab_bytes as f64 / 1048576.0,
+        live_ded_cnt,
+        live_ded_bytes as f64 / 1048576.0,
+        live_stg_cnt,
+        live_stg_bytes as f64 / 1048576.0,
+        live_0map_cnt,
+        live_0map_bytes as f64 / 1048576.0,
+        live_cbv_cpu0_cnt,
+        live_cbv_cpu0_bytes as f64 / 1048576.0,
+        total_win_maps as f64 / nf.max(1.0),
+        total_win_unmaps as f64 / nf.max(1.0),
+        device::try_gpu().is_some_and(|g| g.caps.gpu_upload_heap_supported),
+        STAGED_CLASS_A_DMA_WIN_OPS.load(Ordering::Relaxed) as f64 / nf.max(1.0),
+        STAGED_CLASS_A_DMA_WIN_BYTES.load(Ordering::Relaxed) as f64 / (1048576.0 * nf.max(1.0)),
+        STAGED_CLASS_A_DMA_OPS.load(Ordering::Relaxed),
+        STAGED_CLASS_A_DMA_BYTES.load(Ordering::Relaxed) as f64 / 1048576.0,
+        STAGED_CLASS_A_MAP_WAITS.load(Ordering::Relaxed),
+    );
+    let mut by_bytes: Vec<_> = grouped.iter().collect();
+    by_bytes.sort_by(|a, b| {
+        b.1.2
+            .cmp(&a.1.2)
+            .then_with(|| b.1.4.cmp(&a.1.4))
+            .then_with(|| b.0.size.cmp(&a.0.size))
+    });
+    let _ = writeln!(out, "    -- Top 40 by live bytes --");
+    for (k, (tot, live, lbytes, mtot, mwin, utot, uwin, urange, moff, mend)) in
+        by_bytes.iter().take(40)
+    {
+        let kind_s = match k.alloc_kind {
+            1 => "slab",
+            2 => "stg ",
+            _ => "ded ",
+        };
+        let _ = writeln!(
+            out,
+            "    - {kind_s} sz={:9}B stride={:4} u={:#06x} m={:#06x} init={} | tot={tot:5} live={live:5} ({:6.2}MiB) | map={mtot:6}({:6.2}/f) unmap={utot:6}({:6.2}/f,rng={urange},moff={moff},mend={mend}) | caller=exe+{:#x} [{}]",
+            k.size,
+            k.elem_stride,
+            k.usage_flags,
+            k.mem_flags,
+            u8::from(k.has_init_data),
+            *lbytes as f64 / 1048576.0,
+            *mwin as f64 / nf.max(1.0),
+            *uwin as f64 / nf.max(1.0),
+            k.caller_rva,
+            k.caller_chain,
+        );
+    }
+    let mut by_maps: Vec<_> = grouped.iter().filter(|(_, v)| v.4 > 0).collect();
+    if !by_maps.is_empty() {
+        by_maps.sort_by(|a, b| b.1.4.cmp(&a.1.4).then_with(|| b.1.2.cmp(&a.1.2)));
+        let _ = writeln!(out, "    -- Top 20 by window map frequency --");
+        for (k, (tot, live, lbytes, mtot, mwin, utot, uwin, urange, moff, mend)) in
+            by_maps.iter().take(20)
+        {
+            let kind_s = match k.alloc_kind {
+                1 => "slab",
+                2 => "stg ",
+                _ => "ded ",
+            };
+            let _ = writeln!(
+                out,
+                "    - {kind_s} sz={:9}B stride={:4} u={:#06x} m={:#06x} init={} | tot={tot:5} live={live:5} ({:6.2}MiB) | map={mtot:6}({:6.2}/f) unmap={utot:6}({:6.2}/f,rng={urange},moff={moff},mend={mend}) | caller=exe+{:#x} [{}]",
+                k.size,
+                k.elem_stride,
+                k.usage_flags,
+                k.mem_flags,
+                u8::from(k.has_init_data),
+                *lbytes as f64 / 1048576.0,
+                *mwin as f64 / nf.max(1.0),
+                *uwin as f64 / nf.max(1.0),
+                k.caller_rva,
+                k.caller_chain,
+            );
+        }
+    }
+    let _ = writeln!(out);
+}
 
 /// Sentinel stored in `[map_ctx + 0x10]` for `BufClass::StagedDefaultUav` so `res_unmap`
 /// enqueues a batched `CopyBufferRegion` (`staging -> DEFAULT | UAV` VRAM) on `Q_COPY_0`
@@ -160,71 +487,79 @@ fn compute_staged_uav_copy_range(
 
 pub(crate) fn append_prof_up_uav_report(out: &mut String, nf: f64) {
     use std::fmt::Write as _;
-    let Some(mtx) = UP_UAV_PROF.get() else {
-        return;
-    };
-    let map = mtx.lock();
-    if map.is_empty() {
-        return;
-    }
-    let mut live_cnt = 0usize;
-    let mut live_bytes = 0u64;
-    let mut grouped: FxHashMap<
-        (u64, u16, u16, u16, u64, String),
-        (usize, usize, u64, u64, u64, u64, u64, u64, u64, u64),
-    > = FxHashMap::default();
-    for e in map.values() {
-        if !e.destroyed {
-            live_cnt += 1;
-            live_bytes += e.alloc_size;
+    if let Some(mtx) = UP_UAV_PROF.get() {
+        let map = mtx.lock();
+        if !map.is_empty() {
+            let mut live_cnt = 0usize;
+            let mut live_bytes = 0u64;
+            let mut grouped: FxHashMap<
+                (u64, u16, u16, u16, u64, String),
+                (usize, usize, u64, u64, u64, u64, u64, u64, u64, u64),
+            > = FxHashMap::default();
+            for e in map.values() {
+                if !e.destroyed {
+                    live_cnt += 1;
+                    live_bytes += e.alloc_size;
+                }
+                let k = (
+                    e.size,
+                    e.elem_stride,
+                    e.usage_flags,
+                    e.mem_flags,
+                    e.caller_rva,
+                    e.caller_chain.clone(),
+                );
+                let g = grouped.entry(k).or_insert((0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+                g.0 += 1;
+                if !e.destroyed {
+                    g.1 += 1;
+                    g.2 += e.alloc_size;
+                }
+                g.3 += e.map_total;
+                g.4 += e.map_in_win;
+                g.5 += e.unmap_total;
+                g.6 += e.unmap_in_win;
+                g.7 += e.unmap_with_range;
+                g.8 = g.8.max(e.max_extra_off);
+                g.9 = g.9.max(e.max_written_end);
+            }
+            let mut rows: Vec<_> = grouped.into_iter().collect();
+            rows.sort_by(|a, b| {
+                b.1.2
+                    .cmp(&a.1.2)
+                    .then_with(|| b.1.4.cmp(&a.1.4))
+                    .then_with(|| b.0.0.cmp(&a.0.0))
+            });
+            let staged_mode = device::try_gpu().is_some_and(use_staged_default_uav);
+            let _ = writeln!(
+                out,
+                "\n  [2E] CPU-Write UAV Buffer (`DED_KIND_UP_UAV`) Census (total_created={}, live={live_cnt}, live_alloc={:.2} MiB, ReBAR={}, staged_vram={staged_mode}, dma_win={:.2} ops/f {:.2} MiB/f, dma_tot={} ops / {:.1} MiB, map_waits={}):",
+                map.len(),
+                live_bytes as f64 / 1048576.0,
+                device::try_gpu().is_some_and(|g| g.caps.gpu_upload_heap_supported),
+                STAGED_UAV_DMA_WIN_OPS.load(Ordering::Relaxed) as f64 / nf.max(1.0),
+                STAGED_UAV_DMA_WIN_BYTES.load(Ordering::Relaxed) as f64 / (1048576.0 * nf.max(1.0)),
+                STAGED_UAV_DMA_OPS.load(Ordering::Relaxed),
+                STAGED_UAV_DMA_BYTES.load(Ordering::Relaxed) as f64 / 1048576.0,
+                STAGED_UAV_MAP_WAITS.load(Ordering::Relaxed),
+            );
+            for (
+                (sz, stride, u, m, crva, chain),
+                (tot, live, lbytes, mtot, mwin, utot, uwin, urange, moff, mend),
+            ) in rows.iter().take(40)
+            {
+                let _ = writeln!(
+                    out,
+                    "    - sz={sz:9}B stride={stride:4} u={u:#06x} m={m:#06x} | tot={tot:3} live={live:3} ({:6.2}MiB) | map={mtot:5}({:5.2}/f) unmap={utot:5}({:5.2}/f,rng={urange},max_off={moff},max_end={mend}) | caller=exe+{crva:#x} [{chain}]",
+                    *lbytes as f64 / 1048576.0,
+                    *mwin as f64 / nf.max(1.0),
+                    *uwin as f64 / nf.max(1.0),
+                );
+            }
+            let _ = writeln!(out);
         }
-        let k = (
-            e.size,
-            e.elem_stride,
-            e.usage_flags,
-            e.mem_flags,
-            e.caller_rva,
-            e.caller_chain.clone(),
-        );
-        let g = grouped.entry(k).or_insert((0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
-        g.0 += 1;
-        if !e.destroyed {
-            g.1 += 1;
-            g.2 += e.alloc_size;
-        }
-        g.3 += e.map_total;
-        g.4 += e.map_in_win;
-        g.5 += e.unmap_total;
-        g.6 += e.unmap_in_win;
-        g.7 += e.unmap_with_range;
-        g.8 = g.8.max(e.max_extra_off);
-        g.9 = g.9.max(e.max_written_end);
     }
-    let mut rows: Vec<_> = grouped.into_iter().collect();
-    rows.sort_by(|a, b| b.1.2.cmp(&a.1.2).then_with(|| b.1.4.cmp(&a.1.4)).then_with(|| b.0.0.cmp(&a.0.0)));
-    let staged_mode = device::try_gpu().is_some_and(use_staged_default_uav);
-    let _ = writeln!(
-        out,
-        "\n  [2E] CPU-Write UAV Buffer (`DED_KIND_UP_UAV`) Census (total_created={}, live={live_cnt}, live_alloc={:.2} MiB, ReBAR={}, staged_vram={staged_mode}, dma_win={:.2} ops/f {:.2} MiB/f, dma_tot={} ops / {:.1} MiB, map_waits={}):",
-        map.len(),
-        live_bytes as f64 / 1048576.0,
-        device::try_gpu().is_some_and(|g| g.caps.gpu_upload_heap_supported),
-        STAGED_UAV_DMA_WIN_OPS.load(Ordering::Relaxed) as f64 / nf.max(1.0),
-        STAGED_UAV_DMA_WIN_BYTES.load(Ordering::Relaxed) as f64 / (1048576.0 * nf.max(1.0)),
-        STAGED_UAV_DMA_OPS.load(Ordering::Relaxed),
-        STAGED_UAV_DMA_BYTES.load(Ordering::Relaxed) as f64 / 1048576.0,
-        STAGED_UAV_MAP_WAITS.load(Ordering::Relaxed),
-    );
-    for ((sz, stride, u, m, crva, chain), (tot, live, lbytes, mtot, mwin, utot, uwin, urange, moff, mend)) in rows.iter().take(40) {
-        let _ = writeln!(
-            out,
-            "    - sz={sz:9}B stride={stride:4} u={u:#06x} m={m:#06x} | tot={tot:3} live={live:3} ({:6.2}MiB) | map={mtot:5}({:5.2}/f) unmap={utot:5}({:5.2}/f,rng={urange},max_off={moff},max_end={mend}) | caller=exe+{crva:#x} [{chain}]",
-            *lbytes as f64 / 1048576.0,
-            *mwin as f64 / nf.max(1.0),
-            *uwin as f64 / nf.max(1.0),
-        );
-    }
-    let _ = writeln!(out);
+    append_prof_up_class_a_report(out, nf);
 }
 const DED_KIND_UP: u8 = 5;
 
@@ -332,10 +667,12 @@ enum BufClass {
     ReadbackDedicated { kind: u8 },
     /// Class B / C-Default: dedicated DEFAULT (with optional ALLOW_UNORDERED_ACCESS).
     DefaultDedicated { is_uav: bool },
-    /// Non-ReBAR (`!gpu_upload_heap_supported`) CPU-written UAV: primary resource lives in native
-    /// `DEFAULT | ALLOW_UNORDERED_ACCESS` VRAM; companion persistent-mapped `UPLOAD` staging is
-    /// allocated lazily on first `res_map` and copied via batched `Q_COPY_0` DMA in `res_unmap`.
-    StagedDefaultUav,
+    /// Non-ReBAR (`!gpu_upload_heap_supported`) CPU-written buffer (`is_uav` or Class-A `>= 16 KiB`):
+    /// primary resource lives in native `DEFAULT` VRAM (`PlacedDefaultBufPool`); companion
+    /// persistent-mapped `UPLOAD` staging is allocated lazily on first `res_map` (or eagerly when
+    /// `init_data` is provided so partial future overwrites preserve initial bytes) and copied via
+    /// batched `Q_COPY_0` DMA in `res_unmap`.
+    StagedDefault { is_uav: bool },
     /// RenderGraph aliased placed DEFAULT buffer backed by a shared `ID3D12Heap`.
     PlacedRg,
     /// Global unified `BIG0` (`CUSTOM(WRITE_BACK, L0) | UAV`) owned by `big0::BIG0`.
@@ -2900,16 +3237,26 @@ fn enqueue_buffer_upload_dma_batched(
     src: &ID3D12Resource,
     src_off: u64,
     len: u64,
+    is_uav: bool,
 ) -> u64 {
     if len == 0 || safety::is_submission_frozen() {
         return 0;
     }
     crate::stutter::note_dma_bytes(len);
-    STAGED_UAV_DMA_OPS.fetch_add(1, Ordering::Relaxed);
-    STAGED_UAV_DMA_BYTES.fetch_add(len, Ordering::Relaxed);
-    if crate::profile::in_window() {
-        STAGED_UAV_DMA_WIN_OPS.fetch_add(1, Ordering::Relaxed);
-        STAGED_UAV_DMA_WIN_BYTES.fetch_add(len, Ordering::Relaxed);
+    if is_uav {
+        STAGED_UAV_DMA_OPS.fetch_add(1, Ordering::Relaxed);
+        STAGED_UAV_DMA_BYTES.fetch_add(len, Ordering::Relaxed);
+        if crate::profile::in_window() {
+            STAGED_UAV_DMA_WIN_OPS.fetch_add(1, Ordering::Relaxed);
+            STAGED_UAV_DMA_WIN_BYTES.fetch_add(len, Ordering::Relaxed);
+        }
+    } else {
+        STAGED_CLASS_A_DMA_OPS.fetch_add(1, Ordering::Relaxed);
+        STAGED_CLASS_A_DMA_BYTES.fetch_add(len, Ordering::Relaxed);
+        if crate::profile::in_window() {
+            STAGED_CLASS_A_DMA_WIN_OPS.fetch_add(1, Ordering::Relaxed);
+            STAGED_CLASS_A_DMA_WIN_BYTES.fetch_add(len, Ordering::Relaxed);
+        }
     }
     let Some(cell) = ensure_upload_dma(g) else {
         return 0;
@@ -2947,7 +3294,7 @@ fn enqueue_buffer_upload_dma_batched(
 
 /// Ensures `UploadDmaRing` fence has completed `fv` (flushing an open batch first if `fv` has not
 /// yet been submitted). Lock-free fast path when `upload_dma_completed_fv() >= fv`.
-fn wait_upload_dma_fv(g: &device::NativeGpu, fv: u64) {
+fn wait_upload_dma_fv(g: &device::NativeGpu, fv: u64, is_uav: bool) {
     if fv == 0 || safety::is_submission_frozen() {
         return;
     }
@@ -2955,7 +3302,11 @@ fn wait_upload_dma_fv(g: &device::NativeGpu, fv: u64) {
     if done == u64::MAX || done >= fv {
         return;
     }
-    STAGED_UAV_MAP_WAITS.fetch_add(1, Ordering::Relaxed);
+    if is_uav {
+        STAGED_UAV_MAP_WAITS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        STAGED_CLASS_A_MAP_WAITS.fetch_add(1, Ordering::Relaxed);
+    }
     if BUF_UPLOAD_HAS_OPEN.load(Ordering::Acquire)
         && BUF_UPLOAD_LAST_FV.load(Ordering::Acquire) < fv
     {
@@ -3519,7 +3870,7 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
                             },
                         );
                 }
-                (r, BufClass::StagedDefaultUav, gva, 0u64, ded_sz, 0u16)
+                (r, BufClass::StagedDefault { is_uav: true }, gva, 0u64, ded_sz, 0u16)
             } else {
                 let (r, gva, cpu) = if let Some(hit) = acquire_recycled_ded_buf(DED_KIND_UP_UAV, ded_sz) {
                     was_recycled_ded = true;
@@ -3611,37 +3962,95 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
         } else if external_ptr == 0
             && (cpu_access == 1 || (is_cbv && !has_copy_flag && cpu_access == 0))
         {
-            // Class A (CPU-written dynamic VB/IB/CBV): persistent-mapped GPU_UPLOAD (ReBAR VRAM;
-            // fallback UPLOAD). Streamed RPF buffers (`external_ptr != 0`, `cpu_access == 0`) are
-            // GPU-read-only static assets and go to `DefaultSlab` (`D3D12_HEAP_TYPE_DEFAULT`) below!
+            // Class A (CPU-written dynamic SRV/VB/IB/CBV): persistent-mapped GPU_UPLOAD (ReBAR VRAM)
+            // when ReBAR is supported; on non-ReBAR (`!gpu_upload_heap_supported`) GPUs, migrate
+            // `>= 16 KiB` non-CBV `cpu_access == 1` buffers into independent native `DEFAULT` VRAM
+            // (`PlacedDefaultBufPool`) with lazy `UPLOAD` staging + batched `Q_COPY_0` DMA on `Unmap`.
             CNT_CLASS_A.fetch_add(1, Ordering::Relaxed);
-            if !has_copy_flag && alloc_size <= UPLOAD_SLAB_MAX_ALLOC {
+            let has_init = init_data != 0 && init_size > 0;
+            if should_stage_class_a(is_cbv, cpu_access, alloc_size, use_staged_default_uav(g)) {
+                let ded_sz = page_ded_sz;
+                let Ok(r) = create_default_buffer_pooled(g, ded_sz, D3D12_RESOURCE_FLAG_NONE)
+                else {
+                    return 0;
+                };
+                let gva = unsafe { r.GetGPUVirtualAddress() };
+                prof_class_a_record_create(
+                    buf as usize,
+                    raw_size,
+                    ded_sz,
+                    elem_stride,
+                    usage_flags,
+                    mem_flags,
+                    2,
+                    has_init,
+                );
+                (r, BufClass::StagedDefault { is_uav: false }, gva, 0u64, ded_sz, 0u16)
+            } else if !has_copy_flag && alloc_size <= UPLOAD_SLAB_MAX_ALLOC {
                 let slab_sz = align_up(alloc_size, 256);
                 match alloc_from_upload_slab(g, slab_sz, slab_align) {
-                    Ok((slab_idx, slab_off, r, cpu, gva, srel)) => (
-                        r,
-                        BufClass::UploadSlab { slab_idx, slab_off },
-                        gva,
-                        cpu,
-                        slab_sz,
-                        srel,
-                    ),
+                    Ok((slab_idx, slab_off, r, cpu, gva, srel)) => {
+                        prof_class_a_record_create(
+                            buf as usize,
+                            raw_size,
+                            slab_sz,
+                            elem_stride,
+                            usage_flags,
+                            mem_flags,
+                            1,
+                            has_init,
+                        );
+                        (
+                            r,
+                            BufClass::UploadSlab { slab_idx, slab_off },
+                            gva,
+                            cpu,
+                            slab_sz,
+                            srel,
+                        )
+                    }
                     Err(_) => return 0,
                 }
             } else {
                 let ded_sz = page_ded_sz;
-                if let Some((r, gva, cpu)) = acquire_recycled_ded_buf(DED_KIND_UP, ded_sz) {
-                    was_recycled_ded = true;
-                    (r, BufClass::UploadDedicated { kind: DED_KIND_UP }, gva, cpu, ded_sz, 0u16)
-                } else {
-                    match create_upload_buffer(g, ded_sz, None) {
-                        Ok((r, cpu)) => {
-                            let gva = unsafe { r.GetGPUVirtualAddress() };
-                            (r, BufClass::UploadDedicated { kind: DED_KIND_UP }, gva, cpu, ded_sz, 0u16)
+                let res_tuple =
+                    if let Some((r, gva, cpu)) = acquire_recycled_ded_buf(DED_KIND_UP, ded_sz) {
+                        was_recycled_ded = true;
+                        (
+                            r,
+                            BufClass::UploadDedicated { kind: DED_KIND_UP },
+                            gva,
+                            cpu,
+                            ded_sz,
+                            0u16,
+                        )
+                    } else {
+                        match create_upload_buffer(g, ded_sz, None) {
+                            Ok((r, cpu)) => {
+                                let gva = unsafe { r.GetGPUVirtualAddress() };
+                                (
+                                    r,
+                                    BufClass::UploadDedicated { kind: DED_KIND_UP },
+                                    gva,
+                                    cpu,
+                                    ded_sz,
+                                    0u16,
+                                )
+                            }
+                            Err(_) => return 0,
                         }
-                        Err(_) => return 0,
-                    }
-                }
+                    };
+                prof_class_a_record_create(
+                    buf as usize,
+                    raw_size,
+                    ded_sz,
+                    elem_stride,
+                    usage_flags,
+                    mem_flags,
+                    0,
+                    has_init,
+                );
+                res_tuple
             }
         } else if !has_copy_flag && alloc_size <= DEFAULT_SLAB_MAX_ALLOC && cpu_access == 0 {
             CNT_CLASS_B.fetch_add(1, Ordering::Relaxed);
@@ -3694,6 +4103,62 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
         || !vmem::is_in_streaming_pool_bitmap(src_ptr)
         || vmem::fast_mapped_end(src_ptr, 4096).is_some();
 
+    let mut init_staged_cpu: Option<(u64, u64)> = None;
+    let staged_uav = if let BufClass::StagedDefault { is_uav } = class {
+        let st = Box::new(StagedUavState::new());
+        if src_ptr != 0 && src_len > 0 && src_ready {
+            // Pre-populate the persistent-mapped `UPLOAD` staging buffer with `init_data` so any
+            // subsequent partial `res_map` overwrite preserves untouched initial bytes on `Unmap`.
+            let seeded = create_d3d_buffer(
+                &g.device,
+                eff_alloc_size,
+                D3D12_HEAP_TYPE_UPLOAD,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                false,
+            )
+            .ok()
+            .and_then(|stg_r| {
+                let mut mp: *mut c_void = std::ptr::null_mut();
+                if unsafe { stg_r.Map(0, None, Some(&mut mp)) }.is_err() || mp.is_null() {
+                    return None;
+                }
+                let stg_cpu = mp as u64;
+                unsafe {
+                    copy_buf_init_src(src_ptr, stg_cpu as *mut u8, src_len as usize, is_ext_src);
+                    if src_len < eff_alloc_size {
+                        std::ptr::write_bytes(
+                            (stg_cpu + src_len) as *mut u8,
+                            0,
+                            (eff_alloc_size - src_len) as usize,
+                        );
+                    }
+                }
+                let copy_len = raw_size.max(src_len).min(eff_alloc_size);
+                UPLOAD_DMA_BUF_INIT_CALLS.fetch_add(1, Ordering::Relaxed);
+                UPLOAD_DMA_BUF_INIT_BYTES.fetch_add(copy_len, Ordering::Relaxed);
+                let fv = enqueue_buffer_upload_dma_batched(
+                    g, &res, 0, &stg_r, 0, copy_len, is_uav,
+                );
+                st.last_copy_fv.store(fv, Ordering::Release);
+                let _ = st.staging.set(Some((stg_r, stg_cpu)));
+                init_staged_cpu = Some((stg_cpu, stg_cpu + eff_alloc_size));
+                Some(())
+            });
+            if seeded.is_none() {
+                UPLOAD_DMA_BUF_INIT_CALLS.fetch_add(1, Ordering::Relaxed);
+                UPLOAD_DMA_BUF_INIT_BYTES.fetch_add(src_len, Ordering::Relaxed);
+                upload_cpu_bytes_to_default(g, &res, 0, src_ptr, src_len, is_ext_src);
+                st.last_copy_fv
+                    .store(capture_upload_dma_fv(), Ordering::Release);
+            }
+        }
+        Some(st)
+    } else {
+        None
+    };
+
     match class {
         BufClass::UploadSlab { .. }
         | BufClass::UploadDedicated { .. }
@@ -3726,7 +4191,6 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
             }
         }
         BufClass::DefaultDedicated { .. }
-        | BufClass::StagedDefaultUav
         | BufClass::PlacedRg
         | BufClass::Big0Unified => {
             if src_ptr != 0 && src_len > 0 && src_ready {
@@ -3738,6 +4202,7 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
                 upload_cpu_bytes_to_default(g, &res, 0, src_ptr, src_len, is_ext_src);
             }
         }
+        BufClass::StagedDefault { .. } => {}
     }
 
     let res_raw = res.as_raw() as usize;
@@ -3757,16 +4222,6 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
         external_ptr
     } else {
         mapped_cpu
-    };
-
-    let staged_uav = if matches!(class, BufClass::StagedDefaultUav) {
-        let st = Box::new(StagedUavState::new());
-        if src_ptr != 0 && src_len > 0 && src_ready {
-            st.last_copy_fv.store(capture_upload_dma_fv(), Ordering::Release);
-        }
-        Some(st)
-    } else {
-        None
     };
 
     let meta = Arc::new(NativeBufferMeta {
@@ -3815,13 +4270,16 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
                 });
                 reg.insert_cpu_range(mapped_cpu, mapped_cpu + eff_alloc_size);
             }
-            BufClass::DefaultDedicated { .. } | BufClass::StagedDefaultUav => {
+            BufClass::DefaultDedicated { .. } | BufClass::StagedDefault { .. } => {
                 LIVE_DEFAULT_DED_BYTES.fetch_add(eff_alloc_size, Ordering::Relaxed);
                 reg.insert_gpu_range(GpuRange {
                     gpu_start: gpu_va,
                     gpu_end: gpu_va + eff_alloc_size,
                     res_raw,
                 });
+                if let Some((cs, ce)) = init_staged_cpu {
+                    reg.insert_cpu_range(cs, ce);
+                }
             }
             BufClass::PlacedRg => {
                 reg.insert_gpu_range(GpuRange {
@@ -3902,7 +4360,10 @@ pub extern "C" fn buf_destroy(buf: *mut u8) {
                 reg.remove_ext_buf(meta.external_ptr, buf as usize);
             }
             match meta.class {
-                BufClass::UploadSlab { .. } | BufClass::DefaultSlab { .. } | BufClass::Big0Unified => {}
+                BufClass::UploadSlab { .. } => {
+                    prof_class_a_record_destroy(meta.buf_obj);
+                }
+                BufClass::DefaultSlab { .. } | BufClass::Big0Unified => {}
                 BufClass::UploadDedicated { kind } => {
                     if kind == DED_KIND_UP_UAV && crate::profile::enabled() {
                         if let Some(mtx) = UP_UAV_PROF.get() {
@@ -3910,6 +4371,8 @@ pub extern "C" fn buf_destroy(buf: *mut u8) {
                                 e.destroyed = true;
                             }
                         }
+                    } else if kind == DED_KIND_UP {
+                        prof_class_a_record_destroy(meta.buf_obj);
                     }
                     let _ = LIVE_UPLOAD_DED_BYTES
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
@@ -3933,13 +4396,17 @@ pub extern "C" fn buf_destroy(buf: *mut u8) {
                         });
                     reg.remove_gpu_range(meta.gpu_va, meta.res_raw);
                 }
-                BufClass::StagedDefaultUav => {
-                    if crate::profile::enabled() {
-                        if let Some(mtx) = UP_UAV_PROF.get() {
-                            if let Some(e) = mtx.lock().get_mut(&meta.buf_obj) {
-                                e.destroyed = true;
+                BufClass::StagedDefault { is_uav } => {
+                    if is_uav {
+                        if crate::profile::enabled() {
+                            if let Some(mtx) = UP_UAV_PROF.get() {
+                                if let Some(e) = mtx.lock().get_mut(&meta.buf_obj) {
+                                    e.destroyed = true;
+                                }
                             }
                         }
+                    } else {
+                        prof_class_a_record_destroy(meta.buf_obj);
                     }
                     let _ = LIVE_DEFAULT_DED_BYTES
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
@@ -4007,7 +4474,7 @@ pub extern "C" fn buf_destroy(buf: *mut u8) {
                 BufClass::UploadDedicated { .. }
                 | BufClass::ReadbackDedicated { .. }
                 | BufClass::DefaultDedicated { .. }
-                | BufClass::StagedDefaultUav
+                | BufClass::StagedDefault { .. }
                 | BufClass::PlacedRg => {
                     crate::descriptors::scrub_retired_resource(meta.res_raw);
                     retire::enqueue_resource(meta.res.clone());
@@ -4169,7 +4636,10 @@ pub(crate) fn detach_va_unmap_batch(runs: &[(u64, u64)]) -> Vec<Arc<NativeBuffer
             });
             reg.remove_ext_buf(meta.external_ptr, k);
             match meta.class {
-                BufClass::UploadSlab { .. } | BufClass::DefaultSlab { .. } | BufClass::Big0Unified => {}
+                BufClass::UploadSlab { .. } => {
+                    prof_class_a_record_destroy(meta.buf_obj);
+                }
+                BufClass::DefaultSlab { .. } | BufClass::Big0Unified => {}
                 BufClass::UploadDedicated { kind } => {
                     if kind == DED_KIND_UP_UAV && crate::profile::enabled() {
                         if let Some(mtx) = UP_UAV_PROF.get() {
@@ -4177,6 +4647,8 @@ pub(crate) fn detach_va_unmap_batch(runs: &[(u64, u64)]) -> Vec<Arc<NativeBuffer
                                 e.destroyed = true;
                             }
                         }
+                    } else if kind == DED_KIND_UP {
+                        prof_class_a_record_destroy(meta.buf_obj);
                     }
                     let _ = LIVE_UPLOAD_DED_BYTES
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
@@ -4200,13 +4672,17 @@ pub(crate) fn detach_va_unmap_batch(runs: &[(u64, u64)]) -> Vec<Arc<NativeBuffer
                         });
                     reg.remove_gpu_range(meta.gpu_va, meta.res_raw);
                 }
-                BufClass::StagedDefaultUav => {
-                    if crate::profile::enabled() {
-                        if let Some(mtx) = UP_UAV_PROF.get() {
-                            if let Some(e) = mtx.lock().get_mut(&meta.buf_obj) {
-                                e.destroyed = true;
+                BufClass::StagedDefault { is_uav } => {
+                    if is_uav {
+                        if crate::profile::enabled() {
+                            if let Some(mtx) = UP_UAV_PROF.get() {
+                                if let Some(e) = mtx.lock().get_mut(&meta.buf_obj) {
+                                    e.destroyed = true;
+                                }
                             }
                         }
+                    } else {
+                        prof_class_a_record_destroy(meta.buf_obj);
                     }
                     let _ = LIVE_DEFAULT_DED_BYTES
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
@@ -4245,7 +4721,7 @@ pub(crate) fn finish_va_unmap_batch(evicted: Vec<Arc<NativeBufferMeta>>) {
             BufClass::UploadDedicated { .. }
             | BufClass::ReadbackDedicated { .. }
             | BufClass::DefaultDedicated { .. }
-            | BufClass::StagedDefaultUav
+            | BufClass::StagedDefault { .. }
             | BufClass::PlacedRg => {
                 crate::descriptors::scrub_retired_resource(meta.res_raw);
                 retire::enqueue_resource(meta.res.clone());
@@ -4370,6 +4846,11 @@ pub extern "C" fn res_map(map_ctx: *mut u8) -> u8 {
                             }
                         }
                     }
+                } else if matches!(
+                    meta.class,
+                    BufClass::UploadSlab { .. } | BufClass::UploadDedicated { kind: DED_KIND_UP }
+                ) {
+                    prof_class_a_record_map(obj as usize, extra_off);
                 }
                 if want_read {
                     static WC_READ_WARN: AtomicU64 = AtomicU64::new(0);
@@ -4388,19 +4869,23 @@ pub extern "C" fn res_map(map_ctx: *mut u8) -> u8 {
                 }
                 return 1;
             }
-            BufClass::StagedDefaultUav => {
-                if crate::profile::enabled() {
-                    if let Some(mtx) = UP_UAV_PROF.get() {
-                        if let Some(e) = mtx.lock().get_mut(&(obj as usize)) {
-                            e.map_total += 1;
-                            if crate::profile::in_window() {
-                                e.map_in_win += 1;
-                            }
-                            if extra_off > e.max_extra_off {
-                                e.max_extra_off = extra_off;
+            BufClass::StagedDefault { is_uav } => {
+                if is_uav {
+                    if crate::profile::enabled() {
+                        if let Some(mtx) = UP_UAV_PROF.get() {
+                            if let Some(e) = mtx.lock().get_mut(&(obj as usize)) {
+                                e.map_total += 1;
+                                if crate::profile::in_window() {
+                                    e.map_in_win += 1;
+                                }
+                                if extra_off > e.max_extra_off {
+                                    e.max_extra_off = extra_off;
+                                }
                             }
                         }
                     }
+                } else {
+                    prof_class_a_record_map(obj as usize, extra_off);
                 }
                 let Some(g) = device::gpu() else {
                     unsafe { clear_map_ctx(map_ctx) };
@@ -4409,7 +4894,7 @@ pub extern "C" fn res_map(map_ctx: *mut u8) -> u8 {
                 if let Some(st) = meta.staged_uav.as_deref() {
                     let prev_fv = st.last_copy_fv.load(Ordering::Acquire);
                     if prev_fv != 0 {
-                        wait_upload_dma_fv(g, prev_fv);
+                        wait_upload_dma_fv(g, prev_fv, is_uav);
                     }
                 }
                 let Some((_, stg_cpu)) = ensure_staged_uav_upload_buf(g, &meta) else {
@@ -4462,13 +4947,13 @@ pub extern "C" fn res_unmap(map_ctx: *mut u8) {
     if crate::profile::enabled() {
         let obj = unsafe { *(map_ctx.add(0x30) as *const *mut u8) };
         if !obj.is_null() {
+            let wend = unsafe { *(map_ctx.add(0x28) as *const usize) } as u64;
             if let Some(mtx) = UP_UAV_PROF.get() {
                 if let Some(e) = mtx.lock().get_mut(&(obj as usize)) {
                     e.unmap_total += 1;
                     if crate::profile::in_window() {
                         e.unmap_in_win += 1;
                     }
-                    let wend = unsafe { *(map_ctx.add(0x28) as *const usize) } as u64;
                     if wend > 0 {
                         e.unmap_with_range += 1;
                         if wend > e.max_written_end {
@@ -4477,6 +4962,7 @@ pub extern "C" fn res_unmap(map_ctx: *mut u8) {
                     }
                 }
             }
+            prof_class_a_record_unmap(obj as usize, wend);
         }
     }
     let resource = unsafe { map_ctx.add(0x10).cast::<*mut c_void>() };
@@ -4495,10 +4981,20 @@ pub extern "C" fn res_unmap(map_ctx: *mut u8) {
         if let Some(meta) = meta_opt {
             if let (Some(g), Some(st)) = (device::gpu(), meta.staged_uav.as_deref()) {
                 if let Some(Some((stg_res, _))) = st.staging.get() {
+                    let is_uav = matches!(meta.class, BufClass::StagedDefault { is_uav: true });
                     let wb = unsafe { *(map_ctx.add(0x20) as *const usize) } as u64;
                     let we = unsafe { *(map_ctx.add(0x28) as *const usize) } as u64;
-                    let (copy_off, copy_len) =
-                        compute_staged_uav_copy_range(meta.size, meta.alloc_size, wb, we);
+                    let sub_off = if we > wb && (meta.mem_flags & 0x1f80) == 0x1600 {
+                        unsafe { *(map_ctx.add(0x38) as *const u32) as u64 }
+                    } else {
+                        0
+                    };
+                    let (copy_off, copy_len) = compute_staged_uav_copy_range(
+                        meta.size,
+                        meta.alloc_size,
+                        wb.saturating_add(sub_off),
+                        we.saturating_add(sub_off),
+                    );
                     if copy_len > 0 {
                         let fv = enqueue_buffer_upload_dma_batched(
                             g,
@@ -4507,6 +5003,7 @@ pub extern "C" fn res_unmap(map_ctx: *mut u8) {
                             stg_res,
                             copy_off,
                             copy_len,
+                            is_uav,
                         );
                         if fv != 0 {
                             st.last_copy_fv.store(fv, Ordering::Release);
@@ -5209,6 +5706,13 @@ mod tests {
         // Out-of-bounds or inverted written range falls back safely to logical size
         assert_eq!(compute_staged_uav_copy_range(4096, 65536, 512, 256), (0, 4096));
         assert_eq!(compute_staged_uav_copy_range(4096, 65536, 0, 131072), (0, 4096));
+        // Non-ReBAR Class-A staging policy: >= 16 KiB non-CBV cpu_access==1 only when staged_vram=true
+        assert!(should_stage_class_a(false, 1, 16384, true));
+        assert!(should_stage_class_a(false, 1, 2_621_440, true));
+        assert!(!should_stage_class_a(false, 1, 16384, false)); // ReBAR=ON stays on GPU_UPLOAD
+        assert!(!should_stage_class_a(true, 1, 65536, true));  // CBV stays on UploadSlab
+        assert!(!should_stage_class_a(false, 0, 65536, true)); // cpu_access==0 stays Class B
+        assert!(!should_stage_class_a(false, 1, 8192, true));  // < 16 KiB stays tightly packed in UploadSlab
     }
 
     #[test]

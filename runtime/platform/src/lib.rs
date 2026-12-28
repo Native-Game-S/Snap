@@ -12,6 +12,7 @@ mod pc_input;
 mod pc_kbm;
 mod pc_kbm_config;
 mod pc_kbm_icons;
+mod pc_keybind_hud;
 mod pc_gfx_settings_ui;
 mod pc_mods;
 mod pc_phone_probe;

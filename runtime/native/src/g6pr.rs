@@ -18,12 +18,15 @@ pub const G6PR_PROG_ENTRY_LEN: usize = 24;
 
 pub const G6PR_FLAG_HAS_MESH: u8 = 1 << 0;
 pub const G6PR_FLAG_ALLOW_IA: u8 = 1 << 1;
+/// Set when `root_srv_slots[6]` (stored in entry byte `+19`, previously zero padding) is active.
+pub const G6PR_FLAG_HAS_7TH_SRV: u8 = 1 << 2;
+pub const G6PR_MAX_ROOT_SRVS: usize = 7;
 
 #[derive(Debug, Clone, Copy)]
 pub struct G6prProgEntry {
     pub hash: u64,
     pub rts0_idx: u32,
-    pub root_srv_slots: [u8; 6],
+    pub root_srv_slots: [u8; G6PR_MAX_ROOT_SRVS],
     pub flags: u8,
 }
 
@@ -148,9 +151,12 @@ impl<'a> G6prView<'a> {
             match h.cmp(&hash) {
                 std::cmp::Ordering::Equal => {
                     let rts0_idx = u32::from_le_bytes(section[eo + 8..eo + 12].try_into().unwrap());
-                    let mut root_srv_slots = [0xFFu8; 6];
-                    root_srv_slots.copy_from_slice(&section[eo + 12..eo + 18]);
+                    let mut root_srv_slots = [0xFFu8; G6PR_MAX_ROOT_SRVS];
+                    root_srv_slots[..6].copy_from_slice(&section[eo + 12..eo + 18]);
                     let flags = section[eo + 18];
+                    if (flags & G6PR_FLAG_HAS_7TH_SRV) != 0 {
+                        root_srv_slots[6] = section[eo + 19];
+                    }
                     return Some(G6prProgEntry {
                         hash: h,
                         rts0_idx,
@@ -176,6 +182,28 @@ impl<'a> G6prView<'a> {
     }
 
     #[inline]
+    pub fn gfx_entry(&self, idx: u32) -> Option<G6prProgEntry> {
+        if idx >= self.num_gfx {
+            return None;
+        }
+        let eo = self.gfx_tbl_off + (idx as usize) * G6PR_PROG_ENTRY_LEN;
+        let hash = u64::from_le_bytes(self.section[eo..eo + 8].try_into().ok()?);
+        let rts0_idx = u32::from_le_bytes(self.section[eo + 8..eo + 12].try_into().ok()?);
+        let mut root_srv_slots = [0xFFu8; G6PR_MAX_ROOT_SRVS];
+        root_srv_slots[..6].copy_from_slice(&self.section[eo + 12..eo + 18]);
+        let flags = self.section[eo + 18];
+        if (flags & G6PR_FLAG_HAS_7TH_SRV) != 0 {
+            root_srv_slots[6] = self.section[eo + 19];
+        }
+        Some(G6prProgEntry {
+            hash,
+            rts0_idx,
+            root_srv_slots,
+            flags,
+        })
+    }
+
+    #[inline]
     pub fn comp_entry(&self, idx: u32) -> Option<G6prProgEntry> {
         if idx >= self.num_comp {
             return None;
@@ -183,9 +211,12 @@ impl<'a> G6prView<'a> {
         let eo = self.comp_tbl_off + (idx as usize) * G6PR_PROG_ENTRY_LEN;
         let hash = u64::from_le_bytes(self.section[eo..eo + 8].try_into().ok()?);
         let rts0_idx = u32::from_le_bytes(self.section[eo + 8..eo + 12].try_into().ok()?);
-        let mut root_srv_slots = [0xFFu8; 6];
-        root_srv_slots.copy_from_slice(&self.section[eo + 12..eo + 18]);
+        let mut root_srv_slots = [0xFFu8; G6PR_MAX_ROOT_SRVS];
+        root_srv_slots[..6].copy_from_slice(&self.section[eo + 12..eo + 18]);
         let flags = self.section[eo + 18];
+        if (flags & G6PR_FLAG_HAS_7TH_SRV) != 0 {
+            root_srv_slots[6] = self.section[eo + 19];
+        }
         Some(G6prProgEntry {
             hash,
             rts0_idx,

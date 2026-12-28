@@ -619,13 +619,80 @@ namespace GTA6Launcher
 
             Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.AgilityOnlyRebuildRpf9CookerSha256)
                     == LauncherForm.LegacyByteIdenticalRpf9CookerSha256
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.PcUiPrefabs0019Rpf9CookerSha256)
+                    == LauncherForm.Legacy0018Rpf9CookerSha256
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.InputIconsV2010Rpf9CookerSha256)
+                    == LauncherForm.Legacy0018Rpf9CookerSha256
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", "OTHER_SHA") == "OTHER_SHA"
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.AgilityOnlyRebuildRpf9CookerSha256)
                     == LauncherForm.AgilityOnlyRebuildRpf9CookerSha256
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.D3d12HwRebuildBinkCookerSha256)
                     == LauncherForm.LegacyByteIdenticalBinkCookerSha256
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Rebuild0019BinkCookerSha256)
+                    == LauncherForm.LegacyByteIdenticalBinkCookerSha256
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Rebuild010BinkCookerSha256)
+                    == LauncherForm.LegacyByteIdenticalBinkCookerSha256
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", "OTHER_BINK_SHA") == "OTHER_BINK_SHA",
                 "core_rpf9_and_bink_token_equivalence");
+
+            // 0.1.0 incremental upgrade guard: 0.0.19 -> 0.1.0 Step 2/3/4/5 tokens MUST remain identical
+            // (zero 250 GB / 789-movie re-cook) while Step 6 cleanly invalidates on shader_compiler or HLSL src override.
+            string tok2_019 = LauncherForm.ComputeStepTokenStatic(2, "in", 64,
+                LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.PcUiPrefabs0019Rpf9CookerSha256),
+                "b", "s0", "d", "p", "", "man", "cpu", "", "", "", "", "");
+            string tok2_010 = LauncherForm.ComputeStepTokenStatic(2, "in", 64,
+                LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.InputIconsV2010Rpf9CookerSha256),
+                "b", "s1", "d", "p", "", "man", "cpu", "", "", "", "", "");
+            string tok6_noSrc = LauncherForm.ComputeStepTokenStatic(6, "in", 64, "r", "b", "s1", "d", "p", "", "man", "cpu", "", "", "", "", "", "");
+            string tok6_srcA = LauncherForm.ComputeStepTokenStatic(6, "in", 64, "r", "b", "s1", "d", "p", "", "man", "cpu", "", "", "", "", "", "SRC_A");
+            string tok6_srcB = LauncherForm.ComputeStepTokenStatic(6, "in", 64, "r", "b", "s1", "d", "p", "", "man", "cpu", "", "", "", "", "", "SRC_B");
+            string s6SrcArgs = LauncherForm.BuildStep6ShaderSrcCompilerArgs(@"P:\tools\shaders_src\manifest.toml", @"Y:\tmp\ora.pak", 32, @"P:\tools", @"Y:\tmp\cache", @"Y:\tmp\src.pak");
+            string s6CookOvr = LauncherForm.BuildStep6CookShadersArgs(@"X:\exe", @"X:\sh.rpf", @"Y:\ora.pak", @"Y:\src.pak", @"P:\m.gz", @"Y:\out.rpf", @"Y:\sh0", @"Y:\sh1");
+            Assert(tok2_019 == tok2_010
+                && tok6_noSrc != tok6_srcA && tok6_srcA != tok6_srcB && tok6_srcA.Contains(":src:SRC_A")
+                && s6SrcArgs.Contains("--oracle-pak") && s6SrcArgs.Contains("--wave 32") && s6SrcArgs.Contains("--out-pak")
+                && s6CookOvr.Contains("--override-pak"),
+                "core_010_incremental_step2_skip_and_step6_src_override");
+
+            // 0.1.0 EnsureInputIconsV2CookedStatic: simulates 0.0.19 v1 data.rpf -> upgrades in-place to v2 + refreshes signatures,
+            // and skips cleanly on second pass when verify-input-icons returns 0.
+            string iconsUpgradeDir = Path.Combine(dir, "icons_v2_upgrade");
+            Directory.CreateDirectory(iconsUpgradeDir);
+            string fakeDataRpf = Path.Combine(iconsUpgradeDir, "data.rpf");
+            File.WriteAllText(fakeDataRpf, "V1_DATA_RPF", new UTF8Encoding(false));
+            var iconCalls = new List<string>();
+            bool didUpgrade1 = LauncherForm.EnsureInputIconsV2CookedStatic(
+                @"X:\exe",
+                fakeDataRpf,
+                iconsUpgradeDir,
+                delegate(string vArgs) {
+                    Assert(vArgs.Contains("verify-input-icons"), "icons_v2_verify_arg");
+                    return 1;
+                },
+                delegate(string label, string tArgs) {
+                    iconCalls.Add(label);
+                    if (label == "rpf9_cooker:cook-input-icons") {
+                        File.WriteAllText(fakeDataRpf + ".input_icons_v2_tmp", "V2_DATA_RPF", new UTF8Encoding(false));
+                    } else if (label == "build-signature-manifest:input-icons-v2") {
+                        File.WriteAllText(Path.Combine(iconsUpgradeDir, "pc_rpf9_signatures.tsv"), "data.rpf@0x1e1aa000\tv2sig\n", new UTF8Encoding(false));
+                    }
+                },
+                null);
+            bool didUpgrade2 = LauncherForm.EnsureInputIconsV2CookedStatic(
+                @"X:\exe",
+                fakeDataRpf,
+                iconsUpgradeDir,
+                delegate(string vArgs) { return 0; },
+                delegate(string label, string tArgs) { iconCalls.Add("UNEXPECTED:" + label); },
+                null);
+            Assert(didUpgrade1 && !didUpgrade2
+                && File.ReadAllText(fakeDataRpf) == "V2_DATA_RPF"
+                && File.Exists(Path.Combine(iconsUpgradeDir, "pc_rpf9_signatures.tsv"))
+                && iconCalls.Count == 3
+                && iconCalls[0] == "rpf9_cooker:cook-input-icons"
+                && iconCalls[1] == "rpf9_cooker:verify-input-icons"
+                && iconCalls[2] == "build-signature-manifest:input-icons-v2",
+                "core_010_ensure_input_icons_v2_inplace_upgrade_and_idempotency");
 
             var prewarmEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var gameEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -702,6 +769,13 @@ namespace GTA6Launcher
                     && za.GetEntry("marks/session_20261223_160000/mark_001_t10.0s_f100/clip.mp4") != null,
                     "core_feedback_packs_f9_media_and_pass_top_entries");
             }
+
+            string oomMsg = LauncherForm.FormatGameExitErrorStatic(unchecked((int)0xDEAD0001u));
+            Assert(oomMsg.Contains("0xDEAD0001") && oomMsg.Contains("页面文件") && oomMsg.Contains("自动管理"),
+                "core_exit_0xdead0001_actionable_pagefile_guidance");
+            string otherMsg = LauncherForm.FormatGameExitErrorStatic(unchecked((int)0xC0000005u));
+            Assert(otherMsg.Contains("0xC0000005") && !otherMsg.Contains("页面文件"),
+                "core_exit_other_code_generic_message");
         }
 
         private static string outcomeOrTag(string msg) {

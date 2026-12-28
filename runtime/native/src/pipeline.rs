@@ -16,11 +16,10 @@
 //!     `wname`). Distinct RAGE hashes mapping to the same `disk_key` share one `PsoSlotEntry`
 //!     and serialize on its `load_lock`, guaranteeing at most one `Load*`/`Create*`/`StorePipeline`
 //!     per `wname` across foreground, engine workers, and background prewarm threads.
-//!   - Tier-3 bounded background active-set prewarm pool (`GTA6_PSO_BG_PREWARM`, default ON on
-//!     hardware GPU, OFF on WARP): starts immediately after device init using persisted PC stream
-//!     blueprints (`pso_hot_descs_w{wave}_v6.bin`) captured directly from rewritten `0x0086f090` /
-//!     `0x0247fd30`, verified via `pso_stream_key` content parity, calling real `LoadPipeline` /
-//!     `LoadComputePipeline` with non-blocking `try_lock` so foreground always has priority.
+//!   - Create-time decoupled instantiation (`CreateBgScheduler`, `GTA6_PSO_EAGER=1` default ON):
+//!     dedicated `urgent_worker` isolates render-thread binds (`rt_pso_compile == 0`), bounded
+//!     `bg_workers` drain pre-anchor `P2-Tier1`/`P2-Tier2` and post-anchor `P1`, and worker 0 runs
+//!     unified `G6SD0002` + read-only `assets/shaders.rpf` borrowing into `PreMatCache`.
 
 #![allow(non_snake_case)]
 
@@ -31,7 +30,7 @@ use std::ffi::{CStr, CString, c_void};
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{
@@ -52,25 +51,34 @@ pub const PC_ROOT_WORDS: usize = 36;
 const S_OK: i32 = 0;
 const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
-const G6HD_MAGIC: &[u8; 4] = b"G6HD";
-const G6HD_VERSION: u32 = 1;
-/// 16-bit magic prefix tagging offline `G6PR` `rts0_idx` stored in unused C++ alignment padding
-/// of `GraphicsProgram` (`+0x7c`) and `ComputeProgram` (`+0xe4`) at RootSignature init time.
-const RTS0_TAG_MAGIC: u32 = 0xA5A5_0000;
+/// 12-bit magic prefix tagging offline `G6PR` `(slot6: u8, rts0_idx: u12)` stored in unused C++
+/// alignment padding of `GraphicsProgram` (`+0x7c`) and `ComputeProgram` (`+0xe4`) at RootSignature
+/// init time: `[31:20] = 0xA5A`, `[19:12] = root_srv_slots[6]` (`0xFF` when absent), `[11:0] = rts0_idx`.
+const RTS0_TAG_MAGIC_MASK: u32 = 0xFFF0_0000;
+const RTS0_TAG_MAGIC: u32 = 0xA5A0_0000;
 
 #[inline]
-fn encode_rts0_tag(rts0_idx: u32) -> u32 {
-    debug_assert!(rts0_idx < 0x10000, "rts0_idx {rts0_idx} exceeds 16-bit tag space");
-    RTS0_TAG_MAGIC | (rts0_idx & 0xFFFF)
+fn encode_rts0_tag(rts0_idx: u32, slot6: u8) -> u32 {
+    debug_assert!(rts0_idx < 0x1000, "rts0_idx {rts0_idx} exceeds 12-bit tag space");
+    RTS0_TAG_MAGIC | (u32::from(slot6) << 12) | (rts0_idx & 0x0FFF)
 }
 
 #[inline]
 fn decode_rts0_tag(tagged: u32, num_rts0: u32) -> Option<u32> {
-    if (tagged & 0xFFFF_0000) != RTS0_TAG_MAGIC {
+    if (tagged & RTS0_TAG_MAGIC_MASK) != RTS0_TAG_MAGIC {
         return None;
     }
-    let idx = tagged & 0xFFFF;
+    let idx = tagged & 0x0FFF;
     if idx < num_rts0 { Some(idx) } else { None }
+}
+
+#[inline]
+pub(crate) fn decode_rts0_slot6(tagged: u32) -> u8 {
+    if (tagged & RTS0_TAG_MAGIC_MASK) == RTS0_TAG_MAGIC {
+        ((tagged >> 12) & 0xFF) as u8
+    } else {
+        0xFF
+    }
 }
 
 unsafe extern "system" {
@@ -1069,10 +1077,73 @@ pub fn fg_loading_plib_count() -> u64 {
 }
 
 #[inline]
-pub fn hot_prewarm_progress() -> (u64, u64) {
+pub(crate) fn parse_pso_eager_env(val: Option<&str>, is_prewarm: bool) -> bool {
+    if is_prewarm {
+        return false;
+    }
+    match val {
+        Some(s) => !matches!(s.trim(), "0" | "false" | "FALSE" | "off" | "OFF"),
+        None => true,
+    }
+}
+
+/// Create-time decoupled PSO scheduler (`GTA6_PSO_EAGER`, default ON = `true` since Step 3).
+/// Explicit `GTA6_PSO_EAGER=0` remains as an emergency rollback switch to direct on-demand
+/// `materialize_bp_pso` (zero legacy background pools); `--prewarm-pso` mode always forces `false`.
+#[inline]
+pub fn pso_eager_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        let env_val = std::env::var("GTA6_PSO_EAGER").ok();
+        parse_pso_eager_env(env_val.as_deref(), crate::blackbox::is_prewarm_mode())
+    })
+}
+
+#[inline]
+pub fn bg_pso_active_count() -> u64 {
+    BG_PSO_BUILDING_ACTIVE.load(Ordering::Acquire) as u64
+}
+
+#[inline]
+pub fn note_internal_helper_pso_created() {
+    INTERNAL_HELPER_PSO_TOTAL.fetch_add(1, Ordering::Relaxed);
+    if crate::present::world_anchor_reached() {
+        INTERNAL_HELPER_PSO_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Broadcasts shutdown wakeups to the create-time PSO scheduler (`urgent_worker`, `bg_workers`,
+/// P0 yield waiters, and all 64 `BP_SHARDS` condvars) so clean/forced exits never hang (`D5`).
+pub fn create_bg_shutdown_notify() {
+    CREATE_BG_SHUTDOWN.store(true, Ordering::Release);
+    if let Some(Some(sched)) = CREATE_BG_SCHED.get() {
+        {
+            let _g = sched.urgent_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            sched.urgent_cv.notify_all();
+        }
+        {
+            let _g = sched.bg_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            sched.bg_cv.notify_all();
+        }
+        {
+            let _g = sched.p0_yield_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            sched.p0_yield_cv.notify_all();
+        }
+    }
+    if let Some(shards) = BP_SHARDS.get() {
+        for sh in shards.iter() {
+            let mut g = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            *g = g.wrapping_add(1);
+            sh.cvar.notify_all();
+        }
+    }
+}
+
+#[inline]
+pub fn create_bg_progress() -> (u64, u64) {
     (
-        HOT_PREWARM_DONE.load(Ordering::Relaxed),
-        HOT_PREWARM_QUEUED.load(Ordering::Relaxed),
+        CREATE_BG_DONE.load(Ordering::Relaxed),
+        CREATE_BG_QUEUED.load(Ordering::Relaxed),
     )
 }
 
@@ -1437,9 +1508,10 @@ pub fn log_world_anchor_pso_snapshot() {
         GFX_FAIL_TOTAL.load(Ordering::Relaxed),
         COMP_FAIL_TOTAL.load(Ordering::Relaxed),
     ));
+    let _ = WORLD_ANCHOR_INSTANT.set(Instant::now());
     let _ = refresh_driver_cache_delta();
     log_pso_cache_audit("WORLD_ANCHOR");
-    log_hot_prewarm_anchor_snapshot();
+    log_pso_create_bg_summary("WORLD_ANCHOR");
     log_pso_ondemand_summary("WORLD_ANCHOR");
     log_topo_audit_summary("WORLD_ANCHOR");
     log_com_refcount_audit("WORLD_ANCHOR");
@@ -1491,6 +1563,7 @@ pub fn log_pso_and_com_exit_summary(reason: &str) {
     ));
     let _ = refresh_driver_cache_delta();
     log_pso_cache_audit(reason);
+    log_pso_create_bg_summary(reason);
     log_pso_ondemand_summary(reason);
     log_depth_bounds_draw_summary(reason);
     log_topo_audit_summary(reason);
@@ -1642,21 +1715,80 @@ fn log_com_refcount_audit(reason: &str) {
     }
 }
 
+/// Exit-time retention check for resident on-demand LRU PSOs (`C1`).
+///
+/// - On clean window teardown (`WM_DESTROY` / `WINDOW_CLOSED`), releases ALL PSOs so
+///   `remaining_device_refs == 0`.
+/// - On forced exit (`WATCHDOG_MAX_SECONDS`, `SETTLE_AUTO_EXIT`, etc.), keeps ONLY PSOs
+///   that were actually bound (`last_f != 0`) within the last `PSO_LRU_MIN_AGE_FRAMES`
+///   frames using 1-based `cur_f.max(1)`. Never-bound background-inserted PSOs
+///   (`last_f == 0`) were never bound to any GPU command list and are always released.
+#[inline]
+fn should_keep_od_pso_on_exit(reason: &str, cur_f: u32, last_f: u32) -> bool {
+    let cur_1 = cur_f.max(1);
+    reason != "WM_DESTROY"
+        && reason != "WINDOW_CLOSED"
+        && last_f != 0
+        && cur_1.saturating_sub(last_f) < PSO_LRU_MIN_AGE_FRAMES
+}
+
+/// Drains `lru` according to [`should_keep_od_pso_on_exit`], returning
+/// `(od_pso_released, od_pso_destroyed_to_0, od_pso_kept_active)`.
+fn drain_od_lru_for_exit(lru: &mut PsoLruCache, reason: &str, cur_f: u32) -> (u64, u64, u64) {
+    let mut od_pso_released = 0u64;
+    let mut od_pso_destroyed_to_0 = 0u64;
+    let mut od_pso_kept_active = 0u64;
+    let cur_1 = cur_f.max(1);
+    let drained = std::mem::take(&mut lru.entries);
+    let mut keep = Vec::new();
+    for ent in drained {
+        let last_f = LIVE_PSO_LAST_FRAME[ent.bp_id as usize].load(Ordering::Acquire);
+        if should_keep_od_pso_on_exit(reason, cur_1, last_f) {
+            od_pso_kept_active += 1;
+            keep.push(ent);
+            continue;
+        }
+        LIVE_PSO_RAW[ent.bp_id as usize].store(0, Ordering::Release);
+        BP_STATE[ent.bp_id as usize].store(BP_STATE_IDLE, Ordering::Release);
+        let left = unsafe { release_com_raw_and_rc(ent.pso.into_raw()) };
+        od_pso_released += 1;
+        if left == 0 {
+            od_pso_destroyed_to_0 += 1;
+        }
+    }
+    lru.entries = keep;
+    OD_LRU_LIVE.store(lru.entries.len() as u64, Ordering::Relaxed);
+    (od_pso_released, od_pso_destroyed_to_0, od_pso_kept_active)
+}
+
 /// Cleanly releases ALL `gta6_native`-owned `ID3D12PipelineLibrary1`, `ID3D12PipelineState`, and
 /// `ID3D12RootSignature` COM references at clean process exit (NEVER touching RAGE-owned refs).
 fn release_native_pipeline_caches_on_exit(reason: &str) {
     let t0 = Instant::now();
-    // Wait bounded up to 400ms for BG prewarm, flusher & FG plib loads to observe `is_submission_frozen()`.
-    let wait_deadline = Instant::now() + Duration::from_millis(400);
+    create_bg_shutdown_notify();
+    // `R2-M1` #3 / `D5`: clean window exits (`WM_DESTROY`/`WINDOW_CLOSED`) wait up to 1,500 ms so
+    // any in-flight off-RT PSO build can finish and drop its `Arc<PsoDiskLibrary>`, ensuring
+    // `remaining_device_refs == 0`; forced exits keep the 400 ms bound to prevent teardown hang.
+    let wait_ms: u64 = if reason == "WM_DESTROY" || reason == "WINDOW_CLOSED" {
+        1500
+    } else {
+        400
+    };
+    let wait_deadline = Instant::now() + Duration::from_millis(wait_ms);
     while (BG_PREWARM_ACTIVE.load(Ordering::Acquire) > 0
         || PSO_FLUSHER_ACTIVE.load(Ordering::Acquire) > 0
-        || FG_LOADING_PLIB.load(Ordering::Acquire) > 0)
+        || FG_LOADING_PLIB.load(Ordering::Acquire) > 0
+        || URGENT_WORKER_ACTIVE.load(Ordering::Acquire) > 0
+        || CREATE_BG_WORKERS_ACTIVE.load(Ordering::Acquire) > 0
+        || BG_PSO_BUILDING_ACTIVE.load(Ordering::Acquire) > 0)
         && Instant::now() < wait_deadline
     {
         std::thread::sleep(Duration::from_millis(5));
     }
     let bg_rem = BG_PREWARM_ACTIVE.load(Ordering::Acquire);
     let fl_rem = PSO_FLUSHER_ACTIVE.load(Ordering::Acquire);
+    let urgent_rem = URGENT_WORKER_ACTIVE.load(Ordering::Acquire);
+    let cbg_rem = CREATE_BG_WORKERS_ACTIVE.load(Ordering::Acquire);
 
     // 1. Release all `ID3D12PipelineState` refs owned by `PSO_SLOTS` first (before `ID3D12PipelineLibrary1`).
     let mut pso_native_released = 0u64;
@@ -1692,39 +1824,19 @@ fn release_native_pipeline_caches_on_exit(reason: &str) {
         }
     }
 
-    // 1b. Release cold resident on-demand LRU `ID3D12PipelineState` objects & clear blueprints.
-    //     Keep PSOs bound within the last `PSO_LRU_MIN_AGE_FRAMES` alive until `TerminateProcess`
-    //     so still-recording RAGE render threads on `WATCHDOG_MAX_SECONDS` / `SETTLE_AUTO_EXIT`
-    //     never observe `LIVE_PSO_RAW == 0` (which would emit spurious D3D12 `id=1045` after freeze).
-    let mut od_pso_released = 0u64;
-    let mut od_pso_destroyed_to_0 = 0u64;
-    let mut od_pso_kept_active = 0u64;
-    if let Some(lru_mtx) = PSO_LRU.get() {
-        if let Some(mut lru) = lru_mtx.try_lock_for(Duration::from_millis(200)) {
-            let cur_f = crate::present::current_frame() as u32;
-            let drained = std::mem::take(&mut lru.entries);
-            let mut keep = Vec::new();
-            for ent in drained {
-                let last_f = LIVE_PSO_LAST_FRAME[ent.bp_id as usize].load(Ordering::Acquire);
-                if reason != "WM_DESTROY"
-                    && reason != "WINDOW_CLOSED"
-                    && cur_f.saturating_sub(last_f) < PSO_LRU_MIN_AGE_FRAMES
-                {
-                    od_pso_kept_active += 1;
-                    keep.push(ent);
-                    continue;
-                }
-                LIVE_PSO_RAW[ent.bp_id as usize].store(0, Ordering::Release);
-                let left = unsafe { release_com_raw_and_rc(ent.pso.into_raw()) };
-                od_pso_released += 1;
-                if left == 0 {
-                    od_pso_destroyed_to_0 += 1;
-                }
-            }
-            lru.entries = keep;
-            OD_LRU_LIVE.store(lru.entries.len() as u64, Ordering::Relaxed);
-        }
-    }
+    // 1b. Release cold or never-bound (`last_f == 0`) resident on-demand LRU `ID3D12PipelineState`
+    //     objects & clear blueprints (`C1`). Keep only PSOs actually bound (`last_f != 0`) within
+    //     the last `PSO_LRU_MIN_AGE_FRAMES` frames (1-based `cur_f.max(1)`) on forced exits
+    //     (`WATCHDOG_MAX_SECONDS` / `SETTLE_AUTO_EXIT`) so still-recording RAGE render threads
+    //     never observe `LIVE_PSO_RAW == 0` (spurious D3D12 `id=1045`).
+    let (od_pso_released, od_pso_destroyed_to_0, od_pso_kept_active) = PSO_LRU
+        .get()
+        .and_then(|lru_mtx| lru_mtx.try_lock_for(Duration::from_millis(200)))
+        .map(|mut lru| {
+            let cur_f = (crate::present::current_frame() as u32).max(1);
+            drain_od_lru_for_exit(&mut lru, reason, cur_f)
+        })
+        .unwrap_or((0, 0, 0));
     if let Some(store_rw) = OD_STORE.get() {
         if let Some(mut st) = store_rw.try_write_for(Duration::from_millis(200)) {
             st.by_key.clear();
@@ -1734,22 +1846,10 @@ fn release_native_pipeline_caches_on_exit(reason: &str) {
         }
     }
 
-    // 1c. Release any unclaimed pre-registration hot-seed preloaded PSOs BEFORE releasing `plib`.
-    let mut dyn_pso_released = 0u64;
-    let mut dyn_pso_destroyed_to_0 = 0u64;
-    if let Some(dyn_mtx) = PRELOADED_DYN_PSOS.get() {
-        if let Some(mut map) = dyn_mtx.try_lock_for(Duration::from_millis(200)) {
-            let drained = std::mem::take(&mut *map);
-            PRELOADED_DYN_LIVE.store(0, Ordering::Release);
-            for (_, ent) in drained {
-                let left = unsafe { release_com_raw_and_rc(ent.pso.into_raw()) };
-                dyn_pso_released += 1;
-                if left == 0 {
-                    dyn_pso_destroyed_to_0 += 1;
-                }
-            }
-        }
-    }
+    // 1c. Release any unclaimed unified `PreMatCache` (`G6SD0002` + RPF borrow) PSOs and fail-closed
+    //     `UNREG_OVERFLOW_PSOS` BEFORE releasing `ID3D12PipelineLibrary1` (`D5` + `R2-M1` #2 + `G2-B3`).
+    let (premat_released, premat_destroyed_to_0) = release_premat_cache_on_exit();
+    let (unreg_released, unreg_destroyed_to_0) = release_unreg_overflow_psos_on_exit();
 
     // 2. Release `ID3D12PipelineLibrary1` owned solely by `gta6_native` AFTER releasing cold PSOs.
     let (plib_released, plib_rc_after, plib_skipped) = if let Some(mtx) = PSO_DISK_LIB.get() {
@@ -1798,7 +1898,7 @@ fn release_native_pipeline_caches_on_exit(reason: &str) {
     let rs_remaining_refs_sum: u64 = rs_last_rc_by_ptr.values().map(|&rc| rc as u64).sum();
 
     safety::log_line(&format!(
-        "COM_NATIVE_RELEASE_AUDIT[{reason}]: elapsed_ms={:.1} workers_rem=(bg={bg_rem},flusher={fl_rem}) | plib=(released={plib_released}, rc_after={plib_rc_after}, skipped={plib_skipped}) | pso=(native_released={pso_native_released}, destroyed_to_0={pso_destroyed_to_0}, remaining_for_rage={pso_remaining_for_rage}, sum_rc_after={pso_sum_rc_after}, skipped_in_flight={pso_skipped_in_flight}, od_released={od_pso_released}, od_destroyed_to_0={od_pso_destroyed_to_0}, od_kept_active={od_pso_kept_active}, dyn_released={dyn_pso_released}, dyn_destroyed_to_0={dyn_pso_destroyed_to_0}) | rs=(native_slots_released={rs_slots_released}, distinct_objs={rs_distinct_objs}, destroyed_to_0={rs_destroyed_to_0}, remaining_for_rage_objs={rs_remaining_objs}, remaining_refs_sum={rs_remaining_refs_sum})",
+        "COM_NATIVE_RELEASE_AUDIT[{reason}]: elapsed_ms={:.1} workers_rem=(bg={bg_rem},flusher={fl_rem},urgent={urgent_rem},create_bg={cbg_rem}) | plib=(released={plib_released}, rc_after={plib_rc_after}, skipped={plib_skipped}) | pso=(native_released={pso_native_released}, destroyed_to_0={pso_destroyed_to_0}, remaining_for_rage={pso_remaining_for_rage}, sum_rc_after={pso_sum_rc_after}, skipped_in_flight={pso_skipped_in_flight}, od_released={od_pso_released}, od_destroyed_to_0={od_pso_destroyed_to_0}, od_kept_active={od_pso_kept_active}, premat_released={premat_released}[to0={premat_destroyed_to_0}], unreg_released={unreg_released}[to0={unreg_destroyed_to_0}]) | rs=(native_slots_released={rs_slots_released}, distinct_objs={rs_distinct_objs}, destroyed_to_0={rs_destroyed_to_0}, remaining_for_rage_objs={rs_remaining_objs}, remaining_refs_sum={rs_remaining_refs_sum})",
         t0.elapsed().as_secs_f64() * 1000.0,
     ));
     let post_rel_delta = refresh_driver_cache_delta();
@@ -2006,7 +2106,7 @@ pub extern "C" fn init_prog_rs_gfx(prog: *mut u8) -> u32 {
             .copy_from_nonoverlapping(entry.root_srv_slots.as_ptr(), 6);
         prog.add(0x7c)
             .cast::<u32>()
-            .write(encode_rts0_tag(entry.rts0_idx));
+            .write(encode_rts0_tag(entry.rts0_idx, entry.root_srv_slots[6]));
         prog.add(0x80).cast::<*mut c_void>().write(rs.into_raw());
     }
     1
@@ -2036,7 +2136,7 @@ pub extern "C" fn init_prog_rs_comp(prog: *mut u8) -> i32 {
             .copy_from_nonoverlapping(entry.root_srv_slots.as_ptr(), 6);
         prog.add(0xe4)
             .cast::<u32>()
-            .write(encode_rts0_tag(entry.rts0_idx));
+            .write(encode_rts0_tag(entry.rts0_idx, entry.root_srv_slots[6]));
         prog.add(0x118).cast::<*mut c_void>().write(rs.into_raw());
     }
     S_OK
@@ -2083,8 +2183,6 @@ struct PsoSlotEntry {
     /// `wname`.
     load_lock: Mutex<()>,
     first_rage_hash: AtomicU64,
-    loaded_by_bg: AtomicBool,
-    fg_claimed: AtomicBool,
     db_counted: AtomicBool,
     handoffs_to_rage: AtomicU64,
 }
@@ -2106,8 +2204,6 @@ fn pso_slot(is_comp: bool, disk_key: [u8; 16], rage_hash: u64) -> PsoSlot {
                 val: OnceLock::new(),
                 load_lock: Mutex::new(()),
                 first_rage_hash: AtomicU64::new(rage_hash),
-                loaded_by_bg: AtomicBool::new(false),
-                fg_claimed: AtomicBool::new(false),
                 db_counted: AtomicBool::new(false),
                 handoffs_to_rage: AtomicU64::new(0),
             })
@@ -2144,8 +2240,7 @@ pub(crate) fn pso_cache_path(is_warp: bool) -> PathBuf {
     pso_cache_path_for(is_warp, shaders::selected_wave())
 }
 
-fn pso_hot_keys_path(is_warp: bool) -> PathBuf {
-    let wave = shaders::selected_wave();
+fn pso_hot_keys_path_for(is_warp: bool, wave: u32) -> PathBuf {
     let kind = if is_warp {
         "warp_"
     } else if safety::diag_shaders_enabled() {
@@ -2154,6 +2249,10 @@ fn pso_hot_keys_path(is_warp: bool) -> PathBuf {
         ""
     };
     safety::build_dir().join(format!("pso_hot_keys_{kind}w{wave}_v6.bin"))
+}
+
+fn pso_hot_keys_path(is_warp: bool) -> PathBuf {
+    pso_hot_keys_path_for(is_warp, shaders::selected_wave())
 }
 
 fn pso_hot_seed_path(is_warp: bool) -> PathBuf {
@@ -2168,8 +2267,14 @@ fn pso_hot_seed_path(is_warp: bool) -> PathBuf {
     safety::build_dir().join(format!("pso_hot_seed_{kind}w{wave}_v6.bin"))
 }
 
-fn pso_hot_seed_descs_path(is_warp: bool) -> PathBuf {
-    let wave = shaders::selected_wave();
+/// Strictly fixed-layout versioned hot-key magic (`8B magic + 8B g6pr_hash + N*16B keys`, ZERO
+/// per-key flag bits — `C2` Option A invariant). Local post-anchor dynamic keys for offline
+/// `G6SD0002` priority ordering use the separate sidecar [`pso_premat_dyn_keys_path_for`] in the
+/// exact same fixed `G6HK0002` format (capped at [`MAX_PREMAT_ENTRIES`]).
+pub(crate) const HOT_KEYS_V2_MAGIC: &[u8; 8] = b"G6HK0002";
+pub(crate) const MAX_PERSISTED_HOT_KEYS: usize = 4096;
+
+pub(crate) fn pso_hot_seed_descs_path_for(is_warp: bool, wave: u32) -> PathBuf {
     let kind = if is_warp {
         "warp_"
     } else if safety::diag_shaders_enabled() {
@@ -2180,8 +2285,12 @@ fn pso_hot_seed_descs_path(is_warp: bool) -> PathBuf {
     safety::build_dir().join(format!("pso_hot_seed_descs_{kind}w{wave}_v6.bin"))
 }
 
-fn pso_hot_descs_path(is_warp: bool) -> PathBuf {
-    let wave = shaders::selected_wave();
+pub(crate) fn pso_hot_seed_descs_path(is_warp: bool) -> PathBuf {
+    pso_hot_seed_descs_path_for(is_warp, shaders::selected_wave())
+}
+
+#[allow(dead_code)]
+pub(crate) fn pso_premat_dyn_keys_path_for(is_warp: bool, wave: u32) -> PathBuf {
     let kind = if is_warp {
         "warp_"
     } else if safety::diag_shaders_enabled() {
@@ -2189,11 +2298,13 @@ fn pso_hot_descs_path(is_warp: bool) -> PathBuf {
     } else {
         ""
     };
-    safety::build_dir().join(format!("pso_hot_descs_{kind}w{wave}_v6.bin"))
+    safety::build_dir().join(format!("pso_premat_dyn_keys_{kind}w{wave}_v6.bin"))
 }
 
-pub(crate) const HOT_KEYS_V2_MAGIC: &[u8; 8] = b"G6HK0002";
-pub(crate) const MAX_PERSISTED_HOT_KEYS: usize = 4096;
+#[allow(dead_code)]
+pub(crate) fn pso_premat_dyn_keys_path(is_warp: bool) -> PathBuf {
+    pso_premat_dyn_keys_path_for(is_warp, shaders::selected_wave())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HotKeysLoadStatus {
@@ -2284,6 +2395,26 @@ pub(crate) fn encode_hot_pso_keys_bytes(g6pr_hash: u64, keys: &[[u8; 16]]) -> Ve
         out.extend_from_slice(k);
     }
     out
+}
+
+/// Hard cap on local post-anchor dynamic keys persisted in the standalone `G6HK0002` sidecar
+/// `pso_premat_dyn_keys_w{wave}_v6.bin` (`C2` Option A).
+pub(crate) const MAX_PREMAT_ENTRIES: usize = crate::pso_heavy_keys::MAX_PREMAT_DYNAMIC_KEYS;
+
+/// Encodes up to `MAX_PREMAT_ENTRIES` (64) local post-anchor dynamic keys into the standalone
+/// sidecar `pso_premat_dyn_keys_w{wave}_v6.bin`, strictly reusing the fixed `G6HK0002` layout.
+pub(crate) fn encode_premat_dyn_keys_bytes(g6pr_hash: u64, keys: &[[u8; 16]]) -> Vec<u8> {
+    let skip = keys.len().saturating_sub(MAX_PREMAT_ENTRIES);
+    encode_hot_pso_keys_bytes(g6pr_hash, &keys[skip..])
+}
+
+/// Parses the standalone `pso_premat_dyn_keys_w{wave}_v6.bin` sidecar using the fixed `G6HK0002`
+/// layout capped to `MAX_PREMAT_ENTRIES` (64).
+pub(crate) fn parse_premat_dyn_keys_bytes(
+    bytes: &[u8],
+    expected_g6pr_hash: u64,
+) -> (Vec<[u8; 16]>, HotKeysLoadStatus) {
+    parse_hot_pso_keys_bytes(bytes, expected_g6pr_hash, MAX_PREMAT_ENTRIES)
 }
 
 struct HotPsoKeys {
@@ -2411,37 +2542,18 @@ fn flush_hot_pso_keys_if_dirty(force: bool) {
 }
 
 // =============================================================================
-// Active-Set PC Stream Blueprints (`G6HD` v1) & Tier-3 Background Prewarm Pool
+// Runtime Input Layout Descriptors & Startup Background Library / Scheduler Init
 // =============================================================================
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct HotInputElem {
-    semantic_name: Vec<u8>,
-    semantic_index: u32,
-    format: u32,
-    input_slot: u32,
-    aligned_byte_offset: u32,
-    input_slot_class: i32,
-    instance_data_step_rate: u32,
-}
-
-#[derive(Clone)]
-struct HotDescEntry {
-    is_comp: bool,
-    disk_key: [u8; 16],
-    rts0_idx: u32,
-    cs_shader_idx: u32,
-    rs_ptr_off: u16,
-    zeroed_stream: Vec<u8>,
-    stage_refs: Vec<(u16, u32)>,
-    layout_ptr_off: u16,
-    layout_idx: u32,
-}
-
-struct HotDescBundle {
-    shaders: Vec<([u8; 16], Vec<u8>)>,
-    layouts: Vec<Vec<HotInputElem>>,
-    descs: Vec<HotDescEntry>,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct HotInputElem {
+    pub(crate) semantic_name: Vec<u8>,
+    pub(crate) semantic_index: u32,
+    pub(crate) format: u32,
+    pub(crate) input_slot: u32,
+    pub(crate) aligned_byte_offset: u32,
+    pub(crate) input_slot_class: i32,
+    pub(crate) instance_data_step_rate: u32,
 }
 
 struct HotDescRuntimeLayout {
@@ -2451,865 +2563,63 @@ struct HotDescRuntimeLayout {
 unsafe impl Send for HotDescRuntimeLayout {}
 unsafe impl Sync for HotDescRuntimeLayout {}
 
-impl HotDescBundle {
-    fn encode_compressed(&self) -> Option<Vec<u8>> {
-        let mut raw = Vec::with_capacity(1024 * 1024);
-        raw.extend_from_slice(G6HD_MAGIC);
-        raw.extend_from_slice(&G6HD_VERSION.to_le_bytes());
-        raw.extend_from_slice(&(self.shaders.len() as u32).to_le_bytes());
-        raw.extend_from_slice(&(self.layouts.len() as u32).to_le_bytes());
-        raw.extend_from_slice(&(self.descs.len() as u32).to_le_bytes());
-        for (h, bytes) in &self.shaders {
-            raw.extend_from_slice(h);
-            raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            raw.extend_from_slice(bytes);
-        }
-        for lay in &self.layouts {
-            raw.extend_from_slice(&(lay.len() as u32).to_le_bytes());
-            for e in lay {
-                raw.extend_from_slice(&(e.semantic_name.len() as u16).to_le_bytes());
-                raw.extend_from_slice(&e.semantic_name);
-                raw.extend_from_slice(&e.semantic_index.to_le_bytes());
-                raw.extend_from_slice(&e.format.to_le_bytes());
-                raw.extend_from_slice(&e.input_slot.to_le_bytes());
-                raw.extend_from_slice(&e.aligned_byte_offset.to_le_bytes());
-                raw.extend_from_slice(&e.input_slot_class.to_le_bytes());
-                raw.extend_from_slice(&e.instance_data_step_rate.to_le_bytes());
-            }
-        }
-        for d in &self.descs {
-            raw.push(u8::from(d.is_comp));
-            raw.extend_from_slice(&d.disk_key);
-            raw.extend_from_slice(&d.rts0_idx.to_le_bytes());
-            if d.is_comp {
-                raw.extend_from_slice(&d.cs_shader_idx.to_le_bytes());
-            } else {
-                raw.extend_from_slice(&d.rs_ptr_off.to_le_bytes());
-                raw.extend_from_slice(&(d.zeroed_stream.len() as u16).to_le_bytes());
-                raw.extend_from_slice(&d.zeroed_stream);
-                raw.push(d.stage_refs.len() as u8);
-                for &(off, si) in &d.stage_refs {
-                    raw.extend_from_slice(&off.to_le_bytes());
-                    raw.extend_from_slice(&si.to_le_bytes());
-                }
-                raw.extend_from_slice(&d.layout_ptr_off.to_le_bytes());
-                raw.extend_from_slice(&d.layout_idx.to_le_bytes());
-            }
-        }
-
-        let bound = zlib_rs::compress_bound(raw.len());
-        let mut out = vec![0u8; 8 + bound];
-        out[0..4].copy_from_slice(b"G6HZ");
-        out[4..8].copy_from_slice(&(raw.len() as u32).to_le_bytes());
-        let cfg = zlib_rs::DeflateConfig {
-            window_bits: 15,
-            ..zlib_rs::DeflateConfig::new(1)
-        };
-        let (comp, rc) = zlib_rs::compress_slice(&mut out[8..], &raw, cfg);
-        if rc != zlib_rs::ReturnCode::Ok {
-            return None;
-        }
-        let total = 8 + comp.len();
-        out.truncate(total);
-        Some(out)
-    }
-
-    fn decode_compressed(file_bytes: &[u8]) -> Option<Self> {
-        if file_bytes.len() < 12 || &file_bytes[0..4] != b"G6HZ" {
-            return None;
-        }
-        let unp_len = u32::from_le_bytes(file_bytes[4..8].try_into().ok()?) as usize;
-        if unp_len < 20 || unp_len > 512 * 1024 * 1024 {
-            return None;
-        }
-        let mut raw = vec![0u8; unp_len];
-        let cfg = zlib_rs::InflateConfig { window_bits: 15 };
-        let (slice, rc) = zlib_rs::decompress_slice(&mut raw, &file_bytes[8..], cfg);
-        if rc != zlib_rs::ReturnCode::Ok || slice.len() != unp_len {
-            return None;
-        }
-        let mut p = 0usize;
-        let read_u8 = |p: &mut usize| -> Option<u8> {
-            let v = *raw.get(*p)?;
-            *p += 1;
-            Some(v)
-        };
-        let read_u16 = |p: &mut usize| -> Option<u16> {
-            let s = raw.get(*p..*p + 2)?;
-            *p += 2;
-            Some(u16::from_le_bytes(s.try_into().ok()?))
-        };
-        let read_u32 = |p: &mut usize| -> Option<u32> {
-            let s = raw.get(*p..*p + 4)?;
-            *p += 4;
-            Some(u32::from_le_bytes(s.try_into().ok()?))
-        };
-        let read_i32 = |p: &mut usize| -> Option<i32> {
-            let s = raw.get(*p..*p + 4)?;
-            *p += 4;
-            Some(i32::from_le_bytes(s.try_into().ok()?))
-        };
-
-        if raw.get(0..4)? != G6HD_MAGIC {
-            return None;
-        }
-        p = 4;
-        if read_u32(&mut p)? != G6HD_VERSION {
-            return None;
-        }
-        let n_sh = read_u32(&mut p)? as usize;
-        let n_lay = read_u32(&mut p)? as usize;
-        let n_desc = read_u32(&mut p)? as usize;
-
-        let mut shaders = Vec::with_capacity(n_sh);
-        for _ in 0..n_sh {
-            let h: [u8; 16] = raw.get(p..p + 16)?.try_into().ok()?;
-            p += 16;
-            let len = read_u32(&mut p)? as usize;
-            let b = raw.get(p..p + len)?.to_vec();
-            p += len;
-            shaders.push((h, b));
-        }
-        let mut layouts = Vec::with_capacity(n_lay);
-        for _ in 0..n_lay {
-            let ne = read_u32(&mut p)? as usize;
-            let mut elems = Vec::with_capacity(ne);
-            for _ in 0..ne {
-                let sl = read_u16(&mut p)? as usize;
-                let sem = raw.get(p..p + sl)?.to_vec();
-                p += sl;
-                elems.push(HotInputElem {
-                    semantic_name: sem,
-                    semantic_index: read_u32(&mut p)?,
-                    format: read_u32(&mut p)?,
-                    input_slot: read_u32(&mut p)?,
-                    aligned_byte_offset: read_u32(&mut p)?,
-                    input_slot_class: read_i32(&mut p)?,
-                    instance_data_step_rate: read_u32(&mut p)?,
-                });
-            }
-            layouts.push(elems);
-        }
-        let mut descs = Vec::with_capacity(n_desc);
-        for _ in 0..n_desc {
-            let is_comp = read_u8(&mut p)? != 0;
-            let disk_key: [u8; 16] = raw.get(p..p + 16)?.try_into().ok()?;
-            p += 16;
-            let rts0_idx = read_u32(&mut p)?;
-            if is_comp {
-                let cs_shader_idx = read_u32(&mut p)?;
-                descs.push(HotDescEntry {
-                    is_comp: true,
-                    disk_key,
-                    rts0_idx,
-                    cs_shader_idx,
-                    rs_ptr_off: 0,
-                    zeroed_stream: Vec::new(),
-                    stage_refs: Vec::new(),
-                    layout_ptr_off: u16::MAX,
-                    layout_idx: u32::MAX,
-                });
-            } else {
-                let rs_ptr_off = read_u16(&mut p)?;
-                let slen = read_u16(&mut p)? as usize;
-                let z = raw.get(p..p + slen)?.to_vec();
-                p += slen;
-                let nsr = read_u8(&mut p)? as usize;
-                let mut stage_refs = Vec::with_capacity(nsr);
-                for _ in 0..nsr {
-                    stage_refs.push((read_u16(&mut p)?, read_u32(&mut p)?));
-                }
-                let layout_ptr_off = read_u16(&mut p)?;
-                let layout_idx = read_u32(&mut p)?;
-                descs.push(HotDescEntry {
-                    is_comp: false,
-                    disk_key,
-                    rts0_idx,
-                    cs_shader_idx: u32::MAX,
-                    rs_ptr_off,
-                    zeroed_stream: z,
-                    stage_refs,
-                    layout_ptr_off,
-                    layout_idx,
-                });
-            }
-        }
-        Some(Self {
-            shaders,
-            layouts,
-            descs,
-        })
-    }
-
-    fn build_runtime_layouts(&self) -> Vec<HotDescRuntimeLayout> {
-        self.layouts
-            .iter()
-            .map(|lay| {
-                let names: Vec<CString> = lay
-                    .iter()
-                    .map(|e| CString::new(e.semantic_name.as_slice()).unwrap_or_default())
-                    .collect();
-                let descs: Vec<D3D12_INPUT_ELEMENT_DESC> = lay
-                    .iter()
-                    .zip(names.iter())
-                    .map(|(e, nm)| D3D12_INPUT_ELEMENT_DESC {
-                        SemanticName: PCSTR(nm.as_ptr().cast()),
-                        SemanticIndex: e.semantic_index,
-                        Format: DXGI_FORMAT(e.format as i32),
-                        InputSlot: e.input_slot,
-                        AlignedByteOffset: e.aligned_byte_offset,
-                        InputSlotClass: D3D12_INPUT_CLASSIFICATION(e.input_slot_class),
-                        InstanceDataStepRate: e.instance_data_step_rate,
-                    })
-                    .collect();
-                HotDescRuntimeLayout {
-                    _names: names,
-                    descs,
-                }
-            })
-            .collect()
-    }
-}
-
-const MAX_HOT_DESC_SHADER_BYTES: usize = 32 * 1024 * 1024;
-
-struct HotDescRecorder {
-    path: PathBuf,
-    known_keys: FxHashSet<PsoCacheKey>,
-    known_shader_hashes: FxHashSet<[u8; 16]>,
-    known_shader_bytes: usize,
-    pending_shaders: Vec<([u8; 16], Vec<u8>)>,
-    pending_shader_map: FxHashMap<[u8; 16], u32>,
-    pending_layouts: Vec<Vec<HotInputElem>>,
-    pending_layout_map: FxHashMap<Vec<HotInputElem>, u32>,
-    pending_descs: Vec<HotDescEntry>,
-    last_add: Instant,
-}
-
-impl HotDescRecorder {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            known_keys: FxHashSet::default(),
-            known_shader_hashes: FxHashSet::default(),
-            known_shader_bytes: 0,
-            pending_shaders: Vec::new(),
-            pending_shader_map: FxHashMap::default(),
-            pending_layouts: Vec::new(),
-            pending_layout_map: FxHashMap::default(),
-            pending_descs: Vec::new(),
-            last_add: Instant::now(),
-        }
-    }
-
-    fn intern_shader(&mut self, dxil: &[u8]) -> u32 {
-        let h: [u8; 16] = blake3::hash(dxil).as_bytes()[0..16].try_into().unwrap();
-        if let Some(&id) = self.pending_shader_map.get(&h) {
-            return id;
-        }
-        if self.known_shader_hashes.insert(h) {
-            self.known_shader_bytes = self.known_shader_bytes.saturating_add(dxil.len());
-        }
-        let id = self.pending_shaders.len() as u32;
-        self.pending_shaders.push((h, dxil.to_vec()));
-        self.pending_shader_map.insert(h, id);
-        id
-    }
-
-    fn intern_layout(&mut self, elems: Vec<HotInputElem>) -> u32 {
-        if let Some(&id) = self.pending_layout_map.get(&elems) {
-            return id;
-        }
-        let id = self.pending_layouts.len() as u32;
-        self.pending_layout_map.insert(elems.clone(), id);
-        self.pending_layouts.push(elems);
-        id
-    }
-
-    fn take_pending_bundle(&mut self) -> Option<(PathBuf, HotDescBundle)> {
-        if self.pending_descs.is_empty() {
-            return None;
-        }
-        let bundle = HotDescBundle {
-            shaders: std::mem::take(&mut self.pending_shaders),
-            layouts: std::mem::take(&mut self.pending_layouts),
-            descs: std::mem::take(&mut self.pending_descs),
-        };
-        self.pending_shader_map.clear();
-        self.pending_layout_map.clear();
-        Some((self.path.clone(), bundle))
-    }
-}
-
-static HOT_DESC_RECORDER: OnceLock<Mutex<HotDescRecorder>> = OnceLock::new();
-
-fn hot_desc_recorder() -> &'static Mutex<HotDescRecorder> {
-    HOT_DESC_RECORDER.get_or_init(|| {
-        let is_warp = device::gpu().is_some_and(|g| g.caps.is_warp);
-        Mutex::new(HotDescRecorder::new(pso_hot_descs_path(is_warp)))
-    })
-}
-
-fn seed_known_desc_state(bundle: &HotDescBundle) {
-    let mut rec = hot_desc_recorder().lock();
-    for d in &bundle.descs {
-        rec.known_keys.insert(PsoCacheKey {
-            is_comp: d.is_comp,
-            disk_key: d.disk_key,
-        });
-    }
-    for (h, bytes) in &bundle.shaders {
-        if rec.known_shader_hashes.insert(*h) {
-            rec.known_shader_bytes = rec.known_shader_bytes.saturating_add(bytes.len());
-        }
-    }
-}
-
-fn capture_gfx_hot_desc(disk_key: [u8; 16], rts0_idx: u32, stream_bytes: &[u8]) {
-    if !safety::pso_bg_prewarm_enabled() || device::gpu().is_none_or(|g| g.caps.is_warp) {
-        return;
-    }
-    let key = PsoCacheKey {
-        is_comp: false,
-        disk_key,
-    };
-    {
-        let rec = hot_desc_recorder().lock();
-        if rec.known_keys.contains(&key) {
-            return;
-        }
-    }
-    let Some(bp) = pso_stream_key::extract_stream_blueprint(stream_bytes) else {
-        return;
-    };
-    let mut layout_elems: Option<Vec<HotInputElem>> = None;
-    if let (Some(_), true) = (bp.input_layout_ptr_off, !bp.input_elems_ptr.is_null() && bp.input_elems_cnt > 0) {
-        let cnt = bp.input_elems_cnt as usize;
-        let mut elems = Vec::with_capacity(cnt);
-        for i in 0..cnt {
-            let e = unsafe { std::slice::from_raw_parts(bp.input_elems_ptr.add(i * 32), 32) };
-            let name_ptr = u64::from_le_bytes(e[0..8].try_into().unwrap()) as *const i8;
-            let sem = if !name_ptr.is_null() {
-                unsafe { CStr::from_ptr(name_ptr) }.to_bytes().to_vec()
-            } else {
-                Vec::new()
-            };
-            elems.push(HotInputElem {
-                semantic_name: sem,
-                semantic_index: u32::from_le_bytes(e[8..12].try_into().unwrap()),
-                format: u32::from_le_bytes(e[12..16].try_into().unwrap()),
-                input_slot: u32::from_le_bytes(e[16..20].try_into().unwrap()),
-                aligned_byte_offset: u32::from_le_bytes(e[20..24].try_into().unwrap()),
-                input_slot_class: i32::from_le_bytes(e[24..28].try_into().unwrap()),
-                instance_data_step_rate: u32::from_le_bytes(e[28..32].try_into().unwrap()),
-            });
-        }
-        layout_elems = Some(elems);
-    }
-
-    let mut rec = hot_desc_recorder().lock();
-    if rec.known_keys.contains(&key) {
-        return;
-    }
-    // Check bounded shader pool budget so `pso_hot_descs` stays compact (~6-12 MiB on disk).
-    let mut extra_sh_bytes = 0usize;
-    let mut stage_slices: Vec<(u16, &[u8], [u8; 16])> = Vec::with_capacity(bp.stage_ptrs.len());
-    for (off, ptr, len) in bp.stage_ptrs {
-        let dxil = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let h: [u8; 16] = blake3::hash(dxil).as_bytes()[0..16].try_into().unwrap();
-        if !rec.known_shader_hashes.contains(&h) && !stage_slices.iter().any(|x| x.2 == h) {
-            extra_sh_bytes = extra_sh_bytes.saturating_add(dxil.len());
-        }
-        stage_slices.push((off, dxil, h));
-    }
-    if rec.known_shader_bytes.saturating_add(extra_sh_bytes) > MAX_HOT_DESC_SHADER_BYTES {
-        return;
-    }
-    rec.known_keys.insert(key);
-    let mut stage_refs = Vec::with_capacity(stage_slices.len());
-    for (off, dxil, _) in stage_slices {
-        let sid = rec.intern_shader(dxil);
-        stage_refs.push((off, sid));
-    }
-    let (layout_ptr_off, layout_idx) = match (bp.input_layout_ptr_off, layout_elems) {
-        (Some(off), Some(elems)) => (off, rec.intern_layout(elems)),
-        _ => (u16::MAX, u32::MAX),
-    };
-    rec.pending_descs.push(HotDescEntry {
-        is_comp: false,
-        disk_key,
-        rts0_idx,
-        cs_shader_idx: u32::MAX,
-        rs_ptr_off: bp.root_sig_ptr_off,
-        zeroed_stream: bp.zeroed_stream,
-        stage_refs,
-        layout_ptr_off,
-        layout_idx,
-    });
-    rec.last_add = Instant::now();
-}
-
-fn capture_comp_hot_desc(disk_key: [u8; 16], rts0_idx: u32, cs_bytes: &[u8]) {
-    if !safety::pso_bg_prewarm_enabled() || device::gpu().is_none_or(|g| g.caps.is_warp) {
-        return;
-    }
-    let key = PsoCacheKey {
-        is_comp: true,
-        disk_key,
-    };
-    {
-        let rec = hot_desc_recorder().lock();
-        if rec.known_keys.contains(&key) {
-            return;
-        }
-    }
-    let mut rec = hot_desc_recorder().lock();
-    if rec.known_keys.contains(&key) {
-        return;
-    }
-    let ch: [u8; 16] = blake3::hash(cs_bytes).as_bytes()[0..16].try_into().unwrap();
-    let extra_sh_bytes = if rec.known_shader_hashes.contains(&ch) {
-        0
-    } else {
-        cs_bytes.len()
-    };
-    if rec.known_shader_bytes.saturating_add(extra_sh_bytes) > MAX_HOT_DESC_SHADER_BYTES {
-        return;
-    }
-    rec.known_keys.insert(key);
-    let cs_shader_idx = rec.intern_shader(cs_bytes);
-    rec.pending_descs.push(HotDescEntry {
-        is_comp: true,
-        disk_key,
-        rts0_idx,
-        cs_shader_idx,
-        rs_ptr_off: 0,
-        zeroed_stream: Vec::new(),
-        stage_refs: Vec::new(),
-        layout_ptr_off: u16::MAX,
-        layout_idx: u32::MAX,
-    });
-    rec.last_add = Instant::now();
-}
-
-fn merge_bundles(mut base: HotDescBundle, add: HotDescBundle) -> HotDescBundle {
-    let mut sh_map: FxHashMap<[u8; 16], u32> = FxHashMap::default();
-    for (i, (h, _)) in base.shaders.iter().enumerate() {
-        sh_map.insert(*h, i as u32);
-    }
-    let mut sh_remap = vec![0u32; add.shaders.len()];
-    for (i, (h, bytes)) in add.shaders.into_iter().enumerate() {
-        let id = *sh_map.entry(h).or_insert_with(|| {
-            let nid = base.shaders.len() as u32;
-            base.shaders.push((h, bytes));
-            nid
-        });
-        sh_remap[i] = id;
-    }
-    let mut lay_map: FxHashMap<Vec<HotInputElem>, u32> = FxHashMap::default();
-    for (i, l) in base.layouts.iter().enumerate() {
-        lay_map.insert(l.clone(), i as u32);
-    }
-    let mut lay_remap = vec![0u32; add.layouts.len()];
-    for (i, l) in add.layouts.into_iter().enumerate() {
-        let id = *lay_map.entry(l.clone()).or_insert_with(|| {
-            let nid = base.layouts.len() as u32;
-            base.layouts.push(l);
-            nid
-        });
-        lay_remap[i] = id;
-    }
-    let mut seen: FxHashSet<PsoCacheKey> = base
-        .descs
-        .iter()
-        .map(|d| PsoCacheKey {
-            is_comp: d.is_comp,
-            disk_key: d.disk_key,
-        })
-        .collect();
-    for mut d in add.descs {
-        let k = PsoCacheKey {
-            is_comp: d.is_comp,
-            disk_key: d.disk_key,
-        };
-        if !seen.insert(k) {
-            continue;
-        }
-        if d.is_comp {
-            d.cs_shader_idx = sh_remap[d.cs_shader_idx as usize];
-        } else {
-            for (_, si) in &mut d.stage_refs {
-                *si = sh_remap[*si as usize];
-            }
-            if d.layout_idx != u32::MAX {
-                d.layout_idx = lay_remap[d.layout_idx as usize];
-            }
-        }
-        base.descs.push(d);
-    }
-    base
-}
-
-fn flush_hot_pso_descs_if_dirty(force: bool) {
-    let Some(mtx) = HOT_DESC_RECORDER.get() else {
-        return;
-    };
-    let taken = {
-        let Some(mut rec) = mtx.try_lock_for(Duration::from_millis(100)) else {
-            return;
-        };
-        if rec.pending_descs.is_empty() {
-            return;
-        }
-        if !force && rec.pending_descs.len() < 4096 && rec.last_add.elapsed() < Duration::from_secs(3) {
-            return;
-        }
-        rec.take_pending_bundle()
-    };
-    let Some((path, pending)) = taken else {
-        return;
-    };
-    let merged = if let Ok(existing_bytes) = std::fs::read(&path) {
-        if let Some(existing) = HotDescBundle::decode_compressed(&existing_bytes) {
-            merge_bundles(existing, pending)
-        } else {
-            safety::log_line(&format!(
-                "WARN: NativePipeline Hot PSO Descs v6: refusing to overwrite undecodable existing {}",
-                path.display()
-            ));
-            return;
-        }
-    } else {
-        pending
-    };
-    let n_desc = merged.descs.len();
-    let n_sh = merged.shaders.len();
-    let n_lay = merged.layouts.len();
-    if let Some(encoded) = merged.encode_compressed() {
-        let tmp = path.with_extension("bin.tmp");
-        if std::fs::write(&tmp, &encoded).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-            safety::log_line(&format!(
-                "NativePipeline Hot PSO Descs v6 flushed: {} ({:.2} MiB, descs={n_desc}, shaders={n_sh}, layouts={n_lay})",
-                path.display(),
-                encoded.len() as f64 / (1024.0 * 1024.0),
-            ));
-        }
-    }
-}
-
-fn rehydrate_gfx_stream_bytes(
-    entry: &HotDescEntry,
-    rs_raw: usize,
-    shaders: &[([u8; 16], Vec<u8>)],
-    layouts: &[HotDescRuntimeLayout],
-) -> Option<Vec<u8>> {
-    let mut buf = entry.zeroed_stream.clone();
-    let rs_off = entry.rs_ptr_off as usize;
-    if rs_off + 8 > buf.len() {
-        return None;
-    }
-    buf[rs_off..rs_off + 8].copy_from_slice(&(rs_raw as u64).to_le_bytes());
-    for &(off, si) in &entry.stage_refs {
-        let off = off as usize;
-        let (_, dxil) = shaders.get(si as usize)?;
-        if off + 16 > buf.len() {
-            return None;
-        }
-        let ptr = dxil.as_ptr() as u64;
-        buf[off..off + 8].copy_from_slice(&ptr.to_le_bytes());
-    }
-    if entry.layout_ptr_off != u16::MAX && entry.layout_idx != u32::MAX {
-        let loff = entry.layout_ptr_off as usize;
-        let lay = layouts.get(entry.layout_idx as usize)?;
-        if loff + 8 > buf.len() {
-            return None;
-        }
-        let ptr = if lay.descs.is_empty() {
-            0u64
-        } else {
-            lay.descs.as_ptr() as u64
-        };
-        buf[loff..loff + 8].copy_from_slice(&ptr.to_le_bytes());
-    }
-    Some(buf)
-}
-
-fn bg_prewarm_one_entry(
-    entry: &HotDescEntry,
-    bundle: &HotDescBundle,
-    layouts: &[HotDescRuntimeLayout],
-    pl: &PsoDiskLibrary,
-    debug_enabled: bool,
-) {
-    let slot = pso_slot(entry.is_comp, entry.disk_key, 0);
-    if slot.val.get().is_some() {
-        BG_SKIPPED_ALREADY_LOADED.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    let Some(_load_guard) = slot.load_lock.try_lock() else {
-        BG_YIELDED_TO_FG.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    if slot.val.get().is_some() {
-        BG_SKIPPED_ALREADY_LOADED.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    let Some(rs) = get_or_create_rts0(entry.rts0_idx) else {
-        return;
-    };
-    let wname = pso_stream_key::format_pso_wname(entry.is_comp, &entry.disk_key);
-    let t0 = Instant::now();
-    let loaded: Option<ID3D12PipelineState> = if entry.is_comp {
-        let Some((_, cs_dxil)) = bundle.shaders.get(entry.cs_shader_idx as usize) else {
-            return;
-        };
-        if pso_stream_key::hash_pc_comp_pso(cs_dxil) != entry.disk_key {
-            BG_PARITY_FAIL.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        BG_PARITY_OK.fetch_add(1, Ordering::Relaxed);
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: cs_dxil.as_ptr().cast(),
-                BytecodeLength: cs_dxil.len(),
-            },
-            ..Default::default()
-        };
-        let _lg = lock_plib_for_load(pl, debug_enabled);
-        let res = unsafe {
-            pl.lib
-                .LoadComputePipeline::<_, ID3D12PipelineState>(PCWSTR(wname.as_ptr()), &desc)
-        };
-        // Drop our cloned `rs` held inside `ManuallyDrop` before returning.
-        let mut md = desc.pRootSignature;
-        unsafe { std::mem::ManuallyDrop::drop(&mut md) };
-        match res {
-            Ok(p) => Some(p),
-            Err(e) => {
-                record_plib_load_miss(
-                    "comp",
-                    true,
-                    pl.has_loaded_cache,
-                    &entry.disk_key,
-                    &e,
-                    t0.elapsed().as_micros() as u64,
-                );
-                None
-            }
-        }
-    } else {
-        let Some(stream_buf) =
-            rehydrate_gfx_stream_bytes(entry, rs.as_raw() as usize, &bundle.shaders, layouts)
-        else {
-            return;
-        };
-        if pso_stream_key::hash_pc_pso_stream(&stream_buf) != entry.disk_key {
-            BG_PARITY_FAIL.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        BG_PARITY_OK.fetch_add(1, Ordering::Relaxed);
-        let sdesc = D3D12_PIPELINE_STATE_STREAM_DESC {
-            SizeInBytes: stream_buf.len(),
-            pPipelineStateSubobjectStream: stream_buf.as_ptr().cast_mut().cast(),
-        };
-        let _lg = lock_plib_for_load(pl, debug_enabled);
-        match unsafe {
-            pl.lib
-                .LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(wname.as_ptr()), &sdesc)
-        } {
-            Ok(p) => Some(p),
-            Err(e) => {
-                record_plib_load_miss(
-                    "gfx",
-                    true,
-                    pl.has_loaded_cache,
-                    &entry.disk_key,
-                    &e,
-                    t0.elapsed().as_micros() as u64,
-                );
-                None
-            }
-        }
-    };
-
-    if let Some(pso) = loaded {
-        let us = t0.elapsed().as_micros() as u64;
-        if crate::vram_ledger::enabled() {
-            crate::vram_ledger::track_pso(&pso);
-        }
-        diag_register_known_pso(pso.as_raw() as usize);
-        if slot.val.set(Some(pso)).is_ok() {
-            slot.loaded_by_bg.store(true, Ordering::Release);
-            TOTAL_PSO_DISK_HITS.fetch_add(1, Ordering::Relaxed);
-            TOTAL_PSO_COMPILED.fetch_add(1, Ordering::Relaxed);
-            BG_DISK_HIT_US.fetch_add(us, Ordering::Relaxed);
-            if entry.is_comp {
-                BG_DISK_HIT_COMP.fetch_add(1, Ordering::Relaxed);
-            } else {
-                BG_DISK_HIT_GFX.fetch_add(1, Ordering::Relaxed);
-            }
-            if crate::present::world_anchor_reached() {
-                BG_DISK_HIT_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
-            } else {
-                BG_DISK_HIT_PRE_ANCHOR.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    } else {
-        BG_DISK_MISS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-static BG_PREWARM_STARTED: Once = Once::new();
 static PLIB_WARM_OPEN_STARTED: Once = Once::new();
 
-/// Starts the Tier-3 bounded background active-set `ID3D12PipelineLibrary1` prewarm pool
-/// immediately after device initialization (before `WORLD_ANCHOR`), or warms the disk pipeline
-/// library file handle in the background when on-demand PSO mode is active.
+/// Arms `CreateBgScheduler`, warms the disk pipeline library in the background, and prebuilds
+/// common internal helper DSV PSOs immediately after device initialization (before `WORLD_ANCHOR`).
+/// Under emergency rollback `GTA6_PSO_EAGER=0`, only warms `G6PR` + `PsoDiskLibrary` with zero
+/// legacy background prewarm pools.
 pub fn start_bg_prewarm_if_enabled() {
     if crate::blackbox::is_prewarm_mode() {
         return;
     }
-    if !safety::pso_bg_prewarm_enabled() {
-        if pso_ondemand_enabled() {
-            PLIB_WARM_OPEN_STARTED.call_once(|| {
-                let _ = std::thread::Builder::new()
-                    .name("gta6-pso-plib-init".into())
-                    .spawn(|| {
-                        let _guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
-                        if safety::is_submission_frozen() {
-                            return;
-                        }
-                        let _ = g6pr_store();
-                        if pso_hot_prewarm_enabled() {
-                            // Eagerly arm the hot prewarm pool at ~0.59s (right after device init)
-                            // so workers are immediately ready as soon as `pso_disk_lib()` opens.
-                            let _ = hot_prewarm_pool();
-                        }
-                        let _ = pso_disk_lib();
-                    });
-            });
-        }
+    if pso_eager_enabled() {
+        PLIB_WARM_OPEN_STARTED.call_once(|| {
+            // IMPORTANT: `start_bg_prewarm_if_enabled()` is invoked from inside `device::gpu()`'s
+            // `OnceLock::get_or_init`. Never call `create_bg_scheduler()` synchronously here
+            // (its helpers touch `device::gpu()`), or `OnceLock` will re-entrantly self-deadlock.
+            let _ = std::thread::Builder::new()
+                .name("gta6-pso-eager-init".into())
+                .spawn(|| {
+                    let _guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
+                    if is_create_bg_stopping() {
+                        return;
+                    }
+                    // Wait for `device::gpu()` `OnceLock::get_or_init` on the main thread to
+                    // finish publishing before calling helpers that read `device::try_gpu()`.
+                    let _ = device::gpu();
+                    if is_create_bg_stopping() {
+                        return;
+                    }
+                    let _ = g6pr_store();
+                    let _ = create_bg_scheduler();
+                    let _ = pso_disk_lib();
+                    if is_create_bg_stopping() {
+                        return;
+                    }
+                    // Prebuild N1 (`T2_PS_DEPTH_UPSCALE`) & N2 (`DSV->UAV` blit) common DSV
+                    // formats `[40, 20, 45]` off-RT before `WORLD_ANCHOR` so 3D steady state has
+                    // `internal_helper_pso == 0`.
+                    crate::cmdlist::prebuild_common_depth_upscale_psos();
+                    crate::mem_support::prebuild_common_dsv_blit_psos();
+                });
+        });
         return;
     }
-    BG_PREWARM_STARTED.call_once(|| {
-        let n_threads = safety::pso_bg_prewarm_threads();
-        let _ = std::thread::Builder::new()
-            .name("gta6-pso-bg-init".into())
-            .spawn(move || {
-                let _bg_init_guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
-                let Some(g) = device::gpu() else {
-                    return;
-                };
-                let desc_path = pso_hot_descs_path(g.caps.is_warp);
-                let Ok(file_bytes) = std::fs::read(&desc_path) else {
-                    safety::log_line(&format!(
-                        "NativePipeline BG Prewarm: active-set blueprint {} not found yet (will capture on this run)",
-                        desc_path.display()
-                    ));
-                    return;
-                };
-                let t_load = Instant::now();
-                let Some(mut bundle) = HotDescBundle::decode_compressed(&file_bytes) else {
-                    safety::log_line(&format!(
-                        "WARN: NativePipeline BG Prewarm: failed to decode {}",
-                        desc_path.display()
-                    ));
-                    return;
-                };
-                seed_known_desc_state(&bundle);
-
-                // Filter to historical `HotPsoKeys` active set if non-empty.
-                let hot_keys_snapshot: FxHashSet<[u8; 16]> = hot_pso_keys().read().keys.clone();
-                if !hot_keys_snapshot.is_empty() {
-                    bundle.descs.retain(|d| hot_keys_snapshot.contains(&d.disk_key));
-                }
-                if bundle.descs.is_empty() {
-                    return;
-                }
-
-                // Ensure `G6PR` & `ID3D12PipelineLibrary1` are initialized.
-                let _ = g6pr_store();
-                let Some(pl) = pso_disk_lib() else {
-                    return;
-                };
-                if !pl.has_loaded_cache {
-                    safety::log_line(
-                        "NativePipeline BG Prewarm: disk cache empty (cold run) — skipping bg LoadPipeline",
-                    );
-                    return;
-                }
-
-                let total_items = bundle.descs.len();
-                let runtime_layouts = Arc::new(bundle.build_runtime_layouts());
-                let bundle = Arc::new(bundle);
-                let cursor = Arc::new(AtomicUsize::new(0));
-                let debug_enabled = g.debug_enabled;
-
-                safety::log_line(&format!(
-                    "NativePipeline BG Prewarm started: threads={n_threads} active_set={total_items} shaders={} layouts={} (decoded in {:.1}ms)",
-                    bundle.shaders.len(),
-                    bundle.layouts.len(),
-                    t_load.elapsed().as_secs_f64() * 1000.0
-                ));
-
-                let mut handles = Vec::with_capacity(n_threads);
-                for wi in 0..n_threads {
-                    let b = Arc::clone(&bundle);
-                    let lays = Arc::clone(&runtime_layouts);
-                    let cur = Arc::clone(&cursor);
-                    let pl_w = Arc::clone(&pl);
-                    if let Ok(h) = std::thread::Builder::new()
-                        .name(format!("gta6-pso-bg-{wi}"))
-                        .spawn(move || {
-                            let _bg_w_guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
-                            unsafe {
-                                let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
-                                    windows_sys::Win32::System::Threading::GetCurrentThread(),
-                                    -1, // THREAD_PRIORITY_BELOW_NORMAL
-                                );
-                            }
-                            loop {
-                                if safety::is_submission_frozen() {
-                                    break;
-                                }
-                                // Yield politely whenever foreground is loading/compiling.
-                                if FG_LOADING_PLIB.load(Ordering::Relaxed) > 0
-                                    || PSO_COMPILING.load(Ordering::Relaxed) > 0
-                                {
-                                    std::thread::yield_now();
-                                }
-                                let idx = cur.fetch_add(1, Ordering::Relaxed);
-                                if idx >= b.descs.len() {
-                                    break;
-                                }
-                                bg_prewarm_one_entry(&b.descs[idx], &b, &lays, &pl_w, debug_enabled);
-                            }
-                        })
-                    {
-                        handles.push(h);
+    if pso_ondemand_enabled() {
+        PLIB_WARM_OPEN_STARTED.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("gta6-pso-plib-init".into())
+                .spawn(|| {
+                    let _guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
+                    if safety::is_submission_frozen() {
+                        return;
                     }
-                }
-                drop(pl);
-                for h in handles {
-                    let _ = h.join();
-                }
-                // `bundle` and `runtime_layouts` drop here -> 0 MiB steady-state blueprint RAM!
-                safety::log_line(&format!(
-                    "NativePipeline BG Prewarm finished in {:.2}s: pre_anchor={} post_anchor={} gfx={} comp={} skipped_loaded={} yielded_fg={} miss_skipped={} parity_ok={} parity_fail={}",
-                    t_load.elapsed().as_secs_f64(),
-                    BG_DISK_HIT_PRE_ANCHOR.load(Ordering::Relaxed),
-                    BG_DISK_HIT_POST_ANCHOR.load(Ordering::Relaxed),
-                    BG_DISK_HIT_GFX.load(Ordering::Relaxed),
-                    BG_DISK_HIT_COMP.load(Ordering::Relaxed),
-                    BG_SKIPPED_ALREADY_LOADED.load(Ordering::Relaxed),
-                    BG_YIELDED_TO_FG.load(Ordering::Relaxed),
-                    BG_DISK_MISS_SKIPPED.load(Ordering::Relaxed),
-                    BG_PARITY_OK.load(Ordering::Relaxed),
-                    BG_PARITY_FAIL.load(Ordering::Relaxed),
-                ));
-            });
-    });
+                    let _ = g6pr_store();
+                    let _ = pso_disk_lib();
+                });
+        });
+    }
 }
 
 fn pso_disk_lib() -> Option<Arc<PsoDiskLibrary>> {
@@ -3431,13 +2741,28 @@ fn pso_disk_lib() -> Option<Arc<PsoDiskLibrary>> {
                             return;
                         }
                         if let Some(pl) = pso_disk_lib() {
-                            if pl.flush_requested.swap(false, Ordering::AcqRel) {
-                                pl.flush_to_disk_tagged(None);
+                            if pl.flush_requested.load(Ordering::Acquire) {
+                                let in_world = crate::present::world_anchor_reached();
+                                let p0_waiters = P0_ACTIVE_WAITERS.load(Ordering::Acquire);
+                                if pso_eager_enabled()
+                                    && !should_request_in3d_plib_flush(
+                                        pl.loaded_bytes,
+                                        in_world,
+                                        p0_waiters,
+                                    )
+                                {
+                                    if in_world && pl.loaded_bytes >= LARGE_PLIB_IN3D_DEFER_BYTES {
+                                        pl.flush_requested.store(false, Ordering::Release);
+                                        IN3D_PLIB_SERIALIZE_DEFERRED
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else if pl.flush_requested.swap(false, Ordering::AcqRel) {
+                                    pl.flush_to_disk_tagged(None);
+                                }
                             }
                         }
                         flush_hot_pso_keys_if_dirty(false);
-                        flush_hot_pso_descs_if_dirty(false);
-                        flush_heavy_pso_keys_if_dirty(false);
+                        flush_premat_dyn_keys_if_dirty(false);
                     }
                 });
             let loaded_bytes = backing.len() as u64;
@@ -3475,7 +2800,21 @@ impl PsoDiskLibrary {
                 let n = self.dirty_count.fetch_add(1, Ordering::Relaxed) + 1;
                 self.dirty_compile_ms.fetch_add(compile_ms, Ordering::Relaxed);
                 if compile_ms >= 50 || (n % 16) == 0 {
-                    self.flush_requested.store(true, Ordering::Release);
+                    if pso_eager_enabled() {
+                        let in_world = crate::present::world_anchor_reached();
+                        let p0_waiters = P0_ACTIVE_WAITERS.load(Ordering::Acquire);
+                        if should_request_in3d_plib_flush(self.loaded_bytes, in_world, p0_waiters) {
+                            self.flush_requested.store(true, Ordering::Release);
+                        } else if in_world && self.loaded_bytes >= LARGE_PLIB_IN3D_DEFER_BYTES {
+                            IN3D_PLIB_SERIALIZE_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            // Small library deferred transiently while RT waits on P0; flusher
+                            // thread will pick it up once `P0_ACTIVE_WAITERS == 0`.
+                            self.flush_requested.store(true, Ordering::Release);
+                        }
+                    } else {
+                        self.flush_requested.store(true, Ordering::Release);
+                    }
                 }
             }
             Err(e) if (e.code().0 as u32) != 0x8007_0057 => {
@@ -3531,14 +2870,13 @@ impl PsoDiskLibrary {
 }
 
 pub fn flush_disk_cache_bounded(timeout: Duration) -> bool {
-    flush_disk_cache_bounded_inner(timeout, false)
+    flush_disk_cache_bounded_inner(timeout)
 }
 
 /// Strictly bounded, low-memory exit flush used by the host RAM breaker:
-/// avoids multi-MiB HotDescBundle zlib re-read/re-compression when physical RAM is exhausted,
-/// and runs all lock/file I/O on a helper thread bounded by `timeout` so teardown never blocks.
+/// runs all lock/file I/O on a helper thread bounded by `timeout` so teardown never blocks.
 pub fn flush_disk_cache_bounded_ram_safe(timeout: Duration) -> bool {
-    flush_disk_cache_bounded_inner(timeout, true)
+    flush_disk_cache_bounded_inner(timeout)
 }
 
 /// Decides whether a bounded pre-exit flush should re-serialize the entire `ID3D12PipelineLibrary1`.
@@ -3566,16 +2904,13 @@ pub(crate) fn should_flush_plib_on_bounded_exit(
     true
 }
 
-fn flush_disk_cache_bounded_inner(timeout: Duration, skip_heavy_descs: bool) -> bool {
+fn flush_disk_cache_bounded_inner(timeout: Duration) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawn_res = std::thread::Builder::new()
         .name("gta6-pso-exit-flush".into())
         .spawn(move || {
             flush_hot_pso_keys_if_dirty(true);
-            if !skip_heavy_descs {
-                flush_hot_pso_descs_if_dirty(true);
-            }
-            flush_heavy_pso_keys_if_dirty(true);
+            flush_premat_dyn_keys_if_dirty(true);
             flush_target_capture_if_dirty();
             maybe_dump_bound_psos_diag("exit_flush");
             let pl_opt = PSO_DISK_LIB
@@ -3652,13 +2987,9 @@ fn note_ram_hit_and_return(
     out_pso: *mut *mut c_void,
 ) -> i32 {
     TOTAL_PSO_RAM_HITS.fetch_add(1, Ordering::Relaxed);
-    if slot.loaded_by_bg.load(Ordering::Acquire) && !slot.fg_claimed.swap(true, Ordering::AcqRel) {
-        BG_CLAIMED_BY_FG.fetch_add(1, Ordering::Relaxed);
-    } else {
-        let first = slot.first_rage_hash.load(Ordering::Relaxed);
-        if first != 0 && key_u64 != 0 && first != key_u64 {
-            DISK_KEY_CROSS_RAGE_DEDUP_HITS.fetch_add(1, Ordering::Relaxed);
-        }
+    let first = slot.first_rage_hash.load(Ordering::Relaxed);
+    if first != 0 && key_u64 != 0 && first != key_u64 {
+        DISK_KEY_CROSS_RAGE_DEDUP_HITS.fetch_add(1, Ordering::Relaxed);
     }
     match cached {
         Some(pso) => {
@@ -4283,31 +3614,6 @@ static OD_LRU_PEAK_LIVE: AtomicU64 = AtomicU64::new(0);
 static OD_LRU_EVICTS: AtomicU64 = AtomicU64::new(0);
 static OD_LRU_EVICT_DEFERRED_HOT: AtomicU64 = AtomicU64::new(0);
 
-/// `GTA6_PSO_HEAVY_US` (default `5000` us = 5.0 ms): latency threshold for recording and
-/// selectively background-prewarming heavy PC PSOs from the empirical data table.
-#[inline]
-pub fn pso_heavy_threshold_us() -> u64 {
-    static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("GTA6_PSO_HEAVY_US")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map_or(5_000, |n| n.clamp(500, 1_000_000))
-    })
-}
-
-/// `GTA6_PSO_HEAVY_MAX` (default `256`; `0` disables heavy-PSO background prewarm).
-#[inline]
-pub fn pso_heavy_prewarm_max() -> usize {
-    static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("GTA6_PSO_HEAVY_MAX")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map_or(256, |n| n.min(512))
-    })
-}
-
 static OD_PREWARM_N: AtomicU64 = AtomicU64::new(0);
 static OD_PREWARM_US: AtomicU64 = AtomicU64::new(0);
 static OD_PREWARM_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -4381,266 +3687,6 @@ fn record_ondemand_mat_latency(us: u64, post_anchor: bool, is_rebind: bool) {
     }
 }
 
-#[derive(Clone)]
-struct HeavyPsoRecord {
-    is_comp: bool,
-    is_mesh: bool,
-    disk_key: [u8; 16],
-    max_us: u64,
-    rage_hash: u64,
-    post_anchor: bool,
-    payload_bytes: u64,
-}
-
-fn pso_heavy_keys_path(is_warp: bool) -> PathBuf {
-    let wave = shaders::selected_wave();
-    let kind = if is_warp {
-        "warp_"
-    } else if safety::diag_shaders_enabled() {
-        "diag_"
-    } else {
-        ""
-    };
-    safety::build_dir().join(format!("pso_heavy_keys_{kind}w{wave}_v6.tsv"))
-}
-
-fn parse_heavy_keys_tsv(text: &str) -> Vec<HeavyPsoRecord> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let s = line.trim();
-        if s.is_empty() || s.starts_with('#') || s.starts_with("kind\t") {
-            continue;
-        }
-        let cols: Vec<&str> = s.split('\t').collect();
-        if cols.len() < 3 {
-            continue;
-        }
-        let (is_comp, is_mesh) = match cols[0].trim() {
-            "comp" => (true, false),
-            "mesh" => (false, true),
-            "gfx" => (false, false),
-            _ => continue,
-        };
-        let key_hex = cols[1].trim();
-        if key_hex.len() != 32 || !key_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let mut disk_key = [0u8; 16];
-        let mut ok = true;
-        for i in 0..16 {
-            if let Ok(v) = u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16) {
-                disk_key[i] = v;
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if !ok {
-            continue;
-        }
-        let Ok(max_us) = cols[2].trim().parse::<u64>() else {
-            continue;
-        };
-        let rage_hash = cols
-            .get(3)
-            .and_then(|v| {
-                let t = v.trim();
-                let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
-                u64::from_str_radix(t, 16).ok()
-            })
-            .unwrap_or(0);
-        let post_anchor = cols.get(4).is_some_and(|v| v.trim() == "1");
-        let payload_bytes = cols
-            .get(5)
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        out.push(HeavyPsoRecord {
-            is_comp,
-            is_mesh,
-            disk_key,
-            max_us,
-            rage_hash,
-            post_anchor,
-            payload_bytes,
-        });
-    }
-    out
-}
-
-fn parse_heavy_keys_g6pr_hash(text: &str) -> Option<u64> {
-    for line in text.lines().take(4) {
-        let s = line.trim();
-        if let Some(rest) = s.strip_prefix("# g6pr_hash=") {
-            let t = rest
-                .trim()
-                .strip_prefix("0x")
-                .or_else(|| rest.trim().strip_prefix("0X"))
-                .unwrap_or(rest.trim());
-            if let Ok(v) = u64::from_str_radix(t, 16) {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
-#[allow(dead_code)]
-fn format_heavy_keys_tsv(records: &[HeavyPsoRecord]) -> String {
-    format_heavy_keys_tsv_versioned(0, records)
-}
-
-fn format_heavy_keys_tsv_versioned(g6pr_hash: u64, records: &[HeavyPsoRecord]) -> String {
-    let mut out = String::new();
-    if g6pr_hash != 0 {
-        use std::fmt::Write as _;
-        let _ = writeln!(out, "# g6pr_hash={g6pr_hash:#018x}");
-    }
-    out.push_str("kind\tdisk_key\tlat_us\trage_hash\tpost_anchor\tpayload_bytes\n");
-    for r in records {
-        let kind = if r.is_comp {
-            "comp"
-        } else if r.is_mesh {
-            "mesh"
-        } else {
-            "gfx"
-        };
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            out,
-            "{kind}\t{}\t{}\t{:#018x}\t{}\t{}",
-            hex16(&r.disk_key),
-            r.max_us,
-            r.rage_hash,
-            u8::from(r.post_anchor),
-            r.payload_bytes,
-        );
-    }
-    out
-}
-
-fn build_heavy_prewarm_target_set(
-    seed: &[(bool, [u8; 16], u32)],
-    disk_records: &[HeavyPsoRecord],
-    threshold_us: u64,
-    max_keys: usize,
-) -> FxHashSet<PsoCacheKey> {
-    if max_keys == 0 {
-        return FxHashSet::default();
-    }
-    let mut best: FxHashMap<PsoCacheKey, u64> = FxHashMap::default();
-    for &(is_comp, disk_key, us) in seed {
-        let u = us as u64;
-        if u >= threshold_us {
-            let k = PsoCacheKey { is_comp, disk_key };
-            best.entry(k).and_modify(|v| *v = (*v).max(u)).or_insert(u);
-        }
-    }
-    for r in disk_records {
-        if r.max_us >= threshold_us {
-            let k = PsoCacheKey {
-                is_comp: r.is_comp,
-                disk_key: r.disk_key,
-            };
-            best.entry(k)
-                .and_modify(|v| *v = (*v).max(r.max_us))
-                .or_insert(r.max_us);
-        }
-    }
-    let mut ranked: Vec<(PsoCacheKey, u64)> = best.into_iter().collect();
-    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.disk_key.cmp(&b.0.disk_key)));
-    ranked.truncate(max_keys);
-    ranked.into_iter().map(|(k, _)| k).collect()
-}
-
-struct HeavyPsoRecorder {
-    path: PathBuf,
-    g6pr_hash: u64,
-    entries: FxHashMap<PsoCacheKey, HeavyPsoRecord>,
-    dirty: bool,
-    last_flush: Instant,
-}
-
-static HEAVY_PSO_RECORDER: OnceLock<Mutex<HeavyPsoRecorder>> = OnceLock::new();
-static HEAVY_PREWARM_TARGETS: OnceLock<FxHashSet<PsoCacheKey>> = OnceLock::new();
-static HEAVY_PREWARM_TX: OnceLock<std::sync::mpsc::Sender<u32>> = OnceLock::new();
-
-fn heavy_pso_recorder() -> &'static Mutex<HeavyPsoRecorder> {
-    HEAVY_PSO_RECORDER.get_or_init(|| {
-        let is_warp = device::gpu().is_some_and(|g| g.caps.is_warp);
-        let path = pso_heavy_keys_path(is_warp);
-        let cur_hash = current_g6pr_hash();
-        let mut entries = FxHashMap::default();
-        let mut dirty = false;
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let file_hash = parse_heavy_keys_g6pr_hash(&text);
-            let parsed = parse_heavy_keys_tsv(&text);
-            if cur_hash != 0 && file_hash != Some(cur_hash) {
-                if !parsed.is_empty() {
-                    safety::log_line(&format!(
-                        "NativePipeline Heavy PSO Keys v6 reset: shaders.rpf fingerprint mismatch (file={file_hash:?} -> cur={cur_hash:#018x}), dropped {} stale entries",
-                        parsed.len()
-                    ));
-                    dirty = true;
-                }
-            } else {
-                for r in parsed {
-                    let k = PsoCacheKey {
-                        is_comp: r.is_comp,
-                        disk_key: r.disk_key,
-                    };
-                    entries
-                        .entry(k)
-                        .and_modify(|e: &mut HeavyPsoRecord| {
-                            if r.max_us > e.max_us {
-                                e.max_us = r.max_us;
-                            }
-                            e.post_anchor |= r.post_anchor;
-                        })
-                        .or_insert(r);
-                }
-            }
-        }
-        Mutex::new(HeavyPsoRecorder {
-            path,
-            g6pr_hash: cur_hash,
-            entries,
-            dirty,
-            last_flush: Instant::now() - Duration::from_secs(10),
-        })
-    })
-}
-
-fn heavy_prewarm_targets() -> &'static FxHashSet<PsoCacheKey> {
-    HEAVY_PREWARM_TARGETS.get_or_init(|| {
-        let max_keys = pso_heavy_prewarm_max();
-        if max_keys == 0 {
-            return FxHashSet::default();
-        }
-        let threshold_us = pso_heavy_threshold_us();
-        let is_warp = device::gpu().is_some_and(|g| g.caps.is_warp);
-        let wave = shaders::selected_wave();
-        let seed: &[(bool, [u8; 16], u32)] = if !is_warp && wave == 64 {
-            crate::pso_heavy_keys::HEAVY_PSO_SEED_KEYS_W64
-        } else {
-            &[]
-        };
-        let disk_recs: Vec<HeavyPsoRecord> = {
-            let rec = heavy_pso_recorder().lock();
-            rec.entries.values().cloned().collect()
-        };
-        let set = build_heavy_prewarm_target_set(seed, &disk_recs, threshold_us, max_keys);
-        if !set.is_empty() {
-            safety::log_line(&format!(
-                "NativePipeline Heavy PSO Prewarm armed: targets={} (seed={}, disk={}, threshold_us={threshold_us}, max={max_keys})",
-                set.len(),
-                seed.len(),
-                disk_recs.len(),
-            ));
-        }
-        set
-    })
-}
-
 fn diag_log_all_fg_mat_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| {
@@ -4657,24 +3703,19 @@ fn log_fg_mat_diag(bp: &PsoBlueprint, us: u64, post_anchor: bool, was_cold: bool
     if n >= 512 {
         return;
     }
-    let (is_comp, kind_str) = match &bp.kind {
-        PsoBlueprintKind::Compute { .. } => (true, "comp"),
-        PsoBlueprintKind::Graphics { is_mesh: true, .. } => (false, "mesh"),
-        PsoBlueprintKind::Graphics { is_mesh: false, .. } => (false, "gfx"),
+    let kind_str = match &bp.kind {
+        PsoBlueprintKind::Compute { .. } => "comp",
+        PsoBlueprintKind::Graphics { is_mesh: true, .. } => "mesh",
+        PsoBlueprintKind::Graphics { is_mesh: false, .. } => "gfx",
     };
     let sets = in_process_hot_sets();
-    let ck = PsoCacheKey {
-        is_comp,
-        disk_key: bp.disk_key,
-    };
     let in_seed = u8::from(sets.seed_keys.contains(&bp.disk_key));
     let in_local = u8::from(sets.local_keys.contains(&bp.disk_key));
-    let in_heavy = u8::from(heavy_prewarm_targets().contains(&ck));
     let in_rage = u8::from(crate::pso_heavy_keys::is_hot_rage_hash(bp.first_rage_hash));
     let rts0 = decode_rts0_tag(bp.rts0_idx_tagged, g6pr_store().view.num_rts0)
         .map_or(-1i64, |v| v as i64);
     safety::log_line(&format!(
-        "PSO_FG_MAT_DIAG (#{}): kind={kind_str} key={} bp_id={} reg_post={} bind_post={} cold={} us={us} rage_hash={:#018x} rts0={rts0} in_seed={in_seed} in_local={in_local} in_heavy={in_heavy} in_rage={in_rage} payload_bytes={}",
+        "PSO_FG_MAT_DIAG (#{}): kind={kind_str} key={} bp_id={} reg_post={} bind_post={} cold={} us={us} rage_hash={:#018x} rts0={rts0} in_seed={in_seed} in_local={in_local} in_rage={in_rage} payload_bytes={}",
         n + 1,
         hex16(&bp.disk_key),
         bp.bp_id,
@@ -4686,194 +3727,14 @@ fn log_fg_mat_diag(bp: &PsoBlueprint, us: u64, post_anchor: bool, was_cold: bool
     ));
 }
 
-fn record_heavy_pso_mat(bp: &PsoBlueprint, us: u64, post_anchor: bool) {
-    let threshold_us = pso_heavy_threshold_us();
-    if us < threshold_us {
-        return;
-    }
-    let (is_comp, is_mesh, kind_str) = match &bp.kind {
-        PsoBlueprintKind::Compute { .. } => (true, false, "comp"),
-        PsoBlueprintKind::Graphics { is_mesh: true, .. } => (false, true, "mesh"),
-        PsoBlueprintKind::Graphics { is_mesh: false, .. } => (false, false, "gfx"),
-    };
-    let payload_bytes = bp.payload_bytes();
-    static HEAVY_LOG_CNT: AtomicU64 = AtomicU64::new(0);
-    static HEAVY_OUTLIER_LOG_CNT: AtomicU64 = AtomicU64::new(0);
-    let n = HEAVY_LOG_CNT.fetch_add(1, Ordering::Relaxed);
-    if n < 64 {
-        safety::log_line(&format!(
-            "PSO_ONDEMAND_HEAVY_MAT (#{}): kind={kind_str} key={} bp_id={} us={us} post_anchor={} rage_hash={:#018x} payload_bytes={payload_bytes}",
-            n + 1,
-            hex16(&bp.disk_key),
-            bp.bp_id,
-            u8::from(post_anchor),
-            bp.first_rage_hash,
-        ));
-    } else if us >= 20_000 {
-        // Never drop >=20ms long-tail outliers after the first 64 >=5ms logs are consumed.
-        let o = HEAVY_OUTLIER_LOG_CNT.fetch_add(1, Ordering::Relaxed);
-        if o < 32 {
-            safety::log_line(&format!(
-                "PSO_ONDEMAND_HEAVY_MAT (#{} [>=20ms #{}]): kind={kind_str} key={} bp_id={} us={us} post_anchor={} rage_hash={:#018x} payload_bytes={payload_bytes}",
-                n + 1,
-                o + 1,
-                hex16(&bp.disk_key),
-                bp.bp_id,
-                u8::from(post_anchor),
-                bp.first_rage_hash,
-            ));
-        }
-    }
-    let k = PsoCacheKey {
-        is_comp,
-        disk_key: bp.disk_key,
-    };
-    let mut rec = heavy_pso_recorder().lock();
-    let changed = match rec.entries.get_mut(&k) {
-        Some(e) => {
-            let mut ch = false;
-            if us > e.max_us {
-                e.max_us = us;
-                ch = true;
-            }
-            if post_anchor && !e.post_anchor {
-                e.post_anchor = true;
-                ch = true;
-            }
-            if payload_bytes > e.payload_bytes {
-                e.payload_bytes = payload_bytes;
-                ch = true;
-            }
-            ch
-        }
-        None => {
-            rec.entries.insert(
-                k,
-                HeavyPsoRecord {
-                    is_comp,
-                    is_mesh,
-                    disk_key: bp.disk_key,
-                    max_us: us,
-                    rage_hash: bp.first_rage_hash,
-                    post_anchor,
-                    payload_bytes,
-                },
-            );
-            true
-        }
-    };
-    if changed {
-        rec.dirty = true;
-    }
-}
-
-fn flush_heavy_pso_keys_if_dirty(force: bool) {
-    let Some(mtx) = HEAVY_PSO_RECORDER.get() else {
-        return;
-    };
-    let (path, g6pr_hash, records) = {
-        let Some(mut rec) = mtx.try_lock_for(Duration::from_millis(100)) else {
-            return;
-        };
-        if !rec.dirty {
-            return;
-        }
-        if !force && rec.last_flush.elapsed() < Duration::from_secs(3) {
-            return;
-        }
-        rec.dirty = false;
-        rec.last_flush = Instant::now();
-        if rec.g6pr_hash == 0 {
-            rec.g6pr_hash = current_g6pr_hash();
-        }
-        let mut rows: Vec<HeavyPsoRecord> = rec.entries.values().cloned().collect();
-        rows.sort_unstable_by(|a, b| {
-            b.max_us
-                .cmp(&a.max_us)
-                .then_with(|| a.disk_key.cmp(&b.disk_key))
-        });
-        rows.truncate(256);
-        (rec.path.clone(), rec.g6pr_hash, rows)
-    };
-    let content = format_heavy_keys_tsv_versioned(g6pr_hash, &records);
-    let tmp = path.with_extension("tsv.tmp");
-    if std::fs::write(&tmp, content.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-        safety::log_line(&format!(
-            "NativePipeline Heavy PSO Keys v6 flushed: {} ({} entries)",
-            path.display(),
-            records.len()
-        ));
-    }
-}
-
-// =============================================================================
-// P0-3: In-Process Parallel Boot/3D Hot-Set Prewarm Pool (RAM & Pressure Bounded)
-// =============================================================================
-// Uses the game process's OWN `ID3D12Device` + `ID3D12PipelineLibrary1` to materialize the
-// boot + 3D hot-set PSOs (~2,000-2,560 items) in parallel during startup/loading screen,
-// before the first 3D frame:
-// - Eliminates 60s single-threaded first-3D stall on NVIDIA even when cross-process Step 8
-//   driver cache does not carry over (and populates the game process's D3DSCache so future
-//   launches hit warm immediately).
-// - Strictly RAM-adaptive worker count (0..=4), pauses under low RAM (<1.5 GiB) or High
-//   memory pressure, yields to foreground, and winds down extra workers once `WORLD_ANCHOR`
-//   is reached so 3D steady-state FPS & 1% low have zero contention.
-
-static HOT_PREWARM_QUEUED: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_QUEUED_T1: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_QUEUED_T2: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_DROPPED_CAP: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_DONE: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_PRE_ANCHOR_DONE: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_POST_ANCHOR_DONE: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_INFLIGHT: AtomicU32 = AtomicU32::new(0);
-static HOT_PREWARM_YIELDED_FG: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_PAUSED_RAM: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_WORKERS_STARTED: AtomicU32 = AtomicU32::new(0);
-static HOT_PREWARM_WORKERS_ACTIVE: AtomicU32 = AtomicU32::new(0);
-static HOT_PREWARM_ARM_INSTANT: OnceLock<Instant> = OnceLock::new();
-static HOT_PREWARM_FIRST_DONE_US: AtomicU64 = AtomicU64::new(0);
-static HOT_PREWARM_LAST_DONE_US: AtomicU64 = AtomicU64::new(0);
-
-// Pre-Registration Hot-Seed Preload (`G6SD0001`): asynchronously preloads hot Graphics/Mesh PSOs
-// whose RAGE `CreatePipelineState` registration is deferred until 3D (`bp_id >= 74,198`), using
-// `OD_STORE.shader_pool` + `G6PR` + native `ID3D12PipelineLibrary1::LoadPipeline`, and hands them
-// off in O(1) (`0.000 ms`) when `register_gfx_blueprint` runs in 3D.
-const MAX_PRELOADED_DYN_PSOS: usize = 256;
-
-struct PreloadedDynPso {
-    rts0_idx: u32,
-    pso: ID3D12PipelineState,
-}
-unsafe impl Send for PreloadedDynPso {}
-
-static PRELOADED_DYN_PSOS: OnceLock<Mutex<FxHashMap<[u8; 16], PreloadedDynPso>>> = OnceLock::new();
-static PRELOADED_DYN_LIVE: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_LOADED: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_CLAIMED: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_US: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_SKIP_SH: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_MISS: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_RACE_ATTACH: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_RTS0_MISMATCH: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_DECODE_US: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_RPF_BORROW_PSOS: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_RPF_BORROW_STAGES: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_RPF_BORROW_BYTES: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_RPF_BORROW_US: AtomicU64 = AtomicU64::new(0);
-static OD_PRELOAD_DYN_RPF_FAIL: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-fn preloaded_dyn_psos() -> &'static Mutex<FxHashMap<[u8; 16], PreloadedDynPso>> {
-    PRELOADED_DYN_PSOS.get_or_init(|| Mutex::new(FxHashMap::default()))
-}
-
+/// Unified pre-registration dynamic preload toggle (`GTA6_PSO_DYN_PRELOAD`, default ON whenever
+/// `CreateBgScheduler` is enabled on hardware GPU): drives `G6SD0002` + RPF borrow into
+/// `PreMatCache` on `bg_worker[0]`.
 #[inline]
 pub fn pso_dyn_preload_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| {
-        if !pso_hot_prewarm_enabled() {
+        if !pso_eager_enabled() || safety::adapter_is_warp() || crate::blackbox::is_prewarm_mode() {
             return false;
         }
         match std::env::var("GTA6_PSO_DYN_PRELOAD") {
@@ -4883,95 +3744,13 @@ pub fn pso_dyn_preload_enabled() -> bool {
     })
 }
 
-#[inline]
-fn take_preloaded_dyn_pso(
-    disk_key: [u8; 16],
-    expected_rts0: Option<u32>,
-) -> Option<ID3D12PipelineState> {
-    if PRELOADED_DYN_LIVE.load(Ordering::Acquire) == 0 {
-        return None;
-    }
-    let mtx = PRELOADED_DYN_PSOS.get()?;
-    let removed = {
-        let mut map = mtx.lock();
-        let r = map.remove(&disk_key);
-        if r.is_some() {
-            PRELOADED_DYN_LIVE.store(map.len() as u64, Ordering::Release);
-        }
-        r
-    }?;
-    if expected_rts0 != Some(removed.rts0_idx) {
-        OD_PRELOAD_DYN_RTS0_MISMATCH.fetch_add(1, Ordering::Relaxed);
-        drop(removed.pso);
-        return None;
-    }
-    OD_PRELOAD_DYN_CLAIMED.fetch_add(1, Ordering::Relaxed);
-    Some(removed.pso)
-}
-
-fn attach_preloaded_pso_to_bp(bp: &PsoBlueprint, pso: ID3D12PipelineState) -> bool {
-    let mut victims: Vec<ID3D12PipelineState> = Vec::new();
-    let attached = {
-        let _load_guard = bp.load_lock.lock();
-        if LIVE_PSO_RAW[bp.bp_id as usize].load(Ordering::Acquire) != 0 {
-            drop(pso);
-            false
-        } else {
-            let cur_f = crate::present::current_frame() as u32;
-            let cap = pso_lru_cap();
-            let mut lru = pso_lru().lock();
-            lru.insert_and_evict(
-                bp.bp_id,
-                pso,
-                cur_f,
-                cap,
-                PSO_LRU_MIN_AGE_FRAMES,
-                PSO_LRU_MAX_EVICTS_PER_CALL,
-                &mut victims,
-            );
-            bp.hot_enqueued.store(true, Ordering::Release);
-            true
-        }
-    };
-    for v in victims {
-        crate::retire::enqueue_pso(v);
-    }
-    attached
-}
-
-fn build_runtime_layout_from_captured(
-    lay: &[pso_stream_key::CapturedInputElem],
-) -> HotDescRuntimeLayout {
-    let names: Vec<CString> = lay
-        .iter()
-        .map(|e| CString::new(e.semantic_name.as_slice()).unwrap_or_default())
-        .collect();
-    let descs: Vec<D3D12_INPUT_ELEMENT_DESC> = lay
-        .iter()
-        .zip(names.iter())
-        .map(|(e, nm)| D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR(nm.as_ptr().cast()),
-            SemanticIndex: e.semantic_index,
-            Format: DXGI_FORMAT(e.format as i32),
-            InputSlot: e.input_slot,
-            AlignedByteOffset: e.aligned_byte_offset,
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION(e.input_slot_class),
-            InstanceDataStepRate: e.instance_data_step_rate,
-        })
-        .collect();
-    HotDescRuntimeLayout {
-        _names: names,
-        descs,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DynPreloadStepMode {
     Wait,
     /// Pre-decode `G6SD0002` (~5 ms, zero `LoadPipeline` calls) during the early loading pause
     /// so the bundle is already resident in RAM when startup registration finishes.
     DecodeOnly,
-    /// Full startup Gfx+Mesh registration has settled and all 4 `HotPrewarmPool` workers are
+    /// Full startup Gfx+Mesh registration has settled and all sibling `bg_workers` are
     /// idle: sweep only the ~15-25 deferred dynamic blueprints not already in `OD_STORE.by_key`,
     /// preferring `OD_STORE.shader_pool` and borrowing only missing Category B stages from
     /// read-only mmapped `assets/shaders.rpf` via `G6SD0002`.
@@ -5000,7 +3779,7 @@ pub(crate) fn decide_dyn_preload_step(
             DynPreloadStepMode::Wait
         };
     }
-    // Wait for all sibling `HotPrewarmPool` workers to finish in-flight loads so worker 0 sees
+    // Wait for all sibling `bg_workers` to finish in-flight loads so worker 0 sees
     // every startup-registered blueprint in `OD_STORE.by_key` and never steals bulk Mesh PSOs.
     if hot_inflight > 0 {
         return DynPreloadStepMode::Wait;
@@ -5027,492 +3806,6 @@ pub(crate) fn decide_dyn_preload_step(
     }
 }
 
-struct DynPreloadRunner {
-    init_attempted: bool,
-    preload_pass_done: bool,
-    bundle: Option<pso_stream_key::HotSeedDescBundle>,
-    runtime_layouts: Vec<HotDescRuntimeLayout>,
-    pending: Vec<usize>,
-    last_shader_cnt: usize,
-    yielded_early: bool,
-    rpf_borrow_fail_logged: u32,
-    logged_finish: bool,
-}
-
-enum DynStageSource {
-    Pool(u16, Arc<CompressedDxil>, u32),
-    RpfBorrow {
-        ptr_off: u16,
-        dxil_blake3: [u8; 16],
-        dxil_len: u32,
-        rpf_payload_off: u64,
-        rpf_payload_len: u32,
-    },
-}
-
-impl DynPreloadRunner {
-    fn new() -> Self {
-        Self {
-            init_attempted: false,
-            preload_pass_done: false,
-            bundle: None,
-            runtime_layouts: Vec::new(),
-            pending: Vec::new(),
-            last_shader_cnt: 0,
-            yielded_early: false,
-            rpf_borrow_fail_logged: 0,
-            logged_finish: false,
-        }
-    }
-
-    fn log_finish_once(&mut self) {
-        if self.logged_finish || OD_PRELOAD_DYN_FILE_BYTES.load(Ordering::Relaxed) == 0 {
-            return;
-        }
-        self.logged_finish = true;
-        safety::log_line(&format!(
-            "PSO_DYN_PRELOAD_DONE: loaded={} claimed={} race_attach={} live_unclaimed={} skip_sh={} miss={} rts0_mismatch={} load_ms={:.1} reg=({}/{}) descs=(bytes={},decode_ms={:.2}) rpf_borrow=(psos={},stages={},fail={},kb={:.1},ms={:.2})",
-            OD_PRELOAD_DYN_LOADED.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_CLAIMED.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_RACE_ATTACH.load(Ordering::Relaxed),
-            PRELOADED_DYN_LIVE.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_SKIP_SH.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_MISS.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_RTS0_MISMATCH.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_US.load(Ordering::Relaxed) as f64 / 1000.0,
-            OD_REGISTERED_UNIQUE.load(Ordering::Relaxed),
-            OD_REGISTERED_MESH.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_FILE_BYTES.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_DECODE_US.load(Ordering::Relaxed) as f64 / 1000.0,
-            OD_PRELOAD_DYN_RPF_BORROW_PSOS.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_RPF_BORROW_STAGES.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_RPF_FAIL.load(Ordering::Relaxed),
-            OD_PRELOAD_DYN_RPF_BORROW_BYTES.load(Ordering::Relaxed) as f64 / 1024.0,
-            OD_PRELOAD_DYN_RPF_BORROW_US.load(Ordering::Relaxed) as f64 / 1000.0,
-        ));
-    }
-
-    fn release_memory(&mut self) {
-        self.bundle = None;
-        self.runtime_layouts.clear();
-        self.pending.clear();
-        self.yielded_early = false;
-    }
-
-    fn finish_on_anchor(&mut self) {
-        self.release_memory();
-        self.log_finish_once();
-    }
-
-    fn step_mode(&self, idle_ticks: u32) -> DynPreloadStepMode {
-        if !pso_dyn_preload_enabled()
-            || safety::is_submission_frozen()
-            || crate::present::world_anchor_reached()
-        {
-            return DynPreloadStepMode::Wait;
-        }
-        if self.init_attempted && self.pending.is_empty() {
-            return DynPreloadStepMode::Wait;
-        }
-        if PRELOADED_DYN_LIVE.load(Ordering::Relaxed) as usize >= MAX_PRELOADED_DYN_PSOS {
-            return DynPreloadStepMode::Wait;
-        }
-        let reg = OD_REGISTERED_UNIQUE.load(Ordering::Relaxed);
-        let reg_mesh = OD_REGISTERED_MESH.load(Ordering::Relaxed);
-        let hot_inflight = HOT_PREWARM_INFLIGHT.load(Ordering::Acquire);
-        let sh_cnt = if self.preload_pass_done {
-            OD_STORE
-                .get()
-                .map_or(0, |rw| rw.read().shader_pool.len())
-        } else {
-            0
-        };
-        decide_dyn_preload_step(
-            reg,
-            reg_mesh,
-            idle_ticks,
-            hot_inflight,
-            self.init_attempted,
-            self.preload_pass_done,
-            self.yielded_early,
-            sh_cnt,
-            self.last_shader_cnt,
-        )
-    }
-
-    fn step(&mut self, pool: &HotPrewarmPool, enqueued_cap: usize, mode: DynPreloadStepMode) {
-        if !self.init_attempted {
-            self.init_attempted = true;
-            let path = pso_hot_seed_descs_path(false);
-            let t_dec = Instant::now();
-            let Ok(bytes) = std::fs::read(&path) else {
-                return;
-            };
-            let file_bytes = bytes.len() as u64;
-            match pso_stream_key::HotSeedDescBundle::decode_compressed(&bytes, current_g6pr_hash()) {
-                Ok(bundle) => {
-                    let rt_lays: Vec<HotDescRuntimeLayout> = bundle
-                        .layouts
-                        .iter()
-                        .map(|l| build_runtime_layout_from_captured(l))
-                        .collect();
-                    let dec_us = t_dec.elapsed().as_micros() as u64;
-                    OD_PRELOAD_DYN_FILE_BYTES.store(file_bytes, Ordering::Relaxed);
-                    OD_PRELOAD_DYN_DECODE_US.store(dec_us, Ordering::Relaxed);
-                    let n = bundle.entries.len();
-                    let n_lays = bundle.layouts.len();
-                    let ver = bundle.format_version;
-                    let (rpf_st, tot_st) = bundle.rpf_stage_coverage();
-                    safety::log_line(&format!(
-                        "PSO_DYN_PRELOAD_LOADED: fmt=G6SD000{ver} path='{}' entries={n} layouts={n_lays} rpf_stages={rpf_st}/{tot_st} bytes={file_bytes} decode_ms={:.2}",
-                        path.display(),
-                        dec_us as f64 / 1000.0,
-                    ));
-                    self.pending = (0..n).collect();
-                    self.runtime_layouts = rt_lays;
-                    self.bundle = Some(bundle);
-                }
-                Err(reason) => {
-                    safety::log_line(&format!(
-                        "PSO_DYN_PRELOAD: skipped '{}' reason={reason}",
-                        path.display()
-                    ));
-                    return;
-                }
-            }
-        }
-        if mode == DynPreloadStepMode::DecodeOnly {
-            return;
-        }
-        let allow_rpf_borrow = mode == DynPreloadStepMode::Preload;
-        let Some(bundle) = self.bundle.as_ref() else {
-            return;
-        };
-        let Some(g) = device::try_gpu() else {
-            return;
-        };
-        let Some(pl) = pso_disk_lib() else {
-            return;
-        };
-        if !pl.has_loaded_cache {
-            self.release_memory();
-            return;
-        }
-        let Some(store_rw) = OD_STORE.get() else {
-            return;
-        };
-        self.last_shader_cnt = store_rw.read().shader_pool.len();
-        self.yielded_early = false;
-
-        let rpf_bytes = g6pr_store().rpf_bytes;
-        let work = std::mem::take(&mut self.pending);
-        let mut still_waiting: Vec<usize> = Vec::new();
-        let mut rpf_stage_cache: FxHashMap<[u8; 16], Vec<u8>> = FxHashMap::default();
-        let mut stack_buf = [0u8; 1024];
-        let mut heap_buf: Vec<u8> = Vec::new();
-        let mut step_processed = 0u32;
-        let mut skip_sh_this_pass = 0u64;
-
-        for (wi_pos, &ei) in work.iter().enumerate() {
-            if safety::is_submission_frozen() || crate::present::world_anchor_reached() {
-                still_waiting.clear();
-                break;
-            }
-            // Yield back immediately if registered Tier-1/Tier-2 work arrived.
-            if let Ok(q) = pool.mtx.try_lock() {
-                if !q.high_prio.is_empty() || !q.normal_prio.is_empty() {
-                    self.yielded_early = true;
-                    still_waiting.extend_from_slice(&work[wi_pos..]);
-                    break;
-                }
-            }
-            let live_dyn = PRELOADED_DYN_LIVE.load(Ordering::Relaxed) as usize;
-            let tot_used = (HOT_PREWARM_QUEUED.load(Ordering::Relaxed) as usize)
-                .saturating_add(OD_PRELOAD_DYN_LOADED.load(Ordering::Relaxed) as usize);
-            if tot_used >= enqueued_cap {
-                still_waiting.clear();
-                break;
-            }
-            if live_dyn >= MAX_PRELOADED_DYN_PSOS {
-                self.yielded_early = true;
-                still_waiting.extend_from_slice(&work[wi_pos..]);
-                break;
-            }
-
-            let ent = &bundle.entries[ei];
-            let ck = PsoCacheKey {
-                is_comp: false,
-                disk_key: ent.disk_key,
-            };
-            // Resolve stages under one brief read lock: prefer `OD_STORE.shader_pool` in RAM;
-            // if a stage is not registered until 3D, borrow from read-only mmapped `shaders.rpf`
-            // via `G6SD0002` `(rpf_payload_off, rpf_payload_len)`.
-            let stage_srcs_opt: Option<Vec<DynStageSource>> = {
-                let r = store_rw.read();
-                if r.by_key.contains_key(&ck) {
-                    continue;
-                }
-                let mut v = Vec::with_capacity(ent.stages.len());
-                let mut all_ok = true;
-                for st in &ent.stages {
-                    if let Some(arc) = r.shader_pool.get(&st.dxil_blake3) {
-                        if arc.uncomp_len == st.dxil_len {
-                            v.push(DynStageSource::Pool(
-                                st.ptr_off,
-                                Arc::clone(arc),
-                                st.dxil_len,
-                            ));
-                            continue;
-                        }
-                    }
-                    if allow_rpf_borrow && st.rpf_payload_len > 0 {
-                        v.push(DynStageSource::RpfBorrow {
-                            ptr_off: st.ptr_off,
-                            dxil_blake3: st.dxil_blake3,
-                            dxil_len: st.dxil_len,
-                            rpf_payload_off: st.rpf_payload_off,
-                            rpf_payload_len: st.rpf_payload_len,
-                        });
-                    } else {
-                        all_ok = false;
-                        break;
-                    }
-                }
-                if all_ok { Some(v) } else { None }
-            };
-            let Some(stage_srcs) = stage_srcs_opt else {
-                skip_sh_this_pass += 1;
-                still_waiting.push(ei);
-                continue;
-            };
-
-            // RAM & memory-pressure guard every 16 preloaded items.
-            if (step_processed & 0xF) == 0 {
-                let av = query_avail_phys_bytes();
-                let low_ram = av > 0 && av < 1536 * 1024 * 1024;
-                let high_p =
-                    crate::mem_pressure::level() >= crate::mem_pressure::PressureLevel::High;
-                if low_ram || high_p {
-                    HOT_PREWARM_PAUSED_RAM.fetch_add(1, Ordering::Relaxed);
-                    still_waiting.clear();
-                    break;
-                }
-            }
-            // Yield to foreground plib loads/compiles.
-            let mut yield_ms = 0u32;
-            while (FG_LOADING_PLIB.load(Ordering::Acquire) > 0
-                || PSO_COMPILING.load(Ordering::Acquire) > 0)
-                && yield_ms < 200
-            {
-                if safety::is_submission_frozen() || crate::present::world_anchor_reached() {
-                    break;
-                }
-                if yield_ms == 0 {
-                    HOT_PREWARM_YIELDED_FG.fetch_add(1, Ordering::Relaxed);
-                }
-                std::thread::sleep(Duration::from_millis(2));
-                yield_ms = yield_ms.saturating_add(2);
-            }
-            if safety::is_submission_frozen() || crate::present::world_anchor_reached() {
-                still_waiting.clear();
-                break;
-            }
-
-            let mut decoded_stages: Vec<(u16, Vec<u8>)> = Vec::with_capacity(stage_srcs.len());
-            let mut dec_ok = true;
-            let mut borrow_failed = false;
-            let mut used_rpf_borrow = false;
-            for src in stage_srcs {
-                match src {
-                    DynStageSource::Pool(off, comp, want_len) => match comp.decode() {
-                        Some(b) if b.len() == want_len as usize => decoded_stages.push((off, b)),
-                        _ => {
-                            dec_ok = false;
-                            break;
-                        }
-                    },
-                    DynStageSource::RpfBorrow {
-                        ptr_off,
-                        dxil_blake3,
-                        dxil_len,
-                        rpf_payload_off,
-                        rpf_payload_len,
-                    } => {
-                        used_rpf_borrow = true;
-                        if let Some(cached) = rpf_stage_cache.get(&dxil_blake3) {
-                            decoded_stages.push((ptr_off, cached.clone()));
-                        } else {
-                            let t_br = Instant::now();
-                            match pso_stream_key::borrow_dxil_from_rpf(
-                                rpf_bytes,
-                                rpf_payload_off,
-                                rpf_payload_len,
-                                dxil_len,
-                                &dxil_blake3,
-                            ) {
-                                Ok(dxil) => {
-                                    let bus = t_br.elapsed().as_micros() as u64;
-                                    OD_PRELOAD_DYN_RPF_BORROW_STAGES.fetch_add(1, Ordering::Relaxed);
-                                    OD_PRELOAD_DYN_RPF_BORROW_BYTES
-                                        .fetch_add(rpf_payload_len as u64, Ordering::Relaxed);
-                                    OD_PRELOAD_DYN_RPF_BORROW_US.fetch_add(bus, Ordering::Relaxed);
-                                    rpf_stage_cache.insert(dxil_blake3, dxil.clone());
-                                    decoded_stages.push((ptr_off, dxil));
-                                }
-                                Err(reason) => {
-                                    OD_PRELOAD_DYN_RPF_FAIL.fetch_add(1, Ordering::Relaxed);
-                                    if self.rpf_borrow_fail_logged < 8 {
-                                        self.rpf_borrow_fail_logged += 1;
-                                        safety::log_line(&format!(
-                                            "WARN: PSO_DYN_PRELOAD_RPF_BORROW_FAIL (#{}) key={} off={rpf_payload_off:#x} len={rpf_payload_len} reason={reason} -> fallback to shader_pool",
-                                            self.rpf_borrow_fail_logged,
-                                            hex16(&ent.disk_key),
-                                        ));
-                                    }
-                                    borrow_failed = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if borrow_failed {
-                skip_sh_this_pass += 1;
-                still_waiting.push(ei);
-                continue;
-            }
-            if !dec_ok {
-                OD_PRELOAD_DYN_MISS.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let Some(rs) = get_or_create_rts0(ent.rts0_idx) else {
-                OD_PRELOAD_DYN_MISS.fetch_add(1, Ordering::Relaxed);
-                continue;
-            };
-            let lay_opt = if ent.layout_ptr_off != u16::MAX && ent.layout_idx != u32::MAX {
-                self.runtime_layouts.get(ent.layout_idx as usize)
-            } else {
-                None
-            };
-            let slen = ent.zeroed_stream.len();
-            let stream_buf: &mut [u8] = if slen <= stack_buf.len() {
-                &mut stack_buf[..slen]
-            } else {
-                heap_buf.resize(slen, 0);
-                &mut heap_buf[..slen]
-            };
-            if !rehydrate_bp_gfx_stream_into(
-                stream_buf,
-                &ent.zeroed_stream,
-                ent.rs_ptr_off,
-                rs.as_raw() as usize,
-                &decoded_stages,
-                ent.layout_ptr_off,
-                lay_opt,
-            ) {
-                OD_PRELOAD_DYN_MISS.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if pso_stream_key::hash_pc_pso_stream(stream_buf) != ent.disk_key {
-                OD_PRELOAD_DYN_MISS.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-
-            let wname = pso_stream_key::format_pso_wname(false, &ent.disk_key);
-            let sdesc = D3D12_PIPELINE_STATE_STREAM_DESC {
-                SizeInBytes: slen,
-                pPipelineStateSubobjectStream: stream_buf.as_mut_ptr().cast(),
-            };
-            let _bg_guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
-            let t0 = Instant::now();
-            let res = {
-                let _lg = lock_plib_for_load(&pl, g.debug_enabled);
-                let _bb = crate::blackbox::ScopedThreadOp::enter(
-                    if ent.is_mesh {
-                        crate::blackbox::OP_LOAD_MESH
-                    } else {
-                        crate::blackbox::OP_LOAD_GFX
-                    },
-                    "LoadPipeline(DynPreload)",
-                    1,
-                );
-                unsafe {
-                    pl.lib
-                        .LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(wname.as_ptr()), &sdesc)
-                }
-            };
-            let us = t0.elapsed().as_micros() as u64;
-            step_processed = step_processed.saturating_add(1);
-            match res {
-                Ok(pso) => {
-                    if crate::vram_ledger::enabled() {
-                        crate::vram_ledger::track_pso(&pso);
-                    }
-                    OD_PRELOAD_DYN_US.fetch_add(us, Ordering::Relaxed);
-                    OD_PRELOAD_DYN_LOADED.fetch_add(1, Ordering::Relaxed);
-                    if used_rpf_borrow {
-                        OD_PRELOAD_DYN_RPF_BORROW_PSOS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    {
-                        let mut map = preloaded_dyn_psos().lock();
-                        map.entry(ent.disk_key).or_insert(PreloadedDynPso {
-                            rts0_idx: ent.rts0_idx,
-                            pso,
-                        });
-                        PRELOADED_DYN_LIVE.store(map.len() as u64, Ordering::Release);
-                    }
-                    // Dekker race-closure check: if RAGE concurrently registered `disk_key` while
-                    // `LoadPipeline` ran, claim and attach immediately so nothing is orphaned.
-                    let race_bp = {
-                        let r = store_rw.read();
-                        r.by_key
-                            .get(&ck)
-                            .copied()
-                            .and_then(|id| r.bps.get(id as usize).and_then(|o| o.as_ref()).cloned())
-                    };
-                    if let Some(bp) = race_bp {
-                        let exp_rts0 =
-                            decode_rts0_tag(bp.rts0_idx_tagged, g6pr_store().view.num_rts0);
-                        if let Some(taken) = take_preloaded_dyn_pso(ent.disk_key, exp_rts0) {
-                            if attach_preloaded_pso_to_bp(&bp, taken) {
-                                OD_PRELOAD_DYN_RACE_ATTACH.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    OD_PRELOAD_DYN_MISS.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-
-        self.pending = still_waiting;
-        if !self.yielded_early {
-            self.preload_pass_done = true;
-        }
-        OD_PRELOAD_DYN_SKIP_SH.store(skip_sh_this_pass, Ordering::Relaxed);
-        if self.pending.is_empty() || crate::present::world_anchor_reached() {
-            self.release_memory();
-            self.log_finish_once();
-        }
-    }
-}
-
-#[inline]
-pub fn pso_hot_prewarm_enabled() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| {
-        if safety::adapter_is_warp() || crate::blackbox::is_prewarm_mode() {
-            return false;
-        }
-        match std::env::var("GTA6_PSO_HOT_PREWARM") {
-            Ok(s) => !matches!(s.trim(), "0" | "false" | "FALSE" | "off" | "OFF"),
-            Err(_) => true,
-        }
-    })
-}
-
 /// `GTA6_PSO_HOT_LARGE_CS_BYTES` (default `100_000` B; `0` disables): automatically classifies
 /// large compute PSOs (>= 100 KB DXIL, primarily `CS_RaytracingResolve` variants) into Tier-2
 /// boot prewarm even before a Step 8 seed refresh.
@@ -5531,7 +3824,7 @@ fn hot_prewarm_large_cs_bytes() -> usize {
 /// hold the full active working set (~2,700-3,500 PSOs) without truncating tail Mesh shaders
 /// while leaving >= 512 free LRU slots for dynamic gameplay binds.
 pub(crate) fn resolve_hot_prewarm_cap(eff_lru_cap: usize, avail_phys_bytes: u64) -> usize {
-    if let Ok(s) = std::env::var("GTA6_PSO_HOT_PREWARM_CAP") {
+    if let Ok(s) = std::env::var("GTA6_PSO_EAGER_CAP") {
         if let Ok(n) = s.trim().parse::<usize>() {
             return n.clamp(256, eff_lru_cap.max(256));
         }
@@ -5557,7 +3850,7 @@ pub(crate) fn resolve_hot_prewarm_tier2_cap(cap: usize, tier1_expected: usize) -
 /// Computes RAM- and CPU-bounded parallel worker count for in-process hot-set prewarming (0..=4).
 /// Caps 6-core/12-thread CPUs to <= 2 workers so loading/cutscene audio & render threads never starve.
 pub(crate) fn resolve_in_process_hot_threads(cpus: usize, avail_phys_bytes: u64) -> usize {
-    if let Ok(s) = std::env::var("GTA6_PSO_HOT_PREWARM_THREADS") {
+    if let Ok(s) = std::env::var("GTA6_PSO_EAGER_THREADS") {
         if let Ok(n) = s.trim().parse::<usize>() {
             return n.min(6);
         }
@@ -5576,16 +3869,16 @@ pub(crate) fn resolve_in_process_hot_threads(cpus: usize, avail_phys_bytes: u64)
     }
 }
 
-fn query_avail_phys_bytes() -> u64 {
+fn query_os_avail_mem_bytes() -> (u64, u64) {
     let mut ms: windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX =
         unsafe { std::mem::zeroed() };
     ms.dwLength =
         std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32;
     if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut ms) } != 0
     {
-        ms.ullAvailPhys
+        (ms.ullAvailPhys, ms.ullAvailPageFile)
     } else {
-        0
+        (0, 0)
     }
 }
 
@@ -5627,337 +3920,6 @@ fn in_process_hot_sets() -> &'static InProcessHotSets {
     })
 }
 
-struct HotPrewarmQueue {
-    high_prio: std::collections::VecDeque<u32>,
-    normal_prio: std::collections::VecDeque<u32>,
-    enqueued_cap: usize,
-    tier2_cap: usize,
-}
-
-struct HotPrewarmPool {
-    mtx: std::sync::Mutex<HotPrewarmQueue>,
-    cv: std::sync::Condvar,
-}
-
-static HOT_PREWARM_POOL: OnceLock<Option<Arc<HotPrewarmPool>>> = OnceLock::new();
-
-fn log_hot_prewarm_anchor_snapshot() {
-    if !pso_hot_prewarm_enabled() || HOT_PREWARM_WORKERS_STARTED.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let queued = HOT_PREWARM_QUEUED.load(Ordering::Relaxed);
-    let q_t1 = HOT_PREWARM_QUEUED_T1.load(Ordering::Relaxed);
-    let q_t2 = HOT_PREWARM_QUEUED_T2.load(Ordering::Relaxed);
-    let drop_cap = HOT_PREWARM_DROPPED_CAP.load(Ordering::Relaxed);
-    let done = HOT_PREWARM_DONE.load(Ordering::Relaxed);
-    let pre_done = HOT_PREWARM_PRE_ANCHOR_DONE.load(Ordering::Relaxed);
-    let post_done = HOT_PREWARM_POST_ANCHOR_DONE.load(Ordering::Relaxed);
-    let inflight = HOT_PREWARM_INFLIGHT.load(Ordering::Acquire);
-    let pending = queued.saturating_sub(done);
-    let first_us = HOT_PREWARM_FIRST_DONE_US.load(Ordering::Relaxed);
-    let last_us = HOT_PREWARM_LAST_DONE_US.load(Ordering::Relaxed);
-    let active_span_ms = last_us.saturating_sub(first_us) as f64 / 1000.0;
-    let last_done_s = last_us as f64 / 1_000_000.0;
-    let drained = pending == 0 && inflight == 0;
-    safety::log_line(&format!(
-        "PSO_HOT_PREWARM_ANCHOR: queued={queued}(t1={q_t1},t2={q_t2},drop_cap={drop_cap}) done={done}(pre={pre_done},post={post_done}) inflight={inflight} pending={pending} prewarm_n={} prewarm_ms={:.1} skip_live={} miss_skip={} yielded_fg={} active_span_ms={active_span_ms:.1} last_done_s={last_done_s:.2} drained={drained} dyn_preload=(loaded={},claimed={},live={},ms={:.1},skip_sh={},miss={},rpf_psos={},rpf_st={},rpf_fail={},rpf_ms={:.2})",
-        OD_PREWARM_N.load(Ordering::Relaxed),
-        OD_PREWARM_US.load(Ordering::Relaxed) as f64 / 1000.0,
-        OD_PREWARM_SKIPPED_LIVE.load(Ordering::Relaxed),
-        OD_PREWARM_MISS_SKIPPED.load(Ordering::Relaxed),
-        HOT_PREWARM_YIELDED_FG.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_LOADED.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_CLAIMED.load(Ordering::Relaxed),
-        PRELOADED_DYN_LIVE.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_US.load(Ordering::Relaxed) as f64 / 1000.0,
-        OD_PRELOAD_DYN_SKIP_SH.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_MISS.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_RPF_BORROW_PSOS.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_RPF_BORROW_STAGES.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_RPF_FAIL.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_RPF_BORROW_US.load(Ordering::Relaxed) as f64 / 1000.0,
-    ));
-}
-
-fn hot_prewarm_pool() -> Option<&'static Arc<HotPrewarmPool>> {
-    HOT_PREWARM_POOL
-        .get_or_init(|| {
-            if !pso_hot_prewarm_enabled() {
-                return None;
-            }
-            let cpus = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4);
-            let avail_phys = query_avail_phys_bytes();
-            let n_workers = resolve_in_process_hot_threads(cpus, avail_phys);
-            if n_workers == 0 {
-                safety::log_line(&format!(
-                    "PSO_HOT_PREWARM: skipped (low AvailPhys={:.2} GiB < 4.0 GiB)",
-                    avail_phys as f64 / (1024.0 * 1024.0 * 1024.0)
-                ));
-                return None;
-            }
-            let cap = resolve_hot_prewarm_cap(effective_pso_lru_cap(), avail_phys);
-            let sets = in_process_hot_sets();
-            let heavy_targets = heavy_prewarm_targets();
-            let heavy_n = heavy_targets.len();
-            let heavy_extra = heavy_targets
-                .iter()
-                .filter(|k| !sets.local_keys.contains(&k.disk_key))
-                .count();
-            let tier1_expected = sets.local_keys.len().saturating_add(heavy_extra);
-            let tier2_cap = resolve_hot_prewarm_tier2_cap(cap, tier1_expected);
-            let _ = HOT_PREWARM_ARM_INSTANT.set(Instant::now());
-            let pool = Arc::new(HotPrewarmPool {
-                mtx: std::sync::Mutex::new(HotPrewarmQueue {
-                    high_prio: std::collections::VecDeque::with_capacity(
-                        tier1_expected.min(cap).max(64),
-                    ),
-                    normal_prio: std::collections::VecDeque::with_capacity(cap.min(3584)),
-                    enqueued_cap: cap,
-                    tier2_cap,
-                }),
-                cv: std::sync::Condvar::new(),
-            });
-            HOT_PREWARM_WORKERS_STARTED.store(n_workers as u32, Ordering::Release);
-            safety::log_line(&format!(
-                "PSO_HOT_PREWARM armed: workers={n_workers} cap={cap} tier2_cap={tier2_cap} avail_phys={:.2}GiB seed_rage={} local_hot={} seed_hot={} heavy={} large_cs_min={}B",
-                avail_phys as f64 / (1024.0 * 1024.0 * 1024.0),
-                crate::pso_heavy_keys::HOT_PSO_RAGE_HASHES.len(),
-                sets.local_keys.len(),
-                sets.seed_keys.len(),
-                heavy_n,
-                hot_prewarm_large_cs_bytes(),
-            ));
-            for wi in 0..n_workers {
-                let p = Arc::clone(&pool);
-                let _ = std::thread::Builder::new()
-                    .name(format!("gta6-pso-hot-{wi}"))
-                    .spawn(move || {
-                        HOT_PREWARM_WORKERS_ACTIVE.fetch_add(1, Ordering::AcqRel);
-                        // Pre-anchor on >12-thread CPUs use BELOW_NORMAL (-1) so loading-screen
-                        // prewarm drains ahead of WORLD_ANCHOR; keep LOWEST (-2) on <=12T CPUs
-                        // and always drop to LOWEST (-2) once 3D world is active.
-                        let mut cur_prio: i32 = if cpus > 12 { -1 } else { -2 };
-                        unsafe {
-                            let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
-                                windows_sys::Win32::System::Threading::GetCurrentThread(),
-                                cur_prio,
-                            );
-                        }
-                        let t_worker_start = Instant::now();
-                        let deadline = Instant::now() + Duration::from_secs(15);
-                        while device::try_gpu().is_none() && Instant::now() < deadline {
-                            if safety::is_submission_frozen() {
-                                HOT_PREWARM_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        if safety::is_submission_frozen() || device::try_gpu().is_none() {
-                            HOT_PREWARM_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
-                            return;
-                        }
-                        {
-                            let _init_guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
-                            let _ = g6pr_store();
-                            if pso_disk_lib().is_none_or(|pl| !pl.has_loaded_cache) {
-                                HOT_PREWARM_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
-                                return;
-                            }
-                        }
-                        let mut processed = 0u64;
-                        let mut idle_ticks = 0u32;
-                        let mut dyn_runner = (wi == 0).then(DynPreloadRunner::new);
-                        loop {
-                            if safety::is_submission_frozen() {
-                                break;
-                            }
-                            // Once in 3D (`WORLD_ANCHOR`), retire extra workers immediately and
-                            // drop worker 0 priority to LOWEST so 3D has zero CPU/driver contention.
-                            let in_world = crate::present::world_anchor_reached();
-                            if in_world && wi > 0 {
-                                break;
-                            }
-                            if in_world {
-                                if let Some(ref mut dr) = dyn_runner {
-                                    dr.finish_on_anchor();
-                                }
-                            }
-                            if in_world && cur_prio > -2 {
-                                cur_prio = -2;
-                                unsafe {
-                                    let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
-                                        windows_sys::Win32::System::Threading::GetCurrentThread(),
-                                        -2,
-                                    );
-                                }
-                            }
-                            // Fast check for pre-registration hot-seed preload on worker 0 BEFORE
-                            // blocking on the 200ms condvar timeout so dynamic hot blueprints
-                            // (`bp_id >= 74,198`) finish preloading ahead of `WORLD_ANCHOR`.
-                            let mut run_dyn_mode = DynPreloadStepMode::Wait;
-                            let bp_opt = {
-                                let mut g = p.mtx.lock().unwrap_or_else(|e| e.into_inner());
-                                if g.high_prio.is_empty() && g.normal_prio.is_empty() {
-                                    let mode = if !in_world {
-                                        dyn_runner
-                                            .as_ref()
-                                            .map_or(DynPreloadStepMode::Wait, |dr| {
-                                                dr.step_mode(idle_ticks)
-                                            })
-                                    } else {
-                                        DynPreloadStepMode::Wait
-                                    };
-                                    if mode != DynPreloadStepMode::Wait {
-                                        run_dyn_mode = mode;
-                                        None
-                                    } else {
-                                        let (g2, _) = p
-                                            .cv
-                                            .wait_timeout(g, Duration::from_millis(200))
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        g = g2;
-                                        g.high_prio
-                                            .pop_front()
-                                            .or_else(|| g.normal_prio.pop_front())
-                                    }
-                                } else {
-                                    g.high_prio
-                                        .pop_front()
-                                        .or_else(|| g.normal_prio.pop_front())
-                                }
-                            };
-                            if run_dyn_mode != DynPreloadStepMode::Wait {
-                                if let Some(ref mut dr) = dyn_runner {
-                                    dr.step(&p, cap, run_dyn_mode);
-                                }
-                                idle_ticks = 0;
-                                continue;
-                            }
-                            let Some(bp_id) = bp_opt else {
-                                idle_ticks = idle_ticks.saturating_add(1);
-                                // Retire worker 0 cleanly after 3.0s idle post-anchor (15 * 200ms).
-                                if in_world && idle_ticks >= 15 {
-                                    break;
-                                }
-                                continue;
-                            };
-                            idle_ticks = 0;
-
-                            // RAM & memory-pressure guard every 16 items.
-                            if (processed & 0xF) == 0 {
-                                let av = query_avail_phys_bytes();
-                                let low_ram = av > 0 && av < 1536 * 1024 * 1024;
-                                let high_p = crate::mem_pressure::level()
-                                    >= crate::mem_pressure::PressureLevel::High;
-                                if low_ram || high_p {
-                                    HOT_PREWARM_PAUSED_RAM.fetch_add(1, Ordering::Relaxed);
-                                    if in_world {
-                                        break;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(250));
-                                    continue;
-                                }
-                            }
-                            // True foreground yield: never storm the driver's internal PipelineLibrary
-                            // mutex while a foreground render thread is loading or compiling a PSO.
-                            let mut yield_waited_ms = 0u32;
-                            let step_ms = if in_world { 8u32 } else { 2u32 };
-                            while (FG_LOADING_PLIB.load(Ordering::Acquire) > 0
-                                || PSO_COMPILING.load(Ordering::Acquire) > 0)
-                                && yield_waited_ms < 250
-                            {
-                                if safety::is_submission_frozen()
-                                    || (wi > 0 && crate::present::world_anchor_reached())
-                                {
-                                    break;
-                                }
-                                if yield_waited_ms == 0 {
-                                    HOT_PREWARM_YIELDED_FG.fetch_add(1, Ordering::Relaxed);
-                                }
-                                std::thread::sleep(Duration::from_millis(step_ms as u64));
-                                yield_waited_ms = yield_waited_ms.saturating_add(step_ms);
-                            }
-                            if safety::is_submission_frozen()
-                                || (wi > 0 && crate::present::world_anchor_reached())
-                            {
-                                break;
-                            }
-
-                            let _mat_guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
-                            HOT_PREWARM_INFLIGHT.fetch_add(1, Ordering::AcqRel);
-                            let _ = materialize_bp_pso_inner(bp_id, true);
-                            HOT_PREWARM_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
-                            processed = processed.saturating_add(1);
-                            HOT_PREWARM_DONE.fetch_add(1, Ordering::Relaxed);
-                            if crate::present::world_anchor_reached() {
-                                HOT_PREWARM_POST_ANCHOR_DONE.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                HOT_PREWARM_PRE_ANCHOR_DONE.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if let Some(arm_t) = HOT_PREWARM_ARM_INSTANT.get() {
-                                let now_us = arm_t.elapsed().as_micros() as u64;
-                                let _ = HOT_PREWARM_FIRST_DONE_US.compare_exchange(
-                                    0,
-                                    now_us,
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                );
-                                HOT_PREWARM_LAST_DONE_US.fetch_max(now_us, Ordering::Relaxed);
-                            }
-                            // Pace post-anchor prewarm on <= 12-thread CPUs so 3D startup & audio
-                            // suffer negligible background CPU/driver contention.
-                            if in_world && cpus <= 12 {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                        }
-                        let left = HOT_PREWARM_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel) - 1;
-                        if left == 0 {
-                            let first_us = HOT_PREWARM_FIRST_DONE_US.load(Ordering::Relaxed);
-                            let last_us = HOT_PREWARM_LAST_DONE_US.load(Ordering::Relaxed);
-                            let active_span_ms = last_us.saturating_sub(first_us) as f64 / 1000.0;
-                            let last_done_s = last_us as f64 / 1_000_000.0;
-                            safety::log_line(&format!(
-                                "PSO_HOT_PREWARM_SUMMARY: queued={}(t1={},t2={},drop_cap={}) done={}(pre={},post={}) prewarm_n={} prewarm_ms={:.1} skip_live={} miss_skip={} yielded_fg={} ram_pauses={} active_span_ms={active_span_ms:.1} last_done_s={last_done_s:.2} thread_wall={:.2}s dyn_preload=(loaded={},claimed={},race={},live={},ms={:.1},skip_sh={},miss={},rts0_mm={},rpf_psos={},rpf_st={},rpf_fail={},rpf_kb={:.1},rpf_ms={:.2},descs_b={},descs_ms={:.2})",
-                                HOT_PREWARM_QUEUED.load(Ordering::Relaxed),
-                                HOT_PREWARM_QUEUED_T1.load(Ordering::Relaxed),
-                                HOT_PREWARM_QUEUED_T2.load(Ordering::Relaxed),
-                                HOT_PREWARM_DROPPED_CAP.load(Ordering::Relaxed),
-                                HOT_PREWARM_DONE.load(Ordering::Relaxed),
-                                HOT_PREWARM_PRE_ANCHOR_DONE.load(Ordering::Relaxed),
-                                HOT_PREWARM_POST_ANCHOR_DONE.load(Ordering::Relaxed),
-                                OD_PREWARM_N.load(Ordering::Relaxed),
-                                OD_PREWARM_US.load(Ordering::Relaxed) as f64 / 1000.0,
-                                OD_PREWARM_SKIPPED_LIVE.load(Ordering::Relaxed),
-                                OD_PREWARM_MISS_SKIPPED.load(Ordering::Relaxed),
-                                HOT_PREWARM_YIELDED_FG.load(Ordering::Relaxed),
-                                HOT_PREWARM_PAUSED_RAM.load(Ordering::Relaxed),
-                                t_worker_start.elapsed().as_secs_f64(),
-                                OD_PRELOAD_DYN_LOADED.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_CLAIMED.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_RACE_ATTACH.load(Ordering::Relaxed),
-                                PRELOADED_DYN_LIVE.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_US.load(Ordering::Relaxed) as f64 / 1000.0,
-                                OD_PRELOAD_DYN_SKIP_SH.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_MISS.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_RTS0_MISMATCH.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_RPF_BORROW_PSOS.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_RPF_BORROW_STAGES.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_RPF_FAIL.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_RPF_BORROW_BYTES.load(Ordering::Relaxed) as f64 / 1024.0,
-                                OD_PRELOAD_DYN_RPF_BORROW_US.load(Ordering::Relaxed) as f64 / 1000.0,
-                                OD_PRELOAD_DYN_FILE_BYTES.load(Ordering::Relaxed),
-                                OD_PRELOAD_DYN_DECODE_US.load(Ordering::Relaxed) as f64 / 1000.0,
-                            ));
-                        }
-                    });
-            }
-            Some(pool)
-        })
-        .as_ref()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotPrewarmTier {
     None,
@@ -5965,82 +3927,6 @@ enum HotPrewarmTier {
     Tier1LocalOrHeavy,
     /// Offline seed, wave-agnostic RAGE hash, or large compute DXIL payload (>= 100 KB).
     Tier2SeedOrLargeCs,
-}
-
-#[inline]
-fn classify_hot_prewarm_tier(
-    cache_key: PsoCacheKey,
-    rage_hash: u64,
-    cs_payload_bytes: usize,
-) -> HotPrewarmTier {
-    let sets = in_process_hot_sets();
-    if heavy_prewarm_targets().contains(&cache_key) || sets.local_keys.contains(&cache_key.disk_key)
-    {
-        return HotPrewarmTier::Tier1LocalOrHeavy;
-    }
-    let min_cs = hot_prewarm_large_cs_bytes();
-    let is_large_cs = cache_key.is_comp && min_cs > 0 && cs_payload_bytes >= min_cs;
-    if sets.seed_keys.contains(&cache_key.disk_key)
-        || crate::pso_heavy_keys::is_hot_rage_hash(rage_hash)
-        || is_large_cs
-    {
-        return HotPrewarmTier::Tier2SeedOrLargeCs;
-    }
-    HotPrewarmTier::None
-}
-
-#[inline]
-fn maybe_enqueue_in_process_hot_prewarm(
-    bp: &PsoBlueprint,
-    cache_key: PsoCacheKey,
-    rage_hash: u64,
-    cs_payload_bytes: usize,
-) {
-    if !pso_hot_prewarm_enabled() {
-        if !bp.hot_enqueued.swap(true, Ordering::AcqRel) {
-            maybe_enqueue_heavy_prewarm(cache_key, bp.bp_id);
-        }
-        return;
-    }
-    let tier = classify_hot_prewarm_tier(cache_key, rage_hash, cs_payload_bytes);
-    if tier == HotPrewarmTier::None {
-        return;
-    }
-    if bp.hot_enqueued.load(Ordering::Acquire) {
-        return;
-    }
-    let Some(pool) = hot_prewarm_pool() else {
-        return;
-    };
-    let mut g = pool.mtx.lock().unwrap_or_else(|e| e.into_inner());
-    let q_now = HOT_PREWARM_QUEUED.load(Ordering::Relaxed) as usize;
-    if q_now >= g.enqueued_cap {
-        HOT_PREWARM_DROPPED_CAP.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    if tier == HotPrewarmTier::Tier2SeedOrLargeCs {
-        let t2_now = HOT_PREWARM_QUEUED_T2.load(Ordering::Relaxed) as usize;
-        if t2_now >= g.tier2_cap {
-            HOT_PREWARM_DROPPED_CAP.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    }
-    if bp.hot_enqueued.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    match tier {
-        HotPrewarmTier::Tier1LocalOrHeavy => {
-            g.high_prio.push_back(bp.bp_id);
-            HOT_PREWARM_QUEUED_T1.fetch_add(1, Ordering::Relaxed);
-        }
-        HotPrewarmTier::Tier2SeedOrLargeCs => {
-            g.normal_prio.push_back(bp.bp_id);
-            HOT_PREWARM_QUEUED_T2.fetch_add(1, Ordering::Relaxed);
-        }
-        HotPrewarmTier::None => unreachable!(),
-    }
-    HOT_PREWARM_QUEUED.fetch_add(1, Ordering::Relaxed);
-    pool.cv.notify_one();
 }
 
 /// Default-OFF diagnostic (`GTA6_DIAG_DUMP_BOUND_PSOS=<path>`): dumps every unique PSO blueprint
@@ -6082,70 +3968,6 @@ fn maybe_dump_bound_psos_diag(reason: &str) {
         safety::log_line(&format!(
             "DIAG_DUMP_BOUND_PSOS[{reason}]: wrote {cnt} bound PSOs -> {trimmed}"
         ));
-    }
-}
-
-fn heavy_prewarm_tx() -> &'static std::sync::mpsc::Sender<u32> {
-    HEAVY_PREWARM_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<u32>();
-        let _ = std::thread::Builder::new()
-            .name("gta6-pso-heavy-prewarm".into())
-            .spawn(move || {
-                unsafe {
-                    let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
-                        windows_sys::Win32::System::Threading::GetCurrentThread(),
-                        -1, // THREAD_PRIORITY_BELOW_NORMAL
-                    );
-                }
-                // Wait briefly for NativeGpu & disk library if startup queued early.
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while device::try_gpu().is_none() && Instant::now() < deadline {
-                    if safety::is_submission_frozen() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                if safety::is_submission_frozen() || device::try_gpu().is_none() {
-                    return;
-                }
-                {
-                    let _init_guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
-                    let _ = g6pr_store();
-                    if pso_disk_lib().is_none_or(|pl| !pl.has_loaded_cache) {
-                        // Cold cache (no disk library) -> never cold-compile in background.
-                        return;
-                    }
-                }
-                loop {
-                    if safety::is_submission_frozen() {
-                        break;
-                    }
-                    match rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(bp_id) => {
-                            if safety::is_submission_frozen() {
-                                break;
-                            }
-                            if FG_LOADING_PLIB.load(Ordering::Relaxed) > 0
-                                || PSO_COMPILING.load(Ordering::Relaxed) > 0
-                            {
-                                std::thread::yield_now();
-                            }
-                            let _mat_guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
-                            let _ = materialize_bp_pso_inner(bp_id, true);
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            });
-        tx
-    })
-}
-
-#[inline]
-fn maybe_enqueue_heavy_prewarm(cache_key: PsoCacheKey, bp_id: u32) {
-    if heavy_prewarm_targets().contains(&cache_key) {
-        let _ = heavy_prewarm_tx().send(bp_id);
     }
 }
 
@@ -6197,14 +4019,15 @@ impl BpRootSig {
     }
 }
 
-struct CompressedDxil {
-    uncomp_len: u32,
-    is_compressed: bool,
-    data: Box<[u8]>,
+#[derive(Debug)]
+pub(crate) struct CompressedDxil {
+    pub(crate) uncomp_len: u32,
+    pub(crate) is_compressed: bool,
+    pub(crate) data: Box<[u8]>,
 }
 
 impl CompressedDxil {
-    fn encode(dxil: &[u8]) -> Self {
+    pub(crate) fn encode(dxil: &[u8]) -> Self {
         if dxil.len() >= 256 {
             let bound = zlib_rs::compress_bound(dxil.len());
             let mut out = vec![0u8; bound];
@@ -6280,7 +4103,6 @@ struct PsoBlueprint {
     ever_bound: AtomicBool,
     failed: AtomicBool,
     db_counted: AtomicBool,
-    hot_enqueued: AtomicBool,
 }
 unsafe impl Send for PsoBlueprint {}
 unsafe impl Sync for PsoBlueprint {}
@@ -6364,6 +4186,59 @@ impl OnDemandStore {
     }
 }
 
+/// Checked variant of [`build_runtime_layout_from_elems`] for untrusted/on-disk entries:
+/// safely rejects any corrupted `semantic_name` containing an embedded NUL byte without panicking.
+fn build_runtime_layout_from_elems_checked(lay: &[HotInputElem]) -> Option<HotDescRuntimeLayout> {
+    let mut names: Vec<CString> = Vec::with_capacity(lay.len());
+    for e in lay {
+        names.push(CString::new(e.semantic_name.clone()).ok()?);
+    }
+    let descs: Vec<D3D12_INPUT_ELEMENT_DESC> = lay
+        .iter()
+        .zip(names.iter())
+        .map(|(e, nm)| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(nm.as_ptr().cast()),
+            SemanticIndex: e.semantic_index,
+            Format: DXGI_FORMAT(e.format as i32),
+            InputSlot: e.input_slot,
+            AlignedByteOffset: e.aligned_byte_offset,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION(e.input_slot_class),
+            InstanceDataStepRate: e.instance_data_step_rate,
+        })
+        .collect();
+    Some(HotDescRuntimeLayout {
+        _names: names,
+        descs,
+    })
+}
+
+/// Checked variant for `G6SD0002` `CapturedInputElem` layouts: rejects embedded NUL bytes without panic.
+fn build_runtime_layout_from_captured_checked(
+    lay: &[pso_stream_key::CapturedInputElem],
+) -> Option<HotDescRuntimeLayout> {
+    let mut names: Vec<CString> = Vec::with_capacity(lay.len());
+    for e in lay {
+        names.push(CString::new(e.semantic_name.as_slice()).ok()?);
+    }
+    let descs: Vec<D3D12_INPUT_ELEMENT_DESC> = lay
+        .iter()
+        .zip(names.iter())
+        .map(|(e, nm)| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(nm.as_ptr().cast()),
+            SemanticIndex: e.semantic_index,
+            Format: DXGI_FORMAT(e.format as i32),
+            InputSlot: e.input_slot,
+            AlignedByteOffset: e.aligned_byte_offset,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION(e.input_slot_class),
+            InstanceDataStepRate: e.instance_data_step_rate,
+        })
+        .collect();
+    Some(HotDescRuntimeLayout {
+        _names: names,
+        descs,
+    })
+}
+
 fn build_runtime_layout_from_elems(lay: &[HotInputElem]) -> HotDescRuntimeLayout {
     let names: Vec<CString> = lay
         .iter()
@@ -6395,6 +4270,134 @@ fn od_store() -> &'static RwLock<OnDemandStore> {
     OD_STORE.get_or_init(|| RwLock::new(OnDemandStore::new()))
 }
 
+/// Per-blueprint atomic lifecycle state for create-time PSO instantiation
+/// (`docs/native/PSO_CREATE_TIME_REFACTOR.md` §2.4.3).
+pub(crate) const BP_STATE_IDLE: u8 = 0;
+pub(crate) const BP_STATE_QUEUED_P2: u8 = 1;
+pub(crate) const BP_STATE_QUEUED_P1: u8 = 2;
+pub(crate) const BP_STATE_QUEUED_P0: u8 = 3;
+pub(crate) const BP_STATE_BUILDING: u8 = 4;
+pub(crate) const BP_STATE_READY: u8 = 5;
+pub(crate) const BP_STATE_FAILED: u8 = 6;
+
+/// Double-check executed by a worker strictly AFTER acquiring `bp.load_lock` (`R3-N1`).
+///
+/// If a worker performed `CAS(Queued* -> Building)` before acquiring `bp.load_lock` and
+/// `PreMatCache` / another worker beat it into `bp.load_lock`—publishing `LIVE_PSO_RAW[id] != 0`
+/// and setting `bp_state = BP_STATE_READY`—the worker MUST return `false` immediately WITHOUT
+/// mutating `bp_state`. Only when `live_raw == 0` does it ensure `bp_state = BP_STATE_BUILDING`
+/// and return `true`.
+#[inline]
+pub(crate) fn worker_confirm_build_under_load_lock(bp_state: &AtomicU8, live_raw: usize) -> bool {
+    if live_raw != 0 {
+        return false;
+    }
+    bp_state.store(BP_STATE_BUILDING, Ordering::Release);
+    true
+}
+
+/// Threshold (`100 MiB`) above which in-3D `ID3D12PipelineLibrary1::Serialize` is deferred until
+/// bounded exit flush (`D2` / `F3`), eliminating `+~700 MiB` transient spikes & multi-second
+/// `pl.lock.write()` stalls on large Wave32 libraries.
+pub(crate) const LARGE_PLIB_IN3D_DEFER_BYTES: u64 = 100 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn should_request_in3d_plib_flush(
+    loaded_bytes: u64,
+    in_world: bool,
+    p0_waiters: u64,
+) -> bool {
+    if in_world && loaded_bytes >= LARGE_PLIB_IN3D_DEFER_BYTES {
+        return false;
+    }
+    p0_waiters == 0
+}
+
+// Per-blueprint lock-free state & telemetry arrays for `GTA6_PSO_EAGER=1`.
+static BP_STATE: [AtomicU8; MAX_ON_DEMAND_BPS] =
+    [const { AtomicU8::new(BP_STATE_IDLE) }; MAX_ON_DEMAND_BPS];
+static BP_CREATED_US: [AtomicU64; MAX_ON_DEMAND_BPS] =
+    [const { AtomicU64::new(0) }; MAX_ON_DEMAND_BPS];
+static BP_FIRST_BIND_RECORDED: [AtomicBool; MAX_ON_DEMAND_BPS] =
+    [const { AtomicBool::new(false) }; MAX_ON_DEMAND_BPS];
+static BP_EVER_EVICTED: [AtomicBool; MAX_ON_DEMAND_BPS] =
+    [const { AtomicBool::new(false) }; MAX_ON_DEMAND_BPS];
+static BP_POST_ANCHOR_REG: [AtomicBool; MAX_ON_DEMAND_BPS] =
+    [const { AtomicBool::new(false) }; MAX_ON_DEMAND_BPS];
+
+const BP_SHARD_COUNT: usize = 64;
+
+struct BpShard {
+    mtx: std::sync::Mutex<u64>,
+    cvar: std::sync::Condvar,
+}
+
+static BP_SHARDS: OnceLock<Box<[BpShard]>> = OnceLock::new();
+
+#[inline]
+fn bp_shards() -> &'static [BpShard] {
+    BP_SHARDS
+        .get_or_init(|| {
+            (0..BP_SHARD_COUNT)
+                .map(|_| BpShard {
+                    mtx: std::sync::Mutex::new(0),
+                    cvar: std::sync::Condvar::new(),
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .as_ref()
+}
+
+#[inline]
+fn bp_shard(bp_id: u32) -> &'static BpShard {
+    &bp_shards()[(bp_id as usize) & (BP_SHARD_COUNT - 1)]
+}
+
+#[inline]
+fn create_bg_epoch() -> &'static Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now)
+}
+
+#[inline]
+fn now_since_epoch_us() -> u64 {
+    (create_bg_epoch().elapsed().as_micros() as u64).max(1)
+}
+
+#[inline]
+fn is_create_bg_stopping() -> bool {
+    safety::is_submission_frozen() || CREATE_BG_SHUTDOWN.load(Ordering::Acquire)
+}
+
+/// Evaluates whether a resident LRU candidate `cand_id` is cold enough to evict (`C1`).
+///
+/// - Normalizes `cur_frame` to 1-based (`cur_frame.max(1)`) so `last_f == 0` unambiguously
+///   means "never bound by `cl_set_pso`".
+/// - Never-bound entries (`last_f == 0`) are pinned before `WORLD_ANCHOR` under `< High`
+///   pressure (`pre_anchor_pin_unbound == true`), and immediately cold otherwise (safe to
+///   evict because never referenced by any in-flight GPU command list).
+/// - Bound entries (`last_f != 0`) require `cur_f.saturating_sub(last_f) >= min_age`.
+#[inline]
+fn is_pso_lru_cand_cold(
+    protect_bp_id: Option<u32>,
+    cand_id: u32,
+    cur_frame: u32,
+    last_f: u32,
+    min_age: u32,
+    pre_anchor_pin_unbound: bool,
+) -> bool {
+    if protect_bp_id == Some(cand_id) {
+        return false;
+    }
+    let cur_f = cur_frame.max(1);
+    if last_f == 0 {
+        !pre_anchor_pin_unbound
+    } else {
+        cur_f.saturating_sub(last_f) >= min_age
+    }
+}
+
 struct PsoLruEntry {
     bp_id: u32,
     pso: ID3D12PipelineState,
@@ -6420,16 +4423,23 @@ impl PsoLruCache {
         bp_id: u32,
         pso: ID3D12PipelineState,
         cur_frame: u32,
+        stamp_last_frame: bool,
         cap: usize,
         min_age: u32,
         max_evicts: usize,
         victims: &mut Vec<ID3D12PipelineState>,
     ) {
         let raw = pso.as_raw() as usize;
-        LIVE_PSO_LAST_FRAME[bp_id as usize].store(cur_frame, Ordering::Release);
+        let cur_1 = cur_frame.max(1);
+        // `C1`: When `stamp_last_frame == false` (background P2 / `PreMatCache` insertion),
+        // NEVER write `0` into `LIVE_PSO_LAST_FRAME[bp_id]` — skipping the store ensures a
+        // concurrent RT `cl_set_pso` stamp (`cur_f.max(1) >= 1`) is never clobbered to `0`.
+        if stamp_last_frame {
+            LIVE_PSO_LAST_FRAME[bp_id as usize].store(cur_1, Ordering::Release);
+        }
         self.entries.push(PsoLruEntry { bp_id, pso });
         LIVE_PSO_RAW[bp_id as usize].store(raw, Ordering::Release);
-        self.sweep_over_cap(Some(bp_id), cur_frame, cap, min_age, max_evicts, victims);
+        self.sweep_over_cap(Some(bp_id), cur_1, cap, min_age, max_evicts, victims);
         let live = self.entries.len() as u64;
         OD_LRU_LIVE.store(live, Ordering::Relaxed);
         OD_LRU_PEAK_LIVE.fetch_max(live, Ordering::Relaxed);
@@ -6447,6 +4457,9 @@ impl PsoLruCache {
         if self.entries.len() <= cap || max_evicts == 0 {
             return;
         }
+        let cur_f = cur_frame.max(1);
+        let pre_anchor_pin_unbound = !crate::present::world_anchor_reached()
+            && crate::mem_pressure::level() < crate::mem_pressure::PressureLevel::High;
         let mut scanned = 0usize;
         let limit = self.entries.len();
         let mut evicted = 0usize;
@@ -6456,8 +4469,14 @@ impl PsoLruCache {
             }
             let cand_id = self.entries[self.hand].bp_id;
             let last_f = LIVE_PSO_LAST_FRAME[cand_id as usize].load(Ordering::Acquire);
-            let is_cold =
-                protect_bp_id != Some(cand_id) && cur_frame.saturating_sub(last_f) >= min_age;
+            let is_cold = is_pso_lru_cand_cold(
+                protect_bp_id,
+                cand_id,
+                cur_f,
+                last_f,
+                min_age,
+                pre_anchor_pin_unbound,
+            );
             scanned += 1;
             if is_cold {
                 LIVE_PSO_RAW[cand_id as usize].store(0, Ordering::Release);
@@ -6465,6 +4484,117 @@ impl PsoLruCache {
                 victims.push(removed.pso);
                 evicted += 1;
                 OD_LRU_EVICTS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.hand += 1;
+            }
+        }
+        if self.entries.len() > cap && evicted == 0 {
+            OD_LRU_EVICT_DEFERRED_HOT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `GTA6_PSO_EAGER=1` publish + bounded eviction adhering strictly to the single-shard leaf
+    /// lock invariant (`R2-B3` + `R4`):
+    /// 1. Locks ONLY `bp_shard(bp_id)`, writes `LIVE_PSO_RAW[bp_id]` + `BP_STATE_READY` +
+    ///    `seq += 1` + `notify_all()`, and IMMEDIATELY releases `bp_shard(bp_id)`.
+    /// 2. Then runs [`Self::sweep_over_cap_with_state`], locking/releasing each victim's own
+    ///    `bp_shard(cand_id)` independently—making 1/64 same-shard self-deadlock impossible.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_and_evict_with_state(
+        &mut self,
+        bp_id: u32,
+        pso: ID3D12PipelineState,
+        cur_frame: u32,
+        stamp_last_frame: bool,
+        cap: usize,
+        min_age: u32,
+        max_evicts: usize,
+        victims: &mut Vec<ID3D12PipelineState>,
+    ) {
+        let raw = pso.as_raw() as usize;
+        let cur_1 = cur_frame.max(1);
+        if stamp_last_frame {
+            LIVE_PSO_LAST_FRAME[bp_id as usize].store(cur_1, Ordering::Release);
+        }
+        self.entries.push(PsoLruEntry { bp_id, pso });
+        {
+            let sh = bp_shard(bp_id);
+            let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            LIVE_PSO_RAW[bp_id as usize].store(raw, Ordering::Release);
+            BP_STATE[bp_id as usize].store(BP_STATE_READY, Ordering::Release);
+            *seq = seq.wrapping_add(1);
+            sh.cvar.notify_all();
+        }
+        self.sweep_over_cap_with_state(Some(bp_id), cur_1, cap, min_age, max_evicts, victims);
+        let live = self.entries.len() as u64;
+        OD_LRU_LIVE.store(live, Ordering::Relaxed);
+        OD_LRU_PEAK_LIVE.fetch_max(live, Ordering::Relaxed);
+    }
+
+    fn sweep_over_cap_with_state(
+        &mut self,
+        protect_bp_id: Option<u32>,
+        cur_frame: u32,
+        cap: usize,
+        min_age: u32,
+        max_evicts: usize,
+        victims: &mut Vec<ID3D12PipelineState>,
+    ) {
+        if self.entries.len() <= cap || max_evicts == 0 {
+            return;
+        }
+        let cur_f = cur_frame.max(1);
+        let pre_anchor_pin_unbound = !crate::present::world_anchor_reached()
+            && crate::mem_pressure::level() < crate::mem_pressure::PressureLevel::High;
+        let mut scanned = 0usize;
+        let limit = self.entries.len();
+        let mut evicted = 0usize;
+        while self.entries.len() > cap && scanned < limit && evicted < max_evicts {
+            if self.hand >= self.entries.len() {
+                self.hand = 0;
+            }
+            let cand_id = self.entries[self.hand].bp_id;
+            let last_f = LIVE_PSO_LAST_FRAME[cand_id as usize].load(Ordering::Acquire);
+            if protect_bp_id != Some(cand_id) && last_f == 0 && pre_anchor_pin_unbound {
+                CREATE_BG_PRE_ANCHOR_PINS.fetch_add(1, Ordering::Relaxed);
+            }
+            let is_cold = is_pso_lru_cand_cold(
+                protect_bp_id,
+                cand_id,
+                cur_f,
+                last_f,
+                min_age,
+                pre_anchor_pin_unbound,
+            );
+            scanned += 1;
+            if is_cold {
+                let can_evict = {
+                    let sh = bp_shard(cand_id);
+                    let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    if BP_STATE[cand_id as usize].load(Ordering::Acquire) == BP_STATE_READY {
+                        LIVE_PSO_RAW[cand_id as usize].store(0, Ordering::Release);
+                        let _ = BP_STATE[cand_id as usize].compare_exchange(
+                            BP_STATE_READY,
+                            BP_STATE_IDLE,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        BP_EVER_EVICTED[cand_id as usize].store(true, Ordering::Release);
+                        *seq = seq.wrapping_add(1);
+                        sh.cvar.notify_all();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if can_evict {
+                    let removed = self.entries.swap_remove(self.hand);
+                    victims.push(removed.pso);
+                    evicted += 1;
+                    OD_LRU_EVICTS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.hand += 1;
+                }
             } else {
                 self.hand += 1;
             }
@@ -6485,6 +4615,7 @@ fn pso_lru() -> &'static Mutex<PsoLruCache> {
 /// Periodic non-blocking LRU trim invoked from `Present` when live resident PSO count
 /// exceeds the pressure-adjusted `effective_pso_lru_cap()` (preserving the 8-frame hot guard).
 pub fn trim_pso_lru_periodic() {
+    maybe_retire_stale_premat_entries();
     let cap = effective_pso_lru_cap();
     if OD_LRU_LIVE.load(Ordering::Relaxed) <= cap as u64 {
         return;
@@ -6492,10 +4623,21 @@ pub fn trim_pso_lru_periodic() {
     let Some(mtx) = PSO_LRU.get() else {
         return;
     };
-    let cur_f = crate::present::current_frame() as u32;
+    let cur_f = (crate::present::current_frame() as u32).max(1);
     let mut victims = Vec::new();
     if let Some(mut lru) = mtx.try_lock() {
-        lru.sweep_over_cap(None, cur_f, cap, PSO_LRU_MIN_AGE_FRAMES, 64, &mut victims);
+        if pso_eager_enabled() {
+            lru.sweep_over_cap_with_state(
+                None,
+                cur_f,
+                cap,
+                PSO_LRU_MIN_AGE_FRAMES,
+                64,
+                &mut victims,
+            );
+        } else {
+            lru.sweep_over_cap(None, cur_f, cap, PSO_LRU_MIN_AGE_FRAMES, 64, &mut victims);
+        }
         OD_LRU_LIVE.store(lru.entries.len() as u64, Ordering::Relaxed);
     }
     for v in victims {
@@ -6503,7 +4645,2866 @@ pub fn trim_pso_lru_periodic() {
     }
 }
 
-fn extract_input_elems(ptr: *const u8, cnt: u32) -> Vec<HotInputElem> {
+// =============================================================================
+// Create-Time Decoupled PSO Instantiation (`GTA6_PSO_EAGER=1`, Step 2)
+// =============================================================================
+
+static CREATE_BG_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static URGENT_WORKER_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static CREATE_BG_WORKERS_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static CREATE_BG_WORKERS_STARTED: AtomicU32 = AtomicU32::new(0);
+static BG_PSO_BUILDING_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static P0_ACTIVE_WAITERS: AtomicU64 = AtomicU64::new(0);
+static IN3D_PLIB_SERIALIZE_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static INTERNAL_HELPER_PSO_TOTAL: AtomicU64 = AtomicU64::new(0);
+static INTERNAL_HELPER_PSO_POST_ANCHOR: AtomicU64 = AtomicU64::new(0);
+static OD_REG_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+static CREATE_BG_ARM_INSTANT: OnceLock<Instant> = OnceLock::new();
+static WORLD_ANCHOR_INSTANT: OnceLock<Instant> = OnceLock::new();
+static CREATE_BG_FIRST_DONE_US: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_LAST_DONE_US: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_QUEUED: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_QUEUED_P0: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_QUEUED_P1: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_QUEUED_P2_T1: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_QUEUED_P2_T2: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_DROP_CAP: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_DONE: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_GFX_CNT: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_GFX_US: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_MESH_CNT: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_MESH_US: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_COMP_CNT: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_COMP_US: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_P0_BUILT: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_P1_BUILT: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_P2_T1_BUILT: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_P2_T2_BUILT: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_DISK_HIT: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_COLD_OK: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_FAIL: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_P2_MISS_SKIP: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_P2_YIELD_P0: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_RAM_PAUSES: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_PRE_ANCHOR_PINS: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_POST_ANCHOR_REG_GFX: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_POST_ANCHOR_REG_MESH: AtomicU64 = AtomicU64::new(0);
+static CREATE_BG_POST_ANCHOR_REG_COMP: AtomicU64 = AtomicU64::new(0);
+
+static RT_READY_WAIT_TOTAL_CNT: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_PRE_CNT: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_PRE_US: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_POST_CNT: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_POST_US: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_FIRST: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_REBIND: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_REBIND_EVICT: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_POST_MAX_US: AtomicU64 = AtomicU64::new(0);
+static RT_READY_WAIT_SAMPLES: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+static CREATE_TO_BIND_SAMPLES_US: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+static CREATE_TO_BIND_ZERO_GAP: AtomicU64 = AtomicU64::new(0);
+static CREATE_TO_BIND_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+struct PostAnchorRegSample {
+    bp_id: u32,
+    kind: &'static str,
+    disk_key: [u8; 16],
+    rage_hash: u64,
+    tid: u32,
+}
+static POST_ANCHOR_REG_SAMPLES: OnceLock<Mutex<Vec<PostAnchorRegSample>>> = OnceLock::new();
+
+// ---- Unified Bounded PreMatCache (`G6SD0002` + RPF borrow, independent leaf lock) ----
+
+const MAX_PREMAT_LIVE_PSOS: usize = 512;
+
+struct PreMatEntryLive {
+    rts0_idx: u32,
+    pso: ID3D12PipelineState,
+}
+unsafe impl Send for PreMatEntryLive {}
+
+static PREMAT_BY_DISK_KEY: OnceLock<Mutex<FxHashMap<[u8; 16], PreMatEntryLive>>> = OnceLock::new();
+static PREMAT_LIVE: AtomicU64 = AtomicU64::new(0);
+static PREMAT_120S_RETIRED: AtomicBool = AtomicBool::new(false);
+static PREMAT_BUILT: AtomicU64 = AtomicU64::new(0);
+static PREMAT_CLAIMED: AtomicU64 = AtomicU64::new(0);
+static PREMAT_RACE_ATTACH: AtomicU64 = AtomicU64::new(0);
+static PREMAT_CLAIM_RACE_RETIRED: AtomicU64 = AtomicU64::new(0);
+static PREMAT_RTS0_MISMATCH: AtomicU64 = AtomicU64::new(0);
+static PREMAT_UNCLAIMED_RETIRED: AtomicU64 = AtomicU64::new(0);
+static PREMAT_SKIPPED_REGISTERED: AtomicU64 = AtomicU64::new(0);
+static PREMAT_SKIP_SH: AtomicU64 = AtomicU64::new(0);
+static PREMAT_MISS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PREMAT_PARITY_FAIL: AtomicU64 = AtomicU64::new(0);
+static PREMAT_LAYOUT_BAD: AtomicU64 = AtomicU64::new(0);
+static PREMAT_FILE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PREMAT_PARSE_US: AtomicU64 = AtomicU64::new(0);
+static PREMAT_LOAD_US: AtomicU64 = AtomicU64::new(0);
+static PREMAT_RPF_BORROW_PSOS: AtomicU64 = AtomicU64::new(0);
+static PREMAT_RPF_BORROW_STAGES: AtomicU64 = AtomicU64::new(0);
+static PREMAT_RPF_BORROW_BYTES: AtomicU64 = AtomicU64::new(0);
+static PREMAT_RPF_BORROW_US: AtomicU64 = AtomicU64::new(0);
+static PREMAT_RPF_FAIL: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn premat_cache_map() -> &'static Mutex<FxHashMap<[u8; 16], PreMatEntryLive>> {
+    PREMAT_BY_DISK_KEY.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
+
+/// Pops a pre-materialized PSO from the unified `G6SD0002` cache (`PREMAT_BY_DISK_KEY`) and
+/// verifies exact `rts0_idx` parity before handing it to `register_gfx_blueprint`.
+/// On `rts0_idx` mismatch, increments `PREMAT_RTS0_MISMATCH` and drops outside all locks.
+#[inline]
+fn take_premat_pso(
+    disk_key: [u8; 16],
+    expected_rts0: Option<u32>,
+) -> Option<ID3D12PipelineState> {
+    if PREMAT_LIVE.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mtx = PREMAT_BY_DISK_KEY.get()?;
+    let removed = {
+        let mut map = mtx.lock();
+        let r = map.remove(&disk_key);
+        if r.is_some() {
+            PREMAT_LIVE.store(map.len() as u64, Ordering::Release);
+        }
+        r
+    }?;
+    if expected_rts0 != Some(removed.rts0_idx) {
+        PREMAT_RTS0_MISMATCH.fetch_add(1, Ordering::Relaxed);
+        // Never published to `LIVE_PSO_RAW` or bound on any command list; drop outside all locks.
+        drop(removed.pso);
+        return None;
+    }
+    Some(removed.pso)
+}
+
+/// Unified O(1) claim helper for `CreateBgScheduler` (`G2-B3` + `C1` + `R2-B3`):
+/// invokes `take_premat_pso` (leaf lock, dropped before `bp.load_lock`), checks `LIVE_PSO_RAW`
+/// under `bp.load_lock`, inserts with `stamp_last_frame = false` and `effective_pso_lru_cap()`,
+/// and retires any race-loser or LRU victims strictly outside all locks.
+fn claim_premat_for_bp(
+    bp: &PsoBlueprint,
+    disk_key: [u8; 16],
+    expected_rts0: Option<u32>,
+) -> bool {
+    let Some(pso) = take_premat_pso(disk_key, expected_rts0) else {
+        return false;
+    };
+    let idx = bp.bp_id as usize;
+    let mut victims: Vec<ID3D12PipelineState> = Vec::new();
+    let mut race_loser: Option<ID3D12PipelineState> = None;
+    {
+        let _load_guard = bp.load_lock.lock();
+        if LIVE_PSO_RAW[idx].load(Ordering::Acquire) != 0 {
+            race_loser = Some(pso);
+        } else {
+            let cur_f = (crate::present::current_frame() as u32).max(1);
+            let cap = effective_pso_lru_cap();
+            let mut lru = pso_lru().lock();
+            lru.insert_and_evict_with_state(
+                bp.bp_id,
+                pso,
+                cur_f,
+                false, // `C1`: never stamp `last_f` on background/PreMat insert
+                cap,
+                PSO_LRU_MIN_AGE_FRAMES,
+                PSO_LRU_MAX_EVICTS_PER_CALL,
+                &mut victims,
+            );
+            PREMAT_CLAIMED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if let Some(loser) = race_loser {
+        PREMAT_CLAIM_RACE_RETIRED.fetch_add(1, Ordering::Relaxed);
+        crate::retire::enqueue_pso(loser);
+    }
+    for v in victims {
+        crate::retire::enqueue_pso(v);
+    }
+    true
+}
+
+fn release_premat_cache_on_exit() -> (u64, u64) {
+    let Some(mtx) = PREMAT_BY_DISK_KEY.get() else {
+        return (0, 0);
+    };
+    let drained: Vec<ID3D12PipelineState> = {
+        let Some(mut map) = mtx.try_lock_for(Duration::from_millis(150)) else {
+            return (0, 0);
+        };
+        PREMAT_LIVE.store(0, Ordering::Release);
+        map.drain().map(|(_, ent)| ent.pso).collect()
+    };
+    let mut released = 0u64;
+    let mut to0 = 0u64;
+    for pso in drained {
+        let left = unsafe { release_com_raw_and_rc(pso.into_raw()) };
+        released += 1;
+        if left == 0 {
+            to0 += 1;
+        }
+    }
+    (released, to0)
+}
+
+fn maybe_retire_stale_premat_entries() {
+    if PREMAT_120S_RETIRED.load(Ordering::Relaxed) || PREMAT_LIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(anchor_t) = WORLD_ANCHOR_INSTANT.get() else {
+        return;
+    };
+    if anchor_t.elapsed() < Duration::from_secs(120) {
+        return;
+    }
+    if PREMAT_120S_RETIRED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(mtx) = PREMAT_BY_DISK_KEY.get() else {
+        return;
+    };
+    let stale: Vec<ID3D12PipelineState> = {
+        let mut map = mtx.lock();
+        PREMAT_LIVE.store(0, Ordering::Release);
+        map.drain().map(|(_, e)| e.pso).collect()
+    };
+    let n = stale.len() as u64;
+    if n > 0 {
+        PREMAT_UNCLAIMED_RETIRED.fetch_add(n, Ordering::Relaxed);
+        for pso in stale {
+            crate::retire::enqueue_pso(pso);
+        }
+        safety::log_line(&format!(
+            "PREMAT_RETIRE_120S: retired {n} unclaimed PreMatCache PSOs"
+        ));
+    }
+}
+
+// ---- Standalone `G6HK0002` Sidecar (`pso_premat_dyn_keys_w{wave}_v6.bin`, <= 64 keys) ----
+
+struct PreMatDynKeyRecorder {
+    path: PathBuf,
+    g6pr_hash: u64,
+    keys: Vec<[u8; 16]>,
+    seen: FxHashSet<[u8; 16]>,
+    dirty: bool,
+    last_flush: Instant,
+}
+
+static PREMAT_DYN_KEY_RECORDER: OnceLock<Mutex<PreMatDynKeyRecorder>> = OnceLock::new();
+
+fn premat_dyn_key_recorder() -> &'static Mutex<PreMatDynKeyRecorder> {
+    PREMAT_DYN_KEY_RECORDER.get_or_init(|| {
+        let is_warp = device::try_gpu().is_some_and(|g| g.caps.is_warp);
+        let path = pso_premat_dyn_keys_path(is_warp);
+        let cur_hash = current_g6pr_hash();
+        let mut keys = Vec::new();
+        let mut seen = FxHashSet::default();
+        if let Ok(bytes) = std::fs::read(&path) {
+            let (parsed, _) = parse_premat_dyn_keys_bytes(&bytes, cur_hash);
+            for k in parsed {
+                if keys.len() < MAX_PREMAT_ENTRIES && seen.insert(k) {
+                    keys.push(k);
+                }
+            }
+        }
+        Mutex::new(PreMatDynKeyRecorder {
+            path,
+            g6pr_hash: cur_hash,
+            keys,
+            seen,
+            dirty: false,
+            last_flush: Instant::now(),
+        })
+    })
+}
+
+fn record_premat_dyn_key(disk_key: [u8; 16]) {
+    if device::try_gpu().is_none_or(|g| g.caps.is_warp) {
+        return;
+    }
+    let mut rec = premat_dyn_key_recorder().lock();
+    if rec.seen.contains(&disk_key) {
+        return;
+    }
+    if rec.keys.len() >= MAX_PREMAT_ENTRIES {
+        let evicted = rec.keys.remove(0);
+        rec.seen.remove(&evicted);
+    }
+    rec.seen.insert(disk_key);
+    rec.keys.push(disk_key);
+    rec.dirty = true;
+}
+
+fn flush_premat_dyn_keys_if_dirty(force: bool) {
+    let Some(mtx) = PREMAT_DYN_KEY_RECORDER.get() else {
+        return;
+    };
+    let payload = {
+        let Some(mut rec) = mtx.try_lock_for(Duration::from_millis(50)) else {
+            return;
+        };
+        if !rec.dirty {
+            return;
+        }
+        if !force && rec.last_flush.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        rec.dirty = false;
+        rec.last_flush = Instant::now();
+        let bytes = encode_premat_dyn_keys_bytes(rec.g6pr_hash, &rec.keys);
+        (rec.path.clone(), bytes, rec.keys.len())
+    };
+    let (path, bytes, n) = payload;
+    let tmp = path.with_extension("bin.tmp");
+    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        safety::log_line(&format!(
+            "NativePipeline PreMat Dyn Keys v6 flushed: {} ({n} keys, {} B)",
+            path.display(),
+            bytes.len(),
+        ));
+    }
+}
+
+// ---- Fail-Closed Overflow COM Ownership Table (`D5` #5 + `R2-M1` #2) ----
+
+struct UnregOverflowPso(ID3D12PipelineState);
+unsafe impl Send for UnregOverflowPso {}
+
+static UNREG_OVERFLOW_PSOS: OnceLock<Mutex<Vec<UnregOverflowPso>>> = OnceLock::new();
+
+fn store_unreg_overflow_pso(pso: ID3D12PipelineState) -> *mut c_void {
+    let raw = pso.clone().into_raw();
+    UNREG_OVERFLOW_PSOS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .push(UnregOverflowPso(pso));
+    raw
+}
+
+fn release_unreg_overflow_psos_on_exit() -> (u64, u64) {
+    let Some(mtx) = UNREG_OVERFLOW_PSOS.get() else {
+        return (0, 0);
+    };
+    let Some(mut vec) = mtx.try_lock_for(Duration::from_millis(150)) else {
+        return (0, 0);
+    };
+    let mut released = 0u64;
+    let mut to0 = 0u64;
+    for UnregOverflowPso(pso) in vec.drain(..) {
+        let left = unsafe { release_com_raw_and_rc(pso.into_raw()) };
+        released += 1;
+        if left == 0 {
+            to0 += 1;
+        }
+    }
+    (released, to0)
+}
+
+enum UnregCompilePayload {
+    Graphics {
+        disk_key: [u8; 16],
+        is_mesh: bool,
+        root_sig: BpRootSig,
+        rs_ptr_off: u16,
+        zeroed_stream: Vec<u8>,
+        stages: Vec<(u16, Vec<u8>)>,
+        layout_ptr_off: u16,
+        layout_elems: Option<Vec<HotInputElem>>,
+    },
+    Compute {
+        disk_key: [u8; 16],
+        root_sig: BpRootSig,
+        cs_bytes: Vec<u8>,
+        node_mask: u32,
+        flags: i32,
+    },
+}
+
+struct UnregCompileJob {
+    payload: UnregCompilePayload,
+    reply: std::sync::mpsc::Sender<Option<usize>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildPriority {
+    P0,
+    P1,
+    P2Tier1,
+    P2Tier2,
+}
+
+impl BuildPriority {
+    #[inline]
+    fn expected_state(self) -> u8 {
+        match self {
+            Self::P0 => BP_STATE_QUEUED_P0,
+            Self::P1 => BP_STATE_QUEUED_P1,
+            Self::P2Tier1 | Self::P2Tier2 => BP_STATE_QUEUED_P2,
+        }
+    }
+
+    #[inline]
+    fn allow_cold_compile(self) -> bool {
+        matches!(self, Self::P0 | Self::P1)
+    }
+
+    #[inline]
+    fn is_p2(self) -> bool {
+        matches!(self, Self::P2Tier1 | Self::P2Tier2)
+    }
+}
+
+struct UrgentQueues {
+    p0: std::collections::VecDeque<u32>,
+    unreg: std::collections::VecDeque<UnregCompileJob>,
+    p1_fallback: std::collections::VecDeque<u32>,
+}
+
+struct BgQueues {
+    p1: std::collections::VecDeque<u32>,
+    p2_t1: std::collections::VecDeque<u32>,
+    p2_t2: std::collections::VecDeque<u32>,
+    enqueued_cap: usize,
+    tier2_cap: usize,
+    /// Set `true` once `bg_workers` have retired (cold cache `!has_cache`, `n_bg == 0`,
+    /// post-anchor idle exit, pressure exit, or shutdown). Prevents dead P2 enqueue drift
+    /// (`G2-B1`) and atomically routes post-retire P1 to `urgent_mtx.p1_fallback` (`G2-B2`).
+    retired: bool,
+}
+
+struct CreateBgScheduler {
+    urgent_mtx: std::sync::Mutex<UrgentQueues>,
+    urgent_cv: std::sync::Condvar,
+    bg_mtx: std::sync::Mutex<BgQueues>,
+    bg_cv: std::sync::Condvar,
+    p0_yield_mtx: std::sync::Mutex<()>,
+    p0_yield_cv: std::sync::Condvar,
+}
+
+/// Pure pressure-check predicate executed BEFORE popping from `bg_mtx`
+/// (`G2-B2` + `R2` + `0.0.18a` `S3-B2`): prevents silently dropping a popped `bp_id` under low
+/// physical RAM, tight OS commit/pagefile (`AvailPageFile < 1536 MiB`), or High pressure.
+#[inline]
+fn bg_worker_should_pause_under_pressure(
+    processed: u64,
+    avail_phys_bytes: u64,
+    avail_pagefile_bytes: u64,
+    pressure: crate::mem_pressure::PressureLevel,
+) -> bool {
+    if (processed & 0xF) != 0 {
+        return false;
+    }
+    let low_ram = (avail_phys_bytes > 0 && avail_phys_bytes < 1536 * 1024 * 1024)
+        || (avail_pagefile_bytes > 0 && avail_pagefile_bytes < 1536 * 1024 * 1024);
+    let high_p = pressure >= crate::mem_pressure::PressureLevel::High;
+    low_ram || high_p
+}
+
+/// Post-anchor P1 enqueue (`G2-B2`): atomically routes to `bg_mtx.p1` while `!g.retired`,
+/// or falls back to `urgent_mtx.p1_fallback` once `bg_worker[0]` has retired.
+/// Strictly NEVER nests `bg_mtx` and `urgent_mtx`.
+fn enqueue_p1_bg_or_fallback(sched: &CreateBgScheduler, bp_id: u32) -> bool {
+    let idx = bp_id as usize;
+    if idx == 0 || idx >= MAX_ON_DEMAND_BPS {
+        return false;
+    }
+    if BP_STATE[idx]
+        .compare_exchange(
+            BP_STATE_IDLE,
+            BP_STATE_QUEUED_P1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    CREATE_BG_QUEUED_P1.fetch_add(1, Ordering::Relaxed);
+    CREATE_BG_QUEUED.fetch_add(1, Ordering::Relaxed);
+    let pushed_bg = {
+        let mut g = sched.bg_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.retired {
+            g.p1.push_back(bp_id);
+            sched.bg_cv.notify_one();
+            true
+        } else {
+            false
+        }
+    };
+    if !pushed_bg {
+        let mut ug = sched.urgent_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        ug.p1_fallback.push_back(bp_id);
+        sched.urgent_cv.notify_one();
+    }
+    true
+}
+
+/// True queue-drain check (`G2-B1`): locks `bg_mtx`, releases it, then locks `urgent_mtx`
+/// (strictly zero nested locks) and verifies zero in-flight `BG_PSO_BUILDING_ACTIVE`.
+fn is_create_bg_drained(sched: &CreateBgScheduler) -> bool {
+    let bg_empty = {
+        let g = sched.bg_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.p1.is_empty() && g.p2_t1.is_empty() && g.p2_t2.is_empty()
+    };
+    if !bg_empty {
+        return false;
+    }
+    let urgent_empty = {
+        let g = sched.urgent_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.p0.is_empty() && g.unreg.is_empty() && g.p1_fallback.is_empty()
+    };
+    urgent_empty && BG_PSO_BUILDING_ACTIVE.load(Ordering::Acquire) == 0
+}
+
+/// Retires `bg_mtx` queues (idempotently): marks `g.retired = true`, drains any unconsumed P2
+/// items back to `BP_STATE_IDLE` (rolling back `CREATE_BG_QUEUED` so cold-cache / retired runs
+/// never accumulate unconsumed P2 drift, `G2-B1`), and hands off any residual `g.p1` items to
+/// `urgent_mtx.p1_fallback` strictly AFTER releasing `bg_mtx` (zero nested locks).
+fn retire_bg_queues(sched: &CreateBgScheduler) -> (usize, usize) {
+    let (drained_p1, drained_p2) = {
+        let mut g = sched.bg_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if g.retired && g.p1.is_empty() && g.p2_t1.is_empty() && g.p2_t2.is_empty() {
+            return (0, 0);
+        }
+        g.retired = true;
+        let p1: Vec<u32> = g.p1.drain(..).collect();
+        let mut p2: Vec<u32> = Vec::with_capacity(g.p2_t1.len() + g.p2_t2.len());
+        p2.extend(g.p2_t1.drain(..));
+        p2.extend(g.p2_t2.drain(..));
+        (p1, p2)
+    };
+    let mut cancelled_p2 = 0usize;
+    for bp_id in drained_p2 {
+        let idx = bp_id as usize;
+        if idx > 0
+            && idx < MAX_ON_DEMAND_BPS
+            && BP_STATE[idx]
+                .compare_exchange(
+                    BP_STATE_QUEUED_P2,
+                    BP_STATE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            cancelled_p2 += 1;
+        }
+    }
+    if cancelled_p2 > 0 {
+        let sub = cancelled_p2 as u64;
+        let _ = CREATE_BG_QUEUED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(sub))
+        });
+    }
+    let handed_p1 = drained_p1.len();
+    if handed_p1 > 0 {
+        let mut ug = sched.urgent_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        for bp_id in drained_p1 {
+            ug.p1_fallback.push_back(bp_id);
+        }
+        sched.urgent_cv.notify_one();
+    }
+    (handed_p1, cancelled_p2)
+}
+
+static CREATE_BG_SCHED: OnceLock<Option<Arc<CreateBgScheduler>>> = OnceLock::new();
+
+pub(crate) fn resolve_create_bg_threads(
+    cpus: usize,
+    avail_phys_bytes: u64,
+    avail_pagefile_bytes: u64,
+    is_warp: bool,
+) -> usize {
+    if is_warp || crate::blackbox::is_prewarm_mode() {
+        return 0;
+    }
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let mut n = if let Ok(s) = std::env::var("GTA6_PSO_CREATE_BG_THREADS") {
+        if let Ok(v) = s.trim().parse::<usize>() {
+            v.min(6)
+        } else {
+            resolve_in_process_hot_threads(cpus, avail_phys_bytes)
+        }
+    } else {
+        resolve_in_process_hot_threads(cpus, avail_phys_bytes)
+    };
+    // `0.0.18a` (`1bb38b8` / `S3-B2`): protect 16 GiB PCs when OS commit/pagefile headroom is
+    // tight before Windows auto-expands `pagefile.sys` (`urgent_worker` still stays always-on).
+    if avail_pagefile_bytes > 0 && avail_pagefile_bytes < 2 * GIB {
+        n = 0;
+    } else if avail_pagefile_bytes > 0 && avail_pagefile_bytes < 4 * GIB {
+        n = n.min(1);
+    }
+    n
+}
+
+#[inline]
+fn classify_create_bg_p2_tier(
+    cache_key: PsoCacheKey,
+    rage_hash: u64,
+    cs_payload_bytes: usize,
+) -> HotPrewarmTier {
+    let sets = in_process_hot_sets();
+    let min_cs = hot_prewarm_large_cs_bytes();
+    let is_large_cs = cache_key.is_comp && min_cs > 0 && cs_payload_bytes >= min_cs;
+    if sets.local_keys.contains(&cache_key.disk_key) || is_large_cs {
+        return HotPrewarmTier::Tier1LocalOrHeavy;
+    }
+    if sets.seed_keys.contains(&cache_key.disk_key)
+        || crate::pso_heavy_keys::is_hot_rage_hash(rage_hash)
+    {
+        return HotPrewarmTier::Tier2SeedOrLargeCs;
+    }
+    HotPrewarmTier::None
+}
+
+enum EagerBuildOutcome {
+    Built {
+        pso: ID3D12PipelineState,
+        us: u64,
+        cold: bool,
+        is_comp: bool,
+        is_mesh: bool,
+    },
+    MissSkipped,
+    CompileFailed,
+    AbortedFrozen,
+}
+
+fn load_or_create_bp_pso_eager(
+    bp: &PsoBlueprint,
+    prio: BuildPriority,
+) -> EagerBuildOutcome {
+    if is_create_bg_stopping() {
+        return EagerBuildOutcome::AbortedFrozen;
+    }
+    let Some(g) = device::gpu() else {
+        return EagerBuildOutcome::AbortedFrozen;
+    };
+    let allow_cold = prio.allow_cold_compile();
+    match &bp.kind {
+        PsoBlueprintKind::Graphics {
+            is_mesh,
+            db_en,
+            root_sig,
+            rs_ptr_off,
+            zeroed_stream,
+            stages,
+            layout_ptr_off,
+            layout,
+        } => {
+            let Some(dev2) = g.device2.as_ref() else {
+                return EagerBuildOutcome::CompileFailed;
+            };
+            let Some(rs) = root_sig.resolve() else {
+                return EagerBuildOutcome::CompileFailed;
+            };
+            let mut decoded_stages: Vec<(u16, Vec<u8>)> = Vec::with_capacity(stages.len());
+            for (off, comp) in stages.iter() {
+                let Some(dec) = comp.decode() else {
+                    return EagerBuildOutcome::CompileFailed;
+                };
+                decoded_stages.push((*off, dec));
+            }
+            let slen = zeroed_stream.len();
+            let mut stack_buf = [0u8; 1024];
+            let mut heap_buf = Vec::new();
+            let stream_buf: &mut [u8] = if slen <= stack_buf.len() {
+                &mut stack_buf[..slen]
+            } else {
+                heap_buf.resize(slen, 0);
+                &mut heap_buf[..slen]
+            };
+            if !rehydrate_bp_gfx_stream_into(
+                stream_buf,
+                zeroed_stream,
+                *rs_ptr_off,
+                rs.as_raw() as usize,
+                &decoded_stages,
+                *layout_ptr_off,
+                layout.as_deref(),
+            ) {
+                return EagerBuildOutcome::CompileFailed;
+            }
+            debug_assert_eq!(pso_stream_key::hash_pc_pso_stream(stream_buf), bp.disk_key);
+
+            if allow_cold {
+                record_hot_pso_key(bp.disk_key);
+                if BP_POST_ANCHOR_REG[bp.bp_id as usize].load(Ordering::Acquire) {
+                    record_premat_dyn_key(bp.disk_key);
+                }
+            }
+            let wname = pso_stream_key::format_pso_wname(false, &bp.disk_key);
+            let sdesc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: slen,
+                pPipelineStateSubobjectStream: stream_buf.as_mut_ptr().cast(),
+            };
+            let pl_opt = pso_disk_lib();
+            if !allow_cold && pl_opt.as_ref().is_none_or(|p| !p.has_loaded_cache) {
+                return EagerBuildOutcome::MissSkipped;
+            }
+            let t0 = Instant::now();
+            if let Some(pl) = pl_opt {
+                if pl.has_loaded_cache {
+                    let _bg_active = ActiveCounterGuard::enter(&BG_PSO_BUILDING_ACTIVE);
+                    let _lg = lock_plib_for_load(&pl, g.debug_enabled);
+                    let _bb = crate::blackbox::ScopedThreadOp::enter(
+                        if *is_mesh {
+                            crate::blackbox::OP_LOAD_MESH
+                        } else {
+                            crate::blackbox::OP_LOAD_GFX
+                        },
+                        "LoadPipeline(CreateBg)",
+                        1,
+                    );
+                    match unsafe {
+                        pl.lib
+                            .LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(wname.as_ptr()), &sdesc)
+                    } {
+                        Ok(pso) => {
+                            let us = t0.elapsed().as_micros() as u64;
+                            if crate::vram_ledger::enabled() {
+                                crate::vram_ledger::track_pso(&pso);
+                            }
+                            if allow_cold {
+                                safety::note_bg_pso_compile_progress();
+                            }
+                            OD_MATERIALIZE_DISK_HIT.fetch_add(1, Ordering::Relaxed);
+                            TOTAL_PSO_DISK_HITS.fetch_add(1, Ordering::Relaxed);
+                            BG_DISK_HIT_GFX.fetch_add(1, Ordering::Relaxed);
+                            BG_DISK_HIT_US.fetch_add(us, Ordering::Relaxed);
+                            if crate::present::world_anchor_reached() {
+                                BG_DISK_HIT_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                BG_DISK_HIT_PRE_ANCHOR.fetch_add(1, Ordering::Relaxed);
+                            }
+                            maybe_capture_target_pso(
+                                bp.disk_key,
+                                bp.first_rage_hash,
+                                bp.rts0_idx_tagged,
+                                stream_buf,
+                                pso_stream_key::CaptureHitSource::DiskHit,
+                            );
+                            return EagerBuildOutcome::Built {
+                                pso,
+                                us,
+                                cold: false,
+                                is_comp: false,
+                                is_mesh: *is_mesh,
+                            };
+                        }
+                        Err(e) => {
+                            record_plib_load_miss(
+                                if *is_mesh { "mesh" } else { "gfx" },
+                                true,
+                                pl.has_loaded_cache,
+                                &bp.disk_key,
+                                &e,
+                                t0.elapsed().as_micros() as u64,
+                            );
+                        }
+                    }
+                }
+            }
+            if !allow_cold {
+                return EagerBuildOutcome::MissSkipped;
+            }
+            if is_create_bg_stopping() {
+                return EagerBuildOutcome::AbortedFrozen;
+            }
+            let _bg_active = ActiveCounterGuard::enter(&BG_PSO_BUILDING_ACTIVE);
+            let _bb = crate::blackbox::ScopedThreadOp::enter(
+                if *is_mesh {
+                    crate::blackbox::OP_CREATE_MESH
+                } else {
+                    crate::blackbox::OP_CREATE_GFX
+                },
+                if *is_mesh {
+                    "CreatePipelineState(MS,CreateBg)"
+                } else {
+                    "CreatePipelineState(VS,CreateBg)"
+                },
+                1,
+            );
+            let t_compile = Instant::now();
+            let (res, err_iq_id): (Result<ID3D12PipelineState, _>, i32) = if g.debug_enabled {
+                let _dbg_create_guard = DEBUG_CREATE_PSO_LOCK.lock();
+                let r: Result<ID3D12PipelineState, _> = unsafe { dev2.CreatePipelineState(&sdesc) };
+                let iq_id = if r.is_err() {
+                    inspect_last_iq_id_and_drain(g)
+                } else {
+                    -1
+                };
+                (r, iq_id)
+            } else {
+                (unsafe { dev2.CreatePipelineState(&sdesc) }, -1)
+            };
+            let us = t_compile.elapsed().as_micros() as u64;
+            let ms = us / 1000;
+            TOTAL_PSO_COMPILE_US.fetch_add(us, Ordering::Relaxed);
+            // Orthogonal `D3` watchdog progress heartbeat — NEVER touches RT `rt_pso_compile`!
+            safety::note_bg_pso_compile_progress();
+            match res {
+                Ok(pso) => {
+                    if crate::vram_ledger::enabled() {
+                        crate::vram_ledger::track_pso(&pso);
+                    }
+                    TOTAL_PSO_COMPILED.fetch_add(1, Ordering::Relaxed);
+                    OD_MATERIALIZE_COLD_MISS.fetch_add(1, Ordering::Relaxed);
+                    CREATE_BG_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                    if *is_mesh {
+                        MESH_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        GFX_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                    }
+                    static BG_GFX_MISS_LOGGED: AtomicU64 = AtomicU64::new(0);
+                    let n = BG_GFX_MISS_LOGGED.fetch_add(1, Ordering::Relaxed);
+                    if n < 32 || (n + 1) % 1000 == 0 {
+                        safety::log_line(&format!(
+                            "PSO_CREATE_BG_COLD_MISS kind={} prio={prio:?} key={} rage_hash={:#018x} size={slen} db={} compile_ms={ms} (#{})",
+                            if *is_mesh { "mesh" } else { "gfx" },
+                            hex16(&bp.disk_key),
+                            bp.first_rage_hash,
+                            u8::from(*db_en),
+                            n + 1,
+                        ));
+                    }
+                    if let Some(pl) = pso_disk_lib() {
+                        pl.store_and_maybe_flush(&wname, &pso, ms);
+                    }
+                    maybe_capture_target_pso(
+                        bp.disk_key,
+                        bp.first_rage_hash,
+                        bp.rts0_idx_tagged,
+                        stream_buf,
+                        pso_stream_key::CaptureHitSource::ColdMiss,
+                    );
+                    EagerBuildOutcome::Built {
+                        pso,
+                        us,
+                        cold: true,
+                        is_comp: false,
+                        is_mesh: *is_mesh,
+                    }
+                }
+                Err(e) => {
+                    maybe_record_target_create_fail(bp.disk_key);
+                    let hr = e.code().0 as u32;
+                    GFX_FAIL_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    record_fail_hr_iq(false, hr, err_iq_id);
+                    static BG_GFX_ERR_LOGGED: AtomicU64 = AtomicU64::new(0);
+                    let n = BG_GFX_ERR_LOGGED.fetch_add(1, Ordering::Relaxed);
+                    if n < 16 {
+                        safety::log_line(&format!(
+                            "ERROR: CreateBg CreatePipelineState FAILED (#{}) kind={} key={} rage_hash={:#018x} size={slen} hr={hr:#010x} iq_id={err_iq_id}: {e:?}",
+                            n + 1,
+                            if *is_mesh { "mesh" } else { "gfx" },
+                            hex16(&bp.disk_key),
+                            bp.first_rage_hash,
+                        ));
+                    }
+                    EagerBuildOutcome::CompileFailed
+                }
+            }
+        }
+        PsoBlueprintKind::Compute {
+            root_sig,
+            cs_dxil,
+            node_mask,
+            flags,
+        } => {
+            let Some(rs) = root_sig.resolve() else {
+                return EagerBuildOutcome::CompileFailed;
+            };
+            let Some(cs_decoded) = cs_dxil.decode() else {
+                return EagerBuildOutcome::CompileFailed;
+            };
+            if allow_cold {
+                record_hot_pso_key(bp.disk_key);
+            }
+            let wname = pso_stream_key::format_pso_wname(true, &bp.disk_key);
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cs_decoded.as_ptr().cast(),
+                    BytecodeLength: cs_decoded.len(),
+                },
+                NodeMask: *node_mask,
+                Flags: D3D12_PIPELINE_STATE_FLAGS(*flags),
+                ..Default::default()
+            };
+            let pl_opt = pso_disk_lib();
+            if !allow_cold && pl_opt.as_ref().is_none_or(|p| !p.has_loaded_cache) {
+                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+                return EagerBuildOutcome::MissSkipped;
+            }
+            let t0 = Instant::now();
+            let loaded = if let Some(pl) = pl_opt {
+                if pl.has_loaded_cache {
+                    let _bg_active = ActiveCounterGuard::enter(&BG_PSO_BUILDING_ACTIVE);
+                    let _lg = lock_plib_for_load(&pl, g.debug_enabled);
+                    let _bb = crate::blackbox::ScopedThreadOp::enter(
+                        crate::blackbox::OP_LOAD_CS,
+                        "LoadComputePipeline(CreateBg)",
+                        1,
+                    );
+                    match unsafe {
+                        pl.lib.LoadComputePipeline::<_, ID3D12PipelineState>(
+                            PCWSTR(wname.as_ptr()),
+                            &desc,
+                        )
+                    } {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            record_plib_load_miss(
+                                "comp",
+                                true,
+                                pl.has_loaded_cache,
+                                &bp.disk_key,
+                                &e,
+                                t0.elapsed().as_micros() as u64,
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(pso) = loaded {
+                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+                let us = t0.elapsed().as_micros() as u64;
+                if crate::vram_ledger::enabled() {
+                    crate::vram_ledger::track_pso(&pso);
+                }
+                if allow_cold {
+                    safety::note_bg_pso_compile_progress();
+                }
+                OD_MATERIALIZE_DISK_HIT.fetch_add(1, Ordering::Relaxed);
+                TOTAL_PSO_DISK_HITS.fetch_add(1, Ordering::Relaxed);
+                BG_DISK_HIT_COMP.fetch_add(1, Ordering::Relaxed);
+                BG_DISK_HIT_US.fetch_add(us, Ordering::Relaxed);
+                if crate::present::world_anchor_reached() {
+                    BG_DISK_HIT_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    BG_DISK_HIT_PRE_ANCHOR.fetch_add(1, Ordering::Relaxed);
+                }
+                return EagerBuildOutcome::Built {
+                    pso,
+                    us,
+                    cold: false,
+                    is_comp: true,
+                    is_mesh: false,
+                };
+            }
+            if !allow_cold {
+                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+                return EagerBuildOutcome::MissSkipped;
+            }
+            if is_create_bg_stopping() {
+                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+                return EagerBuildOutcome::AbortedFrozen;
+            }
+            let _bg_active = ActiveCounterGuard::enter(&BG_PSO_BUILDING_ACTIVE);
+            let _bb = crate::blackbox::ScopedThreadOp::enter(
+                crate::blackbox::OP_CREATE_CS,
+                "CreateComputePipelineState(CreateBg)",
+                1,
+            );
+            let t_compile = Instant::now();
+            let (res, err_iq_id): (Result<ID3D12PipelineState, _>, i32) = if g.debug_enabled {
+                let _dbg_create_guard = DEBUG_CREATE_PSO_LOCK.lock();
+                let r: Result<ID3D12PipelineState, _> =
+                    unsafe { g.device.CreateComputePipelineState(&desc) };
+                let iq_id = if r.is_err() {
+                    inspect_last_iq_id_and_drain(g)
+                } else {
+                    -1
+                };
+                (r, iq_id)
+            } else {
+                (unsafe { g.device.CreateComputePipelineState(&desc) }, -1)
+            };
+            unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+            let us = t_compile.elapsed().as_micros() as u64;
+            let ms = us / 1000;
+            TOTAL_PSO_COMPILE_US.fetch_add(us, Ordering::Relaxed);
+            safety::note_bg_pso_compile_progress();
+            match res {
+                Ok(pso) => {
+                    if crate::vram_ledger::enabled() {
+                        crate::vram_ledger::track_pso(&pso);
+                    }
+                    TOTAL_PSO_COMPILED.fetch_add(1, Ordering::Relaxed);
+                    COMP_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                    OD_MATERIALIZE_COLD_MISS.fetch_add(1, Ordering::Relaxed);
+                    CREATE_BG_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                    static BG_COMP_MISS_LOGGED: AtomicU64 = AtomicU64::new(0);
+                    let n = BG_COMP_MISS_LOGGED.fetch_add(1, Ordering::Relaxed);
+                    if n < 32 || (n + 1) % 1000 == 0 {
+                        safety::log_line(&format!(
+                            "PSO_CREATE_BG_COLD_MISS kind=comp prio={prio:?} key={} rage_hash={:#018x} cs_bytes={} compile_ms={ms} (#{})",
+                            hex16(&bp.disk_key),
+                            bp.first_rage_hash,
+                            cs_decoded.len(),
+                            n + 1,
+                        ));
+                    }
+                    if let Some(pl) = pso_disk_lib() {
+                        pl.store_and_maybe_flush(&wname, &pso, ms);
+                    }
+                    EagerBuildOutcome::Built {
+                        pso,
+                        us,
+                        cold: true,
+                        is_comp: true,
+                        is_mesh: false,
+                    }
+                }
+                Err(e) => {
+                    let hr = e.code().0 as u32;
+                    COMP_FAIL_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    record_fail_hr_iq(true, hr, err_iq_id);
+                    static BG_COMP_ERR_LOGGED: AtomicU64 = AtomicU64::new(0);
+                    let n = BG_COMP_ERR_LOGGED.fetch_add(1, Ordering::Relaxed);
+                    if n < 8 {
+                        safety::log_line(&format!(
+                            "ERROR: CreateBg CreateComputePipelineState FAILED (#{}) key={} rage_hash={:#018x} cs_bytes={} hr={hr:#010x} iq_id={err_iq_id}: {e:?}",
+                            n + 1,
+                            hex16(&bp.disk_key),
+                            bp.first_rage_hash,
+                            cs_decoded.len(),
+                        ));
+                    }
+                    EagerBuildOutcome::CompileFailed
+                }
+            }
+        }
+    }
+}
+
+fn note_create_bg_done_timestamp() {
+    CREATE_BG_DONE.fetch_add(1, Ordering::Relaxed);
+    if let Some(arm_t) = CREATE_BG_ARM_INSTANT.get() {
+        let now_us = arm_t.elapsed().as_micros() as u64;
+        let _ = CREATE_BG_FIRST_DONE_US.compare_exchange(
+            0,
+            now_us,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        CREATE_BG_LAST_DONE_US.fetch_max(now_us, Ordering::Relaxed);
+    }
+}
+
+fn worker_build_bp(bp_id: u32, prio: BuildPriority) -> bool {
+    let idx = bp_id as usize;
+    if idx == 0 || idx >= MAX_ON_DEMAND_BPS {
+        return false;
+    }
+    let expected = prio.expected_state();
+    if BP_STATE[idx]
+        .compare_exchange(
+            expected,
+            BP_STATE_BUILDING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return false;
+    }
+
+    let bp = {
+        let Some(rw) = OD_STORE.get() else {
+            let sh = bp_shard(bp_id);
+            let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = BP_STATE[idx].compare_exchange(
+                BP_STATE_BUILDING,
+                BP_STATE_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            *seq = seq.wrapping_add(1);
+            sh.cvar.notify_all();
+            return false;
+        };
+        let r = rw.read();
+        match r.bps.get(idx).and_then(|o| o.as_ref()) {
+            Some(b) => Arc::clone(b),
+            None => {
+                drop(r);
+                let sh = bp_shard(bp_id);
+                let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = BP_STATE[idx].compare_exchange(
+                    BP_STATE_BUILDING,
+                    BP_STATE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                *seq = seq.wrapping_add(1);
+                sh.cvar.notify_all();
+                return false;
+            }
+        }
+    };
+
+    let mut victims: Vec<ID3D12PipelineState> = Vec::new();
+    let built_ok = {
+        let _load_guard = bp.load_lock.lock();
+        let live_now = LIVE_PSO_RAW[idx].load(Ordering::Acquire);
+        // `R3-N1`: if `PreMatCache` or another worker already published `LIVE_PSO_RAW != 0`,
+        // MUST return without clobbering `BP_STATE_READY`.
+        if !worker_confirm_build_under_load_lock(&BP_STATE[idx], live_now) {
+            if prio.is_p2() {
+                OD_PREWARM_SKIPPED_LIVE.fetch_add(1, Ordering::Relaxed);
+            }
+            note_create_bg_done_timestamp();
+            return true;
+        }
+        if bp.failed.load(Ordering::Acquire) {
+            let sh = bp_shard(bp_id);
+            let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            BP_STATE[idx].store(BP_STATE_FAILED, Ordering::Release);
+            *seq = seq.wrapping_add(1);
+            sh.cvar.notify_all();
+            return false;
+        }
+        if is_create_bg_stopping() {
+            let sh = bp_shard(bp_id);
+            let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = BP_STATE[idx].compare_exchange(
+                BP_STATE_BUILDING,
+                BP_STATE_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            *seq = seq.wrapping_add(1);
+            sh.cvar.notify_all();
+            return false;
+        }
+
+        match load_or_create_bp_pso_eager(&bp, prio) {
+            EagerBuildOutcome::Built {
+                pso,
+                us,
+                cold,
+                is_comp,
+                is_mesh,
+            } => {
+                if !cold {
+                    CREATE_BG_DISK_HIT.fetch_add(1, Ordering::Relaxed);
+                }
+                if is_comp {
+                    CREATE_BG_COMP_CNT.fetch_add(1, Ordering::Relaxed);
+                    CREATE_BG_COMP_US.fetch_add(us, Ordering::Relaxed);
+                } else if is_mesh {
+                    CREATE_BG_MESH_CNT.fetch_add(1, Ordering::Relaxed);
+                    CREATE_BG_MESH_US.fetch_add(us, Ordering::Relaxed);
+                } else {
+                    CREATE_BG_GFX_CNT.fetch_add(1, Ordering::Relaxed);
+                    CREATE_BG_GFX_US.fetch_add(us, Ordering::Relaxed);
+                }
+                match prio {
+                    BuildPriority::P0 => {
+                        CREATE_BG_P0_BUILT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    BuildPriority::P1 => {
+                        CREATE_BG_P1_BUILT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    BuildPriority::P2Tier1 => {
+                        CREATE_BG_P2_T1_BUILT.fetch_add(1, Ordering::Relaxed);
+                        OD_PREWARM_N.fetch_add(1, Ordering::Relaxed);
+                        OD_PREWARM_US.fetch_add(us, Ordering::Relaxed);
+                        OD_PREWARM_BYTES.fetch_add(bp.payload_bytes(), Ordering::Relaxed);
+                    }
+                    BuildPriority::P2Tier2 => {
+                        CREATE_BG_P2_T2_BUILT.fetch_add(1, Ordering::Relaxed);
+                        OD_PREWARM_N.fetch_add(1, Ordering::Relaxed);
+                        OD_PREWARM_US.fetch_add(us, Ordering::Relaxed);
+                        OD_PREWARM_BYTES.fetch_add(bp.payload_bytes(), Ordering::Relaxed);
+                    }
+                }
+                let cur_f = (crate::present::current_frame() as u32).max(1);
+                let cap = effective_pso_lru_cap();
+                {
+                    let mut lru = pso_lru().lock();
+                    lru.insert_and_evict_with_state(
+                        bp.bp_id,
+                        pso,
+                        cur_f,
+                        // `C1`: only P0 (foreground bind wait) stamps `LIVE_PSO_LAST_FRAME`;
+                        // P1/P2 background insertions NEVER write `0` or clobber RT frame stamps.
+                        matches!(prio, BuildPriority::P0),
+                        cap,
+                        PSO_LRU_MIN_AGE_FRAMES,
+                        PSO_LRU_MAX_EVICTS_PER_CALL,
+                        &mut victims,
+                    );
+                }
+                note_create_bg_done_timestamp();
+                true
+            }
+            EagerBuildOutcome::MissSkipped => {
+                // `R2-B3`: P2 miss_skip MUST return to `BP_STATE_IDLE` (NEVER `BP_STATE_FAILED`)
+                // so any concurrent or subsequent RT bind can escalate to P0 and cold-compile.
+                OD_PREWARM_MISS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                CREATE_BG_P2_MISS_SKIP.fetch_add(1, Ordering::Relaxed);
+                let sh = bp_shard(bp_id);
+                let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = BP_STATE[idx].compare_exchange(
+                    BP_STATE_BUILDING,
+                    BP_STATE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                *seq = seq.wrapping_add(1);
+                sh.cvar.notify_all();
+                note_create_bg_done_timestamp();
+                false
+            }
+            EagerBuildOutcome::CompileFailed => {
+                bp.failed.store(true, Ordering::Release);
+                OD_MATERIALIZE_FAIL.fetch_add(1, Ordering::Relaxed);
+                CREATE_BG_FAIL.fetch_add(1, Ordering::Relaxed);
+                let sh = bp_shard(bp_id);
+                let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                BP_STATE[idx].store(BP_STATE_FAILED, Ordering::Release);
+                *seq = seq.wrapping_add(1);
+                sh.cvar.notify_all();
+                note_create_bg_done_timestamp();
+                false
+            }
+            EagerBuildOutcome::AbortedFrozen => {
+                let sh = bp_shard(bp_id);
+                let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = BP_STATE[idx].compare_exchange(
+                    BP_STATE_BUILDING,
+                    BP_STATE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                *seq = seq.wrapping_add(1);
+                sh.cvar.notify_all();
+                false
+            }
+        }
+    };
+    // Retire evicted PSOs strictly outside `bp.load_lock` and `PSO_LRU`.
+    for v in victims {
+        crate::retire::enqueue_pso(v);
+    }
+    built_ok
+}
+
+fn execute_unreg_compile_job(job: UnregCompileJob) {
+    let result_raw: Option<usize> = (|| {
+        if is_create_bg_stopping() {
+            return None;
+        }
+        let g = device::gpu()?;
+        let _bg_active = ActiveCounterGuard::enter(&BG_PSO_BUILDING_ACTIVE);
+        match job.payload {
+            UnregCompilePayload::Graphics {
+                disk_key,
+                is_mesh,
+                root_sig,
+                rs_ptr_off,
+                zeroed_stream,
+                stages,
+                layout_ptr_off,
+                layout_elems,
+            } => {
+                let dev2 = g.device2.as_ref()?;
+                let rs = root_sig.resolve()?;
+                let rt_layout = match layout_elems {
+                    Some(ref elems) => Some(build_runtime_layout_from_elems_checked(elems)?),
+                    None => None,
+                };
+                let mut stream_buf = vec![0u8; zeroed_stream.len()];
+                if !rehydrate_bp_gfx_stream_into(
+                    &mut stream_buf,
+                    &zeroed_stream,
+                    rs_ptr_off,
+                    rs.as_raw() as usize,
+                    &stages,
+                    layout_ptr_off,
+                    rt_layout.as_ref(),
+                ) {
+                    return None;
+                }
+                let wname = pso_stream_key::format_pso_wname(false, &disk_key);
+                let sdesc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: stream_buf.len(),
+                    pPipelineStateSubobjectStream: stream_buf.as_mut_ptr().cast(),
+                };
+                if let Some(pl) = pso_disk_lib() {
+                    if pl.has_loaded_cache {
+                        let _lg = lock_plib_for_load(&pl, g.debug_enabled);
+                        if let Ok(pso) = unsafe {
+                            pl.lib.LoadPipeline::<_, ID3D12PipelineState>(
+                                PCWSTR(wname.as_ptr()),
+                                &sdesc,
+                            )
+                        } {
+                            safety::note_bg_pso_compile_progress();
+                            return Some(store_unreg_overflow_pso(pso) as usize);
+                        }
+                    }
+                }
+                let t0 = Instant::now();
+                let res: Result<ID3D12PipelineState, _> = if g.debug_enabled {
+                    let _dbg = DEBUG_CREATE_PSO_LOCK.lock();
+                    unsafe { dev2.CreatePipelineState(&sdesc) }
+                } else {
+                    unsafe { dev2.CreatePipelineState(&sdesc) }
+                };
+                safety::note_bg_pso_compile_progress();
+                match res {
+                    Ok(pso) => {
+                        let ms = t0.elapsed().as_millis() as u64;
+                        TOTAL_PSO_COMPILED.fetch_add(1, Ordering::Relaxed);
+                        CREATE_BG_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                        if is_mesh {
+                            MESH_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            GFX_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Some(pl) = pso_disk_lib() {
+                            pl.store_and_maybe_flush(&wname, &pso, ms);
+                        }
+                        Some(store_unreg_overflow_pso(pso) as usize)
+                    }
+                    Err(_) => {
+                        GFX_FAIL_TOTAL.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                }
+            }
+            UnregCompilePayload::Compute {
+                disk_key,
+                root_sig,
+                cs_bytes,
+                node_mask,
+                flags,
+            } => {
+                let rs = root_sig.resolve()?;
+                let wname = pso_stream_key::format_pso_wname(true, &disk_key);
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(rs)),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: cs_bytes.as_ptr().cast(),
+                        BytecodeLength: cs_bytes.len(),
+                    },
+                    NodeMask: node_mask,
+                    Flags: D3D12_PIPELINE_STATE_FLAGS(flags),
+                    ..Default::default()
+                };
+                if let Some(pl) = pso_disk_lib() {
+                    if pl.has_loaded_cache {
+                        let _lg = lock_plib_for_load(&pl, g.debug_enabled);
+                        if let Ok(pso) = unsafe {
+                            pl.lib.LoadComputePipeline::<_, ID3D12PipelineState>(
+                                PCWSTR(wname.as_ptr()),
+                                &desc,
+                            )
+                        } {
+                            unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+                            safety::note_bg_pso_compile_progress();
+                            return Some(store_unreg_overflow_pso(pso) as usize);
+                        }
+                    }
+                }
+                let t0 = Instant::now();
+                let res: Result<ID3D12PipelineState, _> = if g.debug_enabled {
+                    let _dbg = DEBUG_CREATE_PSO_LOCK.lock();
+                    unsafe { g.device.CreateComputePipelineState(&desc) }
+                } else {
+                    unsafe { g.device.CreateComputePipelineState(&desc) }
+                };
+                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+                safety::note_bg_pso_compile_progress();
+                match res {
+                    Ok(pso) => {
+                        let ms = t0.elapsed().as_millis() as u64;
+                        TOTAL_PSO_COMPILED.fetch_add(1, Ordering::Relaxed);
+                        CREATE_BG_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                        COMP_COLD_OK.fetch_add(1, Ordering::Relaxed);
+                        if let Some(pl) = pso_disk_lib() {
+                            pl.store_and_maybe_flush(&wname, &pso, ms);
+                        }
+                        Some(store_unreg_overflow_pso(pso) as usize)
+                    }
+                    Err(_) => {
+                        COMP_FAIL_TOTAL.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                }
+            }
+        }
+    })();
+    let _ = job.reply.send(result_raw);
+}
+
+fn dispatch_unreg_compile_via_urgent(payload: UnregCompilePayload, out_pso: *mut *mut c_void) -> i32 {
+    if is_create_bg_stopping() {
+        return E_FAIL;
+    }
+    let Some(sched) = create_bg_scheduler() else {
+        return E_FAIL;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut g = sched.urgent_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.unreg.push_back(UnregCompileJob { payload, reply: tx });
+        sched.urgent_cv.notify_one();
+    }
+    let _wait_guard = P0WaiterGuard::enter(sched);
+    loop {
+        if is_create_bg_stopping() {
+            return E_FAIL;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Some(raw)) => {
+                unsafe { *out_pso = raw as *mut c_void };
+                return S_OK;
+            }
+            Ok(None) => return E_FAIL,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return E_FAIL,
+        }
+    }
+}
+
+fn compile_unregistered_gfx_via_urgent(
+    disk_key: [u8; 16],
+    rts0_idx_tagged: u32,
+    bytes: &[u8],
+    out_pso: *mut *mut c_void,
+) -> i32 {
+    let Some(extracted) = pso_stream_key::extract_stream_blueprint(bytes) else {
+        return E_FAIL;
+    };
+    let root_sig = match decode_rts0_tag(rts0_idx_tagged, g6pr_store().view.num_rts0) {
+        Some(idx) => BpRootSig::Rts0(idx),
+        None => {
+            let rs_off = extracted.root_sig_ptr_off as usize;
+            let Some(rs_slice) = bytes.get(rs_off..rs_off + 8) else {
+                return E_FAIL;
+            };
+            let rs_raw = u64::from_le_bytes(rs_slice.try_into().unwrap()) as *mut c_void;
+            let Some(rs) = (unsafe { ID3D12RootSignature::from_raw_borrowed(&rs_raw) }) else {
+                return E_FAIL;
+            };
+            BpRootSig::Owned(rs.clone())
+        }
+    };
+    let mut stages = Vec::with_capacity(extracted.stage_ptrs.len());
+    for (off, ptr, len) in extracted.stage_ptrs {
+        let dxil = unsafe { std::slice::from_raw_parts(ptr, len) };
+        stages.push((off, dxil.to_vec()));
+    }
+    let layout_elems = match (extracted.input_layout_ptr_off, extracted.input_elems_cnt) {
+        (Some(_), cnt) if !extracted.input_elems_ptr.is_null() && cnt > 0 => {
+            Some(extract_input_elems(extracted.input_elems_ptr, cnt))
+        }
+        _ => None,
+    };
+    dispatch_unreg_compile_via_urgent(
+        UnregCompilePayload::Graphics {
+            disk_key,
+            is_mesh: stream_has_mesh(bytes),
+            root_sig,
+            rs_ptr_off: extracted.root_sig_ptr_off,
+            zeroed_stream: extracted.zeroed_stream,
+            stages,
+            layout_ptr_off: extracted.input_layout_ptr_off.unwrap_or(u16::MAX),
+            layout_elems,
+        },
+        out_pso,
+    )
+}
+
+fn compile_unregistered_comp_via_urgent(
+    disk_key: [u8; 16],
+    rts0_idx_tagged: u32,
+    d: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    cs_bytes: &[u8],
+    out_pso: *mut *mut c_void,
+) -> i32 {
+    let root_sig = match decode_rts0_tag(rts0_idx_tagged, g6pr_store().view.num_rts0) {
+        Some(idx) => BpRootSig::Rts0(idx),
+        None => match d.pRootSignature.as_ref() {
+            Some(rs) => BpRootSig::Owned(rs.clone()),
+            None => return E_FAIL,
+        },
+    };
+    dispatch_unreg_compile_via_urgent(
+        UnregCompilePayload::Compute {
+            disk_key,
+            root_sig,
+            cs_bytes: cs_bytes.to_vec(),
+            node_mask: d.NodeMask,
+            flags: d.Flags.0,
+        },
+        out_pso,
+    )
+}
+
+enum DynStageSource {
+    Pool(u16, Arc<CompressedDxil>, u32),
+    RpfBorrow {
+        ptr_off: u16,
+        dxil_blake3: [u8; 16],
+        dxil_len: u32,
+        rpf_payload_off: u64,
+        rpf_payload_len: u32,
+    },
+}
+
+/// Unified pre-registration dynamic preloader (`G6SD0002` + 5-layer verified read-only
+/// `assets/shaders.rpf` borrowing + two-stage gate), feeding the single `PREMAT_BY_DISK_KEY`
+/// (`PreMatCache`) with strict `rts0_idx` parity, `C1`/`R2-B3` lock order, and Dekker race-closure.
+struct PreMatDynRunner {
+    init_attempted: bool,
+    preload_pass_done: bool,
+    bundle: Option<pso_stream_key::HotSeedDescBundle>,
+    runtime_layouts: Vec<Option<HotDescRuntimeLayout>>,
+    pending: Vec<usize>,
+    last_shader_cnt: usize,
+    yielded_early: bool,
+    rpf_borrow_fail_logged: u32,
+    logged_finish: bool,
+}
+
+impl PreMatDynRunner {
+    fn new() -> Self {
+        Self {
+            init_attempted: false,
+            preload_pass_done: false,
+            bundle: None,
+            runtime_layouts: Vec::new(),
+            pending: Vec::new(),
+            last_shader_cnt: 0,
+            yielded_early: false,
+            rpf_borrow_fail_logged: 0,
+            logged_finish: false,
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        is_create_bg_stopping()
+    }
+
+    fn release_memory(&mut self) {
+        self.bundle = None;
+        self.runtime_layouts.clear();
+        self.runtime_layouts.shrink_to_fit();
+        self.pending.clear();
+        self.pending.shrink_to_fit();
+    }
+
+    fn log_finish_once(&mut self) {
+        if self.logged_finish {
+            return;
+        }
+        self.logged_finish = true;
+        safety::log_line(&format!(
+            "PSO_DYN_PRELOAD_DONE: mode=eager1 loaded={} claimed={} race_attach={} live_unclaimed={} skip_reg={} skip_sh={} miss={} parity_fail={} layout_bad={} rts0_mismatch={} load_ms={:.1} reg=({}/{}) file_bytes={} decode_ms={:.2} rpf_borrow=(psos={},st={},bytes={},ms={:.2},fail={})",
+            PREMAT_BUILT.load(Ordering::Relaxed),
+            PREMAT_CLAIMED.load(Ordering::Relaxed),
+            PREMAT_RACE_ATTACH.load(Ordering::Relaxed),
+            PREMAT_LIVE.load(Ordering::Relaxed),
+            PREMAT_SKIPPED_REGISTERED.load(Ordering::Relaxed),
+            PREMAT_SKIP_SH.load(Ordering::Relaxed),
+            PREMAT_MISS_SKIPPED.load(Ordering::Relaxed),
+            PREMAT_PARITY_FAIL.load(Ordering::Relaxed),
+            PREMAT_LAYOUT_BAD.load(Ordering::Relaxed),
+            PREMAT_RTS0_MISMATCH.load(Ordering::Relaxed),
+            PREMAT_LOAD_US.load(Ordering::Relaxed) as f64 / 1000.0,
+            OD_REGISTERED_UNIQUE.load(Ordering::Relaxed),
+            OD_REGISTERED_MESH.load(Ordering::Relaxed),
+            PREMAT_FILE_BYTES.load(Ordering::Relaxed),
+            PREMAT_PARSE_US.load(Ordering::Relaxed) as f64 / 1000.0,
+            PREMAT_RPF_BORROW_PSOS.load(Ordering::Relaxed),
+            PREMAT_RPF_BORROW_STAGES.load(Ordering::Relaxed),
+            PREMAT_RPF_BORROW_BYTES.load(Ordering::Relaxed),
+            PREMAT_RPF_BORROW_US.load(Ordering::Relaxed) as f64 / 1000.0,
+            PREMAT_RPF_FAIL.load(Ordering::Relaxed),
+        ));
+    }
+
+    fn finish_on_anchor(&mut self) {
+        if self.init_attempted && !self.logged_finish {
+            self.release_memory();
+            self.log_finish_once();
+        }
+    }
+
+    fn step_mode(&self, idle_ticks: u32, sibling_inflight: u32) -> DynPreloadStepMode {
+        if !pso_dyn_preload_enabled() || crate::present::world_anchor_reached() || self.is_stopping()
+        {
+            return DynPreloadStepMode::Wait;
+        }
+        if self.init_attempted && self.pending.is_empty() {
+            return DynPreloadStepMode::Wait;
+        }
+        // `S3-B1` (parity with `master 0.0.18` `6ddd9cc:L5117`): once `PREMAT_LIVE` hits
+        // `MAX_PREMAT_LIVE_PSOS`, return `Wait` so `bg_worker[0]` sleeps on `bg_cv` instead
+        // of spinning at 100% CPU when `yielded_early == true` and `pending` is non-empty.
+        if PREMAT_LIVE.load(Ordering::Acquire) as usize >= MAX_PREMAT_LIVE_PSOS {
+            return DynPreloadStepMode::Wait;
+        }
+        let reg_u = OD_REGISTERED_UNIQUE.load(Ordering::Relaxed);
+        let reg_m = OD_REGISTERED_MESH.load(Ordering::Relaxed);
+        let sh_cnt = if self.init_attempted && self.preload_pass_done {
+            OD_STORE.get().map_or(0, |rw| rw.read().shader_pool.len())
+        } else {
+            self.last_shader_cnt
+        };
+        decide_dyn_preload_step(
+            reg_u,
+            reg_m,
+            idle_ticks,
+            sibling_inflight,
+            self.init_attempted,
+            self.preload_pass_done,
+            self.yielded_early,
+            sh_cnt,
+            self.last_shader_cnt,
+        )
+    }
+
+    fn init_from_disk(&mut self) {
+        self.init_attempted = true;
+        let path = pso_hot_seed_descs_path(false);
+        let Ok(file_bytes) = std::fs::read(&path) else {
+            safety::log_line(&format!(
+                "PSO_DYN_PRELOAD_INIT: status=MISSING path='{}'",
+                path.display()
+            ));
+            return;
+        };
+        PREMAT_FILE_BYTES.store(file_bytes.len() as u64, Ordering::Relaxed);
+        let g6pr_hash = current_g6pr_hash();
+        let t_dec = Instant::now();
+        match pso_stream_key::HotSeedDescBundle::decode_compressed(&file_bytes, g6pr_hash) {
+            Ok(bundle) => {
+                let dec_us = t_dec.elapsed().as_micros() as u64;
+                PREMAT_PARSE_US.store(dec_us, Ordering::Relaxed);
+                self.runtime_layouts = bundle
+                    .layouts
+                    .iter()
+                    .map(|lay| build_runtime_layout_from_captured_checked(lay))
+                    .collect();
+                self.pending = (0..bundle.entries.len()).collect();
+                let (rpf_st, tot_st) = bundle.rpf_stage_coverage();
+                safety::log_line(&format!(
+                    "PSO_DYN_PRELOAD_INIT: mode=eager1 path='{}' fmt=G6SD000{} entries={} layouts={} rpf_stages={rpf_st}/{tot_st} bytes={} decode_ms={:.2}",
+                    path.display(),
+                    bundle.format_version,
+                    bundle.entries.len(),
+                    bundle.layouts.len(),
+                    file_bytes.len(),
+                    dec_us as f64 / 1000.0,
+                ));
+                self.bundle = Some(bundle);
+            }
+            Err(reason) => {
+                safety::log_line(&format!(
+                    "WARN: PSO_DYN_PRELOAD_INIT skipped '{}': {reason}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    fn step<F>(&mut self, mode: DynPreloadStepMode, sched: &CreateBgScheduler, has_sibling_work: F)
+    where
+        F: Fn() -> bool,
+    {
+        if !self.init_attempted {
+            self.init_from_disk();
+        }
+        if mode == DynPreloadStepMode::DecodeOnly {
+            return;
+        }
+        let Some(ref bundle) = self.bundle else {
+            return;
+        };
+        if self.pending.is_empty() {
+            return;
+        }
+        let Some(g) = device::try_gpu() else {
+            return;
+        };
+        if g.caps.is_warp {
+            self.release_memory();
+            return;
+        }
+        let Some(pl) = pso_disk_lib() else {
+            return;
+        };
+        if !pl.has_loaded_cache {
+            self.release_memory();
+            return;
+        }
+        let Some(store_rw) = OD_STORE.get() else {
+            return;
+        };
+        self.last_shader_cnt = store_rw.read().shader_pool.len();
+        self.yielded_early = false;
+        let allow_rpf_borrow = bundle.format_version >= 2;
+        let rpf_bytes = g6pr_store().rpf_bytes;
+
+        let work = std::mem::take(&mut self.pending);
+        let mut still_waiting: Vec<usize> = Vec::new();
+        let mut skip_sh_this_pass = 0u64;
+        let mut rehyd_buf: Vec<u8> = Vec::with_capacity(640);
+        let mut rpf_stage_cache: FxHashMap<[u8; 16], Vec<u8>> = FxHashMap::default();
+        let _bg_guard = ActiveCounterGuard::enter(&BG_PREWARM_ACTIVE);
+
+        for (wi_pos, &ei) in work.iter().enumerate() {
+            if self.is_stopping() || crate::present::world_anchor_reached() {
+                still_waiting.extend_from_slice(&work[wi_pos..]);
+                break;
+            }
+            // Yield driver lock whenever RT has active P0 waiters or sibling P2/P1 work arrived.
+            while P0_ACTIVE_WAITERS.load(Ordering::Acquire) > 0 && !self.is_stopping() {
+                CREATE_BG_P2_YIELD_P0.fetch_add(1, Ordering::Relaxed);
+                let gy = sched.p0_yield_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = sched.p0_yield_cv.wait_timeout(gy, Duration::from_millis(8));
+            }
+            if self.is_stopping() || crate::present::world_anchor_reached() {
+                still_waiting.extend_from_slice(&work[wi_pos..]);
+                break;
+            }
+            if has_sibling_work() {
+                self.yielded_early = true;
+                still_waiting.extend_from_slice(&work[wi_pos..]);
+                break;
+            }
+            let live_premat = PREMAT_LIVE.load(Ordering::Relaxed) as usize;
+            let cap = effective_pso_lru_cap() as u64;
+            if OD_LRU_LIVE
+                .load(Ordering::Relaxed)
+                .saturating_add(live_premat as u64)
+                >= cap
+            {
+                still_waiting.clear();
+                break;
+            }
+            if live_premat >= MAX_PREMAT_LIVE_PSOS {
+                self.yielded_early = true;
+                still_waiting.extend_from_slice(&work[wi_pos..]);
+                break;
+            }
+            // Check RAM, OS commit/pagefile & memory pressure every 16 items BEFORE building.
+            let (av_phys, av_pf) = query_os_avail_mem_bytes();
+            if bg_worker_should_pause_under_pressure(
+                wi_pos as u64,
+                av_phys,
+                av_pf,
+                crate::mem_pressure::level(),
+            ) {
+                CREATE_BG_RAM_PAUSES.fetch_add(1, Ordering::Relaxed);
+                still_waiting.clear();
+                break;
+            }
+
+            let ent = &bundle.entries[ei];
+            let ck = PsoCacheKey {
+                is_comp: false,
+                disk_key: ent.disk_key,
+            };
+            // Brief `OD_STORE` read lock (dropped BEFORE any `PREMAT_BY_DISK_KEY`, RPF, or D3D12 work).
+            let stage_srcs_opt: Option<Option<Vec<DynStageSource>>> = {
+                let r = store_rw.read();
+                if r.by_key.contains_key(&ck) {
+                    Some(None)
+                } else {
+                    let mut v = Vec::with_capacity(ent.stages.len());
+                    let mut all_ok = true;
+                    for st in &ent.stages {
+                        if let Some(arc) = r.shader_pool.get(&st.dxil_blake3) {
+                            if arc.uncomp_len == st.dxil_len {
+                                v.push(DynStageSource::Pool(
+                                    st.ptr_off,
+                                    Arc::clone(arc),
+                                    st.dxil_len,
+                                ));
+                                continue;
+                            }
+                        }
+                        if allow_rpf_borrow && st.rpf_payload_len > 0 {
+                            v.push(DynStageSource::RpfBorrow {
+                                ptr_off: st.ptr_off,
+                                dxil_blake3: st.dxil_blake3,
+                                dxil_len: st.dxil_len,
+                                rpf_payload_off: st.rpf_payload_off,
+                                rpf_payload_len: st.rpf_payload_len,
+                            });
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok { Some(Some(v)) } else { None }
+                }
+            };
+            let stage_srcs = match stage_srcs_opt {
+                Some(None) => {
+                    PREMAT_SKIPPED_REGISTERED.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                Some(Some(v)) => v,
+                None => {
+                    skip_sh_this_pass += 1;
+                    still_waiting.push(ei);
+                    continue;
+                }
+            };
+            if premat_cache_map().lock().contains_key(&ent.disk_key) {
+                continue;
+            }
+            let Some(rs) = get_or_create_rts0(ent.rts0_idx) else {
+                PREMAT_MISS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let lay_opt = if ent.layout_idx != u32::MAX {
+                match self.runtime_layouts.get(ent.layout_idx as usize) {
+                    Some(Some(l)) => Some(l),
+                    _ => {
+                        PREMAT_LAYOUT_BAD.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut decoded_stages: Vec<(u16, Vec<u8>)> = Vec::with_capacity(stage_srcs.len());
+            let mut dec_ok = true;
+            let mut borrow_failed = false;
+            let mut used_rpf_borrow = false;
+            for src in stage_srcs {
+                match src {
+                    DynStageSource::Pool(off, comp, want_len) => match comp.decode() {
+                        Some(b) if b.len() == want_len as usize => decoded_stages.push((off, b)),
+                        _ => {
+                            dec_ok = false;
+                            break;
+                        }
+                    },
+                    DynStageSource::RpfBorrow {
+                        ptr_off,
+                        dxil_blake3,
+                        dxil_len,
+                        rpf_payload_off,
+                        rpf_payload_len,
+                    } => {
+                        used_rpf_borrow = true;
+                        if let Some(cached) = rpf_stage_cache.get(&dxil_blake3) {
+                            decoded_stages.push((ptr_off, cached.clone()));
+                        } else {
+                            let t_br = Instant::now();
+                            match pso_stream_key::borrow_dxil_from_rpf(
+                                rpf_bytes,
+                                rpf_payload_off,
+                                rpf_payload_len,
+                                dxil_len,
+                                &dxil_blake3,
+                            ) {
+                                Ok(dxil) => {
+                                    let bus = t_br.elapsed().as_micros() as u64;
+                                    PREMAT_RPF_BORROW_STAGES.fetch_add(1, Ordering::Relaxed);
+                                    PREMAT_RPF_BORROW_BYTES
+                                        .fetch_add(rpf_payload_len as u64, Ordering::Relaxed);
+                                    PREMAT_RPF_BORROW_US.fetch_add(bus, Ordering::Relaxed);
+                                    rpf_stage_cache.insert(dxil_blake3, dxil.clone());
+                                    decoded_stages.push((ptr_off, dxil));
+                                }
+                                Err(reason) => {
+                                    PREMAT_RPF_FAIL.fetch_add(1, Ordering::Relaxed);
+                                    if self.rpf_borrow_fail_logged < 8 {
+                                        self.rpf_borrow_fail_logged += 1;
+                                        safety::log_line(&format!(
+                                            "WARN: PSO_DYN_PRELOAD_RPF_BORROW_FAIL (#{}) key={} off={rpf_payload_off:#x} len={rpf_payload_len} reason={reason} -> fallback to shader_pool",
+                                            self.rpf_borrow_fail_logged,
+                                            hex16(&ent.disk_key),
+                                        ));
+                                    }
+                                    borrow_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if borrow_failed {
+                skip_sh_this_pass += 1;
+                still_waiting.push(ei);
+                continue;
+            }
+            if !dec_ok {
+                PREMAT_MISS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if !rehydrate_bp_gfx_stream_vec(
+                &mut rehyd_buf,
+                &ent.zeroed_stream,
+                ent.rs_ptr_off,
+                rs.as_raw() as usize,
+                &decoded_stages,
+                ent.layout_ptr_off,
+                lay_opt,
+            ) {
+                PREMAT_MISS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if pso_stream_key::hash_pc_pso_stream(&rehyd_buf) != ent.disk_key {
+                PREMAT_PARITY_FAIL.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            let wname = pso_stream_key::format_pso_wname(false, &ent.disk_key);
+            let sdesc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: rehyd_buf.len(),
+                pPipelineStateSubobjectStream: rehyd_buf.as_mut_ptr().cast(),
+            };
+            let t_one = Instant::now();
+            let loaded = {
+                let _bg_active = ActiveCounterGuard::enter(&BG_PSO_BUILDING_ACTIVE);
+                let _lg = lock_plib_for_load(&pl, g.debug_enabled);
+                let _bb = crate::blackbox::ScopedThreadOp::enter(
+                    if ent.is_mesh {
+                        crate::blackbox::OP_LOAD_MESH
+                    } else {
+                        crate::blackbox::OP_LOAD_GFX
+                    },
+                    "LoadPipeline(G6SD)",
+                    1,
+                );
+                unsafe {
+                    pl.lib
+                        .LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(wname.as_ptr()), &sdesc)
+                }
+            };
+            let us = t_one.elapsed().as_micros() as u64;
+            drop(decoded_stages);
+
+            match loaded {
+                Ok(pso) => {
+                    if crate::vram_ledger::enabled() {
+                        crate::vram_ledger::track_pso(&pso);
+                    }
+                    PREMAT_BUILT.fetch_add(1, Ordering::Relaxed);
+                    PREMAT_LOAD_US.fetch_add(us, Ordering::Relaxed);
+                    OD_MATERIALIZE_DISK_HIT.fetch_add(1, Ordering::Relaxed);
+                    TOTAL_PSO_DISK_HITS.fetch_add(1, Ordering::Relaxed);
+                    BG_DISK_HIT_GFX.fetch_add(1, Ordering::Relaxed);
+                    if crate::present::world_anchor_reached() {
+                        BG_DISK_HIT_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        BG_DISK_HIT_PRE_ANCHOR.fetch_add(1, Ordering::Relaxed);
+                    }
+                    BG_DISK_HIT_US.fetch_add(us, Ordering::Relaxed);
+                    if used_rpf_borrow {
+                        PREMAT_RPF_BORROW_PSOS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    CREATE_BG_DISK_HIT.fetch_add(1, Ordering::Relaxed);
+                    if ent.is_mesh {
+                        CREATE_BG_MESH_CNT.fetch_add(1, Ordering::Relaxed);
+                        CREATE_BG_MESH_US.fetch_add(us, Ordering::Relaxed);
+                    } else {
+                        CREATE_BG_GFX_CNT.fetch_add(1, Ordering::Relaxed);
+                        CREATE_BG_GFX_US.fetch_add(us, Ordering::Relaxed);
+                    }
+                    let mut dup_pso: Option<ID3D12PipelineState> = None;
+                    {
+                        let mut map = premat_cache_map().lock();
+                        if let std::collections::hash_map::Entry::Vacant(v) = map.entry(ent.disk_key)
+                        {
+                            v.insert(PreMatEntryLive {
+                                rts0_idx: ent.rts0_idx,
+                                pso,
+                            });
+                        } else {
+                            dup_pso = Some(pso);
+                        }
+                        PREMAT_LIVE.store(map.len() as u64, Ordering::Release);
+                    }
+                    drop(dup_pso);
+                    // Dekker race-closure check (lock-order safe: `PREMAT_BY_DISK_KEY` dropped,
+                    // `OD_STORE` read released BEFORE calling `claim_premat_for_bp`).
+                    let race_bp = {
+                        let r = store_rw.read();
+                        r.by_key
+                            .get(&ck)
+                            .copied()
+                            .and_then(|id| r.bps.get(id as usize).and_then(|o| o.as_ref()).cloned())
+                    };
+                    if let Some(bp) = race_bp {
+                        let exp_rts0 =
+                            decode_rts0_tag(bp.rts0_idx_tagged, g6pr_store().view.num_rts0);
+                        if claim_premat_for_bp(&bp, ent.disk_key, exp_rts0) {
+                            PREMAT_RACE_ATTACH.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(e) => {
+                    PREMAT_MISS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    record_plib_load_miss(
+                        if ent.is_mesh { "mesh" } else { "gfx" },
+                        true,
+                        pl.has_loaded_cache,
+                        &ent.disk_key,
+                        &e,
+                        us,
+                    );
+                }
+            }
+        }
+
+        self.pending = still_waiting;
+        if !self.yielded_early {
+            self.preload_pass_done = true;
+        }
+        PREMAT_SKIP_SH.store(skip_sh_this_pass, Ordering::Relaxed);
+        if self.pending.is_empty() || crate::present::world_anchor_reached() {
+            self.release_memory();
+            self.log_finish_once();
+        }
+    }
+}
+
+fn create_bg_scheduler() -> Option<&'static Arc<CreateBgScheduler>> {
+    CREATE_BG_SCHED
+        .get_or_init(|| {
+            if !pso_eager_enabled() {
+                return None;
+            }
+            let _ = create_bg_epoch();
+            let _ = bp_shards();
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let (avail_phys, avail_pf) = query_os_avail_mem_bytes();
+            let is_warp = safety::adapter_is_warp();
+            let n_bg = resolve_create_bg_threads(cpus, avail_phys, avail_pf, is_warp);
+            let cap = resolve_hot_prewarm_cap(effective_pso_lru_cap(), avail_phys);
+            let sets = in_process_hot_sets();
+            let tier1_expected = sets.local_keys.len();
+            let tier2_cap = resolve_hot_prewarm_tier2_cap(cap, tier1_expected);
+            let _ = CREATE_BG_ARM_INSTANT.set(Instant::now());
+
+            let sched = Arc::new(CreateBgScheduler {
+                urgent_mtx: std::sync::Mutex::new(UrgentQueues {
+                    p0: std::collections::VecDeque::with_capacity(64),
+                    unreg: std::collections::VecDeque::with_capacity(8),
+                    p1_fallback: std::collections::VecDeque::with_capacity(64),
+                }),
+                urgent_cv: std::sync::Condvar::new(),
+                bg_mtx: std::sync::Mutex::new(BgQueues {
+                    p1: std::collections::VecDeque::with_capacity(128),
+                    p2_t1: std::collections::VecDeque::with_capacity(
+                        tier1_expected.min(cap).max(64),
+                    ),
+                    p2_t2: std::collections::VecDeque::with_capacity(cap.min(3584)),
+                    enqueued_cap: cap,
+                    tier2_cap,
+                    retired: n_bg == 0,
+                }),
+                bg_cv: std::sync::Condvar::new(),
+                p0_yield_mtx: std::sync::Mutex::new(()),
+                p0_yield_cv: std::sync::Condvar::new(),
+            });
+
+            CREATE_BG_WORKERS_STARTED.store(n_bg as u32, Ordering::Release);
+            safety::log_line(&format!(
+                "PSO_CREATE_BG armed: urgent_worker=1 bg_workers={n_bg} is_warp={is_warp} cap={cap} tier2_cap={tier2_cap} avail_phys={:.2}GiB avail_pf={:.2}GiB local_hot={} seed_hot={} premat_builtin={}",
+                avail_phys as f64 / (1024.0 * 1024.0 * 1024.0),
+                avail_pf as f64 / (1024.0 * 1024.0 * 1024.0),
+                sets.local_keys.len(),
+                sets.seed_keys.len(),
+                crate::pso_heavy_keys::PREMAT_DYNAMIC_KEYS_HI64.len(),
+            ));
+
+            // 1. Always-on dedicated `urgent_worker` (`P0` + `unreg` overflow + post-retire `P1`).
+            {
+                let s = Arc::clone(&sched);
+                let _ = std::thread::Builder::new()
+                    .name("gta6-pso-urgent".into())
+                    .spawn(move || {
+                        URGENT_WORKER_ACTIVE.fetch_add(1, Ordering::AcqRel);
+                        enum UrgentItem {
+                            P0(u32),
+                            Unreg(UnregCompileJob),
+                            P1Fallback(u32),
+                        }
+                        loop {
+                            if is_create_bg_stopping() {
+                                break;
+                            }
+                            let item = {
+                                let mut g = s.urgent_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.p0.is_empty() && g.unreg.is_empty() && g.p1_fallback.is_empty()
+                                {
+                                    let (g2, _) = s
+                                        .urgent_cv
+                                        .wait_timeout(g, Duration::from_millis(100))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    g = g2;
+                                }
+                                if let Some(id) = g.p0.pop_front() {
+                                    Some(UrgentItem::P0(id))
+                                } else if let Some(job) = g.unreg.pop_front() {
+                                    Some(UrgentItem::Unreg(job))
+                                } else {
+                                    g.p1_fallback.pop_front().map(UrgentItem::P1Fallback)
+                                }
+                            };
+                            let Some(work) = item else {
+                                continue;
+                            };
+                            if is_create_bg_stopping() {
+                                break;
+                            }
+                            match work {
+                                UrgentItem::P0(bp_id) => {
+                                    let _ = worker_build_bp(bp_id, BuildPriority::P0);
+                                }
+                                UrgentItem::Unreg(job) => {
+                                    execute_unreg_compile_job(job);
+                                }
+                                UrgentItem::P1Fallback(bp_id) => {
+                                    let _ = worker_build_bp(bp_id, BuildPriority::P1);
+                                }
+                            }
+                        }
+                        URGENT_WORKER_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                    });
+            }
+
+            // 2. Bounded `bg_workers` (`0..=4`, `0` on WARP / `<4 GiB` AvailPhys).
+            for wi in 0..n_bg {
+                let s = Arc::clone(&sched);
+                let _ = std::thread::Builder::new()
+                    .name(format!("gta6-pso-cbg-{wi}"))
+                    .spawn(move || {
+                        CREATE_BG_WORKERS_ACTIVE.fetch_add(1, Ordering::AcqRel);
+                        let mut cur_prio: i32 = if cpus > 12 { -1 } else { -2 };
+                        unsafe {
+                            let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+                                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                cur_prio,
+                            );
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(15);
+                        while device::try_gpu().is_none() && Instant::now() < deadline {
+                            if is_create_bg_stopping() {
+                                if wi == 0 {
+                                    let _ = retire_bg_queues(&s);
+                                }
+                                CREATE_BG_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        if is_create_bg_stopping() || device::try_gpu().is_none() {
+                            if wi == 0 {
+                                let _ = retire_bg_queues(&s);
+                            }
+                            CREATE_BG_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                            return;
+                        }
+                        let has_cache = {
+                            let _ = g6pr_store();
+                            pso_disk_lib().is_some_and(|pl| pl.has_loaded_cache)
+                        };
+                        if !has_cache {
+                            // Cold cache (`A1-冷`): P2 and `PreMatCache` never blind-compile.
+                            // Mark `bg_mtx.retired = true` and drain any early P2 items (`G2-B1`)
+                            // so `enqueue_p2_if_hot_eager` stops pushing dead P2 work and
+                            // `hot_prewarm` / `drained` stay exact with zero drift.
+                            let _ = retire_bg_queues(&s);
+                            if wi == 0 {
+                                safety::log_line("PSO_DYN_PRELOAD_SKIP: cold_cache");
+                            }
+                            CREATE_BG_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                            return;
+                        }
+
+                        let mut processed = 0u64;
+                        let mut idle_ticks = 0u32;
+                        let mut dyn_runner = if wi == 0 {
+                            Some(PreMatDynRunner::new())
+                        } else {
+                            None
+                        };
+                        loop {
+                            if is_create_bg_stopping() {
+                                break;
+                            }
+                            let in_world = crate::present::world_anchor_reached();
+                            if in_world && wi > 0 {
+                                break;
+                            }
+                            if in_world {
+                                if let Some(ref mut dr) = dyn_runner {
+                                    dr.finish_on_anchor();
+                                }
+                            }
+                            if in_world && cur_prio > -2 {
+                                cur_prio = -2;
+                                unsafe {
+                                    let _ =
+                                        windows_sys::Win32::System::Threading::SetThreadPriority(
+                                            windows_sys::Win32::System::Threading::GetCurrentThread(
+                                            ),
+                                            -2,
+                                        );
+                                }
+                            }
+
+                            // True P0 yield: sleep up to 8ms on `p0_yield_cv` while any RT
+                            // thread is waiting for `urgent_worker`, never busy-spinning (`R1`).
+                            while P0_ACTIVE_WAITERS.load(Ordering::Acquire) > 0
+                                && !is_create_bg_stopping()
+                            {
+                                if wi > 0 && crate::present::world_anchor_reached() {
+                                    break;
+                                }
+                                CREATE_BG_P2_YIELD_P0.fetch_add(1, Ordering::Relaxed);
+                                let gy = s.p0_yield_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = s.p0_yield_cv.wait_timeout(gy, Duration::from_millis(8));
+                            }
+                            if is_create_bg_stopping()
+                                || (wi > 0 && crate::present::world_anchor_reached())
+                            {
+                                break;
+                            }
+
+                            // RAM, OS commit/pagefile & memory-pressure guard every 16 items BEFORE popping
+                            // (`G2-B2` + `R2` + `0.0.18a` `S3-B2`): checking before `pop_front()` guarantees
+                            // no popped `bp_id` is ever silently dropped while Windows expands `pagefile.sys`.
+                            let (av_phys, av_pf) = query_os_avail_mem_bytes();
+                            if bg_worker_should_pause_under_pressure(
+                                processed,
+                                av_phys,
+                                av_pf,
+                                crate::mem_pressure::level(),
+                            ) {
+                                CREATE_BG_RAM_PAUSES.fetch_add(1, Ordering::Relaxed);
+                                if in_world {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(250));
+                                continue;
+                            }
+
+                            // Check unified `G6SD0002` + RPF borrow preloader on worker 0 BEFORE
+                            // waiting 200ms on `bg_cv` so delayed dynamic blueprints finish ahead
+                            // of `WORLD_ANCHOR` without stealing startup Mesh PSOs from siblings.
+                            let mut run_dyn_mode = DynPreloadStepMode::Wait;
+                            let task_opt = {
+                                let mut g = s.bg_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.p1.is_empty() && g.p2_t1.is_empty() && g.p2_t2.is_empty() {
+                                    let mode = if !in_world {
+                                        dyn_runner.as_ref().map_or(
+                                            DynPreloadStepMode::Wait,
+                                            |dr| {
+                                                dr.step_mode(
+                                                    idle_ticks,
+                                                    BG_PSO_BUILDING_ACTIVE.load(Ordering::Acquire)
+                                                        as u32,
+                                                )
+                                            },
+                                        )
+                                    } else {
+                                        DynPreloadStepMode::Wait
+                                    };
+                                    if mode != DynPreloadStepMode::Wait {
+                                        run_dyn_mode = mode;
+                                        None
+                                    } else {
+                                        let (g2, _) = s
+                                            .bg_cv
+                                            .wait_timeout(g, Duration::from_millis(200))
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        g = g2;
+                                        if is_create_bg_stopping()
+                                            || (wi > 0 && crate::present::world_anchor_reached())
+                                        {
+                                            None
+                                        } else if let Some(id) = g.p1.pop_front() {
+                                            Some((id, BuildPriority::P1))
+                                        } else if let Some(id) = g.p2_t1.pop_front() {
+                                            Some((id, BuildPriority::P2Tier1))
+                                        } else {
+                                            g.p2_t2
+                                                .pop_front()
+                                                .map(|id| (id, BuildPriority::P2Tier2))
+                                        }
+                                    }
+                                } else if is_create_bg_stopping()
+                                    || (wi > 0 && crate::present::world_anchor_reached())
+                                {
+                                    None
+                                } else if let Some(id) = g.p1.pop_front() {
+                                    Some((id, BuildPriority::P1))
+                                } else if let Some(id) = g.p2_t1.pop_front() {
+                                    Some((id, BuildPriority::P2Tier1))
+                                } else {
+                                    g.p2_t2.pop_front().map(|id| (id, BuildPriority::P2Tier2))
+                                }
+                            };
+                            if run_dyn_mode != DynPreloadStepMode::Wait {
+                                if let Some(ref mut dr) = dyn_runner {
+                                    dr.step(run_dyn_mode, &s, || {
+                                        let g = s.bg_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                        !g.p1.is_empty()
+                                            || !g.p2_t1.is_empty()
+                                            || !g.p2_t2.is_empty()
+                                            || BG_PSO_BUILDING_ACTIVE.load(Ordering::Acquire) > 0
+                                    });
+                                }
+                                idle_ticks = 0;
+                                continue;
+                            }
+                            let Some((bp_id, prio)) = task_opt else {
+                                idle_ticks = idle_ticks.saturating_add(1);
+                                // Retire worker 0 cleanly after 3.0s idle post-anchor (`A4`).
+                                if in_world && idle_ticks >= 15 {
+                                    break;
+                                }
+                                continue;
+                            };
+                            idle_ticks = 0;
+
+                            let _ = worker_build_bp(bp_id, prio);
+                            processed = processed.saturating_add(1);
+                            if in_world && cpus <= 12 {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        // `G2-B2`: when `bg_worker[0]` (sole post-anchor worker) retires via idle,
+                        // pressure, or stop, atomically mark `bg_mtx.retired = true` and hand off
+                        // any residual `g.p1` to `urgent_mtx.p1_fallback` (zero nested locks).
+                        if wi == 0 {
+                            if let Some(ref mut dr) = dyn_runner {
+                                dr.finish_on_anchor();
+                            }
+                            let _ = retire_bg_queues(&s);
+                        }
+                        CREATE_BG_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                    });
+            }
+
+            Some(sched)
+        })
+        .as_ref()
+}
+
+struct P0WaiterGuard<'a> {
+    sched: &'a CreateBgScheduler,
+}
+
+impl<'a> P0WaiterGuard<'a> {
+    #[inline]
+    fn enter(sched: &'a CreateBgScheduler) -> Self {
+        P0_ACTIVE_WAITERS.fetch_add(1, Ordering::AcqRel);
+        safety::note_pso_wait_start();
+        Self { sched }
+    }
+}
+
+impl Drop for P0WaiterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = P0_ACTIVE_WAITERS.fetch_sub(1, Ordering::AcqRel);
+        safety::note_pso_wait_end();
+        if prev == 1 {
+            let _g = self
+                .sched
+                .p0_yield_mtx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.sched.p0_yield_cv.notify_all();
+        }
+    }
+}
+
+/// Promotes `bp_id` from `Idle` / `QueuedP2` / `QueuedP1` to `QueuedP0` and pushes it into
+/// `urgent_worker`'s `p0` queue (`D1`). Returns `true` if newly enqueued.
+fn promote_and_enqueue_p0(sched: &CreateBgScheduler, bp_id: u32) -> bool {
+    let idx = bp_id as usize;
+    let mut cur = BP_STATE[idx].load(Ordering::Acquire);
+    loop {
+        match cur {
+            BP_STATE_IDLE | BP_STATE_QUEUED_P2 | BP_STATE_QUEUED_P1 => {
+                match BP_STATE[idx].compare_exchange_weak(
+                    cur,
+                    BP_STATE_QUEUED_P0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        CREATE_BG_QUEUED_P0.fetch_add(1, Ordering::Relaxed);
+                        // `G2-B1`: only count as a newly queued item when transitioning from
+                        // `BP_STATE_IDLE`; promoting an already-queued P1/P2 item MUST NOT
+                        // double-increment `CREATE_BG_QUEUED`.
+                        if cur == BP_STATE_IDLE {
+                            CREATE_BG_QUEUED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let mut g = sched.urgent_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                        g.p0.push_back(bp_id);
+                        sched.urgent_cv.notify_one();
+                        return true;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn record_rt_ready_wait_metrics(bp_id: u32, wait_us: u64, post_anchor: bool) {
+    crate::stutter::note_rt_pso_wait(wait_us);
+    RT_READY_WAIT_TOTAL_CNT.fetch_add(1, Ordering::Relaxed);
+    RT_READY_WAIT_TOTAL_US.fetch_add(wait_us, Ordering::Relaxed);
+    RT_READY_WAIT_MAX_US.fetch_max(wait_us, Ordering::Relaxed);
+    if post_anchor {
+        RT_READY_WAIT_POST_CNT.fetch_add(1, Ordering::Relaxed);
+        RT_READY_WAIT_POST_US.fetch_add(wait_us, Ordering::Relaxed);
+        RT_READY_WAIT_POST_MAX_US.fetch_max(wait_us, Ordering::Relaxed);
+    } else {
+        RT_READY_WAIT_PRE_CNT.fetch_add(1, Ordering::Relaxed);
+        RT_READY_WAIT_PRE_US.fetch_add(wait_us, Ordering::Relaxed);
+    }
+    let idx = bp_id as usize;
+    let was_evicted = BP_EVER_EVICTED[idx].load(Ordering::Acquire);
+    let was_bound = BP_FIRST_BIND_RECORDED[idx].load(Ordering::Acquire);
+    if was_evicted {
+        RT_READY_WAIT_REBIND_EVICT.fetch_add(1, Ordering::Relaxed);
+        RT_READY_WAIT_REBIND.fetch_add(1, Ordering::Relaxed);
+        OD_MATERIALIZE_REBIND.fetch_add(1, Ordering::Relaxed);
+        if post_anchor {
+            OD_MATERIALIZE_REBIND_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if was_bound {
+        RT_READY_WAIT_REBIND.fetch_add(1, Ordering::Relaxed);
+        OD_MATERIALIZE_REBIND.fetch_add(1, Ordering::Relaxed);
+        if post_anchor {
+            OD_MATERIALIZE_REBIND_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        RT_READY_WAIT_FIRST.fetch_add(1, Ordering::Relaxed);
+        OD_MATERIALIZE_FIRST.fetch_add(1, Ordering::Relaxed);
+    }
+    OD_MATERIALIZE_TOTAL.fetch_add(1, Ordering::Relaxed);
+    if post_anchor {
+        OD_MATERIALIZE_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
+    }
+    record_ondemand_mat_latency(wait_us, post_anchor, was_bound || was_evicted);
+    let capped = wait_us.min(u32::MAX as u64) as u32;
+    let mtx = RT_READY_WAIT_SAMPLES.get_or_init(|| Mutex::new(Vec::with_capacity(2048)));
+    let mut v = mtx.lock();
+    if v.len() < OD_LAT_SAMPLE_CAP {
+        v.push(capped);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_first_bind_eager(bp_id: u32) {
+    let idx = bp_id as usize;
+    if BP_FIRST_BIND_RECORDED[idx].swap(true, Ordering::AcqRel) {
+        return;
+    }
+    OD_UNIQUE_BOUND.fetch_add(1, Ordering::Relaxed);
+    let created_us = BP_CREATED_US[idx].load(Ordering::Acquire);
+    if created_us > 0 {
+        let gap_us = now_since_epoch_us().saturating_sub(created_us);
+        CREATE_TO_BIND_MAX_US.fetch_max(gap_us, Ordering::Relaxed);
+        if gap_us < 5_000 {
+            CREATE_TO_BIND_ZERO_GAP.fetch_add(1, Ordering::Relaxed);
+        }
+        let capped = gap_us.min(u32::MAX as u64) as u32;
+        let mtx = CREATE_TO_BIND_SAMPLES_US.get_or_init(|| Mutex::new(Vec::with_capacity(4096)));
+        let mut v = mtx.lock();
+        if v.len() < OD_LAT_SAMPLE_CAP {
+            v.push(capped);
+        }
+    }
+    if let Some(rw) = OD_STORE.get() {
+        let bp_opt = rw.read().bps.get(idx).and_then(|o| o.as_ref()).cloned();
+        if let Some(bp) = bp_opt {
+            bp.ever_bound.store(true, Ordering::Release);
+            record_hot_pso_key(bp.disk_key);
+            if BP_POST_ANCHOR_REG[idx].load(Ordering::Acquire)
+                && !matches!(bp.kind, PsoBlueprintKind::Compute { .. })
+            {
+                record_premat_dyn_key(bp.disk_key);
+            }
+        }
+    }
+}
+
+/// Zero-Lost-Wakeup RT P0 escalation and bounded shard-condvar wait (`D1` + `D5`).
+/// NEVER compiles or deserializes D3D12 PSOs on the calling render thread (`rt_pso_compile == 0`).
+#[cold]
+#[inline(never)]
+fn wait_or_enqueue_p0_pso(bp_id: u32) -> usize {
+    let idx = bp_id as usize;
+    if idx == 0 || idx >= MAX_ON_DEMAND_BPS || is_create_bg_stopping() {
+        return 0;
+    }
+    let state = BP_STATE[idx].load(Ordering::Acquire);
+    if state == BP_STATE_FAILED {
+        return 0;
+    }
+    let fast = LIVE_PSO_RAW[idx].load(Ordering::Acquire);
+    if fast != 0 {
+        return fast;
+    }
+    let Some(sched) = create_bg_scheduler() else {
+        return 0;
+    };
+
+    let t_wait = Instant::now();
+    let _wait_guard = P0WaiterGuard::enter(sched);
+    let _ = promote_and_enqueue_p0(sched, bp_id);
+
+    let sh = bp_shard(bp_id);
+    let mut guard = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let resolved = loop {
+        let raw = LIVE_PSO_RAW[idx].load(Ordering::Acquire);
+        if raw != 0 {
+            break raw;
+        }
+        let st = BP_STATE[idx].load(Ordering::Acquire);
+        if st == BP_STATE_FAILED || is_create_bg_stopping() {
+            break 0;
+        }
+        if st == BP_STATE_IDLE {
+            drop(guard);
+            let _ = promote_and_enqueue_p0(sched, bp_id);
+            guard = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let (g2, _) = sh
+            .cvar
+            .wait_timeout(guard, Duration::from_millis(100))
+            .unwrap_or_else(|e| e.into_inner());
+        guard = g2;
+    };
+    drop(guard);
+    drop(_wait_guard);
+
+    let wait_us = t_wait.elapsed().as_micros() as u64;
+    let post_anchor = crate::present::world_anchor_reached();
+    record_rt_ready_wait_metrics(bp_id, wait_us, post_anchor);
+    if resolved != 0 {
+        record_first_bind_eager(bp_id);
+    }
+    resolved
+}
+
+/// Strictly invoked AFTER releasing `OD_STORE` lock (`R2-B3` lock order).
+/// 1. Checks `PREMAT_BY_DISK_KEY` (leaf lock): if present, claims under `bp.load_lock` with
+///    double-check (concurrent P0 win -> lock-outside `retire::enqueue_pso`), publishes via
+///    `insert_and_evict_with_state(..., stamp_last_frame = false)`.
+/// 2. If `world_anchor_reached() == true`: enqueues into `[P1]` (`R2-B1`: strictly post-anchor!).
+///    Routes to `bg_workers` while active, or `urgent_worker.p1_fallback` once `bg_workers` retired.
+/// 3. If `world_anchor_reached() == false`: classifies into bounded `[P2-Tier1]` / `[P2-Tier2]`
+///    (strictly `allow_cold_compile = false`).
+fn on_blueprint_registered_eager(
+    bp: &Arc<PsoBlueprint>,
+    cache_key: PsoCacheKey,
+    rage_hash: u64,
+    cs_payload_bytes: usize,
+    expected_rts0: Option<u32>,
+) {
+    let idx = bp.bp_id as usize;
+    let in_world = crate::present::world_anchor_reached();
+    if in_world {
+        BP_POST_ANCHOR_REG[idx].store(true, Ordering::Release);
+        let kind_str = match &bp.kind {
+            PsoBlueprintKind::Compute { .. } => {
+                CREATE_BG_POST_ANCHOR_REG_COMP.fetch_add(1, Ordering::Relaxed);
+                "comp"
+            }
+            PsoBlueprintKind::Graphics { is_mesh: true, .. } => {
+                CREATE_BG_POST_ANCHOR_REG_MESH.fetch_add(1, Ordering::Relaxed);
+                "mesh"
+            }
+            PsoBlueprintKind::Graphics { is_mesh: false, .. } => {
+                CREATE_BG_POST_ANCHOR_REG_GFX.fetch_add(1, Ordering::Relaxed);
+                "gfx"
+            }
+        };
+        if !cache_key.is_comp {
+            record_premat_dyn_key(cache_key.disk_key);
+        }
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let mtx = POST_ANCHOR_REG_SAMPLES.get_or_init(|| Mutex::new(Vec::with_capacity(64)));
+        let mut v = mtx.lock();
+        if v.len() < 64 {
+            v.push(PostAnchorRegSample {
+                bp_id: bp.bp_id,
+                kind: kind_str,
+                disk_key: cache_key.disk_key,
+                rage_hash,
+                tid,
+            });
+        }
+    }
+
+    // 1. Check unified `PreMatCache` (`G6SD0002` + RPF borrow) with exact `rts0_idx` parity —
+    //    independent leaf lock, never nested with `OD_STORE` (`G2-B3` + `R2-B3`).
+    if !cache_key.is_comp && claim_premat_for_bp(bp, cache_key.disk_key, expected_rts0) {
+        return;
+    }
+
+    let Some(sched) = create_bg_scheduler() else {
+        return;
+    };
+
+    // 2. Post-anchor `[P1]` (strictly gated on `world_anchor_reached() == true`, `R2-B1` + `G2-B2`).
+    if in_world {
+        let _ = enqueue_p1_bg_or_fallback(sched, bp.bp_id);
+        return;
+    }
+
+    // 3. Pre-anchor bounded `[P2-Tier1]` / `[P2-Tier2]` (strictly `allow_cold_compile = false`).
+    enqueue_p2_if_hot_eager(sched, bp, cache_key, rage_hash, cs_payload_bytes);
+}
+
+fn on_blueprint_cross_rage_dedup_eager(
+    bp: &Arc<PsoBlueprint>,
+    cache_key: PsoCacheKey,
+    rage_hash: u64,
+    cs_payload_bytes: usize,
+) {
+    if crate::present::world_anchor_reached()
+        || BP_STATE[bp.bp_id as usize].load(Ordering::Acquire) != BP_STATE_IDLE
+    {
+        return;
+    }
+    if let Some(sched) = create_bg_scheduler() {
+        enqueue_p2_if_hot_eager(sched, bp, cache_key, rage_hash, cs_payload_bytes);
+    }
+}
+
+/// Attempts to push `bp_id` into `bg_mtx`'s Tier-1/Tier-2 P2 queue (`G2-B1`).
+/// Rejects immediately if `g.retired == true` (cold cache or workers retired) so dead P2 items
+/// never accumulate in an unconsumed queue or inflate `CREATE_BG_QUEUED`.
+fn try_push_p2_bg(sched: &CreateBgScheduler, bp_id: u32, tier: HotPrewarmTier) -> bool {
+    let idx = bp_id as usize;
+    if idx == 0 || idx >= MAX_ON_DEMAND_BPS || tier == HotPrewarmTier::None {
+        return false;
+    }
+    if BP_STATE[idx].load(Ordering::Acquire) != BP_STATE_IDLE {
+        return false;
+    }
+    let mut g = sched.bg_mtx.lock().unwrap_or_else(|e| e.into_inner());
+    if g.retired {
+        return false;
+    }
+    let q_p2_now = CREATE_BG_QUEUED_P2_T1
+        .load(Ordering::Relaxed)
+        .saturating_add(CREATE_BG_QUEUED_P2_T2.load(Ordering::Relaxed))
+        as usize;
+    if q_p2_now >= g.enqueued_cap {
+        CREATE_BG_DROP_CAP.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if tier == HotPrewarmTier::Tier2SeedOrLargeCs {
+        let t2_now = CREATE_BG_QUEUED_P2_T2.load(Ordering::Relaxed) as usize;
+        if t2_now >= g.tier2_cap {
+            CREATE_BG_DROP_CAP.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    }
+    if BP_STATE[idx]
+        .compare_exchange(
+            BP_STATE_IDLE,
+            BP_STATE_QUEUED_P2,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    match tier {
+        HotPrewarmTier::Tier1LocalOrHeavy => {
+            g.p2_t1.push_back(bp_id);
+            CREATE_BG_QUEUED_P2_T1.fetch_add(1, Ordering::Relaxed);
+        }
+        HotPrewarmTier::Tier2SeedOrLargeCs => {
+            g.p2_t2.push_back(bp_id);
+            CREATE_BG_QUEUED_P2_T2.fetch_add(1, Ordering::Relaxed);
+        }
+        HotPrewarmTier::None => unreachable!(),
+    }
+    CREATE_BG_QUEUED.fetch_add(1, Ordering::Relaxed);
+    sched.bg_cv.notify_one();
+    true
+}
+
+fn enqueue_p2_if_hot_eager(
+    sched: &CreateBgScheduler,
+    bp: &PsoBlueprint,
+    cache_key: PsoCacheKey,
+    rage_hash: u64,
+    cs_payload_bytes: usize,
+) {
+    if CREATE_BG_WORKERS_STARTED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let tier = classify_create_bg_p2_tier(cache_key, rage_hash, cs_payload_bytes);
+    if tier == HotPrewarmTier::None {
+        return;
+    }
+    let _ = try_push_p2_bg(sched, bp.bp_id, tier);
+}
+
+fn log_pso_create_bg_summary(reason: &str) {
+    if !pso_eager_enabled() {
+        return;
+    }
+    let first_us = CREATE_BG_FIRST_DONE_US.load(Ordering::Relaxed);
+    let last_us = CREATE_BG_LAST_DONE_US.load(Ordering::Relaxed);
+    let active_span_ms = last_us.saturating_sub(first_us) as f64 / 1000.0;
+    let drained = CREATE_BG_SCHED
+        .get()
+        .and_then(|o| o.as_ref())
+        .map_or_else(
+            || BG_PSO_BUILDING_ACTIVE.load(Ordering::Acquire) == 0,
+            |s| is_create_bg_drained(s),
+        );
+
+    let rt_cnt = FG_FRESH_GFX_CALLS
+        .load(Ordering::Relaxed)
+        .saturating_add(FG_FRESH_MESH_CALLS.load(Ordering::Relaxed))
+        .saturating_add(FG_FRESH_COMP_CALLS.load(Ordering::Relaxed))
+        .saturating_add(FG_DISK_HIT_CALLS.load(Ordering::Relaxed));
+    let rt_us = FG_FRESH_GFX_US
+        .load(Ordering::Relaxed)
+        .saturating_add(FG_FRESH_MESH_US.load(Ordering::Relaxed))
+        .saturating_add(FG_FRESH_COMP_US.load(Ordering::Relaxed))
+        .saturating_add(FG_DISK_HIT_US.load(Ordering::Relaxed));
+
+    let (_wn, w_p50, w_p95, _w_p99, _w_smax) = compute_percentiles_us(&RT_READY_WAIT_SAMPLES);
+    let (c2b_n, c2b_p50_us, c2b_p95_us, _c2b_p99, _c2b_smax) =
+        compute_percentiles_us(&CREATE_TO_BIND_SAMPLES_US);
+    let premat_live = PREMAT_BY_DISK_KEY
+        .get()
+        .and_then(|m| m.try_lock_for(Duration::from_millis(50)))
+        .map_or(0usize, |g| g.len());
+
+    safety::log_line(&format!(
+        "PSO_CREATE_BG_SUMMARY[{reason}]: bg_inst=(gfx={}/{:.1}ms, mesh={}/{:.1}ms, comp={}/{:.1}ms, p0={}, p1={}, p2_t1={}, p2_t2={}, premat={}/{}/{}(rts0_mm={},skip_sh={},rpf={}/{}/{}), disk_hit={}, cold={}, fail={}, miss_skip={}, active_span_ms={active_span_ms:.1}, drained={drained}) | rt_pso_compile=(cnt={rt_cnt}, ms={:.2}) | internal_helper_pso=(post_anchor={}, total={}) | rt_ready_wait=(total={}/{:.2}ms, pre={}/{:.2}ms, post={}/{:.2}ms, first={}, rebind={}, p50_us={w_p50}, p95_us={w_p95}, max_us={}, post_max_us={}) | create_to_bind_ms=(n={c2b_n}, zero_gap_n={}, p50={:.2}, p95={:.2}, max={:.2}) | lru=(live={}, peak={}, cap_eff={}, evicts={}, pre_anchor_pins={}, deferred_hot={}, rebind_after_evict={}) | sched=(p2_yield_p0={}, ram_pauses={}, drop_cap={}, in3d_serialize_deferred={}, bg_workers_active={}, urgent_active={}, reg_overflow={}, post_anchor_reg={}/{}/{})",
+        CREATE_BG_GFX_CNT.load(Ordering::Relaxed),
+        CREATE_BG_GFX_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        CREATE_BG_MESH_CNT.load(Ordering::Relaxed),
+        CREATE_BG_MESH_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        CREATE_BG_COMP_CNT.load(Ordering::Relaxed),
+        CREATE_BG_COMP_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        CREATE_BG_P0_BUILT.load(Ordering::Relaxed),
+        CREATE_BG_P1_BUILT.load(Ordering::Relaxed),
+        CREATE_BG_P2_T1_BUILT.load(Ordering::Relaxed),
+        CREATE_BG_P2_T2_BUILT.load(Ordering::Relaxed),
+        PREMAT_BUILT.load(Ordering::Relaxed),
+        PREMAT_CLAIMED.load(Ordering::Relaxed),
+        premat_live as u64 + PREMAT_UNCLAIMED_RETIRED.load(Ordering::Relaxed),
+        PREMAT_RTS0_MISMATCH.load(Ordering::Relaxed),
+        PREMAT_SKIP_SH.load(Ordering::Relaxed),
+        PREMAT_RPF_BORROW_PSOS.load(Ordering::Relaxed),
+        PREMAT_RPF_BORROW_STAGES.load(Ordering::Relaxed),
+        PREMAT_RPF_FAIL.load(Ordering::Relaxed),
+        CREATE_BG_DISK_HIT.load(Ordering::Relaxed),
+        CREATE_BG_COLD_OK.load(Ordering::Relaxed),
+        CREATE_BG_FAIL.load(Ordering::Relaxed),
+        CREATE_BG_P2_MISS_SKIP.load(Ordering::Relaxed),
+        rt_us as f64 / 1000.0,
+        INTERNAL_HELPER_PSO_POST_ANCHOR.load(Ordering::Relaxed),
+        INTERNAL_HELPER_PSO_TOTAL.load(Ordering::Relaxed),
+        RT_READY_WAIT_TOTAL_CNT.load(Ordering::Relaxed),
+        RT_READY_WAIT_TOTAL_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        RT_READY_WAIT_PRE_CNT.load(Ordering::Relaxed),
+        RT_READY_WAIT_PRE_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        RT_READY_WAIT_POST_CNT.load(Ordering::Relaxed),
+        RT_READY_WAIT_POST_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        RT_READY_WAIT_FIRST.load(Ordering::Relaxed),
+        RT_READY_WAIT_REBIND.load(Ordering::Relaxed),
+        RT_READY_WAIT_MAX_US.load(Ordering::Relaxed),
+        RT_READY_WAIT_POST_MAX_US.load(Ordering::Relaxed),
+        CREATE_TO_BIND_ZERO_GAP.load(Ordering::Relaxed),
+        c2b_p50_us as f64 / 1000.0,
+        c2b_p95_us as f64 / 1000.0,
+        CREATE_TO_BIND_MAX_US.load(Ordering::Relaxed) as f64 / 1000.0,
+        OD_LRU_LIVE.load(Ordering::Relaxed),
+        OD_LRU_PEAK_LIVE.load(Ordering::Relaxed),
+        effective_pso_lru_cap(),
+        OD_LRU_EVICTS.load(Ordering::Relaxed),
+        CREATE_BG_PRE_ANCHOR_PINS.load(Ordering::Relaxed),
+        OD_LRU_EVICT_DEFERRED_HOT.load(Ordering::Relaxed),
+        RT_READY_WAIT_REBIND_EVICT.load(Ordering::Relaxed),
+        CREATE_BG_P2_YIELD_P0.load(Ordering::Relaxed),
+        CREATE_BG_RAM_PAUSES.load(Ordering::Relaxed),
+        CREATE_BG_DROP_CAP.load(Ordering::Relaxed),
+        IN3D_PLIB_SERIALIZE_DEFERRED.load(Ordering::Relaxed),
+        CREATE_BG_WORKERS_ACTIVE.load(Ordering::Acquire),
+        URGENT_WORKER_ACTIVE.load(Ordering::Acquire),
+        OD_REG_OVERFLOW.load(Ordering::Relaxed),
+        CREATE_BG_POST_ANCHOR_REG_GFX.load(Ordering::Relaxed),
+        CREATE_BG_POST_ANCHOR_REG_MESH.load(Ordering::Relaxed),
+        CREATE_BG_POST_ANCHOR_REG_COMP.load(Ordering::Relaxed),
+    ));
+
+    if reason != "WORLD_ANCHOR" {
+        if let Some(mtx) = POST_ANCHOR_REG_SAMPLES.get() {
+            if let Some(v) = mtx.try_lock_for(Duration::from_millis(50)) {
+                if !v.is_empty() {
+                    let parts: Vec<String> = v
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{}:bp={}@{}@{:#x}@tid={}",
+                                s.kind,
+                                s.bp_id,
+                                hex16(&s.disk_key),
+                                s.rage_hash,
+                                s.tid
+                            )
+                        })
+                        .collect();
+                    safety::log_line(&format!(
+                        "PSO_CREATE_BG_POST_ANCHOR_DYN_KEYS[{reason}]: count={} keys=[{}]",
+                        v.len(),
+                        parts.join(",")
+                    ));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_input_elems(ptr: *const u8, cnt: u32) -> Vec<HotInputElem> {
     let n = cnt as usize;
     let mut elems = Vec::with_capacity(n);
     for i in 0..n {
@@ -6553,8 +7554,8 @@ fn register_gfx_blueprint(
         TOTAL_PSO_RAM_HITS.fetch_add(1, Ordering::Relaxed);
         if bp.first_rage_hash != 0 && key_u64 != 0 && bp.first_rage_hash != key_u64 {
             DISK_KEY_CROSS_RAGE_DEDUP_HITS.fetch_add(1, Ordering::Relaxed);
-            if !bp.hot_enqueued.load(Ordering::Acquire) {
-                maybe_enqueue_in_process_hot_prewarm(&bp, cache_key, key_u64, 0);
+            if pso_eager_enabled() {
+                on_blueprint_cross_rage_dedup_eager(&bp, cache_key, key_u64, 0);
             }
         }
         let handle = encode_pso_handle(bp_id);
@@ -6645,7 +7646,6 @@ fn register_gfx_blueprint(
                 ever_bound: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
                 db_counted: AtomicBool::new(false),
-                hot_enqueued: AtomicBool::new(false),
             });
             w.bps.push(Some(Arc::clone(&bp)));
             w.by_key.insert(cache_key, bp_id);
@@ -6663,19 +7663,18 @@ fn register_gfx_blueprint(
             OD_REGISTERED_GFX.fetch_add(1, Ordering::Relaxed);
             VIS_PSO_VS_COUNT.fetch_add(1, Ordering::Relaxed);
         }
-        let expected_rts0 = decode_rts0_tag(rts0_idx_tagged, g6pr_store().view.num_rts0);
-        if let Some(pre_pso) = take_preloaded_dyn_pso(disk_key, expected_rts0) {
-            let _ = attach_preloaded_pso_to_bp(&bp, pre_pso);
-        } else {
-            maybe_enqueue_in_process_hot_prewarm(&bp, cache_key, key_u64, 0);
+        if pso_eager_enabled() {
+            let expected_rts0 = decode_rts0_tag(rts0_idx_tagged, g6pr_store().view.num_rts0);
+            BP_CREATED_US[bp_id as usize].store(now_since_epoch_us(), Ordering::Release);
+            on_blueprint_registered_eager(&bp, cache_key, key_u64, 0, expected_rts0);
         }
     } else {
         OD_REGISTERED_DEDUP_HITS.fetch_add(1, Ordering::Relaxed);
         TOTAL_PSO_RAM_HITS.fetch_add(1, Ordering::Relaxed);
         if bp.first_rage_hash != 0 && key_u64 != 0 && bp.first_rage_hash != key_u64 {
             DISK_KEY_CROSS_RAGE_DEDUP_HITS.fetch_add(1, Ordering::Relaxed);
-            if !bp.hot_enqueued.load(Ordering::Acquire) {
-                maybe_enqueue_in_process_hot_prewarm(&bp, cache_key, key_u64, 0);
+            if pso_eager_enabled() {
+                on_blueprint_cross_rage_dedup_eager(&bp, cache_key, key_u64, 0);
             }
         }
     }
@@ -6727,8 +7726,8 @@ fn register_comp_blueprint(
         TOTAL_PSO_RAM_HITS.fetch_add(1, Ordering::Relaxed);
         if bp.first_rage_hash != 0 && key_u64 != 0 && bp.first_rage_hash != key_u64 {
             DISK_KEY_CROSS_RAGE_DEDUP_HITS.fetch_add(1, Ordering::Relaxed);
-            if !bp.hot_enqueued.load(Ordering::Acquire) {
-                maybe_enqueue_in_process_hot_prewarm(&bp, cache_key, key_u64, cs_bytes.len());
+            if pso_eager_enabled() {
+                on_blueprint_cross_rage_dedup_eager(&bp, cache_key, key_u64, cs_bytes.len());
             }
         }
         return Some(encode_pso_handle(bp_id));
@@ -6782,7 +7781,6 @@ fn register_comp_blueprint(
                 ever_bound: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
                 db_counted: AtomicBool::new(false),
-                hot_enqueued: AtomicBool::new(false),
             });
             w.bps.push(Some(Arc::clone(&bp)));
             w.by_key.insert(cache_key, bp_id);
@@ -6794,18 +7792,42 @@ fn register_comp_blueprint(
     if inserted_new {
         OD_REGISTERED_UNIQUE.fetch_add(1, Ordering::Relaxed);
         OD_REGISTERED_COMP.fetch_add(1, Ordering::Relaxed);
-        maybe_enqueue_in_process_hot_prewarm(&bp, cache_key, key_u64, cs_bytes.len());
+        if pso_eager_enabled() {
+            BP_CREATED_US[bp_id as usize].store(now_since_epoch_us(), Ordering::Release);
+            on_blueprint_registered_eager(&bp, cache_key, key_u64, cs_bytes.len(), None);
+        }
     } else {
         OD_REGISTERED_DEDUP_HITS.fetch_add(1, Ordering::Relaxed);
         TOTAL_PSO_RAM_HITS.fetch_add(1, Ordering::Relaxed);
         if bp.first_rage_hash != 0 && key_u64 != 0 && bp.first_rage_hash != key_u64 {
             DISK_KEY_CROSS_RAGE_DEDUP_HITS.fetch_add(1, Ordering::Relaxed);
-            if !bp.hot_enqueued.load(Ordering::Acquire) {
-                maybe_enqueue_in_process_hot_prewarm(&bp, cache_key, key_u64, cs_bytes.len());
+            if pso_eager_enabled() {
+                on_blueprint_cross_rage_dedup_eager(&bp, cache_key, key_u64, cs_bytes.len());
             }
         }
     }
     Some(encode_pso_handle(bp_id))
+}
+
+fn rehydrate_bp_gfx_stream_vec(
+    buf: &mut Vec<u8>,
+    zeroed_stream: &[u8],
+    rs_ptr_off: u16,
+    rs_raw: usize,
+    stages: &[(u16, Vec<u8>)],
+    layout_ptr_off: u16,
+    layout: Option<&HotDescRuntimeLayout>,
+) -> bool {
+    buf.resize(zeroed_stream.len(), 0);
+    rehydrate_bp_gfx_stream_into(
+        buf.as_mut_slice(),
+        zeroed_stream,
+        rs_ptr_off,
+        rs_raw,
+        stages,
+        layout_ptr_off,
+        layout,
+    )
 }
 
 fn rehydrate_bp_gfx_stream_into(
@@ -7219,9 +8241,10 @@ fn load_or_create_bp_pso(bp: &PsoBlueprint, allow_cold_compile: bool) -> (Option
     }
 }
 
+/// Direct bind-time materialization used ONLY when emergency rollback `GTA6_PSO_EAGER=0` is set.
 #[cold]
 #[inline(never)]
-fn materialize_bp_pso_inner(bp_id: u32, is_prewarm: bool) -> usize {
+fn materialize_bp_pso(bp_id: u32) -> usize {
     let bp = {
         let Some(rw) = OD_STORE.get() else {
             return 0;
@@ -7236,67 +8259,50 @@ fn materialize_bp_pso_inner(bp_id: u32, is_prewarm: bool) -> usize {
         return 0;
     }
 
-    let _fg_guard = if is_prewarm {
-        None
-    } else {
-        Some(FgPlibLoadGuard::enter())
-    };
+    let _fg_guard = FgPlibLoadGuard::enter();
     let mut victims: Vec<ID3D12PipelineState> = Vec::new();
     let result_raw = {
         let _load_guard = bp.load_lock.lock();
         let existing = LIVE_PSO_RAW[bp_id as usize].load(Ordering::Acquire);
         if existing != 0 {
-            if is_prewarm {
-                OD_PREWARM_SKIPPED_LIVE.fetch_add(1, Ordering::Relaxed);
-            }
             return existing;
         }
         if bp.failed.load(Ordering::Acquire) || safety::is_submission_frozen() {
             return 0;
         }
-        let (pso_opt, us, was_cold) = load_or_create_bp_pso(&bp, !is_prewarm);
+        let (pso_opt, us, was_cold) = load_or_create_bp_pso(&bp, true);
         let Some(pso) = pso_opt else {
-            if is_prewarm {
-                OD_PREWARM_MISS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            } else {
-                bp.failed.store(true, Ordering::Release);
-                OD_MATERIALIZE_FAIL.fetch_add(1, Ordering::Relaxed);
-            }
+            bp.failed.store(true, Ordering::Release);
+            OD_MATERIALIZE_FAIL.fetch_add(1, Ordering::Relaxed);
             return 0;
         };
-        if is_prewarm {
-            OD_PREWARM_N.fetch_add(1, Ordering::Relaxed);
-            OD_PREWARM_US.fetch_add(us, Ordering::Relaxed);
-            OD_PREWARM_BYTES.fetch_add(bp.payload_bytes(), Ordering::Relaxed);
-        } else {
-            let post_anchor = crate::present::world_anchor_reached();
-            let was_bound = bp.ever_bound.swap(true, Ordering::AcqRel);
-            record_ondemand_mat_latency(us, post_anchor, was_bound);
-            log_fg_mat_diag(&bp, us, post_anchor, was_cold);
-            record_heavy_pso_mat(&bp, us, post_anchor);
-            OD_MATERIALIZE_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let post_anchor = crate::present::world_anchor_reached();
+        let was_bound = bp.ever_bound.swap(true, Ordering::AcqRel);
+        record_ondemand_mat_latency(us, post_anchor, was_bound);
+        log_fg_mat_diag(&bp, us, post_anchor, was_cold);
+        OD_MATERIALIZE_TOTAL.fetch_add(1, Ordering::Relaxed);
+        if post_anchor {
+            OD_MATERIALIZE_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
+        }
+        if was_bound {
+            OD_MATERIALIZE_REBIND.fetch_add(1, Ordering::Relaxed);
             if post_anchor {
-                OD_MATERIALIZE_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
+                OD_MATERIALIZE_REBIND_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
             }
-            if was_bound {
-                OD_MATERIALIZE_REBIND.fetch_add(1, Ordering::Relaxed);
-                if post_anchor {
-                    OD_MATERIALIZE_REBIND_POST_ANCHOR.fetch_add(1, Ordering::Relaxed);
-                }
-            } else {
-                OD_UNIQUE_BOUND.fetch_add(1, Ordering::Relaxed);
-                OD_MATERIALIZE_FIRST.fetch_add(1, Ordering::Relaxed);
-            }
+        } else {
+            OD_UNIQUE_BOUND.fetch_add(1, Ordering::Relaxed);
+            OD_MATERIALIZE_FIRST.fetch_add(1, Ordering::Relaxed);
         }
         let raw = pso.as_raw() as usize;
-        let cur_f = crate::present::current_frame() as u32;
-        let cap = pso_lru_cap();
+        let cur_f = (crate::present::current_frame() as u32).max(1);
+        let cap = effective_pso_lru_cap();
         {
             let mut lru = pso_lru().lock();
             lru.insert_and_evict(
                 bp.bp_id,
                 pso,
                 cur_f,
+                true,
                 cap,
                 PSO_LRU_MIN_AGE_FRAMES,
                 PSO_LRU_MAX_EVICTS_PER_CALL,
@@ -7312,17 +8318,22 @@ fn materialize_bp_pso_inner(bp_id: u32, is_prewarm: bool) -> usize {
     result_raw
 }
 
-#[inline(never)]
-fn materialize_bp_pso(bp_id: u32) -> usize {
-    materialize_bp_pso_inner(bp_id, false)
-}
-
 #[inline(always)]
 unsafe fn invoke_cl_set_pso(cl_raw: *mut c_void, pso_raw: *mut c_void) {
     unsafe {
         let vtbl = *(cl_raw as *const *const ID3D12GraphicsCommandList_Vtbl);
         ((*vtbl).SetPipelineState)(cl_raw, pso_raw);
     }
+}
+
+#[inline]
+fn stamp_bp_last_frame_1based(bp_id: u32, cur_frame: u32) -> u32 {
+    let stamp = cur_frame.max(1);
+    let idx = bp_id as usize;
+    if LIVE_PSO_LAST_FRAME[idx].load(Ordering::Relaxed) != stamp {
+        LIVE_PSO_LAST_FRAME[idx].store(stamp, Ordering::Release);
+    }
+    stamp
 }
 
 /// Replaces RAGE's 3 `ID3D12GraphicsCommandList::SetPipelineState` call sites (`0x000327b6`,
@@ -7344,21 +8355,31 @@ pub extern "C" fn cl_set_pso(cl_raw: *mut c_void, pso_raw: *mut c_void) {
         return;
     };
     let idx = bp_id as usize;
-    let cur_f = crate::present::current_frame() as u32;
-    if LIVE_PSO_LAST_FRAME[idx].load(Ordering::Relaxed) != cur_f {
-        LIVE_PSO_LAST_FRAME[idx].store(cur_f, Ordering::Release);
-    }
+    // `C1`: 1-based frame stamp (`cur_f.max(1)`) keeps bound PSOs strictly distinct from the
+    // `0` ("never bound") sentinel even before the first `Present` (`PRESENT_FRAME_COUNT == 0`).
+    let _ = stamp_bp_last_frame_1based(bp_id, crate::present::current_frame() as u32);
     let live = LIVE_PSO_RAW[idx].load(Ordering::Acquire);
     let target = if live != 0 {
+        if pso_eager_enabled() && !BP_FIRST_BIND_RECORDED[idx].load(Ordering::Relaxed) {
+            record_first_bind_eager(bp_id);
+        }
         live
     } else {
         if safety::is_submission_frozen() {
             return;
         }
-        let m = materialize_bp_pso(bp_id);
+        let m = if pso_eager_enabled() {
+            wait_or_enqueue_p0_pso(bp_id)
+        } else {
+            materialize_bp_pso(bp_id)
+        };
         if m == 0 {
             return;
         }
+        // `C1`: Re-stamp 1-based frame strictly after slow-path materialization/wait and before
+        // `SetPipelineState` so any PSO bound onto a GPU command list is guaranteed `last_f >= 1`.
+        let post_stamp = (crate::present::current_frame() as u32).max(1);
+        LIVE_PSO_LAST_FRAME[idx].store(post_stamp, Ordering::Release);
         m
     };
     unsafe { invoke_cl_set_pso(cl_raw, target as *mut c_void) };
@@ -7397,7 +8418,7 @@ fn log_pso_ondemand_summary(reason: &str) {
     let prewarm_ms = OD_PREWARM_US.load(Ordering::Relaxed) as f64 / 1000.0;
     let prewarm_bytes = OD_PREWARM_BYTES.load(Ordering::Relaxed);
     safety::log_line(&format!(
-        "PSO_ONDEMAND_SUMMARY[{reason}]: enabled=1 cap={} | reg=(unique={}, calls={}, dedup={}, gfx={}, mesh={}, comp={}, eager_fallback={}) | bp_ram={bp_ram_mb:.2}MiB(sh={sh_mb:.2}M[raw={sh_raw_mb:.2}M]/{sh_cnt}, stream={st_mb:.2}M, lay={lay_mb:.2}M/{lay_cnt}) | prewarm_n={prewarm_n} prewarm_ms={prewarm_ms:.1} prewarm_bytes={prewarm_bytes}(skip_live={},miss_skip={}) dyn_preload=(loaded={},claimed={},live={}) | bound=(unique={}, set_calls_ledger={}, raw_passthru={}) | lru=(live={}, peak={}, evicts={}, deferred_hot={}) | mat=(total={mat_tot}, first={}, rebind={}, disk_hit={}, cold_miss={}, fail={}, sum={mat_sum_ms:.1}ms, post_anchor={post_tot}[rebind={},sum={post_sum_ms:.1}ms]) | lat_all_us=(n={all_n},p50={all_p50},p95={all_p95},p99={all_p99},max={},sample_max={all_max},hist={}) | lat_post_us=(n={post_n},p50={post_p50},p95={post_p95},p99={post_p99},max={},sample_max={post_max},hist={}) | lat_rebind_us=(n={reb_n},p50={reb_p50},p95={reb_p95},p99={reb_p99},max={},sample_max={reb_max},hist={})",
+        "PSO_ONDEMAND_SUMMARY[{reason}]: enabled=1 cap={} | reg=(unique={}, calls={}, dedup={}, gfx={}, mesh={}, comp={}, eager_fallback={}) | bp_ram={bp_ram_mb:.2}MiB(sh={sh_mb:.2}M[raw={sh_raw_mb:.2}M]/{sh_cnt}, stream={st_mb:.2}M, lay={lay_mb:.2}M/{lay_cnt}) | prewarm_n={prewarm_n} prewarm_ms={prewarm_ms:.1} prewarm_bytes={prewarm_bytes}(skip_live={},miss_skip={}) premat=(built={},claimed={},live={},rts0_mm={}) | bound=(unique={}, set_calls_ledger={}, raw_passthru={}) | lru=(live={}, peak={}, evicts={}, deferred_hot={}) | mat=(total={mat_tot}, first={}, rebind={}, disk_hit={}, cold_miss={}, fail={}, sum={mat_sum_ms:.1}ms, post_anchor={post_tot}[rebind={},sum={post_sum_ms:.1}ms]) | lat_all_us=(n={all_n},p50={all_p50},p95={all_p95},p99={all_p99},max={},sample_max={all_max},hist={}) | lat_post_us=(n={post_n},p50={post_p50},p95={post_p95},p99={post_p99},max={},sample_max={post_max},hist={}) | lat_rebind_us=(n={reb_n},p50={reb_p50},p95={reb_p95},p99={reb_p99},max={},sample_max={reb_max},hist={})",
         pso_lru_cap(),
         OD_REGISTERED_UNIQUE.load(Ordering::Relaxed),
         OD_REGISTERED_CALLS.load(Ordering::Relaxed),
@@ -7408,9 +8429,10 @@ fn log_pso_ondemand_summary(reason: &str) {
         OD_EAGER_FALLBACKS.load(Ordering::Relaxed),
         OD_PREWARM_SKIPPED_LIVE.load(Ordering::Relaxed),
         OD_PREWARM_MISS_SKIPPED.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_LOADED.load(Ordering::Relaxed),
-        OD_PRELOAD_DYN_CLAIMED.load(Ordering::Relaxed),
-        PRELOADED_DYN_LIVE.load(Ordering::Relaxed),
+        PREMAT_BUILT.load(Ordering::Relaxed),
+        PREMAT_CLAIMED.load(Ordering::Relaxed),
+        PREMAT_LIVE.load(Ordering::Relaxed),
+        PREMAT_RTS0_MISMATCH.load(Ordering::Relaxed),
         OD_UNIQUE_BOUND.load(Ordering::Relaxed),
         OD_SET_PSO_CALLS_LEDGER.load(Ordering::Relaxed),
         OD_SET_PSO_RAW_PASSTHRU.load(Ordering::Relaxed),
@@ -7459,6 +8481,11 @@ pub extern "C" fn pc_create_gfx_pso(
             return S_OK;
         }
         OD_EAGER_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if pso_eager_enabled() {
+            // `D5` #5 + `R2-M1` #2: fail-closed off-RT via `urgent_worker` + `UNREG_OVERFLOW_PSOS`.
+            OD_REG_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+            return compile_unregistered_gfx_via_urgent(disk_key, rts0_idx_tagged, bytes, out_pso);
+        }
     }
     let slot = pso_slot(false, disk_key, key_u64);
     if db_en && !slot.db_counted.swap(true, Ordering::Relaxed) {
@@ -7550,9 +8577,8 @@ pub extern "C" fn pc_create_gfx_pso(
         }
         record_hot_pso_key(disk_key);
         match decode_rts0_tag(rts0_idx_tagged, g6pr_store().view.num_rts0) {
-            Some(rts0_idx) => {
+            Some(_) => {
                 RTS0_PROP_GFX_OK.fetch_add(1, Ordering::Relaxed);
-                capture_gfx_hot_desc(disk_key, rts0_idx, bytes);
             }
             None => {
                 RTS0_PROP_GFX_BAD.fetch_add(1, Ordering::Relaxed);
@@ -7776,6 +8802,17 @@ pub extern "C" fn pc_create_comp_pso(
             return S_OK;
         }
         OD_EAGER_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if pso_eager_enabled() {
+            // `D5` #5 + `R2-M1` #2: fail-closed off-RT via `urgent_worker` + `UNREG_OVERFLOW_PSOS`.
+            OD_REG_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+            return compile_unregistered_comp_via_urgent(
+                disk_key,
+                rts0_idx_tagged,
+                d,
+                cs_bytes,
+                out_pso,
+            );
+        }
     }
     let slot = pso_slot(true, disk_key, key_u64);
     if let Some(cached) = slot.val.get() {
@@ -7797,9 +8834,8 @@ pub extern "C" fn pc_create_comp_pso(
         let rs_raw = d.pRootSignature.as_ref().map_or(0usize, |p| p.as_raw() as usize);
         record_hot_pso_key(disk_key);
         match decode_rts0_tag(rts0_idx_tagged, g6pr_store().view.num_rts0) {
-            Some(rts0_idx) => {
+            Some(_) => {
                 RTS0_PROP_COMP_OK.fetch_add(1, Ordering::Relaxed);
-                capture_comp_hot_desc(disk_key, rts0_idx, cs_bytes);
             }
             None => {
                 RTS0_PROP_COMP_BAD.fetch_add(1, Ordering::Relaxed);
@@ -8158,8 +9194,6 @@ mod tests {
                                 val: OnceLock::new(),
                                 load_lock: Mutex::new(()),
                                 first_rage_hash: AtomicU64::new(rage_hash),
-                                loaded_by_bg: AtomicBool::new(false),
-                                fg_claimed: AtomicBool::new(false),
                                 db_counted: AtomicBool::new(false),
                                 handoffs_to_rage: AtomicU64::new(0),
                             })
@@ -8218,7 +9252,7 @@ mod tests {
         assert_eq!(rc_before, 9, "expected 1 cache + 8 caller refs");
         assert_eq!(rs_rc_with_pso, 1, "PSO/Plib must not leak external RS refs");
 
-        // Test G6HD blueprint round-trip + real LoadComputePipeline from serialized cache.
+        // Verify real LoadComputePipeline reload from serialized PipelineLibrary cache.
         let serialized_plib = {
             let _wl = st.plib_lock.write();
             let sz = unsafe { st.lib.GetSerializedSize() };
@@ -8226,32 +9260,10 @@ mod tests {
             unsafe { st.lib.Serialize(&mut b) }.expect("Serialize");
             b
         };
-        let mut rec = HotDescRecorder::new(PathBuf::from("unused"));
-        let sid = rec.intern_shader(TEST_CS_DXIL);
-        rec.pending_descs.push(HotDescEntry {
-            is_comp: true,
-            disk_key,
-            rts0_idx: 0,
-            cs_shader_idx: sid,
-            rs_ptr_off: 0,
-            zeroed_stream: Vec::new(),
-            stage_refs: Vec::new(),
-            layout_ptr_off: u16::MAX,
-            layout_idx: u32::MAX,
-        });
-        let (_, b0) = rec.take_pending_bundle().unwrap();
-        let enc = b0.encode_compressed().expect("G6HD encode");
-        let dec = HotDescBundle::decode_compressed(&enc).expect("G6HD decode");
-        assert_eq!(dec.descs.len(), 1);
-        assert_eq!(
-            pso_stream_key::hash_pc_comp_pso(&dec.shaders[dec.descs[0].cs_shader_idx as usize].1),
-            disk_key
-        );
-
         let lib2: ID3D12PipelineLibrary1 =
             unsafe { dev1.CreatePipelineLibrary(&serialized_plib) }.expect("reload plib");
         {
-            let cs_slice = &dec.shaders[dec.descs[0].cs_shader_idx as usize].1;
+            let cs_slice = TEST_CS_DXIL;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::ManuallyDrop::new(Some(st.rs.clone())),
                 CS: D3D12_SHADER_BYTECODE {
@@ -8294,11 +9306,14 @@ mod tests {
         assert_eq!(live_rs, 0, "leaked ID3D12RootSignature: {msgs:?}");
         assert_eq!(live_plib, 0, "leaked ID3D12PipelineLibrary: {msgs:?}");
 
-        // Verify direct `rts0_idx` tag encoding/decoding (zero RS reverse lookup).
-        assert_eq!(decode_rts0_tag(encode_rts0_tag(0), 557), Some(0));
-        assert_eq!(decode_rts0_tag(encode_rts0_tag(556), 557), Some(556));
-        assert_eq!(decode_rts0_tag(encode_rts0_tag(557), 557), None);
+        // Verify direct `(rts0_idx, slot6)` tag encoding/decoding (zero RS reverse lookup).
+        assert_eq!(decode_rts0_tag(encode_rts0_tag(0, 0xFF), 557), Some(0));
+        assert_eq!(decode_rts0_slot6(encode_rts0_tag(0, 0xFF)), 0xFF);
+        assert_eq!(decode_rts0_tag(encode_rts0_tag(556, 244), 557), Some(556));
+        assert_eq!(decode_rts0_slot6(encode_rts0_tag(556, 244)), 244);
+        assert_eq!(decode_rts0_tag(encode_rts0_tag(557, 0xFF), 557), None);
         assert_eq!(decode_rts0_tag(0, 557), None);
+        assert_eq!(decode_rts0_slot6(0), 0xFF);
         assert_eq!(decode_rts0_tag(0xDEAD_BEEF, 557), None);
     }
 
@@ -8792,13 +9807,13 @@ mod tests {
         let mut victims = Vec::new();
         // Insert 3 PSOs on frame 10 -> no eviction (at cap=3)
         for i in 0..3u32 {
-            lru.insert_and_evict(base_id + i, make_pso(), 10, 3, 8, 32, &mut victims);
+            lru.insert_and_evict(base_id + i, make_pso(), 10, true, 3, 8, 32, &mut victims);
         }
         assert_eq!(lru.entries.len(), 3);
         assert!(victims.is_empty());
 
         // Insert 4th PSO on frame 15 (age of existing = 5 < 8) -> protected by recency guard!
-        lru.insert_and_evict(base_id + 3, make_pso(), 15, 3, 8, 32, &mut victims);
+        lru.insert_and_evict(base_id + 3, make_pso(), 15, true, 3, 8, 32, &mut victims);
         assert_eq!(lru.entries.len(), 4);
         assert!(victims.is_empty());
 
@@ -8806,7 +9821,7 @@ mod tests {
         LIVE_PSO_LAST_FRAME[base_id as usize].store(20, Ordering::Release);
         LIVE_PSO_LAST_FRAME[(base_id + 1) as usize].store(20, Ordering::Release);
         LIVE_PSO_LAST_FRAME[(base_id + 3) as usize].store(20, Ordering::Release);
-        lru.insert_and_evict(base_id + 4, make_pso(), 20, 3, 8, 32, &mut victims);
+        lru.insert_and_evict(base_id + 4, make_pso(), 20, true, 3, 8, 32, &mut victims);
         assert_eq!(victims.len(), 1, "only cold bp 2 should be evicted");
         assert_eq!(LIVE_PSO_RAW[(base_id + 2) as usize].load(Ordering::Acquire), 0);
         assert_ne!(LIVE_PSO_RAW[base_id as usize].load(Ordering::Acquire), 0);
@@ -8832,67 +9847,7 @@ mod tests {
     }
 
     #[test]
-    fn test_heavy_pso_tsv_threshold_and_cap() {
-        let k1 = [0x11u8; 16];
-        let k2 = [0x22u8; 16];
-        let k3 = [0x33u8; 16];
-        let k4 = [0x44u8; 16];
-        let recs = vec![
-            HeavyPsoRecord {
-                is_comp: false,
-                is_mesh: false,
-                disk_key: k1,
-                max_us: 28_500,
-                rage_hash: 0x1001,
-                post_anchor: true,
-                payload_bytes: 120_000,
-            },
-            HeavyPsoRecord {
-                is_comp: false,
-                is_mesh: true,
-                disk_key: k2,
-                max_us: 6_200,
-                rage_hash: 0x1002,
-                post_anchor: true,
-                payload_bytes: 80_000,
-            },
-            HeavyPsoRecord {
-                is_comp: true,
-                is_mesh: false,
-                disk_key: k3,
-                max_us: 4_100, // below 5,000 us threshold
-                rage_hash: 0x1003,
-                post_anchor: false,
-                payload_bytes: 16_000,
-            },
-        ];
-        let tsv = format_heavy_keys_tsv(&recs);
-        let parsed = parse_heavy_keys_tsv(&tsv);
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0].disk_key, k1);
-        assert_eq!(parsed[0].max_us, 28_500);
-        assert!(parsed[1].is_mesh);
-        assert!(parsed[2].is_comp);
-
-        let seed = [(true, k4, 9_500u32), (false, k1, 15_000u32)];
-        // Threshold 5000 us -> k1 (28500), k4 (9500), k2 (6200); k3 excluded (<5000).
-        let set_all = build_heavy_prewarm_target_set(&seed, &parsed, 5_000, 64);
-        assert_eq!(set_all.len(), 3);
-        assert!(set_all.contains(&PsoCacheKey { is_comp: false, disk_key: k1 }));
-        assert!(set_all.contains(&PsoCacheKey { is_comp: false, disk_key: k2 }));
-        assert!(set_all.contains(&PsoCacheKey { is_comp: true, disk_key: k4 }));
-        assert!(!set_all.contains(&PsoCacheKey { is_comp: true, disk_key: k3 }));
-
-        // Cap = 2 -> keeps strictly top 2 by latency: k1 (28500) and k4 (9500).
-        let set_cap2 = build_heavy_prewarm_target_set(&seed, &parsed, 5_000, 2);
-        assert_eq!(set_cap2.len(), 2);
-        assert!(set_cap2.contains(&PsoCacheKey { is_comp: false, disk_key: k1 }));
-        assert!(set_cap2.contains(&PsoCacheKey { is_comp: true, disk_key: k4 }));
-        assert!(!set_cap2.contains(&PsoCacheKey { is_comp: false, disk_key: k2 }));
-    }
-
-    #[test]
-    fn test_heavy_prewarm_concurrent_with_fg_no_double_create_and_zero_leak() {
+    fn test_bg_prewarm_concurrent_with_fg_no_double_create_and_zero_leak() {
         let _rldo_guard = WARP_RLDO_TEST_LOCK.lock();
         let (dev, dev1, dbg_dev, iq) = make_warp_debug_device();
         let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
@@ -8970,7 +9925,7 @@ mod tests {
                 let mut victims = Vec::new();
                 st.lru
                     .lock()
-                    .insert_and_evict(st.bp_id, pso, 10, 64, 8, 32, &mut victims);
+                    .insert_and_evict(st.bp_id, pso, 10, !is_prewarm, 64, 8, 32, &mut victims);
                 assert!(victims.is_empty());
                 raw
             }));
@@ -9163,29 +10118,24 @@ mod tests {
     }
 
     #[test]
-    fn heavy_keys_tsv_version_header_and_hot_prewarm_caps() {
-        let rec = HeavyPsoRecord {
-            is_comp: true,
-            is_mesh: false,
-            disk_key: [0xABu8; 16],
-            max_us: 65_472,
-            rage_hash: 0x3f0c_23e4_4651_c5f1,
-            post_anchor: true,
-            payload_bytes: 211_628,
-        };
-        let tsv = format_heavy_keys_tsv_versioned(0xdead_beef_cafe_babe, &[rec]);
-        assert_eq!(parse_heavy_keys_g6pr_hash(&tsv), Some(0xdead_beef_cafe_babe));
-        let parsed = parse_heavy_keys_tsv(&tsv);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].max_us, 65_472);
-        assert_eq!(parsed[0].payload_bytes, 211_628);
+    fn create_bg_cap_and_tier2_headroom_and_eager_default_invariants() {
+        // Step 3: GTA6_PSO_EAGER defaults ON (true), explicit 0/false/off rolls back,
+        // and --prewarm-pso mode always forces false.
+        assert!(parse_pso_eager_env(None, false));
+        assert!(parse_pso_eager_env(Some("1"), false));
+        assert!(parse_pso_eager_env(Some("true"), false));
+        assert!(!parse_pso_eager_env(Some("0"), false));
+        assert!(!parse_pso_eager_env(Some("false"), false));
+        assert!(!parse_pso_eager_env(Some("OFF"), false));
+        assert!(!parse_pso_eager_env(None, true));
+        assert!(!parse_pso_eager_env(Some("1"), true));
 
         let gib = 1024u64 * 1024 * 1024;
         assert_eq!(resolve_hot_prewarm_cap(4096, 20 * gib), 3584);
         assert_eq!(resolve_hot_prewarm_cap(4096, 6 * gib), 2560);
         assert_eq!(resolve_hot_prewarm_cap(2048, 20 * gib), 1536);
-        // Tier-2 cap reserves exact headroom for Tier-1 local+heavy keys without wasting empty
-        // slots on clean Session 1 (tier1_expected == 0 / 23).
+        // Tier-2 cap reserves exact headroom for Tier-1 local keys without wasting empty
+        // slots on clean Session 1 (tier1_expected == 0).
         assert_eq!(resolve_hot_prewarm_tier2_cap(3584, 0), 3584);
         assert_eq!(resolve_hot_prewarm_tier2_cap(3584, 23), 3561);
         assert_eq!(resolve_hot_prewarm_tier2_cap(3584, 50), 3534);
@@ -9198,167 +10148,537 @@ mod tests {
         assert!(audit.contains("driver_cache=["), "got: {audit}");
     }
 
+    /// `C1` UAF-closure unit test:
+    /// 1. Background P2 `insert_and_evict(..., stamp_last_frame=false)` racing with RT `cl_set_pso`
+    ///    at frame 0 (`PRESENT_FRAME_COUNT == 0` -> 1-based `stamp == 1`) NEVER clobbers
+    ///    `LIVE_PSO_LAST_FRAME[bp_id]` to `0`; slow-path post-materialize restamp also keeps
+    ///    `last_f == cur_f.max(1) != 0`.
+    /// 2. `is_pso_lru_cand_cold` distinguishes bound (`last_f == 1`) from unbound (`last_f == 0`)
+    ///    even at `cur_f == 0` under High pressure (`pre_anchor_pin_unbound == false`), while
+    ///    pinning unbound entries pre-anchor (`pre_anchor_pin_unbound == true`).
+    /// 3. Forced-exit `drain_od_lru_for_exit("WATCHDOG_MAX_SECONDS", ...)` (exact 1b path of
+    ///    `release_native_pipeline_caches_on_exit`) keeps active bound PSOs (`last_f != 0 && age < 8`),
+    ///    releases unbound `last_f == 0` PSOs even at `cur_f == 0`, releases aged bound PSOs (`age >= 8`),
+    ///    and `WM_DESTROY` releases ALL PSOs with 0 D3D12 RLDO leaks.
     #[test]
-    fn hot_seed_descs_g6sd0001_roundtrip_hash_check_and_rehydrate_parity() {
-        use crate::mesh_pso_stream::{GfxPsoBuildArgs, GfxPsoStream, MeshPsoBuildArgs, MeshPsoStream};
-        use crate::pso_stream_key::{CapturedInputElem, HotSeedDescBundle};
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_BLEND_DESC, D3D12_DEPTH_STENCIL_DESC1, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-            D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC, D3D12_RASTERIZER_DESC,
-            D3D12_SHADER_BYTECODE,
+    fn c1_p2_insert_preserves_concurrent_rt_stamp_frame0_and_exit_retention_zero_leak() {
+        let _rldo_guard = WARP_RLDO_TEST_LOCK.lock();
+        let (dev, dev1, dbg_dev, iq) = make_warp_debug_device();
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            ..Default::default()
         };
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+        let mut blob = None;
+        unsafe {
+            D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, None)
+                .expect("serialize RS");
+        }
+        let blob = blob.expect("RS blob");
+        let rs_bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        let rs: ID3D12RootSignature =
+            unsafe { dev.CreateRootSignature(0, rs_bytes) }.expect("CreateRootSignature");
+
+        let make_pso = |dev: &ID3D12Device, rs: &ID3D12RootSignature| -> ID3D12PipelineState {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: TEST_CS_DXIL.as_ptr().cast(),
+                    BytecodeLength: TEST_CS_DXIL.len(),
+                },
+                ..Default::default()
+            };
+            let pso = unsafe { dev.CreateComputePipelineState(&desc) }.expect("CreateComputePSO");
+            unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+            pso
         };
 
-        let ms_dxil = vec![0x44u8, 0x58, 0x42, 0x43, 0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD];
-        let ps_dxil = vec![0x44u8, 0x58, 0x42, 0x43, 0x55, 0x66, 0x77, 0x88, 0xEE, 0xFF, 0x01, 0x02, 0x03];
-        let vs_dxil = vec![0x44u8, 0x58, 0x42, 0x43, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
+        // Dedicated high bp_id slots disjoint from other tests.
+        let bp_race = (MAX_ON_DEMAND_BPS - 48) as u32;
+        let bp_unbound = (MAX_ON_DEMAND_BPS - 47) as u32;
+        let bp_aged = (MAX_ON_DEMAND_BPS - 46) as u32;
+        for id in [bp_race, bp_unbound, bp_aged] {
+            LIVE_PSO_RAW[id as usize].store(0, Ordering::Release);
+            LIVE_PSO_LAST_FRAME[id as usize].store(0, Ordering::Release);
+        }
 
-        let mstream = MeshPsoStream::new(MeshPsoBuildArgs {
-            root_sig_raw: 0x1000_0000 as *mut c_void,
-            as_bc: D3D12_SHADER_BYTECODE::default(),
-            ms_bc: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ms_dxil.as_ptr().cast(),
-                BytecodeLength: ms_dxil.len(),
-            },
-            ps_bc: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ps_dxil.as_ptr().cast(),
-                BytecodeLength: ps_dxil.len(),
-            },
-            blend: D3D12_BLEND_DESC::default(),
-            sample_mask: u32::MAX,
-            rasterizer: D3D12_RASTERIZER_DESC::default(),
-            depth_stencil: D3D12_DEPTH_STENCIL_DESC1::default(),
-            topology_type: 3,
-            rtv_formats: [
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-            ],
-            num_rtvs: 1,
-            dsv_format: DXGI_FORMAT_UNKNOWN,
-            sample_count: 1,
-            sample_quality: 0,
+        struct C1RaceCtx {
+            dev: ID3D12Device,
+            rs: ID3D12RootSignature,
+            load_lock: Mutex<()>,
+            lru: Mutex<PsoLruCache>,
+            bp_race: u32,
+        }
+        unsafe impl Send for C1RaceCtx {}
+        unsafe impl Sync for C1RaceCtx {}
+
+        let ctx = Arc::new(C1RaceCtx {
+            dev: dev.clone(),
+            rs: rs.clone(),
+            load_lock: Mutex::new(()),
+            lru: Mutex::new(PsoLruCache::new(16)),
+            bp_race,
         });
-        let mut mbuf = [0u8; 616];
-        let msz = mstream.write_compact(&mut mbuf);
-        assert_eq!(msz, 592);
-        let mk = pso_stream_key::hash_pc_pso_stream(&mbuf[..msz]);
 
-        let sem = CString::new("POSITION").unwrap();
-        let elems = [D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR(sem.as_ptr().cast()),
-            SemanticIndex: 0,
-            Format: DXGI_FORMAT_R32G32B32_FLOAT,
-            InputSlot: 0,
-            AlignedByteOffset: 0,
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-            InstanceDataStepRate: 0,
-        }];
-        let gstream = GfxPsoStream::new(GfxPsoBuildArgs {
-            root_sig_raw: 0x2000_0000 as *mut c_void,
-            vs_bc: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: vs_dxil.as_ptr().cast(),
-                BytecodeLength: vs_dxil.len(),
-            },
-            ps_bc: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ps_dxil.as_ptr().cast(),
-                BytecodeLength: ps_dxil.len(),
-            },
-            ds_bc: D3D12_SHADER_BYTECODE::default(),
-            hs_bc: D3D12_SHADER_BYTECODE::default(),
-            gs_bc: D3D12_SHADER_BYTECODE::default(),
-            blend: D3D12_BLEND_DESC::default(),
-            sample_mask: u32::MAX,
-            rasterizer: D3D12_RASTERIZER_DESC::default(),
-            depth_stencil: D3D12_DEPTH_STENCIL_DESC1::default(),
-            input_layout: D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: elems.as_ptr(),
-                NumElements: 1,
-            },
-            topology_type: 3,
-            rtv_formats: [
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_FORMAT_UNKNOWN,
-            ],
-            num_rtvs: 1,
-            dsv_format: DXGI_FORMAT_UNKNOWN,
-            sample_count: 1,
-            sample_quality: 0,
+        // Deterministic concurrency interleaving at `cur_f == 0` (before first Present):
+        // Step 1: P2 worker acquires `load_lock` first, then signals `p2_holds_lock`.
+        // Step 2: RT stamps `LIVE_PSO_LAST_FRAME[bp_race] = 0u32.max(1) == 1`, observes
+        //         `LIVE_PSO_RAW == 0`, signals `rt_stamped_and_waiting`, and blocks on `load_lock`.
+        // Step 3: P2 inserts PSO with `stamp_last_frame = false` (MUST NOT write `0`!) and unlocks.
+        // Step 4: RT wakes from `load_lock`, sees `LIVE_PSO_RAW != 0`, asserts `last_f == 1` even
+        //         BEFORE its post-materialize restamp, then performs the slow-path restamp.
+        let p2_holds_lock = Arc::new(std::sync::Barrier::new(2));
+        let rt_stamped_and_waiting = Arc::new(std::sync::Barrier::new(2));
+
+        let ctx_p2 = Arc::clone(&ctx);
+        let b1 = Arc::clone(&p2_holds_lock);
+        let b2 = Arc::clone(&rt_stamped_and_waiting);
+        let p2_handle = std::thread::spawn(move || {
+            let _lg = ctx_p2.load_lock.lock();
+            b1.wait();
+            // Wait until RT has stamped 1-based frame `1` and observed `LIVE_PSO_RAW == 0`.
+            b2.wait();
+            let pso = make_pso(&ctx_p2.dev, &ctx_p2.rs);
+            let mut victims = Vec::new();
+            ctx_p2.lru.lock().insert_and_evict(
+                ctx_p2.bp_race,
+                pso,
+                0,
+                /* stamp_last_frame = */ false,
+                16,
+                PSO_LRU_MIN_AGE_FRAMES,
+                32,
+                &mut victims,
+            );
+            assert!(victims.is_empty());
         });
-        let gk = pso_stream_key::hash_pc_pso_stream(gstream.as_bytes());
 
-        let fp = 0xfeed_face_cafe_beefu64;
-        let mut bundle = HotSeedDescBundle::new(fp);
-        let mut lmap: FxHashMap<Vec<CapturedInputElem>, u32> = FxHashMap::default();
-        assert!(bundle.push_from_stream(&mut lmap, mk, true, 529, &mbuf[..msz]));
-        assert!(bundle.push_from_stream(&mut lmap, gk, false, 0, gstream.as_bytes()));
-        assert!(bundle.push_from_stream(&mut lmap, gk, false, 0, gstream.as_bytes()));
-        assert_eq!(bundle.layouts.len(), 1, "identical input layouts must deduplicate");
-        assert_eq!(bundle.entries.len(), 3);
+        p2_holds_lock.wait();
+        let pre_stamp = stamp_bp_last_frame_1based(bp_race, 0);
+        assert_eq!(pre_stamp, 1, "frame 0 must map to 1-based stamp 1");
+        assert_eq!(LIVE_PSO_RAW[bp_race as usize].load(Ordering::Acquire), 0);
+        rt_stamped_and_waiting.wait();
 
-        let comp = bundle.encode_compressed().expect("encode G6SD0001");
-        assert_eq!(&comp[0..4], pso_stream_key::G6SD_OUTER_MAGIC);
-
-        // Wrong g6pr_hash MUST be rejected cleanly.
+        // RT enters slow path (blocking on `load_lock` until P2 finishes `insert_and_evict`).
+        let resolved_raw = {
+            let _lg = ctx.load_lock.lock();
+            LIVE_PSO_RAW[bp_race as usize].load(Ordering::Acquire)
+        };
+        assert_ne!(resolved_raw, 0, "P2 must have published LIVE_PSO_RAW");
         assert_eq!(
-            HotSeedDescBundle::decode_compressed(&comp, 0x1111_2222_3333_4444),
-            Err("g6pr_hash_mismatch")
+            LIVE_PSO_LAST_FRAME[bp_race as usize].load(Ordering::Acquire),
+            1,
+            "P2 insert_and_evict(stamp_last_frame=false) MUST NOT clobber RT's 1-based stamp to 0"
         );
-        // Matching g6pr_hash decodes identically.
-        let dec = HotSeedDescBundle::decode_compressed(&comp, fp).expect("decode G6SD0001");
-        assert_eq!(dec, bundle);
+        // Slow-path post-materialize restamp strictly before `invoke_cl_set_pso`:
+        let post_stamp = 0u32.max(1);
+        LIVE_PSO_LAST_FRAME[bp_race as usize].store(post_stamp, Ordering::Release);
+        assert_eq!(LIVE_PSO_LAST_FRAME[bp_race as usize].load(Ordering::Acquire), 1);
+        p2_handle.join().unwrap();
 
-        // Rehydrate both Mesh & Gfx entries from simulated `shader_pool` and assert exact disk_key parity.
-        let mut sh_pool: FxHashMap<[u8; 16], Vec<u8>> = FxHashMap::default();
-        for blob in [&ms_dxil, &ps_dxil, &vs_dxil] {
-            let h: [u8; 16] = blake3::hash(blob).as_bytes()[0..16].try_into().unwrap();
-            sh_pool.insert(h, blob.clone());
+        // Insert a second PSO strictly via P2 (`stamp_last_frame = false`) with NO RT access.
+        {
+            let mut victims = Vec::new();
+            ctx.lru.lock().insert_and_evict(
+                bp_unbound,
+                make_pso(&dev, &rs),
+                0,
+                false,
+                16,
+                PSO_LRU_MIN_AGE_FRAMES,
+                32,
+                &mut victims,
+            );
+            assert!(victims.is_empty());
         }
-        let rt_lays: Vec<HotDescRuntimeLayout> = dec
-            .layouts
-            .iter()
-            .map(|l| build_runtime_layout_from_captured(l))
-            .collect();
-        for ent in &dec.entries[..2] {
-            let decoded_stages: Vec<(u16, Vec<u8>)> = ent
-                .stages
-                .iter()
-                .map(|s| {
-                    let b = sh_pool.get(&s.dxil_blake3).expect("shader in pool").clone();
-                    assert_eq!(b.len(), s.dxil_len as usize);
-                    (s.ptr_off, b)
-                })
-                .collect();
-            let lay = (ent.layout_idx != u32::MAX).then(|| &rt_lays[ent.layout_idx as usize]);
-            let mut out = vec![0u8; ent.zeroed_stream.len()];
-            assert!(rehydrate_bp_gfx_stream_into(
-                &mut out,
-                &ent.zeroed_stream,
-                ent.rs_ptr_off,
-                0x0000_7777_6666_0000,
-                &decoded_stages,
-                ent.layout_ptr_off,
-                lay,
-            ));
-            assert_eq!(pso_stream_key::hash_pc_pso_stream(&out), ent.disk_key);
+        assert_eq!(
+            LIVE_PSO_LAST_FRAME[bp_unbound as usize].load(Ordering::Acquire),
+            0,
+            "never-bound P2 entry must remain at sentinel 0"
+        );
+
+        // Verify `is_pso_lru_cand_cold` 1-based frame & sentinel rules:
+        // - `bp_race` (bound at frame 0 -> last_f=1) is NEVER cold at cur_f=0 even under High pressure.
+        assert!(!is_pso_lru_cand_cold(None, bp_race, 0, 1, PSO_LRU_MIN_AGE_FRAMES, false));
+        assert!(!is_pso_lru_cand_cold(None, bp_race, 8, 1, PSO_LRU_MIN_AGE_FRAMES, false));
+        assert!(is_pso_lru_cand_cold(None, bp_race, 9, 1, PSO_LRU_MIN_AGE_FRAMES, false));
+        // - `bp_unbound` (last_f=0) is pinned pre-anchor (`true`), immediately cold post-anchor/High (`false`).
+        assert!(!is_pso_lru_cand_cold(None, bp_unbound, 0, 0, PSO_LRU_MIN_AGE_FRAMES, true));
+        assert!(is_pso_lru_cand_cold(None, bp_unbound, 0, 0, PSO_LRU_MIN_AGE_FRAMES, false));
+
+        // Verify forced-exit `release_native_pipeline_caches_on_exit` LRU drain (`WATCHDOG_MAX_SECONDS`)
+        // at `cur_f == 0`: keeps `bp_race` (`last_f == 1 != 0`), releases `bp_unbound` (`last_f == 0`).
+        {
+            let mut lru = ctx.lru.lock();
+            let (rel, d0, kept) = drain_od_lru_for_exit(&mut lru, "WATCHDOG_MAX_SECONDS", 0);
+            assert_eq!(kept, 1, "active bound PSO at frame 0 must be retained on forced exit");
+            assert_eq!(rel, 1, "never-bound P2 PSO must be released even at frame 0");
+            assert_eq!(d0, 1);
+            assert_eq!(lru.entries.len(), 1);
+            assert_eq!(lru.entries[0].bp_id, bp_race);
+            assert_ne!(LIVE_PSO_RAW[bp_race as usize].load(Ordering::Acquire), 0);
+            assert_eq!(LIVE_PSO_RAW[bp_unbound as usize].load(Ordering::Acquire), 0);
+
+            // Also verify normal multi-frame retention boundary (`last_f = 50`: kept at 57, released at 58).
+            let mut victims = Vec::new();
+            lru.insert_and_evict(
+                bp_aged,
+                make_pso(&dev, &rs),
+                50,
+                true,
+                16,
+                PSO_LRU_MIN_AGE_FRAMES,
+                32,
+                &mut victims,
+            );
+            assert!(victims.is_empty());
+            LIVE_PSO_LAST_FRAME[bp_race as usize].store(55, Ordering::Release);
+            let (rel2, _, kept2) = drain_od_lru_for_exit(&mut lru, "WATCHDOG_MAX_SECONDS", 58);
+            assert_eq!(rel2, 1, "aged bound PSO (58 - 50 == 8 >= 8) must be released");
+            assert_eq!(kept2, 1, "recent bound PSO (58 - 55 == 3 < 8) must be kept");
+            assert_eq!(LIVE_PSO_RAW[bp_aged as usize].load(Ordering::Acquire), 0);
+            assert_ne!(LIVE_PSO_RAW[bp_race as usize].load(Ordering::Acquire), 0);
+
+            // Clean `WM_DESTROY` releases ALL remaining PSOs regardless of `last_f`.
+            let (rel3, d0_3, kept3) = drain_od_lru_for_exit(&mut lru, "WM_DESTROY", 58);
+            assert_eq!(kept3, 0);
+            assert_eq!(rel3, 1);
+            assert_eq!(d0_3, 1);
+            assert!(lru.entries.is_empty());
+            assert_eq!(LIVE_PSO_RAW[bp_race as usize].load(Ordering::Acquire), 0);
         }
+
+        drop(ctx);
+        drop(rs);
+        drop(dev);
+        drop(dev1);
+        let (live_pso, live_rs, live_plib, msgs) = count_rldo_live_pipeline_objects(&dbg_dev, &iq);
+        assert_eq!(live_pso, 0, "leaked PSO: {msgs:?}");
+        assert_eq!(live_rs, 0, "leaked RS: {msgs:?}");
+        assert_eq!(live_plib, 0, "leaked Plib: {msgs:?}");
     }
 
+    /// `C2` Option A binary format compatibility test:
+    /// 1. `G6HK0002` retains strictly fixed `16 + N*16` bytes with zero per-key flag bits;
+    /// `C2` Option A sidecar layout + unified `pso_hot_seed_descs` path invariant:
     #[test]
-    fn preloaded_dyn_pso_claim_rts0_guard_and_warp_zero_leak() {
+    fn c2_g6hk0002_fixed_layout_unchanged_and_g6sd0002_path_invariants() {
+        let g6pr_fp = 0x794b_393b_46a7_36f9u64;
+        let mut dyn_keys = Vec::with_capacity(MAX_PREMAT_ENTRIES + 8);
+        for i in 0u32..(MAX_PREMAT_ENTRIES as u32 + 8) {
+            let mut k = [0u8; 16];
+            k[0..4].copy_from_slice(&i.to_le_bytes());
+            k[15] = 0xD1;
+            dyn_keys.push(k);
+        }
+        let sidecar_bytes = encode_premat_dyn_keys_bytes(g6pr_fp, &dyn_keys);
+        assert_eq!(&sidecar_bytes[0..8], HOT_KEYS_V2_MAGIC);
+        assert_eq!(
+            sidecar_bytes.len(),
+            16 + MAX_PREMAT_ENTRIES * 16,
+            "G6HK0002 sidecar must keep strictly fixed 16B/key layout capped at 64"
+        );
+        let (parsed_dyn, st_dyn) = parse_premat_dyn_keys_bytes(&sidecar_bytes, g6pr_fp);
+        assert_eq!(st_dyn, HotKeysLoadStatus::LoadedV2);
+        assert_eq!(parsed_dyn.len(), MAX_PREMAT_ENTRIES);
+        assert_eq!(parsed_dyn[0], dyn_keys[8]);
+        assert_eq!(*parsed_dyn.last().unwrap(), *dyn_keys.last().unwrap());
+
+        let p_hot = pso_hot_keys_path_for(false, 64);
+        let p_dyn = pso_premat_dyn_keys_path_for(false, 64);
+        let p_descs = pso_hot_seed_descs_path_for(false, 64);
+        assert_ne!(p_hot, p_dyn);
+        assert_ne!(p_dyn, p_descs);
+        assert!(p_dyn.file_name().unwrap().to_str().unwrap().contains("pso_premat_dyn_keys_w64_v6.bin"));
+        assert!(p_descs.file_name().unwrap().to_str().unwrap().contains("pso_hot_seed_descs_w64_v6.bin"));
+    }
+
+    /// `R3-N1` worker `CAS(Queued* -> Building)` vs `PreMatCache` race test:
+    /// When a worker flips `bp_state` to `BP_STATE_BUILDING` before acquiring `bp.load_lock`,
+    /// and `PreMatCache` wins `bp.load_lock` first (publishing `LIVE_PSO_RAW != 0` & `BP_STATE_READY`),
+    /// the worker's double-check inside `bp.load_lock` MUST return `false` WITHOUT overwriting `bp_state`.
+    #[test]
+    fn r3_n1_worker_double_check_under_load_lock_preserves_premat_ready_state() {
+        let bp_state = Arc::new(AtomicU8::new(BP_STATE_QUEUED_P2));
+        let live_raw = Arc::new(AtomicUsize::new(0));
+        let load_lock = Arc::new(Mutex::new(()));
+        let build_calls = Arc::new(AtomicU64::new(0));
+
+        let premat_holds_lock = Arc::new(std::sync::Barrier::new(2));
+        let worker_cas_done = Arc::new(std::sync::Barrier::new(2));
+
+        let st_pm = Arc::clone(&bp_state);
+        let raw_pm = Arc::clone(&live_raw);
+        let lk_pm = Arc::clone(&load_lock);
+        let b1 = Arc::clone(&premat_holds_lock);
+        let b2 = Arc::clone(&worker_cas_done);
+
+        // Simulated `register` / `PreMatCache` claim thread wins `bp.load_lock` first.
+        let premat_thr = std::thread::spawn(move || {
+            let _lg = lk_pm.lock();
+            b1.wait();
+            // Wait until the worker has already performed `CAS(QueuedP2 -> Building)` outside the lock.
+            b2.wait();
+            assert_eq!(st_pm.load(Ordering::Acquire), BP_STATE_BUILDING);
+            assert_eq!(raw_pm.load(Ordering::Acquire), 0);
+            raw_pm.store(0xDEAD_BEEFusize, Ordering::Release);
+            st_pm.store(BP_STATE_READY, Ordering::Release);
+        });
+
+        // Worker dequeues and performs `CAS(QueuedP2 -> Building)` BEFORE acquiring `load_lock`.
+        premat_holds_lock.wait();
+        assert_eq!(
+            bp_state.compare_exchange(
+                BP_STATE_QUEUED_P2,
+                BP_STATE_BUILDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Ok(BP_STATE_QUEUED_P2)
+        );
+        worker_cas_done.wait();
+
+        // Worker now acquires `bp.load_lock` and runs the `R3-N1` double-check.
+        {
+            let _lg = load_lock.lock();
+            let live = live_raw.load(Ordering::Acquire);
+            if worker_confirm_build_under_load_lock(&bp_state, live) {
+                build_calls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        premat_thr.join().unwrap();
+
+        assert_eq!(
+            build_calls.load(Ordering::Relaxed),
+            0,
+            "worker must skip building when LIVE_PSO_RAW is already populated"
+        );
+        assert_eq!(
+            bp_state.load(Ordering::Acquire),
+            BP_STATE_READY,
+            "R3-N1: worker must NOT clobber BP_STATE_READY published by PreMatCache"
+        );
+
+        // Conversely, if `live_raw == 0` under `load_lock` (e.g. after concurrent eviction returned
+        // state to Idle before worker entered lock), worker ensures `BP_STATE_BUILDING` and proceeds.
+        live_raw.store(0, Ordering::Release);
+        bp_state.store(BP_STATE_IDLE, Ordering::Release);
+        let _lg = load_lock.lock();
+        assert!(worker_confirm_build_under_load_lock(
+            &bp_state,
+            live_raw.load(Ordering::Acquire)
+        ));
+        assert_eq!(bp_state.load(Ordering::Acquire), BP_STATE_BUILDING);
+    }
+
+    /// Audit Notes 1 & 2 unit tests:
+    /// Gate 1 audit note #1: both `build_runtime_layout_from_elems_checked` and
+    /// `build_runtime_layout_from_captured_checked` safely reject embedded NUL bytes without panic.
+    #[test]
+    fn gate2_audit_notes_cstring_nul_checked_layout_rejected() {
+        let valid_elems = vec![HotInputElem {
+            semantic_name: b"POSITION".to_vec(),
+            semantic_index: 0,
+            format: 6,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        }];
+        let ok_layout = build_runtime_layout_from_elems_checked(&valid_elems);
+        assert!(ok_layout.is_some());
+        assert_eq!(ok_layout.unwrap().descs.len(), 1);
+
+        let nul_elems = vec![HotInputElem {
+            semantic_name: b"POS\0BAD".to_vec(),
+            semantic_index: 0,
+            format: 6,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        }];
+        assert!(
+            build_runtime_layout_from_elems_checked(&nul_elems).is_none(),
+            "embedded NUL in HotInputElem semantic_name must fail gracefully with None"
+        );
+
+        let valid_cap = vec![pso_stream_key::CapturedInputElem {
+            semantic_name: b"TEXCOORD".to_vec(),
+            semantic_index: 0,
+            format: 16,
+            input_slot: 0,
+            aligned_byte_offset: 12,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        }];
+        assert_eq!(
+            build_runtime_layout_from_captured_checked(&valid_cap)
+                .unwrap()
+                .descs
+                .len(),
+            1
+        );
+        let nul_cap = vec![pso_stream_key::CapturedInputElem {
+            semantic_name: b"TEX\0BAD".to_vec(),
+            semantic_index: 0,
+            format: 16,
+            input_slot: 0,
+            aligned_byte_offset: 12,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        }];
+        assert!(
+            build_runtime_layout_from_captured_checked(&nul_cap).is_none(),
+            "embedded NUL in G6SD0002 CapturedInputElem semantic_name must fail gracefully with None"
+        );
+    }
+
+    /// `D2` in-3D large-plib serialize deferral + scheduler WARP/low-memory thread gating (`R2-M1`, `R4`).
+    #[test]
+    fn gate2_d2_in3d_large_plib_defer_and_scheduler_thread_gates() {
+        let large = 700u64 * 1024 * 1024;
+        let small = 16u64 * 1024 * 1024;
+        assert!(!should_request_in3d_plib_flush(large, true, 0));
+        assert!(should_request_in3d_plib_flush(large, false, 0));
+        assert!(!should_request_in3d_plib_flush(large, false, 1));
+        assert!(should_request_in3d_plib_flush(small, true, 0));
+        assert!(!should_request_in3d_plib_flush(small, true, 1));
+
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(resolve_create_bg_threads(24, 32 * gib, 32 * gib, true), 0, "WARP must keep bg_workers=0");
+        assert_eq!(resolve_create_bg_threads(24, 2 * gib, 32 * gib, false), 0, "<4 GiB RAM must keep bg_workers=0");
+        assert_eq!(resolve_create_bg_threads(12, 32 * gib, 32 * gib, false), 2, "12T caps bg_workers to 2");
+        assert_eq!(resolve_create_bg_threads(24, 32 * gib, 32 * gib, false), 4, "24T caps bg_workers to 4");
+    }
+
+    /// `R2-B3` + `R4` + `A5` + `A6`:
+    /// 1. Exercises `insert_and_evict_with_state` when the newly inserted `bp_id` and the evicted
+    ///    cold victim hash to the **EXACT same `BP_SHARDS` bucket (1/64, `id_a & 63 == id_b & 63`)**
+    ///    proving zero self-deadlock under single-shard leaf locking.
+    /// 2. Verifies cold eviction resets `BP_STATE_READY -> BP_STATE_IDLE` + `BP_EVER_EVICTED = true`
+    ///    and subsequent pressure rebind transitions cleanly back to `BP_STATE_READY`.
+    /// 3. Verifies `WM_DESTROY` drain + `PREMAT_BY_DISK_KEY` + `UNREG_OVERFLOW_PSOS` release leaves
+    ///    `remaining_device_refs == 0` on a real WARP D3D12 Debug device (`RLDO`).
+    #[test]
+    fn gate2_same_shard_1_in_64_insert_and_evict_rebind_and_warp_rldo_zero_leak() {
+        let _rldo_guard = WARP_RLDO_TEST_LOCK.lock();
+        let (dev, dev1, dbg_dev, iq) = make_warp_debug_device();
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut blob = None;
+        unsafe {
+            D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, None)
+                .expect("serialize RS");
+        }
+        let blob = blob.expect("RS blob");
+        let rs_bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        let rs: ID3D12RootSignature =
+            unsafe { dev.CreateRootSignature(0, rs_bytes) }.expect("CreateRootSignature");
+
+        let make_pso = || -> ID3D12PipelineState {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: TEST_CS_DXIL.as_ptr().cast(),
+                    BytecodeLength: TEST_CS_DXIL.len(),
+                },
+                ..Default::default()
+            };
+            let pso = unsafe { dev.CreateComputePipelineState(&desc) }.expect("CreateComputePSO");
+            unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+            pso
+        };
+
+        // Pick two high bp_ids that collide on the EXACT same shard (`a & 63 == b & 63`).
+        let id_a = (MAX_ON_DEMAND_BPS - 128) as u32;
+        let id_b = id_a + 64;
+        assert_eq!(id_a & 63, id_b & 63);
+        for id in [id_a, id_b] {
+            LIVE_PSO_RAW[id as usize].store(0, Ordering::Release);
+            LIVE_PSO_LAST_FRAME[id as usize].store(0, Ordering::Release);
+            BP_STATE[id as usize].store(BP_STATE_IDLE, Ordering::Release);
+            BP_EVER_EVICTED[id as usize].store(false, Ordering::Release);
+        }
+
+        let mut lru = PsoLruCache::new(1);
+        let mut victims = Vec::new();
+
+        // 1. Insert id_a on frame 10 (`stamp_last_frame = true`).
+        lru.insert_and_evict_with_state(id_a, make_pso(), 10, true, 1, 8, 32, &mut victims);
+        assert_eq!(BP_STATE[id_a as usize].load(Ordering::Acquire), BP_STATE_READY);
+        assert_ne!(LIVE_PSO_RAW[id_a as usize].load(Ordering::Acquire), 0);
+        assert_eq!(LIVE_PSO_LAST_FRAME[id_a as usize].load(Ordering::Acquire), 10);
+        assert!(victims.is_empty());
+
+        // 2. Insert id_b (SAME SHARD!) on frame 20 (`20 - 10 >= 8` -> evicts id_a in same shard!).
+        // If insert_and_evict_with_state held shard(id_b) across sweep_over_cap_with_state, this
+        // would instantaneously self-deadlock on `bp_shard(id_a)`.
+        lru.insert_and_evict_with_state(id_b, make_pso(), 20, true, 1, 8, 32, &mut victims);
+        assert_eq!(victims.len(), 1, "id_a must be evicted without same-shard self-deadlock");
+        assert_eq!(LIVE_PSO_RAW[id_a as usize].load(Ordering::Acquire), 0);
+        assert_eq!(BP_STATE[id_a as usize].load(Ordering::Acquire), BP_STATE_IDLE);
+        assert!(BP_EVER_EVICTED[id_a as usize].load(Ordering::Acquire));
+        assert_ne!(LIVE_PSO_RAW[id_b as usize].load(Ordering::Acquire), 0);
+        assert_eq!(BP_STATE[id_b as usize].load(Ordering::Acquire), BP_STATE_READY);
+
+        // 3. Rebind id_a under pressure (cap=2) -> cleanly re-enters BP_STATE_READY.
+        lru.insert_and_evict_with_state(id_a, make_pso(), 21, true, 2, 8, 32, &mut victims);
+        assert_eq!(BP_STATE[id_a as usize].load(Ordering::Acquire), BP_STATE_READY);
+        assert_ne!(LIVE_PSO_RAW[id_a as usize].load(Ordering::Acquire), 0);
+
+        // 4. Stage an unclaimed PreMatCache PSO and an overflow UNREG_OVERFLOW_PSOS entry, then
+        //    exercise `WM_DESTROY` exit drains to prove 0 COM leaks (`remaining_device_refs == 0`).
+        let dk = [0xABu8; 16];
+        {
+            let mut map = premat_cache_map().lock();
+            map.insert(
+                dk,
+                PreMatEntryLive {
+                    rts0_idx: 0,
+                    pso: make_pso(),
+                },
+            );
+            PREMAT_LIVE.store(map.len() as u64, Ordering::Release);
+        }
+        let raw_unreg = store_unreg_overflow_pso(make_pso());
+        // Simulate RAGE releasing its own returned COM reference before shutdown.
+        let _ = unsafe { release_com_raw_and_rc(raw_unreg) };
+
+        let (od_rel, od_to0, od_kept) = drain_od_lru_for_exit(&mut lru, "WM_DESTROY", 21);
+        assert_eq!(od_rel, 2);
+        assert_eq!(od_to0, 2);
+        assert_eq!(od_kept, 0);
+        assert_eq!(BP_STATE[id_a as usize].load(Ordering::Acquire), BP_STATE_IDLE);
+        assert_eq!(BP_STATE[id_b as usize].load(Ordering::Acquire), BP_STATE_IDLE);
+
+        let (pm_rel, pm_to0) = release_premat_cache_on_exit();
+        assert_eq!(pm_rel, 1);
+        assert_eq!(pm_to0, 1);
+        let (un_rel, un_to0) = release_unreg_overflow_psos_on_exit();
+        assert_eq!(un_rel, 1);
+        assert_eq!(un_to0, 1);
+
+        victims.clear();
+        drop(rs);
+        drop(dev);
+        drop(dev1);
+        let (live_pso, live_rs, live_plib, msgs) = count_rldo_live_pipeline_objects(&dbg_dev, &iq);
+        assert_eq!(live_pso, 0, "leaked PSO: {msgs:?}");
+        assert_eq!(live_rs, 0, "leaked RS: {msgs:?}");
+        assert_eq!(live_plib, 0, "leaked Plib: {msgs:?}");
+    }
+
+    /// `G2-B3` + Non-blocking #2: unified `G6PM` v1 `PreMatCache` exact `(disk_key, rts0_idx)`
+    /// parity guard, duplicate-claim rejection, mismatch drop without leak, and exit drain zero-leak
+    /// on a real WARP D3D12 Debug device (`RLDO`).
+    #[test]
+    fn g2_b3_unified_premat_claim_rts0_guard_and_warp_zero_leak() {
         let _rldo_guard = WARP_RLDO_TEST_LOCK.lock();
         let (dev, dev1, dbg_dev, iq) = make_warp_debug_device();
         let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
@@ -9394,40 +10714,476 @@ mod tests {
         let k_claim = [0xA1u8; 16];
         let k_mismatch = [0xA2u8; 16];
         let k_unclaimed = [0xA3u8; 16];
+        let mm_before = PREMAT_RTS0_MISMATCH.load(Ordering::Relaxed);
         {
-            let mut map = preloaded_dyn_psos().lock();
-            map.insert(k_claim, PreloadedDynPso { rts0_idx: 445, pso: make_pso() });
-            map.insert(k_mismatch, PreloadedDynPso { rts0_idx: 529, pso: make_pso() });
-            map.insert(k_unclaimed, PreloadedDynPso { rts0_idx: 258, pso: make_pso() });
-            PRELOADED_DYN_LIVE.store(map.len() as u64, Ordering::Release);
+            let mut map = premat_cache_map().lock();
+            map.clear();
+            map.insert(k_claim, PreMatEntryLive { rts0_idx: 445, pso: make_pso() });
+            map.insert(k_mismatch, PreMatEntryLive { rts0_idx: 529, pso: make_pso() });
+            map.insert(k_unclaimed, PreMatEntryLive { rts0_idx: 258, pso: make_pso() });
+            PREMAT_LIVE.store(map.len() as u64, Ordering::Release);
         }
 
         // Exact (disk_key, rts0_idx) match claims the PSO; second claim returns None.
-        let claimed = take_preloaded_dyn_pso(k_claim, Some(445));
-        assert!(claimed.is_some(), "matching rts0_idx must claim preloaded PSO");
-        assert!(take_preloaded_dyn_pso(k_claim, Some(445)).is_none());
+        let claimed = take_premat_pso(k_claim, Some(445));
+        assert!(claimed.is_some(), "matching rts0_idx must claim unified PreMat PSO");
+        assert!(take_premat_pso(k_claim, Some(445)).is_none());
+        assert_eq!(PREMAT_LIVE.load(Ordering::Acquire), 2);
         drop(claimed);
 
-        // Mismatched rts0_idx MUST reject and drop cleanly without returning wrong PSO.
-        assert!(take_preloaded_dyn_pso(k_mismatch, Some(999)).is_none());
+        // Mismatched rts0_idx (or None) MUST reject, bump PREMAT_RTS0_MISMATCH, and drop cleanly.
+        assert!(take_premat_pso(k_mismatch, Some(999)).is_none());
+        assert_eq!(PREMAT_RTS0_MISMATCH.load(Ordering::Relaxed), mm_before + 1);
+        assert_eq!(PREMAT_LIVE.load(Ordering::Acquire), 1);
 
-        // Simulate exit drain of remaining unclaimed preloaded PSOs before dropping RS/device.
-        {
-            let mut map = preloaded_dyn_psos().lock();
-            let drained = std::mem::take(&mut *map);
-            PRELOADED_DYN_LIVE.store(0, Ordering::Release);
-            assert_eq!(drained.len(), 1);
-            for (_, ent) in drained {
-                let left = unsafe { release_com_raw_and_rc(ent.pso.into_raw()) };
-                assert_eq!(left, 0, "unclaimed preloaded PSO must reach refcount 0");
-            }
-        }
+        // Exit drain releases remaining unclaimed PreMat PSO to refcount 0.
+        let (rel, to0) = release_premat_cache_on_exit();
+        assert_eq!(rel, 1);
+        assert_eq!(to0, 1);
+        assert_eq!(PREMAT_LIVE.load(Ordering::Acquire), 0);
+
         drop(rs);
+        drop(dev);
         drop(dev1);
         let (live_pso, live_rs, live_plib, msgs) = count_rldo_live_pipeline_objects(&dbg_dev, &iq);
         assert_eq!(live_pso, 0, "leaked PSO: {msgs:?}");
         assert_eq!(live_rs, 0, "leaked RS: {msgs:?}");
         assert_eq!(live_plib, 0, "leaked Plib: {msgs:?}");
+    }
+
+    /// `R2-B3` + `D1` concurrency state-machine verification:
+    /// 1. P2 `miss_skip` transitions `Building -> Idle` under `bp_shard(id)` + `notify_all()`
+    ///    (NEVER `Failed`), waking a blocked RT waiter to escalate P0 -> `Ready` with zero lost wakeup.
+    /// 2. `BP_STATE_FAILED` returns immediately without spinning or re-queuing.
+    /// 3. Multi-threaded shard publish/evict/wait stress across 8 threads completes cleanly with 0 hangs.
+    #[test]
+    fn gate2_r2_b3_p2_miss_skip_to_idle_p0_recovery_failed_fast_return_and_shard_stress() {
+        let id_miss = (MAX_ON_DEMAND_BPS - 256) as u32;
+        let id_fail = id_miss + 1;
+        for id in [id_miss, id_fail] {
+            LIVE_PSO_RAW[id as usize].store(0, Ordering::Release);
+            BP_STATE[id as usize].store(BP_STATE_IDLE, Ordering::Release);
+        }
+
+        // 1. P2 miss_skip -> Idle -> RT wakes with zero lost wakeup -> P0 publishes Ready.
+        BP_STATE[id_miss as usize].store(BP_STATE_BUILDING, Ordering::Release);
+        let entered_wait = Arc::new(std::sync::Barrier::new(2));
+        let b_worker = Arc::clone(&entered_wait);
+        let p2_worker = std::thread::spawn(move || {
+            b_worker.wait();
+            std::thread::sleep(Duration::from_millis(10));
+            // Simulate P2 `MissSkipped` (`R2-B3`): transition `Building -> Idle` under shard lock.
+            let sh = bp_shard(id_miss);
+            let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                BP_STATE[id_miss as usize].compare_exchange(
+                    BP_STATE_BUILDING,
+                    BP_STATE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                ),
+                Ok(BP_STATE_BUILDING)
+            );
+            *seq = seq.wrapping_add(1);
+            sh.cvar.notify_all();
+        });
+
+        let sh = bp_shard(id_miss);
+        let mut g = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+        entered_wait.wait();
+        let saw_idle = loop {
+            let st = BP_STATE[id_miss as usize].load(Ordering::Acquire);
+            if st == BP_STATE_IDLE {
+                break true;
+            }
+            assert_ne!(st, BP_STATE_FAILED, "P2 miss_skip must NEVER enter BP_STATE_FAILED");
+            let (g2, _) = sh
+                .cvar
+                .wait_timeout(g, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            g = g2;
+        };
+        drop(g);
+        p2_worker.join().unwrap();
+        assert!(saw_idle);
+
+        // Now RT escalates `Idle -> QueuedP0 -> Building -> Ready`.
+        assert_eq!(
+            BP_STATE[id_miss as usize].compare_exchange(
+                BP_STATE_IDLE,
+                BP_STATE_QUEUED_P0,
+                Ordering::AcqRel,
+                Ordering::Acquire
+            ),
+            Ok(BP_STATE_IDLE)
+        );
+        assert_eq!(
+            BP_STATE[id_miss as usize].compare_exchange(
+                BP_STATE_QUEUED_P0,
+                BP_STATE_BUILDING,
+                Ordering::AcqRel,
+                Ordering::Acquire
+            ),
+            Ok(BP_STATE_QUEUED_P0)
+        );
+        {
+            let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            LIVE_PSO_RAW[id_miss as usize].store(0xCAFE_0001usize, Ordering::Release);
+            BP_STATE[id_miss as usize].store(BP_STATE_READY, Ordering::Release);
+            *seq = seq.wrapping_add(1);
+            sh.cvar.notify_all();
+        }
+        assert_eq!(BP_STATE[id_miss as usize].load(Ordering::Acquire), BP_STATE_READY);
+        assert_eq!(LIVE_PSO_RAW[id_miss as usize].load(Ordering::Acquire), 0xCAFE_0001usize);
+
+        // 2. `BP_STATE_FAILED` fast-returns 0 immediately without blocking or re-queuing.
+        BP_STATE[id_fail as usize].store(BP_STATE_FAILED, Ordering::Release);
+        let t_fail = Instant::now();
+        assert_eq!(wait_or_enqueue_p0_pso(id_fail), 0);
+        assert!(
+            t_fail.elapsed() < Duration::from_millis(20),
+            "BP_STATE_FAILED must fast-return immediately"
+        );
+        assert_eq!(BP_STATE[id_fail as usize].load(Ordering::Acquire), BP_STATE_FAILED);
+
+        // 3. Multi-threaded shard publish/wait stress (8 pairs sharing 4 shards).
+        let base = (MAX_ON_DEMAND_BPS - 240) as u32;
+        let mut handles = Vec::new();
+        for i in 0u32..8 {
+            let id = base + i * 64 % 200;
+            LIVE_PSO_RAW[id as usize].store(0, Ordering::Release);
+            BP_STATE[id as usize].store(BP_STATE_BUILDING, Ordering::Release);
+            let h_wait = std::thread::spawn(move || {
+                let sh = bp_shard(id);
+                let mut guard = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let raw = LIVE_PSO_RAW[id as usize].load(Ordering::Acquire);
+                    if raw != 0 {
+                        return raw;
+                    }
+                    assert!(Instant::now() < deadline, "lost wakeup on bp_id={id}");
+                    let (g2, _) = sh
+                        .cvar
+                        .wait_timeout(guard, Duration::from_millis(25))
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g2;
+                }
+            });
+            let h_pub = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2 + (i % 4) as u64));
+                let sh = bp_shard(id);
+                let mut seq = sh.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                LIVE_PSO_RAW[id as usize].store(0xBEEF_0000usize + i as usize, Ordering::Release);
+                BP_STATE[id as usize].store(BP_STATE_READY, Ordering::Release);
+                *seq = seq.wrapping_add(1);
+                sh.cvar.notify_all();
+            });
+            handles.push((i, id, h_wait, h_pub));
+        }
+        for (i, id, hw, hp) in handles {
+            hp.join().unwrap();
+            let got = hw.join().unwrap();
+            assert_eq!(got, 0xBEEF_0000usize + i as usize);
+            LIVE_PSO_RAW[id as usize].store(0, Ordering::Release);
+            BP_STATE[id as usize].store(BP_STATE_IDLE, Ordering::Release);
+        }
+
+        // Cleanup test slots.
+        for id in [id_miss, id_fail] {
+            LIVE_PSO_RAW[id as usize].store(0, Ordering::Release);
+            BP_STATE[id as usize].store(BP_STATE_IDLE, Ordering::Release);
+        }
+    }
+
+    /// `G2-B1` scheduler accounting & cold-cache retire unit test:
+    /// 1. Promoting `QueuedP2 -> QueuedP0` MUST NOT double-increment `CREATE_BG_QUEUED`, while
+    ///    promoting `Idle -> QueuedP0` increments it exactly once.
+    /// 2. `is_create_bg_drained` reflects true emptiness of `bg_mtx.{p1,p2_t1,p2_t2}`,
+    ///    `urgent_mtx.{p0,unreg,p1_fallback}`, and `BG_PSO_BUILDING_ACTIVE == 0` (no nested locks).
+    /// 3. On cold-cache retire (`retire_bg_queues`), `bg_mtx.retired` flips `true`, early P2 items
+    ///    revert to `BP_STATE_IDLE` with `CREATE_BG_QUEUED` rolled back, and subsequent
+    ///    `try_push_p2_bg` calls return `false` with zero queue or counter drift.
+    #[test]
+    fn g2_b1_p2_to_p0_promotion_accounting_drained_and_cold_cache_retired_no_drift() {
+        // Serialize with WARP_RLDO_TEST_LOCK only to avoid interference on global counters if any.
+        let _guard = WARP_RLDO_TEST_LOCK.lock();
+        let sched = CreateBgScheduler {
+            urgent_mtx: std::sync::Mutex::new(UrgentQueues {
+                p0: std::collections::VecDeque::new(),
+                unreg: std::collections::VecDeque::new(),
+                p1_fallback: std::collections::VecDeque::new(),
+            }),
+            urgent_cv: std::sync::Condvar::new(),
+            bg_mtx: std::sync::Mutex::new(BgQueues {
+                p1: std::collections::VecDeque::new(),
+                p2_t1: std::collections::VecDeque::new(),
+                p2_t2: std::collections::VecDeque::new(),
+                enqueued_cap: 1024,
+                tier2_cap: 1024,
+                retired: false,
+            }),
+            bg_cv: std::sync::Condvar::new(),
+            p0_yield_mtx: std::sync::Mutex::new(()),
+            p0_yield_cv: std::sync::Condvar::new(),
+        };
+
+        let id_p2_prom = (MAX_ON_DEMAND_BPS - 320) as u32;
+        let id_idle_p0 = id_p2_prom + 1;
+        let id_cold_p2 = id_p2_prom + 2;
+        let id_post_retire = id_p2_prom + 3;
+        for id in [id_p2_prom, id_idle_p0, id_cold_p2, id_post_retire] {
+            LIVE_PSO_RAW[id as usize].store(0, Ordering::Release);
+            BP_STATE[id as usize].store(BP_STATE_IDLE, Ordering::Release);
+        }
+
+        let q_before = CREATE_BG_QUEUED.load(Ordering::Relaxed);
+        let d_before = CREATE_BG_DONE.load(Ordering::Relaxed);
+        assert!(is_create_bg_drained(&sched));
+
+        // 1. Push id_p2_prom into P2 -> queued +1, drained=false.
+        assert!(try_push_p2_bg(&sched, id_p2_prom, HotPrewarmTier::Tier2SeedOrLargeCs));
+        assert_eq!(BP_STATE[id_p2_prom as usize].load(Ordering::Acquire), BP_STATE_QUEUED_P2);
+        assert_eq!(CREATE_BG_QUEUED.load(Ordering::Relaxed), q_before + 1);
+        assert!(!is_create_bg_drained(&sched));
+
+        // Promote QueuedP2 -> QueuedP0: MUST NOT double-count CREATE_BG_QUEUED!
+        assert!(promote_and_enqueue_p0(&sched, id_p2_prom));
+        assert_eq!(BP_STATE[id_p2_prom as usize].load(Ordering::Acquire), BP_STATE_QUEUED_P0);
+        assert_eq!(
+            CREATE_BG_QUEUED.load(Ordering::Relaxed),
+            q_before + 1,
+            "QueuedP2 -> QueuedP0 promotion must NOT re-increment CREATE_BG_QUEUED"
+        );
+
+        // Promote Idle -> QueuedP0: MUST increment CREATE_BG_QUEUED by +1.
+        assert!(promote_and_enqueue_p0(&sched, id_idle_p0));
+        assert_eq!(BP_STATE[id_idle_p0 as usize].load(Ordering::Acquire), BP_STATE_QUEUED_P0);
+        assert_eq!(CREATE_BG_QUEUED.load(Ordering::Relaxed), q_before + 2);
+
+        // Simulate urgent_worker draining both P0 items and bg_worker discarding stale P2 entry.
+        {
+            let mut ug = sched.urgent_mtx.lock().unwrap();
+            assert_eq!(ug.p0.pop_front(), Some(id_p2_prom));
+            assert_eq!(ug.p0.pop_front(), Some(id_idle_p0));
+            assert!(ug.p0.is_empty());
+        }
+        assert!(!is_create_bg_drained(&sched), "stale P2 still in bg_mtx -> not drained yet");
+        {
+            let mut bg = sched.bg_mtx.lock().unwrap();
+            assert_eq!(bg.p2_t2.pop_front(), Some(id_p2_prom));
+        }
+        // In-flight BG_PSO_BUILDING_ACTIVE > 0 must keep drained == false.
+        {
+            let _act = ActiveCounterGuard::enter(&BG_PSO_BUILDING_ACTIVE);
+            assert!(!is_create_bg_drained(&sched));
+        }
+        CREATE_BG_DONE.fetch_add(2, Ordering::Relaxed);
+        assert!(is_create_bg_drained(&sched), "all queues empty & inflight=0 -> drained=true");
+        assert_eq!(
+            CREATE_BG_DONE.load(Ordering::Relaxed) - d_before,
+            CREATE_BG_QUEUED.load(Ordering::Relaxed) - q_before,
+            "done delta must equal queued delta with zero promotion inflation"
+        );
+
+        // 2. Cold-cache retire (`!has_cache`): early P2 cancelled back to Idle + queued rolled back;
+        //    subsequent P2 pushes rejected when retired == true (zero drift).
+        let q_pre_cold = CREATE_BG_QUEUED.load(Ordering::Relaxed);
+        assert!(try_push_p2_bg(&sched, id_cold_p2, HotPrewarmTier::Tier1LocalOrHeavy));
+        assert_eq!(CREATE_BG_QUEUED.load(Ordering::Relaxed), q_pre_cold + 1);
+        assert!(!is_create_bg_drained(&sched));
+
+        let (handed_p1, cancelled_p2) = retire_bg_queues(&sched);
+        assert_eq!(handed_p1, 0);
+        assert_eq!(cancelled_p2, 1);
+        assert!(sched.bg_mtx.lock().unwrap().retired);
+        assert_eq!(BP_STATE[id_cold_p2 as usize].load(Ordering::Acquire), BP_STATE_IDLE);
+        assert_eq!(
+            CREATE_BG_QUEUED.load(Ordering::Relaxed),
+            q_pre_cold,
+            "cold-cache retire must roll back cancelled P2 from CREATE_BG_QUEUED"
+        );
+        assert!(is_create_bg_drained(&sched));
+
+        assert!(
+            !try_push_p2_bg(&sched, id_post_retire, HotPrewarmTier::Tier2SeedOrLargeCs),
+            "retired bg_mtx must reject further P2 pushes (zero cold-cache drift)"
+        );
+        assert_eq!(BP_STATE[id_post_retire as usize].load(Ordering::Acquire), BP_STATE_IDLE);
+        assert_eq!(CREATE_BG_QUEUED.load(Ordering::Relaxed), q_pre_cold);
+        assert!(is_create_bg_drained(&sched));
+
+        // Cleanup test slots.
+        for id in [id_p2_prom, id_idle_p0, id_cold_p2, id_post_retire] {
+            BP_STATE[id as usize].store(BP_STATE_IDLE, Ordering::Release);
+        }
+    }
+
+    /// `G2-B2` pressure non-drop & `bg_worker[0]` retire P1 handoff TOCTOU unit test:
+    /// 1. `bg_worker_should_pause_under_pressure` gates BEFORE `pop_front()` so neither P1 nor P2
+    ///    items are silently popped and lost under low RAM / High pressure.
+    /// 2. Concurrent `enqueue_p1_bg_or_fallback` across 4 producer threads racing against
+    ///    `retire_bg_queues` (simulating `bg_worker[0]` exiting after 3s idle or pressure) hands
+    ///    off 100% of P1 items to `urgent_mtx.p1_fallback` with zero stranded items in `bg_mtx.p1`,
+    ///    zero duplicates, and zero deadlock (strictly non-nested locks).
+    #[test]
+    fn g2_b2_pressure_never_drops_popped_task_and_retire_handoffs_p1_without_toctou() {
+        let _guard = WARP_RLDO_TEST_LOCK.lock();
+        let gib = 1024u64 * 1024 * 1024;
+
+        // 1. Pressure predicate fires only on 16-item cadence and triggers BEFORE pop_front().
+        assert!(bg_worker_should_pause_under_pressure(
+            0,
+            1 * gib,
+            16 * gib,
+            crate::mem_pressure::PressureLevel::Normal
+        ));
+        assert!(bg_worker_should_pause_under_pressure(
+            16,
+            16 * gib,
+            16 * gib,
+            crate::mem_pressure::PressureLevel::High
+        ));
+        assert!(!bg_worker_should_pause_under_pressure(
+            0,
+            16 * gib,
+            16 * gib,
+            crate::mem_pressure::PressureLevel::Normal
+        ));
+        assert!(!bg_worker_should_pause_under_pressure(
+            1,
+            1 * gib,
+            1 * gib,
+            crate::mem_pressure::PressureLevel::High
+        ));
+
+        let sched_p = CreateBgScheduler {
+            urgent_mtx: std::sync::Mutex::new(UrgentQueues {
+                p0: std::collections::VecDeque::new(),
+                unreg: std::collections::VecDeque::new(),
+                p1_fallback: std::collections::VecDeque::new(),
+            }),
+            urgent_cv: std::sync::Condvar::new(),
+            bg_mtx: std::sync::Mutex::new(BgQueues {
+                p1: std::collections::VecDeque::new(),
+                p2_t1: std::collections::VecDeque::new(),
+                p2_t2: std::collections::VecDeque::new(),
+                enqueued_cap: 1024,
+                tier2_cap: 1024,
+                retired: false,
+            }),
+            bg_cv: std::sync::Condvar::new(),
+            p0_yield_mtx: std::sync::Mutex::new(()),
+            p0_yield_cv: std::sync::Condvar::new(),
+        };
+        let id_p1 = (MAX_ON_DEMAND_BPS - 400) as u32;
+        let id_p2 = id_p1 + 1;
+        for id in [id_p1, id_p2] {
+            BP_STATE[id as usize].store(BP_STATE_IDLE, Ordering::Release);
+        }
+        assert!(enqueue_p1_bg_or_fallback(&sched_p, id_p1));
+        assert!(try_push_p2_bg(&sched_p, id_p2, HotPrewarmTier::Tier1LocalOrHeavy));
+        // Under High pressure at processed=0, pre-pop guard breaks/pauses WITHOUT popping!
+        assert!(bg_worker_should_pause_under_pressure(
+            0,
+            16 * gib,
+            16 * gib,
+            crate::mem_pressure::PressureLevel::High
+        ));
+        {
+            let g = sched_p.bg_mtx.lock().unwrap();
+            assert_eq!(g.p1.len(), 1, "P1 must remain queued on pressure pause");
+            assert_eq!(g.p2_t1.len(), 1, "P2 must remain queued on pressure pause");
+        }
+        // When worker 0 breaks out under post-anchor pressure, retire_bg_queues hands off P1 to
+        // urgent_mtx.p1_fallback and cancels P2 cleanly back to BP_STATE_IDLE (zero stranded work).
+        let (handed_p1, cancelled_p2) = retire_bg_queues(&sched_p);
+        assert_eq!(handed_p1, 1);
+        assert_eq!(cancelled_p2, 1);
+        assert!(sched_p.bg_mtx.lock().unwrap().p1.is_empty());
+        assert_eq!(sched_p.urgent_mtx.lock().unwrap().p1_fallback.pop_front(), Some(id_p1));
+        assert_eq!(BP_STATE[id_p1 as usize].load(Ordering::Acquire), BP_STATE_QUEUED_P1);
+        assert_eq!(BP_STATE[id_p2 as usize].load(Ordering::Acquire), BP_STATE_IDLE);
+        for id in [id_p1, id_p2] {
+            BP_STATE[id as usize].store(BP_STATE_IDLE, Ordering::Release);
+        }
+
+        // 2. Concurrent TOCTOU stress: 4 producer threads push 64 P1 items while worker 0 calls
+        //    `retire_bg_queues` mid-flight across 16 repeated rounds -> ZERO stranded P1 items.
+        let base_id = (MAX_ON_DEMAND_BPS - 512) as u32;
+        for _round in 0..16 {
+            let sched = Arc::new(CreateBgScheduler {
+                urgent_mtx: std::sync::Mutex::new(UrgentQueues {
+                    p0: std::collections::VecDeque::new(),
+                    unreg: std::collections::VecDeque::new(),
+                    p1_fallback: std::collections::VecDeque::new(),
+                }),
+                urgent_cv: std::sync::Condvar::new(),
+                bg_mtx: std::sync::Mutex::new(BgQueues {
+                    p1: std::collections::VecDeque::new(),
+                    p2_t1: std::collections::VecDeque::new(),
+                    p2_t2: std::collections::VecDeque::new(),
+                    enqueued_cap: 1024,
+                    tier2_cap: 1024,
+                    retired: false,
+                }),
+                bg_cv: std::sync::Condvar::new(),
+                p0_yield_mtx: std::sync::Mutex::new(()),
+                p0_yield_cv: std::sync::Condvar::new(),
+            });
+            for off in 0u32..64 {
+                BP_STATE[(base_id + off) as usize].store(BP_STATE_IDLE, Ordering::Release);
+            }
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let mut handles = Vec::with_capacity(5);
+            for t in 0u32..4 {
+                let sc = Arc::clone(&sched);
+                let br = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    br.wait();
+                    for k in 0u32..16 {
+                        let id = base_id + t * 16 + k;
+                        assert!(enqueue_p1_bg_or_fallback(&sc, id));
+                        if k == 7 {
+                            std::thread::yield_now();
+                        }
+                    }
+                }));
+            }
+            {
+                let sc = Arc::clone(&sched);
+                let br = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    br.wait();
+                    std::thread::yield_now();
+                    let _ = retire_bg_queues(&sc);
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            // bg_mtx MUST be retired and have ZERO stranded P1 items.
+            {
+                let bg = sched.bg_mtx.lock().unwrap();
+                assert!(bg.retired);
+                assert!(bg.p1.is_empty(), "zero P1 items may remain stranded in bg_mtx.p1");
+            }
+            // urgent_mtx.p1_fallback MUST hold ALL 64 unique P1 items.
+            let mut got: Vec<u32> = sched
+                .urgent_mtx
+                .lock()
+                .unwrap()
+                .p1_fallback
+                .drain(..)
+                .collect();
+            got.sort_unstable();
+            let expected: Vec<u32> = (0u32..64).map(|off| base_id + off).collect();
+            assert_eq!(got, expected, "every P1 item must arrive exactly once in p1_fallback");
+            assert!(is_create_bg_drained(&sched));
+            for off in 0u32..64 {
+                BP_STATE[(base_id + off) as usize].store(BP_STATE_IDLE, Ordering::Release);
+            }
+        }
     }
 
     #[test]
@@ -9750,8 +11506,10 @@ mod tests {
                 (st.ptr_off, b)
             })
             .collect();
-        let mut rehyd = vec![0u8; ent.zeroed_stream.len()];
-        assert!(rehydrate_bp_gfx_stream_into(
+        // Exercise exact PreMatDynRunner buffer reuse path: starts empty with capacity=640,
+        // then also shrinks cleanly from an oversized buffer.
+        let mut rehyd = Vec::with_capacity(640);
+        assert!(rehydrate_bp_gfx_stream_vec(
             &mut rehyd,
             &ent.zeroed_stream,
             ent.rs_ptr_off,
@@ -9760,7 +11518,20 @@ mod tests {
             ent.layout_ptr_off,
             None,
         ));
+        assert_eq!(rehyd.len(), ent.zeroed_stream.len());
         assert_eq!(pso_stream_key::hash_pc_pso_stream(&rehyd), dk);
+        let mut oversized = vec![0xEEu8; ent.zeroed_stream.len() + 128];
+        assert!(rehydrate_bp_gfx_stream_vec(
+            &mut oversized,
+            &ent.zeroed_stream,
+            ent.rs_ptr_off,
+            rs.as_raw() as usize,
+            &borrowed,
+            ent.layout_ptr_off,
+            None,
+        ));
+        assert_eq!(oversized.len(), ent.zeroed_stream.len());
+        assert_eq!(pso_stream_key::hash_pc_pso_stream(&oversized), dk);
         let sdesc_load = D3D12_PIPELINE_STATE_STREAM_DESC {
             SizeInBytes: rehyd.len(),
             pPipelineStateSubobjectStream: rehyd.as_mut_ptr().cast(),
@@ -9771,13 +11542,13 @@ mod tests {
         .expect("LoadPipeline via RPF-borrowed DXIL must succeed");
         drop(borrowed);
 
-        // Hand through PRELOADED_DYN_PSOS -> take_preloaded_dyn_pso -> drop before lib_r -> 0 leak.
+        // Hand through PREMAT_BY_DISK_KEY -> take_premat_pso -> drop before lib_r -> 0 leak.
         {
-            let mut map = preloaded_dyn_psos().lock();
-            map.insert(dk, PreloadedDynPso { rts0_idx: 0, pso: loaded_pso });
-            PRELOADED_DYN_LIVE.store(map.len() as u64, Ordering::Release);
+            let mut map = premat_cache_map().lock();
+            map.insert(dk, PreMatEntryLive { pso: loaded_pso, rts0_idx: 0 });
+            PREMAT_LIVE.store(map.len() as u64, Ordering::Release);
         }
-        let claimed = take_preloaded_dyn_pso(dk, Some(0)).expect("claim RPF-borrowed PSO");
+        let claimed = take_premat_pso(dk, Some(0)).expect("claim RPF-borrowed PSO");
         drop(claimed);
         drop(lib_r);
         drop(rs);
@@ -9802,7 +11573,7 @@ mod tests {
             DynPreloadStepMode::DecodeOnly
         );
         // During loading-screen pause (~67k unique, ~9k mesh, 3-30s idle) -> Wait so worker 0
-        // NEVER steals the remaining ~7k Mesh PSOs from 4-worker parallel HotPrewarmPool.
+        // NEVER steals the remaining ~7k Mesh PSOs from parallel CreateBgScheduler bg_workers.
         assert_eq!(
             decide_dyn_preload_step(67_000, 9_000, 15, 0, true, false, false, 0, 0),
             DynPreloadStepMode::Wait
@@ -9811,7 +11582,7 @@ mod tests {
             decide_dyn_preload_step(67_000, 9_000, 150, 0, true, false, false, 0, 0),
             DynPreloadStepMode::Wait
         );
-        // Even at 74.1k, wait while sibling HotPrewarmPool workers still have in-flight loads.
+        // Even at 74.1k, wait while sibling CreateBgScheduler bg_workers still have in-flight loads.
         assert_eq!(
             decide_dyn_preload_step(74_195, 16_023, 0, 2, true, false, false, 0, 0),
             DynPreloadStepMode::Wait
@@ -9841,6 +11612,132 @@ mod tests {
         assert_eq!(
             decide_dyn_preload_step(74_195, 16_023, 0, 0, true, true, false, 12_523, 12_520),
             DynPreloadStepMode::Preload
+        );
+    }
+
+    /// `S3-B1`: verifies `PreMatDynRunner::step_mode` strictly returns `Wait` whenever
+    /// `PREMAT_LIVE >= MAX_PREMAT_LIVE_PSOS` — even when `yielded_early == true`, `pending` is
+    /// non-empty, and the `>=36s` menu fallback (`>=50k && idle_ticks>=180`) would otherwise
+    /// return `Preload` and spin `bg_worker[0]` at 100% CPU.
+    #[test]
+    fn s3_b1_premat_dyn_step_mode_waits_when_live_cap_reached_preventing_spin() {
+        let _guard = WARP_RLDO_TEST_LOCK.lock();
+
+        struct RestoreAtomics {
+            prev_live: u64,
+            prev_reg_u: u64,
+            prev_reg_m: u64,
+        }
+        impl Drop for RestoreAtomics {
+            fn drop(&mut self) {
+                PREMAT_LIVE.store(self.prev_live, Ordering::Release);
+                OD_REGISTERED_UNIQUE.store(self.prev_reg_u, Ordering::Release);
+                OD_REGISTERED_MESH.store(self.prev_reg_m, Ordering::Release);
+            }
+        }
+        let _restore = RestoreAtomics {
+            prev_live: PREMAT_LIVE.load(Ordering::Acquire),
+            prev_reg_u: OD_REGISTERED_UNIQUE.load(Ordering::Acquire),
+            prev_reg_m: OD_REGISTERED_MESH.load(Ordering::Acquire),
+        };
+
+        // Simulate a player sitting in menu >= 36s with tail Mesh still unregistered and
+        // `step()` having returned early at `MAX_PREMAT_LIVE_PSOS` with non-empty `pending`.
+        OD_REGISTERED_UNIQUE.store(60_000, Ordering::Release);
+        OD_REGISTERED_MESH.store(10_000, Ordering::Release);
+        let mut runner = PreMatDynRunner::new();
+        runner.init_attempted = true;
+        runner.preload_pass_done = false;
+        runner.yielded_early = true;
+        runner.pending = vec![0, 1, 2];
+
+        // Below cap: `step_mode` must genuinely return `Preload` (proves early gates did not fire).
+        PREMAT_LIVE.store((MAX_PREMAT_LIVE_PSOS - 1) as u64, Ordering::Release);
+        assert_eq!(
+            runner.step_mode(180, 0),
+            DynPreloadStepMode::Preload,
+            "below MAX_PREMAT_LIVE_PSOS, yielded_early runner must resume Preload"
+        );
+
+        // At and above cap: `step_mode` MUST return `Wait` so `bg_worker[0]` sleeps on `bg_cv`.
+        PREMAT_LIVE.store(MAX_PREMAT_LIVE_PSOS as u64, Ordering::Release);
+        assert_eq!(
+            runner.step_mode(180, 0),
+            DynPreloadStepMode::Wait,
+            "at MAX_PREMAT_LIVE_PSOS with idle_ticks=180, step_mode must Wait"
+        );
+        assert_eq!(
+            runner.step_mode(0, 0),
+            DynPreloadStepMode::Wait,
+            "at MAX_PREMAT_LIVE_PSOS with yielded_early=true, step_mode must Wait"
+        );
+        PREMAT_LIVE.store((MAX_PREMAT_LIVE_PSOS + 16) as u64, Ordering::Release);
+        assert_eq!(
+            runner.step_mode(180, 0),
+            DynPreloadStepMode::Wait,
+            "above MAX_PREMAT_LIVE_PSOS, step_mode must Wait"
+        );
+
+        // Once claims drop `PREMAT_LIVE` below cap, `step_mode` cleanly resumes `Preload`.
+        PREMAT_LIVE.store((MAX_PREMAT_LIVE_PSOS - 1) as u64, Ordering::Release);
+        assert_eq!(
+            runner.step_mode(0, 0),
+            DynPreloadStepMode::Preload,
+            "after PREMAT_LIVE drops below cap, yielded_early runner must resume Preload"
+        );
+    }
+
+    /// `S3-B2` (`0.0.18a` `1bb38b8` migration): verifies 16 GiB PC `AvailPageFile` protection
+    /// in both `resolve_create_bg_threads` (`<2 GiB -> 0`, `<4 GiB -> <=1`) and
+    /// `bg_worker_should_pause_under_pressure` (`AvailPageFile < 1536 MiB` pauses every 16 items).
+    #[test]
+    fn s3_b2_avail_pagefile_gates_bg_threads_and_pauses_under_1536mib() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let normal = crate::mem_pressure::PressureLevel::Normal;
+
+        // Exact 16 GiB player crash state: 5.23 GiB free phys RAM, 1.39 GiB (1423 MiB) AvailPageFile.
+        assert_eq!(
+            resolve_create_bg_threads(24, 5 * gib + 235 * mib, 1423 * mib, false),
+            0,
+            "AvailPageFile < 2 GiB must gate bg_workers to 0 (urgent_worker stays always-on)"
+        );
+        assert_eq!(
+            resolve_create_bg_threads(24, 16 * gib, 3 * gib, false),
+            1,
+            "2 GiB <= AvailPageFile < 4 GiB must cap bg_workers to <= 1"
+        );
+        assert_eq!(
+            resolve_create_bg_threads(24, 16 * gib, 4 * gib, false),
+            4,
+            "AvailPageFile >= 4 GiB must allow normal CPU scaling"
+        );
+        assert_eq!(
+            resolve_create_bg_threads(24, 16 * gib, 0, false),
+            4,
+            "unpopulated AvailPageFile == 0 must not spuriously throttle"
+        );
+
+        // Every-16-item pressure pause guard (used by both `bg_worker` and `PreMatDynRunner::step`).
+        assert!(
+            bg_worker_should_pause_under_pressure(0, 5 * gib + 235 * mib, 1423 * mib, normal),
+            "AvailPageFile 1423 MiB (< 1536 MiB) must pause at processed=0"
+        );
+        assert!(
+            bg_worker_should_pause_under_pressure(16, 16 * gib, 1535 * mib, normal),
+            "AvailPageFile 1535 MiB (< 1536 MiB) must pause at processed=16"
+        );
+        assert!(
+            !bg_worker_should_pause_under_pressure(16, 16 * gib, 1536 * mib, normal),
+            "AvailPageFile == 1536 MiB must not pause"
+        );
+        assert!(
+            !bg_worker_should_pause_under_pressure(1, 16 * gib, 1423 * mib, normal),
+            "non-16 cadence must not query/pause"
+        );
+        assert!(
+            !bg_worker_should_pause_under_pressure(0, 16 * gib, 0, normal),
+            "unpopulated AvailPageFile == 0 must not spuriously pause"
         );
     }
 }

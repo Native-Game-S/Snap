@@ -75,7 +75,7 @@ const SH2_LEN: usize = 0x0f7c;
 const SGD0_TABLE_START: usize = 0x7e39;
 const SGD2_TABLE_START: usize = 0x2c81;
 
-const MAX_ROOT_SRVS: usize = 6;
+const MAX_ROOT_SRVS: usize = g6pr::G6PR_MAX_ROOT_SRVS;
 
 // =============================================================================
 // G6DX v2 reader
@@ -227,6 +227,72 @@ impl G6dxPack {
             }
         }
         None
+    }
+}
+
+struct G6dxLayeredPack {
+    base: G6dxPack,
+    over: Option<G6dxPack>,
+}
+
+impl G6dxLayeredPack {
+    fn load(base_path: &Path, override_path: Option<&Path>) -> Result<Self> {
+        let base = G6dxPack::load(base_path)?;
+        let over = match override_path {
+            Some(p) => {
+                let o = G6dxPack::load(p)?;
+                ensure!(
+                    o.wave == base.wave,
+                    "override G6DX pack {} wave={} does not match base pack {} wave={}",
+                    p.display(),
+                    o.wave,
+                    base_path.display(),
+                    base.wave
+                );
+                Some(o)
+            }
+            None => None,
+        };
+        Ok(Self { base, over })
+    }
+
+    fn wave(&self) -> u32 {
+        self.base.wave
+    }
+
+    fn base_len(&self) -> usize {
+        self.base.index.len()
+    }
+
+    fn override_len(&self) -> usize {
+        self.over.as_ref().map_or(0, |o| o.index.len())
+    }
+
+    fn lookup(&self, key: &[u8; 16]) -> Option<G6dxShader<'_>> {
+        if let Some(ref o) = self.over {
+            if let Some(sh) = o.lookup(key) {
+                return Some(sh);
+            }
+        }
+        self.base.lookup(key)
+    }
+
+    fn lookup_with_source(&self, key: &[u8; 16]) -> Option<(G6dxShader<'_>, bool)> {
+        if let Some(ref o) = self.over {
+            if let Some(sh) = o.lookup(key) {
+                return Some((sh, true));
+            }
+        }
+        self.base.lookup(key).map(|sh| (sh, false))
+    }
+
+    fn rect_list_gs_for_vs(&self, vs_dxil: &[u8]) -> Option<([u8; 16], &[u8])> {
+        if let Some(ref o) = self.over {
+            if let Some(rg) = o.rect_list_gs_for_vs(vs_dxil) {
+                return Some(rg);
+            }
+        }
+        self.base.rect_list_gs_for_vs(vs_dxil)
     }
 }
 
@@ -920,8 +986,10 @@ fn build_g6pr_section(
             let eo = base + i * g6pr::G6PR_PROG_ENTRY_LEN;
             out[eo..eo + 8].copy_from_slice(&e.hash.to_le_bytes());
             out[eo + 8..eo + 12].copy_from_slice(&e.rts0_idx.to_le_bytes());
-            out[eo + 12..eo + 18].copy_from_slice(&e.root_srv_slots);
-            out[eo + 18] = e.flags;
+            out[eo + 12..eo + 18].copy_from_slice(&e.root_srv_slots[..6]);
+            let has_7th = e.root_srv_slots[6] != 0xFF;
+            out[eo + 18] = e.flags | (u8::from(has_7th) * g6pr::G6PR_FLAG_HAS_7TH_SRV);
+            out[eo + 19] = if has_7th { e.root_srv_slots[6] } else { 0 };
         }
     };
     write_progs(&mut out, gfx_tbl_off, gfx_entries);
@@ -933,12 +1001,13 @@ fn build_g6pr_section(
 fn replace_sgd5_shaders(
     sgd: &mut Sgd5File,
     label: &str,
-    pak: &G6dxPack,
+    pak: &G6dxLayeredPack,
     rect_vs: &FxHashSet<[u8; 16]>,
     shared_rect_vs: &FxHashSet<[u8; 16]>,
     level: i32,
 ) -> Result<(usize, usize)> {
     let mut replaced = 0usize;
+    let mut override_hits = 0usize;
     let mut rect_gs_added = 0usize;
     let mut rect_passes_patched = 0usize;
     let mut shared_passes_split = 0usize;
@@ -960,13 +1029,16 @@ fn replace_sgd5_shaders(
             let xbox_dxbc = unpack_shader_payload(&sh.payload)
                 .with_context(|| format!("{label} t{ti}[{j}]"))?;
             let key = parse_dxbc_key(&xbox_dxbc)?;
-            let pc = pak.lookup(&key).with_context(|| {
+            let (pc, from_override) = pak.lookup_with_source(&key).with_context(|| {
                 format!(
                     "missing PC DXIL in G6DX pack for {label} t{ti}[{j}] key={} name={}",
                     key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                     String::from_utf8_lossy(&sh.name_raw)
                 )
             })?;
+            if from_override {
+                override_hits += 1;
+            }
             ensure!(extract_dxbc_part(pc.dxil, b"PRIV").is_none(), "PC DXIL still contains PRIV!");
             let new_payload = frame_sgd5_deflate(pc.dxil, level)?;
             // Use RAGE's exact `0x0247f78b..0x0247f7d5` hash (`payload + meta_0x90 + extra`) for
@@ -1163,7 +1235,7 @@ fn replace_sgd5_shaders(
         );
     }
     println!(
-        "  {label}: replaced {replaced} shaders with PC DXIL, added {rect_gs_added} RectList GS (t2={}), patched {rect_passes_patched} exclusive passes, split {shared_passes_split} shared passes",
+        "  {label}: replaced {replaced} shaders with PC DXIL (override_hits={override_hits}), added {rect_gs_added} RectList GS (t2={}), patched {rect_passes_patched} exclusive passes, split {shared_passes_split} shared passes",
         sgd.tables[2].len()
     );
     Ok((replaced, rect_passes_patched + shared_passes_split))
@@ -1174,7 +1246,7 @@ fn cook_embedded_sh_blob(
     file_off: usize,
     len: usize,
     label: &str,
-    pak: &G6dxPack,
+    pak: &G6dxLayeredPack,
     level: i32,
 ) -> Result<(Vec<u8>, [Vec<ShaderRecord>; 6])> {
     let buf = &exe_bytes[file_off..file_off + len];
@@ -1224,7 +1296,8 @@ fn register_gfx_prog(
     let allow_ia = !has_mesh;
     let (rts0_idx, root_srv_slots) = rts0_pool.get_or_build(stages, allow_ia)?;
     let flags = (u8::from(has_mesh) * g6pr::G6PR_FLAG_HAS_MESH)
-        | (u8::from(allow_ia) * g6pr::G6PR_FLAG_ALLOW_IA);
+        | (u8::from(allow_ia) * g6pr::G6PR_FLAG_ALLOW_IA)
+        | (u8::from(root_srv_slots[6] != 0xFF) * g6pr::G6PR_FLAG_HAS_7TH_SRV);
     let entry = g6pr::G6prProgEntry {
         hash: prog_hash,
         rts0_idx,
@@ -1256,7 +1329,7 @@ fn register_comp_prog(
         hash: cs_hash,
         rts0_idx,
         root_srv_slots,
-        flags: 0,
+        flags: u8::from(root_srv_slots[6] != 0xFF) * g6pr::G6PR_FLAG_HAS_7TH_SRV,
     };
     if let Some(prev) = comp_map.get(&cs_hash) {
         ensure!(
@@ -1274,6 +1347,7 @@ pub fn cook_shaders_rpf(
     orig_shaders_rpf: &Path,
     exe_path: &Path,
     dxil_pak_path: &Path,
+    override_pak_path: Option<&Path>,
     emb_dxil_pak: Option<&Path>,
     manifest_gz: &Path,
     dst_rpf: &Path,
@@ -1287,9 +1361,9 @@ pub fn cook_shaders_rpf(
         dst_rpf.display()
     );
     let tfit = Tfit2Context::load_from_exe(exe_path)?;
-    let pak = G6dxPack::load(dxil_pak_path)?;
+    let pak = G6dxLayeredPack::load(dxil_pak_path, override_pak_path)?;
     let emb_pak_owned = match emb_dxil_pak {
-        Some(p) if p != dxil_pak_path => Some(G6dxPack::load(p)?),
+        Some(p) if p != dxil_pak_path => Some(G6dxLayeredPack::load(p, None)?),
         _ => None,
     };
     let emb_pak = emb_pak_owned.as_ref().unwrap_or(&pak);
@@ -1298,9 +1372,10 @@ pub fn cook_shaders_rpf(
 
     let shared_rect_vs: FxHashSet<[u8; 16]> = man.rect_vs.intersection(&man.nonrect_vs).copied().collect();
     println!(
-        "Loaded G6DX wave={} ({} shaders), manifest={} rows (rect_vs={}, exclusive_rect_vs={}, shared_rect_vs={})",
-        pak.wave,
-        pak.index.len(),
+        "Loaded G6DX wave={} ({} base shaders, {} override shaders), manifest={} rows (rect_vs={}, exclusive_rect_vs={}, shared_rect_vs={})",
+        pak.wave(),
+        pak.base_len(),
+        pak.override_len(),
         man.total_rows,
         man.rect_vs.len(),
         man.rect_vs.len() - shared_rect_vs.len(),
@@ -1496,7 +1571,7 @@ pub fn cook_shaders_rpf(
     let mut gfx_entries: Vec<g6pr::G6prProgEntry> = gfx_map.into_values().collect();
     let mut comp_entries: Vec<g6pr::G6prProgEntry> = comp_map.into_values().collect();
     let g6pr_section = build_g6pr_section(
-        pak.wave,
+        pak.wave(),
         &rts0_pool.blobs,
         &mut gfx_entries,
         &mut comp_entries,
@@ -1507,7 +1582,7 @@ pub fn cook_shaders_rpf(
 
     println!(
         "  G6PR built: wave={} rts0={} gfx_progs={} (manifest_extra={}) comp_progs={} t2_ps={}B section={}B",
-        pak.wave, rts0_pool.blobs.len(), gfx_entries.len(), man_added, comp_entries.len(), t2_sh.dxil.len(), g6pr_section.len()
+        pak.wave(), rts0_pool.blobs.len(), gfx_entries.len(), man_added, comp_entries.len(), t2_sh.dxil.len(), g6pr_section.len()
     );
 
     // Serialize new SGD0/SGD2 + pack unencrypted RPF9 + append 4 KiB-aligned G6PR + 48B footer
@@ -1564,7 +1639,7 @@ pub fn cook_shaders_rpf(
     let mut footer = [0u8; g6pr::G6PR_FOOTER_LEN];
     footer[0..8].copy_from_slice(&g6pr_off.to_le_bytes());
     footer[8..16].copy_from_slice(&(g6pr_section.len() as u64).to_le_bytes());
-    footer[16..20].copy_from_slice(&pak.wave.to_le_bytes());
+    footer[16..20].copy_from_slice(&pak.wave().to_le_bytes());
     footer[20..24].copy_from_slice(&g6pr::G6PR_VERSION.to_le_bytes());
     footer[32..40].copy_from_slice(&g6pr_hash_lo.to_le_bytes());
     footer[40..48].copy_from_slice(g6pr::G6PR_FOOTER_MAGIC);
@@ -1896,9 +1971,285 @@ pub fn export_comp_names_from_rpf(rpf_path: &Path, out_tsv: &Path) -> Result<Com
     Ok(summary)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GfxNameExportSummary {
+    pub wave: u32,
+    pub g6pr_gfx: usize,
+    pub mapped_cnt: usize,
+    pub unique_cnt: usize,
+    pub conflict_cnt: usize,
+}
+
+/// Offline build-time generator: reads a cooked PC `shaders.rpf` / `shaders.w32.rpf` (read-only),
+/// extracts every graphics pass's `(gfx_prog_hash: u64, "VS=..|PS=..|GS=..")` from `SGD0`/`SGD2`
+/// `effects`/`passes`, and writes a deterministic `G6GN1` TSV for `GTA6_PROF_PER_PSO=1`.
+pub fn export_gfx_names_from_rpf(rpf_path: &Path, out_tsv: &Path) -> Result<GfxNameExportSummary> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
+
+    let bytes = std::fs::read(rpf_path)
+        .with_context(|| format!("reading cooked shaders archive {}", rpf_path.display()))?;
+    let rpf_sha = sha256::Sha256::digest(&bytes);
+    let rpf_sha_hex: String = rpf_sha.iter().map(|b| format!("{b:02x}")).collect();
+
+    let g6pr = g6pr::G6prView::parse_from_rpf(&bytes).map_err(|e| anyhow::anyhow!(e))?;
+    let mut g6pr_gfx_set: BTreeSet<u64> = BTreeSet::new();
+    for i in 0..g6pr.num_gfx {
+        let e = g6pr
+            .gfx_entry(i)
+            .with_context(|| format!("reading G6PR gfx_entry[{i}]"))?;
+        g6pr_gfx_set.insert(e.hash);
+    }
+
+    let toc = parse_unencrypted_toc(&bytes)
+        .with_context(|| format!("parsing unencrypted PC RPF9 TOC in {}", rpf_path.display()))?;
+    let ft = toc.tables.get(&TBL_FILES).copied().context("missing TBL_FILES")?;
+    ensure!(ft.count == 3, "expected 3 entries in shaders.rpf, got {}", ft.count);
+
+    let mut by_hash: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let stage_tags = ["VS", "PS", "GS", "HS", "DS"];
+    let mut parsed_sgd = 0usize;
+    for idx in 0..3 {
+        let eo = toc.sec5 + ft.offset as usize + idx * ft.stride as usize;
+        let q0 = u64::from_le_bytes(toc.bytes[eo..eo + 8].try_into()?);
+        let q1 = u64::from_le_bytes(toc.bytes[eo + 8..eo + 16].try_into()?);
+        let q2 = u64::from_le_bytes(toc.bytes[eo + 16..eo + 24].try_into()?);
+        let off = ((q0 & 0x00FF_FFFF_FFFF) * 16) as usize;
+        let disk_len = ((q1 * 16) as usize).min(bytes.len().saturating_sub(off));
+        let len = if q2 > 0 && (q2 as usize) <= disk_len {
+            q2 as usize
+        } else {
+            disk_len
+        };
+        if len < 4 || &bytes[off..off + 4] != b"SGD5" {
+            continue;
+        }
+        let (start, label) = if len > 0x100_0000 {
+            (SGD0_TABLE_START, "SGD0")
+        } else {
+            (SGD2_TABLE_START, "SGD2")
+        };
+        let sgd = parse_sgd5_file(&bytes[off..off + len], start, label)?;
+        for eff in &sgd.effects {
+            let eff_name = String::from_utf8_lossy(&eff.name_raw)
+                .trim_end_matches('\0')
+                .to_string();
+            for pass in &eff.passes {
+                if pass[5] != 0 {
+                    continue;
+                }
+                let mut hashes = [None; 5];
+                let mut parts: Vec<String> = Vec::with_capacity(5);
+                for slot_i in 0..5 {
+                    let li = pass[slot_i];
+                    if li == 0 {
+                        continue;
+                    }
+                    let Some(&gidx) = eff.etabs[slot_i].get((li - 1) as usize) else {
+                        continue;
+                    };
+                    let rec = &sgd.tables[slot_i][gidx as usize];
+                    let Some(h) = rec.inline_hash else { continue };
+                    hashes[slot_i] = Some(h);
+                    let sname = String::from_utf8_lossy(&rec.name_raw)
+                        .trim_end_matches('\0')
+                        .to_string();
+                    let clean = sname
+                        .rsplit_once('_')
+                        .filter(|(_, suf)| *suf == "Wrapped")
+                        .map_or(sname.as_str(), |(a, _)| a);
+                    parts.push(format!("{}={}", stage_tags[slot_i], clean));
+                }
+                if parts.is_empty() {
+                    continue;
+                }
+                let prog_hash = cityhash::rage_gfx_program_hash(hashes);
+                let desc = format!("{}:{}", eff_name, parts.join("+"));
+                by_hash.entry(prog_hash).or_default().insert(desc);
+            }
+        }
+        parsed_sgd += 1;
+    }
+    ensure!(parsed_sgd == 2, "expected 2 SGD5 files in {}, found {parsed_sgd}", rpf_path.display());
+
+    let mut unique_cnt = 0usize;
+    let mut conflict_cnt = 0usize;
+    let mut rows = String::with_capacity(by_hash.len() * 120);
+    for (h, names) in &by_hash {
+        if !g6pr_gfx_set.contains(h) {
+            continue;
+        }
+        if names.len() == 1 {
+            unique_cnt += 1;
+            let n = names.iter().next().unwrap();
+            let _ = writeln!(rows, "{h:016x}\tunique\t{n}");
+        } else {
+            conflict_cnt += 1;
+            let joined = names.iter().take(4).cloned().collect::<Vec<_>>().join("|");
+            let _ = writeln!(rows, "{h:016x}\tmulti\t{joined}");
+        }
+    }
+    let mapped_cnt = unique_cnt + conflict_cnt;
+    let mut out = String::with_capacity(rows.len() + 256);
+    let _ = writeln!(
+        out,
+        "# format=G6GN1\twave={}\trpf_sha256={rpf_sha_hex}\tg6pr_gfx={}\tmapped={mapped_cnt}\tunique={unique_cnt}\tmulti={conflict_cnt}",
+        g6pr.wave,
+        g6pr_gfx_set.len()
+    );
+    out.push_str("gfx_prog_hash_hex\tstatus\tshader_names\n");
+    out.push_str(&rows);
+
+    if let Some(parent) = out_tsv.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_tsv, out.as_bytes())
+        .with_context(|| format!("writing {}", out_tsv.display()))?;
+    println!(
+        "EXPORT_GFX_NAMES OK: rpf={} wave={} g6pr_gfx={} mapped={} (unique={} multi={}) -> {}",
+        rpf_path.display(),
+        g6pr.wave,
+        g6pr_gfx_set.len(),
+        mapped_cnt,
+        unique_cnt,
+        conflict_cnt,
+        out_tsv.display()
+    );
+    Ok(GfxNameExportSummary {
+        wave: g6pr.wave,
+        g6pr_gfx: g6pr_gfx_set.len(),
+        mapped_cnt,
+        unique_cnt,
+        conflict_cnt,
+    })
+}
+
 #[cfg(test)]
 mod comp_name_export_tests {
     use super::*;
+
+    fn make_test_g6dx(
+        wave: u32,
+        entries: &[([u8; 16], u8, u16, &[u8])],
+        rect_gs: &[([u8; 16], &[u8])],
+    ) -> Vec<u8> {
+        let mut rgs_buf = Vec::new();
+        rgs_buf.extend_from_slice(&(rect_gs.len() as u32).to_le_bytes());
+        let mut rel = (4 + rect_gs.len() * 24 + 15) & !15;
+        let mut rgs_offs = Vec::new();
+        for &(k, b) in rect_gs {
+            rgs_buf.extend_from_slice(&k);
+            rgs_buf.extend_from_slice(&(rel as u32).to_le_bytes());
+            rgs_buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            rgs_offs.push((rel, b));
+            rel = (rel + b.len() + 15) & !15;
+        }
+        for (o, b) in rgs_offs {
+            while rgs_buf.len() < o { rgs_buf.push(0); }
+            rgs_buf.extend_from_slice(b);
+        }
+
+        let mut payloads = Vec::new();
+        for &(_, _, _, dxil) in entries {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.extend_from_slice(&[0u8; 4]);
+            p.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+            p.extend_from_slice(dxil);
+            payloads.push(p);
+        }
+
+        let rgs_off = (32 + entries.len() * 32 + 15) & !15;
+        let mut cur = (rgs_off + rgs_buf.len() + 15) & !15;
+        let mut offs = Vec::new();
+        for p in &payloads {
+            offs.push((cur as u64, p.len() as u32));
+            cur = (cur + p.len() + 15) & !15;
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(G6DX_MAGIC);
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes()); // validated
+        out.extend_from_slice(&(rgs_off as u64).to_le_bytes());
+        out.extend_from_slice(&(rgs_buf.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(997920u32 | (wave << 24)).to_le_bytes());
+        for (&(k, stage, ud, _), &(off, len)) in entries.iter().zip(offs.iter()) {
+            out.extend_from_slice(&k);
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.push(stage);
+            out.push(0x04);
+            out.extend_from_slice(&ud.to_le_bytes());
+        }
+        while out.len() < rgs_off { out.push(0); }
+        out.extend_from_slice(&rgs_buf);
+        for (p, &(off, _)) in payloads.iter().zip(offs.iter()) {
+            while out.len() < off as usize { out.push(0); }
+            out.extend_from_slice(p);
+        }
+        out
+    }
+
+    fn make_fake_dxbc_with_osg1(osg1: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"DXBC");
+        b.extend_from_slice(&[1u8; 16]);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes()); // total len placeholder
+        b.extend_from_slice(&1u32.to_le_bytes()); // part_count = 1
+        b.extend_from_slice(&36u32.to_le_bytes()); // part[0] offset = 36
+        b.extend_from_slice(b"OSG1");
+        b.extend_from_slice(&(osg1.len() as u32).to_le_bytes());
+        b.extend_from_slice(osg1);
+        b
+    }
+
+    #[test]
+    fn layered_pack_empty_override_falls_back_and_key_override_wins() {
+        let dir = std::env::temp_dir().join("g6_rpf9_layered_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let k1 = [0x11u8; 16];
+        let k2 = [0x22u8; 16];
+        let osg1_bytes = b"OSG1_TEST_PAYLOAD";
+        let osg1_hash: [u8; 16] = blake3::hash(osg1_bytes).as_bytes()[0..16].try_into().unwrap();
+        let fake_vs = make_fake_dxbc_with_osg1(osg1_bytes);
+
+        let base_p = dir.join("base.pak");
+        let empty_p = dir.join("empty.pak");
+        let over_p = dir.join("over.pak");
+        let w32_p = dir.join("w32.pak");
+
+        std::fs::write(&base_p, make_test_g6dx(64, &[(k1, 2, 4, b"BASE_K1"), (k2, 2, 4, b"BASE_K2")], &[(osg1_hash, b"BASE_GS")])).unwrap();
+        std::fs::write(&empty_p, make_test_g6dx(64, &[], &[])).unwrap();
+        std::fs::write(&over_p, make_test_g6dx(64, &[(k1, 2, 4, b"OVER_K1")], &[(osg1_hash, b"OVER_GS")])).unwrap();
+        std::fs::write(&w32_p, make_test_g6dx(32, &[], &[])).unwrap();
+
+        // 1. Empty override falls back identically to base
+        let lp_empty = G6dxLayeredPack::load(&base_p, Some(&empty_p)).unwrap();
+        assert_eq!(lp_empty.lookup(&k1).unwrap().dxil, b"BASE_K1");
+        assert_eq!(lp_empty.lookup(&k2).unwrap().dxil, b"BASE_K2");
+        assert_eq!(lp_empty.rect_list_gs_for_vs(&fake_vs).unwrap().1, b"BASE_GS");
+
+        // 2. Populated override wins for k1 and rect_gs while k2 falls back to base
+        let lp_over = G6dxLayeredPack::load(&base_p, Some(&over_p)).unwrap();
+        let (sh1, is_over1) = lp_over.lookup_with_source(&k1).unwrap();
+        assert!(is_over1 && sh1.dxil == b"OVER_K1");
+        let (sh2, is_over2) = lp_over.lookup_with_source(&k2).unwrap();
+        assert!(!is_over2 && sh2.dxil == b"BASE_K2");
+        assert_eq!(lp_over.rect_list_gs_for_vs(&fake_vs).unwrap().1, b"OVER_GS");
+
+        // 3. Wave mismatch rejected
+        assert!(G6dxLayeredPack::load(&base_p, Some(&w32_p)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn build_tsv_marks_unique_and_conflict_and_rejects_missing() {

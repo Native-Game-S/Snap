@@ -405,11 +405,13 @@ static F_NEW_IMG_US: AtomicU64 = AtomicU64::new(0);
 static F_DESC_POP_CNT: AtomicU64 = AtomicU64::new(0);
 static F_SNAPSHOT_NS: AtomicU64 = AtomicU64::new(0);
 
-// 3. PSO fresh compilation vs disk library load (foreground)
+// 3. PSO fresh compilation vs disk library load vs render-thread ready-wait (foreground)
 static F_PSO_FRESH_CNT: AtomicU64 = AtomicU64::new(0);
 static F_PSO_FRESH_US: AtomicU64 = AtomicU64::new(0);
 static F_PSO_DISK_CNT: AtomicU64 = AtomicU64::new(0);
 static F_PSO_DISK_US: AtomicU64 = AtomicU64::new(0);
+static F_PSO_WAIT_CNT: AtomicU64 = AtomicU64::new(0);
+static F_PSO_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
 // 4. Render-thread file reads & decompression (+ background streaming workers for context)
 static F_RT_READ_CNT: AtomicU64 = AtomicU64::new(0);
@@ -540,6 +542,14 @@ pub fn note_fg_pso(disk_hit: bool, us: u64) {
             F_PSO_FRESH_CNT.fetch_add(1, Ordering::Relaxed);
             F_PSO_FRESH_US.fetch_add(us, Ordering::Relaxed);
         }
+    }
+}
+
+#[inline]
+pub fn note_rt_pso_wait(us: u64) {
+    if io_tex_enabled() {
+        F_PSO_WAIT_CNT.fetch_add(1, Ordering::Relaxed);
+        F_PSO_WAIT_US.fetch_add(us, Ordering::Relaxed);
     }
 }
 
@@ -776,6 +786,8 @@ pub fn on_frame_complete(
         let pso_fresh_us = F_PSO_FRESH_US.swap(0, Ordering::Relaxed);
         let pso_disk_cnt = F_PSO_DISK_CNT.swap(0, Ordering::Relaxed);
         let pso_disk_us = F_PSO_DISK_US.swap(0, Ordering::Relaxed);
+        let _pso_wait_cnt = F_PSO_WAIT_CNT.swap(0, Ordering::Relaxed);
+        let _pso_wait_us = F_PSO_WAIT_US.swap(0, Ordering::Relaxed);
         let rt_rd_cnt = F_RT_READ_CNT.swap(0, Ordering::Relaxed);
         let rt_rd_bytes = F_RT_READ_BYTES.swap(0, Ordering::Relaxed);
         let rt_rd_us = F_RT_READ_US.swap(0, Ordering::Relaxed);
@@ -935,6 +947,8 @@ pub fn on_frame_complete(
     let pso_fresh_us = F_PSO_FRESH_US.swap(0, Ordering::Relaxed);
     let pso_disk_cnt = F_PSO_DISK_CNT.swap(0, Ordering::Relaxed);
     let pso_disk_us = F_PSO_DISK_US.swap(0, Ordering::Relaxed);
+    let pso_wait_cnt = F_PSO_WAIT_CNT.swap(0, Ordering::Relaxed);
+    let pso_wait_us = F_PSO_WAIT_US.swap(0, Ordering::Relaxed);
 
     let rt_rd_cnt = F_RT_READ_CNT.swap(0, Ordering::Relaxed);
     let rt_rd_bytes = F_RT_READ_BYTES.swap(0, Ordering::Relaxed);
@@ -1089,6 +1103,7 @@ pub fn on_frame_complete(
     let desc_tot_ms = desc_pop_us as f64 / 1000.0;
     let pso_fresh_ms = pso_fresh_us as f64 / 1000.0;
     let pso_disk_ms = pso_disk_us as f64 / 1000.0;
+    let pso_wait_ms = pso_wait_us as f64 / 1000.0;
     let rt_read_ms = (rt_rd_us + rt_dsw_us) as f64 / 1000.0;
     let rt_decomp_ms = rt_dec_us as f64 / 1000.0;
     let ecl_tot_cnt = ecl_rt_cnt + ecl_oth_cnt;
@@ -1109,17 +1124,23 @@ pub fn on_frame_complete(
         + desc_tot_ms
         + pso_fresh_ms
         + pso_disk_ms
+        + pso_wait_ms
         + ecl_rt_ms
         + pres_tot_ms
         + (fnc_rt_us as f64 / 1000.0)
         + pace_ms;
     let engine_other_ms = (frame_ms - rt_accounted_ms).max(0.0);
 
+    let pso_fmt = if pso_wait_cnt > 0 {
+        format!("wait={pso_wait_cnt}/{pso_wait_ms:.2}ms fresh={pso_fresh_cnt}/{pso_fresh_ms:.2}ms disk={pso_disk_cnt}/{pso_disk_ms:.2}ms")
+    } else {
+        format!("fresh={pso_fresh_cnt}/{pso_fresh_ms:.2}ms disk={pso_disk_cnt}/{pso_disk_ms:.2}ms")
+    };
     safety::log_line(&format!(
         "STUTTER_FRAME [#{st_seq}] Frame #{frame} (wf=#{wf_cur}, t_anc={t_anc:.2}s): 1f={frame_ms:.2}ms (> {thresh:.1}ms) | \
 new_tex=({new_tex_tot_cnt}/{new_tex_tot_ms:.2}ms: cooked={new_ck_cnt}/{:.2}ms img={new_img_cnt}/{:.2}ms reup={reup_cnt}/{:.2}ms) | \
 desc={desc_tot_ms:.2}ms(pop={desc_pop_cnt}/{:.2}ms) | \
-pso=(fresh={pso_fresh_cnt}/{pso_fresh_ms:.2}ms disk={pso_disk_cnt}/{pso_disk_ms:.2}ms) | \
+pso=({pso_fmt}) | \
 rt_io=(read={}({:.2}M)/{rt_read_ms:.2}ms[ds_wait={rt_dsw_cnt}/{:.2}ms] decomp={rt_dec_cnt}({:.2}M)/{rt_decomp_ms:.2}ms | bg_read={bg_rd_cnt}({:.2}M)/{:.2}ms bg_decomp={bg_dec_cnt}({:.2}M)/{:.2}ms) | \
 ecl=({ecl_tot_cnt}/{ecl_tot_ms:.2}ms: rt={ecl_rt_cnt}/{ecl_rt_ms:.2}ms other={ecl_oth_cnt}/{:.2}ms) | \
 present={pres_tot_ms:.2}ms(waitable={:.2}ms bb_wait={:.2}ms blit={:.2}ms dxgi={:.2}ms) | \

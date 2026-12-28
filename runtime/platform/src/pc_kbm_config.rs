@@ -22,7 +22,7 @@ use crate::pc_kbm::{
 };
 use crate::pc_log;
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 pub const DEFAULT_SENS_WALK: f32 = 0.07;
 pub const DEFAULT_SENS_AIM: f32 = 0.05;
 pub const DEFAULT_SENS_DRIVE: f32 = 0.07;
@@ -166,6 +166,7 @@ pub struct KbmConfig {
     pub sens_drive: f32,
     pub invert_y: bool,
     pub prompt_mode: PromptIconMode,
+    pub keybind_hud_enabled: bool,
     pub digital: Vec<LiveDigitalBinding>,
     pub axes: Vec<LiveAxisBinding>,
     pub special: SpecialKeys,
@@ -233,9 +234,9 @@ pub fn default_digital_bindings() -> Vec<LiveDigitalBinding> {
         d(56, "INPUT_PHONE", "Open Phone", OnFoot, true, Key(KEY_UP), None, World3D),
         d(58, "INPUT_PHONE_CAMERA_TAP", "Phone Camera", OnFoot, false, Key(KEY_UP), None, World3D),
         d(59, "INPUT_SPECIAL_ABILITY", "Special Ability", OnFoot, true, Key(KEY_CAPSLOCK), None, World3D),
-        d(40, "INPUT_CHARACTER_WHEEL", "Character Wheel", OnFoot, true, Key(KEY_LALT), Key(KEY_RALT), NotUiOverlay),
-        d(41, "INPUT_SELECT_CHARACTER_MICHAEL", "Char Slot 1", OnFoot, false, Key(KEY_LALT), None, NotUiOverlay),
-        d(42, "INPUT_SELECT_CHARACTER_FRANKLIN", "Char Slot 2", OnFoot, false, Key(KEY_RALT), None, NotUiOverlay),
+        d(40, "INPUT_CHARACTER_WHEEL", "Switch Character / Partner Menu", OnFoot, true, Key(KEY_LALT), None, NotUiOverlay),
+        d(41, "INPUT_SELECT_CHARACTER_MICHAEL", "Switch Character (Mouse)", OnFoot, false, None, None, NotUiOverlay),
+        d(42, "INPUT_SELECT_CHARACTER_FRANKLIN", "Show Switch / Partner Menu", OnFoot, false, Key(KEY_LALT), None, NotUiOverlay),
         d(105, "INPUT_DIVE", "Dive / Swim Down", OnFoot, true, Key(KEY_SPACE), Key(KEY_LCTRL), World3D),
         d(724, "INPUT_SWIM_SPRINT", "Swim Sprint", OnFoot, false, Key(KEY_LSHIFT), Key(KEY_RSHIFT), World3D),
         d(112, "INPUT_VEH_CIN_CAM", "Focus / Interest", OnFoot, true, Key(b'B' as u16), None, World3D),
@@ -391,15 +392,17 @@ pub fn default_digital_bindings() -> Vec<LiveDigitalBinding> {
         d(166, "INPUT_VEH_BRAKE", "Brake / Reverse", Vehicle, true, Key(b'S' as u16), None, World3DVehicle),
         d(158, "INPUT_VEH_MOVE_LEFT_ONLY", "Steer Left", Vehicle, true, Key(b'A' as u16), None, World3DVehicle),
         d(159, "INPUT_VEH_MOVE_RIGHT_ONLY", "Steer Right", Vehicle, true, Key(b'D' as u16), None, World3DVehicle),
-        d(156, "INPUT_VEH_MOVE_UP_ONLY", "Veh Lean Fwd", Vehicle, true, Key(KEY_LSHIFT), Key(KEY_NUMPAD8), World3DVehicle),
-        d(157, "INPUT_VEH_MOVE_DOWN_ONLY", "Veh Lean Back", Vehicle, true, Key(KEY_LCTRL), Key(KEY_NUMPAD5), World3DVehicle),
+        // Non-CVehicle lifts/platforms (`ctx[361]` scissor lift) enable 155/156/157 while
+        // `in_vehicle == false`; RAGE disables 154..=159/188 on normal foot, so `World3D` is safe.
+        d(156, "INPUT_VEH_MOVE_UP_ONLY", "Veh Lean Fwd", Vehicle, true, Key(KEY_LSHIFT), Key(KEY_NUMPAD8), World3D),
+        d(157, "INPUT_VEH_MOVE_DOWN_ONLY", "Veh Lean Back", Vehicle, true, Key(KEY_LCTRL), Key(KEY_NUMPAD5), World3D),
         d(291, "INPUT_VEH_CAR_TURN_LEFT_ONLY", "Car Steer Left", Vehicle, false, Key(b'A' as u16), None, World3DVehicle),
         d(292, "INPUT_VEH_CAR_TURN_RIGHT_ONLY", "Car Steer Right", Vehicle, false, Key(b'D' as u16), None, World3DVehicle),
         d(293, "INPUT_VEH_CAR_ACCELERATE", "Car Accelerate", Vehicle, false, Key(b'W' as u16), None, World3DVehicle),
         d(294, "INPUT_VEH_CAR_BRAKE", "Car Brake", Vehicle, false, Key(b'S' as u16), None, World3DVehicle),
         d(170, "INPUT_VEH_HANDBRAKE", "Handbrake", Vehicle, true, Key(KEY_SPACE), None, World3DVehicle),
         d(171, "INPUT_VEH_HANDBRAKE_ALT", "Handbrake Alt", Vehicle, false, Key(KEY_SPACE), None, World3DVehicle),
-        d(177, "INPUT_VEH_HORN", "Horn / Siren", Vehicle, true, Key(b'E' as u16), None, World3DVehicle),
+        d(177, "INPUT_VEH_HORN", "Horn / Siren / Nitrous", Vehicle, true, Key(b'E' as u16), None, World3DVehicle),
         d(168, "INPUT_VEH_HEADLIGHT", "Headlights / Roof", Vehicle, true, Key(b'H' as u16), None, World3DVehicle),
         d(851, "INPUT_VEH_HEADLIGHT_HOLD", "High Beams", Vehicle, false, Key(b'H' as u16), None, World3DVehicle),
         d(191, "INPUT_VEH_ROOF", "Convertible Roof", Vehicle, false, Key(b'H' as u16), None, World3DVehicle),
@@ -418,7 +421,13 @@ pub fn default_digital_bindings() -> Vec<LiveDigitalBinding> {
         d(189, "INPUT_VEH_SELECT_NEXT_WEAPON", "Veh Next Weapon", Vehicle, false, WheelDown, None, World3DVehicle),
         d(190, "INPUT_VEH_SELECT_PREV_WEAPON", "Veh Prev Weapon", Vehicle, false, WheelUp, None, World3DVehicle),
         d(192, "INPUT_VEH_JUMP", "Vehicle Jump", Vehicle, false, Key(b'J' as u16), None, World3DVehicle),
-        d(200, "INPUT_VEH_QUICK_ABILITY_TAP", "Veh Ability", Vehicle, false, Key(b'G' as u16), None, World3DVehicle),
+        // Xbox L3 vehicle quick-ability / nitrous boost family (`200..=203` in `data.rpf` `P.bin`
+        // `0x22cb6512`/`0xcc86baae`, `arb=false`): unified with `177 INPUT_VEH_HORN` on `E` and
+        // atomically mirrored in `sync_derived_bindings` so HUD icon `[E]` and trigger match 1:1.
+        d(200, "INPUT_VEH_QUICK_ABILITY_TAP", "Veh Ability", Vehicle, false, Key(b'E' as u16), None, World3DVehicle),
+        d(201, "INPUT_VEH_QUICK_ABILITY_HOLD", "Veh Ability Hold", Vehicle, false, Key(b'E' as u16), None, World3DVehicle),
+        d(202, "INPUT_VEH_QUICK_ABILITY_ALT", "Veh Ability Alt", Vehicle, false, Key(b'E' as u16), None, World3DVehicle),
+        d(203, "INPUT_VEH_QUICK_ABILITY_SEC", "Veh Ability Sec", Vehicle, false, Key(b'E' as u16), None, World3DVehicle),
         d(205, "INPUT_VEHICLE_MENU_RDOWN", "Veh Menu Accept", Vehicle, false, KeyNoAlt(KEY_ENTER), None, World3DVehicle),
         d(207, "INPUT_VEHICLE_MENU_RRIGHT", "Veh Menu Back", Vehicle, false, Key(KEY_BACKSPACE), None, World3DVehicle),
         d(208, "INPUT_VEHICLE_MELEE", "Vehicle Melee", Vehicle, true, Key(b'Q' as u16), None, World3DVehicle),
@@ -621,13 +630,14 @@ pub fn default_axis_bindings() -> Vec<LiveAxisBinding> {
         // On-foot movement (instant response)
         ax(65, "INPUT_MOVE_LR", Key(b'A' as u16), None, Key(b'D' as u16), None, Always, Option::None, MouseAxisMode::None),
         ax(66, "INPUT_MOVE_UD", Key(b'W' as u16), None, Key(b'S' as u16), None, Always, Option::None, MouseAxisMode::None),
-        // Vehicle steering, lean & mounted weapon aim (progressive keyboard ramp!)
-        ax(154, "INPUT_VEH_MOVE_LR", Key(b'A' as u16), None, Key(b'D' as u16), None, World3DVehicle, Some(RAMP_CH_STEER), MouseAxisMode::None),
+        // Vehicle steering, lean & mounted weapon aim (progressive keyboard ramp in CVehicle;
+        // `154/155/188` use `World3D` so non-CVehicle scissor lifts / booms like `ctx[361]` work!)
+        ax(154, "INPUT_VEH_MOVE_LR", Key(b'A' as u16), None, Key(b'D' as u16), None, World3D, Some(RAMP_CH_STEER), MouseAxisMode::None),
         ax(290, "INPUT_VEH_CAR_TURN_LR", Key(b'A' as u16), None, Key(b'D' as u16), None, World3DVehicle, Some(RAMP_CH_STEER), MouseAxisMode::None),
-        ax(155, "INPUT_VEH_MOVE_UD", Key(KEY_LSHIFT), Key(KEY_NUMPAD8), Key(KEY_LCTRL), Key(KEY_NUMPAD5), World3DVehicle, Option::None, MouseAxisMode::None),
+        ax(155, "INPUT_VEH_MOVE_UD", Key(KEY_LSHIFT), Key(KEY_NUMPAD8), Key(KEY_LCTRL), Key(KEY_NUMPAD5), World3D, Option::None, MouseAxisMode::None),
         ax(160, "INPUT_VEH_GUN_LR", Key(KEY_LEFT), None, Key(KEY_RIGHT), None, World3DVehicle, Option::None, MouseAxisMode::X),
         ax(161, "INPUT_VEH_GUN_UD", Key(KEY_UP), None, Key(KEY_DOWN), None, World3DVehicle, Option::None, MouseAxisMode::YCamera),
-        ax(188, "INPUT_VEH_STUNT_UD", Key(KEY_LSHIFT), Key(KEY_NUMPAD8), Key(KEY_LCTRL), Key(KEY_NUMPAD5), World3DVehicle, Option::None, MouseAxisMode::None),
+        ax(188, "INPUT_VEH_STUNT_UD", Key(KEY_LSHIFT), Key(KEY_NUMPAD8), Key(KEY_LCTRL), Key(KEY_NUMPAD5), World3D, Option::None, MouseAxisMode::None),
         // Boat steering (progressive!)
         ax(274, "INPUT_VEH_BOAT_TURN_LR", Key(b'A' as u16), None, Key(b'D' as u16), None, World3DVehicle, Some(RAMP_CH_STEER), MouseAxisMode::None),
         // Aircraft roll & pitch (progressive, Numpad + Arrows secondary!)
@@ -679,6 +689,7 @@ impl KbmConfig {
             sens_drive: DEFAULT_SENS_DRIVE,
             invert_y: false,
             prompt_mode: PromptIconMode::Auto,
+            keybind_hud_enabled: true,
             digital,
             axes,
             special: SpecialKeys::default(),
@@ -787,6 +798,7 @@ impl KbmConfig {
         // Mirror coupled digital aliases so rebinding a visible action updates all coupled
         // runtime actions & HUD prompt icons atomically.
         let mirror_pairs: &[(u32, &[u32])] = &[
+            (40, &[42]),
             (51, &[53]),
             (52, &[87]),
             (56, &[58]),
@@ -798,7 +810,7 @@ impl KbmConfig {
             (158, &[291]),
             (159, &[292]),
             (170, &[171, 260]),
-            (177, &[261]),
+            (177, &[200, 201, 202, 203, 261]),
             (192, &[262]),
             (162, &[295, 186]),
             (163, &[296, 187]),
@@ -946,6 +958,7 @@ impl KbmConfig {
         self.sens_drive = DEFAULT_SENS_DRIVE;
         self.invert_y = false;
         self.prompt_mode = PromptIconMode::Auto;
+        self.keybind_hud_enabled = true;
         for b in &mut self.digital {
             b.primary = b.default_primary;
             b.secondary = b.default_secondary;
@@ -960,6 +973,7 @@ impl KbmConfig {
             || (self.sens_drive - other.sens_drive).abs() > 1e-4
             || self.invert_y != other.invert_y
             || self.prompt_mode != other.prompt_mode
+            || self.keybind_hud_enabled != other.keybind_hud_enabled
             || self.digital.len() != other.digital.len()
         {
             return false;
@@ -1002,7 +1016,7 @@ pub fn action_zh_label(action_id: u32, fallback_en: &'static str) -> &'static st
         55 => "向后看",
         56 => "打开手机",
         59 => "特殊能力",
-        40 => "角色切换轮盘",
+        40 => "角色切换 / 伴侣菜单",
         105 => "潜水 / 下潜",
         112 => "聚焦 / 兴趣视角",
         129 => "放大雷达",
@@ -1029,7 +1043,7 @@ pub fn action_zh_label(action_id: u32, fallback_en: &'static str) -> &'static st
         156 => "载具前倾 / 压车头",
         157 => "载具后仰 / 翘头",
         170 => "手刹",
-        177 => "喇叭 / 警笛",
+        177 => "喇叭 / 警笛 / 氮气加速",
         168 => "车灯 / 敞篷开关",
         162 => "车载瞄准",
         163 => "车载开火",
@@ -1306,6 +1320,10 @@ pub fn serialize_config_json(cfg: &KbmConfig) -> String {
         "  \"prompt_mode\": \"{}\",\n",
         cfg.prompt_mode.as_str()
     ));
+    s.push_str(&format!(
+        "  \"keybind_hud_enabled\": {},\n",
+        if cfg.keybind_hud_enabled { "true" } else { "false" }
+    ));
     s.push_str("  \"bindings\": {\n");
     // Emit all non-default bindings plus all user-visible bindings for easy inspection/editing.
     let mut rows: Vec<&LiveDigitalBinding> = cfg
@@ -1344,6 +1362,7 @@ pub fn parse_config_json(text: &str, cfg: &mut KbmConfig) -> Result<(), &'static
     let _ = bytes;
     let mut in_bindings = false;
     let mut parsed_any = false;
+    let mut loaded_version: u32 = 1;
     for raw_line in trimmed.lines() {
         let line = raw_line.trim().trim_end_matches(',');
         if line.is_empty() || line == "{" || line == "}" {
@@ -1383,6 +1402,7 @@ pub fn parse_config_json(text: &str, cfg: &mut KbmConfig) -> Result<(), &'static
                     "version" => {
                         if let Ok(ver) = v.parse::<u32>() {
                             cfg.version = ver;
+                            loaded_version = ver;
                             parsed_any = true;
                         }
                     }
@@ -1425,6 +1445,15 @@ pub fn parse_config_json(text: &str, cfg: &mut KbmConfig) -> Result<(), &'static
                             parsed_any = true;
                         }
                     }
+                    "keybind_hud_enabled" => {
+                        if v == "true" {
+                            cfg.keybind_hud_enabled = true;
+                            parsed_any = true;
+                        } else if v == "false" {
+                            cfg.keybind_hud_enabled = false;
+                            parsed_any = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1432,6 +1461,25 @@ pub fn parse_config_json(text: &str, cfg: &mut KbmConfig) -> Result<(), &'static
     }
     if !parsed_any {
         return Err("no valid config fields parsed");
+    }
+    // Migrate v1 configs that saved the old untouched default `40: [LALT, RALT]` / `41: [LALT, NONE]`
+    // so Right Alt stays cleanly unbound by default and 41 is driven exclusively by the mouse channel.
+    if loaded_version < 2 {
+        if let Some(&idx40) = cfg.action_index.get(&40) {
+            if cfg.digital[idx40].primary == InputCond::Key(KEY_LALT)
+                && cfg.digital[idx40].secondary == InputCond::Key(KEY_RALT)
+            {
+                cfg.digital[idx40].secondary = InputCond::None;
+            }
+        }
+        if let Some(&idx41) = cfg.action_index.get(&41) {
+            if cfg.digital[idx41].primary == InputCond::Key(KEY_LALT)
+                && cfg.digital[idx41].secondary == InputCond::None
+            {
+                cfg.digital[idx41].primary = InputCond::None;
+            }
+        }
+        cfg.version = CONFIG_VERSION;
     }
     cfg.sync_derived_bindings();
     Ok(())

@@ -1,34 +1,25 @@
-# Build outputs & Rust target directories
+# Build outputs & runtime working directory
 target/
 build/
-*.exe
-*.dll
 *.pdb
-*.lib
-*.exp
-*.obj
-*.dmp
 *.log
-
-# Game assets, redistributables, user mods & cooked outputs (NEVER commit)
-assets/
-redist/
-Mods/
-*.rpf
-*.ttpf
-*.g6rg
+*.ppm
+*.png
 *.mp4
-*.pak
-*.bin
-*.zip
-*.tar.gz
-*.sha256
 
-# Python & IDE caches
+# Large binary game data, relinked executables, shader packs, & texture packs
+assets/*.rpf
+assets/*.pak
+assets/shaders.names.tsv
+assets/shaders.comp_names.*.tsv
+assets/shaders.gfx_names.*.tsv
+assets/*.exe
+assets/*.dll
+assets/*.idx
+assets/*.bin
+assets/movies_pc/
+assets/pack/
+assets/data/
+assets/pc_rt_geom/
+assets/d3d12/
 __pycache__/
-*.pyc
-.pytest_cache/
-.vs/
-.vscode/
-.idea/
-.agents/

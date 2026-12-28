@@ -212,7 +212,7 @@ pub(crate) enum PatchAction {
     PcR203DrawTriFanIndexed,
     /// R2-03: redirect 5-byte `call 0x04f54050` at `QUADLIST` producer sites to shared `.gta6pc`
     /// static-IB `DrawIndexedInstanced` (`0x0248ce00`) helper using `g_QuadListStaticIB` (`0x075e77c8`).
-    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub),
+    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub), PcGi3FullResSr(gi3_fullres_sr_patches::Gi3FullResSrStub),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -9243,6 +9243,95 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             suffix: &[],
         },
     },
+    // Native Settings UI ValueConverter registry (`fwuiValueConversionRegistry::Find 0x018748b0`)
+    // All 3 lookup sites so native `Stepper (0xe87016bd)` and `Toggle (0x21fd55a2)` controls render
+    // dynamic right-aligned UTF-8 option labels and `Button (0xb45c2d5a)` bottom-bar hints cleanly:
+    FnPatchSpec {
+        label: "pc_settings_vc_find_0x100ba31",
+        phase: "Plat",
+        rva: 0x0100_ba31,
+        expected: &[0xe9, 0x7a, 0x8e, 0x86, 0x00],
+        action: PatchAction::TailJumpExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_find_value_converter",
+            prefix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "pc_settings_vc_find_0x1874806",
+        phase: "Plat",
+        rva: 0x0187_4806,
+        expected: &[0xe8, 0x95, 0x00, 0x00, 0x00],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_find_value_converter",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "pc_settings_vc_find_0x22e4c0e",
+        phase: "Plat",
+        rva: 0x022e_4c0e,
+        expected: &[0xe8, 0x8d, 0xfc, 0x58, 0xff],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_find_value_converter",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    // Native Settings UI `Button (0xb45c2d5a)` click dispatch: ALL 4 callers of
+    // `rage__fwuiFlowOp::Execute (0x0230bb90)` (`0x02329e8d`, `0x02332c2d`, `0x02339555`, `0x02a261d5`)
+    // for zero-radio-circle action & keybind rows:
+    FnPatchSpec {
+        label: "pc_settings_flow_op_0x2329e8d",
+        phase: "Plat",
+        rva: 0x0232_9e8d,
+        expected: &[0xe8, 0xfe, 0x1c, 0xfe, 0xff],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_on_flow_op",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "pc_settings_flow_op_0x2332c2d",
+        phase: "Plat",
+        rva: 0x0233_2c2d,
+        expected: &[0xe8, 0x5e, 0x8f, 0xfd, 0xff],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_on_flow_op",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "pc_settings_flow_op_0x2339555",
+        phase: "Plat",
+        rva: 0x0233_9555,
+        expected: &[0xe8, 0x36, 0x26, 0xfd, 0xff],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_on_flow_op",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "pc_settings_flow_op_0x2a261d5",
+        phase: "Plat",
+        rva: 0x02a2_61d5,
+        expected: &[0xe8, 0xb6, 0x59, 0x8e, 0xff],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_settings_on_flow_op",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
     // =========================================================================
     // Phase 1 Upscaling: PC Native AMD FidelityFX FSR 3.1+ & Render Scale
     // =========================================================================
@@ -9392,6 +9481,7 @@ mod r2_09_pc_v2_patches;
 mod r65_exe_cleanup_patches;
 mod r68_p2_tail_patches;
 mod veh_2lyr_pool_patches;
+mod gi3_fullres_sr_patches;
 
 #[derive(Debug, Clone, Copy)]
 struct Section {
@@ -9451,6 +9541,7 @@ fn all_patches(
     out.extend(r2_04_patches::R2_04_PATCHES.iter());
     out.extend(r2_08_patches::R2_08_PATCHES.iter());
     out.extend(r2_10_patches::R2_10_PATCHES.iter());
+    out.extend(gi3_fullres_sr_patches::GI3_FULLRES_SR_PATCHES.iter());
     if test_harness {
         out.extend(test_harness_patches::TEST_HARNESS_PATCHES.iter());
     }
@@ -9469,6 +9560,7 @@ fn patch_count(profile: ResolvedCpuProfile, test_harness: bool, pc_ttpf_v2: bool
         + r2_04_patches::R2_04_PATCHES.len()
         + r2_08_patches::R2_08_PATCHES.len()
         + r2_10_patches::R2_10_PATCHES.len()
+        + gi3_fullres_sr_patches::GI3_FULLRES_SR_PATCHES.len()
         + if test_harness {
             test_harness_patches::TEST_HARNESS_PATCHES.len()
         } else {
@@ -9542,7 +9634,8 @@ fn validate_patch_table() -> Result<()> {
             | PatchAction::PcF03WindNew(_)
             | PatchAction::PcR65ExeCleanup(_)
             | PatchAction::PcR68P2Tail(_)
-            | PatchAction::PcVeh2LyrPool(_) => 5,
+            | PatchAction::PcVeh2LyrPool(_)
+            | PatchAction::PcGi3FullResSr(_) => 5,
             PatchAction::PcR210EmbeddedSh { .. } => 13,
             PatchAction::LeaTempPathW { prefix } => prefix.len() + 4,
         };
@@ -10130,6 +10223,12 @@ fn main() -> Result<()> {
             PatchAction::PcVeh2LyrPool(kind) => {
                 let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
                     veh_2lyr_pool_patches::emit_veh_2lyr_pool_stub(rva, kind)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcGi3FullResSr(kind) => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    gi3_fullres_sr_patches::emit_gi3_fullres_sr_stub(rva, kind)
                 })?;
                 stub_rvas.insert(p.rva, stub_rva);
             }
@@ -10943,7 +11042,8 @@ fn main() -> Result<()> {
             | PatchAction::PcF03WindNew(_)
             | PatchAction::PcR65ExeCleanup(_)
             | PatchAction::PcR68P2Tail(_)
-            | PatchAction::PcVeh2LyrPool(_) => {
+            | PatchAction::PcVeh2LyrPool(_)
+            | PatchAction::PcGi3FullResSr(_) => {
                 let target_rva = stub_rvas[&p.rva];
                 let rel = (target_rva as i64) - ((p.rva as i64) + 5);
                 anyhow::ensure!(

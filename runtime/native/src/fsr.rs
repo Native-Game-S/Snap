@@ -1,4 +1,4 @@
-//! Native PC AMD FidelityFX / FSR 3.1+ loader and render-scale controller.
+//! Native PC AMD FidelityFX FSR (auto-detecting FSR 4 / FSR 3.1) loader and render-scale controller.
 //!
 //! Invokes official PC FidelityFX SDK 2.0 (`amd_fidelityfx_loader_dx12.dll` +
 //! sibling `amd_fidelityfx_upscaler_dx12.dll`, with fallback to legacy
@@ -10,11 +10,12 @@
 #![allow(non_snake_case)]
 
 use parking_lot::Mutex;
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+use windows::core::Interface;
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LoadLibraryW,
@@ -152,7 +153,7 @@ struct FfxDispatchDescUpscaleView {
 type FnCreate = unsafe extern "system" fn(*mut *mut c_void, *mut FfxApiHeader, *const c_void) -> u32;
 type FnDestroy = unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> u32;
 type FnDispatch = unsafe extern "system" fn(*mut *mut c_void, *const FfxApiHeader) -> u32;
-type FnQuery = unsafe extern "system" fn(*mut *mut c_void, *mut FfxApiHeader) -> u32;
+pub(crate) type FnQuery = unsafe extern "system" fn(*mut *mut c_void, *mut FfxApiHeader) -> u32;
 
 struct PcFfxDll {
     _hmod: HMODULE,
@@ -166,6 +167,7 @@ unsafe impl Send for PcFfxDll {}
 unsafe impl Sync for PcFfxDll {}
 
 static PC_FFX: OnceLock<Option<PcFfxDll>> = OnceLock::new();
+static DETECTED_UPSCALER_VER: OnceLock<(u8, String)> = OnceLock::new();
 static UPSCALE_MODE_CFG: OnceLock<Mutex<UpscaleMode>> = OnceLock::new();
 static RENDER_SCALE_CFG: OnceLock<Mutex<RenderScaleConfig>> = OnceLock::new();
 static FSR_SHARPNESS_CFG: OnceLock<Mutex<f32>> = OnceLock::new();
@@ -700,6 +702,144 @@ pub fn is_available() -> bool {
     pc_ffx().is_some()
 }
 
+/// Parses the major FSR / FidelityFX generation number from a provider version string
+/// returned by `ffxQuery(FFX_API_QUERY_DESC_TYPE_GETVERSIONS)` (e.g. `"4.1.2"` -> `4`,
+/// `"4.0.2"` -> `4`, `"FSR4-i8"` -> `4`, `"3.1.6"` -> `3`, `"2.3.4"` -> `2`).
+pub fn parse_ffx_major_version(raw: &str) -> u8 {
+    let s = raw.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    let lead_digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if let Ok(v) = lead_digits.parse::<u8>() {
+        if v > 0 {
+            return v;
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("fsr") {
+        let digits: String = rest
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(v) = digits.parse::<u8>() {
+            return v;
+        }
+    }
+    0
+}
+
+/// Queries the official FFX SDK 2.0 `ffxQuery(FFX_API_QUERY_DESC_TYPE_GETVERSIONS)` API
+/// against the live PC `ID3D12Device*` and returns the highest-priority supported provider
+/// `(major, version_name)` (index `0`, matching `GetProviderImpl` selection order).
+/// Returns `None` if the D3D12 device is not initialized yet so callers can retry later.
+pub(crate) fn query_ffx_top_version(
+    query_fn: FnQuery,
+    create_desc_type: u64,
+    log_tag: &str,
+) -> Option<(u8, String)> {
+    let g = crate::device::try_gpu()?;
+    let device_raw = g.device.as_raw();
+    if device_raw.is_null() {
+        return None;
+    }
+
+    let mut count: u64 = 0;
+    let mut q_count = FfxQueryVersions {
+        header: FfxApiHeader {
+            r#type: FFX_API_QUERY_DESC_TYPE_GETVERSIONS,
+            p_next: std::ptr::null_mut(),
+        },
+        create_desc_type,
+        device: device_raw,
+        output_count: &mut count,
+        version_ids: std::ptr::null_mut(),
+        version_names: std::ptr::null_mut(),
+    };
+    let rc1 = unsafe { query_fn(std::ptr::null_mut(), &mut q_count.header) };
+    if rc1 != FFX_API_RETURN_OK || count == 0 {
+        safety::log_line(&format!(
+            "{log_tag} ffxQuery(GETVERSIONS, desc={create_desc_type:#x}) count query returned rc={rc1} count={count}"
+        ));
+        return Some((0, String::new()));
+    }
+
+    let cap = (count as usize).min(32);
+    let mut ids = vec![0u64; cap];
+    let mut names: Vec<*const i8> = vec![std::ptr::null(); cap];
+    let mut out_count: u64 = cap as u64;
+    let mut q_fill = FfxQueryVersions {
+        header: FfxApiHeader {
+            r#type: FFX_API_QUERY_DESC_TYPE_GETVERSIONS,
+            p_next: std::ptr::null_mut(),
+        },
+        create_desc_type,
+        device: device_raw,
+        output_count: &mut out_count,
+        version_ids: ids.as_mut_ptr(),
+        version_names: names.as_mut_ptr(),
+    };
+    let rc2 = unsafe { query_fn(std::ptr::null_mut(), &mut q_fill.header) };
+    if rc2 != FFX_API_RETURN_OK || out_count == 0 {
+        safety::log_line(&format!(
+            "{log_tag} ffxQuery(GETVERSIONS, desc={create_desc_type:#x}) fill query returned rc={rc2} count={out_count}"
+        ));
+        return Some((0, String::new()));
+    }
+
+    let n = (out_count as usize).min(cap);
+    let mut all_names = Vec::with_capacity(n);
+    for &p in &names[..n] {
+        let s = if p.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().trim().to_string()
+        };
+        all_names.push(s);
+    }
+    let top_name = all_names.first().cloned().unwrap_or_default();
+    let top_id = ids.first().copied().unwrap_or(0);
+    let major = parse_ffx_major_version(&top_name);
+    safety::log_line(&format!(
+        "{log_tag} detected runtime provider: {top_name} (major={major}, id={top_id:#x}, candidates=[{}])",
+        all_names.join(", ")
+    ));
+    Some((major, top_name))
+}
+
+/// Returns `(major, version_name)` for the active PC GPU's highest-priority supported
+/// FFX Upscaler provider (e.g. `(4, "4.1.2")` on RDNA4 / RX 9070, `(3, "3.1.6")` on
+/// FSR 3.1 GPUs). Cached once the D3D12 device is live; zero DLL loads unless called.
+pub fn detected_upscaler_version() -> (u8, String) {
+    if let Some(cached) = DETECTED_UPSCALER_VER.get() {
+        return cached.clone();
+    }
+    let Some(dll) = pc_ffx() else {
+        return (0, String::new());
+    };
+    let Some(detected) =
+        query_ffx_top_version(dll.query, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, "[NativeFSR]")
+    else {
+        return (0, String::new());
+    };
+    DETECTED_UPSCALER_VER.get_or_init(|| detected).clone()
+}
+
+pub fn upscaler_short_tag_for_major(major: u8) -> &'static str {
+    match major {
+        4..=9 => "FSR4",
+        3 => "FSR3",
+        2 => "FSR2",
+        _ => "FSR",
+    }
+}
+
+pub fn detected_upscaler_short_tag() -> &'static str {
+    let (major, _) = detected_upscaler_version();
+    upscaler_short_tag_for_major(major)
+}
+
 /// Replaces `0x007e9411..0x007e9429` inside `SelectUpscalerMode` (`0x007e93f0`).
 /// Returns `6` (TAA2) by default, or `7` (FSR) only when explicitly requested,
 /// advertised in `avail_mask` (`bit 0x40`), and backed by official PC FFX DLLs.
@@ -772,27 +912,51 @@ pub fn active_upscaler_summary(display_w: u32, display_h: u32) -> String {
     let mode = LAST_SELECTED_MODE.load(Ordering::Relaxed);
     let cfg = render_scale_config();
     let fg_str = if crate::framegen::is_actively_generating() {
-        "ON(FSR3_Explicit)"
+        let (fg_maj, fg_ver) = crate::framegen::detected_fg_version();
+        match (fg_maj, fg_ver.is_empty()) {
+            (4..=9, false) => format!("ON(FSR4_ML_FG {fg_ver})"),
+            (4..=9, true) => "ON(FSR4_ML_FG)".to_string(),
+            (3, false) => format!("ON(FSR3_FG {fg_ver})"),
+            (3, true) => "ON(FSR3_FG)".to_string(),
+            (_, false) => format!("ON(FSR_FG {fg_ver})"),
+            (_, true) => "ON(FSR_FG)".to_string(),
+        }
     } else if crate::framegen::requested_mode() == crate::framegen::FrameGenMode::Fsr3Fg {
         if crate::framegen::is_available() {
-            "ARMED(FSR3_Explicit)"
+            let (fg_maj, fg_ver) = crate::framegen::detected_fg_version();
+            match (fg_maj, fg_ver.is_empty()) {
+                (4..=9, false) => format!("ARMED(FSR4_ML_FG {fg_ver})"),
+                (3, false) => format!("ARMED(FSR3_FG {fg_ver})"),
+                _ => "ARMED(FSR_FG)".to_string(),
+            }
         } else {
-            "UNAVAILABLE"
+            "UNAVAILABLE".to_string()
         }
     } else {
-        "OFF"
+        "OFF".to_string()
     };
     if mode != RAGE_UPSCALER_FSR && cfg.scaling_mode == 0 && cfg.scale >= 0.9999 {
         return format!("1:1 Native, External Upscaler=OFF, FrameGen={fg_str}");
     }
     let (rw, rh) = compute_render_dims(display_w, display_h, cfg.scale);
     if mode == RAGE_UPSCALER_FSR {
-        format!(
-            "Render={rw}x{rh} ({}, {:.2}%), Upscaler=FSR3(RCAS={:.2}), FrameGen={fg_str}",
-            cfg.label,
-            cfg.scale * 100.0,
-            fsr_sharpness()
-        )
+        let (fsr_maj, fsr_ver) = detected_upscaler_version();
+        let tag = upscaler_short_tag_for_major(fsr_maj);
+        if fsr_ver.is_empty() {
+            format!(
+                "Render={rw}x{rh} ({}, {:.2}%), Upscaler={tag}(RCAS={:.2}), FrameGen={fg_str}",
+                cfg.label,
+                cfg.scale * 100.0,
+                fsr_sharpness()
+            )
+        } else {
+            format!(
+                "Render={rw}x{rh} ({}, {:.2}%), Upscaler={tag}({fsr_ver}, RCAS={:.2}), FrameGen={fg_str}",
+                cfg.label,
+                cfg.scale * 100.0,
+                fsr_sharpness()
+            )
+        }
     } else {
         format!(
             "Render={rw}x{rh} ({}, {:.2}%), Upscaler=TAA2, FrameGen={fg_str}",
@@ -860,8 +1024,10 @@ pub unsafe extern "system" fn gta6_native_fsr_create(
             CREATE_ERR.fetch_add(1, Ordering::Relaxed);
         }
         let ctx_ptr = unsafe { *context } as usize;
+        let (det_maj, det_ver) = detected_upscaler_version();
+        let det_tag = upscaler_short_tag_for_major(det_maj);
         safety::log_line(&format!(
-            "[NativeFSR] ffxCreateContext: res={res} ctx={ctx_ptr:#x} sdk2_loader={} flags={flags:#x} maxRender={mrw}x{mrh} maxUpscale={muw}x{muh} chain=[{}]",
+            "[NativeFSR] ffxCreateContext: res={res} ctx={ctx_ptr:#x} provider={det_tag}({det_ver}) sdk2_loader={} flags={flags:#x} maxRender={mrw}x{mrh} maxUpscale={muw}x{muh} chain=[{}]",
             dll.is_sdk2_loader,
             chain_types.join(" -> ")
         ));
@@ -882,6 +1048,16 @@ pub unsafe extern "system" fn gta6_native_fsr_destroy(
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
     if let Some(dll) = pc_ffx() {
+        // Ensure all already-submitted Direct CLs referencing this FSR context finish on GPU
+        // before `ffxDestroyContext` frees internal D3D12 heaps/textures (prevents 0x887A0006
+        // `DXGI_ERROR_DEVICE_HUNG` on live FSR -> TAA2 / scale switches).
+        let ctx_non_null = !unsafe { (*context).is_null() };
+        if ctx_non_null && !safety::is_submission_frozen() && crate::device::try_gpu().is_some() {
+            let fv = crate::device::signal_main_fence();
+            if fv > 0 {
+                crate::device::wait_queue_fence_inner(0, fv, false);
+            }
+        }
         let res = unsafe { (dll.destroy)(context, mem_cb) };
         safety::log_line(&format!("[NativeFSR] ffxDestroyContext: res={res}"));
         return res;
@@ -1044,5 +1220,22 @@ mod tests {
         assert_eq!(compute_render_dims(3840, 2160, 3.0 / 4.0), (2880, 1620));
         assert_eq!(compute_render_dims(3840, 2160, 2.0 / 3.0), (2560, 1440));
         assert_eq!(compute_render_dims(3840, 2160, 0.5), (1920, 1080));
+    }
+
+    #[test]
+    fn ffx_version_parser_and_short_tags() {
+        assert_eq!(parse_ffx_major_version("4.1.2"), 4);
+        assert_eq!(parse_ffx_major_version("4.0.2"), 4);
+        assert_eq!(parse_ffx_major_version("FSR4-i8"), 4);
+        assert_eq!(parse_ffx_major_version("3.1.6"), 3);
+        assert_eq!(parse_ffx_major_version("FSR 3.1.5"), 3);
+        assert_eq!(parse_ffx_major_version("2.3.4"), 2);
+        assert_eq!(parse_ffx_major_version(""), 0);
+        assert_eq!(parse_ffx_major_version("unknown"), 0);
+
+        assert_eq!(upscaler_short_tag_for_major(4), "FSR4");
+        assert_eq!(upscaler_short_tag_for_major(3), "FSR3");
+        assert_eq!(upscaler_short_tag_for_major(2), "FSR2");
+        assert_eq!(upscaler_short_tag_for_major(0), "FSR");
     }
 }

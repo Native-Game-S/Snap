@@ -156,6 +156,10 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     if rule != super::ei_fold::EiFoldRule::None {
         super::ei_fold::apply_ei_fold(&mut ir.shader, &mut ir.root_srvs, rule, false)?;
     }
+    let sr_rule = super::sr_fullres::current_sr_fullres_rule();
+    if sr_rule != super::sr_fullres::SrFullResRule::None {
+        super::sr_fullres::apply_sr_fullres(&mut ir.shader, sr_rule, false)?;
+    }
     #[cfg(test)]
     let nonuniform_handles = ir.shader.nonuniform_handles;
     #[cfg(test)]
@@ -316,8 +320,10 @@ struct Lower<'a> {
     /// loop a lane can be cut out of): the barrier there keeps its fences
     /// and does not wait for the group ([`super::group_sync`]).
     fence_only: HashSet<usize>,
-    /// A group barrier before every LDS access (a console wave run as two host waves).
+    /// A group barrier before conflicting LDS accesses (a console wave run as two host waves).
     split_lds: bool,
+    /// Exact `(block_idx, inst_idx)` sites needing a `split_lds` barrier before the LDS op.
+    split_lds_barriers: HashSet<(usize, usize)>,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
@@ -331,9 +337,11 @@ struct Lower<'a> {
     /// The instruction being lowered may read a lane mask as a number under
     /// `local` (a bit count, a first set bit, `v_mbcnt`).
     local_ok: bool,
-    /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
-    /// read of one needs nothing from the other host wave.
+    /// With `exchange`: VGPR values every lane holds alike ([`lane_pairs::wave_uniform_info`]);
+    /// a first-lane read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// `(block_idx, inst_idx)` `v_readfirstlane_b32` sites provably uniform across the wave.
+    safe_rfl_sites: HashSet<(usize, usize)>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -898,61 +906,6 @@ fn need(block: usize) {
     });
 }
 
-/// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
-/// written by an instruction every arriving lane runs (no guard), lane by lane, from scalars,
-/// constants and such values; or loaded from an address made of them. The compiler keeps
-/// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
-/// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
-/// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut same: HashSet<Value> = HashSet::new();
-    for b in crate::ir::reverse_postorder(&p.blocks) {
-        let block = &p.blocks[b];
-        let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
-        for phi in &block.phis {
-            if matches!(phi.reg, Reg::V(_)) && whole && phi.args.iter().all(|a| same.contains(a)) {
-                same.insert(phi.value);
-            }
-        }
-        for (i, inst) in block.insts.iter().enumerate() {
-            let name = inst.name();
-            let ops: Vec<Operand> = match &inst.fields {
-                Fields::Valu(v)
-                    if v.dpp.is_none()
-                        && v.sdwa.is_none()
-                        && !name.starts_with("v_mbcnt")
-                        && !name.starts_with("v_cmpx")
-                        && !name.contains("lane") =>
-                {
-                    v.src.clone()
-                }
-                _ => continue,
-            };
-            if st.guards[b][i].is_some() {
-                continue; // lanes outside EXEC keep another value
-            }
-            let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
-                _ => true,
-            });
-            if alike {
-                same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
-            }
-        }
-    }
-    same
-}
-
 /// What a register value holds, for [`wave_local`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wave {
@@ -1357,9 +1310,283 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
     Some(meet)
 }
 
+/// Minimal set of `(block_idx, inst_idx)` LDS sites and per-block exit/entry
+/// `lds_meet` barriers required under `split_lds` (a 64-lane console wave
+/// executing as two 32-lane host waves). Uses a 5-state monotone dataflow
+/// lattice (`None` < `{Read, WriteSame(v), CommAtomic(op)}` < `Dirty`):
+/// - `ds_read` (and read-only `!all` regions) only need a barrier after a write/atomic,
+///   eliminating all RAR barriers between consecutive reads and read-only `if` regions.
+/// - Consecutive `ds_write*` writing the exact same wave-uniform `Value` (e.g. LDS
+///   zero-initialization) never conflict (WAW of identical bits is order-independent).
+/// - Consecutive identical non-returning commutative LDS atomics (`ds_add_u32`, etc.)
+///   never conflict.
+/// - Explicit full `GroupSync` `s_barrier`s reset state to `None`.
+fn compute_split_lds_plan(
+    native: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+    no_barrier: &HashSet<usize>,
+    fence_only: &HashSet<usize>,
+    lds_meet: &mut Option<(Vec<bool>, Vec<(bool, bool)>)>,
+) -> HashSet<(usize, usize)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LdsHazard {
+        None,
+        Read,
+        WriteSame(Value),
+        CommAtomic(&'static str),
+        Dirty,
+    }
+    impl LdsHazard {
+        fn join(self, other: Self) -> Self {
+            if self == other {
+                self
+            } else if self == LdsHazard::None {
+                other
+            } else if other == LdsHazard::None {
+                self
+            } else {
+                LdsHazard::Dirty
+            }
+        }
+    }
+
+    let n = p.blocks.len();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let uniform_all = lane_pairs::wave_uniform_info(native, p, st).all_lanes;
+    let is_lds_rw = |inst: &Inst| {
+        matches!(inst.fields, Fields::Ds { .. })
+            && !(inst.name().starts_with("ds_swizzle") || inst.name().contains("permute"))
+    };
+    let is_comm_atomic = |name: &str| {
+        matches!(
+            name,
+            "ds_add_u32"
+                | "ds_min_i32"
+                | "ds_max_i32"
+                | "ds_min_u32"
+                | "ds_max_u32"
+                | "ds_and_b32"
+                | "ds_or_b32"
+                | "ds_xor_b32"
+                | "ds_add_u64"
+                | "ds_min_i64"
+                | "ds_max_i64"
+                | "ds_min_u64"
+                | "ds_max_u64"
+                | "ds_and_b64"
+                | "ds_or_b64"
+                | "ds_xor_b64"
+        )
+    };
+    let same_uniform_write_val = |inst: &Inst| -> Option<Value> {
+        if !matches!(
+            inst.name(),
+            "ds_write_b32"
+                | "ds_write_b64"
+                | "ds_write_b96"
+                | "ds_write_b128"
+                | "ds_write2_b32"
+                | "ds_write2st64_b32"
+                | "ds_write2_b64"
+                | "ds_write2st64_b64"
+        ) {
+            return None;
+        }
+        let Fields::Ds { data, .. } = &inst.fields else {
+            return None;
+        };
+        if data.is_empty() {
+            return None;
+        }
+        let mut val: Option<Value> = None;
+        for op in data {
+            let Operand::Vector { reg, dwords } = *op else {
+                return None;
+            };
+            for k in 0..dwords {
+                let v = inst.read(Reg::V(reg + k))?;
+                if !uniform_all.contains(&v) {
+                    return None;
+                }
+                match val {
+                    None => val = Some(v),
+                    Some(prev) if prev == v => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        val
+    };
+
+    // If `lds_meet` is active, classify each `!all` connected region as read-only or write-only.
+    let (region_of, reg_reads, reg_writes) = if let Some((all, _)) = lds_meet.as_ref() {
+        let mut region: Vec<usize> = (0..n).collect();
+        fn find(region: &mut [usize], mut b: usize) -> usize {
+            while region[b] != b {
+                region[b] = region[region[b]];
+                b = region[b];
+            }
+            b
+        }
+        for (b, e) in st.exits.iter().enumerate().take(n) {
+            let succs: &[usize] = match *e {
+                LaneExit::Jump(t) => &[t][..],
+                LaneExit::Branch { taken, not_taken, .. } => &[taken, not_taken][..],
+                LaneExit::End | LaneExit::Indirect => &[],
+            };
+            for &t in succs {
+                if !all[b] && !all[t] {
+                    let (x, y) = (find(&mut region, b), find(&mut region, t));
+                    region[x] = y;
+                }
+            }
+        }
+        let mut reads = vec![false; n];
+        let mut writes = vec![false; n];
+        for (b, blk) in p.blocks.iter().enumerate().take(n) {
+            if all[b] {
+                continue;
+            }
+            let r = find(&mut region, b);
+            for inst in &blk.insts {
+                if !is_lds_rw(inst) {
+                    continue;
+                }
+                if inst.name().starts_with("ds_read") {
+                    reads[r] = true;
+                } else {
+                    writes[r] = true;
+                }
+            }
+        }
+        for b in 0..n {
+            let r = find(&mut region, b);
+            region[b] = r;
+        }
+        (Some(region), reads, writes)
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
+
+    let mut state_out = vec![LdsHazard::None; n];
+    let mut reached = vec![false; n];
+    let full_sync_enabled = super::group_sync() != 0;
+
+    let run_pass = |state_out: &mut [LdsHazard],
+                    reached: &mut [bool],
+                    record: bool|
+     -> (bool, HashSet<(usize, usize)>, Vec<(bool, bool)>) {
+        let mut changed = false;
+        let mut sites = HashSet::new();
+        let mut meet_out = vec![(false, false); n];
+        for &b in &order {
+            let mut st_cur = LdsHazard::None;
+            for &pr in &p.blocks[b].preds {
+                if reached[pr] {
+                    st_cur = st_cur.join(state_out[pr]);
+                }
+            }
+            if let LdsHazard::WriteSame(v) = st_cur
+                && p.blocks[b].phis.iter().any(|phi| phi.value == v)
+            {
+                st_cur = LdsHazard::Dirty;
+            }
+            let in_all = lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                let name = inst.name();
+                if name == "s_barrier"
+                    && full_sync_enabled
+                    && !no_barrier.contains(&b)
+                    && !fence_only.contains(&b)
+                {
+                    st_cur = LdsHazard::None;
+                } else if is_lds_rw(inst) {
+                    if in_all {
+                        if name.starts_with("ds_read") {
+                            if !matches!(st_cur, LdsHazard::None | LdsHazard::Read) && record {
+                                sites.insert((b, i));
+                            }
+                            st_cur = LdsHazard::Read;
+                        } else if let Some(v) = same_uniform_write_val(inst) {
+                            if st_cur != LdsHazard::None && st_cur != LdsHazard::WriteSame(v) && record {
+                                sites.insert((b, i));
+                            }
+                            st_cur = LdsHazard::WriteSame(v);
+                        } else if is_comm_atomic(name) {
+                            if st_cur != LdsHazard::None && st_cur != LdsHazard::CommAtomic(name) && record {
+                                sites.insert((b, i));
+                            }
+                            st_cur = LdsHazard::CommAtomic(name);
+                        } else {
+                            if st_cur != LdsHazard::None && record {
+                                sites.insert((b, i));
+                            }
+                            st_cur = LdsHazard::Dirty;
+                        }
+                    } else if name.starts_with("ds_read") {
+                        st_cur = st_cur.join(LdsHazard::Read);
+                    } else {
+                        st_cur = LdsHazard::Dirty;
+                    }
+                }
+                if let LdsHazard::WriteSame(v) = st_cur
+                    && inst.writes.iter().any(|&(_, wv)| wv == v)
+                {
+                    st_cur = LdsHazard::Dirty;
+                }
+            }
+            if let (Some((all, _)), Some(reg)) = (lds_meet.as_ref(), region_of.as_ref())
+                && all[b]
+            {
+                let succs: &[usize] = match st.exits[b] {
+                    LaneExit::Jump(t) => &[t][..],
+                    LaneExit::Branch { taken, not_taken, .. } => &[taken, not_taken][..],
+                    LaneExit::End | LaneExit::Indirect => &[],
+                };
+                let mut need_exit_meet = false;
+                for &t in succs {
+                    if !all[t] {
+                        let r = reg[t];
+                        if (reg_reads[r] && !matches!(st_cur, LdsHazard::None | LdsHazard::Read))
+                            || (reg_writes[r] && st_cur != LdsHazard::None)
+                        {
+                            need_exit_meet = true;
+                        }
+                    }
+                }
+                if need_exit_meet {
+                    if record {
+                        meet_out[b].1 = true;
+                    }
+                    st_cur = LdsHazard::None;
+                }
+            }
+            if !reached[b] || state_out[b] != st_cur {
+                reached[b] = true;
+                state_out[b] = st_cur;
+                changed = true;
+            }
+        }
+        (changed, sites, meet_out)
+    };
+
+    for _ in 0..(n * 2 + 8) {
+        let (changed, _, _) = run_pass(&mut state_out, &mut reached, false);
+        if !changed {
+            break;
+        }
+    }
+    let (_, sites, meet_out) = run_pass(&mut state_out, &mut reached, true);
+    if let Some((_, meet)) = lds_meet.as_mut() {
+        *meet = meet_out;
+    }
+    sites
+}
+
 /// Masks held as numbers or constant lane sets in guards or lane branches: the lane tests its
 /// own bit by its console lane.
-fn lane_constant_masks(st: &Structured) -> bool {
+pub(super) fn lane_constant_masks(st: &Structured) -> bool {
     let whens = st.exits.iter().filter_map(|e| match *e {
         LaneExit::Branch { when, .. } => Some(when),
         _ => None,
@@ -1369,6 +1596,47 @@ fn lane_constant_masks(st: &Structured) -> bool {
     // the lane's own bit of it.
     // shortcut: masks only selects read (`v_cndmask_b32`, carries in) are not followed; such
     // a program still stops with "a constant lane mask" or "an opaque lane mask".
+    let (mut seen, mut joins) = (HashSet::new(), HashSet::new());
+    while let Some(g) = work.pop() {
+        if !seen.insert(g) {
+            continue;
+        }
+        for a in st.bools.support(g) {
+            match a {
+                Atom::Opaque(_) | Atom::Constant(_) => return true,
+                Atom::Phi(id) if joins.insert(id) => {
+                    if let Some(edges) = st.phi_masks.get(&id) {
+                        work.extend(edges.iter().copied());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Like [`lane_constant_masks`], ignoring guards on instructions strictly inside
+/// whole-wave sections (`wave::sections(p, b)`), which are lowered wholesale via
+/// native DXIL wave ops and never evaluate per-instruction guards.
+pub(super) fn lane_constant_masks_outside_sections(p: &Program, st: &Structured) -> bool {
+    let mut work: Vec<Bool> = Vec::new();
+    for (b, guards) in st.guards.iter().enumerate() {
+        let secs = super::wave::sections(p, b);
+        for (i, g) in guards.iter().enumerate() {
+            if let Some(&gb) = g.as_ref() {
+                let in_sec = secs.iter().any(|(&start, sec)| i > start && i < sec.end);
+                if !in_sec {
+                    work.push(gb);
+                }
+            }
+        }
+    }
+    for e in &st.exits {
+        if let LaneExit::Branch { when, .. } = *e {
+            work.push(when);
+        }
+    }
     let (mut seen, mut joins) = (HashSet::new(), HashSet::new());
     while let Some(g) = work.pop() {
         if !seen.insert(g) {
@@ -1769,7 +2037,7 @@ impl<'a> Lower<'a> {
         let mut halves: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            s.lds_dwords = (cs.lds_bytes() / 4).max(super::sr_fullres::min_lds_dwords());
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1853,8 +2121,14 @@ impl<'a> Lower<'a> {
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
-                                exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                // (except under `LOCAL_WAVES`, where each host wave acts alone and
+                                // never touches exchange LDS).
+                                if LOCAL_WAVES.get() {
+                                    exchange = Some((0, false, all));
+                                } else {
+                                    exchange = Some((s.lds_dwords, group <= 32, all));
+                                    s.lds_dwords += 2 * group.div_ceil(64);
+                                }
                             }
                         }
                     }
@@ -1898,7 +2172,7 @@ impl<'a> Lower<'a> {
                     eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
                 }
             }
-            if !lane_pair_mode && wave == 32 && x.native.wave64 && !(LOCAL_WAVES.get() && s.lds_dwords == 8192) {
+            if !lane_pair_mode && console_lanes && !LOCAL_WAVES.get() && wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -2014,6 +2288,18 @@ impl<'a> Lower<'a> {
             idom_index[b] = n;
         }
         let idom = crate::ir::idoms(&p.blocks, &idom_order, &idom_index);
+        let split_lds_barriers = if split_lds {
+            compute_split_lds_plan(x.native, p, x.st, &no_barrier, &fence_only, &mut lds_meet)
+        } else {
+            HashSet::new()
+        };
+        let (uniform_all, safe_rfl_sites) = match &exchange {
+            Some((_, false, _)) if !LOCAL_WAVES.get() => {
+                let info = lane_pairs::wave_uniform_info(x.native, p, x.st);
+                (info.all_lanes, info.safe_rfl_sites)
+            }
+            _ => (HashSet::new(), HashSet::new()),
+        };
         let has_lds_meet = lds_meet.is_some();
         let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
         let uses = super::typed_int::ValueUseIndex::build(p);
@@ -2084,13 +2370,12 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            split_lds_barriers,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
-            uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
-                _ => HashSet::new(),
-            },
+            uniform: uniform_all,
+            safe_rfl_sites,
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
@@ -4388,14 +4673,28 @@ impl<'a> Lower<'a> {
                 self.cannot_be_neg_zero_f32(t, depth - 1)
                     && self.cannot_be_neg_zero_f32(f, depth - 1)
             }
+            Op::Bin(Bin::Add, a, b) | Op::BinStrict(Bin::Add, a, b) => {
+                self.s.m.float_bits(a) == Some(0)
+                    || self.s.m.float_bits(b) == Some(0)
+                    || (self.has_lower_bound_ex(a, true, false, depth - 1)
+                        && self.has_lower_bound_ex(b, true, false, depth - 1)
+                        && (self.cannot_be_neg_zero_f32(a, depth - 1)
+                            || self.cannot_be_neg_zero_f32(b, depth - 1)))
+            }
+            Op::Bin(Bin::Mul, a, b) | Op::BinStrict(Bin::Mul, a, b) => {
+                self.has_lower_bound_ex(a, true, false, depth - 1)
+                    && self.has_lower_bound_ex(b, true, false, depth - 1)
+                    && self.cannot_be_neg_zero_f32(a, depth - 1)
+                    && self.cannot_be_neg_zero_f32(b, depth - 1)
+            }
             Op::Call(fid, args) => {
                 let fname = self.s.m.funcs()[fid as usize].name.as_str();
                 if fname == "dx.op.unary.f32" && args.len() >= 2 {
                     match self.s.m.int_value(args[0]) {
                         // FAbs (clears sign bit), Exp (2^x never -0.0), Rsqrt (rsqrt(-0.0) = -Inf).
                         Some(6 | 21 | 25) => true,
-                        // Sqrt(-0.0) = -0.0, otherwise non-negative or NaN.
-                        Some(24) => self.cannot_be_neg_zero_f32(args[1], depth - 1),
+                        // Saturate / Sqrt preserve `-0.0` only if input can be `-0.0`.
+                        Some(7 | 24) => self.cannot_be_neg_zero_f32(args[1], depth - 1),
                         _ => false,
                     }
                 } else if fname == "dx.op.binary.f32" && args.len() >= 3 {
@@ -4412,6 +4711,15 @@ impl<'a> Lower<'a> {
                         }
                         _ => false,
                     }
+                } else if fname == "dx.op.tertiary.f32"
+                    && args.len() >= 4
+                    && self.s.m.int_value(args[0]) == Some(46)
+                {
+                    self.has_lower_bound_ex(args[1], true, false, depth - 1)
+                        && self.has_lower_bound_ex(args[2], true, false, depth - 1)
+                        && self.has_lower_bound_ex(args[3], true, false, depth - 1)
+                        && self.cannot_be_neg_zero_f32(args[1], depth - 1)
+                        && self.cannot_be_neg_zero_f32(args[2], depth - 1)
                 } else {
                     false
                 }
@@ -4442,6 +4750,21 @@ impl<'a> Lower<'a> {
         {
             return r;
         }
+        // When `max` has an operand proven `>= +0.0` (never negative, never `-0.0`,
+        // never NaN — e.g. `+0.0`, `FAbs`, `Exp`, `UiToFp`, or a prior `max(..., +0.0)`),
+        // the exact result can never legitimately be `-0.0`: strict IEEE `r + (+0.0)`
+        // canonicalizes `-0.0 -> +0.0` while leaving every other value bit-identical
+        // in 1 instruction instead of 7 (and `trim_max_min_signed_zero_guard` can still
+        // elide it completely when all live users are ±0-insensitive).
+        if max
+            && ((self.is_strictly_nonneg_f32(a, 6) && self.cannot_be_neg_zero_f32(a, 6))
+                || (self.is_strictly_nonneg_f32(b, 6) && self.cannot_be_neg_zero_f32(b, 6)))
+        {
+            let pzero = self.s.m.f32(0);
+            let g = self.s.m.bin_strict(self.cur, Bin::Add, r, pzero);
+            self.s.m.tag(g, super::bitcode::Tag::MaxMinZeroGuard);
+            return g;
+        }
         let c = self.cur;
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
@@ -4453,7 +4776,9 @@ impl<'a> Lower<'a> {
         let op = if max { Bin::And } else { Bin::Or };
         let sign = self.s.m.bin(c, op, ia, ib);
         let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
+        let sel = self.s.m.select(c, zeros, signed, r);
+        self.s.m.tag(sel, super::bitcode::Tag::MaxMinZeroGuard);
+        sel
     }
 
     /// True for geometry-producing stages (VS/MS/GS) that emit `SV_Position`.
@@ -5873,10 +6198,13 @@ impl<'a> Lower<'a> {
             return v;
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let f = self.console_thread();
-        let _ = i32t;
-        let k63 = self.s.m.i32(63);
-        let cl = self.s.m.bin(e, Bin::And, f, k63);
+        let cl = if self.local {
+            self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
+        } else {
+            let f = self.console_thread();
+            let k63 = self.s.m.i32(63);
+            self.s.m.bin(e, Bin::And, f, k63)
+        };
         self.s.flags |= flags::WAVE_OPS;
         self.clane = Some(cl);
         cl
@@ -5901,13 +6229,9 @@ impl<'a> Lower<'a> {
             return (mine, z);
         }
         if self.local {
-            // each host wave on its own: its half holds `mine`, the other nothing
-            let cl = self.console_lane();
-            let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
-            let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
-            let lo = self.s.m.select(at, upper, z, mine);
-            let hi = self.s.m.select(at, upper, mine, z);
-            return (lo, hi);
+            // Each host wave acts on its own (lanes 0..31): lower half holds `mine`, upper is 0.
+            let z = self.s.m.i32(0);
+            return (mine, z);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
@@ -6303,7 +6627,7 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
-        if !self.console_lanes {
+        if !self.console_lanes || self.local {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
         let [x, y, _] = self.s.threads.expect("compute");
@@ -7244,13 +7568,9 @@ impl<'a> Lower<'a> {
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
                     || name.contains("permute"));
-        if self.split_lds
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
-        {
-            // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten
+        if self.split_lds && self.split_lds_barriers.contains(&(b, i)) {
+            // The two host waves of a console wave meet before conflicting LDS
+            // accesses (RAW/WAR/WAW) so writes are visible and prior reads complete.
             let mode = self.s.m.i32(meeting_mode());
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -9609,7 +9929,7 @@ impl<'a> Lower<'a> {
             };
             self.src0 = Some(x);
         }
-        let r = self.valu_op(inst, guard);
+        let r = self.valu_op(inst, guard, (b, i));
         self.src0 = None;
         r
     }
@@ -9756,7 +10076,7 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
-    fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
+    fn valu_op(&mut self, inst: &Inst, guard: Option<V>, site: (usize, usize)) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -10700,12 +11020,13 @@ impl<'a> Lower<'a> {
                 let (mine, any) = self.first_lane(a, guard);
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
-                let alike = match v.src.first() {
-                    Some(&Operand::Vector { reg, .. }) => {
-                        inst.read(Reg::V(reg)).is_some_and(|x| self.uniform.contains(&x))
-                    }
-                    _ => true,
-                };
+                let alike = self.safe_rfl_sites.contains(&site)
+                    || match v.src.first() {
+                        Some(&Operand::Vector { reg, .. }) => {
+                            inst.read(Reg::V(reg)).is_some_and(|x| self.uniform.contains(&x))
+                        }
+                        _ => true,
+                    };
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
@@ -12038,49 +12359,128 @@ impl<'a> Lower<'a> {
                 };
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
-                    (10, 15, 0x1F, 0x03FF, 0x0200)
+                // Exact 1-2 instruction fast paths for constant class bitmasks
+                // (RDNA2 bits: 0=sNaN, 1=qNaN, 2=-inf, 3=-norm, 4=-denorm,
+                //  5=-0, 6=+0, 7=+denorm, 8=+norm, 9=+inf).
+                let fast = if let Some(m) = self.s.m.int_value(mask) {
+                    let (abs_mask, exp_full, sign_bit) = if f16 {
+                        (0x7FFFu32, 0x7C00u32, 0x8000u32)
+                    } else {
+                        (0x7FFF_FFFFu32, 0x7F80_0000u32, 0x8000_0000u32)
+                    };
+                    let m10 = m & 0x3FF;
+                    match m10 {
+                        0x000 => Some(self.s.m.bool(false)),
+                        0x3FF => Some(self.s.m.bool(true)),
+                        // sNaN | qNaN (isNaN) / !isNaN
+                        0x003 | 0x3FC => {
+                            let am = k(self, abs_mask);
+                            let ef = k(self, exp_full);
+                            let ax = self.s.m.bin(c, Bin::And, x, am);
+                            let p = if m10 == 0x003 { pred::IUGT } else { pred::IULE };
+                            Some(self.s.m.cmp(c, p, ax, ef))
+                        }
+                        // -inf | +inf (isInf) / !isInf
+                        0x204 | 0x1FB => {
+                            let am = k(self, abs_mask);
+                            let ef = k(self, exp_full);
+                            let ax = self.s.m.bin(c, Bin::And, x, am);
+                            let p = if m10 == 0x204 { pred::EQ } else { pred::NE };
+                            Some(self.s.m.cmp(c, p, ax, ef))
+                        }
+                        // isNaN | isInf (!isFinite) / isFinite
+                        0x207 | 0x1F8 => {
+                            let am = k(self, abs_mask);
+                            let ef = k(self, exp_full);
+                            let ax = self.s.m.bin(c, Bin::And, x, am);
+                            let p = if m10 == 0x207 { pred::IUGE } else { pred::IULT };
+                            Some(self.s.m.cmp(c, p, ax, ef))
+                        }
+                        // -0 | +0 (isZero) / !isZero
+                        0x060 | 0x39F => {
+                            let am = k(self, abs_mask);
+                            let z = k(self, 0);
+                            let ax = self.s.m.bin(c, Bin::And, x, am);
+                            let p = if m10 == 0x060 { pred::EQ } else { pred::NE };
+                            Some(self.s.m.cmp(c, p, ax, z))
+                        }
+                        // exp == 0 (isZero | isDenorm) / exp != 0
+                        0x0F0 | 0x30F => {
+                            let ef = k(self, exp_full);
+                            let z = k(self, 0);
+                            let ex = self.s.m.bin(c, Bin::And, x, ef);
+                            let p = if m10 == 0x0F0 { pred::EQ } else { pred::NE };
+                            Some(self.s.m.cmp(c, p, ex, z))
+                        }
+                        // Single-bit exact matches: +0, -0, +inf, -inf
+                        0x040 => {
+                            let z = k(self, 0);
+                            Some(self.s.m.cmp(c, pred::EQ, x, z))
+                        }
+                        0x020 => {
+                            let sb = k(self, sign_bit);
+                            Some(self.s.m.cmp(c, pred::EQ, x, sb))
+                        }
+                        0x200 => {
+                            let ef = k(self, exp_full);
+                            Some(self.s.m.cmp(c, pred::EQ, x, ef))
+                        }
+                        0x004 => {
+                            let ninf = k(self, sign_bit | exp_full);
+                            Some(self.s.m.cmp(c, pred::EQ, x, ninf))
+                        }
+                        _ => None,
+                    }
                 } else {
-                    (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+                    None
                 };
-                let (k_exp, k_sign, k_emax, mant, quiet) = (
-                    k(self, exp_sh),
-                    k(self, sign_sh),
-                    k(self, exp_mask),
-                    k(self, mant_mask),
-                    k(self, quiet_bit),
-                );
-                let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
-                let e = self.s.m.bin(c, Bin::And, e, k_emax);
-                let m = self.s.m.bin(c, Bin::And, x, mant);
-                let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
-                let zero = k(self, 0);
-                let (e0, emax) = (
-                    self.s.m.cmp(c, pred::EQ, e, zero),
-                    self.s.m.cmp(c, pred::EQ, e, k_emax),
-                );
-                let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
-                let q = self.s.m.bin(c, Bin::And, x, quiet);
-                let q = self.s.m.cmp(c, pred::NE, q, zero);
-                // Positive classes 6-9; negative ones are 11 minus those.
-                let (normal, inf, zero_c, denorm) =
-                    (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
-                let t = self.s.m.select(c, m0, zero_c, denorm);
-                let t = self.s.m.select(c, e0, t, normal);
-                let t = self.s.m.select(c, emax, inf, t);
-                let eleven = k(self, 11);
-                let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
-                let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
-                let t = self.s.m.select(c, is_neg, mirrored, t);
-                let (one, snan) = (k(self, 1), k(self, 0));
-                let nan_class = self.s.m.select(c, q, one, snan);
-                let yes = self.s.m.bool(true);
-                let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
-                let nan = self.s.m.bin(c, Bin::And, nan, emax);
-                let t = self.s.m.select(c, nan, nan_class, t);
-                let bit = self.s.m.bin(c, Bin::LShr, mask, t);
-                let bit = self.s.m.bin(c, Bin::And, bit, one);
-                self.s.m.cmp(c, pred::NE, bit, zero)
+                if let Some(res) = fast {
+                    res
+                } else {
+                    let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+                        (10, 15, 0x1F, 0x03FF, 0x0200)
+                    } else {
+                        (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+                    };
+                    let (k_exp, k_sign, k_emax, mant, quiet) = (
+                        k(self, exp_sh),
+                        k(self, sign_sh),
+                        k(self, exp_mask),
+                        k(self, mant_mask),
+                        k(self, quiet_bit),
+                    );
+                    let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
+                    let e = self.s.m.bin(c, Bin::And, e, k_emax);
+                    let m = self.s.m.bin(c, Bin::And, x, mant);
+                    let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
+                    let zero = k(self, 0);
+                    let (e0, emax) = (
+                        self.s.m.cmp(c, pred::EQ, e, zero),
+                        self.s.m.cmp(c, pred::EQ, e, k_emax),
+                    );
+                    let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
+                    let q = self.s.m.bin(c, Bin::And, x, quiet);
+                    let q = self.s.m.cmp(c, pred::NE, q, zero);
+                    // Positive classes 6-9; negative ones are 11 minus those.
+                    let (normal, inf, zero_c, denorm) =
+                        (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
+                    let t = self.s.m.select(c, m0, zero_c, denorm);
+                    let t = self.s.m.select(c, e0, t, normal);
+                    let t = self.s.m.select(c, emax, inf, t);
+                    let eleven = k(self, 11);
+                    let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
+                    let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
+                    let t = self.s.m.select(c, is_neg, mirrored, t);
+                    let (one, snan) = (k(self, 1), k(self, 0));
+                    let nan_class = self.s.m.select(c, q, one, snan);
+                    let yes = self.s.m.bool(true);
+                    let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
+                    let nan = self.s.m.bin(c, Bin::And, nan, emax);
+                    let t = self.s.m.select(c, nan, nan_class, t);
+                    let bit = self.s.m.bin(c, Bin::LShr, mask, t);
+                    let bit = self.s.m.bin(c, Bin::And, bit, one);
+                    self.s.m.cmp(c, pred::NE, bit, zero)
+                }
             }
             "f32" | "f16" => {
                 let (a, b) = if ty == "f16" {
@@ -15446,6 +15846,274 @@ mod tests {
         for special in [0.0f32, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(0x7E00_0000)] {
             let r_dummy = 0x1234_5678u32;
             assert_eq!(refine_rcp_nearest_bits(special.to_bits(), r_dummy), r_dummy);
+        }
+    }
+
+    #[test]
+    fn cmp_class_fast_paths_match_full_rdna2_formula() {
+        fn full_class(x: u32, mask: u32, f16: bool) -> bool {
+            let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+                (10, 15, 0x1F, 0x03FF, 0x0200)
+            } else {
+                (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+            };
+            let e = (x >> exp_sh) & exp_mask;
+            let m = x & mant_mask;
+            let neg = (x >> sign_sh) & 1 != 0;
+            let t = if e == exp_mask && m != 0 {
+                if (x & quiet_bit) != 0 { 1u32 } else { 0u32 }
+            } else {
+                let pos = if e == exp_mask {
+                    9
+                } else if e == 0 {
+                    if m == 0 { 6 } else { 7 }
+                } else {
+                    8
+                };
+                if neg { 11 - pos } else { pos }
+            };
+            ((mask >> t) & 1) != 0
+        }
+        fn fast_class(x: u32, mask: u32, f16: bool) -> bool {
+            let (abs_mask, exp_full, sign_bit) = if f16 {
+                (0x7FFFu32, 0x7C00u32, 0x8000u32)
+            } else {
+                (0x7FFF_FFFFu32, 0x7F80_0000u32, 0x8000_0000u32)
+            };
+            let ax = x & abs_mask;
+            match mask & 0x3FF {
+                0x000 => false,
+                0x3FF => true,
+                0x003 => ax > exp_full,
+                0x3FC => ax <= exp_full,
+                0x204 => ax == exp_full,
+                0x1FB => ax != exp_full,
+                0x207 => ax >= exp_full,
+                0x1F8 => ax < exp_full,
+                0x060 => ax == 0,
+                0x39F => ax != 0,
+                0x0F0 => (x & exp_full) == 0,
+                0x30F => (x & exp_full) != 0,
+                0x040 => x == 0,
+                0x020 => x == sign_bit,
+                0x200 => x == exp_full,
+                0x004 => x == (sign_bit | exp_full),
+                _ => unreachable!(),
+            }
+        }
+        let masks: &[u32] = &[
+            0x000, 0x3FF, 0x003, 0x3FC, 0x204, 0x1FB, 0x207, 0x1F8,
+            0x060, 0x39F, 0x0F0, 0x30F, 0x040, 0x020, 0x200, 0x004,
+        ];
+        // Exhaustive over all 65,536 f16 encodings.
+        for &m in masks {
+            for x in 0..=0xFFFFu32 {
+                assert_eq!(
+                    fast_class(x, m, true),
+                    full_class(x, m, true),
+                    "f16 mismatch mask={m:#05x} x={x:#06x}"
+                );
+            }
+        }
+        // Boundary + pseudo-random f32 encodings.
+        let mut f32_cases = vec![
+            0x0000_0000u32, 0x8000_0000, 0x0000_0001, 0x8000_0001,
+            0x007F_FFFF, 0x807F_FFFF, 0x0080_0000, 0x8080_0000,
+            0x3F80_0000, 0xBF80_0000, 0x7F7F_FFFF, 0xFF7F_FFFF,
+            0x7F80_0000, 0xFF80_0000, 0x7F80_0001, 0xFF80_0001,
+            0x7FC0_0000, 0xFFC0_0000, 0x7FFF_FFFF, 0xFFFF_FFFF,
+        ];
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..8192 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            f32_cases.push(rng as u32);
+        }
+        for &m in masks {
+            for &x in &f32_cases {
+                assert_eq!(
+                    fast_class(x, m, false),
+                    full_class(x, m, false),
+                    "f32 mismatch mask={m:#05x} x={x:#010x}"
+                );
+            }
+        }
+    }
+
+    /// Helper: build a wave64 compute program with LDS and run `compute_split_lds_plan`.
+    fn split_lds_plan_for(words: &[u32]) -> (ir::Program, std::collections::HashSet<(usize, usize)>) {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15, // 512 bytes LDS
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let empty = std::collections::HashSet::new();
+        let mut lds_meet = None;
+        let sites = super::compute_split_lds_plan(&native, &p, &st, &empty, &empty, &mut lds_meet);
+        (p, sites)
+    }
+
+    #[test]
+    fn split_lds_loop_induced_uniform_write_keeps_backedge_barrier() {
+        let ds_write_b32_v0_v1 = [0xD834_0000u32, 0x0000_0100];
+
+        // Case 1: VGPR written inside loop body from scalar loop-induction phi (`inst.writes`).
+        //   b0: s_mov_b32 s0, 0
+        //   b1: v_mov_b32 v1, s0       (1w)
+        //       ds_write_b32 v0, v1    (2w)
+        //       s_add_u32 s0, s0, 1    (1w)
+        //       s_cmp_lt_u32 s0, 4     (1w)
+        //       s_cbranch_scc1 -6      (1w -> back to v_mov_b32)
+        //   b2: s_endpgm
+        let body_redef = [
+            0xBE80_0380, // s_mov_b32 s0, 0
+            0x7E02_0200, // v_mov_b32 v1, s0
+            ds_write_b32_v0_v1[0],
+            ds_write_b32_v0_v1[1],
+            0x8000_8100, // s_add_u32 s0, s0, 1
+            0xBF0A_8400, // s_cmp_lt_u32 s0, 4
+            0xBF85_0000 | ((-6i16) as u16 as u32), // s_cbranch_scc1 -6
+            S_ENDPGM,
+        ];
+        let (p1, sites1) = split_lds_plan_for(&body_redef);
+        let write_site1 = p1
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, blk)| {
+                blk.insts
+                    .iter()
+                    .position(|inst| inst.name() == "ds_write_b32")
+                    .map(|i| (b, i))
+            })
+            .expect("ds_write_b32 present in body_redef");
+        assert!(
+            sites1.contains(&write_site1),
+            "loop-body-redefined uniform_all ds_write_b32 at {write_site1:?} must retain split_lds barrier on backedge (sites={sites1:?})"
+        );
+
+        // Case 2: VGPR itself is a loop-header Phi (`p.blocks[b].phis`).
+        //   b0: s_mov_b32 s0, 0
+        //       v_mov_b32 v1, 0
+        //   b1: (phi v1, phi s0)
+        //       ds_write_b32 v0, v1    (2w)
+        //       v_add_nc_u32 v1, 1, v1 (1w)
+        //       s_add_u32 s0, s0, 1    (1w)
+        //       s_cmp_lt_u32 s0, 4     (1w)
+        //       s_cbranch_scc1 -6      (1w -> back to ds_write_b32)
+        //   b2: s_endpgm
+        let phi_induct = [
+            0xBE80_0380, // s_mov_b32 s0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            ds_write_b32_v0_v1[0],
+            ds_write_b32_v0_v1[1],
+            0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+            0x8000_8100, // s_add_u32 s0, s0, 1
+            0xBF0A_8400, // s_cmp_lt_u32 s0, 4
+            0xBF85_0000 | ((-6i16) as u16 as u32), // s_cbranch_scc1 -6
+            S_ENDPGM,
+        ];
+        let (p2, sites2) = split_lds_plan_for(&phi_induct);
+        let write_site2 = p2
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, blk)| {
+                blk.insts
+                    .iter()
+                    .position(|inst| inst.name() == "ds_write_b32")
+                    .map(|i| (b, i))
+            })
+            .expect("ds_write_b32 present in phi_induct");
+        assert!(
+            p2.blocks[write_site2.0].phis.iter().any(|phi| matches!(phi.reg, ir::Reg::V(1))),
+            "expected v1 phi at loop header block {}",
+            write_site2.0
+        );
+        assert!(
+            sites2.contains(&write_site2),
+            "loop-header-phi uniform_all ds_write_b32 at {write_site2:?} must retain split_lds barrier on backedge (sites={sites2:?})"
+        );
+
+        // Negative control: truly loop-invariant uniform_all Value defined outside the loop
+        // writes identical bits on every iteration and may omit the backedge barrier.
+        let loop_invariant = [
+            0xBE80_0380, // s_mov_b32 s0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0 (defined outside loop)
+            ds_write_b32_v0_v1[0],
+            ds_write_b32_v0_v1[1],
+            0x8000_8100, // s_add_u32 s0, s0, 1
+            0xBF0A_8400, // s_cmp_lt_u32 s0, 4
+            0xBF85_0000 | ((-5i16) as u16 as u32), // s_cbranch_scc1 -5
+            S_ENDPGM,
+        ];
+        let (_, sites_inv) = split_lds_plan_for(&loop_invariant);
+        assert!(
+            sites_inv.is_empty(),
+            "truly loop-invariant uniform_all ds_write_b32 should remain barrier-free (sites={sites_inv:?})"
+        );
+    }
+
+    #[test]
+    fn split_lds_subdword_write_does_not_share_write_same() {
+        let ds_write_b32 = [0xD834_0000u32, 0x0000_0100]; // ds_write_b32 v0, v1
+        let subdword_ops: &[(&str, [u32; 2])] = &[
+            ("ds_write_b8", [0xD878_0000, 0x0000_0100]),
+            ("ds_write_b16", [0xD87C_0000, 0x0000_0100]),
+            ("ds_write_b8_d16_hi", [0xDA80_0000, 0x0000_0100]),
+            ("ds_write_b16_d16_hi", [0xDA84_0000, 0x0000_0100]),
+        ];
+        for &(sub_name, sub_words) in subdword_ops {
+            // Order A: ds_write_b32 then sub-dword write with the exact same uniform Value v1.
+            let prog_a = [
+                0x7E02_0280, // v_mov_b32 v1, 0
+                ds_write_b32[0],
+                ds_write_b32[1],
+                sub_words[0],
+                sub_words[1],
+                S_ENDPGM,
+            ];
+            let (pa, sites_a) = split_lds_plan_for(&prog_a);
+            let sub_idx = pa.blocks[0]
+                .insts
+                .iter()
+                .position(|inst| inst.name() == sub_name)
+                .unwrap_or_else(|| panic!("{sub_name} not decoded in prog_a"));
+            assert!(
+                sites_a.contains(&(0, sub_idx)),
+                "ds_write_b32 followed by {sub_name} sharing Value v1 must insert barrier at (0, {sub_idx}), got {sites_a:?}"
+            );
+
+            // Order B: sub-dword write then ds_write_b32 with the exact same uniform Value v1.
+            let prog_b = [
+                0x7E02_0280, // v_mov_b32 v1, 0
+                sub_words[0],
+                sub_words[1],
+                ds_write_b32[0],
+                ds_write_b32[1],
+                S_ENDPGM,
+            ];
+            let (pb, sites_b) = split_lds_plan_for(&prog_b);
+            let full_idx = pb.blocks[0]
+                .insts
+                .iter()
+                .position(|inst| inst.name() == "ds_write_b32")
+                .expect("ds_write_b32 not decoded in prog_b");
+            assert!(
+                sites_b.contains(&(0, full_idx)),
+                "{sub_name} followed by ds_write_b32 sharing Value v1 must insert barrier at (0, {full_idx}), got {sites_b:?}"
+            );
         }
     }
 }

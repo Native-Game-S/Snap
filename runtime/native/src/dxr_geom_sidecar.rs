@@ -572,6 +572,17 @@ fn predecode_queue() -> &'static (Mutex<PredecodeQueue>, Condvar) {
     })
 }
 
+/// Pre-decoded sidecar cache lives purely in host RAM (not local VRAM): keep it active on
+/// `Normal` or VRAM-only `Moderate`, pausing/trimming only when host RAM/commit is tight or
+/// overall pressure reaches `High`/`Critical`.
+#[inline]
+fn predecode_allowed() -> bool {
+    let pl = crate::mem_pressure::level();
+    pl == crate::mem_pressure::PressureLevel::Normal
+        || (pl == crate::mem_pressure::PressureLevel::Moderate
+            && !crate::mem_pressure::is_sys_ram_tight())
+}
+
 fn ensure_predecode_workers() {
     if PREDECODE_WORKERS_STARTED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
@@ -601,7 +612,7 @@ fn ensure_predecode_workers() {
                     };
                     let key = PredecodeKey::from_rec(&rec);
                     let skip = safety::is_submission_frozen()
-                        || crate::mem_pressure::level() != crate::mem_pressure::PressureLevel::Normal
+                        || !predecode_allowed()
                         || predecoded_cache().lock().contains(&key);
                     if !skip {
                         if let Some(layout) = compute_packed_layout(&rec)
@@ -610,8 +621,7 @@ fn ensure_predecode_workers() {
                             let mut packed = Vec::with_capacity(layout.total_packed);
                             if pack_decoded_into(&layout, &raw, &mut packed)
                                 && !safety::is_submission_frozen()
-                                && crate::mem_pressure::level()
-                                    == crate::mem_pressure::PressureLevel::Normal
+                                && predecode_allowed()
                             {
                                 let mut c = predecoded_cache().lock();
                                 c.insert(key, packed);
@@ -630,7 +640,7 @@ fn enqueue_predecode(rec: DiskGeomRecord) {
         || rec.comp_len == 0
         || rec.uncomp_len == 0
         || rec.uncomp_len > PREDECODE_MAX_RECORD_BYTES
-        || crate::mem_pressure::level() != crate::mem_pressure::PressureLevel::Normal
+        || !predecode_allowed()
         || crate::device::try_gpu().is_none()
     {
         return;
@@ -677,9 +687,13 @@ fn evict_predecoded_keys(keys: &[PredecodeKey], record_recent_dtor: bool) {
     }
 }
 
-/// Releases all pre-decoded sidecar RAM immediately when memory pressure reaches `Moderate+`.
+/// Releases all pre-decoded sidecar host RAM when pressure reaches `High`/`Critical`, or on
+/// `Moderate` only when host system RAM / OS commit is actually tight.
 pub fn trim_for_pressure(level: crate::mem_pressure::PressureLevel) {
-    if level < crate::mem_pressure::PressureLevel::Moderate {
+    let should_trim = level >= crate::mem_pressure::PressureLevel::High
+        || (level == crate::mem_pressure::PressureLevel::Moderate
+            && crate::mem_pressure::is_sys_ram_tight());
+    if !should_trim {
         return;
     }
     if let Some((mtx, _)) = PREDECODE_QUEUE.get() {

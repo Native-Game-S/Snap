@@ -4,7 +4,7 @@
 
 > **项目定位**：`doomsday` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.0.18`）**：可安装、可进入 3D 自由漫游、主线任务与驾驶；本版为**画质设置 / 超分与帧生成 / 原生 Mod / 键鼠与稳定性大版本**，合入全部 7 支特性与修复分支：① **游戏内原生「显示设置 / 画质设置」页**（逐项画质可调、15 秒回滚确认、实时 DXGI 显存条、精简/详细 OSD）、**AMD FSR 3.1+ 超分**（可调渲染比例/锐化，默认 TAA2 1:1 不变）与 **AMD FSR 3 帧生成**（显式派发，默认关闭 0 DLL 加载，4K 独立 UI RT，随包内置官方签名 AMD FidelityFX SDK 2.0 运行库 83.34 MiB，补录极高预设 129 条 PSO 入内置热集）；② **原生 Mod 加载器**（`Mods/<名称>/`，设置页「MOD 管理」支持 `ws_start/ws_stop` 热启停，手机主屏第 11 格原生 Mod 图标，严格 10 节 W^X PE 修复 `.reloc` 升序恢复 ASLR，键盘改走 `WM_KEY*` 消除浮层按键穿透）；③ **键鼠体验升级**（驾驶自由视角不再强制自动回正、偷车打火改成长按 `R` 1.8 s + 360° `[R]` 环、修复 BUG #18 长按 `↑` 手机 AI 窥视与 BUG #19 武器柜 `[TAB]` 装备/`Q` 不冲突；Xbox 手柄 100% 原样透传）；④ **BUG #20/21 根治**（异步重叠 I/O + 线程局部解压 + FIFO 调度使剧情切镜落位提速超 50%；修复 `Alt`/系统菜单/最小化/长局 `Alt+F4` 被看门狗误杀 `0xDEAD6903`）。1440p 1:1 最高画质默认档（TAA2 1:1、帧生成关）RX 9070 实测：市中心 **`61.49 fps`**（`16.26 ms`, `1% low 24.23 ms`）/ 驾驶 **`56.23 fps`**（`17.78 ms`, `1% low 24.50 ms`, `>33.3 ms = 0`）/ 干净首局 `cold_compile=0 / load_miss=0 / fg_fresh_pso=0`。已完成实机验证的硬件：**AMD RX 9070 16 GB（Win11）**、**AMD RDNA2 集显 `0x13C0`（Win11）**、**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2，Phase 4 验证 FSR 67% + FG 达 `Nat 30 -> Disp 60`，合入终版未追加远程复测）**。每版更新公告见下方。
+> **当前状态（`0.1.0`）**：**里程碑版本** —— 完整合入 5 项重大架构、画质、性能与体验升级：① **全局光照新增「极高（全分辨率 RT，gi=3）」可选档**（修复原版未完成的 `gi=3` 全分辨率光追镜面反射，默认 Series X 预设保持 `gi=1` 不变）；② **PSO 创建期实例化重构第 3 步**（默认启用 `GTA6_PSO_EAGER=1`、净删旧后台热集池 `-2,214` 行、补录 5 条实测冷编 PSO 键，双卡干净首局均实现 `fg_fresh_pso=0 / load_miss(fg)=0 / fg_disk_hit=0`）；③ **首批 16 支洁净室 HLSL 源码化着色器正式上线**（`shaders_src/` + `tools/shader_src_compiler/` 离线 DXC 编译覆写，覆盖 BilateralGrid / FinalGather / TAA2_Resolve / Disocclusion / DepthProcessingHBO / CompositeNMB 等主力 Pass，零运行时桥，双波 25,905 支确定性校验通过）；④ **NVIDIA 通用性能优化第 1 轮**（离线 `lane_pairs`/DXIL 优化 + 非 ReBAR 机器 `StagedDefault` 显存化）；⑤ **键鼠 PC 重设计第 1 批 + 音频与显存压力修复**（伴侣/切角色菜单改为按住左 Alt + 鼠标左右选人 + 松开确认，右 Alt 默认零反应，101 枚独立 LALT/RALT 键帽 v2 与配置 v1→v2 自动迁移，完整保留 0.0.19 大地图鼠标与无框按键 HUD；修复 BUG #29 氮气 E 键/图标、#23 钥匙克隆器 2D 方向操控、#27 剪叉升降梯 Shift/Ctrl、#24 地铁持枪威胁 LMB、#22 手机通话电流音与 #26 显存压力抖动；老用户升级自动跳过约 250 GB 大文件与全部 789 条视频，仅重跑 Step 6–8 含 ~1 秒 `data.rpf` 图标 v2 原位升级）。2560×1440 1:1 默认最高画质（无升采样、帧生成关）双卡真机实测：**AMD RX 9070 16 GB（Win11）**市中心稳态 **`63.31 fps`**（`15.79 ms`, `1% low 25.28 ms`, **`>33.3 ms = 0`**）、`gi=3` 达 **`43.60 fps`**（`22.94 ms`, `>50 ms = 0`）；**NVIDIA RTX 4060 Ti 16 GB（Win10 22H2，非 ReBAR）**市中心稳态 **`26.37 fps`**（`37.92 ms`, `1% low 47.62 ms [1.256×]`），干净首局 `cold_compile=0 / load_miss(fg)=0 / fg_disk_hit=0 / d3d12_errors=0 / magenta=0`。每版更新公告与已知问题见下方。
 >
 > **开源声明（GNU GPL v3.0）**：本项目的**核心原生运行库源码（`runtime/native/`、`runtime/platform/`）与离线转译工具链源码（`tools/pe_relinker/`、`tools/rpf9_cooker/`、`tools/bink_cooker/`、`tools/pso_prewarm/`、`tools/shader_compiler/`、`tools/arch_guard/` 等）现已全面以 GNU GPL v3.0 开源**，欢迎任何人审阅源码、运行 `bridge_guard.py` 并自行从源码构建，独立验证“零运行时转发、零翻译、纯原生 D3D12”。
 > - GitHub 仓库：https://github.com/Native-Game-S/doomsday
@@ -28,9 +28,99 @@
 
 ---
 
-## 更新公告（`0.0.18`）
+## 画质展示（PC 原生，高于主机档位）
 
-### doomsday 0.0.18 大版本更新（超分 / 帧生成 / 逐项画质设置页 / 原生 Mod / 键鼠与 BUG #18–#21）
+- 实机截图为本机 **AMD RX 9070 16 GB、2560×1440**、画质设置页逐项调整后的 **PC 原生画面**（含主机档没有的 PC 专属选项：远景高度图阴影 `0–100`、各向异性过滤 `16×`、光追局部阴影、光追太阳阴影 `8 RPP`、AMD FSR 4 超分/帧生成等）；画面上方 OSD 为游戏内性能监控。
+- 游戏内「画质设置」页共 **87 项**逐项可调；标注「需重启游戏」的条目修改一次、重启后即生效。
+- 以下截图仅用于展示 PC 原生渲染与设置页效果，本仓库仍**不包含任何游戏原始文件、版权资产或密钥**。
+
+### 实机画面（2560×1440，0.0.18）
+
+![实机画面 — 木栈道与人物（2560×1440，OSD 48 fps、GPU 99%）](docs/media/showcase/ingame_1440p_deck.webp)
+
+![实机画面 — 水边建筑与棕榈（2560×1440，OSD 43 fps）](docs/media/showcase/ingame_1440p_waterfront.webp)
+
+![实机画面 — 碎石地面与皮卡（2560×1440，OSD 58 fps）](docs/media/showcase/ingame_1440p_gravel.webp)
+
+### 游戏内「画质设置」页（87 项逐项可调，0.0.18）
+
+![画质设置页 — 超分辨率（已识别 AMD FSR 4 4.1.2）/ 渲染比例 / 帧生成 / 抗锯齿质量](docs/media/showcase/settings_upscale_framegen.webp)
+
+![画质设置页 — 光追太阳阴影（高 8 RPP）/ 光追局部阴影（高）/ 光追几何细节](docs/media/showcase/settings_rt_local_shadows.webp)
+
+![画质设置页 — 远景高度图阴影 100 / 屏幕空间接触阴影 / 草地阴影 / 半透明阴影](docs/media/showcase/settings_far_height_shadows.webp)
+
+---
+
+## 更新公告（`0.1.0`）
+
+### doomsday 0.1.0 里程碑版本（`gi=3` 全分辨率光追反射 + PSO 架构重构 + 首批 16 支源码化着色器 + NVIDIA 性能优化第 1 轮 + 键鼠 PC 重设计第 1 批）
+
+- **画质与 PSO 架构升级**：
+  - **全局光照新增「极高（全分辨率 RT，`gi=3`）」可选档**：修复原版主机未完成的 `gi=3` 全分辨率光追镜面反射，默认 Series X 预设保持 `gi=1` 不变（在游戏内「画质设置」→「全局光照」切换后重启游戏生效）；
+  - **PSO 加载架构重构第 3 步**：默认启用创建期预热架构（`GTA6_PSO_EAGER=1`），删除旧后台热集池净删 `-2,214` 行，并补录 5 条实测冷编 PSO 热键；AMD RX 9070 与 NVIDIA RTX 4060 Ti 16 GB 干净首局均实证 `fg_fresh_pso=0 / load_miss(fg)=0 / fg_disk_hit=0`。
+- **首批 16 支洁净室 HLSL 源码化着色器与 NVIDIA 通用性能优化第 1 轮**：
+  - 正式上线首批 **16 支洁净室自研 HLSL 源码着色器**（[`shaders_src/`](shaders_src/)，含 `BilateralGrid`、`FinalGather`、`TAA2_Resolve`、`Disocclusion`、`DepthProcessingHBO`、`CompositeNMB` 等主力 Pass），由 [`tools/shader_src_compiler/`](tools/shader_src_compiler/) + Windows SDK `dxcompiler.dll` 离线编译并在 Step 6 覆写，零运行时桥；
+  - 合入 **NVIDIA 通用性能优化第 1 轮**（离线 `lane_pairs`/DXIL 编译器优化 + 非 ReBAR 机器 `StagedDefault` 显存化）；
+  - **2560×1440 1:1 默认最高画质（无升采样、帧生成关）双卡实测**：
+    - **AMD RX 9070 16 GB**：市中心稳态 **`15.79 ms / 63.31 fps`**（`1% low 25.28 ms`，`>33.3 ms = 0`，较上基线 `17.13 ms` 提速 `-1.34 ms`）；`gi=3` 全分辨率 RT 达 **`22.94 ms / 43.60 fps`**（`>50 ms = 0`）；
+    - **NVIDIA RTX 4060 Ti 16 GB（Win10 22H2，非 ReBAR）**：市中心稳态 **`37.92 ms / 26.37 fps`**（`1% low 47.62 ms / 21.00 fps [1.256×]`，较前基线 `41.22 ms` 提速 `-3.30 ms`），`Q_COPY_0` 非 ReBAR 显存 DMA 正常工作、`d3d12_errors=0 / DeviceRemoved=0`。
+- **键鼠 PC 重设计第 1 批与键鼠修复**（完整保留 `0.0.19` 大地图鼠标与右侧无框情景按键提示 HUD）：
+  - **伴侣/切角色菜单 PC 重设计**：改为按住左 `Alt` + 鼠标左右选人 + 松开确认（菜单打开期间锁定 3D 视角，右 `Alt` 默认零反应）；离线键帽升级为 101 枚 v2 独立 `LALT`/`RALT` 图标，配置文件自动从 v1 迁移至 v2；
+  - 修复载具氮气加速 `E` 键与 `[E]` 图标错位（#29）、钥匙克隆器 2D 方向操控与防左键误踢车（#23）、剪叉升降梯 `Shift`/`Ctrl` 操控（#27）、地铁持枪威胁左键施压（#24），并核查 `F` 键上下车路径无键鼠缺陷（#32F）。
+- **音频与显存压力修复**：
+  - **修复手机通话电流音（#22）**：修复卷积重采样 DSP 分区边界导致的 `46.875 Hz` 听筒电流音，实机通话谐波毛刺归零；
+  - **修复低密度街区/显存预算波动误触发显存压力掉帧（#26）**：增加绝对余量滞回门控并解耦 F9 抓拍与重型 CPU 剖析。
+- **增量升级说明**：已完成 `0.0.18` ~ `0.0.19` 转译的用户升级后自动跳过约 250 GB 大文件与全部 789 条视频（Steps 1–5），仅自动执行第 6 步最新着色器与 16 支源码化覆写编译、第 7 步主程序更新与约 1 秒 `data.rpf` 输入图标 v2 原位升级、以及第 8 步最新 PSO 缓存预热。
+- **诚实已知问题**：
+  - 8 GB 显存显卡仍低于 12 GB 最低配置（1440p 默认最高画质市区需约 7.1–7.7 GiB 本地显存）；
+  - NVIDIA 其它显卡型号与部分主线中期点位仍待实机复测；
+  - 帧生成（FG）开启时的专项崩溃问题仍在独立分支修复中，未并入 `0.1.0`（默认帧生成关闭不受影响）；
+  - 2560×1440 1:1 最高画质下部分路线 1% low 倍率仍在持续优化中；原版 `1.0.2.1` 蝴蝶门超跑维修后受阻瞬移回退（#33）确认属原版逻辑。
+
+### 历史版本摘要（`0.0.19`）
+
+- **PC 原生设置页重做 + 右侧无框情景按键提示 HUD + 大地图完整鼠标操作 + 菜单滚轮/右键返回**：拆出独立顶级「画质」页签，离线重制设置页 RBF0 布局模板（居中 `< 选项 >`、去除主机 `1 / 4` 计数）；按键绑定改为左对齐动作名 + 右对齐矢量键帽图标；新增 PUBG 风格右侧无框透明情景按键 HUD（`F1` 开关）；大地图支持光标精准定位、短按左键打标、左/中键 1:1 拖拽平移、滚轮围绕光标缩放、右键返回；暂停与设置菜单支持滚轮翻页与右键返回。
+
+### 历史版本摘要（`0.0.18d`）
+
+### doomsday 0.0.18d 超分与帧生成版本自动识别更新（基于 0.0.18c，零重译免预热）
+
+- **AMD FSR 超分与帧生成运行时版本自动识别（取消写死文案）**：
+  - **背景**：随包内置的官方签名 AMD FidelityFX SDK 2.0 运行库（`upscaler 4.1.2.4555` + `framegeneration 4.0.2.4555`）在支持 FP8 WMMA 的 RDNA4 显卡（如 RX 9070）上实际已由 FFX SDK 自动创建 **FSR 4 (`4.1.2`)** 与 **ML 帧生成 (`4.0.2`)**，但此前游戏内设置页、OSD 与日志文案写死了 `AMD FSR 3.1+` / `FSR3` / `FG x2`。
+  - **改动**：改为在运行时直调官方 `ffxQuery(FFX_API_QUERY_DESC_TYPE_GETVERSIONS)` 针对当前真卡 `ID3D12Device*` 查询最高优先级提供者版本，并经跨 DLL C-ABI（`PC_SETTINGS_CABI_VER=3`）实时透传至「画质设置」页、性能监视器 (OSD) 与运行日志：
+    - **AMD RX 9000（RDNA4）**：选项与说明栏显示 **`AMD FSR 4 (4.1.2)`** / **`AMD FSR 4 帧生成 (4.0.2)`**，OSD 显示 **`FSR4`** / **`[FG4 x2]`**；
+    - **AMD RX 6000/7000 与 NVIDIA RTX**：诚实识别并显示 **`AMD FSR 3.1 (3.1.6)`** / **`AMD FSR 3 帧生成 (3.1.6)`**，OSD 显示 **`FSR3`** / **`[FG3 x2]`**；
+    - 保持 `settings.json` Schema v2 向后兼容，默认 TAA2 1:1 + 帧生成关闭时维持零 FFX DLL 加载。
+- **极速免重译升级**：已完成 `0.0.18` ~ `0.0.18c` 转译的用户升级后自动跳过全部第 1–8 步（零重译、零重跑视频/着色器/PSO 预热），直接点击开始游戏即可。
+
+### 历史版本摘要（`0.0.18c`）
+
+- **修复游戏中动态关闭 AMD FSR 3 帧生成或切换超分模式触发 GPU 挂死 `0xDEADD312`（`0x887A0006 DXGI_ERROR_DEVICE_HUNG`）的 P0 闪退**：
+  - **根因**：UI 线程调用 `framegen::set_live_mode(Off)` 时未排空图形直连队列（`Q_DIRECT_0`）即同步执行 `ffxDestroyContext`，销毁了仍在 GPU 执行中的 FFX 内部堆/资源；同样在交换链尺寸变化与 `gta6_native_fsr_destroy` 时缺少直连队列同步排空。
+  - **修复**：将 FFX 帧生成销毁延迟至 `+2` 帧 Present 边界并在 `FG_RUNTIME` 锁外排空 `Q_DIRECT_0`，同时在 `dims_changed`、`resize_swap_chain_buffers` 与 `gta6_native_fsr_destroy` 前同步等待在途 GPU 命令完成。
+- **修复在 3D 中切画质预设（如低画质 <-> 默认高画质）或开关 FSR/FG 后触发 `0xC0000005`（`doomsday.exe+0x7b5799` 空指针读）的 P0 闪退**：
+  - **根因**：`pc_settings.rs` 原先在 Present 线程直接硬调 `ApplyPendingSettings (0x022429d0)`，既与渲染工作线程并发竞态，又绕过了引擎 `ExecuteDeviceReset (0x02473560)` 的全部 48 个子系统重建回调（含 `cb#11 0x03292f80 -> 0x00cc38a0` 分配/释放 CSM 透明与粒子阴影 RT `[0x084dcc18]`）；此外 `NeedsReset (0x022448c0)` 漏检了 `0x59c / 0x5a0 / 0x5a9` 三个字段。
+  - **修复**：改为对齐引擎原生 `RequestDeviceReset (0x02473670)` 流程，在下一安全帧边界由主循环暂停工作线程、等待 GPU 空闲并按序执行全部 48 个重置回调，同时补齐 CSM 透明/粒子阴影 RT 变更检测（RX 9070 实机 3D 4 轮连续切换验证 `ExitCode=0` 零崩溃）。
+- **优化「控制」设置页「输入设备」选择**：将原先两行独立单选合并为单一原生互斥切换器（`<键盘鼠标>` / `<手柄>`），操作更清晰直观。
+- **极速免重译升级**：已完成 `0.0.18` / `0.0.18a` / `0.0.18b` 转译的用户升级后自动跳过全部第 1–8 步（零重译、零重跑视频/着色器/PSO 预热），直接点击开始游戏即可。
+
+### 历史版本摘要（`0.0.18b`）
+
+- **修复「显示设置 / 画质设置」无法切换子页且无法保存应用（导致 AMD FSR 3.1+ 超分与 AMD FSR 3 帧生成不可见）的 P0 冲突**：
+  - **根因**：`0.0.18` 合并 Mod 管理页时，`pc_settings_ui.rs` 的 `RADIO_GRP_MOD_QUICK` / `RADIO_GRP_MOD_ITEM`（`10 / 11`）与 `pc_gfx_settings_ui.rs` 的 `RADIO_GRP_GFX_SUBPAGE` / `RADIO_GRP_GFX_ACTION`（`10 / 11`）发生 ID 撞号，点击「画质设置」或「应用并保存更改」均被误路由至 Mod 刷新逻辑。
+  - **修复**：将显示/画质 `RADIO_GRP` 独立迁移至 `20 / 21` 并在 `gta6_pc_settings_on_radio_pressed` 提升为顶层显式 `match` 分支（编译期拦截重复常量）；同步修复切至「Mod 管理 / 控制」时的 GFX 资源清理顺序，收紧 KBM `CText` 命名空间上界至 `0x7F09_FFFF`，并新增 `test_settings_ui_namespaces_and_radio_groups_strictly_disjoint` 单元测试锁死全部 `RADIO_GRP` / 分类 / `CText` 命名空间互不重叠。
+- **极速免重译升级**：已完成 `0.0.18` / `0.0.18a` 转译的用户升级后自动跳过全部第 1–8 步（零重译、零重跑视频/着色器/PSO 预热），仅更新启动器与 `doomsday_platform.dll` 即可直接开始游戏。
+
+### 历史版本摘要（`0.0.18a`）
+
+- **修复 16 GB 内存电脑启动约 5–6 秒必现 `0xDEAD0001` 闪退（P0）**：
+  - **根因**：`safety.rs` 与 `pc_platform.rs` 原安全熔断器在 `GlobalMemoryStatusEx().ullAvailPageFile < 2 GiB` 时无宽限立即强杀进程（`streak=0`，且 `platform` 未给 `native` 留提前量）；16 GB 内存电脑启动分配约 11 GiB 提交额度（空闲物理内存仍有 >5 GiB）时，剩余页面文件提交额度恰好回落至 ~1.4 GiB，在 Windows 自动扩展系统托管页面文件之前即被误杀。
+  - **修复**：改为两档持续提交耗尽熔断（`< 512 MiB` 持续 `4.0 s` 或 `< 256 MiB` 持续 `1.5 s`，且 `platform` 端对提交与物理内存统一预留 `+1.5 s` 提前量给原生后端释放 128 MiB 压舱石与黑匣子落盘）；同时为 `mem_pressure.rs` 内存压力分级与启动期 `PSO_HOT_PREWARM` 接入 `AvailPageFile` 提交余量感知（`< 2.0 / 1.5 / 1.0 GiB` 自动分级释放空闲池与无损暂停预热，页面文件扩展后自动恢复）。
+  - **启动器排查引导**：若真因固定小页面文件或系统盘满导致持续提交耗尽退出 `0xDEAD0001`，启动器现在会给出清晰的 Windows 虚拟内存（页面文件）自动管理排查指引。
+- **极速免重译升级**：已完成 `0.0.18` 转译的用户升级后自动跳过全部第 1–8 步（零重译、零重跑视频/着色器/PSO 预热），仅更新启动器与两枚原生运行库即可直接点击开始游戏。
+
+### 历史版本摘要（`0.0.18`）
 
 - **新增游戏内「显示设置 / 画质设置」原生页、AMD FSR 3.1+ 超分与 AMD FSR 3 帧生成**：
   - 暂停菜单新增逐项可调的显示与画质设置页（66 项活跃画质项 + 14 项专家流送项，15 秒分辨率确认回滚、实时 DXGI 显存条、`F10` 精简/详细双口径 OSD）；
@@ -242,7 +332,7 @@
 #### 一键编译全部核心 DLL 与离线工具
 
 ```powershell
-# 完整编译工作区（全部 9 个 crate；离线环境可加 --offline）
+# 完整编译工作区（全部 11 个 crate；离线环境可加 --offline）
 cargo build --release --locked --workspace
 ```
 
@@ -250,20 +340,21 @@ cargo build --release --locked --workspace
 - `doomsday_native.dll` — 原生 D3D12 图形/内存/同步/DXR 后端
 - `doomsday_platform.dll` — Windows 原生平台服务（键鼠 Raw Input、音频/XMA2/Opus、DirectStorage、存档、视频）
 - `pe_relinker.exe` — 构建期游戏 EXE 重链接与原生平台替换工具
-- `rpf9_cooker.exe`、`bink_cooker.exe`、`xm_c.dll`、`shader_compiler.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`gpu_healthcheck.exe`、`r209_audit.exe` — 离线转译与检测工具
+- `rpf9_cooker.exe`、`bink_cooker.exe`、`xm_c.dll`、`shader_compiler.exe`、`shader_src_compiler.exe`、`shader_verify.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`gpu_healthcheck.exe`、`r209_audit.exe` — 离线转译、洁净室源码编译与检测工具
 
-> 提示：运行离线着色器签名需要 Windows SDK 自带的 `dxil.dll`；在 Windows 10 上运行或打包需要从 NuGet 获取官方未改动 `Microsoft.Direct3D.D3D12`（Agility SDK `1.621.0`）的 `D3D12Core.dll` 置于 `d3d12/`（二者均为微软可再分发二进制，不随源码仓库提交，见 [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)）。
+> 提示：运行离线着色器签名与洁净室 HLSL 编译需要 Windows SDK 自带的 `dxil.dll` 与 `dxcompiler.dll`；在 Windows 10 上运行或打包需要从 NuGet 获取官方未改动 `Microsoft.Direct3D.D3D12`（Agility SDK `1.621.0`）的 `D3D12Core.dll` 置于 `d3d12/`（上述微软可再分发二进制均不随源码仓库提交，见 [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)）。
 
 #### 运行核心单元测试与架构守卫
 
 ```powershell
-# 原生图形后端单测（135 项）、平台服务/键鼠单测（97 项）与工具单测（合计 328 项）
+# 原生图形后端单测（154 项）、平台服务/键鼠单测（117 项）与工具单测（合计 396 项）
 cargo test --release --locked -p gta6_native --lib
 cargo test --release --locked -p gta6_platform --lib
 cargo test --release --locked -p pe_relinker
 cargo test --release --locked -p rpf9_cooker
 cargo test --release --locked -p bink_cooker
-cargo test --release --locked -p pso_prewarm
+cargo test --release --locked -p shader_src_compiler
+cargo test --release --locked -p shader_verify
 
 # 架构守卫：校验 runtime/ 行数、桥特征标记与 4B/5B 逐项清单（期望 EXIT 0）
 python tools/arch_guard/bridge_guard.py --report --check-inventory
@@ -279,7 +370,7 @@ $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=home$([char]31)--remap
 cargo build --release --locked --workspace
 ```
 
-在同版本 Rust 工具链下，上述命令生成的 `doomsday_native.dll`、`doomsday_platform.dll`、`pe_relinker.exe`、`rpf9_cooker.exe`、`bink_cooker.exe`、`shader_compiler.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`xm_c.dll` 与 `doomsday-0.0.18.zip` 内发布产物 **9/9 逐字节 SHA-256 完全一致**（详见 [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6）。
+在同版本 Rust 工具链下，上述命令生成的全部 10 枚发布二进制产物（含 `doomsday_native.dll`、`doomsday_platform.dll`、`pe_relinker.exe`、`rpf9_cooker.exe`、`bink_cooker.exe`、`shader_compiler.exe`、`shader_src_compiler.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`xm_c.dll`）与 `doomsday-0.1.0.zip` 内发布产物 **逐字节 SHA-256 完全一致**（详见 [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6）。
 
 ---
 
@@ -385,7 +476,9 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `doomsday-0.0.16`（`seq=881`，[`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
 | `doomsday-0.0.17`（`seq=904`，[`v0.0.17`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
 | `doomsday-0.0.17a`（`seq=910`，[`v0.0.17a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17a)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；核心源码现已全面以 GPL-3.0 开源。 |
-| **`doomsday-0.0.18`**（`seq=949`，[`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；全部 0.0.18 核心源码同步于 `main`/`source` 与 `v0.0.18`（GPL-3.0）。 |
+| `doomsday-0.0.18`（`seq=949`，[`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；全部 0.0.18 核心源码同步于 `main`/`source` 与 `v0.0.18`（GPL-3.0）。 |
+| `doomsday-0.0.18a`~`0.0.19`（`seq=953`~`967`） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致，复用 `shader-compiler-c3f61d5`。 |
+| **`doomsday-0.1.0`**（`seq=1055`，[`v0.1.0`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.0)） | `FB5FEC8BA516A7782FF6021E3F5A1AD321B458C21066439CB1F42522A1012754` | [`shader-compiler-3d13fd6`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-3d13fd6) | 新增 `sr_fullres.rs`（`gi=3` 全分辨率光追镜面反射修复，`BTreeSet` 确定性构建）与 NVIDIA 通用性能第 1 轮离线 `lane_pairs`/DXIL 优化及 `split_lds` 加固；全部 0.1.0 核心源码与首批 16 支洁净室 HLSL 源码着色器同步于 `main`/`source` 与 `v0.1.0`（GPL-3.0）。 |
 
 ---
 
@@ -393,15 +486,16 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 
 ```text
 .
-├── Cargo.toml                        # 完整 9-crate Rust 工作区（runtime + 全部离线工具）
+├── Cargo.toml                        # 完整 11-crate Rust 工作区（runtime + 全部离线工具）
 ├── Cargo.lock                        # 锁定 Rust 依赖版本，支持离线/可复现构建
-├── VERSION                           # 当前语义化版本号（0.0.18）
+├── VERSION                           # 当前语义化版本号（0.1.0）
 ├── COPYING                           # GNU GPL v3.0 完整正文
 ├── LICENSE                           # 组件许可边界总览（核心 GPL-3.0 / 启动器 MIT）
 ├── THIRD_PARTY_NOTICES.txt           # 第三方宽松许可与微软/AMD 可再分发组件声明
 ├── AGENTS.md                         # 零桥原生移植架构约束与验收规则
 ├── README.md / README.en.md          # 中英文项目说明、构建指南与发版记录
 ├── mods_sdk/ / examples/             # GNU GPL v3.0：原生 Mod 纯 C ABI 头文件与示例 Mod
+├── shaders_src/                      # GNU GPL v3.0：洁净室自研 HLSL 源码着色器（首批 16 支 + manifest）
 ├── runtime/                          # GNU GPL v3.0：原生核心运行库源码
 │   ├── minidump.rs                   # 黑匣子崩溃转储辅助
 │   ├── native/                       # doomsday_native.dll（D3D12 原生图形/内存/同步/DXR/OSD）
@@ -411,13 +505,15 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 │   ├── rpf9_cooker/                  # GNU GPL v3.0：资产/纹理/签名离线烘焙器
 │   ├── bink_cooker/                  # GNU GPL v3.0：D3D12 硬件视频离线编码器
 │   ├── shader_compiler/              # GNU GPL v3.0：GFX10.3 → SM 6.6 DXIL 离线编译器
+│   ├── shader_src_compiler/          # GNU GPL v3.0：洁净室 HLSL → G6DX 离线编译器（DXC）
+│   ├── shader_verify/                # GNU GPL v3.0：源码化着色器离线回放与数值校验器
 │   ├── pso_prewarm/                  # GNU GPL v3.0：PSO 清单与预热工具
 │   ├── arch_guard/                   # GNU GPL v3.0：零桥架构守卫（bridge_guard.py）
 │   ├── gpu_healthcheck/              # GNU GPL v3.0：D3D12 显卡体检工具
 │   ├── r209_audit/                   # GNU GPL v3.0：纹理布局离线审计工具
 │   ├── installer/                    # MIT 许可：WPF 单文件启动器 UI 壳与独立回归测试
 │   └── bench/ / creator/ / frame_census/ / routes/ / user_mark/
-├── docs/                             # GNU GPL v3.0：ABI 边界、桥清单、开源审计与架构设计文档
+├── docs/                             # GNU GPL v3.0：ABI 边界、桥清单、开源审计、画质截图与架构文档
 ├── scripts/                          # GNU GPL v3.0：本地游玩、构建、打包与便携脚本
 └── config/                           # 默认运行配置模板
 ```

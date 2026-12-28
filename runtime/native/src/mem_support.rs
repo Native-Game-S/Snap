@@ -213,6 +213,88 @@ fn depth_uav_blitter(g: &device::NativeGpu) -> Option<&'static Mutex<DepthUavBli
         .as_ref()
 }
 
+fn create_dsv_blit_pso(
+    device: &ID3D12Device,
+    root_sig: &ID3D12RootSignature,
+    psos: &mut FxHashMap<u32, ID3D12PipelineState>,
+    dsv_fmt: u32,
+) -> Option<ID3D12PipelineState> {
+    if let Some(p) = psos.get(&dsv_fmt) {
+        return Some(p.clone());
+    }
+    let ps_bytes = internal_shaders::PS_DEPTH_BLIT_F32;
+    let vs_bytes = internal_shaders::VS_DEPTH_BLIT;
+    let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vs_bytes.as_ptr().cast(),
+            BytecodeLength: vs_bytes.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: ps_bytes.as_ptr().cast(),
+            BytecodeLength: ps_bytes.len(),
+        },
+        BlendState: D3D12_BLEND_DESC {
+            AlphaToCoverageEnable: FALSE,
+            IndependentBlendEnable: FALSE,
+            RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8],
+        },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            FrontCounterClockwise: FALSE,
+            DepthBias: 0,
+            DepthBiasClamp: 0.0,
+            SlopeScaledDepthBias: 0.0,
+            DepthClipEnable: FALSE,
+            MultisampleEnable: FALSE,
+            AntialiasedLineEnable: FALSE,
+            ForcedSampleCount: 0,
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+        },
+        DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: TRUE,
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+            DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            StencilEnable: FALSE,
+            StencilReadMask: 0,
+            StencilWriteMask: 0,
+            FrontFace: D3D12_DEPTH_STENCILOP_DESC::default(),
+            BackFace: D3D12_DEPTH_STENCILOP_DESC::default(),
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 0,
+        DSVFormat: DXGI_FORMAT(dsv_fmt as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let created: Result<ID3D12PipelineState, _> =
+        unsafe { device.CreateGraphicsPipelineState(&pso_desc) };
+    unsafe {
+        let mut rs_drop = pso_desc.pRootSignature;
+        std::mem::ManuallyDrop::drop(&mut rs_drop);
+    }
+    let Ok(p) = created else { return None };
+    if crate::vram_ledger::enabled() {
+        crate::vram_ledger::track_pso(&p);
+    }
+    psos.insert(dsv_fmt, p.clone());
+    Some(p)
+}
+
+/// Prebuilds common DSV formats for companion depth blit (N2) at device/boot init so 3D
+/// command-list recording performs zero lazy `CreateGraphicsPipelineState` calls.
+pub fn prebuild_common_dsv_blit_psos() {
+    let Some(g) = device::try_gpu() else { return };
+    let Some(mtx) = depth_uav_blitter(g) else { return };
+    let mut b = mtx.lock();
+    let rs = b.root_sig.clone();
+    for dsv_fmt in [40u32, 20u32, 45u32] {
+        let _ = create_dsv_blit_pso(&g.device, &rs, &mut b.psos, dsv_fmt);
+    }
+}
+
 pub fn write_companion_depth_to_dsv(
     cl: &ID3D12GraphicsCommandList,
     dsv_res: &ID3D12Resource,
@@ -240,64 +322,13 @@ pub fn write_companion_depth_to_dsv(
     let pso = if let Some(p) = b.psos.get(&dsv_fmt) {
         p.clone()
     } else {
-        let ps_bytes = internal_shaders::PS_DEPTH_BLIT_F32;
-        let vs_bytes = internal_shaders::VS_DEPTH_BLIT;
-        let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::ManuallyDrop::new(Some(b.root_sig.clone())),
-            VS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: vs_bytes.as_ptr().cast(),
-                BytecodeLength: vs_bytes.len(),
-            },
-            PS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ps_bytes.as_ptr().cast(),
-                BytecodeLength: ps_bytes.len(),
-            },
-            BlendState: D3D12_BLEND_DESC {
-                AlphaToCoverageEnable: FALSE,
-                IndependentBlendEnable: FALSE,
-                RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8],
-            },
-            SampleMask: u32::MAX,
-            RasterizerState: D3D12_RASTERIZER_DESC {
-                FillMode: D3D12_FILL_MODE_SOLID,
-                CullMode: D3D12_CULL_MODE_NONE,
-                FrontCounterClockwise: FALSE,
-                DepthBias: 0,
-                DepthBiasClamp: 0.0,
-                SlopeScaledDepthBias: 0.0,
-                DepthClipEnable: FALSE,
-                MultisampleEnable: FALSE,
-                AntialiasedLineEnable: FALSE,
-                ForcedSampleCount: 0,
-                ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
-            },
-            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
-                DepthEnable: TRUE,
-                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
-                DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-                StencilEnable: FALSE,
-                StencilReadMask: 0,
-                StencilWriteMask: 0,
-                FrontFace: D3D12_DEPTH_STENCILOP_DESC::default(),
-                BackFace: D3D12_DEPTH_STENCILOP_DESC::default(),
-            },
-            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            NumRenderTargets: 0,
-            DSVFormat: DXGI_FORMAT(dsv_fmt as i32),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
+        if crate::present::world_anchor_reached() {
+            crate::pipeline::note_internal_helper_pso_created();
+        }
+        let rs = b.root_sig.clone();
+        let Some(p) = create_dsv_blit_pso(&g.device, &rs, &mut b.psos, dsv_fmt) else {
+            return false;
         };
-        let created: Result<ID3D12PipelineState, _> =
-            unsafe { g.device.CreateGraphicsPipelineState(&pso_desc) };
-        unsafe {
-            let mut rs_drop = pso_desc.pRootSignature;
-            std::mem::ManuallyDrop::drop(&mut rs_drop);
-        }
-        let Ok(p) = created else { return false };
-        if crate::vram_ledger::enabled() {
-            crate::vram_ledger::track_pso(&p);
-        }
-        b.psos.insert(dsv_fmt, p.clone());
         p
     };
     let slot = b.srv_cursor & 63;

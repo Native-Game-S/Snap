@@ -1325,9 +1325,17 @@ pub fn format_osd_lines_with_mode(
     )
 }
 
+fn fg_osd_short_tag(ver_major: u8) -> &'static str {
+    match ver_major {
+        4..=9 => "FG4",
+        3 => "FG3",
+        _ => "FG",
+    }
+}
+
 /// Formats OSD lines with mandatory dual-metric FPS display whenever Frame Generation is active:
-/// ALWAYS displays native real-frame FPS/ms alongside display FPS `[FG x2]` (never display-only FPS!),
-/// and keeps `1% low` / `>33.3ms` strictly on native real frames (`AGENTS.md §4`).
+/// ALWAYS displays native real-frame FPS/ms alongside display FPS `[FG4 x2]`/`[FG3 x2]`/`[FG x2]`
+/// (never display-only FPS!), and keeps `1% low` / `>33.3ms` strictly on native real frames (`AGENTS.md §4`).
 pub fn format_osd_lines_with_mode_and_fg(
     fs: &FrameWindowStats,
     hw: &HardwareTelemetry,
@@ -1335,6 +1343,7 @@ pub fn format_osd_lines_with_mode_and_fg(
     upscale_line: Option<String>,
     fg: crate::framegen::FrameGenOsdSnapshot,
 ) -> Vec<OsdLine> {
+    let fg_tag = fg_osd_short_tag(fg.ver_major);
     let fps_line = if fg.active {
         let nat_str = match fs.fps_05s {
             Some(f) => format!("{:>3}", f.round().clamp(0.0, 9999.0) as u32),
@@ -1351,7 +1360,7 @@ pub fn format_osd_lines_with_mode_and_fg(
         };
         OsdLine {
             label: "FPS   ".to_string(),
-            value: format!("Nat {nat_str} ({ms_str}ms) -> Disp {disp_str} [FG x2]"),
+            value: format!("Nat {nat_str} ({ms_str}ms) -> Disp {disp_str} [{fg_tag} x2]"),
         }
     } else {
         let fps_str = match fs.fps_05s {
@@ -1388,7 +1397,7 @@ pub fn format_osd_lines_with_mode_and_fg(
     }
     if let Some(up_val) = upscale_line {
         let full_up = if fg.active {
-            format!("{up_val} | FG x2")
+            format!("{up_val} | {fg_tag} x2")
         } else {
             up_val
         };
@@ -2190,7 +2199,8 @@ pub fn record_draw(
             let (is_fsr, rw, rh, scale_pct, rcas_pct) =
                 crate::fsr::active_upscaler_osd_info(width, height);
             let s = if is_fsr {
-                format!(" FSR3 {scale_pct:>3}% RCAS {rcas_pct:>3}%  {rw}x{rh}->{width}x{height}")
+                let tag = crate::fsr::detected_upscaler_short_tag();
+                format!(" {tag:<4} {scale_pct:>3}% RCAS {rcas_pct:>3}%  {rw}x{rh}->{width}x{height}")
             } else {
                 format!(" TAA2 {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
             };
@@ -2444,6 +2454,7 @@ mod tests {
             generated_frames: 320,
             last_dispatch_ms: 0.7,
             last_pacing_err_ms: 0.3,
+            ver_major: 0,
         };
         let fg_compact = format_osd_lines_with_mode_and_fg(&fs, &hw_core, OsdMode::Compact, None, fg_on);
         assert_eq!(fg_compact.len(), 2);
@@ -2461,6 +2472,36 @@ mod tests {
         assert_eq!(fg_det[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG x2]");
         assert_eq!(fg_det[5].full_text(), "UPSC   FSR3  67% RCAS  50%  1706x960->2560x1440 | FG x2");
         assert_eq!(fg_det[6].full_text(), "FG     gen=320 disp 0.7ms pace_err 0.3ms");
+
+        // Auto-detected FSR 4 + ML FG4 badge formatting
+        let fg4_on = crate::framegen::FrameGenOsdSnapshot {
+            ver_major: 4,
+            ..fg_on
+        };
+        let fg4_det = format_osd_lines_with_mode_and_fg(
+            &fs,
+            &hw_core,
+            OsdMode::Detailed,
+            Some(" FSR4  67% RCAS  50%  1706x960->2560x1440".into()),
+            fg4_on,
+        );
+        assert_eq!(fg4_det[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG4 x2]");
+        assert_eq!(fg4_det[5].full_text(), "UPSC   FSR4  67% RCAS  50%  1706x960->2560x1440 | FG4 x2");
+
+        // Auto-detected FSR 3 + FG3 badge formatting
+        let fg3_on = crate::framegen::FrameGenOsdSnapshot {
+            ver_major: 3,
+            ..fg_on
+        };
+        let fg3_det = format_osd_lines_with_mode_and_fg(
+            &fs,
+            &hw_core,
+            OsdMode::Detailed,
+            Some(" FSR3  67% RCAS  50%  1706x960->2560x1440".into()),
+            fg3_on,
+        );
+        assert_eq!(fg3_det[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG3 x2]");
+        assert_eq!(fg3_det[5].full_text(), "UPSC   FSR3  67% RCAS  50%  1706x960->2560x1440 | FG3 x2");
     }
 
     #[test]

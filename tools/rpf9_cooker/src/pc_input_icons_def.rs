@@ -1,9 +1,9 @@
 //! Single source of truth for offline-cooked PC keycap & mouse prompt icons
-//! (`pc.input_icons.<Sym>` + dual-registered `platform_xbsx.input_icons.Main_Button_<100..199>`).
+//! (`pc.input_icons.<Sym>` + dual-registered `platform_xbsx.input_icons.Main_Button_<100..200>`).
 //!
 //! Included by BOTH `tools/rpf9_cooker` (offline `input_icons.gfx` Scaleform vector builder)
 //! and `runtime/platform` (build-time hooked dynamic prompt icon resolver) so symbol names
-//! and numeric icon IDs (`100..=199`) can never drift.
+//! and numeric icon IDs (`100..=200`) can never drift.
 
 pub const PC_ICON_BASE: u32 = 100;
 
@@ -11,7 +11,7 @@ pub const PC_ICON_BASE: u32 = 100;
 pub enum PcIconKind {
     /// Standard square-ish rounded keycap (`A..Z`, `0..9`, punctuation, `F1..F12`, `N0..N9`).
     KeySquare,
-    /// Medium-wide pill keycap (`ESC`, `TAB`, `ALT`, `DEL`, `INS`, `HOME`, `END`, `CAPS`, `CTRL`, `PGUP`, `PGDN`, `BKSP`, `WASD`, `A/D`, `W/S`, `N4/6`, `N5/8`).
+    /// Medium-wide pill keycap (`ESC`, `TAB`, `LALT`, `RALT`, `DEL`, `INS`, `HOME`, `END`, `CAPS`, `CTRL`, `PGUP`, `PGDN`, `BKSP`, `WASD`, `A/D`, `W/S`, `N4/6`, `N5/8`).
     KeyWide,
     /// Extra-wide pill keycap (`SPACE`, `ENTER`, `SHIFT`).
     KeyExtraWide,
@@ -76,7 +76,7 @@ pub const PC_ICON_TAB: u32 = 165;
 pub const PC_ICON_BACKSPACE: u32 = 166;
 pub const PC_ICON_SHIFT: u32 = 167;
 pub const PC_ICON_CTRL: u32 = 168;
-pub const PC_ICON_ALT: u32 = 169;
+pub const PC_ICON_LALT: u32 = 169;
 pub const PC_ICON_CAPSLOCK: u32 = 170;
 pub const PC_ICON_INSERT: u32 = 171;
 pub const PC_ICON_DELETE: u32 = 172;
@@ -101,8 +101,9 @@ pub const PC_ICON_PLUS: u32 = 187;
 pub const PC_ICON_NUM0: u32 = 188;
 pub const PC_ICON_NUM46: u32 = 198;
 pub const PC_ICON_NUM58: u32 = 199;
+pub const PC_ICON_RALT: u32 = 200;
 
-/// Complete 100-entry PC icon catalog (`id = 100..=199`, indexed by `id - PC_ICON_BASE`).
+/// Complete 101-entry PC icon catalog (`id = 100..=200`, indexed by `id - PC_ICON_BASE`).
 pub const PC_ICON_CATALOG: &[PcIconSpec] = &[
     // 100: unbound
     ic(100, "Key_Unbound", "---", PcIconKind::KeyWide),
@@ -180,7 +181,7 @@ pub const PC_ICON_CATALOG: &[PcIconSpec] = &[
     ic(166, "Key_Backspace", "BKSP", PcIconKind::KeyWide),
     ic(167, "Key_Shift", "SHIFT", PcIconKind::KeyExtraWide),
     ic(168, "Key_Ctrl", "CTRL", PcIconKind::KeyWide),
-    ic(169, "Key_Alt", "ALT", PcIconKind::KeyWide),
+    ic(169, "Key_LAlt", "LALT", PcIconKind::KeyWide),
     ic(170, "Key_CapsLock", "CAPS", PcIconKind::KeyWide),
     ic(171, "Key_Insert", "INS", PcIconKind::KeyWide),
     ic(172, "Key_Delete", "DEL", PcIconKind::KeyWide),
@@ -214,6 +215,8 @@ pub const PC_ICON_CATALOG: &[PcIconSpec] = &[
     ic(197, "Key_Num9", "N9", PcIconKind::KeySquare),
     ic(198, "Key_Num46", "N4/6", PcIconKind::KeyWide),
     ic(199, "Key_Num58", "N5/8", PcIconKind::KeyWide),
+    // 200: distinct Right Alt keycap (visually separate from Left Alt `169`)
+    ic(200, "Key_RAlt", "RALT", PcIconKind::KeyWide),
 ];
 
 #[inline]
@@ -227,7 +230,7 @@ pub fn pc_icon_symbol_name(id: u32) -> Option<&'static str> {
     pc_icon_by_id(id).map(|s| s.sym)
 }
 
-/// Maps a canonical PC key code (`0..512`, matching `pc_kbm::KEY_*`) to its PC icon ID (`100..=199`).
+/// Maps a canonical PC key code (`0..512`, matching `pc_kbm::KEY_*`) to its PC icon ID (`100..=200`).
 pub fn pc_icon_id_for_key(key: u16) -> u32 {
     match key {
         0x41..=0x5A => PC_ICON_KEY_A + (key - 0x41) as u32,
@@ -241,7 +244,8 @@ pub fn pc_icon_id_for_key(key: u16) -> u32 {
         0x08 => PC_ICON_BACKSPACE,
         0x10 | 0xA0 | 0xA1 => PC_ICON_SHIFT,
         0x11 | 0xA2 | 0xA3 => PC_ICON_CTRL,
-        0x12 | 0xA4 | 0xA5 => PC_ICON_ALT,
+        0x12 | 0xA4 => PC_ICON_LALT,
+        0xA5 => PC_ICON_RALT,
         0x14 => PC_ICON_CAPSLOCK,
         0x2D => PC_ICON_INSERT,
         0x2E => PC_ICON_DELETE,

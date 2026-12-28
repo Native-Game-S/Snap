@@ -4,23 +4,22 @@
 //! - Hooks GTA VI's native `SettingsMenuDataProvider` (shared by both Title/Main Menu Settings
 //!   and Pause Menu Settings) at build time via `tools/pe_relinker` direct call-site patches.
 //! - Under native `Settings -> Controls` (`ControlsSetting = 0x1b243adf`), prepends a native
-//!   **Input Device** (`输入设备`) `RadioToggle` group (`手柄` vs `键盘鼠标`):
+//!   **Input Device** (`输入设备`) mutually-exclusive `NativeIntStepperItem` (`键盘鼠标  1 / 2` / `手柄  2 / 2`):
 //!   - Selecting **Gamepad (`手柄`)** preserves 100% of the original Xbox controller presets and
 //!     native controller diagram (`ControlConfigVisible = true`).
 //!   - Selecting **Keyboard & Mouse (`键盘鼠标`)** hides the Xbox diagram, enables the native
 //!     right-hand `InfoPanel` (`InfoPanelVisible = true`), and populates native GTA VI list items:
 //!       * Native `FloatSlider`s for Walk / Aim / Drive mouse sensitivity
 //!       * Native `Toggle` for Invert Mouse Y (`Converter = 0x471b54f1`)
-//!       * Native `RadioToggle`s for Prompt Icon Style (`Auto` / `PC` / `Xbox`)
-//!       * Grouped native keybinding rows (On-Foot / Combat / Vehicle / Aircraft & Boat / UI & Map)
-//!         with live key/mouse-button/wheel capture, conflict auto-swap, ESC cancel, DEL clear,
-//!         and native Single-Option Reset (`X` / `RESET_SETTING_SINGLE`)
-//!       * Explicit native Apply & Save / Restore Defaults rows, plus full integration with GTA VI's
-//!         native Unapplied Changes confirmation dialog (`StateHasUnappliedSettings` /
-//!         `ApplySettings` / `RestorePreviousSettings` / `RestoreAllDefaults`).
-//! - Dynamic UTF-8 labels and InfoPanel descriptions are resolved cleanly via `CText::Get`
-//!   (`0x00b85cf0`) for a disjoint hash range (`0x7F00_0001..=0x7F0F_FFFF`), requiring zero
-//!   modifications to `data.rpf` text tables.
+//!       * Native `NativeIntStepperItem` for Prompt Icon Style (`自动切换 / PC 键鼠 / Xbox 手柄`)
+//!       * Grouped native `Button` (`0xb45c2d5a`, zero radio circles) keybinding rows
+//!         (On-Foot / Combat / Vehicle / Aircraft & Boat / UI & Map) with live key/mouse-button/wheel
+//!         capture, conflict auto-swap, ESC cancel, and DEL clear
+//!       * Explicit native `Button` Apply & Save / Restore Defaults rows, plus full integration with
+//!         GTA VI's native Unapplied Changes confirmation dialog.
+//! - Inserts independent top-level `画质` (`GraphicsSetting`) right beside `显示` (`DisplaySetting`).
+//! - Provides native `fwuiValueConversion` lookup (`0x7F10..0x7F17`) and `Button` `FlowOp` dispatch
+//!   (`0x7F18..0x7F1F`) with zero `data.rpf` modifications.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -63,8 +62,22 @@ const RVA_HAS_UNAPPLIED_DP_ORIG: usize = 0x0239_abd0;
 const RVA_HAS_UNAPPLIED_GEN_ORIG: usize = 0x0224_76b0;
 const RVA_DP_OPEN_ORIG: usize = 0x023a_5a50;
 const RVA_DP_CLOSE_ORIG: usize = 0x023a_5b90;
-const RVA_DP_BUILD_CATEGORIES_ORIG: usize = 0x023a_5590;
+const RVA_DP_CLEAR_CATS: usize = 0x0599_9fc0;
+const RVA_DP_GET_CAT_CTX: usize = 0x0078_7a40;
+const RVA_DP_INIT_CAT_LIST: usize = 0x0038_ab60;
+const RVA_DP_HIDE_ACCOUNT_CAT: usize = 0x0220_ee40;
 const RVA_DP_ADD_CATEGORY: usize = 0x023a_5790;
+
+const RVA_VALUE_CONV_FIND_ORIG: usize = 0x0187_48b0;
+const RVA_FLOW_OP_EXEC_ORIG: usize = 0x0230_bb90;
+const RVA_RAGE_CONVERT_VALUE: usize = 0x0059_2930;
+const RVA_CLASS_INTDICT_PTR: usize = 0x0685_e5f0;
+const RVA_CLASS_INTDICT_INIT: usize = 0x05a5_3250;
+const RVA_VC_SLOT1_RET1: usize = 0x0042_6320;
+const RVA_VC_SLOT2_CONVERT_PROP: usize = 0x0100_bab0;
+const RVA_VC_SLOT4_GET_CLASS: usize = 0x00a9_8420;
+const RVA_VC_SLOT6_TARGET_TYPE: usize = 0x008e_1670;
+const RVA_VC_SLOT7_TARGET_SUBTYPE: usize = 0x022e_bcf0;
 
 const RVA_DP_ON_FOCUSED: usize = 0x0239_b480;
 const RVA_DP_REFRESH: usize = 0x0239_ac30;
@@ -84,6 +97,7 @@ const RVA_SET_BOOL_PROP2: usize = 0x00b8_4c30;
 const RVA_SET_U32_PROP: usize = 0x0231_fbf0;
 const RVA_NOTIFY_BOOL_PROP: usize = 0x0239_eee0;
 const RVA_NOTIFY_F32_PROP: usize = 0x023a_3fa0;
+const RVA_NOTIFY_I32_PROP: usize = 0x023a_38e0;
 
 // Reflection descriptor globals & lazy initializers
 const RVA_CLASS_RADIO_PTR: usize = 0x0687_e030;
@@ -92,6 +106,12 @@ const RVA_CLASS_FLOAT_PTR: usize = 0x0687_ea80;
 const RVA_CLASS_FLOAT_INIT: usize = 0x05ca_5720;
 const RVA_CLASS_TOGGLE_PTR: usize = 0x0687_ec00;
 const RVA_CLASS_TOGGLE_INIT: usize = 0x05ca_5760;
+const RVA_CLASS_LABEL_STEPPER_PTR: usize = 0x0687_ddf8;
+const RVA_CLASS_LABEL_STEPPER_INIT: usize = 0x05ca_54e0;
+const RVA_CLASS_INT_STEPPER_PTR: usize = 0x0687_e480;
+const RVA_CLASS_INT_STEPPER_INIT: usize = 0x05ca_5620;
+const RVA_CLASS_BUTTON_PTR: usize = 0x0687_d600;
+const RVA_CLASS_BUTTON_INIT: usize = 0x0586_2fd0;
 
 // Native RAGE SettingsItem method RVAs (exact entries from game_scarlett_master.exe .rdata)
 const RVA_QI_BASE: usize = 0x0239_ef20;
@@ -99,6 +119,8 @@ const RVA_QI_OBSERVED: usize = 0x023a_34a0;
 const RVA_GET_CLASS_RADIO: usize = 0x0238_1e00;
 const RVA_GET_CLASS_FLOAT: usize = 0x0238_18e0;
 const RVA_GET_CLASS_TOGGLE: usize = 0x0238_1810;
+const RVA_GET_CLASS_INT_STEPPER: usize = 0x0238_1c20;
+const RVA_GET_CLASS_BUTTON: usize = 0x0239_fb50;
 const RVA_ISA_BASE: usize = 0x0239_ee10;
 const RVA_ISA_OBSERVED: usize = 0x023a_34d0;
 const RVA_M4_BASE: usize = 0x0239_ee40;
@@ -132,13 +154,36 @@ const SUBHDR_XBOX_SCHEMES: u32 = 0x2071_8561;
 const TEMPLATE_RADIO: u32 = 0x9933_7444;
 const TEMPLATE_SLIDER: u32 = 0x80f3_187a;
 const TEMPLATE_TOGGLE: u32 = 0x21fd_55a2;
+const TEMPLATE_INT_STEPPER: u32 = 0xe870_16bd;
+const TEMPLATE_BUTTON: u32 = 0xb45c_2d5a;
 
 const CONVERTER_FLOAT_DEFAULT: u32 = 0x0d2a_5170;
 const CONVERTER_TOGGLE_ONOFF: u32 = 0x471b_54f1;
+const CONV_SETTINGS_TRANSITION_NAME: u32 = 0x3f66_df14;
+/// Lowercase JOAAT of `"pc_settings+button_right_text"` — binds `Transition` -> right-aligned
+/// `TXT_RightValue` inside cooked `settings_list_item_value_link` (`data.rpf:602[752]`).
+const CONV_PC_BUTTON_RIGHT_TEXT: u32 = 0xcf0d_89bb;
+
+// Disjoint Native ValueConverter & Button Transition namespaces
+const KBM_CONV_NS_MIN: u32 = 0x7F11_0000;
+const KBM_CONV_NS_MAX: u32 = 0x7F11_FFFF;
+const CONV_KBM_INPUT_DEVICE: u32 = 0x7F11_0001;
+const CONV_KBM_PROMPT_MODE: u32 = 0x7F11_0002;
+
+const BTN_NS_MIN: u32 = 0x7F18_0000;
+const BTN_NS_MAX: u32 = 0x7F1F_FFFF;
+const BTN_KBM_APPLY: u32 = 0x7F18_0101;
+const BTN_KBM_RESET: u32 = 0x7F18_0102;
+const BTN_MOD_QUICK_BASE: u32 = 0x7F18_0200; // +0 refresh, +1 load_new, +2 empty refresh
+const BTN_MOD_ACT_BASE: u32 = 0x7F18_0210;   // +0 enable, +1 disable, +2 uninstall
+// Alternating-phase keybind transitions so `set_u32_prop(&mut it.transition)` refreshes `TXT_RightValue` in-place!
+const BTN_KBM_KEYBIND_P0: u32 = 0x7F19_0000; // | (action_id & 0xFFFF)
+const BTN_KBM_KEYBIND_P1: u32 = 0x7F1A_0000; // | (action_id & 0xFFFF)
 
 const PROP_ENABLED: u32 = 0x769b_5cd3;
 const PROP_CAN_RESTORE: u32 = 0x654f_7df1;
 const PROP_VALUE: u32 = 0xf4e5_3011;
+const PROP_MAXIMUM: u32 = 0x2463_6400;
 const PROP_INDEX: u32 = 0x3dbc_f2f4;
 const PROP_RANGE_SIZE: u32 = 0x3790_f4f2;
 
@@ -168,12 +213,15 @@ const RADIO_GRP_MOD_EMPTY: u32 = 13;
 const ITEM_MAGIC_RADIO: u32 = 0x4B42_4D52; // "KBMR"
 const ITEM_MAGIC_FLOAT: u32 = 0x4B42_4D46; // "KBMF"
 const ITEM_MAGIC_TOGGLE: u32 = 0x4B42_4D54; // "KBMT"
+const ITEM_MAGIC_INT_STEPPER: u32 = 0x4B42_4D49; // "KBMI"
+const ITEM_MAGIC_BUTTON: u32 = 0x4B42_4D42; // "KBMB"
 
 // Disjoint CText::Get hash namespaces:
-// - `0x7F00_0001..=0x7F0F_FFFF`: PC KBM Settings (unchanged)
+// - `0x7F00_0001..=0x7F09_FFFF`: PC KBM Settings (`0x7F01..0x7F08`)
+// - `0x7F0A_0000..=0x7F0F_FFFF`: PC Display/Graphics Settings (`pc_gfx_settings_ui.rs`)
 // - `0x7F20_0001..=0x7F2F_FFFF`: Native Mod Management Page (Phase 2)
 const HASH_NS_MIN: u32 = 0x7F00_0001;
-const HASH_NS_MAX: u32 = 0x7F0F_FFFF;
+const HASH_NS_MAX: u32 = 0x7F09_FFFF;
 const MOD_HASH_NS_MIN: u32 = 0x7F20_0001;
 const MOD_HASH_NS_MAX: u32 = 0x7F2F_FFFF;
 
@@ -210,26 +258,42 @@ const H_DEV_GAMEPAD_NAME: u32 = 0x7F01_0101;
 const H_DEV_GAMEPAD_DESC: u32 = 0x7F01_0102;
 const H_DEV_KBM_NAME: u32 = 0x7F01_0103;
 const H_DEV_KBM_DESC: u32 = 0x7F01_0104;
+const H_DEV_STEPPER_KBM_NAME: u32 = 0x7F01_0105;
+const H_DEV_STEPPER_GAMEPAD_NAME: u32 = 0x7F01_0106;
 
 const H_SENS_WALK_NAME: u32 = 0x7F01_0110;
 const H_SENS_AIM_NAME: u32 = 0x7F01_0111;
 const H_SENS_DRIVE_NAME: u32 = 0x7F01_0112;
 const H_INVERT_Y_NAME: u32 = 0x7F01_0113;
+const H_KEYBIND_HUD_NAME: u32 = 0x7F01_0114;
 
 const H_ICON_AUTO_NAME: u32 = 0x7F01_0120;
 const H_ICON_PC_NAME: u32 = 0x7F01_0121;
 const H_ICON_XBOX_NAME: u32 = 0x7F01_0122;
+const H_ICON_STEPPER_NAME: u32 = 0x7F01_0123;
+const H_ICON_VAL_AUTO: u32 = 0x7F01_0124;
+const H_ICON_VAL_PC: u32 = 0x7F01_0125;
+const H_ICON_VAL_XBOX: u32 = 0x7F01_0126;
 
 const H_ACT_APPLY_NAME: u32 = 0x7F01_0130;
 const H_ACT_RESET_NAME: u32 = 0x7F01_0131;
 
+const H_HINT_REBIND: u32 = 0x7F01_0140;
+const H_HINT_APPLY: u32 = 0x7F01_0141;
+const H_HINT_RESET: u32 = 0x7F01_0142;
+const H_HINT_SELECT: u32 = 0x7F01_0143;
+const H_HINT_CONFIRM: u32 = 0x7F01_0144;
+const H_EMPTY_STR: u32 = 0x7F01_014F;
+
 // Dynamic alternating-phase hashes (`phase 0` vs `phase 1` forces fwui text reload!)
+const H_BIND_KEY_P0: u32 = 0x7F02_0000; // | (action_id & 0xFFFF) — right-aligned PC keycap icons
 const H_BIND_NAME_P0: u32 = 0x7F03_0000;
 const H_BIND_NAME_P1: u32 = 0x7F04_0000;
 const H_BIND_DESC_P0: u32 = 0x7F05_0000;
 const H_BIND_DESC_P1: u32 = 0x7F06_0000;
 const H_DYN_DESC_P0: u32 = 0x7F07_0000;
 const H_DYN_DESC_P1: u32 = 0x7F08_0000;
+const H_BIND_KEY_P1: u32 = 0x7F09_0000; // | (action_id & 0xFFFF) — right-aligned PC keycap icons
 
 const DYN_DESC_SENS_WALK: u32 = 1;
 const DYN_DESC_SENS_AIM: u32 = 2;
@@ -240,6 +304,8 @@ const DYN_DESC_ICON_PC: u32 = 6;
 const DYN_DESC_ICON_XBOX: u32 = 7;
 const DYN_DESC_ACT_APPLY: u32 = 8;
 const DYN_DESC_ACT_RESET: u32 = 9;
+const DYN_DESC_PROMPT_MODE: u32 = 10;
+const DYN_DESC_KEYBIND_HUD: u32 = 11;
 
 // ============================================================================
 // Executable Base & Static Dispatch Tables
@@ -249,7 +315,8 @@ static EXE_BASE_CACHE: AtomicUsize = AtomicUsize::new(0);
 static UI_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static CAPTURE_ACTIVE_FAST: AtomicBool = AtomicBool::new(false);
 static PENDING_UI_REFRESH: AtomicBool = AtomicBool::new(false);
-static SELECTED_DEVICE_FAST: AtomicU8 = AtomicU8::new(0); // 0 = Gamepad, 1 = KBM
+static PENDING_CONTROLS_REPOPULATE: AtomicBool = AtomicBool::new(false);
+static SELECTED_DEVICE_FAST: AtomicU8 = AtomicU8::new(1); // 0 = Gamepad, 1 = KBM
 static SETTINGS_OPEN_FAST: AtomicBool = AtomicBool::new(false);
 
 #[inline]
@@ -289,6 +356,7 @@ pub fn is_kbm_tab_selected() -> bool {
 /// `SettingsDP_Close (0x023a5b90)` directly.
 pub fn auto_close_on_world_resume() {
     crate::pc_gfx_settings_ui::on_settings_closed();
+    PENDING_CONTROLS_REPOPULATE.store(false, Ordering::Release);
     if !SETTINGS_OPEN_FAST.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -323,6 +391,10 @@ struct DispatchTables {
     float_obs: [usize; 2],
     toggle: [usize; 10],
     toggle_obs: [usize; 2],
+    int_stepper: [usize; 10],
+    int_stepper_obs: [usize; 2],
+    button: [usize; 10],
+    value_conv: [usize; 8],
 }
 
 static DISPATCH_TABLES: OnceLock<DispatchTables> = OnceLock::new();
@@ -393,23 +465,64 @@ fn dispatch_tables(base: usize) -> &'static DispatchTables {
             kbm_item_dtor as *const () as usize,
             kbm_toggle_on_value_changed as *const () as usize,
         ],
+        int_stepper: [
+            kbm_item_dtor as *const () as usize,
+            base + RVA_QI_OBSERVED,
+            base + RVA_GET_CLASS_INT_STEPPER,
+            base + RVA_ISA_OBSERVED,
+            base + RVA_M4_OBSERVED,
+            base + RVA_M5_OBSERVED,
+            base + RVA_M6_OBSERVED,
+            kbm_item_init as *const () as usize,
+            kbm_item_update_vis as *const () as usize,
+            kbm_int_stepper_refresh as *const () as usize,
+        ],
+        int_stepper_obs: [
+            kbm_item_dtor as *const () as usize,
+            kbm_int_stepper_on_changed as *const () as usize,
+        ],
+        button: [
+            kbm_item_dtor as *const () as usize,
+            base + RVA_QI_BASE,
+            base + RVA_GET_CLASS_BUTTON,
+            base + RVA_ISA_BASE,
+            base + RVA_M4_BASE,
+            base + RVA_M5_BASE,
+            base + RVA_M6_BASE,
+            base + RVA_NOP_RET,
+            base + RVA_RADIO_UPDATE_VIS,
+            base + RVA_RADIO_REFRESH,
+        ],
+        value_conv: [
+            vc_dtor as *const () as usize,
+            base + RVA_VC_SLOT1_RET1,
+            base + RVA_VC_SLOT2_CONVERT_PROP,
+            vc_convert as *const () as usize,
+            base + RVA_VC_SLOT4_GET_CLASS,
+            vc_can_convert as *const () as usize,
+            base + RVA_VC_SLOT6_TARGET_TYPE,
+            base + RVA_VC_SLOT7_TARGET_SUBTYPE,
+        ],
     })
 }
 
 unsafe fn ensure_reflection_classes_initialized(base: usize) {
     type FnInit = unsafe extern "C" fn();
-    unsafe {
-        if *((base + RVA_CLASS_RADIO_PTR) as *const usize) == 0 {
-            let f: FnInit = std::mem::transmute(base + RVA_CLASS_RADIO_INIT);
-            f();
-        }
-        if *((base + RVA_CLASS_FLOAT_PTR) as *const usize) == 0 {
-            let f: FnInit = std::mem::transmute(base + RVA_CLASS_FLOAT_INIT);
-            f();
-        }
-        if *((base + RVA_CLASS_TOGGLE_PTR) as *const usize) == 0 {
-            let f: FnInit = std::mem::transmute(base + RVA_CLASS_TOGGLE_INIT);
-            f();
+    let pairs = [
+        (RVA_CLASS_RADIO_PTR, RVA_CLASS_RADIO_INIT),
+        (RVA_CLASS_FLOAT_PTR, RVA_CLASS_FLOAT_INIT),
+        (RVA_CLASS_TOGGLE_PTR, RVA_CLASS_TOGGLE_INIT),
+        (RVA_CLASS_LABEL_STEPPER_PTR, RVA_CLASS_LABEL_STEPPER_INIT),
+        (RVA_CLASS_INT_STEPPER_PTR, RVA_CLASS_INT_STEPPER_INIT),
+        (RVA_CLASS_BUTTON_PTR, RVA_CLASS_BUTTON_INIT),
+        (RVA_CLASS_INTDICT_PTR, RVA_CLASS_INTDICT_INIT),
+    ];
+    for (p_rva, init_rva) in pairs {
+        unsafe {
+            if *((base + p_rva) as *const usize) == 0 {
+                let f: FnInit = std::mem::transmute(base + init_rva);
+                f();
+            }
         }
     }
 }
@@ -507,13 +620,378 @@ struct NativeToggleItem {
     pad_6e: [u8; 2],            // +0x6e..0x70
     // Private metadata beyond Rockstar's 0x70 size:
     magic: u32,                 // +0x70
-    field_id: u32,              // +0x74 (0=invert_y)
+    field_id: u32,              // +0x74 (0=invert_y, 1=keybind_hud_enabled)
+}
+
+#[repr(C)]
+struct NativeIntStepperItem {
+    dispatch_tbl: *const usize,   // +0x00
+    info_panel_tbl: *const usize, // +0x08
+    data_obj_tbl: *const usize,   // +0x10
+    pad_18: u32,                  // +0x18
+    name_hash: u32,               // +0x1c
+    desc_hash: u32,               // +0x20
+    custom_info_box: u32,         // +0x24
+    tip_hash: u32,                // +0x28
+    extra_2c: u32,                // +0x2c
+    extra_30: u32,                // +0x30
+    template_hash: u32,           // +0x34 (= 0xe87016bd)
+    vis_state: u8,                // +0x38
+    enabled: u8,                  // +0x39
+    can_restore_default: u8,      // +0x3a
+    pad_3b: [u8; 5],              // +0x3b..0x40
+    setting_hdr: [u64; 3],        // +0x40..0x58
+    converter: u32,               // +0x58
+    pad_5c: u32,                  // +0x5c
+    obs_tbl: *const usize,        // +0x60
+    value: i32,                   // +0x68
+    minimum: i32,                 // +0x6c
+    maximum: i32,                 // +0x70
+    step: i32,                    // +0x74
+    index: i32,                   // +0x78
+    range_size: i32,              // +0x7c
+    // Private metadata beyond Rockstar's 0x80 size:
+    magic: u32,                   // +0x80
+    field_id: u32,                // +0x84 (0 = InputDevice, 1 = PromptIconMode)
+}
+
+#[repr(C)]
+struct NativeButtonItem {
+    dispatch_tbl: *const usize,   // +0x00
+    info_panel_tbl: *const usize, // +0x08
+    data_obj_tbl: *const usize,   // +0x10
+    pad_18: u32,                  // +0x18
+    name_hash: u32,               // +0x1c
+    desc_hash: u32,               // +0x20
+    custom_info_box: u32,         // +0x24
+    tip_hash: u32,                // +0x28
+    extra_2c: u32,                // +0x2c
+    extra_30: u32,                // +0x30
+    template_hash: u32,           // +0x34 (= 0xb45c2d5a "Button")
+    vis_state: u8,                // +0x38
+    enabled: u8,                  // +0x39
+    can_restore_default: u8,      // +0x3a
+    pad_3b: [u8; 5],              // +0x3b..0x40
+    flags_40: [u8; 8],            // +0x40..0x48
+    transition: u32,              // +0x48 (PROP_TRANSITION = 0x47eb954c)
+    pad_4c: u32,                  // +0x4c
+    // Private metadata beyond Rockstar's 0x50 size:
+    magic: u32,                   // +0x50
+    row_idx: u32,                 // +0x54
+}
+
+/// Native RAGE `fwuiValueConversion` compatible object (matching `0x061ae530` 8-slot vtable).
+/// Permanently cached by `conv_id` so RAGE `BindingLink` pointers remain valid for process lifetime.
+#[repr(C)]
+struct NativeValueConverter {
+    vtbl: *const usize, // +0x00
+    conv_id: u32,       // +0x08
+    kind: u32,          // +0x0c (0 = GFX, 1 = KBM, 2 = settings+transition_name wrapper)
+    orig_vc: usize,     // +0x10 (original converter pointer for kind == 2 fallback)
+}
+
+static VC_CACHE: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+
+fn resolve_kbm_converter_hash(conv_id: u32, raw_val: i32) -> u32 {
+    match conv_id {
+        CONV_KBM_INPUT_DEVICE => {
+            if raw_val == 0 {
+                H_DEV_KBM_NAME
+            } else {
+                H_DEV_GAMEPAD_NAME
+            }
+        }
+        CONV_KBM_PROMPT_MODE => match raw_val {
+            1 => H_ICON_VAL_PC,
+            2 => H_ICON_VAL_XBOX,
+            _ => H_ICON_VAL_AUTO,
+        },
+        _ => 0,
+    }
+}
+
+#[inline]
+fn is_keybind_transition(tr: u32) -> bool {
+    (BTN_KBM_KEYBIND_P0..=BTN_KBM_KEYBIND_P0 + 0xFFFF).contains(&tr)
+        || (BTN_KBM_KEYBIND_P1..=BTN_KBM_KEYBIND_P1 + 0xFFFF).contains(&tr)
+}
+
+fn resolve_button_right_text_hash(transition: u32) -> u32 {
+    if (BTN_KBM_KEYBIND_P0..=BTN_KBM_KEYBIND_P0 + 0xFFFF).contains(&transition) {
+        H_BIND_KEY_P0 | (transition & 0xFFFF)
+    } else if (BTN_KBM_KEYBIND_P1..=BTN_KBM_KEYBIND_P1 + 0xFFFF).contains(&transition) {
+        H_BIND_KEY_P1 | (transition & 0xFFFF)
+    } else {
+        H_EMPTY_STR
+    }
+}
+
+fn format_cond_keycap_rich(cond: InputCond) -> Option<String> {
+    if cond == InputCond::None {
+        return None;
+    }
+    let icon_id = crate::pc_kbm_icons::pc_icon_for_input_cond(cond);
+    if icon_id > crate::pc_input_icons_def::PC_ICON_UNBOUND {
+        Some(format!("~INPUT_PCKEY_{icon_id}~"))
+    } else {
+        Some(format!("[{}]", format_cond_pretty(cond)))
+    }
+}
+
+fn format_bind_right_rich(primary: InputCond, secondary: InputCond) -> String {
+    let p_id = if primary != InputCond::None {
+        crate::pc_kbm_icons::pc_icon_for_input_cond(primary)
+    } else {
+        0
+    };
+    let s_id = if secondary != InputCond::None {
+        crate::pc_kbm_icons::pc_icon_for_input_cond(secondary)
+    } else {
+        0
+    };
+    match (format_cond_keycap_rich(primary), format_cond_keycap_rich(secondary)) {
+        (None, None) => "未绑定".to_string(),
+        (Some(p), None) => p,
+        (None, Some(s)) => s,
+        (Some(p), Some(s)) => {
+            // Avoid duplicating identical keycaps (e.g. LSHIFT + RSHIFT -> single [SHIFT] icon).
+            if p == s || (p_id > crate::pc_input_icons_def::PC_ICON_UNBOUND && p_id == s_id) {
+                p
+            } else {
+                format!("{p} / {s}")
+            }
+        }
+    }
+}
+
+fn resolve_transition_hint_hash(transition: u32) -> Option<u32> {
+    if !(BTN_NS_MIN..=BTN_NS_MAX).contains(&transition) {
+        return None;
+    }
+    if is_keybind_transition(transition) {
+        return Some(H_HINT_REBIND);
+    }
+    match transition {
+        crate::pc_gfx_settings_ui::GFX_BTN_APPLY | BTN_KBM_APPLY => Some(H_HINT_APPLY),
+        crate::pc_gfx_settings_ui::GFX_BTN_RESET | BTN_KBM_RESET => Some(H_HINT_RESET),
+        crate::pc_gfx_settings_ui::GFX_BTN_CONFIRM_DISPLAY
+        | crate::pc_gfx_settings_ui::GFX_BTN_REVERT_DISPLAY => Some(H_HINT_CONFIRM),
+        _ => Some(H_HINT_SELECT),
+    }
+}
+
+unsafe extern "C" fn vc_dtor(this: *mut u8, _free_flag: u32) -> *mut u8 {
+    this
+}
+
+unsafe extern "C" fn vc_can_convert(this: *mut u8, src_ty: u8, src_sub: *const [u8; 6]) -> u8 {
+    if this.is_null() {
+        return 0;
+    }
+    let vc = unsafe { &*(this as *const NativeValueConverter) };
+    if vc.kind == 3 {
+        return u8::from(src_ty == 0x0b);
+    }
+    if vc.kind == 2 {
+        if src_ty == 0x0b {
+            return 1;
+        }
+        if vc.orig_vc != 0 {
+            let orig = vc.orig_vc as *mut u8;
+            let vtbl = unsafe { *(orig as *const *const usize) };
+            type FnCan = unsafe extern "C" fn(*mut u8, u8, *const [u8; 6]) -> u8;
+            let f: FnCan = unsafe { std::mem::transmute(*vtbl.add(5)) };
+            return unsafe { f(orig, src_ty, src_sub) };
+        }
+        return 0;
+    }
+    u8::from(src_ty <= 6)
+}
+
+unsafe extern "C" fn vc_convert(
+    this: *mut u8,
+    dst: *mut u8,
+    dst_size: usize,
+    dst_type: u8,
+    dst_sub: *const [u8; 6],
+    src: *const u8,
+    src_size: usize,
+    src_type: u8,
+    src_sub: *const [u8; 6],
+) -> u8 {
+    if this.is_null() || dst.is_null() {
+        return 0;
+    }
+    let base = exe_base();
+    if base == 0 {
+        return 0;
+    }
+    let vc = unsafe { &*(this as *const NativeValueConverter) };
+    type FnConvertVal = unsafe extern "C" fn(
+        *mut u8,
+        usize,
+        u8,
+        *const [u8; 6],
+        *const u8,
+        usize,
+        u8,
+        *const [u8; 6],
+    ) -> u8;
+    let convert_val: FnConvertVal = unsafe { std::mem::transmute(base + RVA_RAGE_CONVERT_VALUE) };
+    let hash_sub: [u8; 6] = [9, 0, 0, 0, 1, 0];
+
+    if vc.kind == 3 {
+        // `pc_settings+button_right_text (0xcf0d89bb)`: maps Button `Transition` -> right-aligned
+        // `TXT_RightValue` CText hash (keycap icons for keybinds; empty string for all other buttons).
+        let mut tr: u32 = 0;
+        let ok = if src_type == 0x0b && !src.is_null() && src_size >= 4 {
+            tr = unsafe { *(src as *const u32) };
+            1u8
+        } else {
+            unsafe {
+                convert_val(
+                    (&mut tr as *mut u32).cast::<u8>(),
+                    4,
+                    0x0b,
+                    &hash_sub,
+                    src,
+                    src_size,
+                    src_type,
+                    src_sub,
+                )
+            }
+        };
+        let out_hash = if ok != 0 {
+            resolve_button_right_text_hash(tr)
+        } else {
+            H_EMPTY_STR
+        };
+        return unsafe {
+            convert_val(
+                dst,
+                dst_size,
+                dst_type,
+                dst_sub,
+                (&out_hash as *const u32).cast::<u8>(),
+                4,
+                0x0b,
+                &hash_sub,
+            )
+        };
+    }
+
+    if vc.kind == 2 {
+        // Wrapper around `settings+transition_name (0x3f66df14)` for bottom-bar button hints
+        let mut tr: u32 = 0;
+        let ok = if src_type == 0x0b && !src.is_null() && src_size >= 4 {
+            tr = unsafe { *(src as *const u32) };
+            1u8
+        } else {
+            unsafe {
+                convert_val(
+                    (&mut tr as *mut u32).cast::<u8>(),
+                    4,
+                    0x0b,
+                    &hash_sub,
+                    src,
+                    src_size,
+                    src_type,
+                    src_sub,
+                )
+            }
+        };
+        if ok != 0 {
+            if let Some(out_hash) = resolve_transition_hint_hash(tr) {
+                return unsafe {
+                    convert_val(
+                        dst,
+                        dst_size,
+                        dst_type,
+                        dst_sub,
+                        (&out_hash as *const u32).cast::<u8>(),
+                        4,
+                        0x0b,
+                        &hash_sub,
+                    )
+                };
+            }
+        }
+        // Vanilla transition links (`gamma`, `safeframes`, `hdr`, etc.): delegate untouched!
+        if vc.orig_vc != 0 {
+            let orig = vc.orig_vc as *mut u8;
+            let vtbl = unsafe { *(orig as *const *const usize) };
+            type FnOrigConvert = unsafe extern "C" fn(
+                *mut u8,
+                *mut u8,
+                usize,
+                u8,
+                *const [u8; 6],
+                *const u8,
+                usize,
+                u8,
+                *const [u8; 6],
+            ) -> u8;
+            let f: FnOrigConvert = unsafe { std::mem::transmute(*vtbl.add(3)) };
+            return unsafe { f(orig, dst, dst_size, dst_type, dst_sub, src, src_size, src_type, src_sub) };
+        }
+        return 0;
+    }
+
+    // Numeric / bool converter (`kind == 0` GFX, `kind == 1` KBM)
+    let raw_val: i32 = if src_type == 0 && !src.is_null() && src_size >= 1 {
+        i32::from(unsafe { *src != 0 })
+    } else {
+        let mut v: i32 = 0;
+        let int_sub: [u8; 6] = [0, 0, 0, 0, 1, 0xff];
+        let ok = unsafe {
+            convert_val(
+                (&mut v as *mut i32).cast::<u8>(),
+                4,
+                5,
+                &int_sub,
+                src,
+                src_size,
+                src_type,
+                src_sub,
+            )
+        };
+        if ok != 0 {
+            v
+        } else if !src.is_null() && src_size == 1 {
+            i32::from(unsafe { *src != 0 })
+        } else {
+            return 0;
+        }
+    };
+
+    let out_hash = if vc.kind == 0 {
+        crate::pc_gfx_settings_ui::resolve_converter_hash(vc.conv_id, raw_val)
+    } else {
+        resolve_kbm_converter_hash(vc.conv_id, raw_val)
+    };
+    if out_hash == 0 {
+        return 0;
+    }
+    unsafe {
+        convert_val(
+            dst,
+            dst_size,
+            dst_type,
+            dst_sub,
+            (&out_hash as *const u32).cast::<u8>(),
+            4,
+            0x0b,
+            &hash_sub,
+        )
+    }
 }
 
 enum OwnedNativeItem {
     Radio(Box<NativeRadioItem>),
     FloatSlider(Box<NativeFloatSliderItem>),
     Toggle(Box<NativeToggleItem>),
+    IntStepper(Box<NativeIntStepperItem>),
+    Button(Box<NativeButtonItem>),
 }
 
 // SAFETY: OwnedNativeItem pointers are only created, mutated, and dropped on the game UI thread
@@ -526,8 +1004,20 @@ impl OwnedNativeItem {
             OwnedNativeItem::Radio(b) => (&mut **b as *mut NativeRadioItem).cast::<u8>(),
             OwnedNativeItem::FloatSlider(b) => (&mut **b as *mut NativeFloatSliderItem).cast::<u8>(),
             OwnedNativeItem::Toggle(b) => (&mut **b as *mut NativeToggleItem).cast::<u8>(),
+            OwnedNativeItem::IntStepper(b) => (&mut **b as *mut NativeIntStepperItem).cast::<u8>(),
+            OwnedNativeItem::Button(b) => (&mut **b as *mut NativeButtonItem).cast::<u8>(),
         }
     }
+}
+
+#[inline]
+fn dev_to_stepper_idx(selected_device: u8) -> u32 {
+    if selected_device == 1 { 0 } else { 1 }
+}
+
+#[inline]
+fn stepper_idx_to_dev(idx: u32) -> u8 {
+    if idx == 0 { 1 } else { 0 }
 }
 
 #[inline]
@@ -959,10 +1449,10 @@ struct NativeSettingsState {
     current_dp: usize,
     owned_items: Vec<OwnedNativeItem>,
     key_rows: Vec<VisibleKeyRowMeta>,
-    icon_radio_ptrs: [usize; 3],
+    icon_stepper_ptr: usize,
     slider_ptrs: [usize; 3],
-    toggle_ptr: usize,
-    action_radio_ptrs: [usize; 2],
+    toggle_ptrs: [usize; 2],
+    action_btn_ptrs: [usize; 2],
     mods: ModUiState,
     /// Persistent UTF-8 CString cache keyed by CText hash so returned pointers stay valid
     /// across alternating text phases without dangling.
@@ -973,7 +1463,7 @@ impl NativeSettingsState {
     fn new() -> Self {
         let cur = live_config().read().clone();
         Self {
-            selected_device: 0,
+            selected_device: 1,
             session_open: false,
             snapshot: cur.clone(),
             staged: cur,
@@ -983,10 +1473,10 @@ impl NativeSettingsState {
             current_dp: 0,
             owned_items: Vec::new(),
             key_rows: Vec::new(),
-            icon_radio_ptrs: [0; 3],
+            icon_stepper_ptr: 0,
             slider_ptrs: [0; 3],
-            toggle_ptr: 0,
-            action_radio_ptrs: [0; 2],
+            toggle_ptrs: [0; 2],
+            action_btn_ptrs: [0; 2],
             mods: ModUiState::new(),
             text_cache: HashMap::with_capacity(256),
         }
@@ -999,10 +1489,10 @@ impl NativeSettingsState {
     fn clear_owned_items(&mut self) {
         self.owned_items.clear();
         self.key_rows.clear();
-        self.icon_radio_ptrs = [0; 3];
+        self.icon_stepper_ptr = 0;
         self.slider_ptrs = [0; 3];
-        self.toggle_ptr = 0;
-        self.action_radio_ptrs = [0; 2];
+        self.toggle_ptrs = [0; 2];
+        self.action_btn_ptrs = [0; 2];
         self.mods.clear_ptrs();
     }
 
@@ -1024,6 +1514,23 @@ impl NativeSettingsState {
         } else {
             H_BIND_NAME_P1
         }) + row_idx
+    }
+
+    fn bind_transition_hash(&self, action_id: u32) -> u32 {
+        (if self.text_phase == 0 {
+            BTN_KBM_KEYBIND_P0
+        } else {
+            BTN_KBM_KEYBIND_P1
+        }) | (action_id & 0xFFFF)
+    }
+
+    #[cfg(test)]
+    fn bind_key_hash(&self, action_id: u32) -> u32 {
+        (if self.text_phase == 0 {
+            H_BIND_KEY_P0
+        } else {
+            H_BIND_KEY_P1
+        }) | (action_id & 0xFFFF)
     }
 
     fn bind_desc_hash(&self, row_idx: u32) -> u32 {
@@ -1049,26 +1556,39 @@ impl NativeSettingsState {
         // 1. Static headers & item names (matching GTA VI's crisp Simplified Chinese Settings style)
         let static_str: Option<&'static str> = match hash {
             H_GRP_INPUT_DEVICE => Some("输入设备"),
-            H_GRP_MOUSE => Some("鼠标设置"),
+            H_GRP_MOUSE => Some("鼠标与提示"),
             H_GRP_ICONS => Some("按键提示图标"),
             H_GRP_ACTIONS => Some("键鼠配置操作"),
             H_DEV_GAMEPAD_NAME => Some("手柄"),
             H_DEV_GAMEPAD_DESC => Some(
-                "使用 Xbox 手柄游玩并查看原版手柄控制方案。切换至“键盘鼠标”可调整鼠标灵敏度、反转 Y 轴、按键提示图标与全部按键绑定。",
+                "当前查看：手柄。按左右方向键或点击左右箭头可在“键盘鼠标”与“手柄”之间互斥切换；选择“手柄”可查看原版 Xbox 控制方案，切换至“键盘鼠标”可配置鼠标灵敏度、反转 Y 轴、提示图标与全部改键。",
             ),
             H_DEV_KBM_NAME => Some("键盘鼠标"),
             H_DEV_KBM_DESC => Some(
-                "使用原生 Windows 键盘与鼠标控制，可在此页直接配置鼠标灵敏度、反转 Y 轴、按键提示图标与各类玩法按键绑定。",
+                "当前查看：键盘鼠标。按左右方向键或点击左右箭头可在“键盘鼠标”与“手柄”之间互斥切换；选择“键盘鼠标”可配置鼠标灵敏度、反转 Y 轴、提示图标与各类玩法按键绑定。",
             ),
+            H_DEV_STEPPER_KBM_NAME => Some("输入设备：键盘鼠标"),
+            H_DEV_STEPPER_GAMEPAD_NAME => Some("输入设备：手柄"),
             H_SENS_WALK_NAME => Some("步行鼠标灵敏度"),
             H_SENS_AIM_NAME => Some("瞄准鼠标灵敏度"),
             H_SENS_DRIVE_NAME => Some("驾驶鼠标灵敏度"),
             H_INVERT_Y_NAME => Some("反转鼠标 Y 轴"),
+            H_KEYBIND_HUD_NAME => Some("屏幕按键提示 HUD"),
             H_ICON_AUTO_NAME => Some("自动切换（按最近输入设备）"),
             H_ICON_PC_NAME => Some("始终显示 PC 键鼠图标"),
             H_ICON_XBOX_NAME => Some("始终显示 Xbox 手柄图标"),
-            H_ACT_APPLY_NAME => Some("应用并保存键鼠设置"),
-            H_ACT_RESET_NAME => Some("恢复默认键鼠设置"),
+            H_ICON_STEPPER_NAME => Some("按键提示图标"),
+            H_ICON_VAL_AUTO => Some("自动切换"),
+            H_ICON_VAL_PC => Some("PC 键鼠"),
+            H_ICON_VAL_XBOX => Some("Xbox 手柄"),
+            H_ACT_APPLY_NAME => Some("应用并保存"),
+            H_ACT_RESET_NAME => Some("恢复默认设置"),
+            H_HINT_REBIND => Some("修改按键"),
+            H_HINT_APPLY => Some("应用并保存"),
+            H_HINT_RESET => Some("恢复默认"),
+            H_HINT_SELECT => Some("选择"),
+            H_HINT_CONFIRM => Some("确认"),
+            H_EMPTY_STR => Some(""),
             _ => None,
         };
         if let Some(s) = static_str {
@@ -1083,28 +1603,28 @@ impl NativeSettingsState {
                 .map(|&cat| category_zh_label(cat).to_string());
         }
 
-        // 3. Dynamic Keybind row Name (`0x7F03_xxxx` / `0x7F04_xxxx`)
+        // 3a. Dynamic Keybind row LEFT label (`0x7F03_xxxx` / `0x7F04_xxxx`): pure action name only!
         if (H_BIND_NAME_P0..H_BIND_NAME_P0 + 0x1000).contains(&hash)
             || (H_BIND_NAME_P1..H_BIND_NAME_P1 + 0x1000).contains(&hash)
         {
             let row_idx = hash & 0x0FFF;
             let meta = self.key_rows.iter().find(|m| m.row_idx == row_idx)?;
-            let zh = action_zh_label(meta.action_id, meta.en_label);
-            if self.capture.active && self.capture.action_id == meta.action_id {
-                return Some(format!("{zh}  [请按任意键... ESC取消 / DEL清除]"));
+            return Some(action_zh_label(meta.action_id, meta.en_label).to_string());
+        }
+
+        // 3b. Dynamic Keybind row RIGHT keycap icon / capture prompt (`0x7F02_xxxx` / `0x7F09_xxxx`)
+        if (H_BIND_KEY_P0..=H_BIND_KEY_P0 + 0xFFFF).contains(&hash)
+            || (H_BIND_KEY_P1..=H_BIND_KEY_P1 + 0xFFFF).contains(&hash)
+        {
+            let action_id = hash & 0xFFFF;
+            if self.capture.active && self.capture.action_id == action_id {
+                return Some("请按任意键...".to_string());
             }
-            let bind_str = if let Some(&idx) = self.staged.action_index.get(&meta.action_id) {
+            if let Some(&idx) = self.staged.action_index.get(&action_id) {
                 let b = &self.staged.digital[idx];
-                let pri = format_cond_pretty(b.primary);
-                if b.secondary != InputCond::None {
-                    format!("{pri} / {}", format_cond_pretty(b.secondary))
-                } else {
-                    pri
-                }
-            } else {
-                "未绑定".to_string()
-            };
-            return Some(format!("{zh}  [{bind_str}]"));
+                return Some(format_bind_right_rich(b.primary, b.secondary));
+            }
+            return Some("未绑定".to_string());
         }
 
         // 4. Dynamic Keybind row InfoPanel Description (`0x7F05_xxxx` / `0x7F06_xxxx`)
@@ -1131,7 +1651,7 @@ impl NativeSettingsState {
                 )
             } else {
                 format!(
-                    "{zh} ({})。当前主按键：{pri_s}，副按键：{sec_s}，默认：{def_s}。按 Enter 或点击重新绑定（同类别冲突将自动交换）；按 X 恢复此项默认。",
+                    "{zh} ({})。当前主按键：{pri_s}，副按键：{sec_s}，默认：{def_s}。按 Enter 或鼠标点击重新绑定（同类别冲突自动交换）；捕获时按 ESC 取消，按 DEL 清除。",
                     meta.en_label
                 )
             };
@@ -1170,6 +1690,10 @@ impl NativeSettingsState {
                     "开启后鼠标向上移动将使镜头向下看。当前：{}，默认：关闭。按 Enter/左右键切换，按 X 恢复默认。",
                     if self.staged.invert_y { "开启" } else { "关闭" }
                 ),
+                DYN_DESC_KEYBIND_HUD => format!(
+                    "在 3D 游玩画面右侧显示实时场景按键提示（随步行、瞄准、载具、游泳等状态自动切换并同步自定义改键）。游戏中按 F1 可随时快速显隐。当前：{}，默认：开启。按 Enter/左右键切换，按 X 恢复默认。",
+                    if self.staged.keybind_hud_enabled { "开启" } else { "关闭" }
+                ),
                 DYN_DESC_ICON_AUTO => {
                     "自动根据最近使用的真实输入设备实时切换 HUD 与菜单按键提示图标（键鼠/手柄无缝热切）。".to_string()
                 }
@@ -1179,6 +1703,17 @@ impl NativeSettingsState {
                 DYN_DESC_ICON_XBOX => {
                     "始终在界面与玩法提示中显示 Xbox 手柄图标。".to_string()
                 }
+                DYN_DESC_PROMPT_MODE => match self.staged.prompt_mode {
+                    PromptIconMode::Auto => {
+                        "控制 HUD 与菜单按键提示样式。当前：自动切换（按最近使用的真实输入设备无缝热切键鼠/手柄图标）。左右方向键切换，按 X 恢复默认。".to_string()
+                    }
+                    PromptIconMode::Pc => {
+                        "控制 HUD 与菜单按键提示样式。当前：PC 键鼠（始终显示 PC 键盘与鼠标图标，实时同步自定义改键）。左右方向键切换，按 X 恢复默认。".to_string()
+                    }
+                    PromptIconMode::Xbox => {
+                        "控制 HUD 与菜单按键提示样式。当前：Xbox 手柄（始终显示 Xbox 手柄按键图标）。左右方向键切换，按 X 恢复默认。".to_string()
+                    }
+                },
                 DYN_DESC_ACT_APPLY => {
                     if self.has_unapplied() {
                         "当前有未保存的键鼠修改。按 Enter 立即生效并原子保存到 %LocalAppData%\\doomsday\\kbm_config.json（退出设置页也会弹出原生应用确认框）。".to_string()
@@ -1455,12 +1990,20 @@ unsafe extern "C" fn kbm_toggle_refresh(this: *mut u8, notify_ctx: *mut u8) {
     if item.magic != ITEM_MAGIC_TOGGLE {
         return;
     }
-    let inv = state().lock().staged.invert_y;
-    let val = u8::from(inv);
+    let (val, can_reset) = {
+        let st = state().lock();
+        if item.field_id == 1 {
+            let on = st.staged.keybind_hud_enabled;
+            (u8::from(on), u8::from(!on))
+        } else {
+            let inv = st.staged.invert_y;
+            (u8::from(inv), u8::from(inv))
+        }
+    };
     type FnNotifyBool = unsafe extern "C" fn(*mut u8, u8, *mut u8, u32);
     let notify_bool: FnNotifyBool = unsafe { std::mem::transmute(base + RVA_NOTIFY_BOOL_PROP) };
     unsafe {
-        notify_bool(&mut item.can_restore_default, val, notify_ctx, PROP_CAN_RESTORE);
+        notify_bool(&mut item.can_restore_default, can_reset, notify_ctx, PROP_CAN_RESTORE);
         notify_bool(&mut item.enabled, 1, notify_ctx, PROP_ENABLED);
         notify_bool(&mut item.value, val, notify_ctx, PROP_VALUE);
         notify_bool(&mut item.index, val, notify_ctx, PROP_INDEX);
@@ -1481,12 +2024,22 @@ unsafe extern "C" fn kbm_toggle_on_value_changed(obs_ptr: *mut u8) {
     item.index = u8::from(val);
     let (new_desc_hash, dp) = {
         let mut st = state().lock();
-        st.staged.invert_y = val;
+        let kind = if item.field_id == 1 {
+            st.staged.keybind_hud_enabled = val;
+            DYN_DESC_KEYBIND_HUD
+        } else {
+            st.staged.invert_y = val;
+            DYN_DESC_INVERT_Y
+        };
         st.status_note.clear();
         st.text_phase ^= 1;
-        (st.dyn_desc_hash(DYN_DESC_INVERT_Y), st.current_dp)
+        (st.dyn_desc_hash(kind), st.current_dp)
     };
-    pc_log!("[KBM_SET] toggle invert_y={}", u8::from(val));
+    if item.field_id == 1 {
+        pc_log!("[KBM_SET] toggle keybind_hud_enabled={}", u8::from(val));
+    } else {
+        pc_log!("[KBM_SET] toggle invert_y={}", u8::from(val));
+    }
     let base = exe_base();
     if base != 0 {
         unsafe {
@@ -1494,6 +2047,117 @@ unsafe extern "C" fn kbm_toggle_on_value_changed(obs_ptr: *mut u8) {
             if dp != 0 {
                 call_dp_on_focused(base, dp as *mut u8);
             }
+        }
+    }
+}
+
+unsafe extern "C" fn kbm_int_stepper_refresh(this: *mut u8, notify_ctx: *mut u8) {
+    if this.is_null() {
+        return;
+    }
+    let base = exe_base();
+    if base == 0 {
+        return;
+    }
+    let item = unsafe { &mut *(this as *mut NativeIntStepperItem) };
+    if item.magic != ITEM_MAGIC_INT_STEPPER {
+        return;
+    }
+    let (val, max, can_reset) = {
+        let st = state().lock();
+        if item.field_id == 0 {
+            (dev_to_stepper_idx(st.selected_device) as i32, 1i32, 0u8)
+        } else {
+            let v = st.staged.prompt_mode as i32;
+            (v.clamp(0, 2), 2i32, u8::from(v != 0))
+        }
+    };
+    item.minimum = 0;
+    item.step = 1;
+    type FnNotifyBool = unsafe extern "C" fn(*mut u8, u8, *mut u8, u32);
+    type FnNotifyI32 = unsafe extern "C" fn(*mut i32, i32, *mut u8, u32);
+    let notify_bool: FnNotifyBool = unsafe { std::mem::transmute(base + RVA_NOTIFY_BOOL_PROP) };
+    let notify_i32: FnNotifyI32 = unsafe { std::mem::transmute(base + RVA_NOTIFY_I32_PROP) };
+    unsafe {
+        notify_bool(&mut item.can_restore_default, can_reset, notify_ctx, PROP_CAN_RESTORE);
+        notify_bool(&mut item.enabled, 1, notify_ctx, PROP_ENABLED);
+        notify_i32(&mut item.maximum, max, notify_ctx, PROP_MAXIMUM);
+        notify_i32(&mut item.value, val, notify_ctx, PROP_VALUE);
+        notify_i32(&mut item.index, val, notify_ctx, PROP_INDEX);
+        notify_i32(&mut item.range_size, max, notify_ctx, PROP_RANGE_SIZE);
+    }
+}
+
+unsafe extern "C" fn kbm_int_stepper_on_changed(obs_ptr: *mut u8) {
+    if obs_ptr.is_null() {
+        return;
+    }
+    let item_ptr = unsafe { obs_ptr.sub(0x60) } as *mut NativeIntStepperItem;
+    let item = unsafe { &mut *item_ptr };
+    if item.magic != ITEM_MAGIC_INT_STEPPER {
+        return;
+    }
+    let raw_idx = item.value.clamp(item.minimum, item.maximum);
+    item.value = raw_idx;
+    // Do NOT raw-write `item.index`: let `notify_i32` in `kbm_int_stepper_refresh` push `X / Y`!
+
+    if item.field_id == 0 {
+        // Input Device mutually-exclusive switcher (`0 = 键盘鼠标`, `1 = 手柄`)
+        let new_dev = stepper_idx_to_dev(raw_idx as u32);
+        let changed = {
+            let mut st = state().lock();
+            st.cancel_capture_inner("");
+            let prev = st.selected_device;
+            st.selected_device = new_dev;
+            SELECTED_DEVICE_FAST.store(new_dev, Ordering::Release);
+            st.status_note.clear();
+            st.text_phase ^= 1;
+            prev != new_dev
+        };
+        pc_log!(
+            "[KBM_SET] input_device_stepper -> {} (idx={raw_idx}, changed={})",
+            if new_dev == 1 { "KBM" } else { "Gamepad" },
+            u8::from(changed)
+        );
+        if changed {
+            let base = exe_base();
+            if base != 0 {
+                let desc_h = if new_dev == 1 {
+                    H_DEV_KBM_DESC
+                } else {
+                    H_DEV_GAMEPAD_DESC
+                };
+                unsafe {
+                    set_u32_prop(base, &mut item.desc_hash, desc_h, 2);
+                }
+            }
+            // Defer repopulation to the next UI-thread tick so StepperWidget completes safely.
+            PENDING_CONTROLS_REPOPULATE.store(true, Ordering::Release);
+        }
+    } else if item.field_id == 1 {
+        // Prompt Icon Mode (`0 = Auto`, `1 = PC`, `2 = Xbox`)
+        let mode = match raw_idx {
+            1 => PromptIconMode::Pc,
+            2 => PromptIconMode::Xbox,
+            _ => PromptIconMode::Auto,
+        };
+        {
+            let mut st = state().lock();
+            st.staged.prompt_mode = mode;
+            st.status_note = format!(
+                "提示图标模式已切换为：{}",
+                match mode {
+                    PromptIconMode::Auto => "自动切换",
+                    PromptIconMode::Pc => "PC 键鼠",
+                    PromptIconMode::Xbox => "Xbox 手柄",
+                }
+            );
+            st.text_phase ^= 1;
+        }
+        pc_log!("[KBM_SET] prompt_icon_stepper -> {}", mode.as_str());
+        let base = exe_base();
+        if base != 0 {
+            unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
         }
     }
 }
@@ -1731,22 +2395,95 @@ fn make_toggle_item(
     }))
 }
 
-/// Refreshes all in-place KBM item labels, descriptions, radio dots, sliders, and InfoPanel
+fn make_int_stepper_item(
+    tbls: &DispatchTables,
+    name_hash: u32,
+    desc_hash: u32,
+    custom_info_box: u32,
+    can_restore: bool,
+    converter: u32,
+    value: i32,
+    maximum: i32,
+    field_id: u32,
+) -> OwnedNativeItem {
+    let v = value.clamp(0, maximum);
+    OwnedNativeItem::IntStepper(Box::new(NativeIntStepperItem {
+        dispatch_tbl: tbls.int_stepper.as_ptr(),
+        info_panel_tbl: tbls.info_panel.as_ptr(),
+        data_obj_tbl: tbls.data_obj.as_ptr(),
+        pad_18: 0,
+        name_hash,
+        desc_hash,
+        custom_info_box,
+        tip_hash: 0,
+        extra_2c: 0,
+        extra_30: 0,
+        template_hash: TEMPLATE_INT_STEPPER,
+        vis_state: 0,
+        enabled: 1,
+        can_restore_default: u8::from(can_restore),
+        pad_3b: [0; 5],
+        setting_hdr: [0; 3],
+        converter,
+        pad_5c: 0,
+        obs_tbl: tbls.int_stepper_obs.as_ptr(),
+        value: v,
+        minimum: 0,
+        maximum,
+        step: 1,
+        index: v,
+        range_size: maximum,
+        magic: ITEM_MAGIC_INT_STEPPER,
+        field_id,
+    }))
+}
+
+fn make_button_item(
+    tbls: &DispatchTables,
+    name_hash: u32,
+    desc_hash: u32,
+    transition: u32,
+    row_idx: u32,
+) -> OwnedNativeItem {
+    OwnedNativeItem::Button(Box::new(NativeButtonItem {
+        dispatch_tbl: tbls.button.as_ptr(),
+        info_panel_tbl: tbls.info_panel.as_ptr(),
+        data_obj_tbl: tbls.data_obj.as_ptr(),
+        pad_18: 0,
+        name_hash,
+        desc_hash,
+        custom_info_box: 0,
+        tip_hash: 0,
+        extra_2c: 0,
+        extra_30: 0,
+        template_hash: TEMPLATE_BUTTON,
+        vis_state: 0,
+        enabled: 1,
+        can_restore_default: 0,
+        pad_3b: [0; 5],
+        flags_40: [0; 8],
+        transition,
+        pad_4c: 0,
+        magic: ITEM_MAGIC_BUTTON,
+        row_idx,
+    }))
+}
+
+/// Refreshes all in-place KBM item labels, descriptions, sliders, stepper, and InfoPanel
 /// WITHOUT resetting the list scroll position. Must be called on the UI thread!
 unsafe fn refresh_kbm_items_in_place_on_ui_thread(base: usize) {
-    let (dp, key_updates, icon_mode, icon_ptrs, slider_ptrs, toggle_ptr, action_ptrs, dyn_descs) = {
+    let (dp, key_updates, icon_ptr, slider_ptrs, toggle_ptrs, action_ptrs, dyn_descs) = {
         let st = state().lock();
         if !st.session_open || st.current_dp == 0 || st.selected_device != 1 {
             return;
         }
         let mut ku = Vec::with_capacity(st.key_rows.len());
         for m in &st.key_rows {
-            let cap_on = st.capture.active && st.capture.action_id == m.action_id;
             ku.push((
                 m.item_ptr,
                 st.bind_name_hash(m.row_idx),
                 st.bind_desc_hash(m.row_idx),
-                u8::from(cap_on),
+                st.bind_transition_hash(m.action_id),
             ));
         }
         let dd = [
@@ -1754,42 +2491,37 @@ unsafe fn refresh_kbm_items_in_place_on_ui_thread(base: usize) {
             st.dyn_desc_hash(DYN_DESC_SENS_AIM),
             st.dyn_desc_hash(DYN_DESC_SENS_DRIVE),
             st.dyn_desc_hash(DYN_DESC_INVERT_Y),
-            st.dyn_desc_hash(DYN_DESC_ICON_AUTO),
-            st.dyn_desc_hash(DYN_DESC_ICON_PC),
-            st.dyn_desc_hash(DYN_DESC_ICON_XBOX),
+            st.dyn_desc_hash(DYN_DESC_PROMPT_MODE),
             st.dyn_desc_hash(DYN_DESC_ACT_APPLY),
             st.dyn_desc_hash(DYN_DESC_ACT_RESET),
+            st.dyn_desc_hash(DYN_DESC_KEYBIND_HUD),
         ];
         (
             st.current_dp,
             ku,
-            st.staged.prompt_mode as usize,
-            st.icon_radio_ptrs,
+            st.icon_stepper_ptr,
             st.slider_ptrs,
-            st.toggle_ptr,
-            st.action_radio_ptrs,
+            st.toggle_ptrs,
+            st.action_btn_ptrs,
             dd,
         )
     };
 
     unsafe {
-        for (ptr, name_h, desc_h, cap_dot) in key_updates {
+        for (ptr, name_h, desc_h, tr_h) in key_updates {
             if ptr != 0 {
-                let it = &mut *(ptr as *mut NativeRadioItem);
-                if it.magic == ITEM_MAGIC_RADIO {
+                let it = &mut *(ptr as *mut NativeButtonItem);
+                if it.magic == ITEM_MAGIC_BUTTON {
                     set_u32_prop(base, &mut it.name_hash, name_h, 2);
                     set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
-                    set_bool_prop2(base, &mut it.value, cap_dot, 2);
+                    set_u32_prop(base, &mut it.transition, tr_h, 2);
                 }
             }
         }
-        for (i, ptr) in icon_ptrs.iter().enumerate() {
-            if *ptr != 0 {
-                let it = &mut *(*ptr as *mut NativeRadioItem);
-                if it.magic == ITEM_MAGIC_RADIO {
-                    set_bool_prop2(base, &mut it.value, u8::from(i == icon_mode), 2);
-                    set_u32_prop(base, &mut it.desc_hash, dyn_descs[4 + i], 2);
-                }
+        if icon_ptr != 0 {
+            let it = &mut *(icon_ptr as *mut NativeIntStepperItem);
+            if it.magic == ITEM_MAGIC_INT_STEPPER {
+                set_u32_prop(base, &mut it.desc_hash, dyn_descs[4], 2);
             }
         }
         for (i, ptr) in slider_ptrs.iter().enumerate() {
@@ -1800,18 +2532,23 @@ unsafe fn refresh_kbm_items_in_place_on_ui_thread(base: usize) {
                 }
             }
         }
-        if toggle_ptr != 0 {
-            let it = &mut *(toggle_ptr as *mut NativeToggleItem);
+        if toggle_ptrs[0] != 0 {
+            let it = &mut *(toggle_ptrs[0] as *mut NativeToggleItem);
             if it.magic == ITEM_MAGIC_TOGGLE {
                 set_u32_prop(base, &mut it.desc_hash, dyn_descs[3], 2);
             }
         }
+        if toggle_ptrs[1] != 0 {
+            let it = &mut *(toggle_ptrs[1] as *mut NativeToggleItem);
+            if it.magic == ITEM_MAGIC_TOGGLE {
+                set_u32_prop(base, &mut it.desc_hash, dyn_descs[7], 2);
+            }
+        }
         for (i, ptr) in action_ptrs.iter().enumerate() {
             if *ptr != 0 {
-                let it = &mut *(*ptr as *mut NativeRadioItem);
-                if it.magic == ITEM_MAGIC_RADIO {
-                    set_bool_prop2(base, &mut it.value, 0, 2);
-                    set_u32_prop(base, &mut it.desc_hash, dyn_descs[7 + i], 2);
+                let it = &mut *(*ptr as *mut NativeButtonItem);
+                if it.magic == ITEM_MAGIC_BUTTON {
+                    set_u32_prop(base, &mut it.desc_hash, dyn_descs[5 + i], 2);
                 }
             }
         }
@@ -1834,8 +2571,6 @@ unsafe fn refresh_mod_items_in_place_on_ui_thread(base: usize) {
         ];
         let emp = (st.mods.empty_ptr, st.mods.quick_desc_hash(2));
         let sel_id = st.mods.selected_mod_id.as_deref();
-        let confirm_armed = sel_id.is_some()
-            && st.mods.confirm_uninstall_id.as_deref() == sel_id;
         let mut iu = Vec::with_capacity(st.mods.item_rows.len());
         for m in &st.mods.item_rows {
             let is_sel = sel_id == Some(m.mod_id.as_str());
@@ -1851,19 +2586,16 @@ unsafe fn refresh_mod_items_in_place_on_ui_thread(base: usize) {
                 st.mods.action_ptrs[0],
                 st.mods.act_name_hash(0),
                 st.mods.act_desc_hash(0),
-                0u8,
             ),
             (
                 st.mods.action_ptrs[1],
                 st.mods.act_name_hash(1),
                 st.mods.act_desc_hash(1),
-                0u8,
             ),
             (
                 st.mods.action_ptrs[2],
                 st.mods.act_name_hash(2),
                 st.mods.act_desc_hash(2),
-                u8::from(confirm_armed),
             ),
         ];
         (st.current_dp, q, emp, iu, au)
@@ -1872,18 +2604,16 @@ unsafe fn refresh_mod_items_in_place_on_ui_thread(base: usize) {
     unsafe {
         for (ptr, desc_h) in quick_updates {
             if ptr != 0 {
-                let it = &mut *(ptr as *mut NativeRadioItem);
-                if it.magic == ITEM_MAGIC_RADIO {
+                let it = &mut *(ptr as *mut NativeButtonItem);
+                if it.magic == ITEM_MAGIC_BUTTON {
                     set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
-                    set_bool_prop2(base, &mut it.value, 0, 2);
                 }
             }
         }
         if empty_update.0 != 0 {
-            let it = &mut *(empty_update.0 as *mut NativeRadioItem);
-            if it.magic == ITEM_MAGIC_RADIO {
+            let it = &mut *(empty_update.0 as *mut NativeButtonItem);
+            if it.magic == ITEM_MAGIC_BUTTON {
                 set_u32_prop(base, &mut it.desc_hash, empty_update.1, 2);
-                set_bool_prop2(base, &mut it.value, 0, 2);
             }
         }
         for (ptr, name_h, desc_h, dot) in item_updates {
@@ -1896,13 +2626,12 @@ unsafe fn refresh_mod_items_in_place_on_ui_thread(base: usize) {
                 }
             }
         }
-        for (ptr, name_h, desc_h, dot) in action_updates {
+        for (ptr, name_h, desc_h) in action_updates {
             if ptr != 0 {
-                let it = &mut *(ptr as *mut NativeRadioItem);
-                if it.magic == ITEM_MAGIC_RADIO {
+                let it = &mut *(ptr as *mut NativeButtonItem);
+                if it.magic == ITEM_MAGIC_BUTTON {
                     set_u32_prop(base, &mut it.name_hash, name_h, 2);
                     set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
-                    set_bool_prop2(base, &mut it.value, dot, 2);
                 }
             }
         }
@@ -1923,6 +2652,24 @@ pub fn poll_ui_refresh_on_game_thread() {
     let base = exe_base();
     if base != 0 {
         unsafe { crate::pc_gfx_settings_ui::poll_periodic_refresh(base) };
+    }
+    if PENDING_CONTROLS_REPOPULATE.swap(false, Ordering::AcqRel) {
+        if base != 0 {
+            let dp = {
+                let st = state().lock();
+                if st.session_open { st.current_dp } else { 0 }
+            };
+            if dp != 0 {
+                let dp_ptr = dp as *mut u8;
+                let cur_cat = unsafe { *(dp_ptr.add(0x1234) as *const u32) };
+                if cur_cat == CAT_CONTROLS_SETTING {
+                    unsafe {
+                        gta6_pc_settings_dp_populate_cat(dp_ptr);
+                        call_dp_on_focused(base, dp_ptr);
+                    }
+                }
+            }
+        }
     }
     if !PENDING_UI_REFRESH.load(Ordering::Acquire) {
         return;
@@ -2143,6 +2890,7 @@ pub unsafe extern "system" fn gta6_pc_settings_dp_open(dp: *mut u8) {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_pc_settings_dp_close(dp: *mut u8) {
     SETTINGS_OPEN_FAST.store(false, Ordering::Release);
+    PENDING_CONTROLS_REPOPULATE.store(false, Ordering::Release);
     crate::pc_gfx_settings_ui::on_settings_closed();
     {
         let mut st = state().lock();
@@ -2161,35 +2909,196 @@ pub unsafe extern "system" fn gta6_pc_settings_dp_close(dp: *mut u8) {
     unsafe { orig(dp) };
 }
 
+/// Hook for `fwuiValueConversionRegistry::Find (0x018748b0)` (all 3 call/jmp sites:
+/// `0x0100ba31`, `0x01874806`, `0x022e4c0e`).
+/// Provides native `fwuiValueConversion` objects for our PC Graphics/Display (`0x7F10_xxxx`),
+/// PC Controls (`0x7F11_xxxx`), and wraps `settings+transition_name (0x3f66df14)` for clean
+/// bottom-bar button hints while delegating all vanilla converters straight to `0x018748b0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_settings_find_value_converter(conv_id: u32) -> *mut u8 {
+    let base = exe_base();
+    if base == 0 {
+        return std::ptr::null_mut();
+    }
+    type FnOrig = unsafe extern "C" fn(u32) -> *mut u8;
+    let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_VALUE_CONV_FIND_ORIG) };
+
+    let kind_opt: Option<u32> = if (crate::pc_gfx_settings_ui::GFX_CONV_NS_MIN
+        ..=crate::pc_gfx_settings_ui::GFX_CONV_NS_MAX)
+        .contains(&conv_id)
+    {
+        Some(0)
+    } else if (KBM_CONV_NS_MIN..=KBM_CONV_NS_MAX).contains(&conv_id) {
+        Some(1)
+    } else if conv_id == CONV_SETTINGS_TRANSITION_NAME {
+        Some(2)
+    } else if conv_id == CONV_PC_BUTTON_RIGHT_TEXT {
+        Some(3)
+    } else {
+        None
+    };
+
+    let Some(kind) = kind_opt else {
+        return unsafe { orig(conv_id) };
+    };
+
+    unsafe {
+        if *((base + RVA_CLASS_INTDICT_PTR) as *const usize) == 0 {
+            type FnInit = unsafe extern "C" fn();
+            let init: FnInit = std::mem::transmute(base + RVA_CLASS_INTDICT_INIT);
+            init();
+        }
+    }
+    let tbls = dispatch_tables(base);
+    let cache = VC_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(128)));
+    let mut map = cache.lock();
+    if let Some(&ptr) = map.get(&conv_id) {
+        return ptr as *mut u8;
+    }
+    let orig_vc = if kind == 2 {
+        unsafe { orig(conv_id) as usize }
+    } else {
+        0
+    };
+    let boxed = Box::new(NativeValueConverter {
+        vtbl: tbls.value_conv.as_ptr(),
+        conv_id,
+        kind,
+        orig_vc,
+    });
+    let raw = Box::into_raw(boxed) as usize;
+    map.insert(conv_id, raw);
+    raw as *mut u8
+}
+
+/// Hook for `rage__fwuiFlowOp::Execute (0x0230bb90)` (all 4 callers: `0x02329e8d`, `0x02332c2d`,
+/// `0x02339555`, `0x02a261d5`).
+/// Intercepts native `Button` (`0xb45c2d5a`, `settings_list_item_value_link`) transitions in
+/// `0x7F18_0000..=0x7F1F_FFFF`, dispatching ONLY on `OP_TRIGGER_FLAGS_ON_SELECT/ACTIVATE (0x48)`
+/// (exact match to `0x0230bb98`) while delegating all vanilla transitions untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gta6_pc_settings_on_flow_op(
+    flow_op: *const u32,
+    page: *mut u8,
+    trigger_flags: u32,
+) -> u32 {
+    let base = exe_base();
+    if base == 0 {
+        return 0;
+    }
+    let link_hash = if flow_op.is_null() {
+        0
+    } else {
+        unsafe { *flow_op }
+    };
+    if (BTN_NS_MIN..=BTN_NS_MAX).contains(&link_hash) {
+        if (trigger_flags & 0x48) == 0 {
+            return 0;
+        }
+        if kbm_diag_enabled() {
+            pc_log!("[SETTINGS_UI] flow_op link={link_hash:#010x} flags={trigger_flags:#x}");
+        }
+        if is_rebind_capturing() {
+            return 1;
+        }
+        if (crate::pc_gfx_settings_ui::GFX_BTN_TRANSITION_MIN
+            ..=crate::pc_gfx_settings_ui::GFX_BTN_TRANSITION_MAX)
+            .contains(&link_hash)
+        {
+            let _ = unsafe { crate::pc_gfx_settings_ui::on_button_pressed(base, link_hash) };
+            return 1;
+        }
+        let dp_ptr = state().lock().current_dp as *mut u8;
+        if link_hash == BTN_KBM_APPLY {
+            unsafe { dispatch_kbm_action(base, dp_ptr, 0) };
+            return 1;
+        }
+        if link_hash == BTN_KBM_RESET {
+            unsafe { dispatch_kbm_action(base, dp_ptr, 1) };
+            return 1;
+        }
+        if is_keybind_transition(link_hash) {
+            let action_id = link_hash & 0xFFFF;
+            unsafe { start_keybind_capture(base, dp_ptr, action_id) };
+            return 1;
+        }
+        if (BTN_MOD_QUICK_BASE..BTN_MOD_QUICK_BASE + 3).contains(&link_hash) {
+            let qid = link_hash - BTN_MOD_QUICK_BASE;
+            unsafe { dispatch_mod_quick(base, dp_ptr, qid) };
+            return 1;
+        }
+        if (BTN_MOD_ACT_BASE..BTN_MOD_ACT_BASE + 3).contains(&link_hash) {
+            let act_id = link_hash - BTN_MOD_ACT_BASE;
+            unsafe { dispatch_mod_action(base, dp_ptr, act_id) };
+            return 1;
+        }
+        return 1;
+    }
+
+    type FnOrig = unsafe extern "C" fn(*const u32, *mut u8, u32) -> u32;
+    let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_FLOW_OP_EXEC_ORIG) };
+    unsafe { orig(flow_op, page, trigger_flags) }
+}
+
 /// Hook for `SettingsDP_BuildCategories (0x023a5590)` (sole caller `0x023a551c`).
-/// Preserves all vanilla Settings categories and appends our native `"Mod 管理"` tab
-/// (shared by both Title Main Menu -> Settings and Pause Menu -> Settings).
+/// Preserves all vanilla Settings categories verbatim, inserts our independent native `"画质"`
+/// (`GraphicsSetting = 0x7a62ca2d`) tab right after `"显示"` (`DisplaySetting = 0x8cb118f1`),
+/// and appends our native `"Mod 管理"` tab at the end.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_pc_settings_build_categories(dp: *mut u8) {
     let base = exe_base();
     if base == 0 || dp.is_null() {
         return;
     }
-    type FnOrig = unsafe extern "C" fn(*mut u8);
-    let orig: FnOrig = unsafe { std::mem::transmute(base + RVA_DP_BUILD_CATEGORIES_ORIG) };
-    unsafe { orig(dp) };
-
+    type FnClear = unsafe extern "C" fn(*mut u8);
+    type FnGetCtx = unsafe extern "C" fn() -> *mut u8;
+    type FnInitList = unsafe extern "C" fn(*mut u8, u32, *mut u8, *mut u8, *const u32);
+    type FnHideAcct = unsafe extern "C" fn() -> u8;
     type FnAddCat = unsafe extern "C" fn(*mut u8, *const u32, u32, u32, u32);
+
+    let clear_cats: FnClear = unsafe { std::mem::transmute(base + RVA_DP_CLEAR_CATS) };
+    let get_ctx: FnGetCtx = unsafe { std::mem::transmute(base + RVA_DP_GET_CAT_CTX) };
+    let init_list: FnInitList = unsafe { std::mem::transmute(base + RVA_DP_INIT_CAT_LIST) };
+    let hide_acct: FnHideAcct = unsafe { std::mem::transmute(base + RVA_DP_HIDE_ACCOUNT_CAT) };
     let add_cat: FnAddCat = unsafe { std::mem::transmute(base + RVA_DP_ADD_CATEGORY) };
-    let count_before = unsafe { *(dp.add(0xef4) as *const u32) };
-    let cat_hash: u32 = CAT_MODS_SETTING;
+
     unsafe {
-        add_cat(
-            dp,
-            &cat_hash,
-            KEY_MODS_SETTING,
-            H_MODS_TAB_TITLE,
-            LAYOUT_STANDARD_LIST,
-        );
+        clear_cats(dp.add(0xed8));
+        let ctx = get_ctx();
+        let tag: u32 = 0xb565_da65;
+        init_list(dp.add(0x1b6c), 0xffff_ffffu32, ctx, dp.add(0xe00), &tag);
+
+        // Exact vanilla order from 0x023a5590, with independent `画质` right after `显示`!
+        let cats: [(u32, u32, u32, u32); 9] = [
+            (0x1b24_3adf, 0x2368_3a0d, 0x67e1_9153, 0x2368_3a0d), // 控制方案
+            (0x8555_6c49, 0xf06f_c956, 0x3516_8db3, LAYOUT_STANDARD_LIST), // 控制
+            (0xbd09_c566, 0x1723_e64b, 0x614b_2d9f, LAYOUT_STANDARD_LIST), // 音频
+            (0x8cb1_18f1, 0x17d8_2a47, 0xc399_a717, LAYOUT_STANDARD_LIST), // 显示
+            (
+                crate::pc_gfx_settings_ui::CAT_GRAPHICS_SETTING,
+                crate::pc_gfx_settings_ui::H_GFX_TAB_TITLE,
+                crate::pc_gfx_settings_ui::H_GFX_TAB_TITLE,
+                LAYOUT_STANDARD_LIST,
+            ), // 画质 (independent PC Graphics tab!)
+            (0xe1fa_e40b, 0x1b2d_32db, 0xbf61_eca3, LAYOUT_STANDARD_LIST), // 视角/显示界面
+            (0xb2a8_1841, 0x2558_4db6, 0x41e8_3561, LAYOUT_STANDARD_LIST), // 通知/保存
+            (0xb866_13ff, 0xb80c_6ae8, 0x4f40_a50d, LAYOUT_STANDARD_LIST), // 辅助功能/语言
+            (CAT_MODS_SETTING, KEY_MODS_SETTING, H_MODS_TAB_TITLE, LAYOUT_STANDARD_LIST), // Mod 管理
+        ];
+        // Insert vanilla Account tab right before Mod 管理 when active
+        let include_acct = hide_acct() == 0;
+        for (i, &(cat_h, key_h, title_h, layout_h)) in cats.iter().enumerate() {
+            if i == cats.len() - 1 && include_acct {
+                let acct_cat: u32 = 0x5926_d505;
+                add_cat(dp, &acct_cat, 0x3618_24b3, 0x0bbb_bcb8, 0x3618_24b3);
+            }
+            let c = cat_h;
+            add_cat(dp, &c, key_h, title_h, layout_h);
+        }
     }
     let count_after = unsafe { *(dp.add(0xef4) as *const u32) };
     pc_log!(
-        "[MOD_UI] appended native Settings category tab 'Mod 管理' (cat={CAT_MODS_SETTING:#010x} tabs={count_before}->{count_after})"
+        "[SETTINGS_UI] built native Settings categories with independent '画质' & 'Mod 管理' tabs (total={count_after})"
     );
 }
 
@@ -2235,12 +3144,14 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
         unsafe { ensure_reflection_classes_initialized(base) };
         let tbls = dispatch_tables(base);
 
-        // 1. Destroy previous groups cleanly via original `0x0239d470(item_source, &0u32)`.
+        // 1. Destroy previous groups cleanly via original `0x0239d470(item_source, &0u32)`
+        //    BEFORE releasing GFX owned items so RAGE teardown never sees dangling pointers.
         let zero_cat: u32 = 0;
         unsafe {
             orig(item_source, &zero_cat);
             *(item_source.add(0x22c) as *mut u32) = CAT_MODS_SETTING;
         }
+        crate::pc_gfx_settings_ui::clear_owned_items();
 
         // 2. Fetch fresh snapshot OUTSIDE `SETTINGS_STATE` lock to prevent any lock nesting.
         let snap = snapshot_for_ui();
@@ -2269,7 +3180,7 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
             let unloaded_cnt = st.mods.snapshot.unloaded_new_count;
             let mut plans: Vec<ModGroupPlan> = Vec::with_capacity(3);
 
-            // Group 0: Quick Operations (`刷新扫描 Mods 目录` + `装载新发现的 Mod`)
+            // Group 0: Quick Operations (`刷新扫描 Mods 目录` + `装载新发现的 Mod`) — native Button (0 circles!)
             let mut q_items = Vec::with_capacity(2);
             let q_specs = [
                 (H_MOD_QUICK_REFRESH_NAME, 0u32),
@@ -2277,20 +3188,10 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
             ];
             for (i, (name_h, qid)) in q_specs.into_iter().enumerate() {
                 let desc_h = st.mods.quick_desc_hash(qid);
-                let mut r = make_radio_item(
-                    tbls,
-                    name_h,
-                    desc_h,
-                    0,
-                    false,
-                    RADIO_GRP_MOD_QUICK,
-                    qid,
-                    false,
-                    qid,
-                );
-                let ptr = r.as_ptr();
+                let mut b = make_button_item(tbls, name_h, desc_h, BTN_MOD_QUICK_BASE + qid, qid);
+                let ptr = b.as_ptr();
                 st.mods.quick_ptrs[i] = ptr as usize;
-                st.owned_items.push(r);
+                st.owned_items.push(b);
                 q_items.push(ptr);
             }
             plans.push(ModGroupPlan {
@@ -2299,24 +3200,14 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
                 items: q_items,
             });
 
-            // Group 1: Discovered Mods list (or empty placeholder)
+            // Group 1: Discovered Mods list (RadioToggle ONLY for true selection list; Button for empty hint)
             let mut list_items = Vec::with_capacity(mod_cnt.max(1));
             if mod_cnt == 0 {
                 let desc_h = st.mods.quick_desc_hash(2);
-                let mut r = make_radio_item(
-                    tbls,
-                    H_MOD_EMPTY_NAME,
-                    desc_h,
-                    0,
-                    false,
-                    RADIO_GRP_MOD_EMPTY,
-                    0,
-                    false,
-                    0,
-                );
-                let ptr = r.as_ptr();
+                let mut b = make_button_item(tbls, H_MOD_EMPTY_NAME, desc_h, BTN_MOD_QUICK_BASE + 2, 0);
+                let ptr = b.as_ptr();
                 st.mods.empty_ptr = ptr as usize;
-                st.owned_items.push(r);
+                st.owned_items.push(b);
                 list_items.push(ptr);
             } else {
                 let sel_id = st.mods.selected_mod_id.clone();
@@ -2353,29 +3244,16 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
                 items: list_items,
             });
 
-            // Group 2: Fixed 3 Action Rows for Selected Mod (in-place updatable with ZERO scroll reset)
+            // Group 2: Fixed 3 Action Rows for Selected Mod — native Button (zero radio circles!)
             if mod_cnt > 0 {
-                let confirm_armed = st.mods.selected_mod_id.is_some()
-                    && st.mods.confirm_uninstall_id == st.mods.selected_mod_id;
                 let mut act_items = Vec::with_capacity(3);
                 for act_id in 0..3u32 {
                     let name_h = st.mods.act_name_hash(act_id);
                     let desc_h = st.mods.act_desc_hash(act_id);
-                    let dot = act_id == 2 && confirm_armed;
-                    let mut r = make_radio_item(
-                        tbls,
-                        name_h,
-                        desc_h,
-                        0,
-                        true,
-                        RADIO_GRP_MOD_ACTION,
-                        act_id,
-                        dot,
-                        act_id,
-                    );
-                    let ptr = r.as_ptr();
+                    let mut b = make_button_item(tbls, name_h, desc_h, BTN_MOD_ACT_BASE + act_id, act_id);
+                    let ptr = b.as_ptr();
                     st.mods.action_ptrs[act_id as usize] = ptr as usize;
-                    st.owned_items.push(r);
+                    st.owned_items.push(b);
                     act_items.push(ptr);
                 }
                 plans.push(ModGroupPlan {
@@ -2423,19 +3301,18 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
         crate::pc_gfx_settings_ui::clear_owned_items();
         return;
     }
-    // Switching into Controls from Display/Graphics: clear GFX pool after `orig(&0)` below.
-    crate::pc_gfx_settings_ui::clear_owned_items();
-
     UI_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     unsafe { ensure_reflection_classes_initialized(base) };
     let tbls = dispatch_tables(base);
 
-    // 1. Call original `0x0239d470(item_source, &0u32)` to cleanly destroy all existing groups/items!
+    // 1. Call original `0x0239d470(item_source, &0u32)` to cleanly destroy all existing groups/items
+    //    BEFORE clearing GFX owned items so Display/Graphics -> Controls teardown is 100% UAF-free.
     let zero_cat: u32 = 0;
     unsafe {
         orig(item_source, &zero_cat);
         *(item_source.add(0x22c) as *mut u32) = CAT_CONTROLS_SETTING;
     }
+    crate::pc_gfx_settings_ui::clear_owned_items();
 
     // 2. Build all Rust-owned native items & group plans under the lock, then DROP the lock
     //    BEFORE calling any RAGE fwui functions (which may re-entrantly invoke CText::Get or Refresh!).
@@ -2451,6 +3328,9 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
             let cur = live_config().read().clone();
             st.snapshot = cur.clone();
             st.staged = cur;
+            let initial_dev = u8::from(crate::pc_kbm_icons::should_show_pc_icons());
+            st.selected_device = initial_dev;
+            SELECTED_DEVICE_FAST.store(initial_dev, Ordering::Release);
             st.session_open = true;
             SETTINGS_OPEN_FAST.store(true, Ordering::Release);
         }
@@ -2462,44 +3342,31 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
         };
         let mut plans: Vec<GroupPlan> = Vec::with_capacity(9);
 
-        // Group 0: Input Device (`输入设备`) — always visible at the top of Controls!
-        let mut item_pad = make_radio_item(
+        // Group 0: Input Device (`输入设备`) — native Stepper (`键盘鼠标 1/2` / `手柄 2/2`)!
+        let dev_desc = if kbm_mode { H_DEV_KBM_DESC } else { H_DEV_GAMEPAD_DESC };
+        let mut item_dev = make_int_stepper_item(
             tbls,
-            H_DEV_GAMEPAD_NAME,
-            H_DEV_GAMEPAD_DESC,
+            H_GRP_INPUT_DEVICE,
+            dev_desc,
             info_box_for_dev,
             false,
-            RADIO_GRP_INPUT_DEVICE,
-            0,
-            !kbm_mode,
+            CONV_KBM_INPUT_DEVICE,
+            dev_to_stepper_idx(st.selected_device) as i32,
+            1,
             0,
         );
-        let p_pad = item_pad.as_ptr();
-        st.owned_items.push(item_pad);
-
-        let mut item_kbm = make_radio_item(
-            tbls,
-            H_DEV_KBM_NAME,
-            H_DEV_KBM_DESC,
-            info_box_for_dev,
-            false,
-            RADIO_GRP_INPUT_DEVICE,
-            1,
-            kbm_mode,
-            1,
-        );
-        let p_kbm = item_kbm.as_ptr();
-        st.owned_items.push(item_kbm);
+        let p_dev = item_dev.as_ptr();
+        st.owned_items.push(item_dev);
         plans.push(GroupPlan {
             subheader_hash: H_GRP_INPUT_DEVICE,
             order: 0,
-            items: vec![p_pad, p_kbm],
+            items: vec![p_dev],
         });
 
         let mut next_row_idx: u32 = 0;
         if kbm_mode {
-            // Group 1: Mouse Settings (`FloatSlider` x3 + `Toggle` x1)
-            let mut mouse_items = Vec::with_capacity(4);
+            // Group 1: Mouse & Prompt Icon Settings (`FloatSlider` x3 + `Toggle` x2 + `Stepper` x1)
+            let mut mouse_items = Vec::with_capacity(6);
             let sens_specs = [
                 (H_SENS_WALK_NAME, DYN_DESC_SENS_WALK, st.staged.sens_walk, 0u32),
                 (H_SENS_AIM_NAME, DYN_DESC_SENS_AIM, st.staged.sens_aim, 1u32),
@@ -2518,47 +3385,47 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
             let mut inv_toggle =
                 make_toggle_item(tbls, H_INVERT_Y_NAME, inv_desc_h, st.staged.invert_y, 0);
             let p_inv = inv_toggle.as_ptr();
-            st.toggle_ptr = p_inv as usize;
+            st.toggle_ptrs[0] = p_inv as usize;
             st.owned_items.push(inv_toggle);
             mouse_items.push(p_inv);
+
+            let icon_desc_h = st.dyn_desc_hash(DYN_DESC_PROMPT_MODE);
+            let mut icon_stepper = make_int_stepper_item(
+                tbls,
+                H_ICON_STEPPER_NAME,
+                icon_desc_h,
+                0,
+                true,
+                CONV_KBM_PROMPT_MODE,
+                st.staged.prompt_mode as i32,
+                2,
+                1,
+            );
+            let p_icon = icon_stepper.as_ptr();
+            st.icon_stepper_ptr = p_icon as usize;
+            st.owned_items.push(icon_stepper);
+            mouse_items.push(p_icon);
+
+            let hud_desc_h = st.dyn_desc_hash(DYN_DESC_KEYBIND_HUD);
+            let mut hud_toggle = make_toggle_item(
+                tbls,
+                H_KEYBIND_HUD_NAME,
+                hud_desc_h,
+                st.staged.keybind_hud_enabled,
+                1,
+            );
+            let p_hud = hud_toggle.as_ptr();
+            st.toggle_ptrs[1] = p_hud as usize;
+            st.owned_items.push(hud_toggle);
+            mouse_items.push(p_hud);
+
             plans.push(GroupPlan {
                 subheader_hash: H_GRP_MOUSE,
                 order: 1,
                 items: mouse_items,
             });
 
-            // Group 2: Prompt Icon Style (`RadioToggle` x3)
-            let mut icon_items = Vec::with_capacity(3);
-            let icon_specs = [
-                (H_ICON_AUTO_NAME, DYN_DESC_ICON_AUTO, PromptIconMode::Auto, 0u32),
-                (H_ICON_PC_NAME, DYN_DESC_ICON_PC, PromptIconMode::Pc, 1u32),
-                (H_ICON_XBOX_NAME, DYN_DESC_ICON_XBOX, PromptIconMode::Xbox, 2u32),
-            ];
-            for (i, (name_h, desc_kind, mode, id)) in icon_specs.into_iter().enumerate() {
-                let desc_h = st.dyn_desc_hash(desc_kind);
-                let mut r = make_radio_item(
-                    tbls,
-                    name_h,
-                    desc_h,
-                    0,
-                    true,
-                    RADIO_GRP_ICON_MODE,
-                    id,
-                    st.staged.prompt_mode == mode,
-                    id,
-                );
-                let ptr = r.as_ptr();
-                st.icon_radio_ptrs[i] = ptr as usize;
-                st.owned_items.push(r);
-                icon_items.push(ptr);
-            }
-            plans.push(GroupPlan {
-                subheader_hash: H_GRP_ICONS,
-                order: 2,
-                items: icon_items,
-            });
-
-            // Groups 3..7: Grouped Keybindings (5 categories)
+            // Groups 2..6: Grouped Keybindings (5 categories) — native Button (ZERO radio circles!)
             for (cat_i, &cat) in BindCategory::ALL.iter().enumerate() {
                 let visible_actions: Vec<(u32, &'static str)> = st
                     .staged
@@ -2576,19 +3443,9 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
                     next_row_idx += 1;
                     let name_h = st.bind_name_hash(row_idx);
                     let desc_h = st.bind_desc_hash(row_idx);
-                    let cap_on = st.capture.active && st.capture.action_id == action_id;
-                    let mut r = make_radio_item(
-                        tbls,
-                        name_h,
-                        desc_h,
-                        0,
-                        true,
-                        RADIO_GRP_KEYBIND,
-                        action_id,
-                        cap_on,
-                        row_idx,
-                    );
-                    let ptr = r.as_ptr();
+                    let tr_h = st.bind_transition_hash(action_id);
+                    let mut b = make_button_item(tbls, name_h, desc_h, tr_h, row_idx);
+                    let ptr = b.as_ptr();
                     st.key_rows.push(VisibleKeyRowMeta {
                         row_idx,
                         action_id,
@@ -2596,43 +3453,33 @@ pub unsafe extern "system" fn gta6_pc_settings_item_src_populate(
                         en_label,
                         item_ptr: ptr as usize,
                     });
-                    st.owned_items.push(r);
+                    st.owned_items.push(b);
                     cat_items.push(ptr);
                 }
                 plans.push(GroupPlan {
                     subheader_hash: H_GRP_CAT_BASE + cat_i as u32,
-                    order: 3 + cat_i as u32,
+                    order: 2 + cat_i as u32,
                     items: cat_items,
                 });
             }
 
-            // Group 8: Explicit KBM Actions (`应用并保存` + `恢复默认`)
+            // Group 7: Explicit KBM Actions (`应用并保存` + `恢复默认设置`) — native Button (zero circles!)
             let mut act_items = Vec::with_capacity(2);
             let act_specs = [
-                (H_ACT_APPLY_NAME, DYN_DESC_ACT_APPLY, 0u32),
-                (H_ACT_RESET_NAME, DYN_DESC_ACT_RESET, 1u32),
+                (H_ACT_APPLY_NAME, DYN_DESC_ACT_APPLY, BTN_KBM_APPLY, 0u32),
+                (H_ACT_RESET_NAME, DYN_DESC_ACT_RESET, BTN_KBM_RESET, 1u32),
             ];
-            for (i, (name_h, desc_kind, id)) in act_specs.into_iter().enumerate() {
+            for (i, (name_h, desc_kind, tr, id)) in act_specs.into_iter().enumerate() {
                 let desc_h = st.dyn_desc_hash(desc_kind);
-                let mut r = make_radio_item(
-                    tbls,
-                    name_h,
-                    desc_h,
-                    0,
-                    false,
-                    RADIO_GRP_ACTION,
-                    id,
-                    false,
-                    id,
-                );
-                let ptr = r.as_ptr();
-                st.action_radio_ptrs[i] = ptr as usize;
-                st.owned_items.push(r);
+                let mut b = make_button_item(tbls, name_h, desc_h, tr, id);
+                let ptr = b.as_ptr();
+                st.action_btn_ptrs[i] = ptr as usize;
+                st.owned_items.push(b);
                 act_items.push(ptr);
             }
             plans.push(GroupPlan {
                 subheader_hash: H_GRP_ACTIONS,
-                order: 8,
+                order: 7,
                 items: act_items,
             });
         }
@@ -2729,6 +3576,187 @@ pub unsafe extern "system" fn gta6_pc_settings_dp_populate_cat(dp: *mut u8) {
     }
 }
 
+unsafe fn start_keybind_capture(base: usize, dp: *mut u8, action_id: u32) {
+    {
+        let mut st = state().lock();
+        if !dp.is_null() {
+            st.current_dp = dp as usize;
+        }
+        let row_idx = st
+            .key_rows
+            .iter()
+            .find(|m| m.action_id == action_id)
+            .map_or(0, |m| m.row_idx);
+        st.capture.active = true;
+        st.capture.action_id = action_id;
+        st.capture.row_idx = row_idx;
+        st.capture.started_qpc = query_qpc();
+        st.status_note.clear();
+        st.text_phase ^= 1;
+        CAPTURE_ACTIVE_FAST.store(true, Ordering::Release);
+    }
+    pc_log!("[KBM_SET] rebind_capture_start action_id={action_id}");
+    unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
+}
+
+unsafe fn dispatch_kbm_action(base: usize, dp: *mut u8, item_id: u32) {
+    if item_id == 0 {
+        {
+            let mut st = state().lock();
+            if !dp.is_null() {
+                st.current_dp = dp as usize;
+            }
+            commit_staged_and_save(&mut st, "explicit_apply_button");
+        }
+        unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
+    } else if item_id == 1 {
+        {
+            let mut st = state().lock();
+            if !dp.is_null() {
+                st.current_dp = dp as usize;
+            }
+            st.cancel_capture_inner("");
+            st.staged.reset_all();
+            st.status_note =
+                "已将键鼠设置恢复为默认值（选择“应用并保存”或退出确认后生效）。".to_string();
+            st.text_phase ^= 1;
+        }
+        pc_log!("[KBM_SET] restore_defaults via explicit action button");
+        unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
+    }
+}
+
+unsafe fn dispatch_mod_quick(base: usize, dp: *mut u8, item_id: u32) {
+    let rep = if item_id == 1 {
+        load_new_mods_for_ui()
+    } else {
+        refresh_mods_for_ui()
+    };
+    let snap = snapshot_for_ui();
+    {
+        let mut st = state().lock();
+        if !dp.is_null() {
+            st.current_dp = dp as usize;
+        }
+        st.mods.snapshot = snap;
+        st.mods.sync_selection();
+        st.mods.confirm_uninstall_id = None;
+        st.mods.status_note = rep.message_zh.clone();
+        st.mods.text_phase ^= 1;
+    }
+    pc_log!(
+        "[MOD_UI] quick_action id={item_id} ok={} list_changed={} msg={}",
+        rep.ok,
+        rep.list_changed,
+        rep.message_zh
+    );
+    if rep.list_changed && !dp.is_null() {
+        unsafe {
+            gta6_pc_settings_dp_populate_cat(dp);
+            call_dp_on_focused(base, dp);
+        }
+    } else {
+        unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+    }
+}
+
+unsafe fn dispatch_mod_action(base: usize, dp: *mut u8, item_id: u32) {
+    let (sel_id_opt, sel_status_opt, confirm_armed) = {
+        let st = state().lock();
+        let sel = st.mods.selected_mod_id.clone();
+        let status = sel.as_deref().and_then(|id| {
+            st.mods
+                .snapshot
+                .items
+                .iter()
+                .find(|it| it.id == id)
+                .map(|it| (it.status, it.name.clone(), it.pending_delete))
+        });
+        let armed = sel.is_some() && st.mods.confirm_uninstall_id == sel;
+        (sel, status, armed)
+    };
+    let Some(sel_id) = sel_id_opt else {
+        return;
+    };
+    if item_id == 2 && !confirm_armed {
+        let is_pending = sel_status_opt.as_ref().is_some_and(|s| s.2);
+        let name = sel_status_opt
+            .as_ref()
+            .map(|s| s.1.clone())
+            .unwrap_or_else(|| sel_id.clone());
+        {
+            let mut st = state().lock();
+            if !dp.is_null() {
+                st.current_dp = dp as usize;
+            }
+            if is_pending {
+                st.mods.status_note = format!("“{name}” 已处于待卸载状态，下次启动将自动删除。");
+            } else {
+                st.mods.confirm_uninstall_id = Some(sel_id.clone());
+                st.mods.status_note = format!(
+                    "二次确认：再次按 Enter/A 确认卸载 “{name}”；按 X 或选择其他项取消。"
+                );
+            }
+            st.mods.text_phase ^= 1;
+        }
+        pc_log!("[MOD_UI] uninstall_arm_confirm id={sel_id} (in-place)");
+        unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+        return;
+    }
+
+    let rep = match item_id {
+        0 => {
+            if sel_status_opt
+                .as_ref()
+                .is_some_and(|s| s.0 == ModUiStatus::PendingDelete)
+            {
+                cancel_pending_delete_for_ui(&sel_id)
+            } else {
+                enable_or_load_mod_for_ui(&sel_id)
+            }
+        }
+        1 => {
+            if sel_status_opt
+                .as_ref()
+                .is_some_and(|s| s.0 == ModUiStatus::Quarantined)
+            {
+                unquarantine_mod_for_ui(&sel_id, false)
+            } else {
+                disable_mod_for_ui(&sel_id)
+            }
+        }
+        2 => uninstall_mod_for_ui(&sel_id),
+        _ => return,
+    };
+    let snap = snapshot_for_ui();
+    {
+        let mut st = state().lock();
+        if !dp.is_null() {
+            st.current_dp = dp as usize;
+        }
+        st.mods.snapshot = snap;
+        st.mods.sync_selection();
+        st.mods.confirm_uninstall_id = None;
+        st.mods.status_note = rep.message_zh.clone();
+        st.mods.text_phase ^= 1;
+    }
+    pc_log!(
+        "[MOD_UI] mod_action act={item_id} id={sel_id} ok={} list_changed={} needs_restart={} msg={}",
+        rep.ok,
+        rep.list_changed,
+        rep.needs_restart,
+        rep.message_zh
+    );
+    if rep.list_changed && !dp.is_null() {
+        unsafe {
+            gta6_pc_settings_dp_populate_cat(dp);
+            call_dp_on_focused(base, dp);
+        }
+    } else {
+        unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
+    }
+}
+
 /// Hook for `OnRadioTogglePressed (0x023accd0)` (sole caller `0x02350cd9`).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_pc_settings_on_radio_pressed(dp: *mut u8) {
@@ -2766,11 +3794,6 @@ pub unsafe extern "system" fn gta6_pc_settings_on_radio_pressed(dp: *mut u8) {
                 st.status_note.clear();
                 prev != new_dev
             };
-            pc_log!(
-                "[KBM_SET] input_device_select dev={} (changed={})",
-                if new_dev == 1 { "KBM" } else { "Gamepad" },
-                u8::from(changed)
-            );
             if changed {
                 unsafe {
                     gta6_pc_settings_dp_populate_cat(dp);
@@ -2787,99 +3810,13 @@ pub unsafe extern "system" fn gta6_pc_settings_on_radio_pressed(dp: *mut u8) {
             {
                 let mut st = state().lock();
                 st.staged.prompt_mode = mode;
-                st.status_note = format!("提示图标模式已切换为：{}", match mode {
-                    PromptIconMode::Auto => "自动切换",
-                    PromptIconMode::Pc => "PC 键鼠图标",
-                    PromptIconMode::Xbox => "Xbox 手柄图标",
-                });
                 st.text_phase ^= 1;
             }
-            pc_log!("[KBM_SET] prompt_icon_mode -> {}", mode.as_str());
             unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
         }
-        RADIO_GRP_KEYBIND => {
-            let action_id = item_id;
-            {
-                let mut st = state().lock();
-                st.current_dp = dp as usize;
-                let row_idx = st
-                    .key_rows
-                    .iter()
-                    .find(|m| m.action_id == action_id)
-                    .map_or(0, |m| m.row_idx);
-                let en_label = st
-                    .key_rows
-                    .iter()
-                    .find(|m| m.action_id == action_id)
-                    .map_or("Action", |m| m.en_label);
-                let zh = action_zh_label(action_id, en_label);
-                st.capture.active = true;
-                st.capture.action_id = action_id;
-                st.capture.row_idx = row_idx;
-                st.capture.started_qpc = query_qpc();
-                st.status_note = format!(
-                    "正在捕获“{zh}”的新按键：请按任意键/鼠标键/滚轮，ESC 取消，DEL 清除。"
-                );
-                st.text_phase ^= 1;
-                CAPTURE_ACTIVE_FAST.store(true, Ordering::Release);
-            }
-            pc_log!("[KBM_SET] rebind_capture_start action_id={action_id} focused={focused_idx}");
-            unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
-        }
-        RADIO_GRP_ACTION => {
-            if item_id == 0 {
-                // Explicit Apply & Save
-                {
-                    let mut st = state().lock();
-                    st.current_dp = dp as usize;
-                    commit_staged_and_save(&mut st, "explicit_apply_row");
-                }
-                unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
-            } else if item_id == 1 {
-                // Explicit Restore Defaults
-                {
-                    let mut st = state().lock();
-                    st.current_dp = dp as usize;
-                    st.cancel_capture_inner("");
-                    st.staged.reset_all();
-                    st.status_note = "已将键鼠设置恢复为默认值（选择“应用并保存”或退出确认后生效）。".to_string();
-                    st.text_phase ^= 1;
-                }
-                pc_log!("[KBM_SET] restore_defaults via explicit action row");
-                unsafe { refresh_kbm_items_in_place_on_ui_thread(base) };
-            }
-        }
-        RADIO_GRP_MOD_QUICK => {
-            let rep = if item_id == 0 {
-                refresh_mods_for_ui()
-            } else {
-                load_new_mods_for_ui()
-            };
-            let snap = snapshot_for_ui();
-            {
-                let mut st = state().lock();
-                st.current_dp = dp as usize;
-                st.mods.snapshot = snap;
-                st.mods.sync_selection();
-                st.mods.confirm_uninstall_id = None;
-                st.mods.status_note = rep.message_zh.clone();
-                st.mods.text_phase ^= 1;
-            }
-            pc_log!(
-                "[MOD_UI] quick_action id={item_id} ok={} list_changed={} msg={}",
-                rep.ok,
-                rep.list_changed,
-                rep.message_zh
-            );
-            if rep.list_changed {
-                unsafe {
-                    gta6_pc_settings_dp_populate_cat(dp);
-                    call_dp_on_focused(base, dp);
-                }
-            } else {
-                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
-            }
-        }
+        RADIO_GRP_KEYBIND => unsafe { start_keybind_capture(base, dp, item_id) },
+        RADIO_GRP_ACTION => unsafe { dispatch_kbm_action(base, dp, item_id) },
+        RADIO_GRP_MOD_QUICK => unsafe { dispatch_mod_quick(base, dp, item_id) },
         RADIO_GRP_MOD_ITEM => {
             let selected_info = {
                 let mut st = state().lock();
@@ -2914,123 +3851,15 @@ pub unsafe extern "system" fn gta6_pc_settings_on_radio_pressed(dp: *mut u8) {
                 unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
             }
         }
-        RADIO_GRP_MOD_ACTION => {
-            let (sel_id_opt, sel_status_opt, confirm_armed) = {
-                let st = state().lock();
-                let sel = st.mods.selected_mod_id.clone();
-                let status = sel.as_deref().and_then(|id| {
-                    st.mods
-                        .snapshot
-                        .items
-                        .iter()
-                        .find(|it| it.id == id)
-                        .map(|it| (it.status, it.name.clone(), it.pending_delete))
-                });
-                let armed = sel.is_some() && st.mods.confirm_uninstall_id == sel;
-                (sel, status, armed)
+        RADIO_GRP_MOD_ACTION => unsafe { dispatch_mod_action(base, dp, item_id) },
+        RADIO_GRP_MOD_EMPTY => unsafe { dispatch_mod_quick(base, dp, 2) },
+        crate::pc_gfx_settings_ui::RADIO_GRP_GFX_SUBPAGE
+        | crate::pc_gfx_settings_ui::RADIO_GRP_GFX_ACTION => {
+            let _ = unsafe {
+                crate::pc_gfx_settings_ui::on_radio_pressed(base, dp, group_type, item_id)
             };
-            let Some(sel_id) = sel_id_opt else {
-                return;
-            };
-            if item_id == 2 && !confirm_armed {
-                // Step 1 of 2-step Uninstall confirmation (ZERO scroll reset).
-                let is_pending = sel_status_opt.as_ref().is_some_and(|s| s.2);
-                let name = sel_status_opt
-                    .as_ref()
-                    .map(|s| s.1.clone())
-                    .unwrap_or_else(|| sel_id.clone());
-                {
-                    let mut st = state().lock();
-                    st.current_dp = dp as usize;
-                    if is_pending {
-                        st.mods.status_note =
-                            format!("“{name}” 已处于待卸载状态，下次启动将自动删除。");
-                    } else {
-                        st.mods.confirm_uninstall_id = Some(sel_id.clone());
-                        st.mods.status_note = format!(
-                            "二次确认：再次按 Enter/A 确认卸载 “{name}”；按 X 或选择其他项取消。"
-                        );
-                    }
-                    st.mods.text_phase ^= 1;
-                }
-                pc_log!("[MOD_UI] uninstall_arm_confirm id={sel_id} (in-place)");
-                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
-                return;
-            }
-
-            let rep = match item_id {
-                0 => {
-                    if sel_status_opt.as_ref().is_some_and(|s| s.0 == ModUiStatus::PendingDelete) {
-                        cancel_pending_delete_for_ui(&sel_id)
-                    } else {
-                        enable_or_load_mod_for_ui(&sel_id)
-                    }
-                }
-                1 => {
-                    if sel_status_opt.as_ref().is_some_and(|s| s.0 == ModUiStatus::Quarantined) {
-                        unquarantine_mod_for_ui(&sel_id, false)
-                    } else {
-                        disable_mod_for_ui(&sel_id)
-                    }
-                }
-                2 => uninstall_mod_for_ui(&sel_id),
-                _ => return,
-            };
-            let snap = snapshot_for_ui();
-            {
-                let mut st = state().lock();
-                st.current_dp = dp as usize;
-                st.mods.snapshot = snap;
-                st.mods.sync_selection();
-                st.mods.confirm_uninstall_id = None;
-                st.mods.status_note = rep.message_zh.clone();
-                st.mods.text_phase ^= 1;
-            }
-            pc_log!(
-                "[MOD_UI] mod_action act={item_id} id={sel_id} ok={} list_changed={} needs_restart={} msg={}",
-                rep.ok,
-                rep.list_changed,
-                rep.needs_restart,
-                rep.message_zh
-            );
-            if rep.list_changed {
-                unsafe {
-                    gta6_pc_settings_dp_populate_cat(dp);
-                    call_dp_on_focused(base, dp);
-                }
-            } else {
-                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
-            }
         }
-        RADIO_GRP_MOD_EMPTY => {
-            let rep = refresh_mods_for_ui();
-            let snap = snapshot_for_ui();
-            {
-                let mut st = state().lock();
-                st.current_dp = dp as usize;
-                st.mods.snapshot = snap;
-                st.mods.sync_selection();
-                st.mods.status_note = rep.message_zh.clone();
-                st.mods.text_phase ^= 1;
-            }
-            if rep.list_changed {
-                unsafe {
-                    gta6_pc_settings_dp_populate_cat(dp);
-                    call_dp_on_focused(base, dp);
-                }
-            } else {
-                unsafe { refresh_mod_items_in_place_on_ui_thread(base) };
-            }
-        }
-        _ => {
-            if group_type == crate::pc_gfx_settings_ui::RADIO_GRP_GFX_SUBPAGE
-                || group_type == crate::pc_gfx_settings_ui::RADIO_GRP_GFX_ACTION
-            {
-                let _ = unsafe {
-                    crate::pc_gfx_settings_ui::on_radio_pressed(base, dp, group_type, item_id)
-                };
-            }
-        }
+        _ => {}
     }
 }
 
@@ -3167,13 +3996,19 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_single(dp: *mut u8) {
                     st.text_phase ^= 1;
                     pc_log!("[KBM_SET] restore_single slider={i}");
                     true
-                } else if st.toggle_ptr == ptr_u {
+                } else if st.toggle_ptrs[0] == ptr_u {
                     st.staged.invert_y = false;
                     st.status_note = "已恢复“反转鼠标 Y 轴”为默认（关闭）。".into();
                     st.text_phase ^= 1;
                     pc_log!("[KBM_SET] restore_single invert_y");
                     true
-                } else if st.icon_radio_ptrs.contains(&ptr_u) {
+                } else if st.toggle_ptrs[1] == ptr_u {
+                    st.staged.keybind_hud_enabled = true;
+                    st.status_note = "已恢复“屏幕按键提示 HUD”为默认（开启）。".into();
+                    st.text_phase ^= 1;
+                    pc_log!("[KBM_SET] restore_single keybind_hud_enabled");
+                    true
+                } else if st.icon_stepper_ptr == ptr_u {
                     st.staged.prompt_mode = PromptIconMode::Auto;
                     st.status_note = "已恢复“按键提示图标”为默认（自动切换）。".into();
                     st.text_phase ^= 1;
@@ -3440,37 +4275,51 @@ mod tests {
             Some("键盘鼠标")
         );
 
-        // Normal keybind row shows `[SPACE]`
+        // Left column shows clean action name ONLY (no `[SPACE]` clutter); right column renders vector keycap!
         let h_norm = st.bind_name_hash(0);
         let t_norm = st.format_text_for_hash(h_norm).unwrap();
-        assert!(t_norm.contains("跳跃") && t_norm.contains("[SPACE]"), "got {t_norm}");
+        assert!(t_norm.contains("跳跃") && !t_norm.contains('['), "got {t_norm}");
+        let k_norm = st.format_text_for_hash(st.bind_key_hash(49)).unwrap();
+        assert_eq!(k_norm, "~INPUT_PCKEY_162~", "expected SPACE keycap icon, got {k_norm}");
+        assert_eq!(
+            resolve_button_right_text_hash(st.bind_transition_hash(49)),
+            st.bind_key_hash(49)
+        );
+        assert_eq!(resolve_button_right_text_hash(BTN_KBM_APPLY), H_EMPTY_STR);
+        assert_eq!(
+            crate::pc_kbm_icons::joaat_lower_bytes(b"pc_settings+button_right_text"),
+            CONV_PC_BUTTON_RIGHT_TEXT
+        );
 
-        // Active capture row shows capture prompt
+        // Active capture row shows capture prompt on right column & alternates transition phase
+        let tr_before = st.bind_transition_hash(49);
         st.capture.active = true;
         st.capture.action_id = 49;
         st.text_phase ^= 1;
+        let tr_cap = st.bind_transition_hash(49);
+        assert_ne!(tr_before, tr_cap);
         let h_cap = st.bind_name_hash(0);
         assert_ne!(h_norm, h_cap);
-        let t_cap = st.format_text_for_hash(h_cap).unwrap();
+        let t_cap = st.format_text_for_hash(st.bind_key_hash(49)).unwrap();
         assert!(t_cap.contains("请按任意键"), "got {t_cap}");
 
-        // Rebinding to mouse X1 updates label cleanly
+        // Rebinding to mouse X1 updates right column to PC mouse side-button icon (`104`)
         st.capture.active = false;
         let _ = st.staged.rebind_action(49, false, InputCond::MouseBtn(MOUSE_BTN_X1));
         st.text_phase ^= 1;
-        let t_x1 = st.format_text_for_hash(st.bind_name_hash(0)).unwrap();
-        assert!(t_x1.contains("鼠标侧键 4"), "got {t_x1}");
+        let t_x1 = st.format_text_for_hash(st.bind_key_hash(49)).unwrap();
+        assert_eq!(t_x1, "~INPUT_PCKEY_104~", "got {t_x1}");
 
-        // Clearing via None shows 未绑定
+        // Clearing via None shows 未绑定 on right column
         let _ = st.staged.rebind_action(49, false, InputCond::None);
-        let t_none = st.format_text_for_hash(st.bind_name_hash(0)).unwrap();
-        assert!(t_none.contains("未绑定"), "got {t_none}");
+        let t_none = st.format_text_for_hash(st.bind_key_hash(49)).unwrap();
+        assert_eq!(t_none, "未绑定", "got {t_none}");
 
         // CString pointer resolution returns valid NUL-terminated UTF-8
         let p = st.resolve_cstr_ptr(H_GRP_MOUSE);
         assert!(!p.is_null());
         let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap();
-        assert!(s.contains("鼠标设置"));
+        assert!(s.contains("鼠标"));
     }
 
     #[test]
@@ -3507,6 +4356,68 @@ mod tests {
         assert_eq!(offset_of!(NativeToggleItem, step), 0x6b);
         assert_eq!(offset_of!(NativeToggleItem, index), 0x6c);
         assert_eq!(offset_of!(NativeToggleItem, range_size), 0x6d);
+
+        assert_eq!(offset_of!(NativeIntStepperItem, converter), 0x58);
+        assert_eq!(offset_of!(NativeIntStepperItem, obs_tbl), 0x60);
+        assert_eq!(offset_of!(NativeIntStepperItem, value), 0x68);
+        assert_eq!(offset_of!(NativeIntStepperItem, minimum), 0x6c);
+        assert_eq!(offset_of!(NativeIntStepperItem, maximum), 0x70);
+        assert_eq!(offset_of!(NativeIntStepperItem, step), 0x74);
+        assert_eq!(offset_of!(NativeIntStepperItem, index), 0x78);
+        assert_eq!(offset_of!(NativeIntStepperItem, range_size), 0x7c);
+        assert_eq!(offset_of!(NativeIntStepperItem, magic), 0x80);
+
+        assert_eq!(offset_of!(NativeButtonItem, dispatch_tbl), 0x00);
+        assert_eq!(offset_of!(NativeButtonItem, name_hash), 0x1c);
+        assert_eq!(offset_of!(NativeButtonItem, desc_hash), 0x20);
+        assert_eq!(offset_of!(NativeButtonItem, template_hash), 0x34);
+        assert_eq!(offset_of!(NativeButtonItem, vis_state), 0x38);
+        assert_eq!(offset_of!(NativeButtonItem, enabled), 0x39);
+        assert_eq!(offset_of!(NativeButtonItem, transition), 0x48);
+        assert_eq!(offset_of!(NativeButtonItem, magic), 0x50);
+    }
+
+    #[test]
+    fn test_input_device_stepper_mapping_and_labels() {
+        // Index 0 = 键盘鼠标 (selected_device = 1), Index 1 = 手柄 (selected_device = 0)
+        assert_eq!(dev_to_stepper_idx(1), 0);
+        assert_eq!(dev_to_stepper_idx(0), 1);
+        assert_eq!(stepper_idx_to_dev(0), 1);
+        assert_eq!(stepper_idx_to_dev(1), 0);
+
+        // Verify ValueConverter resolution for Input Device & Prompt Icon Mode
+        assert_eq!(resolve_kbm_converter_hash(CONV_KBM_INPUT_DEVICE, 0), H_DEV_KBM_NAME);
+        assert_eq!(resolve_kbm_converter_hash(CONV_KBM_INPUT_DEVICE, 1), H_DEV_GAMEPAD_NAME);
+        assert_eq!(resolve_kbm_converter_hash(CONV_KBM_PROMPT_MODE, 0), H_ICON_VAL_AUTO);
+        assert_eq!(resolve_kbm_converter_hash(CONV_KBM_PROMPT_MODE, 1), H_ICON_VAL_PC);
+        assert_eq!(resolve_kbm_converter_hash(CONV_KBM_PROMPT_MODE, 2), H_ICON_VAL_XBOX);
+        assert_eq!(resolve_transition_hint_hash(BTN_KBM_KEYBIND_P0 | 49), Some(H_HINT_REBIND));
+        assert_eq!(resolve_transition_hint_hash(BTN_KBM_KEYBIND_P1 | 49), Some(H_HINT_REBIND));
+        assert_eq!(resolve_transition_hint_hash(BTN_KBM_APPLY), Some(H_HINT_APPLY));
+        assert_eq!(resolve_transition_hint_hash(BTN_KBM_RESET), Some(H_HINT_RESET));
+        assert_eq!(resolve_transition_hint_hash(0x1234_5678), None);
+
+        let st = NativeSettingsState::new();
+        for (h, expected_sub) in [
+            (H_GRP_INPUT_DEVICE, "输入设备"),
+            (H_DEV_KBM_NAME, "键盘鼠标"),
+            (H_DEV_GAMEPAD_NAME, "手柄"),
+            (H_DEV_KBM_DESC, "互斥切换"),
+            (H_DEV_GAMEPAD_DESC, "互斥切换"),
+            (H_ICON_STEPPER_NAME, "按键提示图标"),
+            (H_ICON_VAL_AUTO, "自动切换"),
+            (H_ICON_VAL_PC, "PC 键鼠"),
+            (H_ICON_VAL_XBOX, "Xbox 手柄"),
+            (H_HINT_REBIND, "修改按键"),
+            (st.dyn_desc_hash(DYN_DESC_PROMPT_MODE), "自动切换"),
+        ] {
+            let s = st.format_text_for_hash(h).unwrap();
+            assert!(s.contains(expected_sub), "hash {h:#x} got {s}");
+            assert!(
+                !s.contains('「') && !s.contains('」') && !s.contains('<') && !s.contains('>'),
+                "forbidden glyph/html char in {h:#x}: {s}"
+            );
+        }
     }
 
     #[test]
@@ -3548,7 +4459,7 @@ mod tests {
         st.mods.snapshot = ModManagerSnapshot {
             bypassed: false,
             bypass_reason: String::new(),
-            mods_dir: r"C:\Games\doomsday\Mods".to_owned(),
+            mods_dir: r"E:\doomsday\Mods".to_owned(),
             pending_restart_count: 1,
             unloaded_new_count: 1,
             items: vec![
@@ -3657,5 +4568,59 @@ mod tests {
             let s = st.format_text_for_hash(h).unwrap();
             assert!(!s.contains('「') && !s.contains('」'), "forbidden glyph in {h:#x}: {s}");
         }
+    }
+
+    #[test]
+    fn test_settings_ui_namespaces_and_radio_groups_strictly_disjoint() {
+        // 1. Every RadioGroup ID across Controls/KBM, Mod Management, and Display/Graphics MUST be unique!
+        //    (Prevents regressions like 0.0.18 where RADIO_GRP_MOD_QUICK/ITEM=10/11 collided with GFX=10/11.)
+        let all_radio_groups: [(&str, u32); 11] = [
+            ("RADIO_GRP_XBOX_SCHEME", RADIO_GRP_XBOX_SCHEME),
+            ("RADIO_GRP_INPUT_DEVICE", RADIO_GRP_INPUT_DEVICE),
+            ("RADIO_GRP_KEYBIND", RADIO_GRP_KEYBIND),
+            ("RADIO_GRP_ACTION", RADIO_GRP_ACTION),
+            ("RADIO_GRP_ICON_MODE", RADIO_GRP_ICON_MODE),
+            ("RADIO_GRP_MOD_QUICK", RADIO_GRP_MOD_QUICK),
+            ("RADIO_GRP_MOD_ITEM", RADIO_GRP_MOD_ITEM),
+            ("RADIO_GRP_MOD_ACTION", RADIO_GRP_MOD_ACTION),
+            ("RADIO_GRP_MOD_EMPTY", RADIO_GRP_MOD_EMPTY),
+            (
+                "RADIO_GRP_GFX_SUBPAGE",
+                crate::pc_gfx_settings_ui::RADIO_GRP_GFX_SUBPAGE,
+            ),
+            (
+                "RADIO_GRP_GFX_ACTION",
+                crate::pc_gfx_settings_ui::RADIO_GRP_GFX_ACTION,
+            ),
+        ];
+        for i in 0..all_radio_groups.len() {
+            for j in (i + 1)..all_radio_groups.len() {
+                assert_ne!(
+                    all_radio_groups[i].1, all_radio_groups[j].1,
+                    "RADIO_GRP collision between {} ({}) and {} ({})",
+                    all_radio_groups[i].0,
+                    all_radio_groups[i].1,
+                    all_radio_groups[j].0,
+                    all_radio_groups[j].1
+                );
+            }
+        }
+
+        // 2. Category hashes across Controls, Display, Graphics, and Mods MUST be unique.
+        let all_cats = [
+            CAT_CONTROLS_SETTING,
+            CAT_MODS_SETTING,
+            crate::pc_gfx_settings_ui::CAT_DISPLAY_SETTING,
+            crate::pc_gfx_settings_ui::CAT_GRAPHICS_SETTING,
+        ];
+        for i in 0..all_cats.len() {
+            for j in (i + 1)..all_cats.len() {
+                assert_ne!(all_cats[i], all_cats[j]);
+            }
+        }
+
+        // 3. CText hash namespaces across KBM, GFX, and MOD MUST be strictly non-overlapping.
+        assert!(HASH_NS_MAX < crate::pc_gfx_settings_ui::GFX_HASH_NS_MIN);
+        assert!(crate::pc_gfx_settings_ui::GFX_HASH_NS_MAX < MOD_HASH_NS_MIN);
     }
 }

@@ -1,0 +1,466 @@
+# GTA VI Native PC — Clean-Room Shader Source Override Manifest
+# Schema v1: maps 16-byte DXBC MD5 keys to clean-room HLSL sources compiled
+# offline by tools/shader_src_compiler (zero GPL dependency, zero runtime bridge).
+
+schema_version = 1
+
+[compiler]
+preferred_dxc_version = "1.8.2502.11"
+extra_include_dirs = ["shaders_src/include"]
+default_flags = ["-O3", "-HV", "2021", "-enable-16bit-types", "-WX"]
+
+[families.postfx_bilateral_grid]
+enabled = true
+tier = "L1"
+owner_subsystem = "taa_postfx"
+
+[families.rtgi_final_gather]
+enabled = true
+tier = "L1"
+owner_subsystem = "rtgi"
+
+[families.taa_disocclusion]
+enabled = true
+tier = "L1"
+owner_subsystem = "taa_postfx"
+
+[families.postfx_composite]
+enabled = true
+tier = "L1"
+owner_subsystem = "postfx"
+
+[families.rtgi_screen_probes]
+enabled = true
+tier = "L1"
+owner_subsystem = "rtgi"
+
+[families.scattering_deferred]
+enabled = true
+tier = "L1"
+owner_subsystem = "scattering"
+
+[families.alpha_resolve]
+enabled = true
+tier = "L1"
+owner_subsystem = "alpha_resolve"
+
+[families.deferred_tiled]
+enabled = true
+tier = "L1"
+owner_subsystem = "deferred_tiled"
+
+[families.wind_sim]
+enabled = true
+tier = "L1"
+owner_subsystem = "wind_sim"
+
+# --- Stage B.0 (#0 Pure Dispatch) ---
+[[shaders]]
+key = "aeafbb31c67774f6624689cd4d4fc337"
+name = "BilateralGrid:CS_ComputeLuminanceBilateralGrid_fd055897_Wrapped"
+family = "postfx_bilateral_grid"
+enabled = true
+source = "l1_cs/taa_postfx/cs_bilateral_grid.hlsl"
+entry = "CS_ComputeLuminanceBilateralGrid"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "taa_postfx"
+
+# --- Stage B.1 (#1 EI Mode A Folded + t244, Single Parameterized Template) ---
+[[shaders]]
+key = "ff325958a4135c8645dedc534e1c2f3c"
+name = "indirect_diffuse_lighting:CS_FinalGather_0_1_1_0_a1d0fa7d_Wrapped"
+family = "rtgi_final_gather"
+enabled = true
+source = "l1_cs/rtgi/cs_final_gather.hlsl"
+entry = "CS_FinalGather"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["FG_ENABLE_SSS=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [244]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = true }
+pc_semantic_contract = "ei_fold_consumer_mode_a"
+wave_policy = "no_wave_define"
+verify_gate = "rtgi_lighting"
+
+[[shaders]]
+key = "f75c3d454a44e1f94debb9a70ca62527"
+name = "indirect_diffuse_lighting:CS_FinalGather_1_1_1_0_a1d0fa7d_Wrapped"
+family = "rtgi_final_gather"
+enabled = true
+source = "l1_cs/rtgi/cs_final_gather.hlsl"
+entry = "CS_FinalGather"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["FG_ENABLE_SSS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [244]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = true }
+pc_semantic_contract = "ei_fold_consumer_mode_a"
+wave_policy = "no_wave_define"
+verify_gate = "rtgi_lighting"
+
+# --- Step 3 Batch 1: L1 Hotspot Migration (5 shaders across 4 families, incl. first GFX PS) ---
+
+# 1) First GFX Pixel Shader (L1-B #6, 0.157-0.158 ms RX / 1.082 ms NV bucket)
+[[shaders]]
+key = "348a8c9ed159f71e981d918e6549fc6a"
+name = "PS_CompositeNMB_97148495_Wrapped"
+family = "postfx_composite"
+enabled = true
+source = "l1_gfx/postfx/ps_composite_nmb.hlsl"
+entry = "PS_CompositeNMB"
+stage = "PS"
+profile = "ps_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "postfx_composite"
+
+# 2) TAA Disocclusion (L1-A #9, fixes Wave32 +83.8% DXIL / 2x VGPR / 2.1x Core bloat)
+# Uses wave_policy = "wave64_explicit_w32_agnostic" + RAGE_CS_WAVESIZE_64_ONLY so w64 emits [WaveSize(64)]
+# (eliminating RDNA2 2-wave s_barrier stall) while w32 stays wave-agnostic (WARP Wave4 safe).
+[[shaders]]
+key = "4791687e3a14d4cfaa7fa167cfcf4213"
+name = "TAA_Utilities:CS_Disocclusion_6789256b_Wrapped"
+family = "taa_disocclusion"
+enabled = true
+source = "l1_cs/taa_postfx/cs_disocclusion.hlsl"
+entry = "CS_Disocclusion"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "taa_postfx"
+
+# 3) RTGI ScreenProbes Radiance Spatial Filter (L1-A #8, 2.53x Xbox Core bloat)
+# ROLLED BACK (enabled = false) in Step 3: passed RX 9070 drive_real (2/12 HW, -23%..-29% faster)
+# and 3/5 integer UAVs 12/12 bit-exact, but R9G9B9E5 radiance exceeded strict <=1 ULP gate on
+# city_1209 (ulp_max=4 RX9070 / 2307 RDNA2) and city_2148 (ulp_max=29 RX9070 / 72 RDNA2) at the
+# cos_err=0.995 parallax cutoff. Clean-room HLSL kept for Step 4 refinement; see OPEN_ISSUES.md.
+[[shaders]]
+key = "7238682add311c58616778846e9c9330"
+name = "indirect_diffuse_lighting:CS_ScreenProbes_RadianceSpatialFilter_bd3e0c64_Wrapped"
+family = "rtgi_screen_probes"
+enabled = false
+source = "l1_cs/rtgi/cs_screen_probes_spatial_filter.hlsl"
+entry = "CS_ScreenProbes_RadianceSpatialFilter"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtgi_lighting"
+
+# 4) RTGI ScreenProbes Temporal Resolve Reflective Caustics (L1-A #4, 0.35 ms RX / 1.30 ms NV)
+# ROLLED BACK (enabled = false) in Step 3: DIAG/a3ab_o64_vs_o32 on RX 9070 proved Oracle w64 vs w32
+# itself fails strict IntegerBits gate by 26 bit mismatches (slot 833466) and R9G9B9E5 ulp_max=43
+# due to Wave32 offline translator's 30-inst software IEEE 1/w_sum fixup vs w64 v_rcp_f32; w64 also
+# retained 4..20 integer boundary mismatches. Clean-room HLSL kept for Step 4; see OPEN_ISSUES.md.
+[[shaders]]
+key = "a3ab37da548ffa811c937735c8fe8058"
+name = "indirect_diffuse_lighting:CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c_Wrapped"
+family = "rtgi_screen_probes"
+enabled = false
+source = "l1_cs/rtgi/cs_screen_probes_temporal_resolve.hlsl"
+entry = "CS_ScreenProbes_TemporalResolve"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtgi_lighting"
+
+# 5) Scattering ApplyCombinedDeferred (L1-A #26, 0.106 ms RX / 0.310 ms NV, VGPR 24->56 bloat)
+[[shaders]]
+key = "c557e10e99f864c803125be670be4390"
+name = "scattering_transmittance_system:CS_ApplyCombinedDeferred_1e5750b4_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_apply_combined_deferred.hlsl"
+entry = "CS_ApplyCombinedDeferredAddFogMod"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+# --- Step 3 Batch 2: L1 Hotspot Migration (5 shaders across 4 families, incl. 2nd GFX PS + sibling unification) ---
+
+# B2-1) Sibling of c557e10e99f8 (100% byte-identical Oracle w64/w32 payload; restores comp_progs 2649 -> 2648)
+[[shaders]]
+key = "76e419dde536350bd01750789904a413"
+name = "scattering_transmittance_system:CS_ApplyCombinedDeferredAddFogMod_1e5750b4_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_apply_combined_deferred.hlsl"
+entry = "CS_ApplyCombinedDeferredAddFogMod"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+# B2-2) 2nd GFX Pixel Shader (postfx output pair alongside PS_CompositeNMB; 0.032 ms, 1 draw/f, 1RTV)
+[[shaders]]
+key = "0a9331c25c7655035c6d2c687d304279"
+name = "PS_CopyDithering_7a6caf71_Wrapped"
+family = "postfx_composite"
+enabled = true
+source = "l1_gfx/postfx/ps_copy_dithering.hlsl"
+entry = "PS_CopyDithering"
+stage = "PS"
+profile = "ps_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "postfx_composite"
+
+# B2-3) Alpha Transmission Prefilter Mip Pyramid (L1-A #33; 5.7x NV penalty, +77.7% W32 DXIL / 47->93 wave bloat)
+[[shaders]]
+key = "b5b838548eaa4050638308fb2c805641"
+name = "alphaResolve:CS_AlphTransmissionPrefilterMip_610a2fad_Wrapped"
+family = "alpha_resolve"
+enabled = true
+source = "l1_cs/alpha_resolve/cs_alph_transmission_prefilter_mip.hlsl"
+entry = "CS_AlphTransmissionPrefilterMip"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "alpha_resolve"
+
+# B2-4) TAA SceneColor Temporal Resolve Dual Output DOF-Aware (L1-A #31; 3.5x NV penalty, +82.5% W32 DXIL bloat)
+[[shaders]]
+key = "87e6a65cc86e8ed892deadb5389ad6c4"
+name = "TAA_Utilities:CS_SceneColorTemporalResolveDualOutputWithLumaDOFAware_ecd3fb1f_Wrapped"
+family = "taa_disocclusion"
+enabled = true
+source = "l1_cs/taa_postfx/cs_scene_color_temporal_resolve.hlsl"
+entry = "CS_SceneColorTemporalResolveDualOutputWithLumaDOFAware"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "taa_postfx"
+
+# B2-5) Deferred Tiled Depth Processing HBO (L1-A #23; Async Q_COMP #12 CS, 0.118 ms RX / 0.305 ms NV, +77.9% W32 bloat)
+[[shaders]]
+key = "6e87de15f83da7f6922abad0bb32f98c"
+name = "deferred_tiled:CS_DepthProcessingHBO_59d77dff_Wrapped"
+family = "deferred_tiled"
+enabled = true
+source = "l1_cs/deferred_tiled/cs_depth_processing_hbo.hlsl"
+entry = "CS_DepthProcessingHBO"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "deferred_tiled"
+
+# --- Step 3 Batch 3: L1 Hotspot Migration (5 shaders across 5 subsystems: ~0.66-0.71 ms RX, incl. 3rd GFX PS) ---
+
+# B3-1) TAA2 Full-Res Temporal Resolve (L1-A #5, #2 largest remaining CS: 0.361-0.375 ms RX / 0.927-0.971 ms NV)
+[[shaders]]
+key = "189706aae8c113b8613c5ee20c427420"
+name = "TAA2:CS_TAA2_Resolve_dcad0c81_Wrapped"
+family = "taa_disocclusion"
+enabled = true
+source = "l1_cs/taa_postfx/cs_taa2_resolve.hlsl"
+entry = "CS_TAA2_Resolve"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "taa_postfx"
+
+# B3-2) RTGI Screen-Space Bent Cones Checkerboard GTAO (L1-A #22: 0.106-0.135 ms RX / 0.352-0.367 ms NV, VGPR 51->74 bloat)
+[[shaders]]
+key = "02ded43d25395af6d59153f43f895842"
+name = "indirect_diffuse_lighting:CS_ScreenSpaceBentConesCheckerboard_d66945e6_Wrapped"
+family = "rtgi_screen_probes"
+enabled = true
+source = "l1_cs/rtgi/cs_bent_cones.hlsl"
+entry = "CS_ScreenSpaceBentConesCheckerboard"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtgi_lighting"
+
+# B3-3) Scattering Sky Radiance Cache Raymarch (0.124-0.125 ms RX, +93.0% W32 2x-loop DXIL bloat)
+[[shaders]]
+key = "669bbf774efac528bc6595501a5f0add"
+name = "scattering_transmittance_system:CS_SkyRadianceCache_6349d88b_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_sky_radiance_cache.hlsl"
+entry = "CS_SkyRadianceCache"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+# B3-4) WindNew 3D Poisson Pressure Projection Iteration (Q_COMP 5.9-6.7x/f, 0.034-0.039 ms RX / 0.236 ms NV, +46.2% W32 bloat)
+[[shaders]]
+key = "80b5ede01fb859d4e1c1748b1b8e713b"
+name = "WindNew:CS_ProjectionIteration_51f8fc6e_Wrapped"
+family = "wind_sim"
+enabled = true
+source = "l1_cs/wind/cs_wind_projection_iter.hlsl"
+entry = "CS_ProjectionIteration"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "wind_sim"
+
+# B3-5) 3rd GFX Pixel Shader: Bloom 3x3 Tent Upsample Filter Blend (7 draws/f, 0.033-0.035 ms RX, 1RTV R11G11B10_FLOAT)
+[[shaders]]
+key = "d9ab76ae3ff68d10671a3367f1e7259b"
+name = "PS_UpSampleBloomFilterBlend_6504420a_Wrapped"
+family = "postfx_composite"
+enabled = true
+source = "l1_gfx/postfx/ps_upsample_bloom_blend.hlsl"
+entry = "PS_UpSampleBloomFilterBlend"
+stage = "PS"
+profile = "ps_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "postfx_composite"

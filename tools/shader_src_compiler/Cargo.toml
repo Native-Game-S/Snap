@@ -1,0 +1,13 @@
+[package]
+name = "shader_src_compiler"
+version.workspace = true
+edition.workspace = true
+description = "Clean-room non-GPL offline HLSL shader override compiler for GTA VI Native PC (G6DX v2)"
+
+[dependencies]
+anyhow = "1.0"
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+libloading = "0.8"
+parking_lot = "0.12"
+rustc-hash = "2.1"

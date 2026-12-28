@@ -1,0 +1,15 @@
+{
+  "key": "669bbf774efac528bc6595501a5f0add",
+  "name": "scattering_transmittance_system:CS_SkyRadianceCache_6349d88b_Wrapped",
+  "wave": 64,
+  "backend": "hw",
+  "adapter": "AMD Radeon RX 9070 (0x7550)",
+  "is_gfx": false,
+  "is_indirect": false,
+  "oracle_gpu_ms": 0.07628,
+  "cand_gpu_ms": 0.05748,
+  "overall_pass": true,
+  "uavs": [
+    {"heap_slot": 714548, "domain": "R11G11B10Float(fmt=26)", "passed": true, "mae": 2.288818e-5, "signed_me": 1.780192e-5, "max_abs_err": 1.600000e1, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 1, "ulp_zero_pct": 99.9997, "psnr_db": 34.81, "ev4_psnr_db": 177.26, "ev6_psnr_db": 191.41, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []}
+  ]
+}

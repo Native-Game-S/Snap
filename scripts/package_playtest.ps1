@@ -33,7 +33,7 @@ $dist = Join-Path $root 'build/dist'
 $stage = Join-Path $dist ([Guid]::NewGuid().ToString('N'))
 foreach ($dir in 'tools','scripts','assets','d3d12') { [IO.Directory]::CreateDirectory((Join-Path $stage $dir)) | Out-Null }
 
-foreach ($name in 'adapter_probe','pe_relinker','pso_prewarm','shader_compiler','rpf9_cooker','bink_cooker') {
+foreach ($name in 'adapter_probe','pe_relinker','pso_prewarm','shader_compiler','shader_src_compiler','rpf9_cooker','bink_cooker') {
     Copy-Item -LiteralPath "build/portable-target/release/$name.exe" -Destination "$stage/tools"
 }
 # Guard: every shipped tools/*.exe that imports d3d12.dll MUST export D3D12SDKVersion + D3D12SDKPath
@@ -100,6 +100,10 @@ foreach ($toolExe in Get-ChildItem -LiteralPath "$stage/tools" -Filter '*.exe') 
 }
 Copy-Item -LiteralPath build/portable-target/release/xm_c.dll -Destination "$stage/tools"
 Copy-Item -LiteralPath "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\D3D\x64\dxil.dll" -Destination "$stage/tools"
+Copy-Item -LiteralPath "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\D3D\x64\dxcompiler.dll" -Destination "$stage/tools"
+# Clean-room HLSL source shaders (under tools/shaders_src/ so 0.0.1-0.0.19 auto-updaters accept every entry)
+$srcShaderDst = Join-Path $stage 'tools/shaders_src'
+Copy-Item -LiteralPath 'shaders_src' -Destination $srcShaderDst -Recurse -Force
 Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.txt' -Destination "$stage/tools/THIRD_PARTY_NOTICES.txt"
 Copy-Item -LiteralPath 'tools/shader_compiler/LICENSE' -Destination "$stage/tools/shader_compiler_LICENSE_GPLv3.txt"
 Copy-Item -LiteralPath 'tools/shader_compiler/NOTICE' -Destination "$stage/tools/shader_compiler_NOTICE.txt"

@@ -204,6 +204,7 @@ pub fn init_native_gpu() -> Option<&'static NativeGpu> {
             );
             safety::register_device(created.device.clone());
             crate::shaders::set_selected_wave(created.caps.wave());
+            crate::diag_shader_capture::init_once();
             if !is_warp && !crate::blackbox::is_prewarm_mode() {
                 crate::pipeline::precreate_all_rts0_deterministic(&created.device);
             }

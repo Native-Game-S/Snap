@@ -1,0 +1,15 @@
+{
+  "key": "0a9331c25c7655035c6d2c687d304279",
+  "name": "PS_CopyDithering_7a6caf71_Wrapped",
+  "wave": 64,
+  "backend": "hw",
+  "adapter": "AMD Radeon RX 9070 (0x7550)",
+  "is_gfx": true,
+  "is_indirect": false,
+  "oracle_gpu_ms": 0.00160,
+  "cand_gpu_ms": 0.00160,
+  "overall_pass": true,
+  "uavs": [
+    {"heap_slot": 0, "domain": "Unorm8 { channels: 4 }(fmt=28)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=false mae=1.603e-2 max_abs=1.000e0", "fail_reasons": []}
+  ]
+}

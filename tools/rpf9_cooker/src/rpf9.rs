@@ -843,7 +843,7 @@ fn cook_nested_rpf_buffer_fused(
                 && let (Some(ct), Some(ci)) = (ch_tbl, file_ci)
             {
                 if let Some((rep_payload, rep_chunks, rep_uncomp_len, grew)) =
-                    try_cook_chunked_file_input_icons(
+                    try_cook_chunked_file_pc_assets(
                         &toc,
                         ct,
                         ci,
@@ -851,6 +851,8 @@ fn cook_nested_rpf_buffer_fused(
                         orig_off,
                         orig_len,
                         zlib_level,
+                        true,
+                        true,
                     )?
                 {
                     any_modified = true;
@@ -1958,9 +1960,47 @@ pub fn cook_top_level_rpf_fused(
     })
 }
 
-/// Checks whether a chunked `TBL_FILES` entry (`cver == 3`) is an uncooked `input_icons.gfx`,
-/// and if so cooks 100 original PC vector keycap & mouse icons into it and re-chunks it (`cver == 3`).
-fn try_cook_chunked_file_input_icons(
+/// Re-chunks an uncompressed buffer into RPF9 `cver == 3` 64 KiB chunks.
+fn rechunk_cver3_payload(
+    cooked: &[u8],
+    orig_n_ch: usize,
+    zlib_level: i32,
+) -> Result<(Vec<u8>, Vec<u64>, u64, bool)> {
+    let mut payload = Vec::with_capacity(cooked.len());
+    let mut new_chunks = Vec::with_capacity(cooked.len().div_ceil(0x10000));
+    let mut pos = 0usize;
+    while pos < cooked.len() {
+        let end = (pos + 0x10000).min(cooked.len());
+        let seg = &cooked[pos..end];
+        let start_len = payload.len();
+        let comp_len = zlib_compress_append(seg, zlib_level.max(1), &mut payload)?;
+        let (entry, aligned_len, actual_written) =
+            if comp_len > 0 && comp_len <= 0x10000 && comp_len < seg.len() {
+                let (e, al) = encode_chunk_entry_v3(seg.len() as u32, comp_len as u32, 3)?;
+                (e, al as usize, comp_len)
+            } else {
+                payload.truncate(start_len);
+                payload.extend_from_slice(seg);
+                let (e, al) = encode_chunk_entry_v3(seg.len() as u32, seg.len() as u32, 0)?;
+                (e, al as usize, seg.len())
+            };
+        let pad = aligned_len - actual_written;
+        if pad > 0 {
+            payload.resize(payload.len() + pad, 0);
+        }
+        new_chunks.push(entry);
+        pos = end;
+    }
+    let aligned_total = (payload.len() + 15) & !15;
+    payload.resize(aligned_total, 0);
+    let grew = new_chunks.len() > orig_n_ch;
+    Ok((payload, new_chunks, cooked.len() as u64, grew))
+}
+
+/// Checks whether a chunked `TBL_FILES` entry (`cver == 3`) is an uncooked `input_icons.gfx`
+/// and/or one of our target PC Settings UI `RBF0` prefabs, cooking and re-chunking it if so.
+#[allow(clippy::too_many_arguments)]
+fn try_cook_chunked_file_pc_assets(
     toc: &Rpf9Toc,
     ct: TableInfo,
     ci: usize,
@@ -1968,6 +2008,8 @@ fn try_cook_chunked_file_input_icons(
     orig_off: usize,
     orig_len: usize,
     zlib_level: i32,
+    cook_icons: bool,
+    cook_ui_prefabs: bool,
 ) -> Result<Option<(Vec<u8>, Vec<u64>, u64, bool)>> {
     let co = toc.sec5 + ct.offset as usize + ci * ct.stride as usize;
     if co + 8 > toc.bytes.len() {
@@ -2008,55 +2050,51 @@ fn try_cook_chunked_file_input_icons(
         cur += dc.comp_aligned as usize;
     }
 
-    if !crate::cook_input_icons::is_uncooked_input_icons_gfx(&raw) {
-        return Ok(None);
+    if cook_icons && crate::cook_input_icons::is_uncooked_input_icons_gfx(&raw) {
+        let cooked = crate::cook_input_icons::cook_input_icons_gfx_bytes(&raw)?;
+        let (xbox_ok, pc_ok, sprites) =
+            crate::cook_input_icons::verify_cooked_input_icons_gfx(&cooked)?;
+        println!(
+            "  [input_icons] cooked GFX {}B -> {}B (xbox={xbox_ok}, pc={pc_ok}, sprites={sprites})",
+            raw.len(),
+            cooked.len()
+        );
+        return Ok(Some(rechunk_cver3_payload(&cooked, n_ch, zlib_level)?));
     }
 
-    let cooked = crate::cook_input_icons::cook_input_icons_gfx_bytes(&raw)?;
-    let (xbox_ok, pc_ok, sprites) = crate::cook_input_icons::verify_cooked_input_icons_gfx(&cooked)?;
-    println!(
-        "  [input_icons] cooked GFX {}B -> {}B (xbox={xbox_ok}, pc={pc_ok}, sprites={sprites})",
-        raw.len(),
-        cooked.len()
-    );
-
-    // Re-chunk into `cver == 3` 64 KiB chunks (supports 1 or multiple chunks seamlessly!)
-    let mut payload = Vec::with_capacity(cooked.len());
-    let mut new_chunks = Vec::with_capacity(cooked.len().div_ceil(0x10000));
-    let mut pos = 0usize;
-    while pos < cooked.len() {
-        let end = (pos + 0x10000).min(cooked.len());
-        let seg = &cooked[pos..end];
-        let start_len = payload.len();
-        let comp_len = zlib_compress_append(seg, zlib_level.max(1), &mut payload)?;
-        let (entry, aligned_len, actual_written) = if comp_len > 0 && comp_len <= 0x10000 && comp_len < seg.len() {
-            let (e, al) = encode_chunk_entry_v3(seg.len() as u32, comp_len as u32, 3)?;
-            (e, al as usize, comp_len)
-        } else {
-            payload.truncate(start_len);
-            payload.extend_from_slice(seg);
-            let (e, al) = encode_chunk_entry_v3(seg.len() as u32, seg.len() as u32, 0)?;
-            (e, al as usize, seg.len())
-        };
-        let pad = aligned_len - actual_written;
-        if pad > 0 {
-            payload.resize(payload.len() + pad, 0);
-        }
-        new_chunks.push(entry);
-        pos = end;
+    if cook_ui_prefabs && crate::cook_pc_ui_prefabs::is_uncooked_pc_ui_prefab(&raw).is_some() {
+        let (kind, cooked) = crate::cook_pc_ui_prefabs::cook_pc_ui_prefab_bytes(&raw)?;
+        println!(
+            "  [pc_ui_prefabs] cooked {} {}B -> {}B",
+            kind.prefab_id(),
+            raw.len(),
+            cooked.len()
+        );
+        return Ok(Some(rechunk_cver3_payload(&cooked, n_ch, zlib_level)?));
     }
-    let aligned_total = (payload.len() + 15) & !15;
-    payload.resize(aligned_total, 0);
 
-    let grew = new_chunks.len() > n_ch;
-    Ok(Some((payload, new_chunks, cooked.len() as u64, grew)))
+    Ok(None)
 }
 
-fn cook_input_icons_in_rpf_buffer(src: &[u8], zlib_level: i32) -> Result<(Option<Vec<u8>>, usize)> {
-    if src.len() < 0x40 || &src[0..4] != RPF9_MAGIC || src[0x2e] != 0 {
+fn cook_pc_assets_in_rpf_buffer(
+    src: &[u8],
+    tfit: Option<&Tfit2Context>,
+    zlib_level: i32,
+    cook_icons: bool,
+    cook_ui_prefabs: bool,
+) -> Result<(Option<Vec<u8>>, usize)> {
+    if src.len() < 0x40 || &src[0..4] != RPF9_MAGIC {
         return Ok((None, 0));
     }
-    let mut toc = parse_unencrypted_toc(src)?;
+    let mut toc = if src[0x2e] == 0 {
+        parse_unencrypted_toc(src)?
+    } else if let Some(tf) = tfit {
+        let mut t = parse_and_decrypt_toc(src, tf)?;
+        mark_toc_unencrypted(&mut t);
+        t
+    } else {
+        return Ok((None, 0));
+    };
     let files_tbl = toc.tables.get(&TBL_FILES).copied();
     let rsc_tbl = toc.tables.get(&TBL_RSC).copied();
     let ch_tbl = toc.tables.get(&TBL_CHUNKS).copied();
@@ -2131,8 +2169,13 @@ fn cook_input_icons_in_rpf_buffer(src: &[u8], zlib_level: i32) -> Result<(Option
                 && orig_len >= 0x40
                 && &src[orig_off..orig_off + 4] == RPF9_MAGIC
             {
-                let (sub_opt, sub_cnt) =
-                    cook_input_icons_in_rpf_buffer(&src[orig_off..orig_off + orig_len], zlib_level)?;
+                let (sub_opt, sub_cnt) = cook_pc_assets_in_rpf_buffer(
+                    &src[orig_off..orig_off + orig_len],
+                    tfit,
+                    zlib_level,
+                    cook_icons,
+                    cook_ui_prefabs,
+                )?;
                 if let Some(sub_buf) = sub_opt {
                     any_mod = true;
                     cooked_cnt += sub_cnt;
@@ -2144,7 +2187,7 @@ fn cook_input_icons_in_rpf_buffer(src: &[u8], zlib_level: i32) -> Result<(Option
                 && let (Some(ct), Some(ci)) = (ch_tbl, file_ci)
             {
                 if let Some((rep_payload, rep_chunks, rep_uncomp_len, grew)) =
-                    try_cook_chunked_file_input_icons(
+                    try_cook_chunked_file_pc_assets(
                         &toc,
                         ct,
                         ci,
@@ -2152,6 +2195,8 @@ fn cook_input_icons_in_rpf_buffer(src: &[u8], zlib_level: i32) -> Result<(Option
                         orig_off,
                         orig_len,
                         zlib_level,
+                        cook_icons,
+                        cook_ui_prefabs,
                     )?
                 {
                     any_mod = true;
@@ -2378,7 +2423,7 @@ pub fn cook_input_icons_in_rpf(src_path: &Path, dst_path: &Path, zlib_level: i32
     }
     let src = std::fs::read(src_path)
         .with_context(|| format!("reading {}", src_path.display()))?;
-    let (cooked_opt, cnt) = cook_input_icons_in_rpf_buffer(&src, zlib_level)?;
+    let (cooked_opt, cnt) = cook_pc_assets_in_rpf_buffer(&src, None, zlib_level, true, false)?;
     let Some(cooked) = cooked_opt else {
         bail!(
             "no uncooked input_icons.gfx found in {} (already cooked or wrong archive)",
@@ -2397,6 +2442,194 @@ pub fn cook_input_icons_in_rpf(src_path: &Path, dst_path: &Path, zlib_level: i32
     // Independent readback verification on the written file!
     let _ = verify_input_icons_in_rpf(dst_path)?;
     Ok(cnt)
+}
+
+/// Fast standalone cooker: transforms the 4 Settings UI `RBF0` prefabs (`settings_list_item_stepper`,
+/// `_stepper_raw_text`, `_stepper_language`, `settings_list_item_value_link`) inside an already-cooked
+/// PC `data.rpf` using offset-preserving container update (zero `.g6rg` sidecar offset drift).
+pub fn cook_pc_ui_prefabs_in_rpf(
+    src_path: &Path,
+    dst_path: &Path,
+    exe_path: &Path,
+    zlib_level: i32,
+) -> Result<usize> {
+    if src_path == dst_path {
+        bail!("refusing to overwrite src_path in-place ({})", src_path.display());
+    }
+    let tfit = Tfit2Context::load_from_exe(exe_path)?;
+    let src = std::fs::read(src_path)
+        .with_context(|| format!("reading {}", src_path.display()))?;
+    let (cooked_opt, cnt) =
+        cook_pc_assets_in_rpf_buffer(&src, Some(&tfit), zlib_level, false, true)?;
+    let Some(cooked) = cooked_opt else {
+        bail!(
+            "no uncooked PC Settings UI prefabs found in {} (already cooked or wrong archive)",
+            src_path.display()
+        );
+    };
+    if let Some(parent) = dst_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dst_path.with_extension("rpf.pc_ui_tmp");
+    std::fs::write(&tmp, &cooked).with_context(|| format!("writing {}", tmp.display()))?;
+    if dst_path.exists() {
+        std::fs::remove_file(dst_path)?;
+    }
+    std::fs::rename(&tmp, dst_path)?;
+    let verified = verify_pc_ui_prefabs_in_rpf(dst_path, Some(exe_path))?;
+    if verified < 4 {
+        bail!("expected 4 verified PC Settings UI prefabs, found {verified}");
+    }
+    Ok(cnt)
+}
+
+fn find_and_verify_pc_ui_prefabs_in_buffer(
+    buf: &[u8],
+    tfit: Option<&Tfit2Context>,
+    counts: &mut [usize; 4],
+) -> Result<()> {
+    if buf.len() < 0x40 || &buf[0..4] != RPF9_MAGIC {
+        return Ok(());
+    }
+    let toc = if buf[0x2e] == 0 {
+        parse_unencrypted_toc(buf)?
+    } else if let Some(tf) = tfit {
+        parse_and_decrypt_toc(buf, tf)?
+    } else {
+        return Ok(());
+    };
+    let Some(ft) = toc.tables.get(&TBL_FILES).copied() else {
+        return Ok(());
+    };
+    let ch_tbl = toc.tables.get(&TBL_CHUNKS).copied();
+    let enc_tbl = toc.tables.get(&TBL_ENC).copied();
+    let mut file_is_enc = vec![false; ft.count as usize];
+    if let Some(et) = enc_tbl {
+        for e in 0..toc.num_entries {
+            if toc.cell(e, et.col_idx).is_some()
+                && let Some(fi) = toc.cell(e, ft.col_idx)
+                && fi < file_is_enc.len()
+            {
+                file_is_enc[fi] = true;
+            }
+        }
+    }
+    let mut file_to_chunk = vec![None; ft.count as usize];
+    if let Some(ct) = ch_tbl {
+        for e in 0..toc.num_entries {
+            if let (Some(fi), Some(ci)) = (toc.cell(e, ft.col_idx), toc.cell(e, ct.col_idx))
+                && fi < file_to_chunk.len()
+                && ci < ct.count as usize
+            {
+                file_to_chunk[fi] = Some(ci);
+            }
+        }
+    }
+    for fi in 0..ft.count as usize {
+        if file_is_enc[fi] {
+            continue;
+        }
+        let fo = toc.sec5 + ft.offset as usize + fi * ft.stride as usize;
+        let q0 = u64::from_le_bytes(toc.bytes[fo..fo + 8].try_into()?);
+        let q1 = u64::from_le_bytes(toc.bytes[fo + 8..fo + 16].try_into()?);
+        let flags = q0 >> 40;
+        let orig_off = ((q0 & 0x00FF_FFFF_FFFF) * 16) as usize;
+        let orig_len = ((q1 * 16) as usize).min(buf.len().saturating_sub(orig_off));
+        if flags == 0 && orig_len >= 0x40 && &buf[orig_off..orig_off + 4] == RPF9_MAGIC {
+            find_and_verify_pc_ui_prefabs_in_buffer(
+                &buf[orig_off..orig_off + orig_len],
+                tfit,
+                counts,
+            )?;
+        } else if orig_len > 0
+            && orig_len < 512 * 1024
+            && let (Some(ct), Some(ci)) = (ch_tbl, file_to_chunk[fi])
+        {
+            let co = toc.sec5 + ct.offset as usize + ci * ct.stride as usize;
+            let c_rel = u32::from_le_bytes(toc.bytes[co..co + 4].try_into()?) as usize;
+            let n_ch = u16::from_le_bytes(toc.bytes[co + 4..co + 6].try_into()?) as usize;
+            let c_unk = u16::from_le_bytes(toc.bytes[co + 6..co + 8].try_into()?);
+            let cver = (c_unk >> 8) as u8;
+            if n_ch == 0 || cver != 3 {
+                continue;
+            }
+            let mut raw = Vec::new();
+            let mut cur = orig_off;
+            let mut ok = true;
+            for k in 0..n_ch {
+                let val = u64::from_le_bytes(
+                    toc.bytes[co + c_rel + k * 8..co + c_rel + (k + 1) * 8].try_into()?,
+                );
+                let Some(dc) = decode_chunk_entry(val, cver) else {
+                    ok = false;
+                    break;
+                };
+                if cur + dc.comp_aligned as usize > buf.len() {
+                    ok = false;
+                    break;
+                }
+                let slice = &buf[cur..cur + dc.comp_exact as usize];
+                match dc.codec {
+                    0 => raw.extend_from_slice(slice),
+                    3 => {
+                        if zlib_decompress_append(slice, dc.uncomp_bytes as usize, &mut raw)
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+                cur += dc.comp_aligned as usize;
+            }
+            if ok
+                && let Some(kind) = crate::cook_pc_ui_prefabs::detect_target_prefab_kind(&raw)
+            {
+                use crate::cook_pc_ui_prefabs::TargetPrefabKind;
+                match kind {
+                    TargetPrefabKind::Stepper => {
+                        crate::cook_pc_ui_prefabs::verify_cooked_stepper_bytes(&raw)?;
+                        counts[0] += 1;
+                    }
+                    TargetPrefabKind::StepperRaw => {
+                        crate::cook_pc_ui_prefabs::verify_cooked_stepper_bytes(&raw)?;
+                        counts[1] += 1;
+                    }
+                    TargetPrefabKind::StepperLang => {
+                        crate::cook_pc_ui_prefabs::verify_cooked_stepper_bytes(&raw)?;
+                        counts[2] += 1;
+                    }
+                    TargetPrefabKind::ValueLink => {
+                        crate::cook_pc_ui_prefabs::verify_cooked_value_link_bytes(&raw)?;
+                        counts[3] += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn verify_pc_ui_prefabs_in_rpf(rpf_path: &Path, exe_path: Option<&Path>) -> Result<usize> {
+    let tfit = match exe_path {
+        Some(p) if p.exists() => Some(Tfit2Context::load_from_exe(p)?),
+        _ => None,
+    };
+    let data = std::fs::read(rpf_path)
+        .with_context(|| format!("reading {}", rpf_path.display()))?;
+    let mut counts = [0usize; 4];
+    find_and_verify_pc_ui_prefabs_in_buffer(&data, tfit.as_ref(), &mut counts)?;
+    if counts.iter().any(|&c| c == 0) {
+        bail!(
+            "missing cooked PC Settings UI prefab(s) in {}: counts(stepper,raw,lang,value_link)={counts:?}",
+            rpf_path.display()
+        );
+    }
+    Ok(counts.iter().sum())
 }
 
 fn find_and_verify_input_icons_in_buffer(buf: &[u8]) -> Result<Option<(usize, usize, usize)>> {

@@ -91,17 +91,50 @@ struct ProcessMemoryCountersEx {
 }
 
 const JOB_MEMORY_LIMIT_BYTES: usize = 32usize * 1024 * 1024 * 1024;
-const MIN_AVAIL_PAGEFILE_BYTES: u64 = 2u64 * 1024 * 1024 * 1024;
+const TIGHT_PAGEFILE_WARN_BYTES: u64 = 1536u64 * 1024 * 1024;
+const MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES: u64 = 512u64 * 1024 * 1024;
+const MIN_AVAIL_PAGEFILE_CRITICAL_BYTES: u64 = 256u64 * 1024 * 1024;
 const COMFORTABLE_PAGEFILE_BYTES: u64 = 4u64 * 1024 * 1024 * 1024;
 const LOW_PHYS_EMERGENCY_BYTES: u64 = 256u64 * 1024 * 1024;
 const LOW_PHYS_DEEP_EMERGENCY_BYTES: u64 = 128u64 * 1024 * 1024;
+
+/// Evaluates host commit/pagefile exhaustion while giving Windows Memory Manager time to
+/// auto-expand a system-managed `pagefile.sys` on 16 GiB PCs (where `ullAvailPageFile` only
+/// reflects the *current* commit limit and routinely dips to ~1.0–1.5 GiB right before Windows
+/// grows the pagefile, even with >5 GiB free physical RAM):
+/// - Critical tier (`< 256 MiB` available commit): trips after `1.5 s` (`3` ticks @ 500 ms).
+/// - Sustained emergency tier (`< 512 MiB` available commit): trips after `4.0 s` (`8` ticks @ 500 ms),
+///   proving Windows could not expand the pagefile (e.g. small fixed pagefile or full system drive).
+/// - `>= 512 MiB` available commit: never trips (pressure monitor & PSO prewarm throttle handle
+///   headroom between `512 MiB` and `2.0 GiB` gracefully without killing the game).
+pub(crate) fn eval_pagefile_emergency(
+    avail_pagefile: u64,
+    total_pagefile: u64,
+    prev_low_streak: u32,
+    prev_crit_streak: u32,
+) -> (u32, u32, bool) {
+    if total_pagefile == 0 {
+        return (0, 0, false);
+    }
+    let next_low = if avail_pagefile < MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES {
+        prev_low_streak.saturating_add(1)
+    } else {
+        0
+    };
+    let next_crit = if avail_pagefile < MIN_AVAIL_PAGEFILE_CRITICAL_BYTES {
+        prev_crit_streak.saturating_add(1)
+    } else {
+        0
+    };
+    (next_low, next_crit, next_crit >= 3 || next_low >= 8)
+}
 
 /// Evaluates physical RAM emergency floor while taking available pagefile headroom into account:
 /// - When pagefile headroom is tight (`< 4 GiB`), keep strict `< 256 MiB` for `2.0 s` (`4` ticks @ 500 ms).
 /// - When pagefile headroom is abundant (`>= 4 GiB`, e.g. 32 GB host with 48 GiB free pagefile),
 ///   allow Windows Memory Manager to page out idle apps during transient dips and only trip on
 ///   sustained deep physical exhaustion (`< 128 MiB` for `4.0 s` = `8` ticks @ 500 ms).
-/// Note: `AvailPageFile < 2 GiB` still trips immediately on every check regardless of this helper.
+/// Commit/pagefile exhaustion is evaluated separately by `eval_pagefile_emergency`.
 pub(crate) fn eval_phys_ram_emergency(
     avail_phys: u64,
     avail_pagefile: u64,
@@ -201,6 +234,9 @@ static BIG0_BYTES_SINCE_PRESENT: AtomicU64 = AtomicU64::new(0);
 static PSO_FG_CALLS_SINCE_PRESENT: AtomicU64 = AtomicU64::new(0);
 static PSO_FG_US_SINCE_PRESENT: AtomicU64 = AtomicU64::new(0);
 static LAST_PSO_FG_COMPLETE_MS: AtomicU64 = AtomicU64::new(0);
+static BG_PSO_PROGRESS_SINCE_PRESENT: AtomicU64 = AtomicU64::new(0);
+static LAST_BG_PSO_COMPLETE_MS: AtomicU64 = AtomicU64::new(0);
+static P0_PSO_WAITERS: AtomicU64 = AtomicU64::new(0);
 static CPU_DECOMP_ACTIVE: AtomicU32 = AtomicU32::new(0);
 static CPU_DECOMP_CALLS_SINCE_PRESENT: AtomicU64 = AtomicU64::new(0);
 static DSTORAGE_IO_SINCE_PRESENT: AtomicU64 = AtomicU64::new(0);
@@ -430,7 +466,7 @@ pub fn format_effective_config() -> String {
         "HARDWARE"
     };
     format!(
-        "adapter={adapter_label} debug={} gbv={} dred={} diag_hang={} sync_ring={} tdr_wait_ms={} gpu_wd_ms={} present_wd_ms={} loading_wd_ms={} timer_res_ms={} serialize_compute={} diag_shaders={} diag_db={} diag_topo={} diag_com={} mem_stats={} stutter_log={}({:.1}ms) pso_names={} pso_bg_prewarm={}({}t) pso_target_cap={} pso_cold_cap={} blackbox={} minidump={}",
+        "adapter={adapter_label} debug={} gbv={} dred={} diag_hang={} sync_ring={} tdr_wait_ms={} gpu_wd_ms={} present_wd_ms={} loading_wd_ms={} timer_res_ms={} serialize_compute={} diag_shaders={} diag_db={} diag_topo={} diag_com={} mem_stats={} stutter_log={}({:.1}ms) pso_names={} pso_eager={} pso_target_cap={} pso_cold_cap={} blackbox={} minidump={}",
         debug_layer_enabled(),
         gbv_enabled(),
         dred_enabled(),
@@ -450,8 +486,7 @@ pub fn format_effective_config() -> String {
         crate::stutter::enabled(),
         crate::stutter::threshold_ms(),
         crate::pipeline::log_pso_compile_enabled(),
-        pso_bg_prewarm_enabled(),
-        pso_bg_prewarm_threads(),
+        crate::pipeline::pso_eager_enabled(),
         pso_target_capture_enabled(),
         pso_capture_cold_enabled(),
         crate::blackbox::enabled(),
@@ -661,29 +696,6 @@ pub fn pso_target_capture_max_bytes() -> usize {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map_or(32 * 1024 * 1024, |n| n.clamp(64 * 1024, 256 * 1024 * 1024))
-    })
-}
-
-/// `GTA6_PSO_BG_PREWARM` (Tier-3 active-set background `ID3D12PipelineLibrary1` prewarm pool).
-/// Default: OFF (`false`) since Phase 2 on-demand native PSO materialization only creates the
-/// active bound working set (<= 4,096 LRU). Re-enable explicitly with `GTA6_PSO_BG_PREWARM=1`.
-pub fn pso_bg_prewarm_enabled() -> bool {
-    static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| match std::env::var("GTA6_PSO_BG_PREWARM") {
-        Ok(s) => matches!(s.trim(), "1" | "true" | "TRUE" | "on" | "ON"),
-        Err(_) => false,
-    })
-}
-
-/// Bounded worker count for Tier-3 active-set background PSO prewarming (`GTA6_PSO_BG_THREADS`,
-/// clamped `1..=4`, default `2`).
-pub fn pso_bg_prewarm_threads() -> usize {
-    static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("GTA6_PSO_BG_THREADS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map_or(2, |n| n.clamp(1, 4))
     })
 }
 
@@ -991,6 +1003,8 @@ pub fn on_present_complete(frame: u64) {
     PSO_FG_CALLS_SINCE_PRESENT.store(0, Ordering::Relaxed);
     PSO_FG_US_SINCE_PRESENT.store(0, Ordering::Relaxed);
     LAST_PSO_FG_COMPLETE_MS.store(0, Ordering::Release);
+    BG_PSO_PROGRESS_SINCE_PRESENT.store(0, Ordering::Relaxed);
+    LAST_BG_PSO_COMPLETE_MS.store(0, Ordering::Release);
     CPU_DECOMP_CALLS_SINCE_PRESENT.store(0, Ordering::Relaxed);
     DSTORAGE_IO_SINCE_PRESENT.store(0, Ordering::Relaxed);
     crate::present::set_loading_title(None);
@@ -1023,6 +1037,25 @@ pub fn note_pso_fg_compile(elapsed_us: u64) {
     LAST_PSO_FG_COMPLETE_MS.store(elapsed_ms().max(1), Ordering::Release);
 }
 
+/// Orthogonal `D3` watchdog progress hook for `GTA6_PSO_EAGER=1` background/urgent workers.
+/// Keeps `PSO_FG_CALLS_SINCE_PRESENT` / `rt_pso_compile` untouched (`== 0` on render thread)
+/// while letting `eval_loading_watchdog` extend the 15 s loading cap to `loading_pso_max_ms()`.
+#[inline]
+pub fn note_pso_wait_start() {
+    P0_PSO_WAITERS.fetch_add(1, Ordering::AcqRel);
+}
+
+#[inline]
+pub fn note_pso_wait_end() {
+    P0_PSO_WAITERS.fetch_sub(1, Ordering::AcqRel);
+}
+
+#[inline]
+pub fn note_bg_pso_compile_progress() {
+    BG_PSO_PROGRESS_SINCE_PRESENT.fetch_add(1, Ordering::Relaxed);
+    LAST_BG_PSO_COMPLETE_MS.store(elapsed_ms().max(1), Ordering::Release);
+}
+
 /// Lock-free snapshot of `(calls_since_present, us_since_present)` for foreground PSO
 /// compilation and disk-library loading (safe to call from BlackBox exit dumper).
 #[inline]
@@ -1049,6 +1082,7 @@ pub fn is_submission_frozen() -> bool {
 
 pub fn freeze_submissions_for_clean_exit() {
     SUBMISSION_FROZEN.store(true, Ordering::SeqCst);
+    crate::pipeline::create_bg_shutdown_notify();
 }
 
 #[cfg(test)]
@@ -1447,6 +1481,7 @@ pub fn format_dred_for_blackbox() -> String {
 
 pub fn trip_device_removed(reason_hr: i32, source: &str) {
     if !SUBMISSION_FROZEN.swap(true, Ordering::SeqCst) {
+        crate::pipeline::create_bg_shutdown_notify();
         crate::present::poll_debug_messages(true);
         crate::present::log_debug_error_summary("DEVICE_REMOVED");
         let actual_hr = REGISTERED_DEVICE
@@ -1779,7 +1814,7 @@ pub fn handle_platform_blackbox_capture(kind: u32, exit_code: u32, exc_ptrs: *mu
             // Mark exiting + freeze submissions so the external timer uses the 8s exit backstop
             // instead of tripping a false 3s `gpu_wd_thread_blocked` (0xDEAD6902) circuit breaker.
             WATCHDOG_EXITING.store(true, Ordering::SeqCst);
-            SUBMISSION_FROZEN.store(true, Ordering::SeqCst);
+            freeze_submissions_for_clean_exit();
             crate::blackbox::capture_exit_scene("unhandled_seh_exception", exit_code, false, exc_ptrs)
         }
         2 => crate::blackbox::capture_nonfatal_snapshot(
@@ -1789,13 +1824,13 @@ pub fn handle_platform_blackbox_capture(kind: u32, exit_code: u32, exc_ptrs: *mu
             true,
         ),
         3 => {
-            SUBMISSION_FROZEN.store(true, Ordering::SeqCst);
+            freeze_submissions_for_clean_exit();
             release_oom_ballast();
             let _ = crate::pipeline::flush_disk_cache_bounded_ram_safe(Duration::from_millis(250));
             crate::blackbox::capture_exit_scene("platform_ram_breaker", exit_code, false, exc_ptrs)
         }
         4 => {
-            SUBMISSION_FROZEN.store(true, Ordering::SeqCst);
+            freeze_submissions_for_clean_exit();
             release_oom_ballast();
             crate::blackbox::capture_exit_scene("rust_alloc_oom_gta6_platform", exit_code, false, exc_ptrs)
         }
@@ -2117,6 +2152,9 @@ fn spawn_watchdog_thread() {
             let start = *START_TIME.get_or_init(Instant::now);
             let tick = AtomicU32::new(0);
             let low_phys_streak = AtomicU32::new(0);
+            let low_pf_streak = AtomicU32::new(0);
+            let crit_pf_streak = AtomicU32::new(0);
+            let mut last_pf_warn_ms: u64 = 0;
             let mut last_slow_log_frame: u64 = 0;
             let mut last_slow_log_ms: u64 = 0;
             loop {
@@ -2126,7 +2164,7 @@ fn spawn_watchdog_thread() {
                 // 1. Hard duration cap
                 if let Some(lim) = max_secs {
                     if now_ms >= lim * 1000 {
-                        SUBMISSION_FROZEN.store(true, Ordering::SeqCst);
+                        freeze_submissions_for_clean_exit();
                         crate::stutter::flush_on_exit("WATCHDOG_MAX_SECONDS");
                         crate::user_mark::flush_on_exit("WATCHDOG_MAX_SECONDS");
                         crate::mem_stats::on_clean_exit_mem_stats("WATCHDOG_MAX_SECONDS");
@@ -2170,9 +2208,15 @@ fn spawn_watchdog_thread() {
                     let load_lim = if loading_wd_ms > 0 { loading_wd_ms } else { present_wd_ms };
                     let pso_max_lim = loading_pso_max_ms();
                     let pso_busy_now = crate::pipeline::pso_compiling_count()
-                        .saturating_add(crate::pipeline::fg_loading_plib_count());
+                        .saturating_add(crate::pipeline::fg_loading_plib_count())
+                        .saturating_add(crate::pipeline::bg_pso_active_count())
+                        .saturating_add(P0_PSO_WAITERS.load(Ordering::Acquire));
                     let pso_fg_n_now = PSO_FG_CALLS_SINCE_PRESENT.load(Ordering::Relaxed);
-                    let last_pso_ms_now = LAST_PSO_FG_COMPLETE_MS.load(Ordering::Acquire);
+                    let pso_bg_n_now = BG_PSO_PROGRESS_SINCE_PRESENT.load(Ordering::Relaxed);
+                    let pso_progress_n_now = pso_fg_n_now.saturating_add(pso_bg_n_now);
+                    let last_pso_ms_now = LAST_PSO_FG_COMPLETE_MS
+                        .load(Ordering::Acquire)
+                        .max(LAST_BG_PSO_COMPLETE_MS.load(Ordering::Acquire));
                     let gpu_fences_all_ok = queue_registry()
                         .slots
                         .try_lock()
@@ -2197,7 +2241,7 @@ fn spawn_watchdog_thread() {
                             load_lim,
                             pso_max_lim,
                             pso_busy_now,
-                            pso_fg_n_now,
+                            pso_progress_n_now,
                             last_pso_ms_now,
                             gpu_fences_all_ok,
                             window_pause_reason,
@@ -2213,7 +2257,6 @@ fn spawn_watchdog_thread() {
                         && hard_lim > 0
                         && load_lim > hard_lim
                     {
-                        let since_pres = now_ms.saturating_sub(last_ms);
                         if let LoadingWatchdogDecision::WindowPaused {
                             reason: pause_reason,
                             elapsed_ms: pause_elapsed,
@@ -2238,7 +2281,7 @@ fn spawn_watchdog_thread() {
                                 LoadingWatchdogDecision::CompilingShaders { .. }
                             ) || (effective_since >= hard_lim
                                 && pso_busy_now > 0
-                                && pso_fg_n_now > 0);
+                                && pso_progress_n_now > 0);
                             if effective_since >= hard_lim
                                 && (effective_since < load_lim || is_pso_compiling_notice)
                             {
@@ -2254,28 +2297,30 @@ fn spawn_watchdog_thread() {
                                     let ecl_n = EXEC_CL_SINCE_PRESENT.load(Ordering::Relaxed);
                                     let newt_n = NEW_TEX_SINCE_PRESENT.load(Ordering::Relaxed);
                                     let pso_fg_ms = PSO_FG_US_SINCE_PRESENT.load(Ordering::Relaxed) as f64 / 1000.0;
-                                    let (hot_done, hot_queued) = crate::pipeline::hot_prewarm_progress();
+                                    let (hot_done, hot_queued) = crate::pipeline::create_bg_progress();
                                     let fadv_age = if fence_adv_ms > 0 {
                                         now_ms.saturating_sub(fence_adv_ms)
                                     } else {
                                         0
                                     };
                                     if is_pso_compiling_notice {
-                                        let shown_n = pso_fg_n_now.saturating_add(hot_done);
+                                        let shown_n = pso_progress_n_now.saturating_add(hot_done);
                                         crate::present::set_loading_title(Some(&format!(
                                             "doomsday — 正在编译着色器 ({shown_n} 条)"
                                         )));
                                         let since_last_pso = if last_pso_ms_now > 0 {
                                             now_ms.saturating_sub(last_pso_ms_now)
                                         } else {
-                                            since_pres
+                                            effective_since
                                         };
                                         log_fatal_nonblocking(&format!(
-                                            "INFO [WATCHDOG-PSO-COMPILE]: 正在编译着色器 ({shown_n} 条, frame #{last_f}, elapsed={since_pres}ms / pso_cap={pso_max_lim}ms, since_last_pso={since_last_pso}ms / {load_lim}ms, gpu_fences_ok={gpu_fences_all_ok}, pso_busy={pso_busy}, pso_fg={pso_fg_n_now}/{pso_fg_ms:.0}ms, hot_prewarm={hot_done}/{hot_queued})"
+                                            "INFO [WATCHDOG-PSO-COMPILE]: 正在编译着色器 ({shown_n} 条, frame #{last_f}, elapsed={effective_since}ms / pso_cap={pso_max_lim}ms, since_last_pso={since_last_pso}ms / {load_lim}ms, gpu_fences_ok={gpu_fences_all_ok}, pso_busy={pso_busy}, bg_pso_busy={}, pso_fg={pso_fg_n_now}/{pso_fg_ms:.0}ms, pso_bg={pso_bg_n_now}, hot_prewarm={hot_done}/{hot_queued})",
+                                            crate::pipeline::bg_pso_active_count(),
                                         ));
                                     } else {
                                         log_fatal_nonblocking(&format!(
-                                            "INFO [WATCHDOG-SLOW-LOAD]: frame #{last_f} slow loading {effective_since}ms / {load_lim}ms (in_present=false, gpu_fences_ok, fence_adv_age={fadv_age}ms, pso_busy={pso_busy}, decomp_busy={decomp_busy}, since_pres=(ecl={ecl_n} new_tex={newt_n} decomp={decomp_n} dstorage={ds_n} pso_fg={pso_fg_n_now}/{pso_fg_ms:.0}ms))"
+                                            "INFO [WATCHDOG-SLOW-LOAD]: frame #{last_f} slow loading {effective_since}ms / {load_lim}ms (in_present=false, gpu_fences_ok, fence_adv_age={fadv_age}ms, pso_busy={pso_busy}, bg_pso_busy={}, decomp_busy={decomp_busy}, since_pres=(ecl={ecl_n} new_tex={newt_n} decomp={decomp_n} dstorage={ds_n} pso_fg={pso_fg_n_now}/{pso_fg_ms:.0}ms pso_bg={pso_bg_n_now}))",
+                                            crate::pipeline::bg_pso_active_count(),
                                         ));
                                     }
                                 }
@@ -2345,7 +2390,7 @@ fn spawn_watchdog_thread() {
                     };
 
                     if let Some((reason, stalled, lim_ms, exit_code, counts_cap)) = trip {
-                        SUBMISSION_FROZEN.store(true, Ordering::SeqCst);
+                        freeze_submissions_for_clean_exit();
                         // Read ONLY cached atomics (ZERO COM calls!) so driver locks cannot stall termination.
                         let mut summary = String::new();
                         let mut q_snaps: Vec<(usize, String, u64, u64, u64, usize)> = Vec::new();
@@ -2448,7 +2493,27 @@ fn spawn_watchdog_thread() {
                     if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
                         let explicit_trip = explicit_min_free_ram_bytes()
                             .is_some_and(|floor| ms.ullAvailPhys < floor);
-                        let low_pf = ms.ullAvailPageFile < MIN_AVAIL_PAGEFILE_BYTES;
+                        let (next_pf_low, next_pf_crit, pf_trip) = eval_pagefile_emergency(
+                            ms.ullAvailPageFile,
+                            ms.ullTotalPageFile,
+                            low_pf_streak.load(Ordering::Relaxed),
+                            crit_pf_streak.load(Ordering::Relaxed),
+                        );
+                        low_pf_streak.store(next_pf_low, Ordering::Relaxed);
+                        crit_pf_streak.store(next_pf_crit, Ordering::Relaxed);
+                        if ms.ullTotalPageFile > 0
+                            && ms.ullAvailPageFile < TIGHT_PAGEFILE_WARN_BYTES
+                            && (last_pf_warn_ms == 0
+                                || now_ms.saturating_sub(last_pf_warn_ms) >= 10_000)
+                        {
+                            last_pf_warn_ms = now_ms.max(1);
+                            log_line(&format!(
+                                "WARN: host commit headroom tight: AvailPageFile={:.2}/{:.2} GiB AvailPhys={:.2} GiB pf_streak=({next_pf_low}/{next_pf_crit}) — waiting for Windows pagefile expansion / native trim (hard floor: <512 MiB x 4.0s or <256 MiB x 1.5s)",
+                                ms.ullAvailPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
+                                ms.ullTotalPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
+                                ms.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0),
+                            ));
+                        }
                         let prev_streak = low_phys_streak.load(Ordering::Relaxed);
                         let (next_streak, phys_trip) = eval_phys_ram_emergency(
                             ms.ullAvailPhys,
@@ -2456,15 +2521,16 @@ fn spawn_watchdog_thread() {
                             prev_streak,
                         );
                         low_phys_streak.store(next_streak, Ordering::Relaxed);
-                        if explicit_trip || low_pf || phys_trip {
-                            SUBMISSION_FROZEN.store(true, Ordering::SeqCst);
+                        if explicit_trip || pf_trip || phys_trip {
+                            freeze_submissions_for_clean_exit();
                             release_oom_ballast();
                             let _ = crate::pipeline::flush_disk_cache_bounded_ram_safe(Duration::from_millis(250));
                             let (ws, pws, cm, pcm) = process_memory_mib();
                             log_fatal_nonblocking(&format!(
-                                "FATAL RAM BREAKER [NO_CAP_COUNT]: AvailPhys={:.2} GiB AvailPageFile={:.2} GiB streak={next_streak} (ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M) — terminating",
+                                "FATAL RAM BREAKER [NO_CAP_COUNT]: AvailPhys={:.2} GiB AvailPageFile={:.2}/{:.2} GiB phys_streak={next_streak} pf_streak=({next_pf_low}/{next_pf_crit}) (ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M) — terminating",
                                 ms.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0),
-                                ms.ullAvailPageFile as f64 / (1024.0 * 1024.0 * 1024.0)
+                                ms.ullAvailPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
+                                ms.ullTotalPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
                             ));
                             crate::diag_hair_tick::flush_on_watchdog_abort("host_ram_breaker exit=0xdead0001");
                             crate::blackbox::capture_exit_scene(
@@ -2550,7 +2616,7 @@ fn spawn_watchdog_thread() {
                                 flush_candidates.push((idx as u32, q.queue.clone()));
                             }
                             if stalled >= watchdog_ms {
-                                SUBMISSION_FROZEN.store(true, Ordering::SeqCst);
+                                freeze_submissions_for_clean_exit();
                                 WATCHDOG_EXITING.store(true, Ordering::SeqCst);
                                 let mut summary = String::new();
                                 let mut q_snaps: Vec<(usize, String, u64, u64, u64, usize)> = Vec::new();
@@ -2715,6 +2781,8 @@ fn spawn_prewarm_watchdog() {
         .spawn(move || {
             let start = *START_TIME.get_or_init(Instant::now);
             let mut low_phys_streak = 0u32;
+            let mut low_pf_streak = 0u32;
+            let mut crit_pf_streak = 0u32;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if WATCHDOG_EXITING.load(Ordering::Acquire) {
@@ -2734,7 +2802,14 @@ fn spawn_prewarm_watchdog() {
                 let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
                 ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
                 if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
-                    let pf_trip = ms.ullAvailPageFile < MIN_AVAIL_PAGEFILE_BYTES;
+                    let (next_pf_low, next_pf_crit, pf_trip) = eval_pagefile_emergency(
+                        ms.ullAvailPageFile,
+                        ms.ullTotalPageFile,
+                        low_pf_streak,
+                        crit_pf_streak,
+                    );
+                    low_pf_streak = next_pf_low;
+                    crit_pf_streak = next_pf_crit;
                     let explicit_trip = explicit_floor.is_some_and(|f| ms.ullAvailPhys < f);
                     let (next_streak, phys_trip) = eval_phys_ram_emergency(
                         ms.ullAvailPhys,
@@ -2747,9 +2822,10 @@ fn spawn_prewarm_watchdog() {
                         release_oom_ballast();
                         let (ws, pws, cm, pcm) = process_memory_mib();
                         log_fatal_nonblocking(&format!(
-                            "FATAL PREWARM RAM BREAKER [NO_CAP_COUNT]: AvailPhys={:.2} GiB AvailPageFile={:.2} GiB streak={low_phys_streak} (ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M) — terminating prewarm",
+                            "FATAL PREWARM RAM BREAKER [NO_CAP_COUNT]: AvailPhys={:.2} GiB AvailPageFile={:.2}/{:.2} GiB phys_streak={low_phys_streak} pf_streak=({low_pf_streak}/{crit_pf_streak}) (ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M) — terminating prewarm",
                             ms.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0),
                             ms.ullAvailPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
+                            ms.ullTotalPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
                         ));
                         crate::blackbox::capture_exit_scene(
                             "prewarm_ram_breaker",
@@ -2974,7 +3050,8 @@ pub fn early_init() {
 #[cfg(test)]
 mod tests {
     use super::{
-        LoadingWatchdogDecision, eval_loading_watchdog, eval_phys_ram_emergency,
+        LoadingWatchdogDecision, eval_loading_watchdog, eval_pagefile_emergency,
+        eval_phys_ram_emergency,
         note_pso_fg_compile, pso_fg_since_present_snapshot, queue_has_pending_work,
     };
 
@@ -3134,6 +3211,62 @@ mod tests {
     }
 
     #[test]
+    fn pagefile_emergency_allows_windows_autogrow_and_trips_on_real_exhaustion() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let total_pf_16g = 24 * gib;
+
+        // Exact player crash reproduction (16 GB RAM, 5.23 GiB free phys, 1.39 GiB free commit
+        // right before Windows auto-expands pagefile.sys): MUST NOT trip even across 100 ticks.
+        let (mut low, mut crit) = (0u32, 0u32);
+        for _ in 0..100 {
+            let (nl, nc, trip) = eval_pagefile_emergency(1423 * mib, total_pf_16g, low, crit);
+            assert!(!trip);
+            assert_eq!((nl, nc), (0, 0));
+            low = nl;
+            crit = nc;
+        }
+        // Transient dip to 384 MiB during Windows pagefile expansion (5 ticks = 2.5s), then recovery.
+        for expected in 1..=5 {
+            let (nl, nc, trip) = eval_pagefile_emergency(384 * mib, total_pf_16g, low, crit);
+            assert_eq!((nl, nc, trip), (expected, 0, false));
+            low = nl;
+            crit = nc;
+        }
+        assert_eq!(
+            eval_pagefile_emergency(2 * gib, 32 * gib, low, crit),
+            (0, 0, false)
+        );
+        // Sustained fixed-pagefile exhaustion (< 512 MiB for 4.0s = 8 ticks @ 500ms) MUST trip.
+        low = 0;
+        crit = 0;
+        for tick in 1..=8 {
+            let (nl, nc, trip) = eval_pagefile_emergency(400 * mib, total_pf_16g, low, crit);
+            assert_eq!((nl, nc, trip), (tick, 0, tick == 8));
+            low = nl;
+            crit = nc;
+        }
+        // Critical commit exhaustion (< 256 MiB for 1.5s = 3 ticks @ 500ms) MUST trip fast,
+        // while surviving a 2-tick (1.0s) transient allocation spike.
+        low = 0;
+        crit = 0;
+        assert_eq!(
+            eval_pagefile_emergency(200 * mib, total_pf_16g, low, crit),
+            (1, 1, false)
+        );
+        assert_eq!(
+            eval_pagefile_emergency(200 * mib, total_pf_16g, 1, 1),
+            (2, 2, false)
+        );
+        assert_eq!(
+            eval_pagefile_emergency(200 * mib, total_pf_16g, 2, 2),
+            (3, 3, true)
+        );
+        // Zero total_pagefile (failed/unpopulated struct) must not spuriously trip.
+        assert_eq!(eval_pagefile_emergency(0, 0, 7, 2), (0, 0, false));
+    }
+
+    #[test]
     fn prewarm_seh_filter_ignores_benign_and_captures_blackbox_with_shader_op() {
         use super::{
             SUBMISSION_FROZEN, WATCHDOG_EXITING, build_dir, is_benign_seh_code,
@@ -3254,5 +3387,61 @@ mod tests {
         );
         assert!(txt.contains("COMPLETE"), "missing COMPLETE stage-2 marker in:\n{txt}");
         assert!(dmp_len > 0, "minidump must be non-empty, got {dmp_len} bytes");
+    }
+
+    /// `D3` orthogonal watchdog heartbeat test:
+    /// Off-RT `note_bg_pso_compile_progress()` advances `BG_PSO_PROGRESS_SINCE_PRESENT` &
+    /// `LAST_BG_PSO_COMPLETE_MS` so cold-cache loading extends up to `180 s` without false 15 s
+    /// `0xDEAD6903` kills, while strictly leaving RT `PSO_FG_CALLS_SINCE_PRESENT` untouched (`0`).
+    #[test]
+    fn d3_bg_pso_compile_progress_extends_loading_watchdog_without_touching_rt_fg_calls() {
+        use super::{
+            BG_PSO_PROGRESS_SINCE_PRESENT, LAST_BG_PSO_COMPLETE_MS, P0_PSO_WAITERS,
+            PSO_FG_CALLS_SINCE_PRESENT, note_bg_pso_compile_progress, note_pso_wait_end,
+            note_pso_wait_start,
+        };
+        use std::sync::atomic::Ordering;
+
+        let fg_before = PSO_FG_CALLS_SINCE_PRESENT.load(Ordering::Acquire);
+        let bg_before = BG_PSO_PROGRESS_SINCE_PRESENT.load(Ordering::Acquire);
+        note_pso_wait_start();
+        assert!(P0_PSO_WAITERS.load(Ordering::Acquire) >= 1);
+        note_bg_pso_compile_progress();
+        note_pso_wait_end();
+
+        let fg_after = PSO_FG_CALLS_SINCE_PRESENT.load(Ordering::Acquire);
+        let bg_after = BG_PSO_PROGRESS_SINCE_PRESENT.load(Ordering::Acquire);
+        let last_bg_ms = LAST_BG_PSO_COMPLETE_MS.load(Ordering::Acquire);
+
+        assert_eq!(
+            fg_after, fg_before,
+            "D3: off-RT progress MUST NOT pollute RT PSO_FG_CALLS_SINCE_PRESENT"
+        );
+        assert!(bg_after > bg_before, "D3: BG_PSO_PROGRESS_SINCE_PRESENT must advance");
+        assert!(last_bg_ms > 0, "D3: LAST_BG_PSO_COMPLETE_MS must be stamped");
+
+        // Feed combined counters into `eval_loading_watchdog` simulating cold-cache at 45s (>15s).
+        let sim_last_pso_ms = last_bg_ms.max(60_000);
+        let now_ms = sim_last_pso_ms.saturating_add(250);
+        let start_ms = now_ms.saturating_sub(45_000);
+        assert_eq!(
+            eval_loading_watchdog(
+                now_ms,
+                start_ms,
+                15_000,
+                180_000,
+                1,
+                bg_after,
+                sim_last_pso_ms,
+                true,
+                None,
+                0,
+            ),
+            LoadingWatchdogDecision::CompilingShaders {
+                elapsed_ms: 45_000,
+                since_last_pso_ms: 250,
+                pso_calls: bg_after,
+            }
+        );
     }
 }

@@ -221,6 +221,9 @@ impl NativeDescriptorHeap {
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
+        if crate::diag_shader_capture::enabled() {
+            crate::diag_shader_capture::note_desc_mirror(stg.ptr, slot);
+        }
         crate::diag_desc_audit::bump_pool0_slot(slot);
     }
 
@@ -243,6 +246,8 @@ impl NativeDescriptorHeap {
 
 static HEAP_LIFETIME: OnceLock<Mutex<Vec<(usize, usize)>>> = OnceLock::new();
 static VIEW_HEAP: AtomicPtr<NativeDescriptorHeap> = AtomicPtr::new(std::ptr::null_mut());
+static SAMPLER_SV_CPU_START: AtomicUsize = AtomicUsize::new(0);
+static SAMPLER_SV_INC: AtomicU32 = AtomicU32::new(0);
 // Packed `(wrap_epoch << 32) | cursor`: both ring wrap-around and heap re-init atomically
 // advance `wrap_epoch` and reset `cursor`, invalidating every thread-local chunk immediately.
 static TRANSIENT_R0_STATE: AtomicU64 = AtomicU64::new(1u64 << 32);
@@ -1107,6 +1112,13 @@ fn device_create_srv(
         g.device
             .CreateShaderResourceView(res, desc.map(|d| d as *const _), cpu);
     }
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::note_srv_cpu(
+            cpu.ptr,
+            res.map_or(0, |r| r.as_raw() as usize),
+            desc,
+        );
+    }
 }
 
 #[inline]
@@ -1119,11 +1131,21 @@ fn device_create_uav(
 ) {
     if res.is_none() {
         write_null_descriptor_handles(g, cpu, None, encode_uav_null_info(desc));
+        if crate::diag_shader_capture::enabled() {
+            crate::diag_shader_capture::note_uav_cpu(cpu.ptr, 0, desc);
+        }
         return;
     }
     unsafe {
         g.device
             .CreateUnorderedAccessView(res, ctr, desc.map(|d| d as *const _), cpu);
+    }
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::note_uav_cpu(
+            cpu.ptr,
+            res.map_or(0, |r| r.as_raw() as usize),
+            desc,
+        );
     }
 }
 
@@ -1196,6 +1218,9 @@ pub fn populate_typed_null_range_raw(
 pub fn scrub_retired_resource(res_raw: usize) {
     if !is_trackable_res_raw(res_raw) {
         return;
+    }
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::on_resource_retired(res_raw);
     }
     let Some(slots) = res_slot_stripe(res_raw).lock().remove(&res_raw) else {
         return;
@@ -1497,6 +1522,9 @@ fn create_heap_internal(
         reset_transient_r0_ring();
         VIEW_HEAP.store(raw, Ordering::Release);
         crate::diag_desc_audit::on_pool0_init(cpu_staging_start as u64, staging_count, native_inc);
+    } else if d.kind == 1 && d3d_flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE && native_cpu_start != 0 {
+        SAMPLER_SV_CPU_START.store(native_cpu_start, Ordering::Release);
+        SAMPLER_SV_INC.store(native_inc, Ordering::Release);
     }
 
     safety::log_line(&format!(
@@ -1753,6 +1781,13 @@ pub fn create_srv(
             );
         } else {
             device_create_srv(g, borrowed_res, desc_copy.as_ref(), heap.gpu_visible_cpu_handle(slot));
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_srv_gpu_direct(
+                    slot,
+                    borrowed_res.map_or(0, |r| r.as_raw() as usize),
+                    desc_copy.as_ref(),
+                );
+            }
         }
     } else {
         device_create_srv(
@@ -1885,6 +1920,13 @@ pub fn create_uav(
                 desc_copy.as_ref(),
                 heap.gpu_visible_cpu_handle(slot),
             );
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_uav_gpu_direct(
+                    slot,
+                    native_res.map_or(0, |r| r.as_raw() as usize),
+                    desc_copy.as_ref(),
+                );
+            }
         }
     } else {
         device_create_uav(
@@ -1993,6 +2035,9 @@ pub fn create_buf_srv_res(
     if let Some((heap, slot)) = vh_slot {
         if let Some(stg) = heap.cpu_staging_handle(slot) {
             unsafe { g.device.CreateShaderResourceView(Some(&res), Some(&sd), stg) };
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_srv_cpu(stg.ptr, res.as_raw() as usize, Some(&sd));
+            }
             heap.publish_pool0_slot(g, slot, stg);
             track_slot_resource(
                 heap,
@@ -2008,6 +2053,9 @@ pub fn create_buf_srv_res(
                     heap.gpu_visible_cpu_handle(slot),
                 );
             }
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_srv_gpu_direct(slot, res.as_raw() as usize, Some(&sd));
+            }
         }
     } else {
         unsafe {
@@ -2016,6 +2064,9 @@ pub fn create_buf_srv_res(
                 Some(&sd),
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest as usize },
             );
+        }
+        if crate::diag_shader_capture::enabled() {
+            crate::diag_shader_capture::note_srv_cpu(dest as usize, res.as_raw() as usize, Some(&sd));
         }
         crate::desc_pool::clear_ctx_slot_fast(dest);
         crate::diag_desc_audit::bump_handle_write(dest);
@@ -2140,6 +2191,9 @@ pub fn write_direct_image_srv(
         if let Some((heap, slot)) = view_heap_slot(dest) {
             if let Some(stg) = heap.cpu_staging_handle(slot) {
                 unsafe { g.device.CreateShaderResourceView(Some(&vram_tex), Some(&d), stg) };
+                if crate::diag_shader_capture::enabled() {
+                    crate::diag_shader_capture::note_srv_cpu(stg.ptr, vram_tex.as_raw() as usize, Some(&d));
+                }
                 heap.publish_pool0_slot(g, slot, stg);
                 track_slot_resource(
                     heap,
@@ -2155,6 +2209,9 @@ pub fn write_direct_image_srv(
                         heap.gpu_visible_cpu_handle(slot),
                     );
                 }
+                if crate::diag_shader_capture::enabled() {
+                    crate::diag_shader_capture::note_srv_gpu_direct(slot, vram_tex.as_raw() as usize, Some(&d));
+                }
             }
         } else {
             unsafe {
@@ -2163,6 +2220,9 @@ pub fn write_direct_image_srv(
                     Some(&d),
                     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest as usize },
                 );
+            }
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_srv_cpu(dest as usize, vram_tex.as_raw() as usize, Some(&d));
             }
             crate::desc_pool::clear_ctx_slot_fast(dest);
             crate::diag_desc_audit::bump_handle_write(dest);
@@ -2224,6 +2284,9 @@ pub fn write_direct_image_uav(
                 g.device
                     .CreateUnorderedAccessView(Some(vram_tex), None, Some(uav_desc), stg);
             }
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_uav_cpu(stg.ptr, vram_tex.as_raw() as usize, Some(uav_desc));
+            }
             heap.publish_pool0_slot(g, slot, stg);
             track_slot_resource(
                 heap,
@@ -2240,6 +2303,9 @@ pub fn write_direct_image_uav(
                     heap.gpu_visible_cpu_handle(slot),
                 );
             }
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_uav_gpu_direct(slot, vram_tex.as_raw() as usize, Some(uav_desc));
+            }
         }
     } else {
         unsafe {
@@ -2249,6 +2315,9 @@ pub fn write_direct_image_uav(
                 Some(uav_desc),
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest as usize },
             );
+        }
+        if crate::diag_shader_capture::enabled() {
+            crate::diag_shader_capture::note_uav_cpu(dest as usize, vram_tex.as_raw() as usize, Some(uav_desc));
         }
         crate::desc_pool::clear_ctx_slot_fast(dest);
         crate::diag_desc_audit::bump_handle_write(dest);
@@ -2291,6 +2360,13 @@ pub fn create_rtv(
             cpu,
         );
     }
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::note_rtv_created(
+            cpu.ptr,
+            res_raw as usize,
+            unsafe { (!desc.is_null()).then(|| *desc) },
+        );
+    }
     if let Some(t0) = audit_t0 {
         crate::diag_desc_audit::on_persistent_create(
             crate::diag_desc_audit::PERS_CREATE_RTV,
@@ -2325,6 +2401,13 @@ pub fn create_dsv(
             cpu,
         );
     }
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::note_dsv_created(
+            cpu.ptr,
+            res_raw as usize,
+            unsafe { (!desc.is_null()).then(|| *desc) },
+        );
+    }
     if let Some(t0) = audit_t0 {
         crate::diag_desc_audit::on_persistent_create(
             crate::diag_desc_audit::PERS_CREATE_DSV,
@@ -2352,6 +2435,14 @@ pub fn create_sampler(desc: *const D3D12_SAMPLER_DESC, dest: u64) {
     unsafe {
         g.device
             .CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    }
+    if crate::diag_shader_capture::enabled() {
+        let sbase = SAMPLER_SV_CPU_START.load(Ordering::Relaxed);
+        let sinc = SAMPLER_SV_INC.load(Ordering::Relaxed) as usize;
+        if sbase != 0 && sinc != 0 && dst.ptr >= sbase {
+            let sslot = ((dst.ptr - sbase) / sinc) as u32;
+            crate::diag_shader_capture::note_sampler(sslot, d);
+        }
     }
     if let Some(t0) = audit_t0 {
         crate::diag_desc_audit::on_persistent_create(
@@ -2557,6 +2648,7 @@ pub unsafe extern "system" fn gta6_native_write_global_block(ctx: *const u8, obj
         };
         if contiguous {
             let hair_diag_on = crate::diag_hair_tick::enabled();
+            let cap_on = crate::diag_shader_capture::enabled();
             for (chunk_idx, batch) in slots.chunks(src.len()).enumerate() {
                 for (i, &s) in batch.iter().enumerate() {
                     let view = ctx.add(s.source.into()).cast::<*const u8>().read();
@@ -2566,6 +2658,9 @@ pub unsafe extern "system" fn gta6_native_write_global_block(ctx: *const u8, obj
                     }
                     if audit_t0.is_some() { audit_handles.push(ch); }
                     let src_ptr = crate::desc_pool::resolve_any_cpu_handle(ch);
+                    if cap_on {
+                        crate::diag_shader_capture::note_desc_mirror(src_ptr, base_slot + u32::from(s.dest));
+                    }
                     src[i].write(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src_ptr });
                 }
                 let n = batch.len() as u32;
@@ -2583,6 +2678,7 @@ pub unsafe extern "system" fn gta6_native_write_global_block(ctx: *const u8, obj
             }
         } else {
             let hair_diag_on = crate::diag_hair_tick::enabled();
+            let cap_on = crate::diag_shader_capture::enabled();
             let mut dst = src;
             for batch in slots.chunks(src.len()) {
                 for (i, &s) in batch.iter().enumerate() {
@@ -2593,6 +2689,9 @@ pub unsafe extern "system" fn gta6_native_write_global_block(ctx: *const u8, obj
                     }
                     if audit_t0.is_some() { audit_handles.push(ch); }
                     let src_ptr = crate::desc_pool::resolve_any_cpu_handle(ch);
+                    if cap_on {
+                        crate::diag_shader_capture::note_desc_mirror(src_ptr, base_slot + u32::from(s.dest));
+                    }
                     src[i].write(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src_ptr });
                     dst[i].write(heap.gpu_visible_cpu_handle(base_slot + u32::from(s.dest)));
                 }
@@ -2644,6 +2743,9 @@ pub unsafe extern "system" fn gta6_native_write_global_srv(obj: *const u8, id: u
             let src = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: crate::desc_pool::resolve_any_cpu_handle(ch) };
             let dst = heap.gpu_visible_cpu_handle(dst_slot);
             device.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_desc_mirror(src.ptr, dst_slot);
+            }
             diag_note_global_slot(dst_slot, !view.is_null());
             crate::profile::note_d3d_copy_descs(1);
             if let Some(t0) = audit_t0 {
@@ -2693,6 +2795,13 @@ pub unsafe extern "system" fn gta6_native_write_global_buffer(obj: *const u8, id
                 Some(&sd),
                 heap.gpu_visible_cpu_handle(dst_slot),
             );
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_srv_gpu_direct(
+                    dst_slot,
+                    b0.gpu_res.as_raw() as usize,
+                    Some(&sd),
+                );
+            }
             diag_note_global_slot(dst_slot, true);
             if crate::profile::LITE_WINDOW.load(Ordering::Relaxed) {
                 crate::profile::note_new_desc_created(crate::profile::DESC_NEW_BIG0_SRV);
@@ -2828,6 +2937,9 @@ pub unsafe fn snapshot_batched(
                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     );
                 }
+                if crate::diag_shader_capture::enabled() {
+                    crate::diag_shader_capture::note_desc_mirror(src_ptr, base);
+                }
                 let copy_ticks = ct0
                     .map(|c0| crate::diag_desc_audit::rdtsc().wrapping_sub(c0))
                     .unwrap_or(0);
@@ -2871,16 +2983,20 @@ pub unsafe fn snapshot_batched(
         let slots = unsafe { pc_slots(material) };
         let device = &device::gpu().expect("PC descriptor snapshot without device").device;
         let ctx_snap = crate::desc_pool::MasterCtxSnap::load();
+        let cap_on = crate::diag_shader_capture::enabled();
         let inc = heap.native_inc as usize;
         let mut src_starts = [std::mem::MaybeUninit::<D3D12_CPU_DESCRIPTOR_HANDLE>::uninit(); 256];
         let mut src_sizes = [std::mem::MaybeUninit::<u32>::uninit(); 256];
         let mut n_runs = 0usize;
         let mut run_next_ptr = 0usize;
         let mut run_len = 0u32;
-        for &s in slots {
+        for (i, &s) in slots.iter().enumerate() {
             let view = unsafe { ctx.add(s.source.into()).cast::<*const u8>().read() };
             let ch = unsafe { s.cpu_with_null_base(view, null_tbl_base) };
             let src_ptr = ctx_snap.resolve_slot_ptr_fast(ch, prof_win);
+            if cap_on {
+                crate::diag_shader_capture::note_desc_mirror(src_ptr, base + (i as u32));
+            }
             push_coalesced_src_handle(
                 src_ptr,
                 inc,
@@ -2973,6 +3089,7 @@ pub unsafe fn snapshot_batched(
     let mut audit_copy_ticks = 0u64;
     let mut spike_copy_ticks = 0u64;
     let mut audit_dst_ranges = 0u32;
+    let cap_on = crate::diag_shader_capture::enabled();
     if contiguous {
         for (chunk_idx, batch_sl) in slots.chunks(src.len()).enumerate() {
             for (i, &s) in batch_sl.iter().enumerate() {
@@ -2980,6 +3097,12 @@ pub unsafe fn snapshot_batched(
                     let view = ctx.add(s.source.into()).cast::<*const u8>().read();
                     let ch = s.cpu_with_null_base(view, null_tbl_base);
                     let src_ptr = crate::desc_pool::resolve_any_cpu_handle(ch);
+                    if cap_on {
+                        crate::diag_shader_capture::note_desc_mirror(
+                            src_ptr,
+                            base + (chunk_idx * src.len() + i) as u32,
+                        );
+                    }
                     src[i].write(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src_ptr });
                     let tlas_va = if s.tlas != 0 {
                         let va = if view.is_null() { 0 } else { view.add(32).cast::<u64>().read() };
@@ -3050,6 +3173,12 @@ pub unsafe fn snapshot_batched(
                     let view = ctx.add(s.source.into()).cast::<*const u8>().read();
                     let ch = s.cpu_with_null_base(view, null_tbl_base);
                     let src_ptr = crate::desc_pool::resolve_any_cpu_handle(ch);
+                    if cap_on {
+                        crate::diag_shader_capture::note_desc_mirror(
+                            src_ptr,
+                            base + u32::from(s.dest),
+                        );
+                    }
                     src[i].write(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src_ptr });
                     let cur_dest = u32::from(s.dest);
                     if n_dst_ranges > 0 && cur_dest == prev_dest.wrapping_add(1) {
@@ -3751,6 +3880,9 @@ pub(crate) fn alloc_whole_res_sys_raw_srv_rel(
         g.device
             .CreateShaderResourceView(res, Some(&srv_desc), dst_cpu);
     }
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::note_srv_gpu_direct(slot, res_raw, Some(&srv_desc));
+    }
     if let Some(t0) = audit_t0 {
         crate::diag_desc_audit::on_persistent_create(
             crate::diag_desc_audit::PERS_SYS_RAW_SRV,
@@ -3791,19 +3923,20 @@ struct SrClearUavCache {
     _cpu_heap: ID3D12DescriptorHeap,
     cpu_base: usize,
     inc: usize,
-    res_raw: [usize; 3],
+    res_raw: [usize; 4],
 }
 static SR_CLEAR_UAV_CACHE: OnceLock<Mutex<Option<SrClearUavCache>>> = OnceLock::new();
 
 /// Returns `(gpu_handle_in_bound_view_heap, cpu_only_handle)` for `ClearUnorderedAccessViewFloat`
-/// on the 3 half-res SR radiance UAV targets (`mode = 0..3`), using 3 reserved tail slots in
-/// `VIEW_HEAP` (`SYS_RAW_SRV_SLOTS - 4 .. SYS_RAW_SRV_SLOTS - 1`) and a 3-slot CPU-only heap.
+/// on the 4 SR radiance UAV targets (`mode = 0..3`: `0x0876e210[0..3]` Opaque/Water/Alpha,
+/// `mode = 3`: `0x0876e310[0]` SpatialFilter Opaque output), using the 4 reserved tail slots in
+/// `VIEW_HEAP` (`SYS_RAW_SRV_SLOTS - 4 .. SYS_RAW_SRV_SLOTS`) and a 4-slot CPU-only heap.
 pub(crate) fn ensure_sr_clear_uav_handles(
     g: &device::NativeGpu,
     mode: usize,
     res: &ID3D12Resource,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)> {
-    if mode >= 3 { return None; }
+    if mode >= 4 { return None; }
     let h = unsafe { VIEW_HEAP.load(Ordering::Acquire).as_ref() }?;
     let slot = h.desc.count.checked_add(TYPED_NULL_SLOTS + SYS_RAW_SRV_SLOTS - 4 + (mode as u32))?;
     if slot >= h.native_count { return None; }
@@ -3811,14 +3944,14 @@ pub(crate) fn ensure_sr_clear_uav_handles(
     if guard.is_none() {
         let hd = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 3,
+            NumDescriptors: 4,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
             NodeMask: 0,
         };
         let heap: ID3D12DescriptorHeap = unsafe { g.device.CreateDescriptorHeap(&hd).ok()? };
         let cpu_base = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
         let inc = unsafe { g.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
-        *guard = Some(SrClearUavCache { _cpu_heap: heap, cpu_base, inc, res_raw: [0; 3] });
+        *guard = Some(SrClearUavCache { _cpu_heap: heap, cpu_base, inc, res_raw: [0; 4] });
     }
     let c = guard.as_mut().unwrap();
     let cpu_h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.cpu_base + mode * c.inc };

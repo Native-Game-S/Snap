@@ -35,10 +35,19 @@ pub const CSETTINGS_SIZE: usize = 0x6F8;
 
 const RVA_APPLY_GRAPHICS_SETTINGS: usize = 0x0224_34a0;
 const RVA_NEEDS_RESET: usize = 0x0224_48c0;
-const RVA_APPLY_PENDING_SETTINGS: usize = 0x0224_29d0;
 const RVA_REBUILD_ALL_SAMPLERS: usize = 0x0247_5f80;
 const RVA_DOF_MANAGER_PTR: usize = 0x09e2_4e70;
 const RVA_DOF_IMPL_PTR: usize = 0x07b9_43c8;
+/// `g_DeviceResetMgr` singleton (`0x075de450`, vtable `0x061ecc90`):
+/// - `vtable[+0x98]` (`0x02473670`): `RequestDeviceReset()` -> sets `[0x075de420] = 1`
+/// - `vtable[+0xa0]` (`0x02473680`): `IsDeviceResetPending()` -> reads `[0x075de420]`
+/// - `vtable[+0x80]` (`0x02473560`): `ExecuteDeviceReset()` -> GPU idle (`0x00126880`),
+///   then invokes all 48 reset callbacks registered in `0x021b7a40` (`cb#0` = `0x02247760`
+///   -> `CSettingsManager::ApplyPendingSettings 0x022429d0`, ..., `cb#11` = `0x03292f80`
+///   -> `0x00cc38a0` CSM/alpha-tinted/ptfx RT rebuild).
+const RVA_DEVICE_RESET_MGR: usize = 0x075d_e450;
+const RVA_DEVICE_RESET_IN_PROGRESS: usize = 0x075d_e421;
+const RVA_REQUEST_DEVICE_RESET: usize = 0x0247_3670;
 
 unsafe extern "system" {
     fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
@@ -746,9 +755,8 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
             cfg.graphics.taa_sharpen_intensity = clamp_f32(v, 0.0, 4.0);
         }
         if let Some(v) = g.get("global_illumination_quality").or_else(|| g.get("gi_quality")) {
-            // Phase 2 RX 9070 A/B safety gate: GI=3 (Ultra) corrupts glass/car reflections
-            // to neon green and adds +6.26 ms GPU + 100 unshipped PSOs. Clamp safely to 0..=2.
-            cfg.graphics.global_illumination_quality = clamp_i32(v, 0, 2);
+            // 0=Low, 1=Med (Series X default), 2=High (half-res RT), 3=Ultra (full-res RT specular reflections).
+            cfg.graphics.global_illumination_quality = clamp_i32(v, 0, 3);
         }
         if let Some(v) = g.get("ambient_lighting_quality") {
             cfg.graphics.ambient_lighting_quality = clamp_i32(v, 0, 3);
@@ -1398,8 +1406,7 @@ pub fn apply_env_gfx_overrides(cfg: &mut PcSettingsV2, raw: &str) -> usize {
                 g.taa_sharpen_intensity = v.parse::<f32>().ok().filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 4.0))
             }
             "global_illumination_quality" | "gi" => {
-                // Phase 2 safety gate: GI=3 locked out (neon green reflection artifact on RX 9070).
-                g.global_illumination_quality = v.parse::<i32>().ok().map(|x| x.clamp(0, 2))
+                g.global_illumination_quality = v.parse::<i32>().ok().map(|x| x.clamp(0, 3))
             }
             "ambient_lighting_quality" => {
                 g.ambient_lighting_quality = v.parse::<i32>().ok().map(|x| x.clamp(0, 3))
@@ -1923,6 +1930,15 @@ pub unsafe fn apply_active_graphics_to_csettings(mgr: *mut c_void, settings: *mu
     if IN_LIVE_RUNTIME_APPLY.load(Ordering::Acquire) {
         return 0;
     }
+    if !mgr.is_null()
+        && settings == unsafe { (mgr as *mut u8).add(0x1638) }
+        && PENDING_LIVE_DEVICE_RESET.swap(false, Ordering::AcqRel)
+    {
+        safety::log_line(
+            "[PcSettings][Live] ExecuteDeviceReset cb#0 -> ApplyPendingSettings(0x022429d0) synced cleanly",
+        );
+        return 0;
+    }
     let live_only = crate::present::current_frame() > 0;
 
     let cfg = active_settings();
@@ -2216,42 +2232,40 @@ pub fn diag_tick_live_switch(exe_base: usize, wf_cur: u64, anchor_sec: f64) {
         // Apply our single override into pending_cs
         apply_single_cfg_to_raw(pending_cs, &temp_cfg);
 
-        // Query RAGE's native NeedsReset (0x022448c0)
+        // Query RAGE's native NeedsReset (0x022448c0) plus the 3 CSM alpha/ptfx RT fields
+        // (`0x59c`/`0x5a0`/`0x5a9`) that `0x00cc38a0` (`cb#11`) uses to allocate/destroy `[0x084dcc18]`.
         let mut needs_reset: u8 = 0;
         let fn_needs_reset: unsafe extern "C" fn(*mut u8, *const u8, *const u8) =
             std::mem::transmute(exe_base + RVA_NEEDS_RESET);
         fn_needs_reset(&mut needs_reset, active_gfx, pending_cs.add(0x450));
+        let csm_rt_changed = csm_alpha_ptfx_rt_fields_changed(mgr_ptr.add(0x848), pending_cs);
 
-        if needs_reset == 0 || !plan.trigger_reset {
+        if (needs_reset == 0 && !csm_rt_changed) || !plan.trigger_reset {
             // Immediate apply: write into active CGraphicsSettings + call ApplyGraphicsSettings(0x022434a0)
             apply_single_cfg_to_raw(mgr_ptr.add(0x848), &temp_cfg);
             let fn_apply: unsafe extern "C" fn(*mut u8, u8) =
                 std::mem::transmute(exe_base + RVA_APPLY_GRAPHICS_SETTINGS);
             fn_apply(active_gfx, 1);
             safety::log_line(&format!(
-                "[DIAG_LIVE_SWITCH] step={}/{} {}={val_str} needs_reset={needs_reset} path=ApplyGraphicsSettings(0x022434a0) DONE",
+                "[DIAG_LIVE_SWITCH] step={}/{} {}={val_str} needs_reset={needs_reset} csm_rt={} path=ApplyGraphicsSettings(0x022434a0) DONE",
                 step + 1,
                 plan.cycles,
-                plan.field
+                plan.field,
+                u8::from(csm_rt_changed)
             ));
         } else {
-            // Frame Reset via RAGE native ApplyPendingSettings (0x022429d0)
+            // Synchronized Frame Reset via RAGE's native `g_DeviceResetMgr->RequestDeviceReset`
+            // (`0x02473670`), identical to `CSettingsManager::RequestApplySettings (0x02244bf0)`.
             *mgr_ptr.add(0x248b) = 1;
             *mgr_ptr.add(0x2489) = 1;
+            PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
+            request_native_device_reset(exe_base);
             safety::log_line(&format!(
-                "[DIAG_LIVE_SWITCH] step={}/{} {}={val_str} needs_reset=1 calling native ApplyPendingSettings(0x022429d0)...",
+                "[DIAG_LIVE_SWITCH] step={}/{} {}={val_str} needs_reset={needs_reset} csm_rt={} queued native RequestDeviceReset(0x02473670)",
                 step + 1,
                 plan.cycles,
-                plan.field
-            ));
-            let fn_pending: unsafe extern "C" fn(*mut u8) =
-                std::mem::transmute(exe_base + RVA_APPLY_PENDING_SETTINGS);
-            fn_pending(mgr_ptr);
-            safety::log_line(&format!(
-                "[DIAG_LIVE_SWITCH] step={}/{} {}={val_str} needs_reset=1 ApplyPendingSettings(0x022429d0) DONE",
-                step + 1,
-                plan.cycles,
-                plan.field
+                plan.field,
+                u8::from(csm_rt_changed)
             ));
         }
     }
@@ -2344,7 +2358,7 @@ unsafe fn apply_single_cfg_to_raw(settings: *mut u8, cfg: &PcSettingsV2) {
 // Phase 3: Cross-DLL C-ABI, Live Apply Queue, 15s Rollback & DXGI VRAM Budget
 // =============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 2;
+pub const PC_SETTINGS_CABI_VER: u32 = 3;
 
 pub const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 pub const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
@@ -2385,7 +2399,7 @@ pub struct PcSettingsFlatC {
     pub _pad_aa: [u8; 3],
     pub taa_sharpen_intensity: f32,
     // Lighting & GI (4)
-    pub global_illumination_quality: i32, // strictly 0..=2
+    pub global_illumination_quality: i32, // 0..=3 (3 = full-res RT specular reflections; crossing 3 requires restart)
     pub ambient_lighting_quality: i32,
     pub lighting_quality: i32,
     pub timecycle_quality: i32,
@@ -2494,6 +2508,19 @@ pub struct PcSettingsRuntimeStatusC {
     pub live_width: u32,
     pub live_height: u32,
     pub rollback_reverted_seq: u32,
+    pub fsr_ver_major: u8,
+    pub fg_ver_major: u8,
+    pub _pad_ffx_ver: [u8; 2],
+    pub fsr_ver_str: [u8; 16],
+    pub fg_ver_str: [u8; 16],
+}
+
+fn encode_cstr_fixed_16(s: &str) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(15);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    buf
 }
 
 /// Exact Series X (`0xbeefbabe`) baseline defaults, preferring runtime-captured
@@ -2609,7 +2636,7 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         f.taa_sharpen_intensity = f32_at(0x2c8).clamp(0.0, 4.0);
         f.ambient_lighting_quality = i32_at(0x494).clamp(0, 3);
         f.csm_quality = i32_at(0x4a0).clamp(0, 3);
-        f.global_illumination_quality = i32_at(0x4a8).clamp(0, 2);
+        f.global_illumination_quality = i32_at(0x4a8).clamp(0, 3);
         f.hair_quality = i32_at(0x4b0).clamp(0, 3);
         f.lighting_quality = i32_at(0x4b4).clamp(0, 3);
         f.loc_shad_quality = i32_at(0x4b8).clamp(0, 3);
@@ -2809,7 +2836,7 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
     if let Some(v) = g.taa_quality { f.taa_quality = v.clamp(1, 2); }
     if let Some(v) = g.sharpen_enabled { f.sharpen_enabled = u8::from(v); }
     if let Some(v) = g.taa_sharpen_intensity { f.taa_sharpen_intensity = v.clamp(0.0, 4.0); }
-    if let Some(v) = g.global_illumination_quality { f.global_illumination_quality = v.clamp(0, 2); }
+    if let Some(v) = g.global_illumination_quality { f.global_illumination_quality = v.clamp(0, 3); }
     if let Some(v) = g.ambient_lighting_quality { f.ambient_lighting_quality = v.clamp(0, 3); }
     if let Some(v) = g.lighting_quality { f.lighting_quality = v.clamp(0, 3); }
     if let Some(v) = g.timecycle_quality { f.timecycle_quality = v.clamp(0, 3); }
@@ -2886,7 +2913,7 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
     f
 }
 
-/// Sanitizes all safety gates on `PcSettingsFlatC` (rejects >100% SSAA, clamps GI to 0..=2,
+/// Sanitizes all safety gates on `PcSettingsFlatC` (rejects >100% SSAA, clamps GI to 0..=3,
 /// locks `water_surface_wave_sim_quality` to 2).
 pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.abi_version = PC_SETTINGS_CABI_VER;
@@ -2908,7 +2935,7 @@ pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.taa_quality = f.taa_quality.clamp(1, 2);
     f.sharpen_enabled = u8::from(f.sharpen_enabled != 0);
     f.taa_sharpen_intensity = if f.taa_sharpen_intensity.is_finite() { f.taa_sharpen_intensity.clamp(0.0, 4.0) } else { 1.0 };
-    f.global_illumination_quality = f.global_illumination_quality.clamp(0, 2); // GI=3 hard-blocked!
+    f.global_illumination_quality = f.global_illumination_quality.clamp(0, 3);
     f.ambient_lighting_quality = f.ambient_lighting_quality.clamp(0, 3);
     f.lighting_quality = f.lighting_quality.clamp(0, 3);
     f.timecycle_quality = f.timecycle_quality.clamp(0, 3);
@@ -3138,6 +3165,7 @@ pub fn flat_to_settings_v2(flat: &PcSettingsFlatC, defaults: &PcSettingsFlatC) -
 pub fn compute_restart_required(cur: &PcSettingsFlatC, boot: &PcSettingsFlatC) -> bool {
     // 5 boot static-pool fields
     cur.bvh_quality != boot.bvh_quality
+        || (cur.global_illumination_quality == 3) != (boot.global_illumination_quality == 3)
         || cur.ped_prop_max_texture_quality != boot.ped_prop_max_texture_quality
         || cur.vehicle_max_texture_quality != boot.vehicle_max_texture_quality
         || cur.vehicle_hd_count != boot.vehicle_hd_count
@@ -3186,6 +3214,9 @@ pub fn estimate_vram_delta_mb(draft: &PcSettingsFlatC, baseline: &PcSettingsFlat
     delta += (draft.mirror_quality - baseline.mirror_quality) as f32 * 82.0;
     delta += (draft.volumetrics_raymarch_quality - baseline.volumetrics_raymarch_quality) as f32 * 120.0;
     delta += (draft.global_illumination_quality - baseline.global_illumination_quality) as f32 * 180.0;
+    // GI=3 upgrades SR radiance/spatial-filter/history targets from half-res to full-res (~+240 MB @ 1440p).
+    let gi3_vram = |f: &PcSettingsFlatC| if f.global_illumination_quality >= 3 { 240.0 * px(f) } else { 0.0 };
+    delta += gi3_vram(draft) - gi3_vram(baseline);
     delta += (draft.hair_gpu_memory_budget - baseline.hair_gpu_memory_budget) as f32 * 25.0;
     delta += (draft.vehicle_hd_count - baseline.vehicle_hd_count) as f32 * 20.0;
     delta += (draft.vehicle_max_texture_quality - baseline.vehicle_max_texture_quality) as f32 * 45.0;
@@ -3279,6 +3310,45 @@ struct PendingLiveApply {
 static ROLLBACK_STATE: Mutex<DisplayRollbackMachine> = Mutex::new(DisplayRollbackMachine::inactive());
 static PENDING_LIVE_APPLY: Mutex<Option<PendingLiveApply>> = Mutex::new(None);
 static IN_LIVE_RUNTIME_APPLY: AtomicBool = AtomicBool::new(false);
+static PENDING_LIVE_DEVICE_RESET: AtomicBool = AtomicBool::new(false);
+
+/// Checks the 3 CSM alpha/particle fields (`0x59c`/`0x5a0`/`0x5a9`) read by `0x00cc38a0`
+/// (`cb#11` `0x03292f80`) to create or destroy `[exe + 0x084dcc18]` that RAGE's `NeedsReset
+/// (0x022448c0)` omits. Changing any of these without a synchronized Device Reset leaves
+/// `[0x084dcc18] == NULL` while `[0x084dda00] & 0x20` flips to 1, causing `0xC0000005` (`READ 0x8`)
+/// at `+0x7b5799`.
+unsafe fn csm_alpha_ptfx_rt_fields_changed(active_cs: *const u8, pending_cs: *const u8) -> bool {
+    if active_cs.is_null() || pending_cs.is_null() {
+        return false;
+    }
+    unsafe {
+        *(active_cs.add(0x59c) as *const i32) != *(pending_cs.add(0x59c) as *const i32)
+            || *active_cs.add(0x5a0) != *pending_cs.add(0x5a0)
+            || *active_cs.add(0x5a9) != *pending_cs.add(0x5a9)
+    }
+}
+
+/// Triggers RAGE's native synchronized Device Reset (`g_DeviceResetMgr->vtable[+0x98]`,
+/// `0x02473670` -> sets `[exe + 0x075de420] = 1`), matching `CSettingsManager::RequestApplySettings
+/// (0x02244bf0)` verbatim. On the next safe frame boundary (`0x03d97300 -> 0x023ca960` stops
+/// worker threads, then `0x023cf210`/`0x023cf4c0 -> ExecuteDeviceReset 0x02473560` waits GPU idle
+/// via `0x00126880` and invokes `cb#0` `ApplyPendingSettings 0x022429d0` followed by `cb#1..cb#47`
+/// including `cb#11` `0x03292f80 -> 0x00cc38a0`).
+unsafe fn request_native_device_reset(exe_base: usize) {
+    let mgr_obj = (exe_base + RVA_DEVICE_RESET_MGR) as *mut *const usize;
+    let vt = unsafe { *mgr_obj };
+    if !vt.is_null() {
+        let fn_addr = unsafe { *vt.add(0x98 / std::mem::size_of::<usize>()) };
+        if fn_addr != 0 {
+            let fn_req: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(fn_addr) };
+            unsafe { fn_req(mgr_obj as *mut c_void) };
+            return;
+        }
+    }
+    let fn_req: unsafe extern "C" fn(*mut c_void) =
+        unsafe { std::mem::transmute(exe_base + RVA_REQUEST_DEVICE_RESET) };
+    unsafe { fn_req(mgr_obj as *mut c_void) };
+}
 
 fn boot_flat_snapshot() -> PcSettingsFlatC {
     let defs = series_x_defaults_flat();
@@ -3304,7 +3374,12 @@ unsafe fn write_flat_non_restart_to_csettings(settings: *mut u8, f: &PcSettingsF
     // Verified Live Immediate + Phase-2 Verified Live Frame-Reset fields ONLY
     wf!(f.taa_sharpen_intensity, 0x2c8);
     wi!(f.csm_quality, 0x4a0);
-    wi!(f.global_illumination_quality.clamp(0, 2), 0x4a8);
+    // Crossing half-res (0..=2) <-> full-res (3) requires boot-time SR target reallocation (restart).
+    let cur_gi = unsafe { *(settings.add(0x4a8) as *const i32) };
+    let req_gi = f.global_illumination_quality.clamp(0, 3);
+    if (req_gi == 3) == (cur_gi == 3) {
+        wi!(req_gi, 0x4a8);
+    }
     wi!(f.lighting_quality, 0x4b4);
     wi!(f.particle_quality, 0x4c0);
     wi!(f.tessellation, 0x4d0);
@@ -3404,13 +3479,16 @@ pub fn tick_live_runtime(exe_base: usize) {
         execute_display_revert(prev, "15s_timeout");
     }
 
-    // 2. Drain pending live apply on RAGE render thread
-    let Some(req) = PENDING_LIVE_APPLY.lock().take() else {
-        return;
-    };
+    // 2. Drain pending live apply (defer by 1 frame if ExecuteDeviceReset is already in flight)
     if exe_base == 0 {
         return;
     }
+    if unsafe { *((exe_base + RVA_DEVICE_RESET_IN_PROGRESS) as *const u8) } != 0 {
+        return;
+    }
+    let Some(req) = PENDING_LIVE_APPLY.lock().take() else {
+        return;
+    };
 
     if req.update_dof {
         unsafe {
@@ -3443,25 +3521,31 @@ pub fn tick_live_runtime(exe_base: usize) {
             let fn_needs_reset: unsafe extern "C" fn(*mut u8, *const u8, *const u8) =
                 std::mem::transmute(exe_base + RVA_NEEDS_RESET);
             fn_needs_reset(&mut needs_reset, active_gfx, pending_cs.add(0x450));
+            let csm_rt_changed = csm_alpha_ptfx_rt_fields_changed(active_cs, pending_cs);
 
-            if needs_reset != 0 || req.force_frame_reset {
+            if needs_reset != 0 || csm_rt_changed || req.force_frame_reset {
+                // Stage pending_cs (`mgr+0x1638`) and trigger RAGE's native synchronized Device Reset
+                // (`g_DeviceResetMgr->RequestDeviceReset 0x02473670`) instead of calling
+                // `ApplyPendingSettings(0x022429d0)` off-sync on the Present thread. That guarantees
+                // render/update worker threads pause at the frame barrier and ALL 48 subsystem reset
+                // callbacks (`cb#0` ApplyPendingSettings .. `cb#11` CSM RT rebuild .. `cb#47`) run
+                // atomically in dependency order with zero NULL RT races.
                 *mgr_ptr.add(0x248b) = 1;
                 *mgr_ptr.add(0x2489) = 1;
+                PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
+                request_native_device_reset(exe_base);
                 safety::log_line(&format!(
-                    "[PcSettings][Live] applying via Frame Reset ApplyPendingSettings(0x022429d0) (needs_reset={needs_reset} force={})",
+                    "[PcSettings][Live] queued native RequestDeviceReset(0x02473670) (needs_reset={needs_reset} csm_rt={} force={})",
+                    u8::from(csm_rt_changed),
                     u8::from(req.force_frame_reset)
                 ));
-                let fn_pending: unsafe extern "C" fn(*mut u8) =
-                    std::mem::transmute(exe_base + RVA_APPLY_PENDING_SETTINGS);
-                IN_LIVE_RUNTIME_APPLY.store(true, Ordering::Release);
-                fn_pending(mgr_ptr);
-                IN_LIVE_RUNTIME_APPLY.store(false, Ordering::Release);
-                safety::log_line("[PcSettings][Live] ApplyPendingSettings(0x022429d0) DONE");
             } else {
                 write_flat_non_restart_to_csettings(active_cs, &req.flat);
                 let fn_apply: unsafe extern "C" fn(*mut u8, u8) =
                     std::mem::transmute(exe_base + RVA_APPLY_GRAPHICS_SETTINGS);
+                IN_LIVE_RUNTIME_APPLY.store(true, Ordering::Release);
                 fn_apply(active_gfx, 1);
+                IN_LIVE_RUNTIME_APPLY.store(false, Ordering::Release);
                 safety::log_line(
                     "[PcSettings][Live] applied via Immediate ApplyGraphicsSettings(0x022434a0) DONE",
                 );
@@ -3720,11 +3804,22 @@ pub fn c_abi_query_status(
     let delta_mb = estimate_vram_delta_mb(&eval_flat, &boot);
     let restart_req = compute_restart_required(&active_flat, &boot);
     let (lw, lh) = crate::present::display_size();
+    let fsr_avail = crate::fsr::is_available();
+    let (fsr_ver_major, fsr_ver_name) = if fsr_avail {
+        crate::fsr::detected_upscaler_version()
+    } else {
+        (0, String::new())
+    };
     let (fg_avail, fg_reason) = crate::framegen::availability();
+    let (fg_ver_major, fg_ver_name) = if fg_avail {
+        crate::framegen::detected_fg_version()
+    } else {
+        (0, String::new())
+    };
     let st = PcSettingsRuntimeStatusC {
         abi_version: PC_SETTINGS_CABI_VER,
         struct_size: std::mem::size_of::<PcSettingsRuntimeStatusC>() as u32,
-        fsr_available: u8::from(crate::fsr::is_available()),
+        fsr_available: u8::from(fsr_avail),
         restart_required: u8::from(restart_req),
         rollback_active: u8::from(rb_active),
         osd_visible_live: u8::from(crate::osd::is_visible()),
@@ -3740,6 +3835,11 @@ pub fn c_abi_query_status(
         live_width: lw,
         live_height: lh,
         rollback_reverted_seq: ROLLBACK_REVERTED_SEQ.load(Ordering::Acquire),
+        fsr_ver_major,
+        fg_ver_major,
+        _pad_ffx_ver: [0; 2],
+        fsr_ver_str: encode_cstr_fixed_16(&fsr_ver_name),
+        fg_ver_str: encode_cstr_fixed_16(&fg_ver_name),
     };
     unsafe { *out_status = st };
     1
@@ -3888,17 +3988,20 @@ mod tests {
         assert_eq!(cfg.graphics.tessellation, Some(1));
         assert_eq!(cfg.graphics.alpha_transmission, Some(0));
         assert_eq!(cfg.graphics.taa_quality, Some(1)); // 0 clamped to 1 (TAA protected)
-        // Phase 2 empirical safety gates: GI=3 clamped to 2; water_surface_wave_sim_quality=1 locked to 2.
-        let unsafe_json = r#"{
+        // GI=3 (full-res RT specular reflections) is unlocked; GI=4 clamps to 3; water_surface_wave_sim_quality=1 stays locked to 2.
+        let gi3_json = r#"{
           "schema_version": 2,
           "graphics": {
             "global_illumination_quality": 3,
             "water_surface_wave_sim_quality": 1
           }
         }"#;
-        let (safe_cfg, _) = parse_settings_json(unsafe_json).expect("unsafe values must clamp safely");
-        assert_eq!(safe_cfg.graphics.global_illumination_quality, Some(2));
-        assert_eq!(safe_cfg.graphics.water_surface_wave_sim_quality, Some(2));
+        let (gi3_cfg, _) = parse_settings_json(gi3_json).expect("gi=3 must parse cleanly");
+        assert_eq!(gi3_cfg.graphics.global_illumination_quality, Some(3));
+        assert_eq!(gi3_cfg.graphics.water_surface_wave_sim_quality, Some(2));
+        let over_json = r#"{"schema_version": 2, "graphics": {"global_illumination_quality": 9}}"#;
+        let (over_cfg, _) = parse_settings_json(over_json).expect("gi>3 must clamp to 3");
+        assert_eq!(over_cfg.graphics.global_illumination_quality, Some(3));
     }
 
     #[test]
@@ -4008,17 +4111,17 @@ mod tests {
         let defs = series_x_defaults_flat();
         let mut f = defs;
         f.render_scale_pct = 150;
-        f.global_illumination_quality = 3;
+        f.global_illumination_quality = 4;
         f.water_surface_wave_sim_quality = 1;
         f.taa_quality = 0;
         clamp_flat_safety(&mut f);
         assert_eq!(f.render_scale_pct, 100);
-        assert_eq!(f.global_illumination_quality, 2);
+        assert_eq!(f.global_illumination_quality, 3);
         assert_eq!(f.water_surface_wave_sim_quality, 2);
         assert_eq!(f.taa_quality, 1);
 
-        // Restart detection triggers on Restart-Only fields (boot pools, RT-shad, unverified NeedsReset)
-        // and stays false for verified live Immediate + Frame-Reset fields.
+        // Restart detection triggers on Restart-Only fields (boot pools, GI=3 full-res SR boundary,
+        // RT-shad, unverified NeedsReset) and stays false for verified live Immediate + Frame-Reset fields.
         let mut live_only = defs;
         live_only.csm_quality = 1;
         live_only.global_illumination_quality = 2;
@@ -4029,6 +4132,11 @@ mod tests {
         live_only.anisotropic_filtering = 5;
         live_only.water_reflection_res_x = 1024;
         assert!(!compute_restart_required(&live_only, &defs));
+
+        let mut restart_gi3 = defs;
+        restart_gi3.global_illumination_quality = 3;
+        assert!(compute_restart_required(&restart_gi3, &defs));
+        assert!(estimate_vram_delta_mb(&restart_gi3, &live_only) > 180);
 
         let mut restart_bvh = defs;
         restart_bvh.bvh_quality = 0;
@@ -4086,5 +4194,43 @@ mod tests {
         assert_eq!(v2_def.graphics.csm_quality, None);
         assert_eq!(v2_def.graphics.global_illumination_quality, None);
         assert_eq!(v2_def.graphics.bvh_quality, None);
+    }
+
+    #[test]
+    fn csm_alpha_ptfx_rt_fields_trigger_device_reset_detection() {
+        let mut a = vec![0u8; CSETTINGS_SIZE];
+        let mut b = vec![0u8; CSETTINGS_SIZE];
+        unsafe {
+            assert!(!csm_alpha_ptfx_rt_fields_changed(a.as_ptr(), b.as_ptr()));
+            // Changing alpha_tinted_shad (+0x5a0) triggers RT rebuild reset
+            b[0x5a0] = 1;
+            assert!(csm_alpha_ptfx_rt_fields_changed(a.as_ptr(), b.as_ptr()));
+            b[0x5a0] = 0;
+            // Changing ptfx_shad (+0x5a9) triggers RT rebuild reset
+            b[0x5a9] = 1;
+            assert!(csm_alpha_ptfx_rt_fields_changed(a.as_ptr(), b.as_ptr()));
+            b[0x5a9] = 0;
+            // Changing alpha_shad_quality (+0x59c) triggers RT rebuild reset
+            *(b.as_mut_ptr().add(0x59c) as *mut i32) = 2;
+            assert!(csm_alpha_ptfx_rt_fields_changed(a.as_ptr(), b.as_ptr()));
+            // Matching non-zero values do not spuriously trigger
+            *(a.as_mut_ptr().add(0x59c) as *mut i32) = 2;
+            a[0x5a0] = 1;
+            b[0x5a0] = 1;
+            a[0x5a9] = 1;
+            b[0x5a9] = 1;
+            assert!(!csm_alpha_ptfx_rt_fields_changed(a.as_ptr(), b.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn runtime_status_cabi_layout_and_fixed_cstr() {
+        assert_eq!(PC_SETTINGS_CABI_VER, 3);
+        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 84);
+        let b = encode_cstr_fixed_16("4.1.2");
+        assert_eq!(&b[..6], b"4.1.2\0");
+        let long = encode_cstr_fixed_16("12345678901234567890");
+        assert_eq!(long[15], 0);
+        assert_eq!(&long[..15], b"123456789012345");
     }
 }

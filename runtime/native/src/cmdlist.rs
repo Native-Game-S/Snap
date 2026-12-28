@@ -742,10 +742,13 @@ impl Default for RootState {
 struct DrawState {
     allocator: Option<ID3D12CommandAllocator>,
     allocator_fvs: Option<AllocFvs>,
-    gfx_srv_slots: [u8; 6],
-    comp_srv_slots: [u8; 6],
+    gfx_srv_slots: [u8; crate::g6pr::G6PR_MAX_ROOT_SRVS],
+    comp_srv_slots: [u8; crate::g6pr::G6PR_MAX_ROOT_SRVS],
     gfx_prog_hash: u64,
     comp_prog_hash: u64,
+    comp_table_counts: [u32; 4],
+    gfx_table_counts: [u32; 4],
+    diag_gfx_cap: Option<crate::diag_shader_capture::PendingCapture>,
     gfx: RootState,
     comp: RootState,
     dirty_gfx_root: bool,
@@ -802,10 +805,13 @@ impl Default for DrawState {
         Self {
             allocator: None,
             allocator_fvs: None,
-            gfx_srv_slots: [0xFF; 6],
-            comp_srv_slots: [0xFF; 6],
+            gfx_srv_slots: [0xFF; crate::g6pr::G6PR_MAX_ROOT_SRVS],
+            comp_srv_slots: [0xFF; crate::g6pr::G6PR_MAX_ROOT_SRVS],
             gfx_prog_hash: 0,
             comp_prog_hash: 0,
+            comp_table_counts: [0; 4],
+            gfx_table_counts: [0; 4],
+            diag_gfx_cap: None,
             gfx: RootState::default(),
             comp: RootState::default(),
             dirty_gfx_root: false,
@@ -872,10 +878,13 @@ impl DrawState {
     fn reset_fast(&mut self) {
         self.flush_counters();
         self.allocator = None;
-        self.gfx_srv_slots = [0xFF; 6];
-        self.comp_srv_slots = [0xFF; 6];
+        self.gfx_srv_slots = [0xFF; crate::g6pr::G6PR_MAX_ROOT_SRVS];
+        self.comp_srv_slots = [0xFF; crate::g6pr::G6PR_MAX_ROOT_SRVS];
         self.gfx_prog_hash = 0;
         self.comp_prog_hash = 0;
+        self.comp_table_counts = [0; 4];
+        self.gfx_table_counts = [0; 4];
+        self.diag_gfx_cap = None;
         self.gfx = RootState::default();
         self.comp = RootState::default();
         self.dirty_gfx_root = false;
@@ -1347,7 +1356,7 @@ pub fn with_cl4<R>(
     let l = lookup_cl(raw_cl)?;
     let cl = unsafe { l.cl() }?;
     let cl4 = unsafe { l.cl4() }?;
-    if l.kind != 3 && crate::profile::in_window() {
+    if l.kind != 3 && crate::profile::pass_ts_active() {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_before_rtas(cl, &mut st.prof_pass);
     }
@@ -1851,6 +1860,25 @@ fn trace_rg_barriers(rg_trace_evs: &mut Vec<String>, gs: &[D3D12_BARRIER_GROUP])
     }
 }
 
+fn note_capture_tex_barriers(gs: &[D3D12_BARRIER_GROUP]) {
+    for g in gs {
+        if g.Type == D3D12_BARRIER_TYPE_TEXTURE && g.NumBarriers > 0 {
+            let p = unsafe { g.Anonymous.pTextureBarriers };
+            if !p.is_null() {
+                let tbs = unsafe { std::slice::from_raw_parts(p, g.NumBarriers as usize) };
+                for tb in tbs {
+                    if let Some(ref res) = *tb.pResource {
+                        crate::diag_shader_capture::note_tex_barrier(
+                            res.as_raw() as usize,
+                            tb.LayoutAfter,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn emit_native_barrier_groups(
     l: &NativeClState,
     num_groups: u32,
@@ -1893,6 +1921,15 @@ fn emit_native_barrier_groups(
         if crate::rg_pool::rg_trace_active() {
             let st = unsafe { &mut *l.state.get() };
             trace_rg_barriers(&mut st.rg_trace_evs, gs);
+        }
+        if crate::diag_shader_capture::enabled() {
+            let st = unsafe { &mut *l.state.get() };
+            if let Some(cap) = st.diag_gfx_cap.take() {
+                if let Some(cl) = unsafe { l.cl() } {
+                    crate::diag_shader_capture::after_gfx_draw(cl, Some(cl7), cap);
+                }
+            }
+            note_capture_tex_barriers(gs);
         }
         unsafe {
             cl7.Barrier(gs);
@@ -1958,6 +1995,14 @@ fn emit_native_barrier_groups(
         }
         if crate::rg_pool::rg_trace_active() {
             trace_rg_barriers(&mut st.rg_trace_evs, out_slice);
+        }
+        if crate::diag_shader_capture::enabled() {
+            if let Some(cap) = st.diag_gfx_cap.take() {
+                if let Some(cl) = unsafe { l.cl() } {
+                    crate::diag_shader_capture::after_gfx_draw(cl, Some(cl7), cap);
+                }
+            }
+            note_capture_tex_barriers(out_slice);
         }
         unsafe {
             cl7.Barrier(out_slice);
@@ -2046,7 +2091,7 @@ pub fn cl_flush_barriers_rage(cl_wrap: *mut u8, is_comp: bool) {
     }
     let cl_ptr = unsafe { rage_lazy_open_cl(cl_wrap, is_comp) };
     if let Some(l) = lookup_cl(cl_ptr) {
-        if l.kind != 3 && crate::profile::in_window() {
+        if l.kind != 3 && crate::profile::pass_ts_active() {
             if let Some(cl) = unsafe { l.cl() } {
                 let st = unsafe { &mut *l.state.get() };
                 crate::profile::pass_ts_on_barrier_if_rtas(cl, &mut st.prof_pass);
@@ -2339,6 +2384,11 @@ pub extern "system" fn gta6_native_cl_close(cl_raw: *mut c_void) -> i32 {
         if let Some(sp) = st.gpu_ts_span.take() {
             crate::profile::gpu_ts_end(cl, sp);
         }
+        if crate::diag_shader_capture::enabled() {
+            if let Some(cap) = st.diag_gfx_cap.take() {
+                crate::diag_shader_capture::after_gfx_draw(cl, unsafe { l.cl7() }, cap);
+            }
+        }
         if crate::diag_hang::enabled() && st.diag_seg_id != 0 {
             crate::diag_hang::end_seg(unsafe { l.cl4() }, l.kind, st.diag_seg_id);
         }
@@ -2436,7 +2486,8 @@ pub unsafe extern "system" fn gta6_native_record_graphics_roots(
 ) {
     unsafe {
         let prog_hash = program.add(0x68).cast::<u64>().read();
-        record_roots(ctx, cl, program.add(0x30), dirty, 0x32160, 0x32180, 0xda40, 0x47a48, false, 0, prog_hash);
+        let slot6 = crate::pipeline::decode_rts0_slot6(program.add(0x7c).cast::<u32>().read());
+        record_roots(ctx, cl, program.add(0x30), dirty, 0x32160, 0x32180, 0xda40, 0x47a48, false, 0, prog_hash, slot6);
     }
 }
 
@@ -2452,7 +2503,8 @@ pub unsafe extern "system" fn gta6_native_record_compute_roots(
     unsafe {
         let dirty = ctx.add(flags).cast::<u64>().read();
         let prog_hash = program.add(0x18).cast::<u64>().read();
-        record_roots(ctx, cl, program.add(0xe8), dirty, globals, cache, 0xdac0, constants, true, path_kind, prog_hash);
+        let slot6 = crate::pipeline::decode_rts0_slot6(program.add(0xe4).cast::<u32>().read());
+        record_roots(ctx, cl, program.add(0xe8), dirty, globals, cache, 0xdac0, constants, true, path_kind, prog_hash, slot6);
     }
 }
 
@@ -2460,7 +2512,7 @@ pub unsafe extern "system" fn gta6_native_record_compute_roots(
 // A group update writes the final PC b0 image directly, shared by every stage.
 #[allow(clippy::too_many_arguments)]
 unsafe fn record_roots(ctx: *mut u8, cl: *mut c_void, groups: *const u8, dirty: u64,
-    globals: usize, cache: usize, views: usize, constants: usize, compute: bool, path_kind: usize, prog_hash: u64) {
+    globals: usize, cache: usize, views: usize, constants: usize, compute: bool, path_kind: usize, prog_hash: u64, slot6: u8) {
     let audit_on = crate::diag_desc_audit::active();
     if audit_on {
         crate::diag_desc_audit::on_record_roots_enter(path_kind);
@@ -2474,13 +2526,19 @@ unsafe fn record_roots(ctx: *mut u8, cl: *mut c_void, groups: *const u8, dirty: 
             (&mut state.gfx, &mut state.desc_prof)
         };
         let program = &*groups.cast::<PcProgram>();
+        let mut srv_slots = [0xFFu8; crate::g6pr::G6PR_MAX_ROOT_SRVS];
+        srv_slots[..6].copy_from_slice(&program.root_srv_slots);
+        srv_slots[6] = slot6;
         if compute {
-            state.comp_srv_slots = program.root_srv_slots;
+            state.comp_srv_slots = srv_slots;
             state.comp_prog_hash = prog_hash;
         } else {
-            state.gfx_srv_slots = program.root_srv_slots;
+            state.gfx_srv_slots = srv_slots;
             state.gfx_prog_hash = prog_hash;
-            if safety::diag_depth_bounds_enabled() || safety::diag_topo_audit_enabled() {
+            if safety::diag_depth_bounds_enabled()
+                || safety::diag_topo_audit_enabled()
+                || crate::diag_shader_capture::enabled()
+            {
                 state.diag_gfx_ctx = ctx as usize;
             }
         }
@@ -2521,6 +2579,19 @@ unsafe fn record_roots(ctx: *mut u8, cl: *mut c_void, groups: *const u8, dirty: 
                 state.diag_comp_slot22_state =
                     descriptors::diag_inspect_group_slot(ctx, global, program.materials[i], 22);
             }
+            if crate::diag_shader_capture::enabled() && (word as usize) < 4 {
+                let global = ctx.add(globals).cast::<u64>().add(i).read();
+                let cnt = if global != 0 {
+                    256
+                } else {
+                    program.materials[i].add(8).cast::<u16>().read() as u32
+                };
+                if compute {
+                    state.comp_table_counts[usize::from(word)] = cnt;
+                } else {
+                    state.gfx_table_counts[usize::from(word)] = cnt;
+                }
+            }
             roots.words[..4][usize::from(word)] = offset as u32;
         }
         for (bank, [first, n]) in [program.views_srv, program.views_uav].into_iter().enumerate() {
@@ -2552,20 +2623,30 @@ const _: () = assert!(std::mem::offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSet
 
 #[unsafe(no_mangle)]
 pub extern "system" fn gta6_native_profile_targets(gfx_ctx: *const u8, count: u32, has_depth: u32) {
-    let prof_on = crate::profile::in_window();
+    let prof_on = crate::profile::pass_ts_active();
     let db_on = safety::diag_depth_bounds_enabled();
     let topo_on = safety::diag_topo_audit_enabled();
-    if prof_on || db_on || topo_on {
+    let cap_on = crate::diag_shader_capture::enabled();
+    if prof_on || db_on || topo_on || cap_on {
         let cl_raw = unsafe { *gfx_ctx.add(0x127c8).cast::<*mut c_void>() };
         if let Some(l) = lookup_cl(cl_raw) {
             let st = unsafe { &mut *l.state.get() };
-            if db_on || topo_on {
+            if cap_on {
+                if let Some(cap) = st.diag_gfx_cap.take() {
+                    if let Some(cl) = unsafe { l.cl() } {
+                        crate::diag_shader_capture::after_gfx_draw(cl, unsafe { l.cl7() }, cap);
+                    }
+                }
+            }
+            if db_on || topo_on || cap_on {
                 st.diag_gfx_ctx = gfx_ctx as usize;
             }
-            if db_on {
+            if db_on || cap_on {
                 st.diag_rtv_cnt = count as u8;
                 st.diag_has_dsv = has_depth != 0;
-                st.diag_rt_epoch = st.diag_rt_epoch.wrapping_add(1);
+                if db_on {
+                    st.diag_rt_epoch = st.diag_rt_epoch.wrapping_add(1);
+                }
             }
             if prof_on {
                 let cl = unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&cl_raw) }
@@ -2625,7 +2706,7 @@ fn write_companion_depth_with_layout(
             ));
         }
     }
-    let prof_db = if crate::profile::in_window() {
+    let prof_db = if crate::profile::pass_ts_active() {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_begin_special(
             cl,
@@ -2960,6 +3041,88 @@ fn t2_upscale_pipe(g: &device::NativeGpu) -> Option<&'static Mutex<T2DepthUpscal
         .as_ref()
 }
 
+fn create_t2_depth_upscale_pso(
+    g: &device::NativeGpu,
+    pipe: &mut T2DepthUpscalePipe,
+    dsv_fmt: u32,
+) -> Option<ID3D12PipelineState> {
+    if let Some(p) = pipe.psos.get(&dsv_fmt) {
+        return Some(p.clone());
+    }
+    let vs_bytes = internal_shaders::VS_DEPTH_BLIT;
+    let ps_bytes = pipe.ps_dxil;
+    let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(pipe.root_sig.clone())),
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vs_bytes.as_ptr().cast(),
+            BytecodeLength: vs_bytes.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: ps_bytes.as_ptr().cast(),
+            BytecodeLength: ps_bytes.len(),
+        },
+        BlendState: D3D12_BLEND_DESC {
+            AlphaToCoverageEnable: FALSE,
+            IndependentBlendEnable: FALSE,
+            RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8],
+        },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            FrontCounterClockwise: FALSE,
+            DepthBias: 0,
+            DepthBiasClamp: 0.0,
+            SlopeScaledDepthBias: 0.0,
+            DepthClipEnable: FALSE,
+            MultisampleEnable: FALSE,
+            AntialiasedLineEnable: FALSE,
+            ForcedSampleCount: 0,
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+        },
+        DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: TRUE,
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+            DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            StencilEnable: FALSE,
+            StencilReadMask: 0,
+            StencilWriteMask: 0,
+            FrontFace: D3D12_DEPTH_STENCILOP_DESC::default(),
+            BackFace: D3D12_DEPTH_STENCILOP_DESC::default(),
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 0,
+        DSVFormat: DXGI_FORMAT(dsv_fmt as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let created: Result<ID3D12PipelineState, _> =
+        unsafe { g.device.CreateGraphicsPipelineState(&pso_desc) };
+    unsafe {
+        let mut rs_drop = pso_desc.pRootSignature;
+        std::mem::ManuallyDrop::drop(&mut rs_drop);
+    }
+    let Ok(p) = created else {
+        return None;
+    };
+    if crate::vram_ledger::enabled() {
+        crate::vram_ledger::track_pso(&p);
+    }
+    pipe.psos.insert(dsv_fmt, p.clone());
+    Some(p)
+}
+
+/// Prebuilds common DSV formats for `PS_DepthUpscale` (N1) during device/boot initialization
+/// so 3D command-list recording triggers zero lazy `CreateGraphicsPipelineState` calls.
+pub fn prebuild_common_depth_upscale_psos() {
+    let Some(g) = device::try_gpu() else { return };
+    let Some(mtx) = t2_upscale_pipe(g) else { return };
+    let mut pipe = mtx.lock();
+    for dsv_fmt in [40u32, 20u32, 45u32] {
+        let _ = create_t2_depth_upscale_pso(g, &mut pipe, dsv_fmt);
+    }
+}
+
 /// Native full-screen `PS_DepthUpscale` pass replacing `0x025f3dda..0x025f4507`.
 /// Directly renders `SV_Depth` into `[0x07b97610]`'s pure native `D32_FLOAT` DSV.
 pub unsafe fn t2_depth_upscale_ps(src_img: *mut u8, dst_rt: *mut u8, gfx_ctx: *mut u8) {
@@ -3065,67 +3228,12 @@ pub unsafe fn t2_depth_upscale_ps(src_img: *mut u8, dst_rt: *mut u8, gfx_ctx: *m
         let pso = if let Some(p) = pipe.psos.get(&dsv_fmt) {
             p.clone()
         } else {
-            let vs_bytes = internal_shaders::VS_DEPTH_BLIT;
-            let ps_bytes = pipe.ps_dxil;
-            let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::ManuallyDrop::new(Some(pipe.root_sig.clone())),
-                VS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: vs_bytes.as_ptr().cast(),
-                    BytecodeLength: vs_bytes.len(),
-                },
-                PS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: ps_bytes.as_ptr().cast(),
-                    BytecodeLength: ps_bytes.len(),
-                },
-                BlendState: D3D12_BLEND_DESC {
-                    AlphaToCoverageEnable: FALSE,
-                    IndependentBlendEnable: FALSE,
-                    RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8],
-                },
-                SampleMask: u32::MAX,
-                RasterizerState: D3D12_RASTERIZER_DESC {
-                    FillMode: D3D12_FILL_MODE_SOLID,
-                    CullMode: D3D12_CULL_MODE_NONE,
-                    FrontCounterClockwise: FALSE,
-                    DepthBias: 0,
-                    DepthBiasClamp: 0.0,
-                    SlopeScaledDepthBias: 0.0,
-                    DepthClipEnable: FALSE,
-                    MultisampleEnable: FALSE,
-                    AntialiasedLineEnable: FALSE,
-                    ForcedSampleCount: 0,
-                    ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
-                },
-                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
-                    DepthEnable: TRUE,
-                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
-                    DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-                    StencilEnable: FALSE,
-                    StencilReadMask: 0,
-                    StencilWriteMask: 0,
-                    FrontFace: D3D12_DEPTH_STENCILOP_DESC::default(),
-                    BackFace: D3D12_DEPTH_STENCILOP_DESC::default(),
-                },
-                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                NumRenderTargets: 0,
-                DSVFormat: DXGI_FORMAT(dsv_fmt as i32),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                ..Default::default()
-            };
-            let created: Result<ID3D12PipelineState, _> =
-                unsafe { g.device.CreateGraphicsPipelineState(&pso_desc) };
-            unsafe {
-                let mut rs_drop = pso_desc.pRootSignature;
-                std::mem::ManuallyDrop::drop(&mut rs_drop);
+            if crate::present::world_anchor_reached() {
+                crate::pipeline::note_internal_helper_pso_created();
             }
-            let Ok(p) = created else {
-                panic!("R38 T2 PS_DepthUpscale CreateGraphicsPipelineState failed dsv_fmt={dsv_fmt}");
-            };
-            if crate::vram_ledger::enabled() {
-                crate::vram_ledger::track_pso(&p);
-            }
-            pipe.psos.insert(dsv_fmt, p.clone());
-            p
+            create_t2_depth_upscale_pso(g, &mut pipe, dsv_fmt).unwrap_or_else(|| {
+                panic!("R38 T2 PS_DepthUpscale CreateGraphicsPipelineState failed dsv_fmt={dsv_fmt}")
+            })
         };
         (pipe.root_sig.clone(), pso)
     };
@@ -3222,13 +3330,19 @@ pub extern "system" fn gta6_native_cl_clear_rtv(
     } else {
         None
     };
-    if l.kind != 3 && crate::profile::in_window() {
+    if l.kind != 3 && crate::profile::pass_ts_active() {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_before_clear(cl, &mut st.prof_pass);
     }
     if crate::diag_gpu_audit::enabled() {
         l.audit_had_op_since_bar.store(true, Ordering::Relaxed);
         l.audit_ops.fetch_add(1, Ordering::Relaxed);
+    }
+    if crate::diag_shader_capture::enabled() {
+        let st = unsafe { &mut *l.state.get() };
+        if let Some(cap) = st.diag_gfx_cap.take() {
+            crate::diag_shader_capture::after_gfx_draw(cl, unsafe { l.cl7() }, cap);
+        }
     }
     unsafe { cl.ClearRenderTargetView(nh, &*color, rs) };
 }
@@ -3256,13 +3370,19 @@ pub extern "system" fn gta6_native_cl_clear_dsv(
     } else {
         None
     };
-    if l.kind != 3 && crate::profile::in_window() {
+    if l.kind != 3 && crate::profile::pass_ts_active() {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_before_clear(cl, &mut st.prof_pass);
     }
     if crate::diag_gpu_audit::enabled() {
         l.audit_had_op_since_bar.store(true, Ordering::Relaxed);
         l.audit_ops.fetch_add(1, Ordering::Relaxed);
+    }
+    if crate::diag_shader_capture::enabled() {
+        let st = unsafe { &mut *l.state.get() };
+        if let Some(cap) = st.diag_gfx_cap.take() {
+            crate::diag_shader_capture::after_gfx_draw(cl, unsafe { l.cl7() }, cap);
+        }
     }
     unsafe {
         cl.ClearDepthStencilView(nh, D3D12_CLEAR_FLAGS(flags as i32), depth, stencil, rs);
@@ -3368,7 +3488,7 @@ pub extern "system" fn gta6_native_bind_graphics(cl_raw: *mut c_void, mesh: u32)
     let l = lookup_cl(cl_raw).unwrap_or_else(|| panic!("graphics: unknown CL {cl_raw:p} mesh={mesh}"));
     flush_bindings(l, false);
     let cl = unsafe { l.cl() }.expect("graphics: lost active command list");
-    if l.kind != 3 && crate::profile::in_window() {
+    if l.kind != 3 && crate::profile::pass_ts_active() {
         let st = unsafe { &mut *l.state.get() };
         let ghash = st.gfx_prog_hash;
         crate::profile::pass_ts_before_gfx(cl, &mut st.prof_pass, ghash, mesh != 0);
@@ -3382,6 +3502,25 @@ pub extern "system" fn gta6_native_bind_graphics(cl_raw: *mut c_void, mesh: u32)
     }
     if safety::diag_topo_audit_enabled() {
         diag_inspect_gfx_draw_topo(l, mesh != 0, false);
+    }
+    if crate::diag_shader_capture::enabled() {
+        let st = unsafe { &mut *l.state.get() };
+        if let Some(cap) = st.diag_gfx_cap.take() {
+            crate::diag_shader_capture::after_gfx_draw(cl, unsafe { l.cl7() }, cap);
+        }
+        if mesh == 0 {
+            st.diag_gfx_cap = crate::diag_shader_capture::before_gfx_draw(
+                cl,
+                unsafe { l.cl7() },
+                st.diag_gfx_ctx,
+                st.gfx_prog_hash,
+                &st.gfx.words,
+                &st.gfx_srv_slots,
+                &st.gfx_table_counts,
+                st.diag_rtv_cnt,
+                st.diag_has_dsv,
+            );
+        }
     }
     if mesh != 0 {
         unsafe { (*l.state.get()).cl_mesh_dispatches += 1 };
@@ -3409,7 +3548,7 @@ pub extern "system" fn gta6_native_cl_dispatch(cl_raw: *mut c_void, x: u32, y: u
         }
         (prog_hash_key16(st.comp_prog_hash), has_rtas)
     };
-    let gi_open = if l.kind != 3 && crate::profile::in_window() {
+    let gi_open = if l.kind != 3 && crate::profile::pass_ts_active() {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_before_compute(
             cl,
@@ -3461,7 +3600,29 @@ pub extern "system" fn gta6_native_cl_dispatch(cl_raw: *mut c_void, x: u32, y: u
         l.audit_had_op_since_bar.store(true, Ordering::Relaxed);
         l.audit_ops.fetch_add(1, Ordering::Relaxed);
     }
+    let diag_cap = if crate::diag_shader_capture::enabled() {
+        let st = unsafe { &mut *l.state.get() };
+        if let Some(gcap) = st.diag_gfx_cap.take() {
+            crate::diag_shader_capture::after_gfx_draw(cl, unsafe { l.cl7() }, gcap);
+        }
+        crate::diag_shader_capture::before_compute_dispatch(
+            cl,
+            unsafe { l.cl7() },
+            l.kind as u8,
+            st.comp_prog_hash,
+            &st.comp.words,
+            &st.comp_srv_slots,
+            &st.comp_table_counts,
+            [x, y, z],
+            None,
+        )
+    } else {
+        None
+    };
     unsafe { cl.Dispatch(x, y, z) };
+    if let Some(cap) = diag_cap {
+        crate::diag_shader_capture::after_compute_dispatch(cl, unsafe { l.cl7() }, cap);
+    }
     if gi_open {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_after_gi_dispatch(cl, &mut st.prof_pass);
@@ -3565,6 +3726,7 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
     };
 
     let prof_win = crate::profile::in_window();
+    let pass_ts_on = crate::profile::pass_ts_active();
     let any_diag = ei_any_diag_enabled();
     let mut is_rt = false;
     let mut cs_key = [0u8; 16];
@@ -3572,7 +3734,7 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
         let va = arg_base_va.saturating_add(arg_off & !0x1F);
         let st = unsafe { &mut *l.state.get() };
         st.ei_arg_slot_va = va;
-        if prof_win || any_diag {
+        if prof_win || pass_ts_on || any_diag {
             cs_key = prog_hash_key16(st.comp_prog_hash);
         }
         if st.comp_srv_slots.iter().any(|&s| s != 0xFF && (224..240).contains(&s)) {
@@ -3603,8 +3765,8 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
         unsafe { (*l.state.get()).cl_draws += 1 };
     }
 
-    // Normal gameplay fast path (`PROF=0` and all diagnostic flags OFF): skip 8 cold checks.
-    if !prof_win && !any_diag {
+    // Normal gameplay fast path (`PROF=0`, no on-demand pass burst, all diagnostic flags OFF):
+    if !prof_win && !pass_ts_on && !any_diag {
         unsafe {
             cl.ExecuteIndirect(
                 native_sig,
@@ -3646,7 +3808,7 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
             }
         }
     }
-    let gi_open = if l.kind != 3 && prof_win {
+    let gi_open = if l.kind != 3 && pass_ts_on {
         let st = unsafe { &mut *l.state.get() };
         if is_compute {
             crate::profile::pass_ts_before_compute(
@@ -3714,6 +3876,36 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
             l.audit_ops.fetch_add(1, Ordering::Relaxed);
         }
     }
+    let diag_cap = if crate::diag_shader_capture::enabled() {
+        let st = unsafe { &mut *l.state.get() };
+        if let Some(gcap) = st.diag_gfx_cap.take() {
+            crate::diag_shader_capture::after_gfx_draw(cl, unsafe { l.cl7() }, gcap);
+        }
+        if is_compute {
+            crate::diag_shader_capture::before_compute_dispatch(
+                cl,
+                unsafe { l.cl7() },
+                l.kind as u8,
+                st.comp_prog_hash,
+                &st.comp.words,
+                &st.comp_srv_slots,
+                &st.comp_table_counts,
+                [safe_max_cnt, 1, 1],
+                Some(crate::diag_shader_capture::EiCaptureArgs {
+                    arg_res,
+                    arg_off,
+                    max_cnt: safe_max_cnt,
+                    stride,
+                    cnt_res,
+                    cnt_off,
+                }),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     unsafe {
         cl.ExecuteIndirect(
             native_sig,
@@ -3723,6 +3915,9 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
             cnt_res,
             cnt_off,
         );
+    }
+    if let Some(cap) = diag_cap {
+        crate::diag_shader_capture::after_compute_dispatch(cl, unsafe { l.cl7() }, cap);
     }
     if gi_open {
         let st = unsafe { &mut *l.state.get() };
@@ -3756,9 +3951,15 @@ pub extern "system" fn gta6_native_cl_barrier(
         l.audit_barriers.fetch_add(count, Ordering::Relaxed);
         crate::diag_gpu_audit::note_legacy_barriers(l.kind == 2, bs);
     }
-    if l.kind != 3 && crate::profile::in_window() {
+    if l.kind != 3 && crate::profile::pass_ts_active() {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_on_barrier_if_rtas(cl, &mut st.prof_pass);
+    }
+    if crate::diag_shader_capture::enabled() {
+        let st = unsafe { &mut *l.state.get() };
+        if let Some(cap) = st.diag_gfx_cap.take() {
+            crate::diag_shader_capture::after_gfx_draw(cl, unsafe { l.cl7() }, cap);
+        }
     }
     unsafe { cl.ResourceBarrier(bs) };
 }
@@ -3900,6 +4101,9 @@ unsafe fn emit_single_tex_barrier(
     };
     TOTAL_ENH_BARRIERS.fetch_add(1, Ordering::Relaxed);
     crate::profile::note_d3d_barrier(1);
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::note_tex_barrier(res.as_raw() as usize, lay_after);
+    }
     unsafe {
         cl7.Barrier(std::slice::from_ref(&grp));
         std::mem::ManuallyDrop::drop(&mut tb.pResource);
@@ -3996,7 +4200,7 @@ unsafe fn record_readback_copy_into_view(
         }
     }
 
-    let prof_rb = if l.kind != 3 && crate::profile::in_window() {
+    let prof_rb = if l.kind != 3 && crate::profile::pass_ts_active() {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_begin_special(
             cl,
@@ -4311,15 +4515,15 @@ pub unsafe fn water_query_post_dispatch(item_158: *mut u8, a1: *const u8, a2: *c
     unsafe { record_image_readback_if_bound(ctx, img, "WaterQuery_Disp") };
 }
 
-/// Native EXE patch (`0x035916d9` in `sr_tracing_main 0x035915a0`): clears the aliased half-res
-/// Specular Reflection radiance targets (`0x0876e210[0..3]`: Opaque #324 / Water #300 / Alpha #312)
-/// in-place in `UNORDERED_ACCESS` layout via `ClearUnorderedAccessViewFloat` (zero `UAV <-> RT`
-/// layout transitions and zero Graphics/Compute pipe switches).
-pub unsafe fn sr_clear_radiance(ctx: *mut u8, mode: u32) {
-    if ctx.is_null() || mode >= 3 { return; }
-    let base = big0::exe_base();
-    if base == 0 || !matches!(unsafe { *ctx.add(0x12295) }, 1 | 2) { return; }
-    let rt = unsafe { *((base + 0x0876_e210 + (mode as usize) * 8) as *const *mut u8) };
+/// Clears a single SR radiance UAV target (`*(base + rt_ptr_rva)` -> `img = *(rt + 0x08)`)
+/// in-place in `UNORDERED_ACCESS` layout via `ClearUnorderedAccessViewFloat`.
+unsafe fn sr_clear_single_uav_target(
+    ctx: *mut u8,
+    base: usize,
+    rt_ptr_rva: usize,
+    slot_mode: usize,
+) {
+    let rt = unsafe { *((base + rt_ptr_rva) as *const *mut u8) };
     if rt.is_null() { return; }
     let img = unsafe { *(rt.add(0x08) as *const *mut u8) };
     if img.is_null() { return; }
@@ -4327,7 +4531,7 @@ pub unsafe fn sr_clear_radiance(ctx: *mut u8, mode: u32) {
     let Some(res) = borrow_native_res(d3d_res_raw) else { return };
     if (unsafe { res.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0 { return; }
     let Some(g) = device::gpu() else { return };
-    let Some((gpu_h, cpu_h)) = descriptors::ensure_sr_clear_uav_handles(g, mode as usize, &res) else { return };
+    let Some((gpu_h, cpu_h)) = descriptors::ensure_sr_clear_uav_handles(g, slot_mode, &res) else { return };
     let sub_ctx = unsafe { ctx.add(0x12780) };
     let pool_id = unsafe { *(img.add(0x12) as *const u16) };
     let in_pool = pool_id.wrapping_sub(1) < unsafe { *((base + 0x0a94_3ab8) as *const u16) };
@@ -4343,7 +4547,7 @@ pub unsafe fn sr_clear_radiance(ctx: *mut u8, mode: u32) {
     let Some(cl) = (unsafe { l.cl() }) else { return };
     let is_comp = to_native_list_type(l.kind) == D3D12_COMMAND_LIST_TYPE_COMPUTE;
     let shader_sync = if is_comp { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
-    let prof_sr = if l.kind != 3 && crate::profile::in_window() {
+    let prof_sr = if l.kind != 3 && crate::profile::pass_ts_active() {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_begin_special(
             cl,
@@ -4398,6 +4602,22 @@ pub unsafe fn sr_clear_radiance(ctx: *mut u8, mode: u32) {
     if prof_sr {
         let st = unsafe { &mut *l.state.get() };
         crate::profile::pass_ts_end_special(cl, &mut st.prof_pass);
+    }
+}
+
+/// Native EXE patch (`0x035916d9` in `sr_tracing_main 0x035915a0`): clears the aliased
+/// Specular Reflection radiance targets (`0x0876e210[0..3]`: Opaque #324 / Water #300 / Alpha #312)
+/// in-place in `UNORDERED_ACCESS` layout via `ClearUnorderedAccessViewFloat` (zero `UAV <-> RT`
+/// layout transitions and zero Graphics/Compute pipe switches). When `mode == 0` (Opaque), also
+/// defensively clears `0x0876e310[0]` (SpatialFilter output UAV) so `CS_TemporalResolve2`'s 5x5
+/// neighborhood never samples stale aliased / NaN texels across matte-to-reflective tile borders.
+pub unsafe fn sr_clear_radiance(ctx: *mut u8, mode: u32) {
+    if ctx.is_null() || mode >= 3 { return; }
+    let base = big0::exe_base();
+    if base == 0 || !matches!(unsafe { *ctx.add(0x12295) }, 1 | 2) { return; }
+    unsafe { sr_clear_single_uav_target(ctx, base, 0x0876_e210 + (mode as usize) * 8, mode as usize) };
+    if mode == 0 {
+        unsafe { sr_clear_single_uav_target(ctx, base, 0x0876_e310, 3) };
     }
 }
 

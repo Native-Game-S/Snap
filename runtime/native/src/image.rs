@@ -803,6 +803,9 @@ fn alloc_internal_dsv(
         }
     };
     unsafe { g.device.CreateDepthStencilView(res, Some(&dsv_desc), handle) };
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::note_dsv_created(handle.ptr, res.as_raw() as usize, Some(dsv_desc));
+    }
     Some(handle)
 }
 

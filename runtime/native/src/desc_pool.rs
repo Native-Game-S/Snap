@@ -842,6 +842,9 @@ pub(crate) fn create_big0_raw_srv_into(
     unsafe {
         device.CreateShaderResourceView(Some(big0_res), Some(&sd), dst);
     }
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::note_srv_cpu(dst.ptr, big0_res.as_raw() as usize, Some(&sd));
+    }
 }
 
 impl Big0RawPools {
@@ -1014,6 +1017,9 @@ impl Big0RawPools {
                     src,
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 );
+            }
+            if crate::diag_shader_capture::enabled() {
+                crate::diag_shader_capture::note_desc_mirror(src.ptr, gpu_slot);
             }
             if let Some(t) = copy_t {
                 crate::profile::note_pc_table_copy(t.elapsed().as_nanos() as u64);

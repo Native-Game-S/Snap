@@ -1,0 +1,21 @@
+[package]
+name = "shader_verify"
+version.workspace = true
+edition.workspace = true
+description = "Clean-room non-GPL D3D12 WARP/HW offline shader equivalence verifier (§7.4 layered precision gates)"
+
+[dependencies]
+anyhow = "1.0"
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+zlib-rs = "0.6"

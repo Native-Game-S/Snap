@@ -439,7 +439,7 @@ impl Module {
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             let mut trimmed_any = false;
-            for _ in 0..4 {
+            for _ in 0..2 {
                 if !self.trim_max_min_signed_zero_guard() {
                     break;
                 }
@@ -3348,6 +3348,32 @@ impl Module {
     /// including constant-folded forms when one operand is `±0.0`) and returns
     /// `Some((r, a, b))` where `r` is the underlying `FMax`/`FMin` result.
     fn match_max_min_zero_guard(&self, sel_id: u32) -> Option<(V, V, V)> {
+        if self.tags.get(&sel_id) == Some(&super::Tag::MaxMinZeroGuard) {
+            match self.insts[sel_id as usize].op {
+                Op::Select(_, _, r) => {
+                    if let V::Inst(ri) = r
+                        && let Op::Call(rf, rargs) = &self.insts[ri as usize].op
+                        && self.funcs[*rf as usize].name == "dx.op.binary.f32"
+                        && rargs.len() == 3
+                        && matches!(self.int_k(rargs[0]), Some((32, 35 | 36)))
+                    {
+                        return Some((r, rargs[1], rargs[2]));
+                    }
+                }
+                Op::BinStrict(Bin::Add, r, z) => {
+                    if matches!(z, V::Const(k) if matches!(self.consts[k as usize].1, Const::Float(0)))
+                        && let V::Inst(ri) = r
+                        && let Op::Call(rf, rargs) = &self.insts[ri as usize].op
+                        && self.funcs[*rf as usize].name == "dx.op.binary.f32"
+                        && rargs.len() == 3
+                        && self.int_k(rargs[0]) == Some((32, 35))
+                    {
+                        return Some((r, rargs[1], rargs[2]));
+                    }
+                }
+                _ => {}
+            }
+        }
         let Op::Select(cond_v, signed_v, r) = self.insts[sel_id as usize].op else {
             return None;
         };
@@ -3408,6 +3434,9 @@ impl Module {
             matches!(
                 iv,
                 V::Inst(ii) if matches!(self.insts[ii as usize].op, Op::Cast(Cast::Bitcast, src) if src == fv)
+            ) || matches!(
+                fv,
+                V::Inst(fi) if matches!(self.insts[fi as usize].op, Op::Cast(Cast::Bitcast, src) if src == iv)
             )
         };
 
@@ -3450,15 +3479,97 @@ impl Module {
         Some((r, a, b))
     }
 
+    /// True if `v` can never evaluate to `-0.0` (including negative subnormals
+    /// flushed to `-0.0` under FTZ), proven strictly from operations that hold
+    /// even if all elidable Wave32 `max_min` guards are removed.
+    fn mod_cannot_be_neg_zero_f32(&self, v: V, depth: u8) -> bool {
+        if let V::Const(k) = v
+            && let Const::Float(bits) = self.consts[k as usize].1
+        {
+            return (bits & 0x8000_0000) == 0 || (bits & 0x7F80_0000) != 0;
+        }
+        let min_pos = f64::from(f32::MIN_POSITIVE);
+        if self
+            .f32_finite_range(v, depth)
+            .is_some_and(|(lo, hi)| lo >= min_pos || hi <= -min_pos)
+        {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(id) = v else { return false };
+        match &self.insts[id as usize].op {
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => true,
+            Op::Cast(Cast::Bitcast, src) => {
+                let V::Inst(sid) = *src else { return false };
+                if let Op::Cast(Cast::Bitcast, orig) = self.insts[sid as usize].op {
+                    self.mod_cannot_be_neg_zero_f32(orig, depth - 1)
+                } else {
+                    false
+                }
+            }
+            Op::Select(_, t, f) => {
+                self.mod_cannot_be_neg_zero_f32(*t, depth - 1)
+                    && self.mod_cannot_be_neg_zero_f32(*f, depth - 1)
+            }
+            Op::Bin(Bin::Add, a, b) | Op::BinStrict(Bin::Add, a, b) => {
+                matches!(self.types[self.insts[id as usize].ty.0 as usize], TypeDef::Float)
+                    && self.tags.get(&id) != Some(&super::Tag::MaxMinZeroGuard)
+                    && (matches!(*a, V::Const(k) if matches!(self.consts[k as usize].1, Const::Float(0)))
+                        || matches!(*b, V::Const(k) if matches!(self.consts[k as usize].1, Const::Float(0)))
+                        || (self.f32_finite_range(*a, depth - 1).is_some_and(|(lo, _)| lo >= 0.0)
+                            && self.f32_finite_range(*b, depth - 1).is_some_and(|(lo, _)| lo >= 0.0)
+                            && (self.mod_cannot_be_neg_zero_f32(*a, depth - 1)
+                                || self.mod_cannot_be_neg_zero_f32(*b, depth - 1))))
+            }
+            Op::Call(fid, args) => match self.funcs[*fid as usize].name.as_str() {
+                "dx.op.unary.f32" if args.len() >= 2 => match self.int_k(args[0]) {
+                    Some((32, 6 | 21 | 25)) => true, // FAbs, Exp, Rsqrt
+                    Some((32, 7 | 24)) => self.mod_cannot_be_neg_zero_f32(args[1], depth - 1),
+                    _ => false,
+                },
+                "dx.op.binary.f32" if args.len() >= 3 => match self.int_k(args[0]) {
+                    Some((32, 35)) => {
+                        (self.mod_cannot_be_neg_zero_f32(args[1], depth - 1)
+                            && self.mod_cannot_be_neg_zero_f32(args[2], depth - 1))
+                            || self.f32_finite_range(args[1], depth - 1).is_some_and(|(lo, _)| lo >= min_pos)
+                            || self.f32_finite_range(args[2], depth - 1).is_some_and(|(lo, _)| lo >= min_pos)
+                    }
+                    Some((32, 36)) => {
+                        self.mod_cannot_be_neg_zero_f32(args[1], depth - 1)
+                            && self.mod_cannot_be_neg_zero_f32(args[2], depth - 1)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// True if `v` can never evaluate to `+0.0` (including positive subnormals
+    /// flushed to `+0.0` under FTZ).
+    fn mod_cannot_be_pos_zero_f32(&self, v: V, depth: u8) -> bool {
+        if let V::Const(k) = v
+            && let Const::Float(bits) = self.consts[k as usize].1
+        {
+            return (bits & 0x8000_0000) != 0 || (bits & 0x7F80_0000) != 0;
+        }
+        let min_pos = f64::from(f32::MIN_POSITIVE);
+        self.f32_finite_range(v, depth)
+            .is_some_and(|(lo, hi)| lo >= min_pos || hi <= -min_pos)
+    }
+
     /// Elides Wave32 `max_min` signed-zero fixup `select`s whenever post-fold
-    /// interval bounds prove at least one operand is strictly normal non-zero,
-    /// OR every live transitive user of the `select` is provably invariant to
-    /// `+0.0` vs `-0.0` (e.g. `FCmp`, `FAbs`, `Cos`, `Exp`, `Log`, `FpToSi`,
-    /// `FpToUi`, `FAdd`/`FSub` with a finite normal non-zero constant, or chains
-    /// of `FAdd`/`FSub`/`FMul`/`FMad`/`FMax`/`FMin`/`Saturate`/`Round`/`Sin`/
-    /// `Sqrt`/`Dot`/`Select`/`Phi` feeding such sinks). Never elides when any
-    /// user reads raw sign bits (`Bitcast`), divides (`Div`/`Rcp`/`Rsqrt`),
-    /// converts to f16 (`legacyF32ToF16`), takes `Frc`, or stores/samples.
+    /// interval/sign bounds prove `{a, b}` can never be `{+0.0, -0.0}`, OR every
+    /// live transitive user in the greatest-fixed-point elided module is provably
+    /// invariant to `+0.0` vs `-0.0` (including chained `max_min` trees, loop-carried
+    /// `Phi` accumulators, `f32 -> bitcast -> i32 Phi/Select -> bitcast -> f32`
+    /// transports, `sample*`/`textureGather*` coordinates, `FAdd`/`FSub`/`FMad`
+    /// with non-matching zero sign, and `FDiv`/`FDivArcp` numerators). Never elides
+    /// when any live user inspects raw sign bits, divides by `cur`, converts to
+    /// f16 (`legacyF32ToF16`), takes `Frc`/`Rsqrt`, or stores to memory/output.
     fn trim_max_min_signed_zero_guard(&mut self) -> bool {
         let n = self.insts.len();
         if n == 0 {
@@ -3478,23 +3589,21 @@ impl Module {
                 });
             }
         }
-        let is_finite_nonzero_fconst = |v: V| -> bool {
-            let V::Const(k) = v else { return false };
-            let Const::Float(bits) = self.consts[k as usize].1 else {
-                return false;
-            };
-            let exp = bits & 0x7F80_0000;
-            exp != 0 && exp != 0x7F80_0000
-        };
+
         let min_pos = f64::from(f32::MIN_POSITIVE);
         let range_nonzero = |v: V| -> bool {
             self.f32_finite_range(v, 6)
                 .is_some_and(|(lo, hi)| lo >= min_pos || hi <= -min_pos)
         };
 
-        let mut repl: Vec<Option<V>> = vec![None; n];
-        let mut changed = false;
-
+        // Step 1: Collect all matched Wave32 `max_min` guards. Guards whose
+        // operands can never be `{+0.0, -0.0}` are unconditionally elidable;
+        // the rest start in the optimistic candidate set `cand` and shrink
+        // monotonically via greatest-fixed-point until every surviving guard
+        // in `cand` has zero live ±0-sensitive transitive users.
+        let mut uncond: Vec<(u32, V)> = Vec::new();
+        let mut cand_list: Vec<(u32, V)> = Vec::new();
+        let mut in_elide = vec![false; n];
         for blk in &self.blocks {
             for &sel_id in &blk.body {
                 let Some((r, a, b)) = self.match_max_min_zero_guard(sel_id) else {
@@ -3503,90 +3612,248 @@ impl Module {
                 if term_used[sel_id as usize] {
                     continue;
                 }
-                let mut can_elide = range_nonzero(a) || range_nonzero(b);
-                if !can_elide {
-                    // Bounded DFS over all transitive users of `sel_id`.
-                    let mut stack = vec![sel_id];
-                    let mut visited = HashSet::new();
-                    visited.insert(sel_id);
-                    let mut all_safe = true;
-                    while let Some(cur) = stack.pop() {
-                        if visited.len() > 64 {
+                if range_nonzero(a)
+                    || range_nonzero(b)
+                    || (self.mod_cannot_be_neg_zero_f32(a, 6)
+                        && self.mod_cannot_be_neg_zero_f32(b, 6))
+                {
+                    uncond.push((sel_id, r));
+                    in_elide[sel_id as usize] = true;
+                } else {
+                    cand_list.push((sel_id, r));
+                    in_elide[sel_id as usize] = true;
+                }
+            }
+        }
+        if uncond.is_empty() && cand_list.is_empty() {
+            return false;
+        }
+
+        // Precompute `r` operand for every currently elided `sel_id` so liveness
+        // in `M(in_elide)` ignores `cond_v` and `signed_v` of elided guards.
+        let mut elide_r: Vec<Option<V>> = vec![None; n];
+        for &(id, r) in uncond.iter().chain(&cand_list) {
+            elide_r[id as usize] = Some(r);
+        }
+
+        // Greatest fixed point: shrink `cand_list` whenever any candidate
+        // reaches a live ±0-sensitive user in `M(in_elide)`.
+        let effects = self.effects();
+        let reached = self.reached();
+        let mut live = vec![false; n];
+        let mut live_work: Vec<u32> = Vec::new();
+        loop {
+            live.fill(false);
+            live_work.clear();
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term
+                    && !live[c as usize]
+                {
+                    live[c as usize] = true;
+                    live_work.push(c);
+                }
+                for &id in &blk.body {
+                    if self.has_effect(&effects, id) && !live[id as usize] {
+                        live[id as usize] = true;
+                        live_work.push(id);
+                    }
+                }
+            }
+            while let Some(id) = live_work.pop() {
+                if in_elide[id as usize] {
+                    if let Some(V::Inst(ri)) = elide_r[id as usize]
+                        && !live[ri as usize]
+                    {
+                        live[ri as usize] = true;
+                        live_work.push(ri);
+                    }
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && !live[src as usize]
+                    {
+                        live[src as usize] = true;
+                        live_work.push(src);
+                    }
+                });
+            }
+
+            let mut removed_any = false;
+            for &(sel_id, _) in &cand_list {
+                if !in_elide[sel_id as usize] {
+                    continue;
+                }
+                if !live[sel_id as usize] {
+                    continue;
+                }
+                // Bounded DFS over all live transitive users in `M(in_elide)`.
+                // State `(inst_id, as_i32_bits)`: `false` = f32 value, `true` = i32
+                // carrying raw f32 bits across Bitcast -> Phi/Select -> Bitcast.
+                let mut stack = vec![(sel_id, false)];
+                let mut visited: HashSet<(u32, bool)> = HashSet::new();
+                visited.insert((sel_id, false));
+                let mut all_safe = true;
+                while let Some((cur, as_i32)) = stack.pop() {
+                    if visited.len() > 256 {
+                        all_safe = false;
+                        break;
+                    }
+                    let cur_v = V::Inst(cur);
+                    for &uid in &users[cur as usize] {
+                        if !live[uid as usize] {
+                            continue;
+                        }
+                        if term_used[uid as usize] {
                             all_safe = false;
                             break;
                         }
-                        for &uid in &users[cur as usize] {
-                            if term_used[uid as usize] {
-                                all_safe = false;
-                                break;
-                            }
-                            let cur_v = V::Inst(cur);
-                            let action = match &self.insts[uid as usize].op {
-                                // Float comparisons treat +0.0 and -0.0 identically.
-                                Op::Cmp(p, _, _) if *p <= 15 => 0u8,
-                                // Float-to-int conversions map both +0.0 and -0.0 to 0.
-                                Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => 0,
-                                Op::Bin(Bin::Add | Bin::Sub, x, y)
-                                | Op::BinStrict(Bin::Add | Bin::Sub, x, y) => {
-                                    let other_nonzero = (*x == cur_v && is_finite_nonzero_fconst(*y))
-                                        || (*y == cur_v && is_finite_nonzero_fconst(*x));
-                                    if other_nonzero { 0 } else { 1 }
+                        // An elided guard `uid` acts purely as forwarding its `r`
+                        // operand (`cond_v` and `signed_v` are dead in `M(in_elide)`).
+                        if in_elide[uid as usize] {
+                            if elide_r[uid as usize] == Some(cur_v) && !as_i32 {
+                                if visited.insert((uid, false)) {
+                                    stack.push((uid, false));
                                 }
-                                Op::Bin(Bin::Mul, _, _) | Op::BinStrict(Bin::Mul, _, _) => 1,
-                                Op::Select(c, _, _) if *c != cur_v => 1,
-                                Op::Phi(_) => 1,
+                            }
+                            continue;
+                        }
+                        let uid_is_f32 =
+                            matches!(self.types[self.insts[uid as usize].ty.0 as usize], TypeDef::Float);
+                        let next_state: Option<Option<bool>> = if as_i32 {
+                            match &self.insts[uid as usize].op {
+                                Op::Cast(Cast::Bitcast, _) if uid_is_f32 => Some(Some(false)),
+                                Op::Phi(_) => Some(Some(true)),
+                                Op::Select(c, _, _) if *c != cur_v => Some(Some(true)),
+                                _ => None,
+                            }
+                        } else {
+                            match &self.insts[uid as usize].op {
+                                // Float comparisons treat +0.0 and -0.0 identically.
+                                Op::Cmp(p, _, _) if *p <= 15 => Some(None),
+                                // Float-to-int conversions map both +0.0 and -0.0 to 0.
+                                Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => Some(None),
+                                // Raw f32->i32 bitcast: safe iff it only transports bits
+                                // through i32 Phi/Select back to f32 Bitcast.
+                                Op::Cast(Cast::Bitcast, _)
+                                    if matches!(
+                                        self.types[self.insts[uid as usize].ty.0 as usize],
+                                        TypeDef::Int(32)
+                                    ) =>
+                                {
+                                    Some(Some(true))
+                                }
+                                Op::Bin(Bin::Add, x, y) | Op::BinStrict(Bin::Add, x, y) if uid_is_f32 => {
+                                    let safe_sink = (*x == cur_v
+                                        && *y != cur_v
+                                        && self.mod_cannot_be_neg_zero_f32(*y, 6))
+                                        || (*y == cur_v
+                                            && *x != cur_v
+                                            && self.mod_cannot_be_neg_zero_f32(*x, 6));
+                                    if safe_sink { Some(None) } else { Some(Some(false)) }
+                                }
+                                Op::Bin(Bin::Sub, x, y) | Op::BinStrict(Bin::Sub, x, y) if uid_is_f32 => {
+                                    let safe_sink = (*x == cur_v
+                                        && *y != cur_v
+                                        && self.mod_cannot_be_pos_zero_f32(*y, 6))
+                                        || (*y == cur_v
+                                            && *x != cur_v
+                                            && self.mod_cannot_be_neg_zero_f32(*x, 6));
+                                    if safe_sink { Some(None) } else { Some(Some(false)) }
+                                }
+                                Op::Bin(Bin::Mul, _, _) | Op::BinStrict(Bin::Mul, _, _) if uid_is_f32 => {
+                                    Some(Some(false))
+                                }
+                                // Float division numerator: (±0.0)/den only differs in zero sign.
+                                // Denominator can produce +Inf vs -Inf -> keep unsafe!
+                                Op::FDivArcp(num, den)
+                                | Op::Bin(Bin::SDiv, num, den)
+                                | Op::BinStrict(Bin::SDiv, num, den)
+                                    if uid_is_f32 && *num == cur_v && *den != cur_v =>
+                                {
+                                    Some(Some(false))
+                                }
+                                Op::Select(c, _, _) if *c != cur_v => Some(Some(false)),
+                                Op::Phi(_) => Some(Some(false)),
                                 Op::Call(fid, args) => match self.funcs[*fid as usize].name.as_str() {
-                                    "dx.op.isSpecialFloat.f32" => 0,
+                                    "dx.op.isSpecialFloat.f32"
+                                    | "dx.op.sample.f32"
+                                    | "dx.op.sampleBias.f32"
+                                    | "dx.op.sampleLevel.f32"
+                                    | "dx.op.sampleGrad.f32"
+                                    | "dx.op.sampleCmp.f32"
+                                    | "dx.op.sampleCmpLevelZero.f32"
+                                    | "dx.op.textureGather.f32"
+                                    | "dx.op.textureGatherCmp.f32"
+                                    | "dx.op.calculateLOD" => Some(None),
                                     "dx.op.unary.f32" if args.len() >= 2 => match self.int_k(args[0]) {
                                         // FAbs, Cos, Exp, Log: bit-identical for +0.0 and -0.0.
-                                        Some((32, 6 | 12 | 21 | 23)) => 0,
+                                        Some((32, 6 | 12 | 21 | 23)) => Some(None),
                                         // Saturate, Sin, Sqrt, Round_*: only sign of zero can differ.
-                                        Some((32, 7 | 13 | 24 | 26..=29)) => 1,
-                                        _ => 2,
+                                        Some((32, 7 | 13 | 24 | 26..=29)) => Some(Some(false)),
+                                        _ => None,
                                     },
                                     "dx.op.binary.f32"
                                         if args.len() >= 3
                                             && matches!(self.int_k(args[0]), Some((32, 35 | 36))) =>
                                     {
-                                        1
+                                        Some(Some(false))
                                     }
                                     "dx.op.tertiary.f32"
                                         if args.len() >= 4 && self.int_k(args[0]) == Some((32, 46)) =>
                                     {
-                                        if args[3] != cur_v && is_finite_nonzero_fconst(args[3]) {
-                                            0
+                                        if args[3] != cur_v
+                                            && self.mod_cannot_be_neg_zero_f32(args[3], 6)
+                                        {
+                                            Some(None)
                                         } else {
-                                            1
+                                            Some(Some(false))
                                         }
                                     }
-                                    "dx.op.dot2.f32" | "dx.op.dot3.f32" | "dx.op.dot4.f32" => 1,
-                                    _ => 2,
-                                },
-                                _ => 2,
-                            };
-                            match action {
-                                0 => {} // Terminal safe sink
-                                1 => {
-                                    if visited.insert(uid) {
-                                        stack.push(uid);
+                                    "dx.op.dot2.f32" | "dx.op.dot3.f32" | "dx.op.dot4.f32" => {
+                                        Some(Some(false))
                                     }
-                                }
-                                _ => {
-                                    all_safe = false;
-                                    break;
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        };
+                        match next_state {
+                            Some(None) => {} // Terminal safe sink
+                            Some(Some(next_i32)) => {
+                                if visited.insert((uid, next_i32)) {
+                                    stack.push((uid, next_i32));
                                 }
                             }
-                        }
-                        if !all_safe {
-                            break;
+                            None => {
+                                all_safe = false;
+                                break;
+                            }
                         }
                     }
-                    can_elide = all_safe;
+                    if !all_safe {
+                        break;
+                    }
                 }
-                if can_elide {
-                    repl[sel_id as usize] = Some(r);
-                    changed = true;
+                if !all_safe {
+                    in_elide[sel_id as usize] = false;
+                    removed_any = true;
                 }
+            }
+            if !removed_any {
+                break;
+            }
+        }
+
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut changed = false;
+        for &(sel_id, r) in uncond.iter().chain(&cand_list) {
+            if in_elide[sel_id as usize] {
+                repl[sel_id as usize] = Some(r);
+                changed = true;
             }
         }
         if !changed {
@@ -7766,5 +8033,119 @@ mod tests {
             }
         }
         assert!(checked_sample && checked_level);
+    }
+
+    #[test]
+    fn trim_max_min_zero_guard_gfp_chains_loops_bitcasts_and_pzero_add() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        let b0 = s.entry;
+        let loop_b = s.m.new_block();
+        let exit_b = s.m.new_block();
+        let (i32t, f32t) = (s.t.i32, s.t.f32);
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k4 = s.m.i32(4);
+        let mask1 = s.m.i8(1);
+        let iu = s.m.undef(i32t);
+        let uav = s.root_uav_handle(0);
+
+        let load_i = |s: &mut crate::emit::shader::Shader, blk: usize, off: u32| -> V {
+            let ko = s.m.i32(off);
+            let l = s.op(blk, "rawBufferLoad.i32", super::Attr::ReadOnly, s.t.res_ret, 139, &[uav, ko, iu, mask1, k4]);
+            s.m.extract(blk, l, 0)
+        };
+        let load_f = |s: &mut crate::emit::shader::Shader, blk: usize, off: u32| -> V {
+            let i = load_i(s, blk, off);
+            s.m.cast(blk, super::Cast::Bitcast, i, f32t)
+        };
+
+        let emit_max_guard = |s: &mut crate::emit::shader::Shader, blk: usize, a: V, bv: V| -> V {
+            let r = s.op(blk, "binary.f32", super::Attr::ReadNone, f32t, 35, &[a, bv]);
+            let ia = s.m.cast(blk, super::Cast::Bitcast, a, i32t);
+            let ib = s.m.cast(blk, super::Cast::Bitcast, bv, i32t);
+            let either = s.m.bin(blk, super::Bin::Or, ia, ib);
+            let mag = s.m.i32(0x7FFF_FFFF);
+            let m = s.m.bin(blk, super::Bin::And, either, mag);
+            let zeros = s.m.cmp(blk, super::pred::EQ, m, k0);
+            let sign = s.m.bin(blk, super::Bin::And, ia, ib);
+            let signed = s.m.cast(blk, super::Cast::Bitcast, sign, f32t);
+            let sel = s.m.select(blk, zeros, signed, r);
+            s.m.tag(sel, super::super::Tag::MaxMinZeroGuard);
+            sel
+        };
+
+        let pzero = s.m.f32(0);
+        let fhalf = s.m.f32(0.5f32.to_bits());
+
+        // Case A (ELIDE ALL 6): 6-deep chain of Bitcast-loaded operands feeding FAdd(+0.0) -> raw store.
+        // Because FAdd(+0.0) neutralizes -0.0 -> +0.0, all 6 guards collapse completely!
+        let mut chain = load_f(&mut s, b0, 0);
+        for i in 1..=6u32 {
+            let nxt = load_f(&mut s, b0, i * 4);
+            chain = emit_max_guard(&mut s, b0, chain, nxt);
+        }
+        let chain_p0 = s.m.bin_strict(b0, super::Bin::Add, chain, pzero);
+        let chain_out = s.m.cast(b0, super::Cast::Bitcast, chain_p0, i32t);
+
+        // Case B (ELIDE): tagged `FMax(x, +0.0) + +0.0` feeding FDivArcp NUMERATOR -> FCmp -> store.
+        let xb = load_f(&mut s, b0, 28);
+        let yb = load_f(&mut s, b0, 32);
+        let rb = s.op(b0, "binary.f32", super::Attr::ReadNone, f32t, 35, &[xb, pzero]);
+        let gb = s.m.bin_strict(b0, super::Bin::Add, rb, pzero);
+        s.m.tag(gb, super::super::Tag::MaxMinZeroGuard);
+        let div_num = s.m.fdiv_arcp(b0, gb, yb);
+        let cmp_b = s.m.cmp(b0, super::pred::OGT, div_num, fhalf);
+        let out_b = s.m.select(b0, cmp_b, k4, k0);
+
+        // Case C (KEEP): tagged `FMax(x, +0.0) + +0.0` feeding FDivArcp DENOMINATOR -> store!
+        let xc = load_f(&mut s, b0, 36);
+        let rc = s.op(b0, "binary.f32", super::Attr::ReadNone, f32t, 35, &[xc, pzero]);
+        let gc = s.m.bin_strict(b0, super::Bin::Add, rc, pzero);
+        s.m.tag(gc, super::super::Tag::MaxMinZeroGuard);
+        let div_den = s.m.fdiv_arcp(b0, fhalf, gc);
+        let out_c = s.m.cast(b0, super::Cast::Bitcast, div_den, i32t);
+
+        // Case D (ELIDE LOOP): loop-carried Phi max_min accumulator -> FCmp sink (must collapse via GFP!).
+        let init_d = load_f(&mut s, b0, 40);
+        let n_iters = load_i(&mut s, b0, 44);
+        s.m.terminate(b0, super::Term::Br(loop_b));
+
+        let iv = s.m.phi(loop_b, i32t);
+        let acc = s.m.phi(loop_b, f32t);
+        let k2 = s.m.i32(2);
+        let off_d = s.m.bin(loop_b, super::Bin::Shl, iv, k2);
+        let ld_d = s.op(loop_b, "rawBufferLoad.f32", super::Attr::ReadOnly, s.t.res_ret, 139, &[uav, off_d, iu, mask1, k4]);
+        let val_d = s.m.extract(loop_b, ld_d, 0);
+        let next_acc = emit_max_guard(&mut s, loop_b, acc, val_d);
+        let next_iv = s.m.bin(loop_b, super::Bin::Add, iv, k1);
+        let cont = s.m.cmp(loop_b, super::pred::IULT, next_iv, n_iters);
+        s.m.set_phi(iv, vec![(k0, b0), (next_iv, loop_b)]);
+        s.m.set_phi(acc, vec![(init_d, b0), (next_acc, loop_b)]);
+        s.m.terminate(loop_b, super::Term::CondBr(cont, loop_b, exit_b));
+
+        let cmp_d = s.m.cmp(exit_b, super::pred::OGT, next_acc, fhalf);
+        let out_d = s.m.select(exit_b, cmp_d, k4, k0);
+        let void = s.t.void;
+        for (off, val) in [(48u32, chain_out), (52, out_b), (56, out_c), (60, out_d)] {
+            let ko = s.m.i32(off);
+            s.op(exit_b, "rawBufferStore.i32", super::Attr::NoUnwind, void, 140, &[uav, ko, iu, val, iu, iu, iu, mask1, k4]);
+        }
+        s.m.terminate(exit_b, super::Term::Ret);
+
+        s.m.optimise(ALL);
+
+        let mut remaining_guards = 0usize;
+        for blk in &s.m.blocks {
+            for &id in &blk.body {
+                if s.m.tags.get(&id) == Some(&super::super::Tag::MaxMinZeroGuard) {
+                    remaining_guards += 1;
+                }
+            }
+        }
+        assert_eq!(
+            remaining_guards, 1,
+            "Only Case C (FDivArcp denominator) guard must remain; 6-deep chain, FDiv numerator, and loop Phi must all elide"
+        );
     }
 }

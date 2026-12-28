@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NAME_MAP: OnceLock<FxHashMap<[u8; 16], Box<str>>> = OnceLock::new();
 static COMP_NAME_MAP: OnceLock<FxHashMap<u64, Box<str>>> = OnceLock::new();
+static GFX_NAME_MAP: OnceLock<FxHashMap<u64, Box<str>>> = OnceLock::new();
 static SHADERS_NAMES_RAM_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -77,6 +78,87 @@ fn comp_shader_names() -> &'static FxHashMap<u64, Box<str>> {
         }
         map
     })
+}
+
+fn gfx_shader_names() -> &'static FxHashMap<u64, Box<str>> {
+    GFX_NAME_MAP.get_or_init(|| {
+        let mut map = FxHashMap::default();
+        let wave = SELECTED_WAVE.get().copied().unwrap_or(64);
+        let fname = format!("shaders.gfx_names.w{wave}.tsv");
+        let path = assets_dir().join(&fname);
+        if let Ok(txt) = std::fs::read_to_string(path) {
+            for line in txt.lines() {
+                if line.starts_with('#') || line.starts_with("gfx_prog_hash") {
+                    continue;
+                }
+                let mut parts = line.splitn(3, '\t');
+                let Some(hhex) = parts.next() else { continue };
+                let _status = parts.next();
+                let Some(name) = parts.next() else { continue };
+                if let Ok(h) = u64::from_str_radix(hhex.trim(), 16) {
+                    map.insert(h, name.trim().into());
+                }
+            }
+        }
+        map
+    })
+}
+
+pub fn lookup_gfx_name(prog_hash: u64) -> Option<&'static str> {
+    gfx_shader_names().get(&prog_hash).map(|s| &**s)
+}
+
+pub fn lookup_comp_hashes_by_name(name: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    for (&h, s) in comp_shader_names() {
+        if s.split('|').any(|part| part == name) {
+            out.push(h);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Finds all `gfx_prog_hash` entries in `shaders.gfx_names.w{wave}.tsv` whose `+PS=<short_name>`
+/// matches `ps_name` (stripping trailing `_Wrapped` if present). Returns `(gfx_prog_hash, vs_short_name, has_rect_gs)`.
+pub fn lookup_gfx_hashes_by_ps_name(ps_name: &str) -> Vec<(u64, String, bool)> {
+    let short_ps = ps_name.strip_suffix("_Wrapped").unwrap_or(ps_name);
+    let mut out = Vec::new();
+    for (&h, s) in gfx_shader_names() {
+        let mut matched_ps = false;
+        let mut vs_name = String::new();
+        let mut has_rect_gs = false;
+        let body = s.split_once(':').map_or(&**s, |(_, rhs)| rhs);
+        for tok in body.split('+') {
+            if let Some(p) = tok.strip_prefix("PS=") {
+                if p == short_ps {
+                    matched_ps = true;
+                }
+            } else if let Some(v) = tok.strip_prefix("VS=") {
+                vs_name = v.to_string();
+            } else if let Some(g) = tok.strip_prefix("GS=") {
+                if g.starts_with("GS_RectList") {
+                    has_rect_gs = true;
+                }
+            }
+        }
+        if matched_ps {
+            out.push((h, vs_name, has_rect_gs));
+        }
+    }
+    out.sort_unstable_by_key(|x| x.0);
+    out
+}
+
+pub fn lookup_key_by_short_name(short_name: &str) -> Option<[u8; 16]> {
+    let wrapped = format!("{short_name}_Wrapped");
+    for (&k, s) in shader_names() {
+        let bare = s.rsplit_once(':').map_or(&**s, |(_, r)| r);
+        if &**s == short_name || &**s == wrapped || bare == short_name || bare == wrapped {
+            return Some(k);
+        }
+    }
+    None
 }
 
 pub fn lookup_name(key: &[u8; 16]) -> Option<&'static str> {

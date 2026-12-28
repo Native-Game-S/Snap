@@ -1,22 +1,22 @@
-//! Native GTA VI Display & Per-Item Graphics Settings Page (`DisplaySetting 0x8cb118f1`).
+//! Native GTA VI Display (`DisplaySetting 0x8cb118f1`) & Graphics (`GraphicsSetting 0x7a62ca2d`)
+//! Settings Pages.
 //!
-//! Zero self-drawn overlay UI, zero `data.rpf` repack, zero new top-level Tabs, zero runtime
-//! Xbox translation/emulation:
-//! - Reuses RAGE's native `SettingsMenuDataProvider` and `DisplaySetting (0x8cb118f1)` (also
-//!   handles `GraphicsSetting 0x7a62ca2d` directly if navigated).
-//! - Group 0 provides a native `RadioToggle` switcher (`显示设置` vs `画质设置`) — identical to
-//!   `ControlsSetting`'s proven `手柄 / 键盘鼠标` switcher, avoiding any 9th top-level Tab
-//!   conflict with other feature branches.
-//! - Uses 4 reflection-verified native RAGE control classes (all asserted with `offset_of!`):
-//!   * `NativeLabelStepperItem` (`cls_Special`, `0x0687ddf8`, template `0xcfc54ad4`, size `0x80`)
-//!   * `NativeIntStepperItem`   (`cls_Int`,     `0x0687e480`, template `0xe87016bd`, size `0x80`)
-//!   * `NativeFloatSliderItem`  (`cls_Float`,   `0x0687ea80`, template `0x80f3187a`, size `0x80`)
-//!   * `NativeToggleItem`       (`cls_Toggle`,  `0x0687ec00`, template `0x21fd55a2`, size `0x70`)
-//!   * `NativeRadioItem`        (`cls_Radio`,   `0x0687e030`, template `0x99337444`, size `0x58`)
-//! - Preserves native `DisplaySetting` calibration items (Brightness / Safezone) verbatim on the
-//!   Display sub-page.
-//! - Uses disjoint `CText::Get` hash range `0x7F0A_0000..=0x7F0F_FFFF` (KBM uses `0x7F01..0x7F08`).
-//! - Strictly avoids `「` and `」` (missing in GTA VI Simplified Chinese font).
+//! Zero self-drawn overlay UI, zero `data.rpf` repack, zero runtime Xbox translation/emulation:
+//! - Promoted to two independent top-level native Tabs (`显示` and `画质`) right beside each other
+//!   in `SettingsMenuDataProvider`.
+//! - Every multi-option setting uses RAGE's native `NativeIntStepperItem` (`cls_Int`, `0x0687e480`,
+//!   template `Stepper 0xe87016bd`) paired with our native `ValueConverter` (`0x7F10_xxxx`),
+//!   rendering clean short setting names on the left and live localized option text + `X / Y < >`
+//!   on the right — pixel-identical to Rockstar's own Settings tabs.
+//! - Every action row (`应用并保存`, `恢复默认设置`, 15s display confirm/revert) uses RAGE's native
+//!   `NativeButtonItem` (`cls_Button`, `0x0687d600`, template `Button 0xb45c2d5a`) with zero
+//!   radio circles.
+//! - Surfaces curated core graphics controls by default (~24 rows) with collapsible toggles for
+//!   advanced engine tuning (45 items) and expert texture streaming (14 items).
+//! - Preserves native `DisplaySetting` calibration items (Brightness / Safezone) verbatim on `显示`.
+//! - Uses disjoint `CText::Get` hash range `0x7F0A_0000..=0x7F0F_FFFF`, converter range
+//!   `0x7F10_0000..=0x7F10_FFFF`, and button transition range `0x7F18_0000..=0x7F18_00FF`.
+//! - Strictly avoids `「`, `」` (missing in SC font) and raw `<`/`>` (parsed as HTML tags).
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -35,19 +35,36 @@ use crate::pc_log;
 pub const CAT_DISPLAY_SETTING: u32 = 0x8cb1_18f1;
 pub const CAT_GRAPHICS_SETTING: u32 = 0x7a62_ca2d;
 
-pub const RADIO_GRP_GFX_SUBPAGE: u32 = 10;
-pub const RADIO_GRP_GFX_ACTION: u32 = 11;
+pub const RADIO_GRP_GFX_SUBPAGE: u32 = 20;
+pub const RADIO_GRP_GFX_ACTION: u32 = 21;
 
 pub const GFX_HASH_NS_MIN: u32 = 0x7F0A_0000;
 pub const GFX_HASH_NS_MAX: u32 = 0x7F0F_FFFF;
 
+pub const GFX_CONV_NS_MIN: u32 = 0x7F10_0000;
+pub const GFX_CONV_NS_MAX: u32 = 0x7F10_FFFF;
+
+pub const GFX_BTN_TRANSITION_MIN: u32 = 0x7F18_0000;
+pub const GFX_BTN_TRANSITION_MAX: u32 = 0x7F18_00FF;
+pub const GFX_BTN_APPLY: u32 = 0x7F18_0001;
+pub const GFX_BTN_RESET: u32 = 0x7F18_0002;
+pub const GFX_BTN_CONFIRM_DISPLAY: u32 = 0x7F18_0003;
+pub const GFX_BTN_REVERT_DISPLAY: u32 = 0x7F18_0004;
+
+pub const H_GFX_TAB_TITLE: u32 = 0x7F0A_00F0;
+const H_FOLD_COLLAPSED: u32 = 0x7F0A_00F1;
+const H_FOLD_EXPANDED: u32 = 0x7F0A_00F2;
+
 const LAYOUT_STANDARD_LIST: u32 = 0xe4df_46d5;
 
+#[allow(dead_code)]
 const TEMPLATE_RADIO: u32 = 0x9933_7444;
 const TEMPLATE_SLIDER: u32 = 0x80f3_187a;
 const TEMPLATE_TOGGLE: u32 = 0x21fd_55a2;
 const TEMPLATE_INT_STEPPER: u32 = 0xe870_16bd;
+#[allow(dead_code)]
 const TEMPLATE_LABEL_STEPPER: u32 = 0xcfc5_4ad4;
+const TEMPLATE_BUTTON: u32 = 0xb45c_2d5a;
 
 const CONVERTER_FLOAT_DEFAULT: u32 = 0x0d2a_5170;
 const CONVERTER_TOGGLE_ONOFF: u32 = 0x471b_54f1;
@@ -55,8 +72,10 @@ const CONVERTER_TOGGLE_ONOFF: u32 = 0x471b_54f1;
 const PROP_ENABLED: u32 = 0x769b_5cd3;
 const PROP_CAN_RESTORE: u32 = 0x654f_7df1;
 const PROP_VALUE: u32 = 0xf4e5_3011;
+const PROP_MAXIMUM: u32 = 0x2463_6400;
 const PROP_INDEX: u32 = 0x3dbc_f2f4;
 const PROP_RANGE_SIZE: u32 = 0x3790_f4f2;
+#[allow(dead_code)]
 const PROP_LABEL_HASH: u32 = 0x8add_e3cc;
 
 const RVA_DP_ON_FOCUSED: usize = 0x0239_b480;
@@ -73,7 +92,6 @@ const RVA_ITEM_SRC_SET_TOTAL_ROWS: usize = 0x0230_f020;
 const RVA_ITEM_SRC_SET_SETTING_COUNT: usize = 0x05a0_eca0;
 
 const RVA_SET_BOOL_PROP: usize = 0x00b8_4c10;
-const RVA_SET_BOOL_PROP2: usize = 0x00b8_4c30;
 const RVA_SET_U32_PROP: usize = 0x0231_fbf0;
 const RVA_NOTIFY_BOOL_PROP: usize = 0x0239_eee0;
 const RVA_NOTIFY_F32_PROP: usize = 0x023a_3fa0;
@@ -90,6 +108,8 @@ const RVA_CLASS_LABEL_STEPPER_PTR: usize = 0x0687_ddf8;
 const RVA_CLASS_LABEL_STEPPER_INIT: usize = 0x05ca_54e0;
 const RVA_CLASS_INT_STEPPER_PTR: usize = 0x0687_e480;
 const RVA_CLASS_INT_STEPPER_INIT: usize = 0x05ca_5620;
+const RVA_CLASS_BUTTON_PTR: usize = 0x0687_d600;
+const RVA_CLASS_BUTTON_INIT: usize = 0x0586_2fd0;
 
 // Native RAGE SettingsItem method RVAs
 const RVA_QI_BASE: usize = 0x0239_ef20;
@@ -99,6 +119,7 @@ const RVA_GET_CLASS_FLOAT: usize = 0x0238_18e0;
 const RVA_GET_CLASS_TOGGLE: usize = 0x0238_1810;
 const RVA_GET_CLASS_LABEL_STEPPER: usize = 0x0238_1ea0;
 const RVA_GET_CLASS_INT_STEPPER: usize = 0x0238_1c20;
+const RVA_GET_CLASS_BUTTON: usize = 0x0239_fb50;
 const RVA_ISA_BASE: usize = 0x0239_ee10;
 const RVA_ISA_OBSERVED: usize = 0x023a_34d0;
 const RVA_M4_BASE: usize = 0x0239_ee40;
@@ -121,27 +142,32 @@ const RVA_DATAOBJ_GET_DESC: usize = 0x0239_eb80;
 const RVA_DATAOBJ_M2: usize = 0x0222_1120;
 const RVA_DATAOBJ_GET_EXTRA: usize = 0x0239_eb90;
 
-const MAGIC_GFX_RADIO: u32 = 0x4746_5852; // "GFXR"
-const MAGIC_GFX_STEPPER: u32 = 0x4746_5853; // "GFXS"
 const MAGIC_GFX_INT: u32 = 0x4746_5849; // "GFXI"
 const MAGIC_GFX_FLOAT: u32 = 0x4746_5846; // "GFXF"
 const MAGIC_GFX_TOGGLE: u32 = 0x4746_5854; // "GFXT"
+const MAGIC_GFX_BUTTON: u32 = 0x4746_5842; // "GFXB"
 
 // Hash sub-ranges inside 0x7F0A_0000..=0x7F0F_FFFF
 const H_SUBHDR_BASE: u32 = 0x7F0A_0000;
 const H_NAME_BASE: u32 = 0x7F0A_1000;
-const H_STEP_LBL_P0: u32 = 0x7F0B_0000;
-const H_STEP_LBL_P1: u32 = 0x7F0C_0000;
+// Right-hand option value hashes for NativeValueConverter (`base | ((field_id & 0xFF) << 8) | (opt & 0xFF)`):
+const H_VAL_OPT_P0: u32 = 0x7F0B_0000;
+const H_VAL_OPT_P1: u32 = 0x7F0C_0000;
 const H_DESC_P0: u32 = 0x7F0D_0000;
 const H_DESC_P1: u32 = 0x7F0E_0000;
 const H_ACT_NAME_P0: u32 = 0x7F0F_0000;
 const H_ACT_NAME_P1: u32 = 0x7F0F_1000;
 
+#[inline]
+fn gfx_conv_id(field: GfxField, phase: u8) -> u32 {
+    GFX_CONV_NS_MIN | (((phase & 1) as u32) << 12) | ((field as u32) & 0x0FFF)
+}
+
 // ============================================================================
 // Cross-DLL C-ABI Mirror (exact match with runtime/native/src/pc_settings.rs)
 // ============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 2;
+pub const PC_SETTINGS_CABI_VER: u32 = 3;
 const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
 const APPLY_FLAG_GRAPHICS: u32 = 1 << 2;
@@ -384,6 +410,16 @@ pub struct PcSettingsRuntimeStatusC {
     pub live_width: u32,
     pub live_height: u32,
     pub rollback_reverted_seq: u32,
+    pub fsr_ver_major: u8,
+    pub fg_ver_major: u8,
+    pub _pad_ffx_ver: [u8; 2],
+    pub fsr_ver_str: [u8; 16],
+    pub fg_ver_str: [u8; 16],
+}
+
+fn decode_cstr_fixed(buf: &[u8]) -> &str {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..end]).unwrap_or("").trim()
 }
 
 type FnGetFlat = unsafe extern "C" fn(*mut PcSettingsFlatC, *mut PcSettingsFlatC, *mut PcSettingsFlatC) -> u32;
@@ -586,12 +622,39 @@ pub struct NativeToggleItem {
     field_id: u32,
 }
 
+#[repr(C)]
+pub struct NativeButtonItem {
+    dispatch_tbl: *const usize,   // +0x00
+    info_panel_tbl: *const usize, // +0x08
+    data_obj_tbl: *const usize,   // +0x10
+    pad_18: u32,                  // +0x18
+    name_hash: u32,               // +0x1c
+    desc_hash: u32,               // +0x20
+    custom_info_box: u32,         // +0x24
+    tip_hash: u32,                // +0x28
+    extra_2c: u32,                // +0x2c
+    extra_30: u32,                // +0x30
+    template_hash: u32,           // +0x34 (= 0xb45c2d5a "Button")
+    vis_state: u8,                // +0x38
+    enabled: u8,                  // +0x39
+    can_restore_default: u8,      // +0x3a
+    pad_3b: [u8; 5],              // +0x3b..0x40
+    flags_40: [u8; 8],            // +0x40..0x48
+    transition: u32,              // +0x48 (PROP_TRANSITION = 0x47eb954c)
+    pad_4c: u32,                  // +0x4c
+    magic: u32,                   // +0x50
+    field_id: u32,                // +0x54
+}
+
 enum OwnedGfxItem {
+    #[allow(dead_code)]
     Radio(Box<NativeRadioItem>),
+    #[allow(dead_code)]
     LabelStepper(Box<NativeLabelStepperItem>),
     IntStepper(Box<NativeIntStepperItem>),
     FloatSlider(Box<NativeFloatSliderItem>),
     Toggle(Box<NativeToggleItem>),
+    Button(Box<NativeButtonItem>),
 }
 unsafe impl Send for OwnedGfxItem {}
 
@@ -603,6 +666,7 @@ impl OwnedGfxItem {
             Self::IntStepper(b) => (&mut **b as *mut NativeIntStepperItem).cast(),
             Self::FloatSlider(b) => (&mut **b as *mut NativeFloatSliderItem).cast(),
             Self::Toggle(b) => (&mut **b as *mut NativeToggleItem).cast(),
+            Self::Button(b) => (&mut **b as *mut NativeButtonItem).cast(),
         }
     }
 }
@@ -610,8 +674,11 @@ impl OwnedGfxItem {
 struct GfxDispatchTables {
     info_panel: [usize; 6],
     data_obj: [usize; 10],
+    #[allow(dead_code)]
     radio: [usize; 10],
+    #[allow(dead_code)]
     label_stepper: [usize; 10],
+    #[allow(dead_code)]
     label_stepper_obs: [usize; 3],
     int_stepper: [usize; 10],
     int_stepper_obs: [usize; 2],
@@ -619,6 +686,7 @@ struct GfxDispatchTables {
     float_obs: [usize; 2],
     toggle: [usize; 10],
     toggle_obs: [usize; 2],
+    button: [usize; 10],
 }
 
 static GFX_TABLES: OnceLock<GfxDispatchTables> = OnceLock::new();
@@ -722,6 +790,18 @@ fn gfx_tables(base: usize) -> &'static GfxDispatchTables {
             gfx_item_dtor as *const () as usize,
             gfx_toggle_on_changed as *const () as usize,
         ],
+        button: [
+            gfx_item_dtor as *const () as usize,
+            base + RVA_QI_BASE,
+            base + RVA_GET_CLASS_BUTTON,
+            base + RVA_ISA_BASE,
+            base + RVA_M4_BASE,
+            base + RVA_M5_BASE,
+            base + RVA_M6_BASE,
+            base + RVA_NOP_RET,
+            base + RVA_RADIO_UPDATE_VIS,
+            base + RVA_RADIO_REFRESH,
+        ],
     })
 }
 
@@ -733,6 +813,7 @@ unsafe fn ensure_gfx_reflection_classes(base: usize) {
         (RVA_CLASS_TOGGLE_PTR, RVA_CLASS_TOGGLE_INIT),
         (RVA_CLASS_LABEL_STEPPER_PTR, RVA_CLASS_LABEL_STEPPER_INIT),
         (RVA_CLASS_INT_STEPPER_PTR, RVA_CLASS_INT_STEPPER_INIT),
+        (RVA_CLASS_BUTTON_PTR, RVA_CLASS_BUTTON_INIT),
     ];
     for (p_rva, init_rva) in pairs {
         unsafe {
@@ -879,6 +960,8 @@ pub enum GfxField {
     ExpSlod4 = 100,
     ExpSmallCull = 101,
     ExpMaxUpgrades = 102,
+    // Curated Graphics Advanced Fold Toggle (103)
+    ShowAdvancedGfxToggle = 103,
     // Action rows (110..=113)
     ActionApply = 110,
     ActionResetPage = 111,
@@ -982,6 +1065,7 @@ const ALL_FIELDS: &[GfxField] = &[
     GfxField::ExpSlod4,
     GfxField::ExpSmallCull,
     GfxField::ExpMaxUpgrades,
+    GfxField::ShowAdvancedGfxToggle,
     GfxField::ActionApply,
     GfxField::ActionResetPage,
     GfxField::ActionConfirmDisplay,
@@ -995,110 +1079,111 @@ impl GfxField {
 
     fn is_graphics_item(self) -> bool {
         let id = self as u32;
-        (21..=87).contains(&id) || (89..=102).contains(&id)
+        (25..=87).contains(&id) || (89..=102).contains(&id)
     }
 
     pub fn zh_name(self) -> &'static str {
         match self {
             Self::SubpageDisplay => "显示设置",
-            Self::SubpageGraphics => "画质设置（逐项可调）",
+            Self::SubpageGraphics => "画质设置",
             Self::OutputMonitor => "输出显示器",
             Self::WindowMode => "显示模式",
             Self::Resolution => "分辨率",
             Self::RefreshRate => "刷新率",
             Self::FpsCap => "帧率上限",
-            Self::Vsync => "垂直同步 (VSync)",
-            Self::HdrStatus => "HDR 高动态范围输出",
+            Self::Vsync => "垂直同步",
+            Self::HdrStatus => "HDR 输出",
             Self::OsdEnabled => "性能监视器 (OSD)",
-            Self::OsdMode => "监视器显示模式",
-            Self::QuickPreset => "画质预设（一键套用）",
-            Self::UpscaleMode => "超分辨率方式",
-            Self::UpscaleQuality => "超分质量档位",
-            Self::RenderScalePct => "渲染分辨率缩放 (%)",
-            Self::FsrSharpnessPct => "FSR 锐化强度 (%)",
-            Self::FrameGenMode => "AMD FSR 帧生成",
-            Self::TaaQuality => "TAA 抗锯齿质量",
-            Self::SharpenEnabled => "画面锐化开关",
+            Self::OsdMode => "监视器视图",
+            Self::QuickPreset => "画质预设",
+            Self::UpscaleMode => "超分辨率",
+            Self::UpscaleQuality => "超分质量",
+            Self::RenderScalePct => "渲染比例 (%)",
+            Self::FsrSharpnessPct => "FSR 锐化 (%)",
+            Self::FrameGenMode => "帧生成",
+            Self::TaaQuality => "抗锯齿质量",
+            Self::SharpenEnabled => "画面锐化",
             Self::TaaSharpenIntensity => "TAA 锐化强度",
-            Self::GlobalIllumination => "全局光照 (RTGI)",
-            Self::AmbientLighting => "环境光照质量",
-            Self::LightingQuality => "综合光照质量",
-            Self::TimecycleQuality => "天气与时间周期光照",
-            Self::CsmQuality => "太阳方向光阴影 (CSM)",
-            Self::LocShadQuality => "局部光源阴影",
-            Self::SoftShad => "软阴影质量",
+            Self::GlobalIllumination => "全局光照",
+            Self::AmbientLighting => "环境光照",
+            Self::LightingQuality => "光照质量",
+            Self::TimecycleQuality => "天气与时间光照",
+            Self::CsmQuality => "太阳阴影",
+            Self::LocShadQuality => "局部阴影",
+            Self::SoftShad => "柔和阴影",
             Self::SsShadQuality => "屏幕空间接触阴影",
             Self::WorldHeightShadQuality => "远景高度图阴影",
             Self::GrassShad => "草地阴影",
-            Self::AlphaShadQuality => "半透明物体阴影",
+            Self::AlphaShadQuality => "半透明阴影",
             Self::AlphaTintedShad => "半透明着色阴影",
             Self::PtfxShad => "粒子阴影",
-            Self::RtDynShad => "光追动态物体阴影",
-            Self::RtDirShad => "光追方向光阴影",
-            Self::RtLocShad => "光追局部光阴影",
-            Self::BvhQuality => "光追 BVH 几何细节",
-            Self::ReflectionQuality => "光线追踪反射质量",
-            Self::MirrorQuality => "镜面反射质量",
-            Self::WaterLighting => "水面光照质量",
+            Self::RtDynShad => "光追动态阴影",
+            Self::RtDirShad => "光追太阳阴影",
+            Self::RtLocShad => "光追局部阴影",
+            Self::BvhQuality => "光追几何细节",
+            Self::ReflectionQuality => "反射质量",
+            Self::MirrorQuality => "镜面反射",
+            Self::WaterLighting => "水面质量",
             Self::WaterReflResX => "水面反射水平分辨率",
             Self::WaterReflResY => "水面反射垂直分辨率",
-            Self::WaterSimQuality => "水面物理模拟质量",
-            Self::WaterWaveSimLocked => "水面波浪模拟质量",
+            Self::WaterSimQuality => "水面物理模拟",
+            Self::WaterWaveSimLocked => "水面波浪模拟",
             Self::WaterTessellation => "水面网格细分",
-            Self::VolLighting => "体积雾光照质量",
-            Self::VolRaymarch => "体积雾光线步进质量",
-            Self::VolUnclamped => "解除体积雾分辨率上限",
-            Self::ParticleQuality => "粒子特效质量",
-            Self::ParticleLighting => "粒子光照质量",
-            Self::TexStreamingQuality => "贴图流送质量",
-            Self::AnisotropicFiltering => "各向异性过滤 (AF)",
-            Self::PedPropMaxTex => "行人配件最大贴图",
-            Self::VehicleMaxTex => "载具最大贴图",
-            Self::VehicleHdCount => "高清载具同时加载上限",
-            Self::WeaponMaxTex => "武器最大贴图",
-            Self::ManualMipBias => "手动 Mipmap 细节偏移",
-            Self::TexLodScaleGlobal => "全局贴图 LOD 缩放 (%)",
-            Self::LodScale => "世界几何 LOD 缩放 (%)",
-            Self::VehicleLodBias => "载具 LOD 偏移 (%)",
-            Self::Tessellation => "曲面细分质量",
-            Self::TerrainQuality => "地形网格质量",
-            Self::DeepsurfaceQuality => "深层表面位移质量",
-            Self::TreeQuality => "树木模型质量",
+            Self::VolLighting => "体积雾与云",
+            Self::VolRaymarch => "体积雾步进精度",
+            Self::VolUnclamped => "体积雾无上限分辨率",
+            Self::ParticleQuality => "粒子效果",
+            Self::ParticleLighting => "粒子光照",
+            Self::TexStreamingQuality => "纹理质量",
+            Self::AnisotropicFiltering => "各向异性过滤",
+            Self::PedPropMaxTex => "行人配件贴图",
+            Self::VehicleMaxTex => "载具贴图",
+            Self::VehicleHdCount => "高清载具上限",
+            Self::WeaponMaxTex => "武器贴图",
+            Self::ManualMipBias => "Mipmap 偏移",
+            Self::TexLodScaleGlobal => "全局贴图距离 (%)",
+            Self::LodScale => "世界几何细节 (%)",
+            Self::VehicleLodBias => "载具细节偏移 (%)",
+            Self::Tessellation => "曲面细分",
+            Self::TerrainQuality => "地形网格",
+            Self::DeepsurfaceQuality => "地表位移细节",
+            Self::TreeQuality => "树木与植被",
             Self::TreeTessellation => "树木曲面细分",
-            Self::ImposterQuality => "远景树木代理质量",
-            Self::AlphaTransmission => "植被半透明透射质量",
-            Self::DecorResShift => "场景装饰物分辨率降档",
+            Self::ImposterQuality => "远景树木代理",
+            Self::AlphaTransmission => "植被透射质量",
+            Self::DecorResShift => "场景装饰分辨率",
             Self::DecalQuality => "贴花质量",
-            Self::DamageModels => "载具与场景损伤模型",
-            Self::HairQuality => "毛发渲染质量",
+            Self::DamageModels => "损伤与破坏模型",
+            Self::HairQuality => "毛发质量",
             Self::HairGpuMemBudget => "毛发显存预算",
-            Self::HairSimQuality => "毛发物理模拟质量",
+            Self::HairSimQuality => "毛发物理模拟",
             Self::FurDisplayQuality => "皮毛显示质量",
-            Self::SssQuality => "次表面散射 (SSS)",
-            Self::DofQuality => "景深效果 (DoF)",
-            Self::MotionBlur => "动态模糊开关",
+            Self::SssQuality => "次表面散射",
+            Self::DofQuality => "景深效果",
+            Self::MotionBlur => "动态模糊",
             Self::MotionBlurScale => "动态模糊强度 (%)",
             Self::MotionBlurLimit => "动态模糊采样上限",
-            Self::LensFlaresDivExp => "镜头光晕分辨率降档",
-            Self::ShowExpertTexToggle => "显示高级贴图流送微调（14 项）",
-            Self::ExpMatHigh => "高优先级材质贴图倍率",
-            Self::ExpMatMed => "中优先级材质贴图倍率",
-            Self::ExpMatLow => "低优先级材质贴图倍率",
-            Self::ExpBuildings => "建筑贴图流送倍率",
-            Self::ExpObjects => "物件贴图流送倍率",
+            Self::LensFlaresDivExp => "镜头光晕分辨率",
+            Self::ShowAdvancedGfxToggle => "高级画质微调",
+            Self::ShowExpertTexToggle => "高级贴图流送微调",
+            Self::ExpMatHigh => "高优先级材质倍率",
+            Self::ExpMatMed => "中优先级材质倍率",
+            Self::ExpMatLow => "低优先级材质倍率",
+            Self::ExpBuildings => "建筑贴图倍率",
+            Self::ExpObjects => "物件贴图倍率",
             Self::ExpHd => "高清模型贴图倍率",
             Self::ExpOrphanHd => "独立高清贴图倍率",
             Self::ExpLod => "常规 LOD 贴图倍率",
-            Self::ExpSlod1 => "远景 SLOD1 贴图倍率",
-            Self::ExpSlod2 => "远景 SLOD2 贴图倍率",
-            Self::ExpSlod3 => "远景 SLOD3 贴图倍率",
-            Self::ExpSlod4 => "远景 SLOD4 贴图倍率",
-            Self::ExpSmallCull => "小物体贴图剔除阈值",
-            Self::ExpMaxUpgrades => "每帧最大贴图升阶数",
-            Self::ActionApply => "应用并保存设置",
+            Self::ExpSlod1 => "远景 SLOD1 倍率",
+            Self::ExpSlod2 => "远景 SLOD2 倍率",
+            Self::ExpSlod3 => "远景 SLOD3 倍率",
+            Self::ExpSlod4 => "远景 SLOD4 倍率",
+            Self::ExpSmallCull => "小物体剔除阈值",
+            Self::ExpMaxUpgrades => "每帧最大升阶数",
+            Self::ActionApply => "应用并保存",
             Self::ActionResetPage => "恢复默认设置",
-            Self::ActionConfirmDisplay => "确认保留当前显示设置",
-            Self::ActionRevertDisplay => "立即恢复原分辨率",
+            Self::ActionConfirmDisplay => "保留当前显示设置",
+            Self::ActionRevertDisplay => "还原之前显示设置",
         }
     }
 
@@ -1162,15 +1247,15 @@ impl GfxField {
             Self::OsdEnabled => "开启或关闭右上角原生 D3D12 性能监视器，与键盘 F10 快捷键实时双向同步；默认关闭且零性能开销。",
             Self::OsdMode => "切换性能监视器视图：精简模式仅显示 FPS、帧时间与 1% low；详细模式额外显示 GPU/VRAM/CPU 与当前超分及分辨率信息。",
             Self::QuickPreset => "一键填充下方全部独立画质项的快捷入口；修改任意单项后将自动切回“自定义”。极高*档位仅在明确验证安全的范围内提升，绝不启用不安全档位。",
-            Self::UpscaleMode => "选择原生时间抗锯齿 (TAA2) 或官方 PC 版 AMD FidelityFX FSR 3.1+ 超分辨率；缺少官方 DLL 时诚实回退原生 TAA2。",
+            Self::UpscaleMode => "选择原生时间抗锯齿 (TAA2) 或官方 PC 版 AMD FidelityFX FSR 超分辨率（按当前显卡自动识别启用 FSR 4 或 FSR 3.1）；缺少官方 DLL 时诚实回退原生 TAA2。",
             Self::UpscaleQuality => "选择常用超分渲染比例档位（100% 原生抗锯齿 / 75% 超高质量 / 67% 质量 / 59% 平衡 / 50% 性能），或拖动下方滑块自定义。",
             Self::RenderScalePct => "精确调整内部 3D 渲染分辨率比例（50% 至 100%）。UI 始终以原生高清画布合成不被模糊；首版禁用超过 100% 的超采样。",
-            Self::FsrSharpnessPct => "调整 FSR 3.1+ 内置 RCAS 锐化强度（0% 关闭至 100% 最强），仅在超分辨率方式设为 AMD FSR 3.1+ 时生效。",
-            Self::FrameGenMode => "使用官方 PC 版 AMD FidelityFX 显式帧生成（零代理交换链，默认关闭）。插帧仅提升显示流畅度，绝不计入原生帧率统计；开启后性能监视器将同时显示原生帧率与显示帧率。镜头切换与暂停菜单期间自动重置，绝不输出伪造重复帧。",
+            Self::FsrSharpnessPct => "调整 AMD FSR 内置 RCAS 锐化强度（0% 关闭至 100% 最强），仅在超分辨率方式设为 AMD FSR 时生效。",
+            Self::FrameGenMode => "使用官方 PC 版 AMD FidelityFX 显式帧生成（按当前显卡自动识别启用 FSR 4 机器学习帧生成或 FSR 3 帧生成，零代理交换链，默认关闭）。插帧仅提升显示流畅度，绝不计入原生帧率统计；开启后性能监视器将同时显示原生帧率与显示帧率。镜头切换与暂停菜单期间自动重置，绝不输出伪造重复帧。",
             Self::TaaQuality => "调整原生 TAA 抗锯齿采样质量。为保护时间全局光照与反射稳定性，最低限定为标准 (1)，禁止完全关闭。",
             Self::SharpenEnabled => "开关原生 TAA 后期锐化通道（CSettings +0x5b0）。关闭时下方 TAA 锐化强度滑块将置灰。",
             Self::TaaSharpenIntensity => "调整原生 TAA 后期锐化强度（CSettings +0x2c8，默认 1.00，最高 4.00）。",
-            Self::GlobalIllumination => "调整光线追踪全局光照 (RTGI) 质量（0 低 / 1 中[默认] / 2 高）。因实测极高 (3) 存在反射色彩异常，已在安全门禁中封顶为高 (2)。",
+            Self::GlobalIllumination => "调整光线追踪全局光照与反射 (RTGI/SR) 质量（0 低 / 1 中[默认] / 2 高 / 3 极高：全分辨率 RT 反射）。切换至或退出极高 (3) 需重启游戏生效，1440p 约额外占用 420 MB 显存。",
             Self::AmbientLighting => "调整环境光照与间接环境遮蔽质量，降低档位可释放部分 GPU 像素开销。",
             Self::LightingQuality => "调整场景主光源与局部光照计算质量，低档在复杂城市场景可显著节省 GPU 耗时。",
             Self::TimecycleQuality => "调整天气系统与昼夜时间周期光照采样精度。",
@@ -1230,7 +1315,8 @@ impl GfxField {
             Self::MotionBlurScale => "调整动态模糊拖影强度（0% 至 400%）。",
             Self::MotionBlurLimit => "调整动态模糊最大采样步数上限（8 至 32）。",
             Self::LensFlaresDivExp => "调整太阳与车灯镜头光晕缓冲的降采样指数（0 为全分辨率，2 为 1/4 默认）。",
-            Self::ShowExpertTexToggle => "展开或收起尾部 14 项专家级分类贴图流送微调（0x52c..0x560）；收起时不重置已修改的草稿值。",
+            Self::ShowAdvancedGfxToggle => "展开或收起全部 45 项引擎底层画质微调（含光追细项、水面反射分辨率、地形细分、毛发预算等）；收起时不重置已修改的草稿值。",
+            Self::ShowExpertTexToggle => "展开或收起 14 项专家级分类贴图流送倍率微调；收起时不重置已修改的草稿值。",
             Self::ExpMatHigh => "专家微调：高优先级材质贴图流送距离倍率（默认 1.00）。",
             Self::ExpMatMed => "专家微调：中优先级材质贴图流送距离倍率（默认 1.00）。",
             Self::ExpMatLow => "专家微调：低优先级材质贴图流送距离倍率（默认 1.00）。",
@@ -1290,22 +1376,22 @@ fn nearest_idx_f32(slice: &[f32], val: f32) -> u32 {
 }
 
 const SUBHDR_NAMES: &[&str] = &[
-    "显示与画质分类",           // 0
-    "显示输出与窗口",           // 1
-    "性能监视器 (OSD)",         // 2
-    "显示配置操作",             // 3
-    "画质预设（一键套用）",     // 4
-    "超分辨率、渲染缩放与帧生成", // 5
-    "抗锯齿与锐化",             // 6
-    "光照与全局光照",           // 7
-    "阴影与光追阴影",           // 8
-    "光追几何、反射与水面",     // 9
-    "体积雾与粒子",             // 10
-    "贴图、流送与过滤",         // 11
-    "几何、地形、植被与毛发",   // 12
-    "角色与后期效果",           // 13
-    "高级贴图流送微调（专家）", // 14
-    "画质配置操作",             // 15
+    "屏幕与输出",               // 0
+    "屏幕与输出",               // 1
+    "性能监视器",               // 2
+    "操作",                     // 3
+    "画质预设",                 // 4
+    "超分辨率与帧生成",         // 5
+    "核心画质",                 // 6
+    "高级微调",                 // 7
+    "抗锯齿与光照微调",         // 8
+    "阴影与光追微调",           // 9
+    "反射与水面微调",           // 10
+    "体积雾与粒子微调",         // 11
+    "贴图与几何微调",           // 12
+    "毛发与后期微调",           // 13
+    "专家贴图流送微调",         // 14
+    "操作",                     // 15
     "分辨率更改确认（15 秒倒计时）", // 16
 ];
 
@@ -1451,9 +1537,9 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
             dst.preset_id = 3;
         }
         4 => {
-            // Ultra*: verified safe upgrades ONLY (GI clamped to 2, wat_wave locked to 2!)
+            // Ultra: keeps GI at 2 by default (users may opt in to GI=3 full-res RT manually); wat_wave locked to 2.
             dst.preset_id = 4;
-            dst.global_illumination_quality = 2; // GI=3 hard-blocked!
+            dst.global_illumination_quality = 2;
             dst.ambient_lighting_quality = 3;
             dst.lighting_quality = 3;
             dst.timecycle_quality = 3;
@@ -1512,7 +1598,7 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
         }
     }
     dst.water_surface_wave_sim_quality = 2;
-    dst.global_illumination_quality = dst.global_illumination_quality.clamp(0, 2);
+    dst.global_illumination_quality = dst.global_illumination_quality.clamp(0, 3);
 }
 
 // ============================================================================
@@ -1528,11 +1614,12 @@ struct DisplayMonitorEntry {
 
 #[derive(Clone, Copy, Debug)]
 enum TrackedItemKind {
+    #[allow(dead_code)]
     LabelStepper,
     IntStepper,
     FloatSlider,
     Toggle,
-    ActionRadio,
+    Button,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1544,6 +1631,7 @@ struct TrackedItem {
 
 struct GfxSettingsUiState {
     selected_subpage: u8, // 0 = Display, 1 = Graphics
+    show_advanced_gfx: bool,
     show_expert_tex: bool,
     session_open: bool,
     on_our_page: bool,
@@ -1574,6 +1662,7 @@ impl GfxSettingsUiState {
         let defs = PcSettingsFlatC::fallback_series_x_defaults();
         Self {
             selected_subpage: 0,
+            show_advanced_gfx: false,
             show_expert_tex: false,
             session_open: false,
             on_our_page: false,
@@ -1634,12 +1723,76 @@ impl GfxSettingsUiState {
     fn refresh_rt_status_from_native(&mut self) {
         if let Some(api) = native_api() {
             let mut st = PcSettingsRuntimeStatusC::default();
-            if unsafe { (api.query_status)(&self.staged, &mut st) } != 0 {
+            if unsafe { (api.query_status)(&self.staged, &mut st) } != 0
+                && st.abi_version == PC_SETTINGS_CABI_VER
+                && st.struct_size == std::mem::size_of::<PcSettingsRuntimeStatusC>() as u32
+            {
                 self.rt_status = st;
                 GFX_ROLLBACK_ACTIVE_FAST.store(
                     u32::from(st.rollback_active != 0),
                     Ordering::Release,
                 );
+            }
+        }
+    }
+
+    fn format_fsr_label(&self) -> String {
+        let ver = decode_cstr_fixed(&self.rt_status.fsr_ver_str);
+        match self.rt_status.fsr_ver_major {
+            4..=9 => {
+                if ver.is_empty() {
+                    "AMD FSR 4".into()
+                } else {
+                    format!("AMD FSR 4 ({ver})")
+                }
+            }
+            3 => {
+                if ver.is_empty() {
+                    "AMD FSR 3.1".into()
+                } else {
+                    format!("AMD FSR 3.1 ({ver})")
+                }
+            }
+            2 => {
+                if ver.is_empty() {
+                    "AMD FSR 2".into()
+                } else {
+                    format!("AMD FSR 2 ({ver})")
+                }
+            }
+            _ => {
+                if ver.is_empty() {
+                    "AMD FSR".into()
+                } else {
+                    format!("AMD FSR ({ver})")
+                }
+            }
+        }
+    }
+
+    fn format_fg_label(&self) -> String {
+        let ver = decode_cstr_fixed(&self.rt_status.fg_ver_str);
+        match self.rt_status.fg_ver_major {
+            4..=9 => {
+                if ver.is_empty() {
+                    "AMD FSR 4 帧生成".into()
+                } else {
+                    format!("AMD FSR 4 帧生成 ({ver})")
+                }
+            }
+            3 => {
+                if ver.is_empty() {
+                    "AMD FSR 3 帧生成".into()
+                } else {
+                    format!("AMD FSR 3 帧生成 ({ver})")
+                }
+            }
+            _ => {
+                if ver.is_empty() {
+                    "AMD FSR 帧生成".into()
+                } else {
+                    format!("AMD FSR 帧生成 ({ver})")
+                }
             }
         }
     }
@@ -1659,14 +1812,6 @@ impl GfxSettingsUiState {
             .get(idx)
             .map(|d| d.modes.as_slice())
             .unwrap_or(&[(1920, 1080), (2560, 1440)])
-    }
-
-    fn step_lbl_hash(&self, field: GfxField) -> u32 {
-        (if self.text_phase == 0 {
-            H_STEP_LBL_P0
-        } else {
-            H_STEP_LBL_P1
-        }) + (field as u32)
     }
 
     fn desc_hash(&self, field: GfxField) -> u32 {
@@ -1827,7 +1972,7 @@ impl GfxSettingsUiState {
                 (s.frame_gen_mode.min(max), max)
             }
             GfxField::TaaQuality => ((s.taa_quality.clamp(1, 2) - 1) as u32, 1),
-            GfxField::GlobalIllumination => (s.global_illumination_quality.clamp(0, 2) as u32, 2),
+            GfxField::GlobalIllumination => (s.global_illumination_quality.clamp(0, 3) as u32, 3),
             GfxField::AmbientLighting => (s.ambient_lighting_quality.clamp(0, 3) as u32, 3),
             GfxField::LightingQuality => (s.lighting_quality.clamp(0, 3) as u32, 3),
             GfxField::TimecycleQuality => (s.timecycle_quality.clamp(0, 3) as u32, 3),
@@ -1884,8 +2029,23 @@ impl GfxSettingsUiState {
         }
     }
 
+    fn stepper_range_and_val(&self, field: GfxField) -> (i32, i32, i32) {
+        match field {
+            GfxField::VehicleHdCount | GfxField::ExpMaxUpgrades => self.int_spec(field),
+            _ => {
+                let (cur, max) = self.stepper_spec(field);
+                (cur as i32, 0, max as i32)
+            }
+        }
+    }
+
     fn format_stepper_value(&self, field: GfxField) -> String {
-        let s = &self.staged;
+        let (v, _, _) = self.stepper_range_and_val(field);
+        self.format_stepper_value_for(field, v)
+    }
+
+    fn format_stepper_value_for(&self, field: GfxField, opt_val: i32) -> String {
+        let idx = opt_val.max(0) as u32;
         let q4 = |v: i32| match v {
             0 => "低",
             1 => "中",
@@ -1899,65 +2059,80 @@ impl GfxSettingsUiState {
         };
         match field {
             GfxField::OutputMonitor => {
-                let idx = (s.output_index as usize).min(self.displays.len().saturating_sub(1));
+                let mi = (idx as usize).min(self.displays.len().saturating_sub(1));
                 self.displays
-                    .get(idx)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| format!("显示器 {}", s.output_index + 1))
+                    .get(mi)
+                    .map(|d| {
+                        d.name
+                            .split(" DISPLAY")
+                            .next()
+                            .unwrap_or(&d.name)
+                            .trim()
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| format!("显示器 {}", idx + 1))
             }
             GfxField::WindowMode => {
-                if s.window_mode == 1 {
+                if idx == 1 {
                     "窗口化".into()
                 } else {
                     "无边框全屏".into()
                 }
             }
-            GfxField::Resolution => format!("{} x {}", s.width, s.height),
+            GfxField::Resolution => {
+                let modes = self.cur_monitor_modes();
+                if let Some(&(w, h)) = modes.get(idx as usize) {
+                    format!("{w} x {h}")
+                } else {
+                    format!("{} x {}", self.staged.width, self.staged.height)
+                }
+            }
             GfxField::RefreshRate => {
                 let hz = if self.rt_status.refresh_hz > 0 {
                     self.rt_status.refresh_hz
                 } else {
                     60
                 };
-                format!("{hz} Hz（桌面同步）")
+                format!("{hz} Hz")
             }
             GfxField::FpsCap => {
-                if s.fps_cap == 0 {
+                let cap = FPS_CAPS.get(idx as usize).copied().unwrap_or(self.staged.fps_cap);
+                if cap == 0 {
                     "无限制".into()
                 } else {
-                    format!("{} FPS", s.fps_cap)
+                    format!("{cap} FPS")
                 }
             }
-            GfxField::Vsync => match s.vsync {
+            GfxField::Vsync => match idx {
                 0 => "关闭".into(),
                 1 => "开启".into(),
-                _ => "半速刷新".into(),
+                _ => "半速".into(),
             },
-            GfxField::HdrStatus => "暂不支持（SDR 输出）".into(),
+            GfxField::HdrStatus => "关闭 (SDR)".into(),
             GfxField::OsdMode => {
-                if s.osd_mode == 0 {
-                    "精简（FPS / 帧时间）".into()
+                if idx == 0 {
+                    "精简".into()
                 } else {
-                    "详细（全指标 + 显存 + 超分）".into()
+                    "详细".into()
                 }
             }
-            GfxField::QuickPreset => match s.preset_id {
+            GfxField::QuickPreset => match idx {
                 1 => "低".into(),
                 2 => "中".into(),
-                3 => "高（XSX 原厂）".into(),
-                4 => "极高*".into(),
+                3 => "高 (XSX 原厂)".into(),
+                4 => "极高".into(),
                 _ => "自定义".into(),
             },
             GfxField::UpscaleMode => {
-                if s.upscale_mode == 1 && self.rt_status.fsr_available != 0 {
-                    "AMD FSR 3.1+".into()
+                if idx == 1 && self.rt_status.fsr_available != 0 {
+                    self.format_fsr_label()
                 } else if self.rt_status.fsr_available == 0 {
-                    "原生 TAA2（未检测到 FSR DLL）".into()
+                    "原生 TAA2 (无 FSR)".into()
                 } else {
                     "原生 TAA2".into()
                 }
             }
-            GfxField::UpscaleQuality => match s.upscale_quality {
+            GfxField::UpscaleQuality => match idx {
                 0 => "原生抗锯齿 (100%)".into(),
                 1 => "超高质量 (75%)".into(),
                 2 => "质量 (67%)".into(),
@@ -1968,74 +2143,94 @@ impl GfxSettingsUiState {
             GfxField::FrameGenMode => {
                 if self.rt_status.fg_available == 0 {
                     match self.rt_status.fg_unavail_reason {
-                        1 => "不可用（缺少官方组件）".into(),
-                        2 => "不可用（WARP 软渲染）".into(),
-                        3 => "不可用（4K 未分离 UI）".into(),
-                        4 => "不可用（初始化失败）".into(),
+                        1 => "不可用 (缺少组件)".into(),
+                        2 => "不可用 (软渲染)".into(),
+                        3 => "不可用 (4K)".into(),
+                        4 => "不可用 (初始化失败)".into(),
                         _ => "不可用".into(),
                     }
-                } else if s.frame_gen_mode == 1 {
-                    "AMD FSR 帧生成".into()
+                } else if idx == 1 {
+                    self.format_fg_label()
                 } else {
-                    "关".into()
+                    "关闭".into()
                 }
             }
             GfxField::TaaQuality => {
-                if s.taa_quality <= 1 {
-                    "标准 (1)".into()
+                if idx == 0 {
+                    "标准".into()
                 } else {
-                    "高 (2)".into()
+                    "高".into()
                 }
             }
-            GfxField::GlobalIllumination => match s.global_illumination_quality {
-                0 => "低 (0)".into(),
-                1 => "中 (1)".into(),
-                _ => "高 (2)".into(),
+            GfxField::GlobalIllumination => match opt_val {
+                0 => "低".into(),
+                1 => "中".into(),
+                2 => "高".into(),
+                _ => "极高 (全分辨率 RT)".into(),
             },
-            GfxField::AmbientLighting => q4(s.ambient_lighting_quality).into(),
-            GfxField::LightingQuality => q4(s.lighting_quality).into(),
-            GfxField::TimecycleQuality => q4(s.timecycle_quality).into(),
-            GfxField::CsmQuality => match s.csm_quality {
+            GfxField::AmbientLighting
+            | GfxField::LightingQuality
+            | GfxField::TimecycleQuality
+            | GfxField::LocShadQuality
+            | GfxField::SoftShad
+            | GfxField::BvhQuality
+            | GfxField::ReflectionQuality
+            | GfxField::MirrorQuality
+            | GfxField::WaterLighting
+            | GfxField::WaterSimQuality
+            | GfxField::VolLighting
+            | GfxField::VolRaymarch
+            | GfxField::ParticleQuality
+            | GfxField::ParticleLighting
+            | GfxField::TexStreamingQuality
+            | GfxField::PedPropMaxTex
+            | GfxField::VehicleMaxTex
+            | GfxField::WeaponMaxTex
+            | GfxField::Tessellation
+            | GfxField::TerrainQuality
+            | GfxField::DeepsurfaceQuality
+            | GfxField::TreeQuality
+            | GfxField::ImposterQuality
+            | GfxField::AlphaTransmission
+            | GfxField::DecalQuality
+            | GfxField::HairQuality
+            | GfxField::HairSimQuality => q4(opt_val).into(),
+            GfxField::CsmQuality => match opt_val {
                 0 => "标准 (1536)".into(),
                 1 => "低 (1280)".into(),
                 2 => "高 (2048)".into(),
                 _ => "极高 (4096)".into(),
             },
-            GfxField::LocShadQuality => q4(s.loc_shad_quality).into(),
-            GfxField::SoftShad => q4(s.soft_shad).into(),
-            GfxField::GrassShad => q3_off(s.grass_shad).into(),
-            GfxField::AlphaShadQuality => q3_off(s.alpha_shad_quality).into(),
-            GfxField::RtDirShad => match s.rt_dir_shad {
+            GfxField::GrassShad | GfxField::AlphaShadQuality | GfxField::SssQuality => {
+                q3_off(opt_val).into()
+            }
+            GfxField::RtDirShad => match opt_val {
                 0 => "关闭".into(),
-                1 => "低* (2 RPP)".into(),
-                2 => "中* (4 RPP)".into(),
-                _ => "高* (8 RPP)".into(),
+                1 => "低 (2 RPP)".into(),
+                2 => "中 (4 RPP)".into(),
+                _ => "高 (8 RPP)".into(),
             },
-            GfxField::RtLocShad => match s.rt_loc_shad {
+            GfxField::RtLocShad => match opt_val {
                 0 => "关闭".into(),
-                1 => "低*".into(),
-                2 => "中*".into(),
-                _ => "高*".into(),
+                1 => "低".into(),
+                2 => "中".into(),
+                _ => "高".into(),
             },
-            GfxField::BvhQuality => q4(s.bvh_quality).into(),
-            GfxField::ReflectionQuality => q4(s.reflection_quality).into(),
-            GfxField::MirrorQuality => q4(s.mirror_quality).into(),
-            GfxField::WaterLighting => q4(s.water_lighting_quality).into(),
-            GfxField::WaterReflResX => format!("{} px", s.water_reflection_res_x),
-            GfxField::WaterReflResY => format!("{} px", s.water_reflection_res_y),
-            GfxField::WaterSimQuality => q4(s.water_simulation_quality).into(),
-            GfxField::WaterWaveSimLocked => "高（安全锁定）".into(),
-            GfxField::WaterTessellation => match s.water_tessellation_quality {
+            GfxField::WaterReflResX => {
+                let px = WATER_RES_X.get(idx as usize).copied().unwrap_or(self.staged.water_reflection_res_x);
+                format!("{px} px")
+            }
+            GfxField::WaterReflResY => {
+                let px = WATER_RES_Y.get(idx as usize).copied().unwrap_or(self.staged.water_reflection_res_y);
+                format!("{px} px")
+            }
+            GfxField::WaterWaveSimLocked => "高 (安全锁定)".into(),
+            GfxField::WaterTessellation => match opt_val {
                 0 => "标准 (512)".into(),
                 1 => "中 (768)".into(),
                 _ => "高 (1024)".into(),
             },
-            GfxField::VolLighting => q4(s.volumetrics_lighting_quality).into(),
-            GfxField::VolRaymarch => q4(s.volumetrics_raymarch_quality).into(),
-            GfxField::ParticleQuality => q4(s.particle_quality).into(),
-            GfxField::ParticleLighting => q4(s.particle_lighting_quality).into(),
-            GfxField::TexStreamingQuality => q4(s.texture_streaming_quality).into(),
-            GfxField::AnisotropicFiltering => match s.anisotropic_filtering {
+            GfxField::AnisotropicFiltering => match idx {
                 1 => "关闭 (1x)".into(),
                 2 => "2x".into(),
                 3 => "4x".into(),
@@ -2043,59 +2238,46 @@ impl GfxSettingsUiState {
                 5 => "16x".into(),
                 _ => "游戏默认".into(),
             },
-            GfxField::PedPropMaxTex => q4(s.ped_prop_max_texture_quality).into(),
-            GfxField::VehicleMaxTex => q4(s.vehicle_max_texture_quality).into(),
-            GfxField::WeaponMaxTex => q4(s.weapon_max_texture_quality).into(),
             GfxField::ManualMipBias => {
-                if s.manual_mip_bias.abs() < 0.01 {
-                    "0.00（默认）".into()
+                let bias = MIP_BIASES.get(idx as usize).copied().unwrap_or(self.staged.manual_mip_bias);
+                if bias.abs() < 0.01 {
+                    "0.00 (默认)".into()
                 } else {
-                    format!("{:+.2}", s.manual_mip_bias)
+                    format!("{bias:+.2}")
                 }
             }
-            GfxField::Tessellation => q4(s.tessellation).into(),
-            GfxField::TerrainQuality => q4(s.terrain_quality).into(),
-            GfxField::DeepsurfaceQuality => q4(s.deepsurface_quality).into(),
-            GfxField::TreeQuality => q4(s.tree_quality).into(),
-            GfxField::ImposterQuality => q4(s.imposter_quality).into(),
-            GfxField::AlphaTransmission => q4(s.alpha_transmission).into(),
-            GfxField::DecorResShift => match s.decoration_resolution_shift {
-                0 => "全分辨率 (0)".into(),
-                1 => "1/2 (1)".into(),
-                2 => "1/4 (2)".into(),
-                _ => "1/8 (3)".into(),
+            GfxField::DecorResShift => match opt_val {
+                0 => "全分辨率".into(),
+                1 => "1/2".into(),
+                2 => "1/4".into(),
+                _ => "1/8".into(),
             },
-            GfxField::DecalQuality => q4(s.decal_quality).into(),
-            GfxField::HairQuality => q4(s.hair_quality).into(),
-            GfxField::HairGpuMemBudget => match s.hair_gpu_memory_budget {
-                0 => "45 MB (低)".into(),
-                1 => "64 MB (中)".into(),
-                2 => "90 MB (高)".into(),
-                _ => "128 MB (极高)".into(),
+            GfxField::HairGpuMemBudget => match opt_val {
+                0 => "45 MB".into(),
+                1 => "64 MB".into(),
+                2 => "90 MB".into(),
+                _ => "128 MB".into(),
             },
-            GfxField::HairSimQuality => q4(s.hair_simulation_quality).into(),
             GfxField::FurDisplayQuality => {
-                if s.fur_display_quality <= 1 {
-                    "标准 (1)".into()
+                if idx == 0 {
+                    "标准".into()
                 } else {
-                    "高 (2)".into()
+                    "高".into()
                 }
             }
-            GfxField::SssQuality => q3_off(s.subsurface_scatter_quality).into(),
-            GfxField::DofQuality => match s.dof_quality {
+            GfxField::DofQuality => match opt_val {
                 0 => "关闭".into(),
                 1 => "标准".into(),
                 _ => "高".into(),
             },
-            GfxField::LensFlaresDivExp => match s.lens_flares_res_div_exp {
-                0 => "全分辨率 (0)".into(),
-                1 => "1/2 (1)".into(),
-                2 => "1/4 (2)".into(),
-                3 => "1/8 (3)".into(),
-                _ => "1/16 (4)".into(),
+            GfxField::LensFlaresDivExp => match opt_val {
+                0 => "全分辨率".into(),
+                1 => "1/2".into(),
+                2 => "1/4".into(),
+                3 => "1/8".into(),
+                _ => "1/16".into(),
             },
-            GfxField::VehicleHdCount => format!("{}", s.vehicle_hd_count),
-            GfxField::ExpMaxUpgrades => format!("{}", s.exp_max_upgrades),
+            GfxField::VehicleHdCount | GfxField::ExpMaxUpgrades => format!("{opt_val}"),
             _ => String::new(),
         }
     }
@@ -2173,7 +2355,7 @@ impl GfxSettingsUiState {
             }
             GfxField::TaaQuality => self.staged.taa_quality = (idx.min(1) + 1) as i32,
             GfxField::GlobalIllumination => {
-                self.staged.global_illumination_quality = idx.min(2) as i32;
+                self.staged.global_illumination_quality = idx.min(3) as i32;
             }
             GfxField::AmbientLighting => self.staged.ambient_lighting_quality = idx.min(3) as i32,
             GfxField::LightingQuality => self.staged.lighting_quality = idx.min(3) as i32,
@@ -2340,6 +2522,13 @@ impl GfxSettingsUiState {
         changed
     }
 
+    fn set_stepper_or_int_val(&mut self, field: GfxField, v: i32) -> bool {
+        match field {
+            GfxField::VehicleHdCount | GfxField::ExpMaxUpgrades => self.set_int_val(field, v),
+            _ => self.set_stepper_index(field, v.max(0) as u32),
+        }
+    }
+
     fn toggle_val(&self, field: GfxField) -> bool {
         match field {
             GfxField::OsdEnabled => self.staged.osd_enabled != 0,
@@ -2351,12 +2540,18 @@ impl GfxSettingsUiState {
             GfxField::TreeTessellation => self.staged.tree_tessellation_enabled != 0,
             GfxField::DamageModels => self.staged.damage_models_enabled != 0,
             GfxField::MotionBlur => self.staged.motion_blur != 0,
+            GfxField::ShowAdvancedGfxToggle => self.show_advanced_gfx,
             GfxField::ShowExpertTexToggle => self.show_expert_tex,
             _ => false,
         }
     }
 
     fn set_toggle_val(&mut self, field: GfxField, v: bool) -> (bool, bool) {
+        if field == GfxField::ShowAdvancedGfxToggle {
+            let changed = self.show_advanced_gfx != v;
+            self.show_advanced_gfx = v;
+            return (changed, true); // needs repopulate!
+        }
         if field == GfxField::ShowExpertTexToggle {
             let changed = self.show_expert_tex != v;
             self.show_expert_tex = v;
@@ -2517,36 +2712,35 @@ impl GfxSettingsUiState {
         let budget = self.rt_status.vram_budget_mb;
         let delta = self.rt_status.vram_est_delta_mb;
         if budget == 0 {
-            return format!(
-                "显存预算：待显卡上报（预计相对启动变化 {:+} MB）",
-                delta
-            );
+            return format!("显存占用：等待显卡上报（预计变化 {:+} MB）", delta);
         }
         let est_mb = (used as i64 + delta as i64).max(0) as u64;
         let pct = ((est_mb * 100) / (budget as u64).max(1)).min(199);
-        let filled = ((pct.min(100) + 5) / 10) as usize;
-        let mut bar = String::with_capacity(12);
-        for i in 0..10 {
-            bar.push(if i < filled { '#' } else { '-' });
-        }
         let est_gb = (est_mb as f64) / 1024.0;
         let bud_gb = (budget as f64) / 1024.0;
         let delta_str = if delta == 0 {
-            "变化 0 MB".to_string()
+            String::new()
         } else {
-            format!("预计 {:+} MB", delta)
+            format!("，预计 {:+} MB", delta)
         };
         let warn = if pct > 95 {
-            " [警告：接近或超出显卡可用显存预算！]"
+            " · 警告：接近显存上限"
         } else {
             ""
         };
-        format!(
-            "显存预估：{est_gb:.1} / {bud_gb:.1} GB [{bar}] {pct}%（{delta_str}）{warn}"
-        )
+        format!("显存占用：{est_gb:.1} / {bud_gb:.1} GB ({pct}%{delta_str}){warn}")
     }
 
     fn format_text_for_hash(&self, hash: u32) -> Option<String> {
+        if hash == H_GFX_TAB_TITLE {
+            return Some("画质".to_string());
+        }
+        if hash == H_FOLD_COLLAPSED {
+            return Some("已折叠".to_string());
+        }
+        if hash == H_FOLD_EXPANDED {
+            return Some("已展开".to_string());
+        }
         if (H_SUBHDR_BASE..H_SUBHDR_BASE + 64).contains(&hash) {
             let idx = (hash - H_SUBHDR_BASE) as usize;
             return SUBHDR_NAMES.get(idx).map(|s| (*s).to_string());
@@ -2564,37 +2758,38 @@ impl GfxSettingsUiState {
                 GfxField::ActionConfirmDisplay => {
                     if self.rt_status.rollback_active != 0 {
                         format!(
-                            "确认保留当前分辨率（剩余 {} 秒）",
+                            "保留当前显示设置（剩余 {} 秒）",
                             self.rt_status.rollback_remaining_sec
                         )
                     } else {
-                        "当前分辨率已确认".into()
+                        "当前显示设置已确认".into()
                     }
                 }
-                GfxField::ActionRevertDisplay => "立即恢复原分辨率".into(),
+                GfxField::ActionRevertDisplay => "还原之前显示设置".into(),
                 GfxField::ActionApply => {
                     if self.has_unapplied() {
-                        "应用并保存设置（有未保存修改）".into()
+                        "应用并保存（有未保存修改）".into()
                     } else {
-                        "应用并保存设置".into()
+                        "应用并保存".into()
                     }
                 }
                 GfxField::ActionResetPage => {
                     if self.selected_subpage == 0 {
                         "恢复显示默认设置".into()
                     } else {
-                        "恢复画质为 Series X 默认".into()
+                        "恢复画质为默认".into()
                     }
                 }
                 _ => f.zh_name().to_string(),
             });
         }
-        if (H_STEP_LBL_P0..H_STEP_LBL_P0 + 256).contains(&hash)
-            || (H_STEP_LBL_P1..H_STEP_LBL_P1 + 256).contains(&hash)
+        if (H_VAL_OPT_P0..=H_VAL_OPT_P0 + 0xFFFF).contains(&hash)
+            || (H_VAL_OPT_P1..=H_VAL_OPT_P1 + 0xFFFF).contains(&hash)
         {
-            let fid = hash & 0x00FF;
+            let fid = (hash >> 8) & 0x00FF;
+            let opt_val = (hash & 0x00FF) as i32;
             let f = GfxField::from_u32(fid)?;
-            return Some(format!("{}：{}", f.zh_name(), self.format_stepper_value(f)));
+            return Some(self.format_stepper_value_for(f, opt_val));
         }
         if (H_DESC_P0..H_DESC_P0 + 256).contains(&hash)
             || (H_DESC_P1..H_DESC_P1 + 256).contains(&hash)
@@ -2604,11 +2799,25 @@ impl GfxSettingsUiState {
             let mut out = String::with_capacity(320);
             out.push_str(f.zh_summary());
             out.push('\n');
-            out.push_str(&format!("生效方式：{}", f.apply_class().badge()));
+            let badge = if f == GfxField::GlobalIllumination
+                && (self.staged.global_illumination_quality == 3
+                    || self.boot.global_illumination_quality == 3)
+            {
+                "需重启游戏（低/中/高可帧边界重建）"
+            } else {
+                f.apply_class().badge()
+            };
+            out.push_str(&format!("生效方式：{badge}"));
             if f == GfxField::RenderScalePct {
                 let rw = (((self.staged.width as f32) * (self.staged.render_scale_pct as f32) / 100.0).round() as u32) & !1;
                 let rh = (((self.staged.height as f32) * (self.staged.render_scale_pct as f32) / 100.0).round() as u32) & !1;
-                out.push_str(&format!("  |  内部渲染：{rw}x{rh} -> 输出：{}x{}", self.staged.width, self.staged.height));
+                out.push_str(&format!("  |  内部渲染：{rw}x{rh} → 输出：{}x{}", self.staged.width, self.staged.height));
+            }
+            if f == GfxField::UpscaleMode && self.rt_status.fsr_available != 0 {
+                out.push_str(&format!("\n当前显卡已识别：{}", self.format_fsr_label()));
+            }
+            if f == GfxField::FrameGenMode && self.rt_status.fg_available != 0 {
+                out.push_str(&format!("\n当前显卡已识别：{}", self.format_fg_label()));
             }
             if f == GfxField::FrameGenMode && self.rt_status.fg_available == 0 {
                 let why = match self.rt_status.fg_unavail_reason {
@@ -2719,15 +2928,6 @@ unsafe fn set_bool_prop(base: usize, field: *mut u8, val: u8, flags: u32) {
     type FnSet = unsafe extern "C" fn(*mut u8, u8, u32);
     let f: FnSet = unsafe { std::mem::transmute(base + RVA_SET_BOOL_PROP) };
     unsafe { f(field, val, flags) };
-}
-
-#[inline]
-unsafe fn set_bool_prop2(base: usize, field: *mut u8, val: u8, flags: u32) {
-    type FnSet = unsafe extern "C" fn(*mut u8, u8, u32) -> u8;
-    let f: FnSet = unsafe { std::mem::transmute(base + RVA_SET_BOOL_PROP2) };
-    unsafe {
-        let _ = f(field, val, flags);
-    }
 }
 
 #[inline]
@@ -2845,87 +3045,22 @@ unsafe extern "C" fn gfx_item_update_vis(this: *mut u8) -> u8 {
     1
 }
 
-unsafe extern "C" fn gfx_label_stepper_refresh(this: *mut u8, notify_ctx: *mut u8) {
-    if this.is_null() {
-        return;
-    }
-    let base = crate::pc_settings_ui::exe_base_pub();
-    if base == 0 {
-        return;
-    }
-    let item = unsafe { &mut *(this as *mut NativeLabelStepperItem) };
-    if item.magic != MAGIC_GFX_STEPPER {
-        return;
-    }
-    let Some(field) = GfxField::from_u32(item.field_id) else {
-        return;
-    };
-    let (val, max, lbl_h, enabled, can_reset) = {
-        let st = gfx_state().lock();
-        let (v, m) = st.stepper_spec(field);
-        (
-            v,
-            m,
-            st.step_lbl_hash(field),
-            u8::from(st.is_field_enabled(field)),
-            u8::from(st.is_field_modified_from_default(field)),
-        )
-    };
-    item.minimum = 0;
-    item.maximum = max;
-    item.step = 1;
-    type FnNotifyBool = unsafe extern "C" fn(*mut u8, u8, *mut u8, u32);
-    type FnNotifyU32 = unsafe extern "C" fn(*mut u32, u32, *mut u8, u32);
-    let notify_bool: FnNotifyBool = unsafe { std::mem::transmute(base + RVA_NOTIFY_BOOL_PROP) };
-    let notify_u32: FnNotifyU32 = unsafe { std::mem::transmute(base + RVA_NOTIFY_I32_PROP) };
-    unsafe {
-        notify_bool(&mut item.can_restore_default, can_reset, notify_ctx, PROP_CAN_RESTORE);
-        notify_bool(&mut item.enabled, enabled, notify_ctx, PROP_ENABLED);
-        notify_u32(&mut item.label_hash, lbl_h, notify_ctx, PROP_LABEL_HASH);
-        notify_u32(&mut item.value, val, notify_ctx, PROP_VALUE);
-    }
+#[inline]
+fn is_dynamic_label_stepper(field: GfxField) -> bool {
+    matches!(
+        field,
+        GfxField::OutputMonitor
+            | GfxField::Resolution
+            | GfxField::RefreshRate
+            | GfxField::UpscaleMode
+            | GfxField::FrameGenMode
+            | GfxField::HdrStatus
+    )
 }
 
-unsafe extern "C" fn gfx_label_stepper_on_changed(obs_ptr: *mut u8) {
-    if obs_ptr.is_null() {
-        return;
-    }
-    let item = unsafe { &mut *(obs_ptr.sub(0x60) as *mut NativeLabelStepperItem) };
-    if item.magic != MAGIC_GFX_STEPPER {
-        return;
-    }
-    let Some(field) = GfxField::from_u32(item.field_id) else {
-        return;
-    };
-    let raw_val = item.value.clamp(item.minimum, item.maximum);
-    let changed = {
-        let mut st = gfx_state().lock();
-        if !st.is_field_enabled(field) {
-            false
-        } else {
-            let ch = st.set_stepper_index(field, raw_val);
-            if ch {
-                if field != GfxField::QuickPreset {
-                    st.status_note.clear();
-                }
-                st.text_phase ^= 1;
-                st.refresh_rt_status_from_native();
-                pc_log!(
-                    "[GFX_SET] stepper {:?} -> idx={raw_val} ({})",
-                    field,
-                    st.format_stepper_value(field)
-                );
-            }
-            ch
-        }
-    };
-    if changed {
-        let base = crate::pc_settings_ui::exe_base_pub();
-        if base != 0 {
-            unsafe { refresh_all_items_in_place(base) };
-        }
-    }
-}
+unsafe extern "C" fn gfx_label_stepper_refresh(_this: *mut u8, _notify_ctx: *mut u8) {}
+
+unsafe extern "C" fn gfx_label_stepper_on_changed(_obs_ptr: *mut u8) {}
 
 unsafe extern "C" fn gfx_int_stepper_refresh(this: *mut u8, notify_ctx: *mut u8) {
     if this.is_null() {
@@ -2944,7 +3079,7 @@ unsafe extern "C" fn gfx_int_stepper_refresh(this: *mut u8, notify_ctx: *mut u8)
     };
     let (val, min, max, enabled, can_reset) = {
         let st = gfx_state().lock();
-        let (v, lo, hi) = st.int_spec(field);
+        let (v, lo, hi) = st.stepper_range_and_val(field);
         (
             v,
             lo,
@@ -2954,7 +3089,6 @@ unsafe extern "C" fn gfx_int_stepper_refresh(this: *mut u8, notify_ctx: *mut u8)
         )
     };
     item.minimum = min;
-    item.maximum = max;
     item.step = 1;
     type FnNotifyBool = unsafe extern "C" fn(*mut u8, u8, *mut u8, u32);
     type FnNotifyI32 = unsafe extern "C" fn(*mut i32, i32, *mut u8, u32);
@@ -2963,6 +3097,7 @@ unsafe extern "C" fn gfx_int_stepper_refresh(this: *mut u8, notify_ctx: *mut u8)
     unsafe {
         notify_bool(&mut item.can_restore_default, can_reset, notify_ctx, PROP_CAN_RESTORE);
         notify_bool(&mut item.enabled, enabled, notify_ctx, PROP_ENABLED);
+        notify_i32(&mut item.maximum, max, notify_ctx, PROP_MAXIMUM);
         notify_i32(&mut item.value, val, notify_ctx, PROP_VALUE);
         notify_i32(&mut item.index, val - min, notify_ctx, PROP_INDEX);
         notify_i32(&mut item.range_size, max - min, notify_ctx, PROP_RANGE_SIZE);
@@ -2982,17 +3117,28 @@ unsafe extern "C" fn gfx_int_stepper_on_changed(obs_ptr: *mut u8) {
     };
     let v = item.value.clamp(item.minimum, item.maximum);
     item.value = v;
-    item.index = v - item.minimum;
+    // Do NOT raw-write `item.index`: `notify_i32` in `gfx_int_stepper_refresh` skips pushing
+    // `Index` (`X / Y`) to `TXT_StepperCountX` if `*ptr == new_val`!
     let changed = {
         let mut st = gfx_state().lock();
-        let ch = st.set_int_val(field, v);
-        if ch {
-            st.status_note.clear();
-            st.text_phase ^= 1;
-            st.refresh_rt_status_from_native();
-            pc_log!("[GFX_SET] int_stepper {:?} -> {v}", field);
+        if !st.is_field_enabled(field) {
+            false
+        } else {
+            let ch = st.set_stepper_or_int_val(field, v);
+            if ch {
+                if field != GfxField::QuickPreset {
+                    st.status_note.clear();
+                }
+                st.text_phase ^= 1;
+                st.refresh_rt_status_from_native();
+                pc_log!(
+                    "[GFX_SET] stepper {:?} -> val={v} ({})",
+                    field,
+                    st.format_stepper_value(field)
+                );
+            }
+            ch
         }
-        ch
     };
     if changed {
         let base = crate::pc_settings_ui::exe_base_pub();
@@ -3058,7 +3204,6 @@ unsafe extern "C" fn gfx_float_on_changed(obs_ptr: *mut u8) {
     };
     let v = item.value.clamp(item.minimum, item.maximum);
     item.value = v;
-    item.index = v - item.minimum;
     let changed = {
         let mut st = gfx_state().lock();
         if !st.is_field_enabled(field) {
@@ -3159,104 +3304,26 @@ unsafe extern "C" fn gfx_toggle_on_changed(obs_ptr: *mut u8) {
 // Item Builders & In-Place Refresh (Zero Scroll Reset!)
 // ============================================================================
 
-fn make_radio(
-    tbls: &GfxDispatchTables,
-    name_hash: u32,
-    desc_hash: u32,
-    group_type: u32,
-    item_id: u32,
-    value: bool,
-    field: GfxField,
-) -> OwnedGfxItem {
-    OwnedGfxItem::Radio(Box::new(NativeRadioItem {
-        dispatch_tbl: tbls.radio.as_ptr(),
-        info_panel_tbl: tbls.info_panel.as_ptr(),
-        data_obj_tbl: tbls.data_obj.as_ptr(),
-        pad_18: 0,
-        name_hash,
-        desc_hash,
-        custom_info_box: 0,
-        tip_hash: 0,
-        extra_2c: 0,
-        extra_30: 0,
-        template_hash: TEMPLATE_RADIO,
-        vis_state: 0,
-        enabled: 1,
-        can_restore_default: 0,
-        pad_3b: [0; 5],
-        flags_40: [0; 8],
-        group_type,
-        item_id,
-        value: u8::from(value),
-        pad_51: [0; 7],
-        magic: MAGIC_GFX_RADIO,
-        field_id: field as u32,
-    }))
-}
-
-fn push_label_stepper(
+fn push_stepper(
     st: &mut GfxSettingsUiState,
     tbls: &GfxDispatchTables,
     out: &mut Vec<*mut u8>,
     field: GfxField,
 ) {
-    let (val, max) = st.stepper_spec(field);
+    let (val, min, max) = st.stepper_range_and_val(field);
     let enabled = u8::from(st.is_field_enabled(field));
     let can_reset = u8::from(st.is_field_modified_from_default(field));
-    let mut item = OwnedGfxItem::LabelStepper(Box::new(NativeLabelStepperItem {
-        dispatch_tbl: tbls.label_stepper.as_ptr(),
-        info_panel_tbl: tbls.info_panel.as_ptr(),
-        data_obj_tbl: tbls.data_obj.as_ptr(),
-        pad_18: 0,
-        name_hash: st.step_lbl_hash(field),
-        desc_hash: st.desc_hash(field),
-        custom_info_box: 0,
-        tip_hash: 0,
-        extra_2c: 0,
-        extra_30: 0,
-        template_hash: TEMPLATE_LABEL_STEPPER,
-        vis_state: 0,
-        enabled,
-        can_restore_default: can_reset,
-        pad_3b: [0; 5],
-        setting_hdr: [0; 3],
-        converter: 0,
-        pad_5c: 0,
-        obs_tbl: tbls.label_stepper_obs.as_ptr(),
-        label_hash: st.step_lbl_hash(field),
-        value: val,
-        minimum: 0,
-        maximum: max,
-        step: 1,
-        pad_7c: 0,
-        magic: MAGIC_GFX_STEPPER,
-        field_id: field as u32,
-    }));
-    let ptr = item.as_ptr();
-    st.tracked_items.push(TrackedItem {
-        field,
-        kind: TrackedItemKind::LabelStepper,
-        ptr: ptr as usize,
-    });
-    st.owned_items.push(item);
-    out.push(ptr);
-}
-
-fn push_int_stepper(
-    st: &mut GfxSettingsUiState,
-    tbls: &GfxDispatchTables,
-    out: &mut Vec<*mut u8>,
-    field: GfxField,
-) {
-    let (val, min, max) = st.int_spec(field);
-    let enabled = u8::from(st.is_field_enabled(field));
-    let can_reset = u8::from(st.is_field_modified_from_default(field));
+    let conv_phase = if is_dynamic_label_stepper(field) {
+        st.text_phase
+    } else {
+        0
+    };
     let mut item = OwnedGfxItem::IntStepper(Box::new(NativeIntStepperItem {
         dispatch_tbl: tbls.int_stepper.as_ptr(),
         info_panel_tbl: tbls.info_panel.as_ptr(),
         data_obj_tbl: tbls.data_obj.as_ptr(),
         pad_18: 0,
-        name_hash: st.step_lbl_hash(field),
+        name_hash: H_NAME_BASE + (field as u32),
         desc_hash: st.desc_hash(field),
         custom_info_box: 0,
         tip_hash: 0,
@@ -3268,7 +3335,7 @@ fn push_int_stepper(
         can_restore_default: can_reset,
         pad_3b: [0; 5],
         setting_hdr: [0; 3],
-        converter: 0,
+        converter: gfx_conv_id(field, conv_phase),
         pad_5c: 0,
         obs_tbl: tbls.int_stepper_obs.as_ptr(),
         value: val,
@@ -3347,6 +3414,14 @@ fn push_toggle(
     let v = u8::from(st.toggle_val(field));
     let enabled = u8::from(st.is_field_enabled(field));
     let can_reset = u8::from(st.is_field_modified_from_default(field));
+    let conv = if matches!(
+        field,
+        GfxField::ShowAdvancedGfxToggle | GfxField::ShowExpertTexToggle
+    ) {
+        gfx_conv_id(field, 0)
+    } else {
+        CONVERTER_TOGGLE_ONOFF
+    };
     let mut item = OwnedGfxItem::Toggle(Box::new(NativeToggleItem {
         dispatch_tbl: tbls.toggle.as_ptr(),
         info_panel_tbl: tbls.info_panel.as_ptr(),
@@ -3364,7 +3439,7 @@ fn push_toggle(
         can_restore_default: can_reset,
         pad_3b: [0; 5],
         setting_hdr: [0; 3],
-        converter: CONVERTER_TOGGLE_ONOFF,
+        converter: conv,
         pad_5c: 0,
         obs_tbl: tbls.toggle_obs.as_ptr(),
         value: v,
@@ -3387,26 +3462,39 @@ fn push_toggle(
     out.push(ptr);
 }
 
-fn push_action_radio(
+fn push_button(
     st: &mut GfxSettingsUiState,
     tbls: &GfxDispatchTables,
     out: &mut Vec<*mut u8>,
     field: GfxField,
-    action_id: u32,
+    transition: u32,
 ) {
-    let mut item = make_radio(
-        tbls,
-        st.act_name_hash(field),
-        st.desc_hash(field),
-        RADIO_GRP_GFX_ACTION,
-        action_id,
-        false,
-        field,
-    );
+    let mut item = OwnedGfxItem::Button(Box::new(NativeButtonItem {
+        dispatch_tbl: tbls.button.as_ptr(),
+        info_panel_tbl: tbls.info_panel.as_ptr(),
+        data_obj_tbl: tbls.data_obj.as_ptr(),
+        pad_18: 0,
+        name_hash: st.act_name_hash(field),
+        desc_hash: st.desc_hash(field),
+        custom_info_box: 0,
+        tip_hash: 0,
+        extra_2c: 0,
+        extra_30: 0,
+        template_hash: TEMPLATE_BUTTON,
+        vis_state: 0,
+        enabled: 1,
+        can_restore_default: 0,
+        pad_3b: [0; 5],
+        flags_40: [0; 8],
+        transition,
+        pad_4c: 0,
+        magic: MAGIC_GFX_BUTTON,
+        field_id: field as u32,
+    }));
     let ptr = item.as_ptr();
     st.tracked_items.push(TrackedItem {
         field,
-        kind: TrackedItemKind::ActionRadio,
+        kind: TrackedItemKind::Button,
         ptr: ptr as usize,
     });
     st.owned_items.push(item);
@@ -3421,11 +3509,16 @@ unsafe fn refresh_all_items_in_place(base: usize) {
         }
         let mut ups = Vec::with_capacity(st.tracked_items.len());
         for t in &st.tracked_items {
+            let conv_id = if is_dynamic_label_stepper(t.field) {
+                gfx_conv_id(t.field, st.text_phase)
+            } else {
+                gfx_conv_id(t.field, 0)
+            };
             ups.push((
                 t.kind,
                 t.ptr,
                 st.desc_hash(t.field),
-                st.step_lbl_hash(t.field),
+                conv_id,
                 st.act_name_hash(t.field),
             ));
         }
@@ -3433,23 +3526,18 @@ unsafe fn refresh_all_items_in_place(base: usize) {
     }; // <--- DROP MUTEX before ANY RAGE fwui call!
 
     unsafe {
-        for (kind, ptr, desc_h, lbl_h, act_h) in updates {
+        for (kind, ptr, desc_h, conv_id, act_h) in updates {
             if ptr == 0 {
                 continue;
             }
             match kind {
-                TrackedItemKind::LabelStepper => {
-                    let it = &mut *(ptr as *mut NativeLabelStepperItem);
-                    if it.magic == MAGIC_GFX_STEPPER {
-                        set_u32_prop(base, &mut it.name_hash, lbl_h, 2);
-                        set_u32_prop(base, &mut it.label_hash, lbl_h, 2);
-                        set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
-                    }
-                }
+                TrackedItemKind::LabelStepper => {}
                 TrackedItemKind::IntStepper => {
                     let it = &mut *(ptr as *mut NativeIntStepperItem);
                     if it.magic == MAGIC_GFX_INT {
-                        set_u32_prop(base, &mut it.name_hash, lbl_h, 2);
+                        if it.converter != conv_id {
+                            set_u32_prop(base, &mut it.converter, conv_id, 2);
+                        }
                         set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
                     }
                 }
@@ -3465,10 +3553,9 @@ unsafe fn refresh_all_items_in_place(base: usize) {
                         set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
                     }
                 }
-                TrackedItemKind::ActionRadio => {
-                    let it = &mut *(ptr as *mut NativeRadioItem);
-                    if it.magic == MAGIC_GFX_RADIO {
-                        set_bool_prop2(base, &mut it.value, 0, 2);
+                TrackedItemKind::Button => {
+                    let it = &mut *(ptr as *mut NativeButtonItem);
+                    if it.magic == MAGIC_GFX_BUTTON {
                         set_u32_prop(base, &mut it.name_hash, act_h, 2);
                         set_u32_prop(base, &mut it.desc_hash, desc_h, 2);
                     }
@@ -3534,6 +3621,25 @@ fn commit_and_apply_staged(st: &mut GfxSettingsUiState, reason: &str) -> bool {
 pub fn resolve_ctext_ptr(label_hash: u32) -> *const c_char {
     let mut st = gfx_state().lock();
     st.resolve_cstr_ptr(label_hash)
+}
+
+/// Resolves a `NativeValueConverter` (`0x7F10_xxxx`) `(conv_id, raw_val)` pair to a `CText` hash.
+pub fn resolve_converter_hash(conv_id: u32, raw_val: i32) -> u32 {
+    if !(GFX_CONV_NS_MIN..=GFX_CONV_NS_MAX).contains(&conv_id) {
+        return 0;
+    }
+    let phase = ((conv_id >> 12) & 1) as u8;
+    let fid = conv_id & 0x0FFF;
+    if fid == GfxField::ShowAdvancedGfxToggle as u32 || fid == GfxField::ShowExpertTexToggle as u32 {
+        return if raw_val != 0 {
+            H_FOLD_EXPANDED
+        } else {
+            H_FOLD_COLLAPSED
+        };
+    }
+    let base = if phase == 0 { H_VAL_OPT_P0 } else { H_VAL_OPT_P1 };
+    let v = (raw_val.clamp(0, 255) as u32) & 0xFF;
+    base | ((fid & 0xFF) << 8) | v
 }
 
 pub fn has_unapplied() -> bool {
@@ -3610,7 +3716,8 @@ pub unsafe fn populate_item_source(
     unsafe { ensure_gfx_reflection_classes(base) };
     let tbls = gfx_tables(base);
 
-    let subpage = {
+    let subpage: u8 = if cat == CAT_GRAPHICS_SETTING { 1 } else { 0 };
+    {
         let mut st = gfx_state().lock();
         if !st.session_open {
             st.sync_from_native(true);
@@ -3625,18 +3732,15 @@ pub unsafe fn populate_item_source(
                 st.snapshot.osd_enabled = st.rt_status.osd_visible_live;
             }
         }
-        if cat == CAT_GRAPHICS_SETTING {
-            st.selected_subpage = 1;
-            GFX_SUBPAGE_FAST.store(1, Ordering::Release);
-        }
+        st.selected_subpage = subpage;
+        GFX_SUBPAGE_FAST.store(subpage, Ordering::Release);
         st.on_our_page = true;
-        st.selected_subpage
-    };
+    }
 
-    // 1. On Display sub-page (`subpage == 0`), preserve authentic native DisplaySetting calibration
-    //    items (Brightness / Safezone) by calling `orig(item_source, &CAT_DISPLAY_SETTING)` first
-    //    and shifting their group orders to 100+. On Graphics sub-page (`subpage == 1`), start clean.
-    if subpage == 0 && cat == CAT_DISPLAY_SETTING {
+    // 1. On Display tab (`CAT_DISPLAY_SETTING`), preserve authentic native calibration items
+    //    (Brightness / Safezone) by calling `orig(item_source, &CAT_DISPLAY_SETTING)` first and
+    //    shifting their group orders to 100+. On Graphics tab (`CAT_GRAPHICS_SETTING`), start clean.
+    if subpage == 0 {
         let disp_cat = CAT_DISPLAY_SETTING;
         unsafe {
             orig(item_source, &disp_cat);
@@ -3664,58 +3768,26 @@ pub unsafe fn populate_item_source(
         order: u32,
         items: Vec<*mut u8>,
     }
-    let (plans, expanded): (Vec<GroupPlan>, bool) = {
+    let (plans, adv_expanded, exp_expanded): (Vec<GroupPlan>, bool, bool) = {
         let mut st = gfx_state().lock();
         st.clear_owned_items();
         let mut plans: Vec<GroupPlan> = Vec::with_capacity(14);
 
-        // NOTE: RAGE `sort_and_count_groups (0x0239e0a0 / comparator 0x023a0fb0)` sorts
-        // groups DESCENDING by `order` (larger `order` renders first / at top of list!).
-        // If 15s display rollback countdown is active, surface Confirm/Revert right at Row 0!
-        if st.rt_status.rollback_active != 0 {
-            let mut rb_items = Vec::with_capacity(2);
-            push_action_radio(&mut st, tbls, &mut rb_items, GfxField::ActionConfirmDisplay, 2);
-            push_action_radio(&mut st, tbls, &mut rb_items, GfxField::ActionRevertDisplay, 3);
-            plans.push(GroupPlan {
-                subheader_hash: H_SUBHDR_BASE + 16,
-                order: 600,
-                items: rb_items,
-            });
-        }
-
-        // Group 0: Sub-page switcher (`显示设置` vs `画质设置`), ZERO new top-level Tabs!
-        let mut r_disp = make_radio(
-            tbls,
-            H_NAME_BASE + (GfxField::SubpageDisplay as u32),
-            st.desc_hash(GfxField::SubpageDisplay),
-            RADIO_GRP_GFX_SUBPAGE,
-            0,
-            subpage == 0,
-            GfxField::SubpageDisplay,
-        );
-        let p_disp = r_disp.as_ptr();
-        st.owned_items.push(r_disp);
-
-        let mut r_gfx = make_radio(
-            tbls,
-            H_NAME_BASE + (GfxField::SubpageGraphics as u32),
-            st.desc_hash(GfxField::SubpageGraphics),
-            RADIO_GRP_GFX_SUBPAGE,
-            1,
-            subpage == 1,
-            GfxField::SubpageGraphics,
-        );
-        let p_gfx = r_gfx.as_ptr();
-        st.owned_items.push(r_gfx);
-
-        plans.push(GroupPlan {
-            subheader_hash: H_SUBHDR_BASE + 0,
-            order: 500,
-            items: vec![p_disp, p_gfx],
-        });
-
+        // NOTE: RAGE `sort_and_count_groups (0x0239e0a0)` sorts groups DESCENDING by `order`
+        // (larger `order` renders first / at top of list!).
         if subpage == 0 {
-            // --- Display Sub-Page ---
+            // --- Display Tab (independent top-level tab; NO radio sub-page switcher!) ---
+            if st.rt_status.rollback_active != 0 {
+                let mut rb_items = Vec::with_capacity(2);
+                push_button(&mut st, tbls, &mut rb_items, GfxField::ActionConfirmDisplay, GFX_BTN_CONFIRM_DISPLAY);
+                push_button(&mut st, tbls, &mut rb_items, GfxField::ActionRevertDisplay, GFX_BTN_REVERT_DISPLAY);
+                plans.push(GroupPlan {
+                    subheader_hash: H_SUBHDR_BASE + 16,
+                    order: 600,
+                    items: rb_items,
+                });
+            }
+
             let mut disp_items = Vec::with_capacity(7);
             for f in [
                 GfxField::OutputMonitor,
@@ -3726,7 +3798,7 @@ pub unsafe fn populate_item_source(
                 GfxField::Vsync,
                 GfxField::HdrStatus,
             ] {
-                push_label_stepper(&mut st, tbls, &mut disp_items, f);
+                push_stepper(&mut st, tbls, &mut disp_items, f);
             }
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 1,
@@ -3736,174 +3808,176 @@ pub unsafe fn populate_item_source(
 
             let mut osd_items = Vec::with_capacity(2);
             push_toggle(&mut st, tbls, &mut osd_items, GfxField::OsdEnabled);
-            push_label_stepper(&mut st, tbls, &mut osd_items, GfxField::OsdMode);
+            push_stepper(&mut st, tbls, &mut osd_items, GfxField::OsdMode);
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 2,
                 order: 300,
                 items: osd_items,
             });
 
-            // Preserved native DisplaySetting groups sit at order 100..199 (below OSD, above Actions).
+            // Preserved native DisplaySetting calibration groups sit at order 100..199.
             let mut act_items = Vec::with_capacity(2);
-            push_action_radio(&mut st, tbls, &mut act_items, GfxField::ActionApply, 0);
-            push_action_radio(&mut st, tbls, &mut act_items, GfxField::ActionResetPage, 1);
+            push_button(&mut st, tbls, &mut act_items, GfxField::ActionApply, GFX_BTN_APPLY);
+            push_button(&mut st, tbls, &mut act_items, GfxField::ActionResetPage, GFX_BTN_RESET);
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 3,
                 order: 10,
                 items: act_items,
             });
         } else {
-            // --- Graphics Sub-Page (10 sections + optional quick preset + collapsible 14 expert items) ---
+            // --- Graphics Tab (curated core rows + collapsible 45 advanced & 14 expert rows) ---
             let mut g_preset = Vec::with_capacity(1);
-            push_label_stepper(&mut st, tbls, &mut g_preset, GfxField::QuickPreset);
+            push_stepper(&mut st, tbls, &mut g_preset, GfxField::QuickPreset);
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 4,
-                order: 490,
+                order: 500,
                 items: g_preset,
             });
 
             let mut g_up = Vec::with_capacity(5);
-            push_label_stepper(&mut st, tbls, &mut g_up, GfxField::UpscaleMode);
-            push_label_stepper(&mut st, tbls, &mut g_up, GfxField::UpscaleQuality);
+            push_stepper(&mut st, tbls, &mut g_up, GfxField::UpscaleMode);
+            push_stepper(&mut st, tbls, &mut g_up, GfxField::UpscaleQuality);
             push_float_slider(&mut st, tbls, &mut g_up, GfxField::RenderScalePct);
             push_float_slider(&mut st, tbls, &mut g_up, GfxField::FsrSharpnessPct);
-            push_label_stepper(&mut st, tbls, &mut g_up, GfxField::FrameGenMode);
+            push_stepper(&mut st, tbls, &mut g_up, GfxField::FrameGenMode);
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 5,
-                order: 480,
+                order: 490,
                 items: g_up,
             });
 
-            let mut g_aa = Vec::with_capacity(3);
-            push_label_stepper(&mut st, tbls, &mut g_aa, GfxField::TaaQuality);
-            push_toggle(&mut st, tbls, &mut g_aa, GfxField::SharpenEnabled);
-            push_float_slider(&mut st, tbls, &mut g_aa, GfxField::TaaSharpenIntensity);
+            // Curated 18 core player-facing graphics settings (always visible)
+            let mut g_core = Vec::with_capacity(18);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::TaaQuality);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::GlobalIllumination);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::LightingQuality);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::CsmQuality);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::LocShadQuality);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::SoftShad);
+            push_toggle(&mut st, tbls, &mut g_core, GfxField::RtDynShad);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::ReflectionQuality);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::WaterLighting);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::VolLighting);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::ParticleQuality);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::TexStreamingQuality);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::AnisotropicFiltering);
+            push_float_slider(&mut st, tbls, &mut g_core, GfxField::LodScale);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::TreeQuality);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::HairQuality);
+            push_stepper(&mut st, tbls, &mut g_core, GfxField::DofQuality);
+            push_toggle(&mut st, tbls, &mut g_core, GfxField::MotionBlur);
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 6,
-                order: 470,
-                items: g_aa,
+                order: 480,
+                items: g_core,
             });
 
-            let mut g_lit = Vec::with_capacity(4);
-            for f in [
-                GfxField::GlobalIllumination,
-                GfxField::AmbientLighting,
-                GfxField::LightingQuality,
-                GfxField::TimecycleQuality,
-            ] {
-                push_label_stepper(&mut st, tbls, &mut g_lit, f);
-            }
+            // Collapsible fold toggles for granular tuning & expert texture streaming
+            let mut g_folds = Vec::with_capacity(2);
+            push_toggle(&mut st, tbls, &mut g_folds, GfxField::ShowAdvancedGfxToggle);
+            push_toggle(&mut st, tbls, &mut g_folds, GfxField::ShowExpertTexToggle);
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 7,
-                order: 460,
-                items: g_lit,
+                order: 350,
+                items: g_folds,
             });
 
-            let mut g_sh = Vec::with_capacity(12);
-            push_label_stepper(&mut st, tbls, &mut g_sh, GfxField::CsmQuality);
-            push_label_stepper(&mut st, tbls, &mut g_sh, GfxField::LocShadQuality);
-            push_label_stepper(&mut st, tbls, &mut g_sh, GfxField::SoftShad);
-            push_float_slider(&mut st, tbls, &mut g_sh, GfxField::SsShadQuality);
-            push_float_slider(&mut st, tbls, &mut g_sh, GfxField::WorldHeightShadQuality);
-            push_label_stepper(&mut st, tbls, &mut g_sh, GfxField::GrassShad);
-            push_label_stepper(&mut st, tbls, &mut g_sh, GfxField::AlphaShadQuality);
-            push_toggle(&mut st, tbls, &mut g_sh, GfxField::AlphaTintedShad);
-            push_toggle(&mut st, tbls, &mut g_sh, GfxField::PtfxShad);
-            push_toggle(&mut st, tbls, &mut g_sh, GfxField::RtDynShad);
-            push_label_stepper(&mut st, tbls, &mut g_sh, GfxField::RtDirShad);
-            push_label_stepper(&mut st, tbls, &mut g_sh, GfxField::RtLocShad);
-            plans.push(GroupPlan {
-                subheader_hash: H_SUBHDR_BASE + 8,
-                order: 450,
-                items: g_sh,
-            });
+            if st.show_advanced_gfx {
+                // Remaining 45 granular engine settings cleanly grouped (orders 340..290)
+                let mut g_aa_lit = Vec::with_capacity(4);
+                push_toggle(&mut st, tbls, &mut g_aa_lit, GfxField::SharpenEnabled);
+                push_float_slider(&mut st, tbls, &mut g_aa_lit, GfxField::TaaSharpenIntensity);
+                push_stepper(&mut st, tbls, &mut g_aa_lit, GfxField::AmbientLighting);
+                push_stepper(&mut st, tbls, &mut g_aa_lit, GfxField::TimecycleQuality);
+                plans.push(GroupPlan {
+                    subheader_hash: H_SUBHDR_BASE + 8,
+                    order: 340,
+                    items: g_aa_lit,
+                });
 
-            let mut g_rtw = Vec::with_capacity(9);
-            for f in [
-                GfxField::BvhQuality,
-                GfxField::ReflectionQuality,
-                GfxField::MirrorQuality,
-                GfxField::WaterLighting,
-                GfxField::WaterReflResX,
-                GfxField::WaterReflResY,
-                GfxField::WaterSimQuality,
-                GfxField::WaterWaveSimLocked,
-                GfxField::WaterTessellation,
-            ] {
-                push_label_stepper(&mut st, tbls, &mut g_rtw, f);
+                let mut g_sh = Vec::with_capacity(9);
+                push_float_slider(&mut st, tbls, &mut g_sh, GfxField::SsShadQuality);
+                push_float_slider(&mut st, tbls, &mut g_sh, GfxField::WorldHeightShadQuality);
+                push_stepper(&mut st, tbls, &mut g_sh, GfxField::GrassShad);
+                push_stepper(&mut st, tbls, &mut g_sh, GfxField::AlphaShadQuality);
+                push_toggle(&mut st, tbls, &mut g_sh, GfxField::AlphaTintedShad);
+                push_toggle(&mut st, tbls, &mut g_sh, GfxField::PtfxShad);
+                push_stepper(&mut st, tbls, &mut g_sh, GfxField::RtDirShad);
+                push_stepper(&mut st, tbls, &mut g_sh, GfxField::RtLocShad);
+                push_stepper(&mut st, tbls, &mut g_sh, GfxField::BvhQuality);
+                plans.push(GroupPlan {
+                    subheader_hash: H_SUBHDR_BASE + 9,
+                    order: 330,
+                    items: g_sh,
+                });
+
+                let mut g_rtw = Vec::with_capacity(6);
+                for f in [
+                    GfxField::MirrorQuality,
+                    GfxField::WaterReflResX,
+                    GfxField::WaterReflResY,
+                    GfxField::WaterSimQuality,
+                    GfxField::WaterWaveSimLocked,
+                    GfxField::WaterTessellation,
+                ] {
+                    push_stepper(&mut st, tbls, &mut g_rtw, f);
+                }
+                plans.push(GroupPlan {
+                    subheader_hash: H_SUBHDR_BASE + 10,
+                    order: 320,
+                    items: g_rtw,
+                });
+
+                let mut g_vol = Vec::with_capacity(3);
+                push_stepper(&mut st, tbls, &mut g_vol, GfxField::VolRaymarch);
+                push_toggle(&mut st, tbls, &mut g_vol, GfxField::VolUnclamped);
+                push_stepper(&mut st, tbls, &mut g_vol, GfxField::ParticleLighting);
+                plans.push(GroupPlan {
+                    subheader_hash: H_SUBHDR_BASE + 11,
+                    order: 310,
+                    items: g_vol,
+                });
+
+                let mut g_tex_geo = Vec::with_capacity(16);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::PedPropMaxTex);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::VehicleMaxTex);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::VehicleHdCount);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::WeaponMaxTex);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::ManualMipBias);
+                push_float_slider(&mut st, tbls, &mut g_tex_geo, GfxField::TexLodScaleGlobal);
+                push_float_slider(&mut st, tbls, &mut g_tex_geo, GfxField::VehicleLodBias);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::Tessellation);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::TerrainQuality);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::DeepsurfaceQuality);
+                push_toggle(&mut st, tbls, &mut g_tex_geo, GfxField::TreeTessellation);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::ImposterQuality);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::AlphaTransmission);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::DecorResShift);
+                push_stepper(&mut st, tbls, &mut g_tex_geo, GfxField::DecalQuality);
+                push_toggle(&mut st, tbls, &mut g_tex_geo, GfxField::DamageModels);
+                plans.push(GroupPlan {
+                    subheader_hash: H_SUBHDR_BASE + 12,
+                    order: 300,
+                    items: g_tex_geo,
+                });
+
+                let mut g_post = Vec::with_capacity(7);
+                push_stepper(&mut st, tbls, &mut g_post, GfxField::HairGpuMemBudget);
+                push_stepper(&mut st, tbls, &mut g_post, GfxField::HairSimQuality);
+                push_stepper(&mut st, tbls, &mut g_post, GfxField::FurDisplayQuality);
+                push_stepper(&mut st, tbls, &mut g_post, GfxField::SssQuality);
+                push_float_slider(&mut st, tbls, &mut g_post, GfxField::MotionBlurScale);
+                push_float_slider(&mut st, tbls, &mut g_post, GfxField::MotionBlurLimit);
+                push_stepper(&mut st, tbls, &mut g_post, GfxField::LensFlaresDivExp);
+                plans.push(GroupPlan {
+                    subheader_hash: H_SUBHDR_BASE + 13,
+                    order: 290,
+                    items: g_post,
+                });
             }
-            plans.push(GroupPlan {
-                subheader_hash: H_SUBHDR_BASE + 9,
-                order: 440,
-                items: g_rtw,
-            });
 
-            let mut g_vol = Vec::with_capacity(5);
-            push_label_stepper(&mut st, tbls, &mut g_vol, GfxField::VolLighting);
-            push_label_stepper(&mut st, tbls, &mut g_vol, GfxField::VolRaymarch);
-            push_toggle(&mut st, tbls, &mut g_vol, GfxField::VolUnclamped);
-            push_label_stepper(&mut st, tbls, &mut g_vol, GfxField::ParticleQuality);
-            push_label_stepper(&mut st, tbls, &mut g_vol, GfxField::ParticleLighting);
-            plans.push(GroupPlan {
-                subheader_hash: H_SUBHDR_BASE + 10,
-                order: 430,
-                items: g_vol,
-            });
-
-            let mut g_tex = Vec::with_capacity(8);
-            push_label_stepper(&mut st, tbls, &mut g_tex, GfxField::TexStreamingQuality);
-            push_label_stepper(&mut st, tbls, &mut g_tex, GfxField::AnisotropicFiltering);
-            push_label_stepper(&mut st, tbls, &mut g_tex, GfxField::PedPropMaxTex);
-            push_label_stepper(&mut st, tbls, &mut g_tex, GfxField::VehicleMaxTex);
-            push_int_stepper(&mut st, tbls, &mut g_tex, GfxField::VehicleHdCount);
-            push_label_stepper(&mut st, tbls, &mut g_tex, GfxField::WeaponMaxTex);
-            push_label_stepper(&mut st, tbls, &mut g_tex, GfxField::ManualMipBias);
-            push_float_slider(&mut st, tbls, &mut g_tex, GfxField::TexLodScaleGlobal);
-            plans.push(GroupPlan {
-                subheader_hash: H_SUBHDR_BASE + 11,
-                order: 420,
-                items: g_tex,
-            });
-
-            let mut g_geo = Vec::with_capacity(16);
-            push_float_slider(&mut st, tbls, &mut g_geo, GfxField::LodScale);
-            push_float_slider(&mut st, tbls, &mut g_geo, GfxField::VehicleLodBias);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::Tessellation);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::TerrainQuality);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::DeepsurfaceQuality);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::TreeQuality);
-            push_toggle(&mut st, tbls, &mut g_geo, GfxField::TreeTessellation);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::ImposterQuality);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::AlphaTransmission);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::DecorResShift);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::DecalQuality);
-            push_toggle(&mut st, tbls, &mut g_geo, GfxField::DamageModels);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::HairQuality);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::HairGpuMemBudget);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::HairSimQuality);
-            push_label_stepper(&mut st, tbls, &mut g_geo, GfxField::FurDisplayQuality);
-            plans.push(GroupPlan {
-                subheader_hash: H_SUBHDR_BASE + 12,
-                order: 410,
-                items: g_geo,
-            });
-
-            let mut g_post = Vec::with_capacity(6);
-            push_label_stepper(&mut st, tbls, &mut g_post, GfxField::SssQuality);
-            push_label_stepper(&mut st, tbls, &mut g_post, GfxField::DofQuality);
-            push_toggle(&mut st, tbls, &mut g_post, GfxField::MotionBlur);
-            push_float_slider(&mut st, tbls, &mut g_post, GfxField::MotionBlurScale);
-            push_float_slider(&mut st, tbls, &mut g_post, GfxField::MotionBlurLimit);
-            push_label_stepper(&mut st, tbls, &mut g_post, GfxField::LensFlaresDivExp);
-            plans.push(GroupPlan {
-                subheader_hash: H_SUBHDR_BASE + 13,
-                order: 400,
-                items: g_post,
-            });
-
-            let mut g_exp = Vec::with_capacity(if st.show_expert_tex { 15 } else { 1 });
-            push_toggle(&mut st, tbls, &mut g_exp, GfxField::ShowExpertTexToggle);
             if st.show_expert_tex {
+                let mut g_exp = Vec::with_capacity(14);
                 for f in [
                     GfxField::ExpMatHigh,
                     GfxField::ExpMatMed,
@@ -3921,24 +3995,24 @@ pub unsafe fn populate_item_source(
                 ] {
                     push_float_slider(&mut st, tbls, &mut g_exp, f);
                 }
-                push_int_stepper(&mut st, tbls, &mut g_exp, GfxField::ExpMaxUpgrades);
+                push_stepper(&mut st, tbls, &mut g_exp, GfxField::ExpMaxUpgrades);
+                plans.push(GroupPlan {
+                    subheader_hash: H_SUBHDR_BASE + 14,
+                    order: 250,
+                    items: g_exp,
+                });
             }
-            plans.push(GroupPlan {
-                subheader_hash: H_SUBHDR_BASE + 14,
-                order: 390,
-                items: g_exp,
-            });
 
             let mut g_act = Vec::with_capacity(2);
-            push_action_radio(&mut st, tbls, &mut g_act, GfxField::ActionApply, 0);
-            push_action_radio(&mut st, tbls, &mut g_act, GfxField::ActionResetPage, 1);
+            push_button(&mut st, tbls, &mut g_act, GfxField::ActionApply, GFX_BTN_APPLY);
+            push_button(&mut st, tbls, &mut g_act, GfxField::ActionResetPage, GFX_BTN_RESET);
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 15,
                 order: 10,
                 items: g_act,
             });
         }
-        (plans, st.show_expert_tex)
+        (plans, st.show_advanced_gfx, st.show_expert_tex)
     }; // <--- LOCK RELEASED before ANY RAGE fwui calls!
 
     // 3. Populate & finalize all groups (including preserved native DisplaySetting calibration!)
@@ -3952,11 +4026,64 @@ pub unsafe fn populate_item_source(
     let (total_rows, setting_count) = unsafe { sort_and_count_groups(base, item_source) };
     unsafe { finalize_item_source_counts(base, item_source, total_rows, setting_count) };
     pc_log!(
-        "[GFX_SET] populate cat={cat:#x} subpage={} expert_expanded={} groups={} rows={total_rows} settings={setting_count}",
+        "[GFX_SET] populate cat={cat:#x} tab={} adv={} expert={} groups={} rows={total_rows} settings={setting_count}",
         if subpage == 0 { "Display" } else { "Graphics" },
-        u8::from(expanded),
+        u8::from(adv_expanded),
+        u8::from(exp_expanded),
         plans.len()
     );
+}
+
+fn execute_gfx_action(action_id: u32, dp_opt: Option<usize>) -> bool {
+    let mut st = gfx_state().lock();
+    if let Some(dp) = dp_opt {
+        st.current_dp = dp;
+    }
+    match action_id {
+        0 => commit_and_apply_staged(&mut st, "explicit_apply_button"),
+        1 => {
+            st.reset_current_subpage();
+            st.refresh_rt_status_from_native();
+            false
+        }
+        2 => {
+            if let Some(api) = native_api() {
+                let _ = unsafe { (api.rollback_cmd)(1) };
+            }
+            st.refresh_rt_status_from_native();
+            st.status_note = "已确认保留当前分辨率与显示设置。".into();
+            st.text_phase ^= 1;
+            true
+        }
+        3 => {
+            if let Some(api) = native_api() {
+                let _ = unsafe { (api.rollback_cmd)(2) };
+            }
+            st.sync_from_native(true);
+            st.status_note = "已立即恢复修改前的分辨率与窗口模式。".into();
+            st.text_phase ^= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Handles native `Button` (`0xb45c2d5a`) press transitions (`0x7F18_0001..=0x7F18_0004`).
+pub unsafe fn on_button_pressed(base: usize, transition: u32) -> bool {
+    let action_id = match transition {
+        GFX_BTN_APPLY => 0,
+        GFX_BTN_RESET => 1,
+        GFX_BTN_CONFIRM_DISPLAY => 2,
+        GFX_BTN_REVERT_DISPLAY => 3,
+        _ => return false,
+    };
+    let need_repop = execute_gfx_action(action_id, None);
+    if need_repop {
+        GFX_PENDING_REPOPULATE.store(true, Ordering::Release);
+    } else if base != 0 {
+        unsafe { refresh_all_items_in_place(base) };
+    }
+    true
 }
 
 pub unsafe fn on_radio_pressed(base: usize, dp: *mut u8, group_type: u32, item_id: u32) -> bool {
@@ -3971,11 +4098,6 @@ pub unsafe fn on_radio_pressed(base: usize, dp: *mut u8, group_type: u32, item_i
             st.status_note.clear();
             prev != new_sp
         };
-        pc_log!(
-            "[GFX_SET] subpage_select -> {} (changed={})",
-            if new_sp == 0 { "Display" } else { "Graphics" },
-            u8::from(changed)
-        );
         if changed {
             unsafe {
                 crate::pc_settings_ui::gta6_pc_settings_dp_populate_cat(dp);
@@ -3985,39 +4107,7 @@ pub unsafe fn on_radio_pressed(base: usize, dp: *mut u8, group_type: u32, item_i
         return true;
     }
     if group_type == RADIO_GRP_GFX_ACTION {
-        let mut need_repop = false;
-        {
-            let mut st = gfx_state().lock();
-            st.current_dp = dp as usize;
-            match item_id {
-                0 => {
-                    need_repop = commit_and_apply_staged(&mut st, "explicit_apply_row");
-                }
-                1 => {
-                    st.reset_current_subpage();
-                    st.refresh_rt_status_from_native();
-                }
-                2 => {
-                    if let Some(api) = native_api() {
-                        let _ = unsafe { (api.rollback_cmd)(1) };
-                    }
-                    st.refresh_rt_status_from_native();
-                    st.status_note = "已确认保留当前分辨率与显示设置。".into();
-                    st.text_phase ^= 1;
-                    need_repop = true;
-                }
-                3 => {
-                    if let Some(api) = native_api() {
-                        let _ = unsafe { (api.rollback_cmd)(2) };
-                    }
-                    st.sync_from_native(true);
-                    st.status_note = "已立即恢复修改前的分辨率与窗口模式。".into();
-                    st.text_phase ^= 1;
-                    need_repop = true;
-                }
-                _ => {}
-            }
-        }
+        let need_repop = execute_gfx_action(item_id, Some(dp as usize));
         if need_repop {
             GFX_PENDING_REPOPULATE.store(true, Ordering::Release);
         } else {
@@ -4187,6 +4277,19 @@ mod tests {
         assert_eq!(offset_of!(NativeIntStepperItem, index), 0x78);
         assert_eq!(offset_of!(NativeIntStepperItem, range_size), 0x7c);
         assert_eq!(offset_of!(NativeIntStepperItem, magic), 0x80);
+
+        // NativeButtonItem (cls_Button, 0x0687d600, 0xb45c2d5a, 0x50 bytes)
+        assert_eq!(offset_of!(NativeButtonItem, dispatch_tbl), 0x00);
+        assert_eq!(offset_of!(NativeButtonItem, info_panel_tbl), 0x08);
+        assert_eq!(offset_of!(NativeButtonItem, data_obj_tbl), 0x10);
+        assert_eq!(offset_of!(NativeButtonItem, name_hash), 0x1c);
+        assert_eq!(offset_of!(NativeButtonItem, desc_hash), 0x20);
+        assert_eq!(offset_of!(NativeButtonItem, template_hash), 0x34);
+        assert_eq!(offset_of!(NativeButtonItem, vis_state), 0x38);
+        assert_eq!(offset_of!(NativeButtonItem, enabled), 0x39);
+        assert_eq!(offset_of!(NativeButtonItem, can_restore_default), 0x3a);
+        assert_eq!(offset_of!(NativeButtonItem, transition), 0x48);
+        assert_eq!(offset_of!(NativeButtonItem, magic), 0x50);
     }
 
     #[test]
@@ -4203,11 +4306,14 @@ mod tests {
         assert_eq!(st.staged.water_surface_wave_sim_quality, 2);
         assert!(st.has_unapplied());
 
-        // Attempting GI=3 via stepper clamps to 2 (max=2)
+        // GI=3 (full-res RT specular reflections) is selectable via stepper (max=3, clamps >3 to 3)
         let (_cur, gi_max) = st.stepper_spec(GfxField::GlobalIllumination);
-        assert_eq!(gi_max, 2);
+        assert_eq!(gi_max, 3);
+        st.set_stepper_index(GfxField::GlobalIllumination, 3);
+        assert_eq!(st.staged.global_illumination_quality, 3);
+        assert!(st.format_stepper_value(GfxField::GlobalIllumination).contains("全分辨率"));
         st.set_stepper_index(GfxField::GlobalIllumination, 99);
-        assert_eq!(st.staged.global_illumination_quality, 2);
+        assert_eq!(st.staged.global_illumination_quality, 3);
 
         // WaterWaveSimLocked is read-only (enabled=false, max=0, value locked=2)
         assert!(!st.is_field_enabled(GfxField::WaterWaveSimLocked));
@@ -4248,17 +4354,47 @@ mod tests {
         st.rt_status.restart_required = 1;
 
         for (i, &hdr) in SUBHDR_NAMES.iter().enumerate() {
-            assert!(!hdr.contains('「') && !hdr.contains('」'), "hdr[{i}] has forbidden brackets: {hdr}");
+            assert!(
+                !hdr.contains('「') && !hdr.contains('」') && !hdr.contains('<') && !hdr.contains('>'),
+                "hdr[{i}] has forbidden chars: {hdr}"
+            );
             assert!(st.format_text_for_hash(H_SUBHDR_BASE + i as u32).is_some());
         }
+        assert_eq!(st.format_text_for_hash(H_GFX_TAB_TITLE).as_deref(), Some("画质"));
+        assert_eq!(st.format_text_for_hash(H_FOLD_COLLAPSED).as_deref(), Some("已折叠"));
+        assert_eq!(st.format_text_for_hash(H_FOLD_EXPANDED).as_deref(), Some("已展开"));
         for &f in ALL_FIELDS {
             let name = st.format_text_for_hash(H_NAME_BASE + f as u32).unwrap();
-            assert!(!name.contains('「') && !name.contains('」'), "name {:?}: {name}", f);
+            assert!(
+                !name.contains('「') && !name.contains('」') && !name.contains('<') && !name.contains('>'),
+                "name {:?}: {name}",
+                f
+            );
             let desc = st.format_text_for_hash(st.desc_hash(f)).unwrap();
-            assert!(!desc.contains('「') && !desc.contains('」'), "desc {:?}: {desc}", f);
+            assert!(
+                !desc.contains('「') && !desc.contains('」') && !desc.contains('<') && !desc.contains('>'),
+                "desc {:?}: {desc}",
+                f
+            );
             let lbl = st.format_stepper_value(f);
-            assert!(!lbl.contains('「') && !lbl.contains('」'), "lbl {:?}: {lbl}", f);
+            assert!(
+                !lbl.contains('「') && !lbl.contains('」') && !lbl.contains('<') && !lbl.contains('>'),
+                "lbl {:?}: {lbl}",
+                f
+            );
         }
+        // Verify NativeValueConverter hash resolution for steppers & fold toggles
+        let conv_preset = gfx_conv_id(GfxField::QuickPreset, 0);
+        let h_preset_3 = resolve_converter_hash(conv_preset, 3);
+        assert_eq!(
+            st.format_text_for_hash(h_preset_3).as_deref(),
+            Some("高 (XSX 原厂)")
+        );
+        let conv_fold = gfx_conv_id(GfxField::ShowAdvancedGfxToggle, 0);
+        assert_eq!(resolve_converter_hash(conv_fold, 0), H_FOLD_COLLAPSED);
+        assert_eq!(resolve_converter_hash(conv_fold, 1), H_FOLD_EXPANDED);
+        let (ch, repop) = st.set_toggle_val(GfxField::ShowAdvancedGfxToggle, true);
+        assert!(ch && repop && st.show_advanced_gfx);
         // Verify exact count of independent Graphics controls (66 active + 1 locked + 14 expert = 81)
         let active_gfx_main = ALL_FIELDS
             .iter()
@@ -4317,7 +4453,7 @@ mod tests {
         st.rt_status.fg_available = 1;
         st.rt_status.fg_unavail_reason = 0;
         assert!(st.is_field_enabled(GfxField::FrameGenMode));
-        assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "关");
+        assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "关闭");
         for pid in 1u32..=4u32 {
             st.set_stepper_index(GfxField::QuickPreset, pid);
             assert_eq!(st.staged.frame_gen_mode, 0, "preset {pid} must not enable FG");
@@ -4329,5 +4465,41 @@ mod tests {
         st.selected_subpage = 1;
         st.reset_current_subpage();
         assert_eq!(st.staged.frame_gen_mode, 0);
+    }
+
+    #[test]
+    fn test_auto_detected_fsr4_and_fsr3_labels_and_cabi_size() {
+        assert_eq!(PC_SETTINGS_CABI_VER, 3);
+        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 84);
+
+        let mut st = GfxSettingsUiState::new();
+        st.session_open = true;
+        st.rt_status.fsr_available = 1;
+        st.rt_status.fg_available = 1;
+        st.staged.upscale_mode = 1;
+        st.staged.frame_gen_mode = 1;
+
+        // RDNA4 (RX 9070): FSR 4 (4.1.2) + ML FrameGen (4.0.2)
+        st.rt_status.fsr_ver_major = 4;
+        st.rt_status.fsr_ver_str[..5].copy_from_slice(b"4.1.2");
+        st.rt_status.fg_ver_major = 4;
+        st.rt_status.fg_ver_str[..5].copy_from_slice(b"4.0.2");
+        assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "AMD FSR 4 (4.1.2)");
+        assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 4 帧生成 (4.0.2)");
+        let up_desc = st.format_text_for_hash(st.desc_hash(GfxField::UpscaleMode)).unwrap();
+        assert!(up_desc.contains("当前显卡已识别：AMD FSR 4 (4.1.2)"), "desc={up_desc}");
+        assert!(!up_desc.contains('「') && !up_desc.contains('」'));
+        let fg_desc = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
+        assert!(fg_desc.contains("当前显卡已识别：AMD FSR 4 帧生成 (4.0.2)"), "desc={fg_desc}");
+
+        // RX 6000/7000 / NVIDIA RTX fallback: FSR 3.1 (3.1.6) + FSR 3 FG (3.1.6)
+        st.rt_status.fsr_ver_major = 3;
+        st.rt_status.fsr_ver_str = [0; 16];
+        st.rt_status.fsr_ver_str[..5].copy_from_slice(b"3.1.6");
+        st.rt_status.fg_ver_major = 3;
+        st.rt_status.fg_ver_str = [0; 16];
+        st.rt_status.fg_ver_str[..5].copy_from_slice(b"3.1.6");
+        assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "AMD FSR 3.1 (3.1.6)");
+        assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 3 帧生成 (3.1.6)");
     }
 }

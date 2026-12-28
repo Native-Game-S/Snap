@@ -1295,6 +1295,7 @@ fn load_manifest_rows(path: &Path) -> Result<Vec<ManifestRow>, String> {
 struct PreparedGfx {
     is_mesh: bool,
     is_builtin_hot: bool,
+    is_premat_dynamic: bool,
     col0_key: [u8; 16],
     rts0_idx: u32,
     disk_key: [u8; 16],
@@ -1412,6 +1413,9 @@ fn prepare_gfx_stream(
         row.depth_stencil1
     };
     sanitize_ds1(&mut ds1, db_supported);
+    let is_premat_dynamic = pso_heavy_keys::is_premat_dynamic_manifest_col0(&row.col0_key);
+    let is_builtin_hot =
+        pso_heavy_keys::is_hot_manifest_col0(&row.col0_key) || is_premat_dynamic;
 
     if is_mesh {
         let mstream = MeshPsoStream::new(MeshPsoBuildArgs {
@@ -1437,7 +1441,8 @@ fn prepare_gfx_stream(
         let wname = pso_stream_key::format_pso_wname(false, &disk_key);
         return Ok(PreparedGfx {
             is_mesh: true,
-            is_builtin_hot: pso_heavy_keys::is_hot_manifest_col0(&row.col0_key),
+            is_builtin_hot,
+            is_premat_dynamic,
             col0_key: row.col0_key,
             rts0_idx,
             disk_key,
@@ -1492,7 +1497,8 @@ fn prepare_gfx_stream(
     let wname = pso_stream_key::format_pso_wname(false, &disk_key);
     Ok(PreparedGfx {
         is_mesh: false,
-        is_builtin_hot: pso_heavy_keys::is_hot_manifest_col0(&row.col0_key),
+        is_builtin_hot,
+        is_premat_dynamic,
         col0_key: row.col0_key,
         rts0_idx,
         disk_key,
@@ -2026,6 +2032,23 @@ fn load_local_hot_disk_keys(is_warp: bool, wave: u32) -> LocalHotDiskKeys {
     }
 }
 
+/// Loads optional standalone `G6HK0002` sidecar `pso_premat_dyn_keys_w{wave}_v6.bin`
+/// (`C2` Option A: strictly separate from `pso_hot_keys`, capped at 64 keys).
+fn load_local_premat_dyn_keys(is_warp: bool, wave: u32, g6pr_hash: u64) -> FxHashSet<[u8; 16]> {
+    let mut set = FxHashSet::default();
+    if is_warp {
+        return set;
+    }
+    let path = crate::pipeline::pso_premat_dyn_keys_path_for(false, wave);
+    if let Ok(bytes) = std::fs::read(&path) {
+        let (keys, _status) = crate::pipeline::parse_premat_dyn_keys_bytes(&bytes, g6pr_hash);
+        for k in keys {
+            set.insert(k);
+        }
+    }
+    set
+}
+
 /// Builds the bounded wave-matched hot seed list (`<= max_keys`) in strict priority order:
 /// surviving local MRU keys (newest first), then built-in hot CS keys, then built-in hot GM keys.
 fn build_prioritized_hot_seed_keys(
@@ -2392,8 +2415,9 @@ fn run_inner() -> Result<i32, String> {
             verify_stream_key_consistency(&prep.stream_buf, prep.disk_key)?;
         }
         if let Some(&existing_idx) = seen_gfx.get(&prep.disk_key) {
-            // Preserve hot flag across all duplicate manifest rows mapping to the same PC disk_key.
+            // Preserve hot & premat flags across all duplicate manifest rows mapping to the same PC disk_key.
             gfx_items[existing_idx].is_builtin_hot |= prep.is_builtin_hot;
+            gfx_items[existing_idx].is_premat_dynamic |= prep.is_premat_dynamic;
         } else {
             let new_idx = gfx_items.len();
             seen_gfx.insert(prep.disk_key, new_idx);
@@ -2724,10 +2748,15 @@ fn run_inner() -> Result<i32, String> {
             cs_cold_order.push(pos);
         }
     }
+    let local_premat_dyn = load_local_premat_dyn_keys(is_warp, wave, store.g6pr_hash);
     let mut gm_cold_order: Vec<usize> = Vec::with_capacity(gfx_items.len());
     let mut gm_hot_order: Vec<usize> = Vec::new();
     for (pos, item) in gfx_items.iter().enumerate() {
-        if item.is_builtin_hot || local_hot.set.contains(&item.disk_key) {
+        if item.is_builtin_hot
+            || item.is_premat_dynamic
+            || local_hot.set.contains(&item.disk_key)
+            || local_premat_dyn.contains(&item.disk_key)
+        {
             gm_hot_order.push(pos);
         } else {
             gm_cold_order.push(pos);
@@ -2831,11 +2860,22 @@ fn run_inner() -> Result<i32, String> {
             ));
         }
 
-        // Also emit compact zero-DXIL GM hot-seed descriptors (`pso_hot_seed_descs_w{wave}_v6.bin`,
-        // `G6SD0002`) so `HotPrewarmPool` can preload late-registered dynamic blueprints
-        // (`bp_id >= 74,198`) before `WORLD_ANCHOR` using `OD_STORE.shader_pool` + `G6PR` and
-        // borrow any stage DXIL not yet in `shader_pool` directly from mmapped `assets/shaders.rpf`.
-        if !gm_hot_order.is_empty() {
+        // Remove legacy duplicate `G6PM` v1 file (`pso_premat_w{wave}_v6.bin`) on `--fresh` so
+        // Step 8 emits strictly ONE unified pre-registration dynamic bundle (`G6SD0002`).
+        if cli.fresh {
+            let legacy_premat = safety::build_dir().join(format!("pso_premat_w{wave}_v6.bin"));
+            if legacy_premat.exists() {
+                let _ = std::fs::remove_file(&legacy_premat);
+            }
+        }
+
+        // Emit the SINGLE unified compact zero-DXIL GM hot-seed descriptor bundle
+        // (`pso_hot_seed_descs_w{wave}_v6.bin`, `G6SD0002`) consumed by `CreateBgScheduler`
+        // `PreMatCache`: prioritizes `PREMAT_DYNAMIC_KEYS_HI64` + local `pso_premat_dyn_keys`
+        // sidecar entries FIRST, followed by all remaining `gm_hot_order` entries, and embeds
+        // verified `(rpf_payload_off, rpf_payload_len)` pointers into read-only `assets/shaders.rpf`
+        // so Category B late-DXIL dynamic Gfx stages borrow & verify DXIL with zero disk duplication.
+        if !gm_hot_order.is_empty() || !local_premat_dyn.is_empty() {
             let ordered_set: FxHashSet<[u8; 16]> = ordered.iter().copied().collect();
             let mut rpf_loc_by_ptr: FxHashMap<(usize, usize), (u64, u32)> =
                 FxHashMap::with_capacity_and_hasher(store.entries.len(), Default::default());
@@ -2850,9 +2890,49 @@ fn run_inner() -> Result<i32, String> {
             let mut desc_bundle = pso_stream_key::HotSeedDescBundle::new(store.g6pr_hash);
             let mut layout_map: FxHashMap<Vec<pso_stream_key::CapturedInputElem>, u32> =
                 FxHashMap::default();
+            let mut seen_descs: FxHashSet<[u8; 16]> = FxHashSet::default();
+            let mut priority_dyn = 0usize;
+
+            // Priority 1: built-in `PREMAT_DYNAMIC_KEYS_HI64` (`bp_id >= 74,195`).
+            for item in &gfx_items {
+                if !item.is_premat_dynamic || !seen_descs.insert(item.disk_key) {
+                    continue;
+                }
+                if desc_bundle.push_from_stream_with_rpf(
+                    &mut layout_map,
+                    item.disk_key,
+                    item.is_mesh,
+                    item.rts0_idx,
+                    &item.stream_buf,
+                    |ptr, len, _| rpf_loc_by_ptr.get(&(ptr as usize, len)).copied(),
+                ) {
+                    priority_dyn += 1;
+                }
+            }
+            // Priority 2: local `pso_premat_dyn_keys_w{wave}_v6.bin` sidecar (`C2` Option A).
+            if !local_premat_dyn.is_empty() {
+                for item in &gfx_items {
+                    if !local_premat_dyn.contains(&item.disk_key)
+                        || !seen_descs.insert(item.disk_key)
+                    {
+                        continue;
+                    }
+                    if desc_bundle.push_from_stream_with_rpf(
+                        &mut layout_map,
+                        item.disk_key,
+                        item.is_mesh,
+                        item.rts0_idx,
+                        &item.stream_buf,
+                        |ptr, len, _| rpf_loc_by_ptr.get(&(ptr as usize, len)).copied(),
+                    ) {
+                        priority_dyn += 1;
+                    }
+                }
+            }
+            // Priority 3: all remaining GM hot-seed entries (including 0.0.18 Ultra* & Category B).
             for &pos in &gm_hot_order {
                 let item = &gfx_items[pos];
-                if !ordered_set.contains(&item.disk_key) {
+                if !ordered_set.contains(&item.disk_key) || !seen_descs.insert(item.disk_key) {
                     continue;
                 }
                 let _ = desc_bundle.push_from_stream_with_rpf(
@@ -2902,9 +2982,11 @@ fn run_inner() -> Result<i32, String> {
                     if std::fs::write(&tmp_descs, &comp).is_ok() {
                         let _ = std::fs::rename(&tmp_descs, &descs_path);
                         logger.info(&format!(
-                            "PREWARM_HOT_SEED_DESCS_WRITTEN fmt=G6SD0002 path='{}' entries={} layouts={} rpf_stages={rpf_stages}/{total_stages} selfcheck={checked_rpf} g6pr_hash={:#018x} bytes={}",
+                            "PREWARM_HOT_SEED_DESCS_WRITTEN fmt=G6SD0002 path='{}' entries={} priority_dyn={} local_dyn={} layouts={} rpf_stages={rpf_stages}/{total_stages} selfcheck={checked_rpf} g6pr_hash={:#018x} bytes={}",
                             descs_path.display(),
                             desc_bundle.entries.len(),
+                            priority_dyn,
+                            local_premat_dyn.len(),
                             desc_bundle.layouts.len(),
                             store.g6pr_hash,
                             comp.len(),

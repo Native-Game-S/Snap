@@ -33,8 +33,9 @@ use crate::pc_kbm::{
     HASH_ACTION_CELLPHONE_ZOOM, HASH_ACTION_PHONE_CAMERA, HASH_ACTION_WHEEL_SIBLING_LB, InputCond,
     KEY_DOWN, KEY_LEFT, KEY_NUMPAD4, KEY_NUMPAD5, KEY_NUMPAD6, KEY_NUMPAD8, KEY_RIGHT, KEY_UP,
     MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT, MOUSE_BTN_X1, MOUSE_BTN_X2, MouseAxisMode,
-    kbm_diag_enabled, kbm_diag_verbose_enabled, lookup_unnamed_analog_fallback,
-    lookup_unnamed_fallback_cond, resolve_action_hash_from_handle, resolve_action_id_from_handle,
+    is_partner_emergency_switch_703, is_partner_menu_active, kbm_diag_enabled,
+    kbm_diag_verbose_enabled, lookup_unnamed_analog_fallback, lookup_unnamed_fallback_cond,
+    resolve_action_hash_from_handle, resolve_action_id_from_handle,
 };
 use crate::pc_kbm_config::{
     KbmConfig, PromptIconMode, bump_config_generation, live_config, token_to_input_cond,
@@ -281,19 +282,51 @@ pub fn pc_icon_for_axis_spec(
     }
 }
 
-/// Single-source-of-truth resolver mapping a RAGE `action_id` to its PC icon ID (`100..=199`)
-/// against `cfg` + `UNNAMED_P_DIGITAL_FALLBACKS` + `UNNAMED_P_ANALOG_FALLBACKS`. Every action
-/// driven by `pc_kbm::eval_and_commit` resolves directly from the exact same binding table here
-/// with zero drift.
-pub fn resolve_pc_icon_for_action_id_with_cfg(cfg: &KbmConfig, action_id: u32) -> Option<u32> {
+/// Single-source-of-truth resolver mapping a RAGE `action_id` to its PC icon ID (`100..=200`)
+/// against `cfg` + live Partner Menu state + `UNNAMED_P_DIGITAL_FALLBACKS` + `UNNAMED_P_ANALOG_FALLBACKS`.
+pub fn resolve_pc_icon_for_action_id_with_cfg_and_ctx(
+    cfg: &KbmConfig,
+    action_id: u32,
+    partner_menu_active: bool,
+    emergency_switch_703: bool,
+) -> Option<u32> {
+    // 0. Context-aware Left-Alt Character Switch & Partner Menu (`ctx[480]`) icons:
+    //    - `41` (`INPUT_SWITCH_CHARACTER`) is driven by Mouse L/R select while holding Left Alt.
+    //    - `802` exists exclusively in `ctx[480]` (`r388` personal vehicle tutorial A slot = `R`).
+    //    - Inside `ctx[480]` (`partner_menu_active`), `701/702/703/704/705/706` resolve to the
+    //      scoped Partner Menu slots (`E / R / Q [or Mouse in Scene 6] / F / LMB / Mouse`),
+    //      automatically covering both main Partner Menu and `Hand over...` secondary sub-menu.
+    if action_id == 41 {
+        return Some(PC_ICON_MOUSE_MOVE);
+    }
+    if action_id == 802 {
+        return Some(PC_ICON_KEY_R);
+    }
+    if partner_menu_active {
+        match action_id {
+            701 => return Some(PC_ICON_KEY_A + 4),  // Y slot -> E
+            702 => return Some(PC_ICON_KEY_R),      // A slot -> R
+            703 => {
+                return Some(if emergency_switch_703 {
+                    PC_ICON_MOUSE_MOVE              // Scene 6 emergency switch -> Mouse L/R
+                } else {
+                    PC_ICON_KEY_A + 16              // X slot -> Q
+                });
+            }
+            704 => return Some(PC_ICON_KEY_A + 5),  // B slot -> F
+            705 => return Some(PC_ICON_MOUSE_LMB),  // LB slot -> LMB
+            706 => return Some(PC_ICON_MOUSE_MOVE), // RB switch tutorial -> Mouse L/R
+            _ => {}
+        }
+    }
     // 1. Direct camera / wheel / lockpick / shared-key actions:
     match action_id {
         6 | 7 | 512 | 513 => return Some(PC_ICON_MOUSE_MOVE),
         13 | 14 | 773 | 774 => return Some(PC_ICON_MOUSE_MOVE),
         390 => return Some(PC_ICON_MOUSE_WHEEL),
-        // Car Hotwire native Hold-R (`351..=354`); single-stick door/safe lockpick (`840..=841`)
+        // Car Hotwire native Hold-R (`351..=354`); single-stick door/safe/key-cloner lockpick (`840..=841`) -> Mouse 2D
         351 | 352 | 353 | 354 => return Some(PC_ICON_KEY_R),
-        840 | 841 => return Some(PC_ICON_MOUSE_LMB),
+        840 | 841 => return Some(PC_ICON_MOUSE_MOVE),
         // 2. Shared keys dispatched by `SharedKeyLogic` (`special` fields synced from visible actions):
         91 | 102 | 106 | 109 | 784 | 832 => {
             return Some(pc_icon_for_input_cond(cfg.special.g_action));
@@ -319,7 +352,7 @@ pub fn resolve_pc_icon_for_action_id_with_cfg(cfg: &KbmConfig, action_id: u32) -
             ax.mouse_axis,
         ));
     }
-    // 4. Rebindable digital bindings (`pc_kbm_config::default_digital_bindings`, 324 actions):
+    // 4. Rebindable digital bindings (`pc_kbm_config::default_digital_bindings`):
     if let Some(cond) = cfg.lookup_action_cond(action_id) {
         return Some(pc_icon_for_input_cond(cond));
     }
@@ -330,6 +363,17 @@ pub fn resolve_pc_icon_for_action_id_with_cfg(cfg: &KbmConfig, action_id: u32) -
     // 6. Unnamed contextual/minigame analog stick fallbacks (`UNNAMED_P_ANALOG_FALLBACKS`):
     lookup_unnamed_analog_fallback(action_id)
         .map(|(neg, pos, ma)| pc_icon_for_axis_spec(neg, pos, ma))
+}
+
+/// Single-source-of-truth resolver mapping a RAGE `action_id` to its PC icon ID (`100..=200`)
+/// using the live Partner Menu atomic context state.
+pub fn resolve_pc_icon_for_action_id_with_cfg(cfg: &KbmConfig, action_id: u32) -> Option<u32> {
+    resolve_pc_icon_for_action_id_with_cfg_and_ctx(
+        cfg,
+        action_id,
+        is_partner_menu_active(),
+        is_partner_emergency_switch_703(),
+    )
 }
 
 /// Resolves the live PC icon ID (`100..=199`) for a RAGE `action_id` using the current
@@ -347,7 +391,7 @@ pub fn resolve_pc_icon_for_group_name(name: &str) -> Option<u32> {
         return None;
     }
     if up.contains("LOCKPICK_SINGLE") {
-        return Some(PC_ICON_MOUSE_LMB);
+        return Some(PC_ICON_MOUSE_MOVE);
     }
     if up.contains("LOCKPICK") {
         return Some(PC_ICON_KEY_R);
@@ -360,6 +404,9 @@ pub fn resolve_pc_icon_for_group_name(name: &str) -> Option<u32> {
     }
     if up.contains("MOVE_LR") || up.contains("TURN_LR") || up.contains("STEER") {
         return Some(PC_ICON_AD);
+    }
+    if up.contains("VEH_MOVE_UD") {
+        return Some(PC_ICON_SHIFT);
     }
     if up.contains("MOVE_UD") {
         return Some(PC_ICON_WS);
@@ -419,17 +466,17 @@ fn group_hash_map() -> &'static HashMap<u32, u32> {
             ("INPUTGROUP_CURSOR_SCROLL", PC_ICON_MOUSE_WHEEL),
             ("INPUTGROUP_LOCKPICK_LSTICK_ALL", PC_ICON_KEY_R),
             ("INPUTGROUP_LOCKPICK_RSTICK_ALL", PC_ICON_KEY_R),
-            ("INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL", PC_ICON_MOUSE_LMB),
+            ("INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL", PC_ICON_MOUSE_MOVE),
         ];
         let mut m = HashMap::with_capacity(KNOWN_GROUPS.len() * 2 + 4);
         for &(name, icon) in KNOWN_GROUPS {
             m.insert(joaat_lower_bytes(name.as_bytes()), icon);
             m.insert(joaat_exact_bytes(name.as_bytes()), icon);
         }
-        // Direct data.rpf M.0x87de1ef8 hashes for car hotwire (Hold R) & single-stick lockpick
+        // Direct data.rpf M.0x87de1ef8 hashes for car hotwire (Hold R) & single-stick lockpick (Mouse 2D)
         m.insert(0xc5d7_2e5d, PC_ICON_KEY_R);
         m.insert(0x4f6b_0e92, PC_ICON_KEY_R);
-        m.insert(0x54be_5b81, PC_ICON_MOUSE_LMB);
+        m.insert(0x54be_5b81, PC_ICON_MOUSE_MOVE);
         m
     })
 }
@@ -455,12 +502,7 @@ pub fn resolve_pc_icon_for_action_hash_val_with_cfg(cfg: &KbmConfig, hash: u32) 
             if joaat_lower_bytes(b.name.as_bytes()) == hash
                 || joaat_exact_bytes(b.name.as_bytes()) == hash
             {
-                let c = if b.primary != InputCond::None {
-                    b.primary
-                } else {
-                    b.secondary
-                };
-                return Some(pc_icon_for_input_cond(c));
+                return resolve_pc_icon_for_action_id_with_cfg(cfg, b.action_id);
             }
         }
         for ax in &cfg.axes {
@@ -494,6 +536,14 @@ pub fn resolve_pc_icon_for_token(raw_token: &str) -> Option<u32> {
     t = t.trim();
     if t.is_empty() {
         return None;
+    }
+    // Direct PC keycap icon token (`~INPUT_PCKEY_<100..199>~`) used by PC Settings keybind rows.
+    if let Some(id_str) = strip_prefix_ci(t, "INPUT_PCKEY_") {
+        if let Ok(id) = id_str.parse::<u32>() {
+            if pc_icon_by_id(id).is_some() {
+                return Some(id);
+            }
+        }
     }
     if let Some(hex) = strip_prefix_ci(t, "INPUTHC_0x") {
         if let Ok(hash) = u32::from_str_radix(hex, 16) {
@@ -596,17 +646,12 @@ pub fn resolve_pc_icon_for_token(raw_token: &str) -> Option<u32> {
         let cfg = live_config().read();
         for b in &cfg.digital {
             if b.name == up {
-                let c = if b.primary != InputCond::None {
-                    b.primary
-                } else {
-                    b.secondary
-                };
-                return Some(pc_icon_for_input_cond(c));
+                return resolve_pc_icon_for_action_id_with_cfg(&cfg, b.action_id);
             }
         }
         for ax in &cfg.axes {
             if ax.name == up {
-                return resolve_pc_icon_for_action_id(ax.action_id);
+                return resolve_pc_icon_for_action_id_with_cfg(&cfg, ax.action_id);
             }
         }
     }
@@ -730,18 +775,31 @@ pub unsafe extern "system" fn gta6_pc_kbm_resolve_prompt_token(
             this_ptr, token_str, token_len, out_list, hint_mode, flag1, a7, a8, a9,
         )
     };
-    if !should_show_pc_icons() {
-        if orig_ret > 0 {
-            XBOX_ICON_RESOLVES.fetch_add(1, Ordering::Relaxed);
-        }
-        return orig_ret;
-    }
     let tok_opt = if !token_str.is_null() && token_len > 0 && token_len <= 160 {
         let slice = unsafe { std::slice::from_raw_parts(token_str, token_len) };
         std::str::from_utf8(slice).ok()
     } else {
         None
     };
+    // Direct PC keycap tokens (`~INPUT_PCKEY_<100..199>~`) ALWAYS resolve to PC vector icons
+    // even when HUD prompt mode is temporarily set to Xbox, so the PC keybinding list stays clear.
+    if let Some(tok) = tok_opt {
+        let trimmed = tok.trim().trim_matches('~').trim();
+        if let Some(id_str) = strip_prefix_ci(trimmed, "INPUT_PCKEY_") {
+            if let Ok(id) = id_str.parse::<u32>() {
+                if pc_icon_by_id(id).is_some() {
+                    PC_ICON_RESOLVES.fetch_add(1, Ordering::Relaxed);
+                    return unsafe { rewrite_icon_list_single(out_list, id) };
+                }
+            }
+        }
+    }
+    if !should_show_pc_icons() {
+        if orig_ret > 0 {
+            XBOX_ICON_RESOLVES.fetch_add(1, Ordering::Relaxed);
+        }
+        return orig_ret;
+    }
     let orig_ids_v = if kbm_diag_verbose_enabled() {
         unsafe { snapshot_icon_ids(out_list, orig_ret) }
     } else {

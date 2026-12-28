@@ -95,6 +95,7 @@ mod rect;
 mod sampler;
 pub(crate) mod shader;
 pub(crate) mod smh_time_reparam;
+pub(crate) mod sr_fullres;
 pub(crate) mod trailmap_stochastic_round;
 mod typed_int;
 pub(crate) mod weathering_stochastic_round;
@@ -120,6 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use ei_fold::{EiFoldRule, with_ei_fold_rule};
+pub use sr_fullres::{SrFullResRule, with_sr_fullres_rule};
 pub use sampler::StaticSampler;
 pub use lower::{set_fold_1d_x4, set_host_max_wave};
 pub(crate) use lower::host_max_wave;
@@ -412,6 +414,57 @@ pub fn emit(
             None => (p, st, io, res, "orig"),
         };
         if needs_lp_orig || lower::lane_pairs::needs_lane_pairs(native, p_use, st_use, res_use) {
+            // Unmodified-CFG `wave_local` allocation-idiom fast path: when a
+            // wave64 CS has no LDS and no `s_barrier` and only uses wave ops for
+            // independent per-wave slot reservation (`WaveActiveSum` -> lane0
+            // atomic -> `WaveReadLaneFirst` + `WavePrefixSum`), each 32-lane
+            // host wave can reserve its own slots directly without halving
+            // workgroup size or doubling VGPRs in `lane_pairs`.
+            // Guard strictly against width-dependent loops (Risk C) and shaders
+            // whose only cross-lane op is a non-uniform `v_readfirstlane_b32`
+            // (which `wave_local` ignores as `Wave::Plain`).
+            let lds_dwords = match native.io {
+                crate::native::StageIo::Cs(cs) => cs.lds_bytes() / 4,
+                _ => 0,
+            };
+            let has_barrier = p
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| i.name() == "s_barrier"));
+            let has_wave_alloc_op = p.blocks.iter().any(|b| {
+                b.insts.iter().any(|i| {
+                    let n = i.name();
+                    n.starts_with("v_mbcnt")
+                        || n.starts_with("s_ff1_")
+                        || n.starts_with("s_bcnt1_")
+                        || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                        || n.starts_with("ds_swizzle")
+                        || n.contains("permute")
+                        || matches!(&i.fields, crate::gfx10::Fields::Valu(v) if v.dpp.is_some())
+                })
+            });
+            if lds_dwords == 0
+                && !has_barrier
+                && has_wave_alloc_op
+                && st.wide.is_empty()
+                && !lower::lane_constant_masks_outside_sections(p, st)
+                && wave32_audit::find_console_width_dependent_loops(native, p, st, res).is_empty()
+            {
+                let wl = lower::wave_local(p, st);
+                if wl.is_ok() {
+                    let _g = wave32_audit::AttemptGuard::new("orig");
+                    let local =
+                        lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+                        return local.map(|(shader, _)| shader);
+                    }
+                    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                        eprintln!("WAVE32-LOCAL-EMIT-FAIL: {:?}", local.as_ref().err());
+                    }
+                } else if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE32-LOCAL-REJECT: {:?}", wl.err());
+                }
+            }
             let _g = wave32_audit::AttemptGuard::new(tag);
             let lp_res = emit_program_lane_pairs(c, native, p_use, st_use, io_use, res_use);
             if !matches!(lp_res, Err(ShaderError::Unsupported { .. })) {

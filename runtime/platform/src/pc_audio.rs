@@ -61,8 +61,8 @@ const OPT_DEINTERLEAVED: u32 = 4;
 const MAX_OPUS_FRAMES: usize = 5760;
 
 // Partitioned frequency-domain convolution constants (verified against RAGE `0x0003b770` & `0x043b2a40`
-// and live GTA VI IR telemetry: 1024-sample blocks, 2048-point FFT partitions, 0xFFFF_ACE1 tail sentinel,
-// time-domain partition energy located strictly in the second half [1024..2048]).
+// and live GTA VI IR dumps: 1024-sample blocks, 2048-point FFT sliding-overlap partitions
+// `H_p = DFT_2048([h_{p-1}, h_p])` with `h_{-1} = 0` and trailing `0xFFFF_ACE1` sentinel).
 const DSP_KIND_CONVOLUTION: u32 = 1;
 const DSP_OPT_STEREO_IR: u32 = 8;
 const DSP_BLOCK_FRAMES: usize = 1024;
@@ -459,19 +459,19 @@ unsafe fn cmac_accum2_avx2_fma(
     }
 }
 
-/// Per-channel partitioned frequency-domain overlap-save convolver (SoA layout).
+/// Per-channel partitioned frequency-domain convolver (SoA layout).
 ///
-/// RAGE/Xbox pre-FFT'd convolution IR partitions store `H_p = DFT([0..0 (1024), h_p[0..1024]])`
-/// (verified live via `GTA6_DIAG_AUDIO=1`: `h0_rms = 0.00000`, `h1_rms = 0.017..0.084`,
-/// `peak_idx = 1030..1971`). Feeding `u_t = [x_{t-1}, x_t]` into a 2048-pt forward FFT,
-/// accumulating `sum_p U_{t-p} * H_p`, and reading the first half `[0..1024]` of the 2048-pt
+/// RAGE/Xbox pre-FFT'd convolution IR partitions store 50%-overlapped sliding pairs:
+/// `H_p = DFT_2048([h_{p-1}[0..1024], h_p[0..1024]])` with `h_{-1} = 0` and a trailing overlap
+/// partition `H_M = DFT_2048([h_{M-1}, 0])` (verified on live GTA VI phone & reverb IR dumps to
+/// `< 2.4e-6` f32 precision). Feeding zero-padded input `X_t = DFT_2048([x_t[0..1024], 0..0])`,
+/// accumulating `sum_p X_{t-p} * H_p`, and reading the second half `[1024..2048]` of the 2048-pt
 /// inverse FFT yields exact alias-free linear convolution across all partition boundaries with
-/// zero dropped overlap tail and exact `1/2048` unity normalization.
+/// zero double-counting and exact `1/2048` unity normalization.
 struct PartConvChannel {
     ir_r: Vec<f32>,
     ir_i: Vec<f32>,
     num_parts: usize,
-    prev_in: [f32; DSP_BLOCK_FRAMES],
     spec_r: Vec<f32>,
     spec_i: Vec<f32>,
     ring_pos: usize,
@@ -486,6 +486,15 @@ impl PartConvChannel {
             return None;
         }
         if raw_ir[(num_parts - 1) * DSP_FFT_N].to_bits() == DSP_IR_SENTINEL_BITS {
+            num_parts -= 1;
+        }
+        // Trim trailing all-zero partitions (e.g. phone earpiece IRs have 2 active partitions out
+        // of 19 padded slots), preserving bit-exact output while skipping zero-multiply work.
+        while num_parts > 0 {
+            let chunk = &raw_ir[(num_parts - 1) * DSP_FFT_N..num_parts * DSP_FFT_N];
+            if chunk.iter().any(|&v| v.is_finite() && v != 0.0) {
+                break;
+            }
             num_parts -= 1;
         }
         if num_parts == 0 {
@@ -507,7 +516,6 @@ impl PartConvChannel {
             ir_r,
             ir_i,
             num_parts,
-            prev_in: [0.0; DSP_BLOCK_FRAMES],
             spec_r: vec![0.0; total],
             spec_i: vec![0.0; total],
             ring_pos: 0,
@@ -517,12 +525,11 @@ impl PartConvChannel {
     }
 
     fn process_block_impl(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2], use_avx2: bool) {
-        self.scratch_r[..DSP_BLOCK_FRAMES].copy_from_slice(&self.prev_in);
         for i in 0..DSP_BLOCK_FRAMES {
-            let s = if input[i].is_finite() { input[i] } else { 0.0 };
-            self.scratch_r[DSP_BLOCK_FRAMES + i] = s;
-            self.prev_in[i] = s;
+            let s = input[i];
+            self.scratch_r[i] = if s.is_finite() { s } else { 0.0 };
         }
+        self.scratch_r[DSP_BLOCK_FRAMES..].fill(0.0);
         self.scratch_i.fill(0.0);
 
         #[cfg(target_arch = "x86_64")]
@@ -645,7 +652,7 @@ impl PartConvChannel {
         let s0 = g0 * DSP_IFFT_NORM;
         let ds = (g1 - g0) * (DSP_IFFT_NORM / (DSP_BLOCK_FRAMES as f32));
         for i in 0..DSP_BLOCK_FRAMES {
-            output[i] = self.scratch_r[i] * (s0 + ds * (i as f32));
+            output[i] = self.scratch_r[DSP_BLOCK_FRAMES + i] * (s0 + ds * (i as f32));
         }
     }
 
@@ -3002,17 +3009,32 @@ pub unsafe extern "system" fn gta6_pc_diag_spatial_fill_p2(req_frames: u32, avai
 mod tests {
     use super::*;
 
-    /// Encodes a 1024-sample time-domain IR chunk into RAGE's pre-FFT'd partition format:
-    /// `DFT([0..0 (1024), chunk[0..1024]])` packed as `[re_0, im_0, ..., re_1023, im_1023]`.
-    fn encode_ir_partition(chunk: &[f32; DSP_BLOCK_FRAMES]) -> Vec<f32> {
+    /// Encodes a single 2048-sample sliding IR partition `DFT_2048([prev_half, cur_half])`
+    /// packed as `[re_0, im_0, ..., re_1023, im_1023]` matching RAGE/Xbox pre-FFT'd IR layout.
+    fn encode_ir_pair(prev: &[f32; DSP_BLOCK_FRAMES], cur: &[f32; DSP_BLOCK_FRAMES]) -> Vec<f32> {
         let mut re = [0.0f32; DSP_FFT_N];
         let mut im = [0.0f32; DSP_FFT_N];
-        re[DSP_BLOCK_FRAMES..].copy_from_slice(chunk);
+        re[..DSP_BLOCK_FRAMES].copy_from_slice(prev);
+        re[DSP_BLOCK_FRAMES..].copy_from_slice(cur);
         fft_2048_soa(&mut re, &mut im, false);
         let mut out = vec![0.0f32; DSP_FFT_N];
         for b in 0..DSP_HALF_BINS {
             out[2 * b] = re[b];
             out[2 * b + 1] = im[b];
+        }
+        out
+    }
+
+    /// Encodes a full time-domain IR split into `M` 1024-sample chunks into RAGE's `(M + 1)`
+    /// 50%-overlapped sliding-pair partitions:
+    /// `H_0 = DFT([0, h_0]), H_1 = DFT([h_0, h_1]), ..., H_M = DFT([h_{M-1}, 0])`.
+    fn encode_sliding_ir(chunks: &[[f32; DSP_BLOCK_FRAMES]]) -> Vec<f32> {
+        let z = [0.0f32; DSP_BLOCK_FRAMES];
+        let mut out = Vec::with_capacity((chunks.len() + 1) * DSP_FFT_N);
+        for p in 0..=chunks.len() {
+            let prev = if p == 0 { &z } else { &chunks[p - 1] };
+            let cur = if p < chunks.len() { &chunks[p] } else { &z };
+            out.extend_from_slice(&encode_ir_pair(prev, cur));
         }
         out
     }
@@ -3054,16 +3076,17 @@ mod tests {
         assert!(max_fft_err < 1e-3, "FFT scalar vs SIMD max_err={max_fft_err}");
 
         // 64-partition (1.36s @ 48 kHz) realistic decaying reverb IR comparison.
-        let mut ir = Vec::with_capacity(64 * DSP_FFT_N);
-        for p in 0..64usize {
+        let mut chunks = Vec::with_capacity(63);
+        for p in 0..63usize {
             let mut chunk = [0.0f32; DSP_BLOCK_FRAMES];
             let decay = (-0.06f32 * (p as f32)).exp();
             for i in 0..DSP_BLOCK_FRAMES {
                 let x = ((p * 1024 + i) as f32) * 0.12345;
                 chunk[i] = decay * (x.sin() * 0.015 + (x * 1.7).cos() * 0.008);
             }
-            ir.extend_from_slice(&encode_ir_partition(&chunk));
+            chunks.push(chunk);
         }
+        let ir = encode_sliding_ir(&chunks);
         let mut conv_s = PartConvChannel::from_ir_slice(&ir).unwrap();
         let mut conv_v = PartConvChannel::from_ir_slice(&ir).unwrap();
         let mut max_conv_err = 0.0f32;
@@ -3091,7 +3114,7 @@ mod tests {
         let mut h = [0.0f32; DSP_BLOCK_FRAMES];
         h[0] = 0.5;
         h[1] = 0.5;
-        let ir = encode_ir_partition(&h);
+        let ir = encode_sliding_ir(&[h]);
 
         // Create 4 concurrent streams directly (bypassing RAGE global counter write).
         let mut streams = Vec::new();
@@ -3201,8 +3224,9 @@ mod tests {
         h[1] = 0.5;
         h[18] = -0.25;
         h[19] = -0.25;
-        let ir = encode_ir_partition(&h);
-        let mut conv = PartConvChannel::from_ir_slice(&ir).expect("valid 1-part IR");
+        let ir = encode_sliding_ir(&[h]);
+        let mut conv = PartConvChannel::from_ir_slice(&ir).expect("valid 2-part sliding IR");
+        assert_eq!(conv.num_parts, 2);
 
         // Impulse at end of block 0 (index 1020) so tap +18..+19 lands in block 1 at indices 14..15.
         let mut blk0 = [0.0f32; DSP_BLOCK_FRAMES];
@@ -3236,14 +3260,13 @@ mod tests {
         let mut h1 = [0.0f32; DSP_BLOCK_FRAMES];
         h1[7] = 0.375; // Nyquist-free pair delayed by 1024 + 7..8 samples
         h1[8] = 0.375;
-        let mut ir = encode_ir_partition(&z);
-        ir.extend_from_slice(&encode_ir_partition(&h1));
+        let mut ir = encode_sliding_ir(&[z, h1]);
         let mut sentinel_part = vec![0.0f32; DSP_FFT_N];
         sentinel_part[0] = f32::from_bits(DSP_IR_SENTINEL_BITS);
         ir.extend_from_slice(&sentinel_part);
 
-        let mut conv = PartConvChannel::from_ir_slice(&ir).expect("2 real parts + sentinel");
-        assert_eq!(conv.num_parts, 2);
+        let mut conv = PartConvChannel::from_ir_slice(&ir).expect("3 sliding parts + sentinel");
+        assert_eq!(conv.num_parts, 3);
 
         let mut imp = [0.0f32; DSP_BLOCK_FRAMES];
         imp[10] = 1.0;
@@ -3269,8 +3292,8 @@ mod tests {
         let mut h_r = [0.0f32; DSP_BLOCK_FRAMES];
         h_l[0] = 1.0;
         h_r[0] = 0.5;
-        let mut ir = encode_ir_partition(&h_l);
-        ir.extend_from_slice(&encode_ir_partition(&h_r));
+        let mut ir = encode_sliding_ir(&[h_l]);
+        ir.extend_from_slice(&encode_sliding_ir(&[h_r]));
 
         let mut convs = build_conv_channels(
             DSP_KIND_CONVOLUTION,
@@ -3298,6 +3321,154 @@ mod tests {
     fn unsupported_kind_returns_none_and_outputs_silence() {
         let convs = build_conv_channels(2, 0, DSP_BLOCK_FRAMES, 1, 0, std::ptr::null());
         assert!(convs[0].is_none() && convs[1].is_none());
+    }
+
+    #[test]
+    fn convolution_sliding_ir_phone_earpiece_exact_and_zero_boundary_step() {
+        // BUG #22 regression: live phone earpiece IR (`ir_s30_n40960`, 594-sample impulse with
+        // peak +0.93 at tap 31, encoded as 2 active sliding partitions `[0, h0]` & `[h0, 0]` +
+        // 17 trailing zero partitions + `0xFFFF_ACE1` sentinel).
+        let mut h0 = [0.0f32; DSP_BLOCK_FRAMES];
+        for i in 0..594usize {
+            let d = (i as f32) - 31.0;
+            let env = if i < 31 {
+                ((i as f32) / 31.0).powi(3) * 0.25
+            } else {
+                (-d / 48.0).exp() * (d * 0.27).cos()
+            };
+            h0[i] = env * 0.93;
+        }
+        // Smooth high-frequency rolloff so 24 kHz Nyquist bin is ~0 (matching real 48 kHz audio).
+        for i in (1..594).rev() {
+            h0[i] = 0.5 * (h0[i] + h0[i - 1]);
+        }
+        let mut ir = encode_sliding_ir(&[h0]);
+        ir.resize(19 * DSP_FFT_N, 0.0);
+        let mut sentinel_part = vec![0.0f32; DSP_FFT_N];
+        sentinel_part[0] = f32::from_bits(DSP_IR_SENTINEL_BITS);
+        ir.extend_from_slice(&sentinel_part);
+        assert_eq!(ir.len(), 40_960);
+
+        let mut conv = PartConvChannel::from_ir_slice(&ir).expect("valid phone IR");
+        // Trailing all-zero partitions 2..19 must be trimmed while preserving exact output.
+        assert_eq!(conv.num_parts, 2);
+
+        const BLOCKS: usize = 16;
+        let total = BLOCKS * DSP_BLOCK_FRAMES;
+        let mut x = vec![0.0f32; total];
+        for n in 0..total {
+            let t = (n as f32) / 48_000.0;
+            let env = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 3.5 * t).sin();
+            x[n] = env
+                * (0.45 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+                    + 0.30 * (2.0 * std::f32::consts::PI * 620.0 * t).sin()
+                    + 0.15 * (2.0 * std::f32::consts::PI * 1450.0 * t).cos());
+        }
+
+        let mut y = vec![0.0f32; total];
+        for b in 0..BLOCKS {
+            let s = b * DSP_BLOCK_FRAMES;
+            conv.process_block(
+                &x[s..s + DSP_BLOCK_FRAMES],
+                &mut y[s..s + DSP_BLOCK_FRAMES],
+                [1.0, 1.0],
+            );
+        }
+
+        // Exact direct time-domain linear convolution check across all 16,384 samples.
+        let mut max_err = 0.0f32;
+        for n in 0..total {
+            let mut acc = 0.0f64;
+            let m_end = (n + 1).min(594);
+            for m in 0..m_end {
+                acc += (x[n - m] as f64) * (h0[m] as f64);
+            }
+            let err = (y[n] - acc as f32).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(
+            max_err < 5e-4,
+            "phone earpiece sliding-partition conv drifted from linear conv: max_err={max_err}"
+        );
+
+        // Verify zero 1024-sample block-boundary step discontinuity (old buggy code gave ~5.3x).
+        let mut b_jump = 0.0f64;
+        for b in 1..BLOCKS {
+            let i = b * DSP_BLOCK_FRAMES;
+            b_jump += (y[i] - y[i - 1]).abs() as f64;
+        }
+        b_jump /= (BLOCKS - 1) as f64;
+        let mut int_diff = 0.0f64;
+        let mut int_n = 0usize;
+        for b in 1..BLOCKS {
+            let base = b * DSP_BLOCK_FRAMES;
+            for k in 1..DSP_BLOCK_FRAMES {
+                int_diff += (y[base + k] - y[base + k - 1]).abs() as f64;
+                int_n += 1;
+            }
+        }
+        int_diff /= int_n as f64;
+        let ratio = b_jump / int_diff;
+        assert!(
+            ratio < 1.35,
+            "1024-sample boundary jump ratio too high: {ratio:.2}x (b_jump={b_jump:.6}, int_diff={int_diff:.6})"
+        );
+    }
+
+    #[test]
+    fn convolution_sliding_ir_multi_partition_matches_time_domain() {
+        // 5-chunk (5120-sample) multi-partition IR like `ir_s18`/`ir_s19` -> 6 sliding pairs.
+        let mut chunks = [[0.0f32; DSP_BLOCK_FRAMES]; 5];
+        let mut h_full = vec![0.0f32; 5 * DSP_BLOCK_FRAMES];
+        for p in 0..5usize {
+            let decay = (-0.8f32 * (p as f32)).exp();
+            for i in 0..DSP_BLOCK_FRAMES {
+                let idx = p * DSP_BLOCK_FRAMES + i;
+                let v = decay * 0.04 * ((idx as f32) * 0.053).sin();
+                chunks[p][i] = v;
+                h_full[idx] = v;
+            }
+        }
+        // Smooth adjacent pairs to keep 24 kHz Nyquist near zero.
+        for i in (1..h_full.len()).rev() {
+            let avg = 0.5 * (h_full[i] + h_full[i - 1]);
+            h_full[i] = avg;
+            chunks[i / DSP_BLOCK_FRAMES][i % DSP_BLOCK_FRAMES] = avg;
+        }
+        let ir = encode_sliding_ir(&chunks);
+        let mut conv = PartConvChannel::from_ir_slice(&ir).expect("valid 6-part sliding IR");
+        assert_eq!(conv.num_parts, 6);
+
+        const BLOCKS: usize = 10;
+        let total = BLOCKS * DSP_BLOCK_FRAMES;
+        let mut x = vec![0.0f32; total];
+        for n in 0..total {
+            x[n] = 0.5 * ((n as f32) * 0.041).sin() + 0.3 * ((n as f32) * 0.113).cos();
+        }
+        let mut y = vec![0.0f32; total];
+        for b in 0..BLOCKS {
+            let s = b * DSP_BLOCK_FRAMES;
+            conv.process_block(
+                &x[s..s + DSP_BLOCK_FRAMES],
+                &mut y[s..s + DSP_BLOCK_FRAMES],
+                [1.0, 1.0],
+            );
+        }
+        let mut max_err = 0.0f32;
+        for n in 0..total {
+            let mut acc = 0.0f64;
+            let m_end = (n + 1).min(h_full.len());
+            for m in 0..m_end {
+                acc += (x[n - m] as f64) * (h_full[m] as f64);
+            }
+            max_err = max_err.max((y[n] - acc as f32).abs());
+        }
+        assert!(
+            max_err < 5e-4,
+            "6-part sliding-partition conv drifted from linear conv: max_err={max_err}"
+        );
     }
 
     #[test]

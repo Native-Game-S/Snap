@@ -920,7 +920,7 @@ impl TargetCaptureBundle {
 // Compact Zero-DXIL Pre-Registration Hot-Seed Blueprints (`G6SD0001` / `G6SD0002`)
 // =============================================================================
 // Emitted by Step 8 (`--prewarm-pso`) alongside `pso_hot_seed_w{wave}_v6.bin` and read by
-// `HotPrewarmPool` during startup loading to preload hot Graphics/Mesh PSOs whose RAGE
+// `CreateBgScheduler` (`PreMatDynRunner`) during startup loading to preload hot Graphics/Mesh PSOs whose RAGE
 // `CreatePipelineState` registration is deferred until 3D (`bp_id >= 74,198`).
 // Stores ZERO DXIL bytes on disk: stage bytecodes are referenced by their 16B `blake3(dxil)`
 // fingerprint (resolved from `OD_STORE.shader_pool` in RAM) plus, in `G6SD0002`, the exact

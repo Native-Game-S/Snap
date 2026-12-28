@@ -321,7 +321,7 @@ pub(crate) fn record_lowering(
     };
 
     let console_width_loops = if width_changed {
-        find_console_width_dependent_loops(p, st, res)
+        find_console_width_dependent_loops(native, p, st, res)
     } else {
         Vec::new()
     };
@@ -1423,7 +1423,8 @@ fn find_console_spin_loops(p: &Program, st: &Structured, multi_host_wave: bool) 
 
 /// Risk C: When wave width changed (64 -> 32 without exact 64-lane emulation),
 /// find any loop whose exit condition depends on a wave-width-sensitive op.
-fn find_console_width_dependent_loops(
+pub(crate) fn find_console_width_dependent_loops(
+    native: &NativeProgram,
     p: &Program,
     st: &Structured,
     res: &crate::resource::Resources,
@@ -1433,7 +1434,8 @@ fn find_console_width_dependent_loops(
         return Vec::new();
     }
     let defs = build_def_map(p);
-    let uniform = super::lower::lane_pairs::wave_uniform_vgprs(p, st);
+    let uniform_info = super::lower::lane_pairs::wave_uniform_info(native, p, st);
+    let uniform = &uniform_info.all_lanes;
     let mut out = Vec::new();
 
     for (header, body) in &loops {
@@ -1468,6 +1470,7 @@ fn find_console_width_dependent_loops(
                     let inst = &p.blocks[b].insts[idx];
                     let n = inst.name();
                     let non_uniform_firstlane = n == "v_readfirstlane_b32"
+                        && !uniform_info.safe_rfl_sites.contains(&(b, idx))
                         && !inst
                             .writes
                             .first()

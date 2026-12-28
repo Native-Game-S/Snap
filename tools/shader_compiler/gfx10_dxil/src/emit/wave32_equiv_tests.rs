@@ -689,7 +689,7 @@ impl ConsoleSim {
                 Schedule::WaveLastFirst => *runnable.last().unwrap(),
                 Schedule::PseudoRandom(_) => runnable[rng.range(runnable.len())],
             };
-            Self::step_wave(p, &mut waves[wi], mem, wave_w)?;
+            Self::step_wave(native, p, &mut waves[wi], mem, wave_w)?;
         }
     }
 
@@ -817,6 +817,7 @@ impl ConsoleSim {
     }
 
     fn step_wave(
+        native: &NativeProgram,
         p: &Program,
         w: &mut CWave,
         mem: &mut SimMemory,
@@ -1067,10 +1068,54 @@ impl ConsoleSim {
                         let b = Self::read_scalar_op(w, inst, &src[1], 0) as i32;
                         if let Some(d) = dcode { Self::write_scalar(w, inst, Reg::S(d), a.wrapping_mul(b) as u32); }
                     }
+                    "s_abs_i32" => {
+                        let a = Self::read_scalar_op(w, inst, &src[0], 0) as i32;
+                        let r = a.wrapping_abs() as u32;
+                        if let Some(d) = dcode { Self::write_scalar(w, inst, Reg::S(d), r); }
+                        Self::write_scalar(w, inst, Reg::Scc, u32::from(r != 0));
+                    }
+                    "s_min_i32" | "s_max_i32" | "s_min_u32" | "s_max_u32" => {
+                        let a = Self::read_scalar_op(w, inst, &src[0], 0);
+                        let b = Self::read_scalar_op(w, inst, &src[1], 0);
+                        let (r, pick_a) = match name {
+                            "s_min_i32" => { let c = (a as i32) < (b as i32); (if c { a } else { b }, c) }
+                            "s_max_i32" => { let c = (a as i32) > (b as i32); (if c { a } else { b }, c) }
+                            "s_min_u32" => { let c = a < b; (if c { a } else { b }, c) }
+                            "s_max_u32" => { let c = a > b; (if c { a } else { b }, c) }
+                            _ => unreachable!(),
+                        };
+                        if let Some(d) = dcode { Self::write_scalar(w, inst, Reg::S(d), r); }
+                        Self::write_scalar(w, inst, Reg::Scc, u32::from(pick_a));
+                    }
+                    "s_subb_u32" => {
+                        let a = Self::read_scalar_op(w, inst, &src[0], 0) as i64;
+                        let b = Self::read_scalar_op(w, inst, &src[1], 0) as i64;
+                        let c = inst.read(Reg::Scc).map_or(0, |v| w.svals[v.0 as usize] & 1) as i64;
+                        let diff = a - b - c;
+                        if let Some(d) = dcode { Self::write_scalar(w, inst, Reg::S(d), diff as u32); }
+                        Self::write_scalar(w, inst, Reg::Scc, u32::from(diff < 0));
+                    }
+                    "s_mul_hi_i32" => {
+                        let a = Self::read_scalar_op(w, inst, &src[0], 0) as i32 as i64;
+                        let b = Self::read_scalar_op(w, inst, &src[1], 0) as i32 as i64;
+                        if let Some(d) = dcode { Self::write_scalar(w, inst, Reg::S(d), ((a * b) >> 32) as u32); }
+                    }
                     "s_mul_hi_u32" => {
                         let a = Self::read_scalar_op(w, inst, &src[0], 0) as u64;
                         let b = Self::read_scalar_op(w, inst, &src[1], 0) as u64;
                         if let Some(d) = dcode { Self::write_scalar(w, inst, Reg::S(d), ((a * b) >> 32) as u32); }
+                    }
+                    "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
+                        let a = Self::read_scalar64(w, inst, &src[0]);
+                        let s = Self::read_scalar_op(w, inst, &src[1], 0) & 63;
+                        let r = match name {
+                            "s_lshl_b64" => a << s,
+                            "s_lshr_b64" => a >> s,
+                            "s_ashr_i64" => ((a as i64) >> s) as u64,
+                            _ => unreachable!(),
+                        };
+                        if let Some(d) = dcode { Self::write_scalar64(w, inst, d, r); }
+                        Self::write_scalar(w, inst, Reg::Scc, u32::from(r != 0));
                     }
                     "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => {
                         let a = Self::read_scalar_op(w, inst, &src[0], 0);
@@ -1151,6 +1196,10 @@ impl ConsoleSim {
                         };
                         Self::write_scalar(w, inst, Reg::Scc, u32::from(c));
                     }
+                    "s_getpc_b64" => {
+                        let pc = (0xC0DE_0000u64 << 32) | ((inst.machine.offset as u64).wrapping_add(4) & 0xFFFF_FFFF);
+                        if let Some(d) = dcode { Self::write_scalar64(w, inst, d, pc); }
+                    }
                     "s_cmp_eq_u64" | "s_cmp_lg_u64" => {
                         let a = Self::read_scalar64(w, inst, &src[0]);
                         let b = Self::read_scalar64(w, inst, &src[1]);
@@ -1180,18 +1229,32 @@ impl ConsoleSim {
                 };
                 let soff = Self::read_scalar_op(w, inst, soffset, 0);
                 if name.starts_with("s_load_dword") {
-                    // Descriptor table load: base is table byte offset (`slot_base_bytes`).
                     let base_lo = Self::read_scalar_op(w, inst, base, 0);
+                    let base_hi = Self::read_scalar_op(w, inst, base, 1);
                     let byte_off = base_lo.wrapping_add(*offset as u32).wrapping_add(soff);
-                    let slot = byte_off / 32;
-                    let stride = mem.slot_strides.get(&slot).copied().unwrap_or(0);
-                    for k in 0..dwords {
-                        let word = match k {
-                            0 => DESC_MAGIC_TAG | (slot & 0x00FF_FFFF),
-                            1 => stride,
-                            _ => 0,
-                        };
-                        Self::write_scalar(w, inst, Reg::S(dcode + k), word);
+                    if base_hi == 0xC0DE_0000 {
+                        // Inline code-embedded constant table load (`s_getpc_b64` + offset).
+                        for k in 0..dwords {
+                            let off = byte_off as usize + (k as usize) * 4;
+                            let word = if off + 4 <= native.code.len() {
+                                u32::from_le_bytes(native.code[off..off + 4].try_into().unwrap())
+                            } else {
+                                0
+                            };
+                            Self::write_scalar(w, inst, Reg::S(dcode + k), word);
+                        }
+                    } else {
+                        // Descriptor table load: base is table byte offset (`slot_base_bytes`).
+                        let slot = byte_off / 32;
+                        let stride = mem.slot_strides.get(&slot).copied().unwrap_or(0);
+                        for k in 0..dwords {
+                            let word = match k {
+                                0 => DESC_MAGIC_TAG | (slot & 0x00FF_FFFF),
+                                1 => stride,
+                                _ => 0,
+                            };
+                            Self::write_scalar(w, inst, Reg::S(dcode + k), word);
+                        }
                     }
                 } else if name.starts_with("s_buffer_load_dword") {
                     let desc0 = Self::read_scalar_op(w, inst, base, 0);
@@ -1227,10 +1290,11 @@ impl ConsoleSim {
                         let mut out0 = [0u32; 64];
                         let mut out1 = [0u32; 64];
                         let two = name != "ds_read_b32";
+                        let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
                         for lane in 0..wave_w {
                             if (exec >> lane) & 1 == 0 { continue; }
                             let a = Self::read_valu_lane(w, inst, addr_op, lane, 0);
-                            let idx0 = a.wrapping_add(if two { (*offset0 as u32) * stride } else { *offset0 as u32 }) / 4;
+                            let idx0 = a.wrapping_add(if two { (*offset0 as u32) * stride } else { single_off }) / 4;
                             if (idx0 as usize) >= lds_len {
                                 return Err(SimError::LdsOutOfBounds { wave: w.wave_idx, lane, idx: idx0, limit: lds_len, block: w.blk, inst: w.pc });
                             }
@@ -1250,13 +1314,37 @@ impl ConsoleSim {
                             }
                         }
                     }
-                    "ds_write_b32" | "ds_write2_b32" | "ds_write2st64_b32" => {
-                        let stride = if name == "ds_write2st64_b32" { 64 * 4 } else { 4 };
-                        let two = name != "ds_write_b32";
+                    "ds_read_u16" | "ds_read_i16" => {
+                        let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+                        let mut out0 = [0u32; 64];
                         for lane in 0..wave_w {
                             if (exec >> lane) & 1 == 0 { continue; }
                             let a = Self::read_valu_lane(w, inst, addr_op, lane, 0);
-                            let idx0 = a.wrapping_add(if two { (*offset0 as u32) * stride } else { *offset0 as u32 }) / 4;
+                            let byte_addr = a.wrapping_add(single_off);
+                            let idx = byte_addr / 4;
+                            if (idx as usize) >= lds_len {
+                                return Err(SimError::LdsOutOfBounds { wave: w.wave_idx, lane, idx, limit: lds_len, block: w.blk, inst: w.pc });
+                            }
+                            let shift = (byte_addr & 2) * 8;
+                            let half = ((mem.lds[idx as usize] >> shift) & 0xFFFF) as u16;
+                            out0[lane] = if name == "ds_read_i16" {
+                                half as i16 as i32 as u32
+                            } else {
+                                half as u32
+                            };
+                        }
+                        if let Some(Operand::Vector { reg, .. }) = *dst {
+                            Self::write_vgpr_masked(w, inst, reg, exec, out0);
+                        }
+                    }
+                    "ds_write_b32" | "ds_write2_b32" | "ds_write2st64_b32" => {
+                        let stride = if name == "ds_write2st64_b32" { 64 * 4 } else { 4 };
+                        let two = name != "ds_write_b32";
+                        let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+                        for lane in 0..wave_w {
+                            if (exec >> lane) & 1 == 0 { continue; }
+                            let a = Self::read_valu_lane(w, inst, addr_op, lane, 0);
+                            let idx0 = a.wrapping_add(if two { (*offset0 as u32) * stride } else { single_off }) / 4;
                             if (idx0 as usize) >= lds_len {
                                 return Err(SimError::LdsOutOfBounds { wave: w.wave_idx, lane, idx: idx0, limit: lds_len, block: w.blk, inst: w.pc });
                             }
@@ -1270,13 +1358,30 @@ impl ConsoleSim {
                             }
                         }
                     }
-                    "ds_add_u32" | "ds_add_rtn_u32" | "ds_or_b32" | "ds_or_rtn_b32"
-                    | "ds_max_i32" | "ds_max_rtn_i32" | "ds_min_u32" | "ds_min_rtn_u32" => {
-                        let mut out = [0u32; 64];
+                    "ds_write_b16" => {
+                        let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
                         for lane in 0..wave_w {
                             if (exec >> lane) & 1 == 0 { continue; }
                             let a = Self::read_valu_lane(w, inst, addr_op, lane, 0);
-                            let idx = a.wrapping_add(*offset0 as u32) / 4;
+                            let byte_addr = a.wrapping_add(single_off);
+                            let idx = byte_addr / 4;
+                            if (idx as usize) >= lds_len {
+                                return Err(SimError::LdsOutOfBounds { wave: w.wave_idx, lane, idx, limit: lds_len, block: w.blk, inst: w.pc });
+                            }
+                            let shift = (byte_addr & 2) * 8;
+                            let val16 = Self::read_valu_lane(w, inst, &data[0], lane, 0) & 0xFFFF;
+                            let mask = !(0xFFFFu32 << shift);
+                            mem.lds[idx as usize] = (mem.lds[idx as usize] & mask) | (val16 << shift);
+                        }
+                    }
+                    "ds_add_u32" | "ds_add_rtn_u32" | "ds_or_b32" | "ds_or_rtn_b32"
+                    | "ds_max_i32" | "ds_max_rtn_i32" | "ds_min_u32" | "ds_min_rtn_u32" => {
+                        let mut out = [0u32; 64];
+                        let single_off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+                        for lane in 0..wave_w {
+                            if (exec >> lane) & 1 == 0 { continue; }
+                            let a = Self::read_valu_lane(w, inst, addr_op, lane, 0);
+                            let idx = a.wrapping_add(single_off) / 4;
                             if (idx as usize) >= lds_len {
                                 return Err(SimError::LdsOutOfBounds { wave: w.wave_idx, lane, idx, limit: lds_len, block: w.blk, inst: w.pc });
                             }
@@ -1478,24 +1583,36 @@ impl ConsoleSim {
                         )
                     }
                 };
-                if name == "image_load" || name.starts_with("image_sample") {
+                if name == "image_load" || name.starts_with("image_sample") || name.starts_with("image_gather4") {
+                    let is_gather = name.starts_with("image_gather4");
                     let mut ch_out = [[0u32; 64]; 4];
                     for lane in 0..wave_w {
                         if (exec >> lane) & 1 == 0 { continue; }
                         let (a0, a1) = read_addr_pair(lane);
                         let px = if name == "image_load" {
                             mem.tex_read(slot, a0 as i32, a1 as i32)
+                        } else if is_gather {
+                            let g = mem.tex_sample(slot, f32::from_bits(a0), f32::from_bits(a1));
+                            let ch = match dmask {
+                                1 => 0,
+                                2 => 1,
+                                4 => 2,
+                                8 => 3,
+                                _ => 0,
+                            };
+                            [g[ch]; 4]
                         } else {
                             mem.tex_sample(slot, f32::from_bits(a0), f32::from_bits(a1))
                         };
                         for c in 0..4 { ch_out[c][lane] = px[c]; }
                     }
                     let mut dst_k = 0u8;
+                    let eff_mask = if is_gather { 0xFu8 } else { *dmask };
                     if *d16 {
                         let mut packed = [[0u32; 64]; 2];
                         let mut pi = 0usize;
                         for c in 0..4 {
-                            if (dmask >> c) & 1 != 0 {
+                            if (eff_mask >> c) & 1 != 0 {
                                 for lane in 0..wave_w {
                                     let h = f32_to_f16(f32::from_bits(ch_out[c][lane])) as u32;
                                     if pi % 2 == 0 { packed[pi / 2][lane] |= h; } else { packed[pi / 2][lane] |= h << 16; }
@@ -1508,7 +1625,7 @@ impl ConsoleSim {
                         }
                     } else {
                         for c in 0..4 {
-                            if (dmask >> c) & 1 != 0 {
+                            if (eff_mask >> c) & 1 != 0 {
                                 Self::write_vgpr_masked(w, inst, reg + dst_k, exec, ch_out[c]);
                                 dst_k += 1;
                             }
@@ -1647,6 +1764,26 @@ impl ConsoleSim {
                     "nge_f32" => !(src_f(w, 0, lane) >= src_f(w, 1, lane)),
                     "o_f32" => !src_f(w, 0, lane).is_nan() && !src_f(w, 1, lane).is_nan(),
                     "u_f32" => src_f(w, 0, lane).is_nan() || src_f(w, 1, lane).is_nan(),
+                    "class_f32" | "class_f16" => {
+                        let f16 = rest == "class_f16";
+                        let x = if f16 { src_u(w, 0, lane) & 0xFFFF } else { src_u(w, 0, lane) };
+                        let cmask = src_u(w, 1, lane);
+                        let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+                            (10, 15, 0x1Fu32, 0x03FFu32, 0x0200u32)
+                        } else {
+                            (23, 31, 0xFFu32, 0x7F_FFFFu32, 0x40_0000u32)
+                        };
+                        let e = (x >> exp_sh) & exp_mask;
+                        let m = x & mant_mask;
+                        let neg = ((x >> sign_sh) & 1) != 0;
+                        let cls = if e == exp_mask && m != 0 {
+                            if (x & quiet_bit) != 0 { 1u32 } else { 0u32 }
+                        } else {
+                            let pos = if e == exp_mask { 9 } else if e == 0 { if m == 0 { 6 } else { 7 } } else { 8 };
+                            if neg { 11 - pos } else { pos }
+                        };
+                        ((cmask >> cls) & 1) != 0
+                    }
                     _ => return Err(SimError::UnsupportedOp(format!("Console CMP {name}"))),
                 };
                 if cond { mask |= 1u64 << lane; }
@@ -1717,10 +1854,36 @@ impl ConsoleSim {
                 "v_lshl_or_b32" => (src_u(w, 0, lane) << (src_u(w, 1, lane) & 31)) | src_u(w, 2, lane),
                 "v_mul_lo_u32" => src_u(w, 0, lane).wrapping_mul(src_u(w, 1, lane)),
                 "v_mul_hi_u32" => (((src_u(w, 0, lane) as u64) * (src_u(w, 1, lane) as u64)) >> 32) as u32,
+                "v_mul_hi_i32" => (((src_u(w, 0, lane) as i32 as i64) * (src_u(w, 1, lane) as i32 as i64)) >> 32) as u32,
                 "v_min_u32" => src_u(w, 0, lane).min(src_u(w, 1, lane)),
                 "v_max_u32" => src_u(w, 0, lane).max(src_u(w, 1, lane)),
+                "v_min3_u32" => src_u(w, 0, lane).min(src_u(w, 1, lane)).min(src_u(w, 2, lane)),
+                "v_max3_u32" => src_u(w, 0, lane).max(src_u(w, 1, lane)).max(src_u(w, 2, lane)),
+                "v_xad_u32" => (src_u(w, 0, lane) ^ src_u(w, 1, lane)).wrapping_add(src_u(w, 2, lane)),
+                "v_alignbit_b32" => {
+                    let hi = src_u(w, 0, lane) as u64;
+                    let lo = src_u(w, 1, lane) as u64;
+                    let sh = src_u(w, 2, lane) & 31;
+                    (((hi << 32) | lo) >> sh) as u32
+                }
+                "v_ffbl_b32" => {
+                    let x = src_u(w, 0, lane);
+                    if x == 0 { u32::MAX } else { x.trailing_zeros() }
+                }
                 "v_min_i32" => (src_u(w, 0, lane) as i32).min(src_u(w, 1, lane) as i32) as u32,
                 "v_max_i32" => (src_u(w, 0, lane) as i32).max(src_u(w, 1, lane) as i32) as u32,
+                "v_min3_i32" => (src_u(w, 0, lane) as i32).min(src_u(w, 1, lane) as i32).min(src_u(w, 2, lane) as i32) as u32,
+                "v_max3_i32" => (src_u(w, 0, lane) as i32).max(src_u(w, 1, lane) as i32).max(src_u(w, 2, lane) as i32) as u32,
+                "v_med3_i32" => {
+                    let mut arr = [src_u(w, 0, lane) as i32, src_u(w, 1, lane) as i32, src_u(w, 2, lane) as i32];
+                    arr.sort_unstable();
+                    arr[1] as u32
+                }
+                "v_med3_u32" => {
+                    let mut arr = [src_u(w, 0, lane), src_u(w, 1, lane), src_u(w, 2, lane)];
+                    arr.sort_unstable();
+                    arr[1]
+                }
                 "v_bcnt_u32_b32" => src_u(w, 0, lane).count_ones().wrapping_add(src_u(w, 1, lane)),
                 "v_bfe_u32" => {
                     let a = src_u(w, 0, lane);
@@ -1774,14 +1937,40 @@ impl ConsoleSim {
                 "v_subrev_f32" => apply_f32_omod_clamp(src_f(w, 1, lane) - src_f(w, 0, lane), v.omod, v.clamp).to_bits(),
                 "v_mul_f32" => apply_f32_omod_clamp(src_f(w, 0, lane) * src_f(w, 1, lane), v.omod, v.clamp).to_bits(),
                 "v_mul_legacy_f32" => apply_f32_omod_clamp(mul_legacy_f32(src_f(w, 0, lane), src_f(w, 1, lane)), v.omod, v.clamp).to_bits(),
-                "v_fma_f32" | "v_fmaak_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).mul_add(src_f(w, 1, lane), src_f(w, 2, lane)), v.omod, v.clamp).to_bits(),
-                "v_fmac_f32" => {
+                "v_fma_f32" | "v_fmaak_f32" | "v_mad_f32" | "v_madak_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).mul_add(src_f(w, 1, lane), src_f(w, 2, lane)), v.omod, v.clamp).to_bits(),
+                "v_mad_legacy_f32" => apply_f32_omod_clamp(mul_legacy_f32(src_f(w, 0, lane), src_f(w, 1, lane)) + src_f(w, 2, lane), v.omod, v.clamp).to_bits(),
+                "v_fmac_f32" | "v_mac_f32" => {
                     let old = f32::from_bits(inst.read(Reg::V(dreg)).map_or(0, |ov| w.vvals[ov.0 as usize][lane]));
                     apply_f32_omod_clamp(src_f(w, 0, lane).mul_add(src_f(w, 1, lane), old), v.omod, v.clamp).to_bits()
                 }
                 "v_min_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).min(src_f(w, 1, lane)), v.omod, v.clamp).to_bits(),
                 "v_max_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).max(src_f(w, 1, lane)), v.omod, v.clamp).to_bits(),
+                "v_min3_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).min(src_f(w, 1, lane)).min(src_f(w, 2, lane)), v.omod, v.clamp).to_bits(),
                 "v_max3_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).max(src_f(w, 1, lane)).max(src_f(w, 2, lane)), v.omod, v.clamp).to_bits(),
+                "v_med3_f32" => {
+                    let (a, b, c) = (src_f(w, 0, lane), src_f(w, 1, lane), src_f(w, 2, lane));
+                    let mid = if a.is_nan() || b.is_nan() || c.is_nan() {
+                        a.min(b).min(c)
+                    } else {
+                        let mut arr = [a, b, c];
+                        arr.sort_by(|x, y| x.total_cmp(y));
+                        arr[1]
+                    };
+                    apply_f32_omod_clamp(mid, v.omod, v.clamp).to_bits()
+                }
+                "v_rndne_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).round_ties_even(), v.omod, v.clamp).to_bits(),
+                "v_floor_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).floor(), v.omod, v.clamp).to_bits(),
+                "v_ceil_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).ceil(), v.omod, v.clamp).to_bits(),
+                "v_trunc_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).trunc(), v.omod, v.clamp).to_bits(),
+                "v_fract_f32" => {
+                    let x = src_f(w, 0, lane);
+                    apply_f32_omod_clamp(x - x.floor(), v.omod, v.clamp).to_bits()
+                }
+                "v_exp_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).exp2(), v.omod, v.clamp).to_bits(),
+                "v_log_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).log2(), v.omod, v.clamp).to_bits(),
+                "v_sin_f32" => apply_f32_omod_clamp((src_f(w, 0, lane) * std::f32::consts::TAU).sin(), v.omod, v.clamp).to_bits(),
+                "v_cos_f32" => apply_f32_omod_clamp((src_f(w, 0, lane) * std::f32::consts::TAU).cos(), v.omod, v.clamp).to_bits(),
+                "v_cvt_f32_ubyte0" => apply_f32_omod_clamp((src_u(w, 0, lane) & 0xFF) as f32, v.omod, v.clamp).to_bits(),
                 "v_rcp_f32" | "v_rcp_iflag_f32" => apply_f32_omod_clamp(rcp_f32(src_f(w, 0, lane)), v.omod, v.clamp).to_bits(),
                 "v_sqrt_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).sqrt(), v.omod, v.clamp).to_bits(),
                 "v_rsq_f32" => apply_f32_omod_clamp(1.0f32 / src_f(w, 0, lane).sqrt(), v.omod, v.clamp).to_bits(),
@@ -1858,12 +2047,15 @@ impl ConsoleSim {
 #[derive(Clone, Copy, Debug)]
 enum DVal {
     U32(u32),
+    U64(u64),
     I1(bool),
     F64(f64),
     /// Heap or binding handle: `(is_cbuf, slot_or_reg, kind, stride)`.
     Handle(bool, u32, u32, u32),
     /// LDS dword pointer.
     LdsPtr(u32),
+    /// Constant global array element pointer: `(global_idx, elem_idx)`.
+    ConstGlobalPtr(u32, u32),
     /// Four-element aggregate (`CBufRet`, `ResRet`, `fouri32`, `SplitDouble`, `CmpXchg`).
     Agg4([u32; 4]),
 }
@@ -1872,8 +2064,18 @@ impl DVal {
     fn as_u32(self) -> u32 {
         match self {
             DVal::U32(x) => x,
+            DVal::U64(x) => x as u32,
             DVal::I1(b) => u32::from(b),
             DVal::LdsPtr(p) => p,
+            _ => 0,
+        }
+    }
+    fn as_u64(self) -> u64 {
+        match self {
+            DVal::U64(x) => x,
+            DVal::U32(x) => x as u64,
+            DVal::I1(b) => u64::from(b),
+            DVal::LdsPtr(p) => p as u64,
             _ => 0,
         }
     }
@@ -1884,6 +2086,7 @@ impl DVal {
         match self {
             DVal::I1(b) => b,
             DVal::U32(x) => x != 0,
+            DVal::U64(x) => x != 0,
             _ => false,
         }
     }
@@ -1997,13 +2200,11 @@ impl DxilSim {
     fn eval_const(m: &Module, c_idx: u32) -> DVal {
         let (ty, ref c) = m.consts_slice()[c_idx as usize];
         match c {
-            Const::Int(x) => {
-                if matches!(m.type_def(ty), TypeDef::Int(1)) {
-                    DVal::I1(*x != 0)
-                } else {
-                    DVal::U32(*x as u32)
-                }
-            }
+            Const::Int(x) => match m.type_def(ty) {
+                TypeDef::Int(1) => DVal::I1(*x != 0),
+                TypeDef::Int(64) => DVal::U64(*x as u64),
+                _ => DVal::U32(*x as u32),
+            },
             Const::Float(bits) => DVal::U32(*bits),
             Const::Undef => DVal::U32(0),
             Const::Aggregate(ids) => {
@@ -2020,7 +2221,13 @@ impl DxilSim {
         match v {
             V::Inst(id) => w.vals[id as usize][lane],
             V::Const(c) => Self::eval_const(m, c),
-            V::Global(_) => DVal::LdsPtr(0),
+            V::Global(g) => {
+                if m.globals_slice().get(g as usize).is_some_and(|gl| gl.space != 3) {
+                    DVal::ConstGlobalPtr(g, 0)
+                } else {
+                    DVal::LdsPtr(0)
+                }
+            }
             V::Func(f) => DVal::U32(f),
         }
     }
@@ -2288,6 +2495,7 @@ impl DxilSim {
         let is_float_ty = matches!(ty, TypeDef::Float);
         let is_double_ty = matches!(ty, TypeDef::Double);
         let is_i1_ty = matches!(ty, TypeDef::Int(1));
+        let is_i64_ty = matches!(ty, TypeDef::Int(64));
         let mask = w.active_mask;
         let mut res = w.vals[iid];
 
@@ -2323,6 +2531,22 @@ impl DxilSim {
                             Bin::Xor => ba ^ bb,
                             _ => ba,
                         })
+                    } else if is_i64_ty {
+                        let (ua, ub) = (va.as_u64(), vb.as_u64());
+                        DVal::U64(match op {
+                            Bin::Add => ua.wrapping_add(ub),
+                            Bin::Sub => ua.wrapping_sub(ub),
+                            Bin::Mul => ua.wrapping_mul(ub),
+                            Bin::UDiv => if ub == 0 { u64::MAX } else { ua / ub },
+                            Bin::SDiv => if ub == 0 { u64::MAX } else { (ua as i64).wrapping_div(ub as i64) as u64 },
+                            Bin::URem => if ub == 0 { ua } else { ua % ub },
+                            Bin::Shl => ua << (ub & 63),
+                            Bin::LShr => ua >> (ub & 63),
+                            Bin::AShr => ((ua as i64) >> (ub & 63)) as u64,
+                            Bin::And => ua & ub,
+                            Bin::Or => ua | ub,
+                            Bin::Xor => ua ^ ub,
+                        })
                     } else {
                         let (ua, ub) = (va.as_u32(), vb.as_u32());
                         DVal::U32(match op {
@@ -2355,14 +2579,30 @@ impl DxilSim {
                     if (mask >> lane) & 1 == 0 { continue; }
                     let va = Self::eval_val(m, w, *a, lane);
                     res[lane] = match op {
-                        Cast::Bitcast => DVal::U32(va.as_u32()),
-                        Cast::ZExt => DVal::U32(va.as_u32()),
-                        Cast::SExt => match va {
-                            DVal::I1(b) => DVal::U32(if b { u32::MAX } else { 0 }),
-                            DVal::U32(x) => DVal::U32(x),
-                            _ => DVal::U32(0),
+                        Cast::Bitcast => if is_i64_ty { DVal::U64(va.as_u64()) } else { DVal::U32(va.as_u32()) },
+                        Cast::ZExt => if is_i64_ty { DVal::U64(va.as_u32() as u64) } else { DVal::U32(va.as_u32()) },
+                        Cast::SExt => if is_i64_ty {
+                            match va {
+                                DVal::I1(b) => DVal::U64(if b { u64::MAX } else { 0 }),
+                                DVal::U32(x) => DVal::U64(x as i32 as i64 as u64),
+                                DVal::U64(x) => DVal::U64(x),
+                                _ => DVal::U64(0),
+                            }
+                        } else {
+                            match va {
+                                DVal::I1(b) => DVal::U32(if b { u32::MAX } else { 0 }),
+                                DVal::U32(x) => DVal::U32(x),
+                                DVal::U64(x) => DVal::U32(x as u32),
+                                _ => DVal::U32(0),
+                            }
                         },
-                        Cast::Trunc => if is_i1_ty { DVal::I1((va.as_u32() & 1) != 0) } else { DVal::U32(va.as_u32()) },
+                        Cast::Trunc => if is_i1_ty {
+                            DVal::I1((va.as_u64() & 1) != 0)
+                        } else if is_i64_ty {
+                            DVal::U64(va.as_u64())
+                        } else {
+                            DVal::U32(va.as_u64() as u32)
+                        },
                         Cast::UiToFp => DVal::U32((va.as_u32() as f32).to_bits()),
                         Cast::SiToFp => DVal::U32((va.as_u32() as i32 as f32).to_bits()),
                         Cast::FpToUi => {
@@ -2400,6 +2640,21 @@ impl DxilSim {
                             pred::ULE => !(fa > fb),
                             pred::UNE => !(fa == fb),
                             pred::TRUE => true,
+                            _ => false,
+                        }
+                    } else if matches!(va, DVal::U64(_)) || matches!(vb, DVal::U64(_)) {
+                        let (ua, ub) = (va.as_u64(), vb.as_u64());
+                        match *p {
+                            pred::EQ => ua == ub,
+                            pred::NE => ua != ub,
+                            pred::IUGT => ua > ub,
+                            pred::IUGE => ua >= ub,
+                            pred::IULT => ua < ub,
+                            pred::IULE => ua <= ub,
+                            pred::SGT => (ua as i64) > (ub as i64),
+                            pred::SGE => (ua as i64) >= (ub as i64),
+                            pred::SLT => (ua as i64) < (ub as i64),
+                            pred::SLE => (ua as i64) <= (ub as i64),
                             _ => false,
                         }
                     } else {
@@ -2441,29 +2696,49 @@ impl DxilSim {
                     };
                 }
             }
-            Op::Gep(_, _, idxs) => {
+            Op::Gep(_, base, idxs) => {
                 let last_idx = *idxs.last().unwrap();
                 for lane in 0..32 {
                     if (mask >> lane) & 1 == 0 { continue; }
-                    res[lane] = DVal::LdsPtr(Self::eval_val(m, w, last_idx, lane).as_u32());
+                    let idx_v = Self::eval_val(m, w, last_idx, lane).as_u32();
+                    res[lane] = match Self::eval_val(m, w, *base, lane) {
+                        DVal::ConstGlobalPtr(g, _) => DVal::ConstGlobalPtr(g, idx_v),
+                        _ => DVal::LdsPtr(idx_v),
+                    };
                 }
             }
             Op::Load(ptr) => {
                 let lim = mem.lds.len();
                 for lane in 0..32 {
                     if (mask >> lane) & 1 == 0 { continue; }
-                    let idx = Self::eval_val(m, w, *ptr, lane).as_u32();
-                    if (idx as usize) >= lim {
-                        return Err(SimError::LdsOutOfBounds {
-                            wave: w.wave_idx,
-                            lane,
-                            idx,
-                            limit: lim,
-                            block: w.blk,
-                            inst: w.pc,
-                        });
+                    match Self::eval_val(m, w, *ptr, lane) {
+                        DVal::ConstGlobalPtr(g, idx) => {
+                            let val = m
+                                .globals_slice()
+                                .get(g as usize)
+                                .and_then(|gl| gl.init)
+                                .and_then(|cid| match &m.consts_slice()[cid as usize].1 {
+                                    Const::Aggregate(ids) => ids.get(idx as usize).copied(),
+                                    _ => None,
+                                })
+                                .map_or(DVal::U32(0), |eid| Self::eval_const(m, eid));
+                            res[lane] = val;
+                        }
+                        other => {
+                            let idx = other.as_u32();
+                            if (idx as usize) >= lim {
+                                return Err(SimError::LdsOutOfBounds {
+                                    wave: w.wave_idx,
+                                    lane,
+                                    idx,
+                                    limit: lim,
+                                    block: w.blk,
+                                    inst: w.pc,
+                                });
+                            }
+                            res[lane] = DVal::U32(mem.lds[idx as usize]);
+                        }
                     }
-                    res[lane] = DVal::U32(mem.lds[idx as usize]);
                 }
             }
             Op::Store(ptr, val) => {
@@ -2868,6 +3143,17 @@ impl DxilSim {
                             let u = Self::eval_val(m, w, args[3], lane).as_f32();
                             let v = Self::eval_val(m, w, args[4], lane).as_f32();
                             res[lane] = DVal::Agg4(mem.tex_sample(slot, u, v));
+                        }
+                    }
+                    "dx.op.textureGather.f32" => {
+                        let ch = Self::eval_val(m, w, args[9], 0).as_u32().min(3) as usize;
+                        for lane in 0..32 {
+                            if (mask >> lane) & 1 == 0 { continue; }
+                            let DVal::Handle(_, slot, _, _) = Self::eval_val(m, w, args[1], lane) else { continue };
+                            let u = Self::eval_val(m, w, args[3], lane).as_f32();
+                            let v = Self::eval_val(m, w, args[4], lane).as_f32();
+                            let g = mem.tex_sample(slot, u, v);
+                            res[lane] = DVal::Agg4([g[ch]; 4]);
                         }
                     }
                     "dx.op.unaryBits.i32" => {
@@ -3758,4 +4044,58 @@ fn wave32_equiv_real_all_risk_classes() {
         }
         eprintln!("[PROOF OK] Post-fix {name} matched ConsoleSim bit-for-bit across 3 seeds x 3 schedules!");
     }
+}
+
+/// Bit-for-bit ConsoleSim (Wave64) vs DxilSim (Wave32) equivalence across all 3
+/// adversarial schedules for the hot compute shaders escaped from `lane_pairs`
+/// into native 64-thread Wave32 (`split_lds` with minimal hazard barriers,
+/// `no_console_lanes` via guard/shift-cancel uniformity, and `local_waves` via
+/// `lane_constant_masks_outside_sections`).
+#[test]
+fn wave32_equiv_real_iter1_escaped_hot_cs() {
+    let cases: &[(&str, &str, [u32; 3])] = &[
+        ("CS_Disocclusion[split_lds_3bar]", "4791687e3a14d4cfaa7fa167cfcf4213", [8, 8, 1]),
+        ("CS_ComputeLuminanceBilateralGrid[split_lds_2bar]", "aeafbb31c67774f6624689cd4d4fc337", [8, 8, 1]),
+        ("CS_TAA2_PrepareFrameStats[split_lds_1bar]", "c130450d8e5a2b8ae397147632ff5163", [8, 8, 1]),
+        ("CS_ProjectionIteration[split_lds]", "80b5ede01fb859d4e1c1748b1b8e713b", [4, 4, 4]),
+        ("CS_SceneColorTemporalResolveDualOutput[split_lds]", "87e6a65cc86e8ed892deadb5389ad6c4", [8, 8, 1]),
+        ("CS_Slod_BatchCull[split_lds]", "8204eac935aa0fc308b544ba82b7ac71", [64, 1, 1]),
+        ("CS_Simple_BatchCull[no_console_lanes]", "fac76cdea71b20c033eba41dbe918fcf", [64, 1, 1]),
+        ("CS_Grass_BatchCull[no_console_lanes]", "f7e1a034bd852ea24186b7a2e449892b", [64, 1, 1]),
+        ("CS_TemporalResolve2_Water[no_console_lanes]", "4760171541e027a3741102a478b9ca3e", [8, 8, 1]),
+        ("CS_Prop_BatchCullReflect[local_waves]", "2ad2d045bdd8322919659edbf8a2f6f8", [64, 1, 1]),
+        ("CS_Prop_BatchNoCull[local_waves]", "0dd55b09668ae35544361e93528c9f7a", [64, 1, 1]),
+        ("CS_GenerateGeomImagePatches[local_waves]", "21f6ffe95899b7096d70e8ca31af173c", [8, 8, 1]),
+        ("CS_Primary_RegisterAllocationRequests[local_waves]", "079de4b268f28982a4e08bda70b7218c", [4, 4, 4]),
+    ];
+    let keys: Vec<&str> = cases.iter().map(|c| c.1).collect();
+    let Some(raw) = load_rpf_shaders(&keys) else {
+        eprintln!("skipping Iter 1 escaped hot CS suite: shaders.rpf not present");
+        return;
+    };
+
+    let mut failures = Vec::new();
+    for &(name, key, expected_threads) in cases {
+        let dxbc = &raw[&hex16(key)];
+        let (native, p, hs, cap) = lower_dxbc_wave32(dxbc, false);
+        assert_eq!(
+            cap.threads, expected_threads,
+            "{name} lowered threads {:?} != expected {expected_threads:?}",
+            cap.threads
+        );
+        let mut ok_all = true;
+        for seed in [7u64, 41, 103] {
+            let mem = build_realistic_mem_for_shader(&native, seed, [0, 0, 0], 1);
+            if let Err(ce) = verify_equiv_all_schedules(key, name, &native, &p, &hs, &cap, &mem, seed, true) {
+                eprintln!("[FAIL] {ce}");
+                failures.push(format!("{name} seed={seed}: {ce}"));
+                ok_all = false;
+                break;
+            }
+        }
+        if ok_all {
+            eprintln!("[PROOF OK] Iter 1 {name} ({expected_threads:?}) matched ConsoleSim bit-for-bit across 3 seeds x 3 schedules!");
+        }
+    }
+    assert!(failures.is_empty(), "Iter 1 failures:\n{}", failures.join("\n"));
 }

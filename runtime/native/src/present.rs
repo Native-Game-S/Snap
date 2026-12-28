@@ -2607,6 +2607,7 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
             crate::stutter::flush_on_exit("WINDOW_CLOSED");
             crate::user_mark::flush_on_exit("WINDOW_CLOSED");
             crate::osd::shutdown();
+            crate::keybind_hud::shutdown();
             crate::mem_stats::on_clean_exit_mem_stats("WINDOW_CLOSED");
             flush_platform_input_on_exit(3);
             let _ = crate::pipeline::flush_disk_cache_bounded(std::time::Duration::from_secs(2));
@@ -2622,6 +2623,15 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
                     let _ = crate::osd::toggle_visible("wm_keydown");
                 }
                 return 0;
+            }
+            if wparam == crate::keybind_hud::hotkey_vk() as usize {
+                if (lparam & (1 << 30)) == 0 {
+                    if crate::keybind_hud::toggle_from_hotkey() {
+                        return 0;
+                    }
+                } else {
+                    return 0;
+                }
             }
             if crate::user_mark::enabled()
                 && wparam == crate::user_mark::hotkey_vk() as usize
@@ -2852,9 +2862,15 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
 }
 
 fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
-    let max_fv = sc.present_fences.iter().copied().max().unwrap_or(0);
-    if max_fv > 0 {
-        device::wait_queue_fence_inner(0, max_fv, false);
+    let mut drain_fv = sc.present_fences.iter().copied().max().unwrap_or(0);
+    if !safety::is_submission_frozen() {
+        let cur_fv = device::signal_main_fence();
+        if cur_fv > drain_fv {
+            drain_fv = cur_fv;
+        }
+    }
+    if drain_fv > 0 {
+        device::wait_queue_fence_inner(0, drain_fv, false);
         if safety::is_submission_frozen() {
             return;
         }
@@ -5012,6 +5028,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         let mut pres_cl_to_exec: Option<ID3D12CommandList> = None;
         let mut pres_ts_q0: Option<u32> = None;
         let mut fg_cap_pair_wf: Option<u64> = None;
+        let draw_keybind_hud = crate::keybind_hud::poll_visible();
         if let Some(src_res) = src {
             if sc.width >= 3840 && sc.height >= 2160 && wf_cur >= 1 {
                 if let Some(ui_res) = ui {
@@ -5154,6 +5171,16 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                                     sc.height,
                                 );
                             }
+                            if draw_keybind_hud {
+                                crate::keybind_hud::record_draw(
+                                    g,
+                                    plist_fg,
+                                    &sc.backbuffers,
+                                    idx,
+                                    sc.width,
+                                    sc.height,
+                                );
+                            }
                             push_transition_barrier(
                                 plist_fg,
                                 dst_fg,
@@ -5162,7 +5189,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                                 2,
                                 0,
                             );
-                        } else if crate::osd::is_visible() {
+                        } else if crate::osd::is_visible() || draw_keybind_hud {
                             push_transition_barrier(
                                 plist_fg,
                                 dst_fg,
@@ -5171,14 +5198,26 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                                 8,
                                 2,
                             );
-                            crate::osd::record_draw(
-                                g,
-                                plist_fg,
-                                &sc.backbuffers,
-                                idx,
-                                sc.width,
-                                sc.height,
-                            );
+                            if crate::osd::is_visible() {
+                                crate::osd::record_draw(
+                                    g,
+                                    plist_fg,
+                                    &sc.backbuffers,
+                                    idx,
+                                    sc.width,
+                                    sc.height,
+                                );
+                            }
+                            if draw_keybind_hud {
+                                crate::keybind_hud::record_draw(
+                                    g,
+                                    plist_fg,
+                                    &sc.backbuffers,
+                                    idx,
+                                    sc.width,
+                                    sc.height,
+                                );
+                            }
                             push_transition_barrier(
                                 plist_fg,
                                 dst_fg,
@@ -5406,6 +5445,16 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                     if crate::osd::is_visible() {
                         crate::osd::record_draw(g, plist, &sc.backbuffers, idx, sc.width, sc.height);
                     }
+                    if draw_keybind_hud {
+                        crate::keybind_hud::record_draw(
+                            g,
+                            plist,
+                            &sc.backbuffers,
+                            idx,
+                            sc.width,
+                            sc.height,
+                        );
+                    }
                     let (dst_state, dst_lay) = (D3D12_RESOURCE_STATE_RENDER_TARGET, 2i32);
                     if crate::user_mark::enabled() {
                         mark_prep = crate::user_mark::prepare_present_copy(
@@ -5422,7 +5471,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                             0,
                         );
                     }
-                } else if crate::osd::is_visible() {
+                } else if crate::osd::is_visible() || draw_keybind_hud {
                     push_transition_barrier(
                         plist,
                         dst,
@@ -5433,6 +5482,16 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                     );
                     if crate::osd::is_visible() {
                         crate::osd::record_draw(g, plist, &sc.backbuffers, idx, sc.width, sc.height);
+                    }
+                    if draw_keybind_hud {
+                        crate::keybind_hud::record_draw(
+                            g,
+                            plist,
+                            &sc.backbuffers,
+                            idx,
+                            sc.width,
+                            sc.height,
+                        );
                     }
                     let (dst_state, dst_lay) = (D3D12_RESOURCE_STATE_RENDER_TARGET, 2i32);
                     if crate::user_mark::enabled() {
@@ -5619,6 +5678,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             if let Some(src_res) = src {
                 let probe_target = if (ui.is_some() && sc.ui_comp.is_some())
                     || crate::osd::is_visible()
+                    || draw_keybind_hud
                 {
                     &sc.backbuffers[idx]
                 } else {
@@ -5803,6 +5863,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
     PERF_PRESENT_US.fetch_add(t_pres.elapsed().as_micros() as u64, Ordering::Relaxed);
 
     let t_post = crate::stutter::io_tex_enabled().then(Instant::now);
+    crate::framegen::poll_deferred_destroy(frame);
     retire::drain();
     crate::pipeline::trim_pso_lru_periodic();
     let _ = tex_cooked::reclaim_retired(frame);
@@ -5811,6 +5872,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
     poll_debug_messages(false);
     crate::profile::on_present_va_frame();
     crate::profile::on_present_frame(frame);
+    if crate::diag_shader_capture::enabled() {
+        crate::diag_shader_capture::poll_flush();
+    }
     if let Some(t0) = t_post {
         let pus = t0.elapsed().as_micros() as u64;
         crate::stutter::note_pres_post_us(pus);

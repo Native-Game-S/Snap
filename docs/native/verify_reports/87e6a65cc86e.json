@@ -1,0 +1,19 @@
+{
+  "key": "87e6a65cc86e8ed892deadb5389ad6c4",
+  "name": "TAA_Utilities:CS_SceneColorTemporalResolveDualOutputWithLumaDOFAware_ecd3fb1f_Wrapped",
+  "wave": 64,
+  "backend": "hw",
+  "adapter": "AMD Radeon RX 9070 (0x7550)",
+  "is_gfx": false,
+  "is_indirect": false,
+  "oracle_gpu_ms": 0.11552,
+  "cand_gpu_ms": 0.09652,
+  "overall_pass": true,
+  "uavs": [
+    {"heap_slot": 952305, "domain": "R9G9B9E5SharedExp(fmt=67)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 952306, "domain": "R9G9B9E5SharedExp(fmt=67)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 952307, "domain": "R9G9B9E5SharedExp(fmt=67)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 952308, "domain": "R16Float { channels: 2 }(fmt=34)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 952309, "domain": "R9G9B9E5SharedExp(fmt=67)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []}
+  ]
+}

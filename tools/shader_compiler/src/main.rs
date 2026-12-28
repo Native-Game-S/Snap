@@ -12,9 +12,9 @@ use clap::Parser;
 use gfx10_dxil::emit::census::KINDS;
 use gfx10_dxil::emit::validator::Validator;
 use gfx10_dxil::emit::{
-    EiFoldRule, HostShader, SLOT_FAULTS, SLOT_MEMORY, T2_CS_DEPTH_UPSCALE_KEY,
+    EiFoldRule, HostShader, SLOT_FAULTS, SLOT_MEMORY, SrFullResRule, T2_CS_DEPTH_UPSCALE_KEY,
     T2_PS_DEPTH_UPSCALE_KEY, build_t2_depth_upscale_ps, set_fold_1d_x4, set_host_max_wave,
-    set_loop_limit, set_view_heap_limit, with_ei_fold_rule,
+    set_loop_limit, set_view_heap_limit, with_ei_fold_rule, with_sr_fullres_rule,
 };
 use gfx10_dxil::native::HwStage;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -36,7 +36,7 @@ const G6DX_MAGIC: &[u8; 4] = b"G6DX";
 ///   SR `SR_buf_A` ×2, Scattering Reconstruct ×2, ProjDecal ×4)
 /// - Mode B (`n_byte_off = 12`): 2 consumers (Shadowmask Denoise + Trace)
 /// Authoritative mapping: `docs/native/OI_011_D3_AUDIT.md` §2.1 & 4K >65535 audit.
-const BUILTIN_FOLD_1D_X4_KEYS: [([u8; 16], u32); 18] = [
+const BUILTIN_FOLD_1D_X4_KEYS: [([u8; 16], u32); 25] = [
     // water_shading:CS_Transmission_ce7846c1_Wrapped (Mode A: SR_buf_B_1 +0x00)
     ([0x1f, 0x20, 0xc5, 0xa4, 0x0e, 0x91, 0xfb, 0xfb, 0x28, 0xca, 0x47, 0x78, 0x8e, 0x2d, 0x0e, 0x57], 0),
     // vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Vectorized_466256e5_Wrapped (Mode A: ProjDecal Resolve +0x20)
@@ -74,6 +74,21 @@ const BUILTIN_FOLD_1D_X4_KEYS: [([u8; 16], u32); 18] = [
     ([0x79, 0xc4, 0xfc, 0x6d, 0x8f, 0x0b, 0x7f, 0xb4, 0x27, 0x20, 0xaa, 0x4a, 0xe9, 0xdc, 0x59, 0x48], 0),
     // sr_denoising:CS_UpdateHistory_e877ef6e (SR_buf_A +0x00)
     ([0xcf, 0x64, 0x1f, 0x46, 0x8c, 0xe0, 0xff, 0x76, 0x11, 0xbd, 0x01, 0xaa, 0xc2, 0xc2, 0xc1, 0xef], 0),
+    // --- Full-res SR (gi = 3) >65535 `SR_buf_B +0x20/+0x60` -> `+0x30/+0x70` consumers (Mode A) ---
+    // sr_tracing:CS_RaytraceVBuffer_ShaderBinning_cc9d9f89_Wrapped (Site 1 @0x0359409a)
+    ([0xa3, 0xd7, 0xa4, 0x4a, 0x0e, 0x12, 0xb4, 0xcb, 0xee, 0xb4, 0x16, 0x03, 0x8d, 0xd8, 0x80, 0x11], 0),
+    // sr_tracing:CS_RaytraceVBuffer_ShaderBinning_WithFar_cc9d9f89_Wrapped (Site 1 @0x0359409a)
+    ([0x8f, 0x62, 0xb5, 0xd5, 0xce, 0x6b, 0xdc, 0x23, 0x82, 0x0c, 0x42, 0x83, 0x96, 0xd2, 0xfd, 0x61], 0),
+    // sr_tracing:CS_ResolveVBuffer_ddc66de0_Wrapped (Site 2 @0x035949f3)
+    ([0x13, 0x76, 0xd3, 0x7a, 0xc5, 0x31, 0x2f, 0xaf, 0x96, 0xae, 0xd8, 0x73, 0xbe, 0x2f, 0x2e, 0xf1], 0),
+    // sr_tracing:CS_ResolveGBuffer_Opaque_90740a41_Wrapped (Site 3 @0x03595da1)
+    ([0xe0, 0x5f, 0x95, 0xf4, 0x12, 0xcd, 0xa5, 0x74, 0x45, 0xf9, 0xf4, 0x7d, 0xe7, 0x0d, 0x61, 0xdc], 0),
+    // sr_tracing:CS_ResolveGBuffer_Alpha_90740a41_Wrapped (Site 3 @0x03595da1)
+    ([0xe1, 0x65, 0xfd, 0x06, 0xc1, 0xd2, 0x15, 0x55, 0x99, 0x10, 0xe0, 0x35, 0xcf, 0x67, 0xce, 0xd9], 0),
+    // sr_tracing:CS_ResolveGBuffer_Water_90740a41_Wrapped (Site 3 @0x03595da1)
+    ([0x00, 0x32, 0x52, 0xd6, 0xc5, 0x45, 0xa5, 0xd7, 0x3b, 0xbb, 0x65, 0xae, 0xbe, 0xe4, 0xd8, 0x2f], 0),
+    // shader_binning_utils:CS_GenerateShaderBins_Tiled_5ffbe164_Wrapped (Site 4 @0x0359a11e -> 0x0326e5d0)
+    ([0xb5, 0x3a, 0xcd, 0x33, 0x2b, 0x77, 0x59, 0x29, 0x14, 0xcf, 0xa9, 0x64, 0xce, 0xcf, 0xb1, 0x22], 0),
 ];
 
 /// Deterministic git-tracked list of offline indirect-dispatch producer / dual-role / direct-fold /
@@ -94,25 +109,25 @@ const BUILTIN_EI_PRODUCER_RULES: [([u8; 16], EiFoldRule); 22] = [
         [0x60, 0x86, 0xe1, 0x06, 0x75, 0x97, 0xff, 0x98, 0x67, 0x89, 0xdc, 0xc0, 0xd2, 0xb7, 0x3a, 0x0c],
         EiFoldRule::ProducerModeAAtomicAll { expected_atomics: 1 },
     ),
-    // sr_tracing:CS_Tiling_Clear_0fd13247_Wrapped (SR+Water Mode A Clear: ONLY SR_buf_B MAT+0x40 slot 0; isolates SR_buf_C MAT+0x60!)
+    // sr_tracing:CS_Tiling_Clear_0fd13247_Wrapped (SR+Water Mode A Clear: all 4 SR_buf_B slots MAT+0x40; isolates SR_buf_C MAT+0x60!)
     (
         [0x10, 0x8c, 0x12, 0x87, 0xb5, 0x0d, 0x13, 0x63, 0x55, 0x1e, 0x2b, 0xe5, 0xf9, 0x69, 0x79, 0x9a],
-        EiFoldRule::ProducerModeAClearMatSlot0 { mat_off: 64 },
+        EiFoldRule::ProducerModeAClearMatAll { mat_off: 64 },
     ),
-    // sr_tracing:CS_Tiling_Generate_Opaque_fe0149af_Wrapped (SR Opaque Mode A Atomic: ONLY SR_buf_B MAT+0x80 off=0; isolates SR_buf_C MAT+0x140!)
+    // sr_tracing:CS_Tiling_Generate_Opaque_fe0149af_Wrapped (SR Opaque Mode A Atomic: all 4 SR_buf_B slots MAT+0x80; isolates SR_buf_C MAT+0x140!)
     (
         [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1],
-        EiFoldRule::ProducerModeAAtomicMatOff0 { mat_off: 128 },
+        EiFoldRule::ProducerModeAAtomicMatAll { mat_off: 128, expected_atomics: 4 },
     ),
-    // sr_tracing:CS_Tiling_Generate_Alpha_fe0149af_Wrapped (SR Alpha Mode A Atomic: ONLY SR_buf_B MAT+0x80 off=0)
+    // sr_tracing:CS_Tiling_Generate_Alpha_fe0149af_Wrapped (SR Alpha Mode A Atomic: all 4 SR_buf_B slots MAT+0x80)
     (
         [0x0d, 0x98, 0x11, 0x41, 0x8e, 0xa6, 0x6c, 0x88, 0xaf, 0x87, 0x29, 0xd1, 0x04, 0x15, 0x04, 0xf8],
-        EiFoldRule::ProducerModeAAtomicMatOff0 { mat_off: 128 },
+        EiFoldRule::ProducerModeAAtomicMatAll { mat_off: 128, expected_atomics: 4 },
     ),
-    // sr_tracing:CS_Tiling_Generate_Water_4daa67a3_Wrapped (SR Water Mode A Atomic: ONLY SR_buf_B MAT+0x80 off=0)
+    // sr_tracing:CS_Tiling_Generate_Water_4daa67a3_Wrapped (SR Water Mode A Atomic: all 4 SR_buf_B slots MAT+0x80)
     (
         [0x12, 0x26, 0xdd, 0x44, 0x5b, 0x5f, 0x52, 0xdd, 0xc2, 0xad, 0x87, 0x69, 0x27, 0x8c, 0x31, 0x84],
-        EiFoldRule::ProducerModeAAtomicMatOff0 { mat_off: 128 },
+        EiFoldRule::ProducerModeAAtomicMatAll { mat_off: 128, expected_atomics: 4 },
     ),
     // vfx_proj_decal_vbuffer:CS_ResetIndirectArgs_ca2e1bb6_Wrapped (ProjDecal Mode A Reset: 4 stores -> +16=(0,4,1))
     (
@@ -192,6 +207,54 @@ const BUILTIN_EI_PRODUCER_RULES: [([u8; 16], EiFoldRule); 22] = [
         EiFoldRule::ScatSortRayTiles15BitKey,
     ),
 ];
+
+/// Orthogonal full-resolution RT Specular Reflections (`gi = 3`) offline shader rewrites:
+/// - Fix #1 (Root Cause A): `CS_SpatialFilter_Std` (`b5b78caf`) & `CS_SpatialFilter` (`c2e2f346`)
+/// - Fix #2 (Root Cause B): all 5 `cmp64` `CS_TemporalResolve*` shaders widened from `8x8` to `12x12` LDS
+const BUILTIN_SR_FULLRES_RULES: [([u8; 16], SrFullResRule); 7] = [
+    // sr_denoising:CS_SpatialFilter_Std_be0b86ce_Wrapped
+    (
+        [0xb5, 0xb7, 0x8c, 0xaf, 0xea, 0x9d, 0x46, 0x08, 0x9d, 0xd1, 0xce, 0x66, 0x54, 0x6a, 0x1a, 0xc3],
+        SrFullResRule::SpatialFilterFullRes,
+    ),
+    // sr_denoising:CS_SpatialFilter_be0b86ce_Wrapped
+    (
+        [0xc2, 0xe2, 0xf3, 0x46, 0x00, 0x59, 0xc3, 0xf6, 0x06, 0x23, 0xb2, 0x99, 0x74, 0x38, 0xa1, 0xfc],
+        SrFullResRule::SpatialFilterFullRes,
+    ),
+    // sr_denoising:CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped
+    (
+        [0x2b, 0x53, 0xca, 0x68, 0x7f, 0xa9, 0xa5, 0xe8, 0x68, 0xfc, 0x60, 0x03, 0x62, 0x7b, 0xc6, 0x0e],
+        SrFullResRule::TemporalResolveLds12x12,
+    ),
+    // sr_denoising:CS_TemporalResolve1_Alpha_68979fba_Wrapped
+    (
+        [0x75, 0x14, 0x92, 0xca, 0xb0, 0x0e, 0x6b, 0xa0, 0x87, 0xd7, 0x37, 0x09, 0x06, 0xed, 0xf2, 0x0a],
+        SrFullResRule::TemporalResolveLds12x12,
+    ),
+    // sr_denoising:CS_TemporalResolve1_Water_68979fba_Wrapped
+    (
+        [0xcd, 0xbe, 0xec, 0x94, 0x72, 0x3f, 0xcd, 0x7a, 0xe0, 0x05, 0x91, 0x85, 0x01, 0xad, 0x65, 0xdb],
+        SrFullResRule::TemporalResolveLds12x12,
+    ),
+    // sr_denoising:CS_TemporalResolve1_Opaque_f60c8f41_Wrapped
+    (
+        [0x1b, 0x0e, 0x58, 0x92, 0xc8, 0xb4, 0x0b, 0xba, 0x06, 0x17, 0xe8, 0x66, 0x16, 0x14, 0x5f, 0x09],
+        SrFullResRule::TemporalResolveLds12x12,
+    ),
+    // sr_denoising:CS_TemporalResolve1_Opaque_FrameStatistics_f60c8f41_Wrapped
+    (
+        [0xdd, 0xbf, 0x5b, 0xcd, 0xd3, 0x27, 0x0c, 0x06, 0x03, 0x78, 0xec, 0xa4, 0x46, 0x4e, 0xe9, 0x20],
+        SrFullResRule::TemporalResolveLds12x12,
+    ),
+];
+
+fn sr_fullres_rule_for_key(key: &[u8; 16]) -> SrFullResRule {
+    BUILTIN_SR_FULLRES_RULES
+        .iter()
+        .find(|(k, _)| k == key)
+        .map_or(SrFullResRule::None, |&(_, r)| r)
+}
 
 /// All 64 `scattering_transmittance_system:CS_Gather*_Classified*` consumers (`32` main + `32`
 /// local lights): widen `tileY` unpack mask from `255` to `511` (`0x1FF`) to match
@@ -755,13 +818,16 @@ fn main() -> Result<()> {
                         }
                         let sh = &shaders_ref[i];
                         let ei_rule = ei_fold_rule_for_key(&sh.key, fold_1d_x4_flag);
+                        let sr_rule = sr_fullres_rule_for_key(&sh.key);
                         let is_folded_consumer = matches!(
                             ei_rule,
                             EiFoldRule::ConsumerFoldTailGuard { .. }
                                 | EiFoldRule::ConsumerFoldAndProducerModeAAtomic { .. }
                                 | EiFoldRule::ConsumerDirectFoldX4
                         );
-                        match with_ei_fold_rule(ei_rule, || gfx10_dxil::emit::translate(&sh.dxbc)) {
+                        match with_ei_fold_rule(ei_rule, || {
+                            with_sr_fullres_rule(sr_rule, || gfx10_dxil::emit::translate(&sh.dxbc))
+                        }) {
                             Ok(mut hs) => {
                                 let census = if manifest_ref {
                                     gfx10_dxil::emit::census::take(&hs.dxil).map(|c| c.counts)

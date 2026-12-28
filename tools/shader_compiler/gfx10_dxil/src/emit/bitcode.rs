@@ -24,6 +24,8 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// A Wave32 `max_min` signed-zero fixup (`select` or `fadd +0.0`).
+    MaxMinZeroGuard,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

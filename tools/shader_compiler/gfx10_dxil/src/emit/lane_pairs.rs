@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::super::bitcode::{Attr, Bin, Cast, Term, V, pred};
+use super::super::bitcode::{Attr, Bin, Cast, Tag, Term, V, pred};
 use super::super::shader::flags;
 use super::{Lower, Lowered, LoweredIr, Parts, Stop, Val, Why, rayquery, unsupported};
 use crate::ShaderError;
@@ -28,7 +28,7 @@ use crate::io::Input;
 use crate::ir::{EXEC, Exit, Inst, M0, PARKED, Program, Reg, VCC, Value};
 use crate::native::{HwStage, NativeProgram, StageIo};
 use crate::resource::Resources;
-use crate::structure::Structured;
+use crate::structure::{LaneExit, Structured};
 
 /// Per-half execution guard status for a console instruction in lane-pair mode.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,43 +77,227 @@ pub(super) struct LanePairState {
     pub(super) live_phis: HashSet<Value>,
 }
 
-/// Computes the set of VGPR SSA values provably uniform across all 64 lanes of a
-/// console wave (identical in every active lane). Used both to decide whether
-/// `v_readfirstlane_b32` requires 64-lane emulation and by the Wave32 auditor.
-pub(crate) fn wave_uniform_vgprs(p: &Program, st: &Structured) -> HashSet<Value> {
+/// Result of wave-uniformity analysis for a console compute program.
+pub(crate) struct WaveUniformInfo {
+    /// VGPR (and uniform-mask) SSA values provably identical across all 64 lanes.
+    pub all_lanes: HashSet<Value>,
+    /// `(block_idx, inst_idx)` sites of `v_readfirstlane_b32` that are provably
+    /// wave-uniform (either reading an `all_lanes` value, or reading a guarded
+    /// uniform value whose result never escapes that guard).
+    pub safe_rfl_sites: HashSet<(usize, usize)>,
+}
+
+/// Decodes an RDNA2 inline integer constant or 32-bit literal operand.
+#[inline]
+fn operand_const_u32(op: &Operand) -> Option<u32> {
+    match *op {
+        Operand::Const(c @ 128..=192) => Some(u32::from(c - 128)),
+        Operand::Const(c @ 193..=208) => Some((-(i32::from(c - 192))) as u32),
+        Operand::Literal(k) => Some(k),
+        _ => None,
+    }
+}
+
+/// Computes VGPR SSA values provably uniform across all 64 lanes of a console
+/// wave, plus `v_readfirstlane_b32` sites that are provably safe without 64-lane
+/// emulation.
+pub(crate) fn wave_uniform_info(
+    native: &NativeProgram,
+    p: &Program,
+    st: &Structured,
+) -> WaveUniformInfo {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let mask_is_uniform = |v: Value| -> bool {
+        let low = st.highs.get(&v).copied().unwrap_or(v);
+        st.masks.get(&low).is_some_and(|&b| {
+            st.bools
+                .support(b)
+                .iter()
+                .all(|a| matches!(a, crate::structure::Atom::Uniform(_)))
+        })
+    };
+
     let mut same: HashSet<Value> = HashSet::new();
+    // Guarded uniform values: identical across every lane where guard `Bool` holds.
+    let mut same_under: HashMap<Value, crate::structure::Bool> = HashMap::new();
+    // Strict unsigned upper bound (`val < bound`) across all 64 lanes.
+    let mut bound: HashMap<Value, u32> = HashMap::new();
+    // Uniform value shifted left by `k` bits (`(U << k)`), low `k` bits zero.
+    let mut low_zero_uniform: HashMap<Value, u32> = HashMap::new();
+    // `(U << k) | small` where `U` is 64-lane uniform and `0 <= small < (1 << k)`.
+    let mut shifted_uniform: HashMap<Value, u32> = HashMap::new();
+
+    if let StageIo::Cs(cs) = native.io {
+        let tid_vgprs = cs.thread_id_vgprs();
+        for &(reg, val) in &p.inputs {
+            if let Reg::V(c) = reg {
+                if c >= tid_vgprs {
+                    same.insert(val);
+                    bound.insert(val, 1);
+                } else {
+                    let dim = cs.threads[usize::from(c)];
+                    if dim <= 1 {
+                        same.insert(val);
+                        bound.insert(val, 1);
+                    } else {
+                        bound.insert(val, dim);
+                    }
+                }
+            }
+        }
+    }
+
     let order = crate::ir::reverse_postorder(&p.blocks);
     let all = super::all_lane_blocks(st).unwrap_or_else(|| vec![false; p.blocks.len()]);
 
     for _iter in 0..8 {
-        let before = same.len();
+        let before = (
+            same.len(),
+            same_under.len(),
+            bound.len(),
+            low_zero_uniform.len(),
+            shifted_uniform.len(),
+        );
         for &b in &order {
             let block = &p.blocks[b];
             let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
             for phi in &block.phis {
-                if matches!(phi.reg, Reg::V(_))
-                    && whole
-                    && !phi.args.is_empty()
-                    && phi.args.iter().all(|a| same.contains(a))
-                {
-                    same.insert(phi.value);
+                if matches!(phi.reg, Reg::V(_)) && !phi.args.is_empty() {
+                    let non_self: Vec<Value> = phi
+                        .args
+                        .iter()
+                        .copied()
+                        .filter(|&a| a != phi.value)
+                        .collect();
+                    let trivial_same = !non_self.is_empty()
+                        && non_self.iter().all(|&a| a == non_self[0])
+                        && same.contains(&non_self[0]);
+                    if trivial_same || (whole && phi.args.iter().all(|a| same.contains(a))) {
+                        same.insert(phi.value);
+                    }
                 }
             }
             for (i, inst) in block.insts.iter().enumerate() {
-                if st.guards[b][i].is_some() {
-                    continue;
-                }
+                let guard = st.guards[b][i];
                 let name = inst.name();
-                let alike = match &inst.fields {
-                    Fields::Valu(v)
-                        if v.dpp.is_none()
-                            && v.sdwa.is_none()
-                            && !name.starts_with("v_mbcnt")
-                            && !name.starts_with("v_cmpx")
-                            && !name.contains("lane") =>
-                    {
-                        v.src.iter().all(|op| match *op {
+                let alike = {
+                    let op_uniform = |op: &Operand, g: Option<crate::structure::Bool>| -> bool {
+                        match *op {
+                            Operand::Vector { reg, .. } => {
+                                let read: Vec<Value> = inst
+                                    .reads
+                                    .iter()
+                                    .filter(|r| matches!(r.0, Reg::V(x) if x >= reg))
+                                    .map(|r| r.1)
+                                    .collect();
+                                !read.is_empty()
+                                    && read.iter().all(|x| {
+                                        same.contains(x)
+                                            || g.is_some_and(|gb| same_under.get(x) == Some(&gb))
+                                    })
+                            }
+                            Operand::Scalar { code, .. } if code != NULL => {
+                                inst.read(Reg::S(code)).is_none_or(|x| {
+                                    !is_mask(x)
+                                        || same.contains(&x)
+                                        || mask_is_uniform(x)
+                                        || g.is_some_and(|gb| same_under.get(&x) == Some(&gb))
+                                })
+                            }
+                            _ => true,
+                        }
+                    };
+                    match &inst.fields {
+                        Fields::Valu(v)
+                            if v.dpp.is_none()
+                                && v.sdwa.is_none()
+                                && !name.starts_with("v_mbcnt")
+                                && !name.starts_with("v_cmpx")
+                                && !matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64")
+                                && !name.contains("lane") =>
+                        {
+                            v.src.iter().all(|op| op_uniform(op, guard))
+                        }
+                        Fields::Buffer {
+                            addr,
+                            offen,
+                            idxen,
+                            lds: false,
+                            ..
+                        } if name.contains("_load_") => {
+                            if !*offen && !*idxen {
+                                true
+                            } else {
+                                match *addr {
+                                    Operand::Vector { reg, dwords } => (0..dwords)
+                                        .filter_map(|k| inst.read(Reg::V(reg + k)))
+                                        .all(|x| {
+                                            same.contains(&x)
+                                                || guard.is_some_and(|gb| {
+                                                    same_under.get(&x) == Some(&gb)
+                                                })
+                                        }),
+                                    _ => true,
+                                }
+                            }
+                        }
+                        Fields::Flat { addr, .. } if name.starts_with("global_load_") => {
+                            match *addr {
+                                Some(Operand::Vector { reg, dwords }) => (0..dwords)
+                                    .filter_map(|k| inst.read(Reg::V(reg + k)))
+                                    .all(|x| {
+                                        same.contains(&x)
+                                            || guard.is_some_and(|gb| {
+                                                same_under.get(&x) == Some(&gb)
+                                            })
+                                    }),
+                                _ => true,
+                            }
+                        }
+                        Fields::Ds { addr, .. } if name.starts_with("ds_read") => match *addr {
+                            Some(Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(
+                                |x| {
+                                    same.contains(&x)
+                                        || guard.is_some_and(|gb| same_under.get(&x) == Some(&gb))
+                                },
+                            ),
+                            _ => true,
+                        },
+                        _ => false,
+                    }
+                };
+                if alike {
+                    if let Some(g) = guard {
+                        for &(r, w) in &inst.writes {
+                            if r != Reg::Scc && !same.contains(&w) {
+                                same_under.entry(w).or_insert(g);
+                            }
+                        }
+                    } else {
+                        same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+                    }
+                }
+                // Bounded-range and ThreadID shift-cancel propagation (unguarded only).
+                if guard.is_none()
+                    && let Fields::Valu(v) = &inst.fields
+                    && v.dpp.is_none()
+                    && v.sdwa.is_none()
+                    && v.abs == 0
+                    && v.neg == 0
+                    && !v.clamp
+                    && let Some(&(_, dst_val)) = inst
+                        .writes
+                        .iter()
+                        .find(|&&(r, _)| matches!(r, Reg::V(_)))
+                {
+                    let op_val = |op: &Operand| -> Option<Value> {
+                        match *op {
+                            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                            _ => None,
+                        }
+                    };
+                    let op_uniform_all = |op: &Operand| -> bool {
+                        match *op {
                             Operand::Vector { reg, .. } => {
                                 let read: Vec<Value> = inst
                                     .reads
@@ -123,54 +307,341 @@ pub(crate) fn wave_uniform_vgprs(p: &Program, st: &Structured) -> HashSet<Value>
                                     .collect();
                                 !read.is_empty() && read.iter().all(|x| same.contains(x))
                             }
-                            Operand::Scalar { code, .. } if code != NULL => inst
-                                .read(Reg::S(code))
-                                .is_none_or(|x| !is_mask(x) || same.contains(&x)),
+                            Operand::Scalar { code, .. } if code != NULL => {
+                                inst.read(Reg::S(code)).is_none_or(|x| {
+                                    !is_mask(x) || same.contains(&x) || mask_is_uniform(x)
+                                })
+                            }
                             _ => true,
-                        })
-                    }
-                    Fields::Buffer {
-                        addr,
-                        offen,
-                        idxen,
-                        lds: false,
-                        ..
-                    } if name.contains("_load_") => {
-                        if !*offen && !*idxen {
-                            true
-                        } else {
-                            match *addr {
-                                Operand::Vector { reg, dwords } => (0..dwords)
-                                    .filter_map(|k| inst.read(Reg::V(reg + k)))
-                                    .all(|x| same.contains(&x)),
-                                _ => true,
+                        }
+                    };
+                    match name {
+                        "v_mov_b32" if v.src.len() == 1 => {
+                            if let Some(sv) = op_val(&v.src[0]) {
+                                if let Some(&bd) = bound.get(&sv) {
+                                    bound.entry(dst_val).or_insert(bd);
+                                }
+                                if let Some(&k) = shifted_uniform.get(&sv) {
+                                    shifted_uniform.entry(dst_val).or_insert(k);
+                                }
+                                if let Some(&k) = low_zero_uniform.get(&sv) {
+                                    low_zero_uniform.entry(dst_val).or_insert(k);
+                                }
+                            } else if let Some(k) = operand_const_u32(&v.src[0])
+                                && let Some(bd) = k.checked_add(1)
+                            {
+                                bound.entry(dst_val).or_insert(bd);
                             }
                         }
-                    }
-                    Fields::Flat { addr, .. } if name.starts_with("global_load_") => match *addr {
-                        Some(Operand::Vector { reg, dwords }) => (0..dwords)
-                            .filter_map(|k| inst.read(Reg::V(reg + k)))
-                            .all(|x| same.contains(&x)),
-                        _ => true,
-                    },
-                    Fields::Ds { addr, .. } if name.starts_with("ds_read") => match *addr {
-                        Some(Operand::Vector { reg, .. }) => {
-                            inst.read(Reg::V(reg)).is_some_and(|x| same.contains(&x))
+                        "v_and_b32" if v.src.len() == 2 => {
+                            let mut best: Option<u32> = None;
+                            for op in [&v.src[0], &v.src[1]] {
+                                let b_op = if let Some(m) = operand_const_u32(op) {
+                                    m.checked_add(1)
+                                } else {
+                                    op_val(op).and_then(|x| bound.get(&x).copied())
+                                };
+                                if let Some(bd) = b_op {
+                                    best = Some(best.map_or(bd, |cur| cur.min(bd)));
+                                }
+                            }
+                            if let Some(bd) = best {
+                                bound
+                                    .entry(dst_val)
+                                    .and_modify(|e| *e = (*e).min(bd))
+                                    .or_insert(bd);
+                            }
                         }
-                        _ => true,
-                    },
-                    _ => false,
-                };
-                if alike {
-                    same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+                        "v_lshlrev_b32" if v.src.len() == 2 => {
+                            if let Some(k) = operand_const_u32(&v.src[0])
+                                && (1..32).contains(&k)
+                                && op_uniform_all(&v.src[1])
+                            {
+                                same.insert(dst_val);
+                                low_zero_uniform.entry(dst_val).or_insert(k);
+                            }
+                        }
+                        "v_lshl_add_u32" if v.src.len() == 3 => {
+                            // (src0 << src1) + src2
+                            let c_bd = operand_const_u32(&v.src[2])
+                                .and_then(|x| x.checked_add(1))
+                                .or_else(|| op_val(&v.src[2]).and_then(|x| bound.get(&x).copied()));
+                            if let Some(k) = operand_const_u32(&v.src[1])
+                                && (1..32).contains(&k)
+                                && op_uniform_all(&v.src[0])
+                                && c_bd.is_some_and(|bd| bd <= (1u32 << k))
+                            {
+                                shifted_uniform.entry(dst_val).or_insert(k);
+                            }
+                        }
+                        "v_or_b32" | "v_add_nc_u32" if v.src.len() == 2 => {
+                            for (a, c) in [(&v.src[0], &v.src[1]), (&v.src[1], &v.src[0])] {
+                                let c_bd = operand_const_u32(c)
+                                    .and_then(|x| x.checked_add(1))
+                                    .or_else(|| op_val(c).and_then(|x| bound.get(&x).copied()));
+                                if let Some(av) = op_val(a)
+                                    && let Some(&k) = low_zero_uniform.get(&av)
+                                    && c_bd.is_some_and(|bd| bd <= (1u32 << k))
+                                {
+                                    shifted_uniform.entry(dst_val).or_insert(k);
+                                }
+                            }
+                        }
+                        "v_lshrrev_b32" if v.src.len() == 2 => {
+                            if let Some(m) = operand_const_u32(&v.src[0])
+                                && (1..32).contains(&m)
+                                && let Some(sv) = op_val(&v.src[1])
+                            {
+                                let sv_bd = bound.get(&sv).copied();
+                                let sv_sh = shifted_uniform.get(&sv).copied();
+                                if sv_bd.is_some_and(|bd| bd <= (1u32 << m)) {
+                                    same.insert(dst_val);
+                                    bound.insert(dst_val, 1);
+                                } else if sv_sh.is_some_and(|k| k <= m) {
+                                    same.insert(dst_val);
+                                } else if let Some(bd) = sv_bd {
+                                    let nbd = bd.div_ceil(1u32 << m);
+                                    bound.entry(dst_val).or_insert(nbd);
+                                }
+                            }
+                        }
+                        "v_bfe_u32" if v.src.len() == 3 => {
+                            if let Some(w) = operand_const_u32(&v.src[2])
+                                && w > 0
+                                && w < 32
+                            {
+                                let nbd = 1u32 << w;
+                                bound
+                                    .entry(dst_val)
+                                    .and_modify(|e| *e = (*e).min(nbd))
+                                    .or_insert(nbd);
+                            }
+                            if let Some(off) = operand_const_u32(&v.src[1])
+                                && (1..32).contains(&off)
+                                && let Some(sv) = op_val(&v.src[0])
+                                && (shifted_uniform.get(&sv).is_some_and(|&k| k <= off)
+                                    || bound.get(&sv).is_some_and(|&bd| bd <= (1u32 << off)))
+                            {
+                                same.insert(dst_val);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
-        if same.len() == before {
+        if (
+            same.len(),
+            same_under.len(),
+            bound.len(),
+            low_zero_uniform.len(),
+            shifted_uniform.len(),
+        ) == before
+        {
             break;
         }
     }
-    same
+
+    // Build def/use map to verify guarded `v_readfirstlane_b32` results never
+    // escape their defining guard `g`.
+    let mut safe_rfl_sites: HashSet<(usize, usize)> = HashSet::new();
+    let mut uses_of: HashMap<Value, Vec<(usize, Option<usize>)>> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            for &a in &phi.args {
+                uses_of.entry(a).or_default().push((b, None));
+            }
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, r) in &inst.reads {
+                uses_of.entry(r).or_default().push((b, Some(i)));
+            }
+        }
+    }
+
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if inst.name() != "v_readfirstlane_b32" {
+                continue;
+            }
+            let src_val = match &inst.fields {
+                Fields::Valu(v) => match v.src.first() {
+                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+                    _ => {
+                        safe_rfl_sites.insert((b, i));
+                        continue;
+                    }
+                },
+                _ => {
+                    safe_rfl_sites.insert((b, i));
+                    continue;
+                }
+            };
+            let Some(sv) = src_val else {
+                continue;
+            };
+            if same.contains(&sv) {
+                safe_rfl_sites.insert((b, i));
+                continue;
+            }
+            let Some(g) = st.guards[b][i] else {
+                continue;
+            };
+            if same_under.get(&sv) != Some(&g) {
+                continue;
+            }
+            let g_is_uniform = st
+                .bools
+                .support(g)
+                .iter()
+                .all(|a| matches!(a, crate::structure::Atom::Uniform(_)));
+            if g_is_uniform {
+                safe_rfl_sites.insert((b, i));
+                continue;
+            }
+            // Verify every transitive use of the written scalar stays within guard `g`.
+            let Some(&(_, dst_val)) = inst.writes.first() else {
+                continue;
+            };
+            let mut stack = vec![dst_val];
+            let mut visited = HashSet::new();
+            visited.insert(dst_val);
+            let mut stays_in_guard = true;
+            while let Some(cur) = stack.pop() {
+                if visited.len() > 64 {
+                    stays_in_guard = false;
+                    break;
+                }
+                let Some(ulist) = uses_of.get(&cur) else {
+                    continue;
+                };
+                for &(ub, ui_opt) in ulist {
+                    let Some(ui) = ui_opt else {
+                        stays_in_guard = false;
+                        break;
+                    };
+                    let uinst = &p.blocks[ub].insts[ui];
+                    if st.guards[ub][ui] == Some(g) {
+                        // Consumed under the exact same guard `g`; if it writes
+                        // a scalar, keep checking that scalar too.
+                        for &(wr, wv) in &uinst.writes {
+                            if matches!(wr, Reg::S(_) | Reg::Scc) && visited.insert(wv) {
+                                stack.push(wv);
+                            }
+                        }
+                        continue;
+                    }
+                    // Pure scalar ALU / move / compare (not a branch, not writing EXEC):
+                    // its result is only observed where its downstream users run.
+                    let uname = uinst.name();
+                    let pure_sop = matches!(uinst.fields, Fields::Sop { .. })
+                        && !uname.starts_with("s_cbranch")
+                        && !uname.starts_with("s_branch")
+                        && !uinst.writes.iter().any(|&(r, _)| {
+                            matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                        });
+                    if pure_sop {
+                        for &(_, wv) in &uinst.writes {
+                            if visited.insert(wv) {
+                                stack.push(wv);
+                            }
+                        }
+                    } else {
+                        stays_in_guard = false;
+                        break;
+                    }
+                }
+                if !stays_in_guard {
+                    break;
+                }
+            }
+            if stays_in_guard {
+                safe_rfl_sites.insert((b, i));
+            }
+        }
+    }
+
+    WaveUniformInfo {
+        all_lanes: same,
+        safe_rfl_sites,
+    }
+}
+
+/// True when a `<= 64`-thread, zero-cross-lane compute shader with LDS can lower
+/// directly on its unmodified CFG as two 32-lane host waves with `split_lds`
+/// (zero CFG stripping, zero `widen`, zero `fence_only` barriers, zero A1/A2/A3 risk).
+fn can_split_lds_cleanly(p: &Program, st: &Structured) -> bool {
+    let Some(all) = super::all_lane_blocks(st) else {
+        return false;
+    };
+    let has_s_barrier = p
+        .blocks
+        .iter()
+        .any(|blk| blk.insts.iter().any(|inst| inst.name() == "s_barrier"));
+    if has_s_barrier {
+        // Every `s_barrier` must lie in an all-lane block so it never degrades to fence-only.
+        for (b, blk) in p.blocks.iter().enumerate() {
+            if !all.get(b).copied().unwrap_or(false)
+                && blk.insts.iter().any(|inst| inst.name() == "s_barrier")
+            {
+                return false;
+            }
+        }
+        // Reject programs whose back-edge loop guard would force `fence_only` on `s_barrier`.
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut place = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            place[b] = n;
+        }
+        let back = |from: usize, to: usize| {
+            let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
+            at(from) != usize::MAX && at(to) <= at(from)
+        };
+        let mut can_reach_end = vec![false; p.blocks.len()];
+        let mut rev_preds: Vec<Vec<usize>> = vec![Vec::new(); p.blocks.len()];
+        let mut q = std::collections::VecDeque::new();
+        for (b, e) in st.exits.iter().enumerate() {
+            match *e {
+                LaneExit::End => {
+                    can_reach_end[b] = true;
+                    q.push_back(b);
+                }
+                LaneExit::Jump(t) => rev_preds[t].push(b),
+                LaneExit::Branch {
+                    taken, not_taken, ..
+                } => {
+                    rev_preds[taken].push(b);
+                    rev_preds[not_taken].push(b);
+                }
+                LaneExit::Indirect => {}
+            }
+        }
+        while let Some(u) = q.pop_front() {
+            for &pr in &rev_preds[u] {
+                if !can_reach_end[pr] {
+                    can_reach_end[pr] = true;
+                    q.push_back(pr);
+                }
+            }
+        }
+        let cut_short = st.exits.iter().enumerate().any(|(b, e)| {
+            matches!(*e, LaneExit::Jump(t) if back(b, t) && (super::super::loop_limit() != 0 || !can_reach_end[t]))
+        });
+        if cut_short {
+            return false;
+        }
+    }
+
+    let is_lds_rw = |inst: &Inst| {
+        matches!(inst.fields, Fields::Ds { .. })
+            && !(inst.name().starts_with("ds_swizzle") || inst.name().contains("permute"))
+    };
+    let all_lds_in_all_lanes = p.blocks.iter().enumerate().all(|(b, blk)| {
+        blk.insts
+            .iter()
+            .all(|inst| !is_lds_rw(inst) || all.get(b).copied().unwrap_or(false))
+    });
+    all_lds_in_all_lanes || super::lds_meetings(p, st, &all).is_some()
 }
 
 /// Returns `true` when a console Wave64 compute shader targeting a 32-lane host
@@ -194,13 +665,13 @@ pub(crate) fn needs_lane_pairs(
         return false;
     }
     let lds_dwords = cs.lds_bytes() / 4;
-    let uniform = wave_uniform_vgprs(p, st);
+    let uniform_info = wave_uniform_info(native, p, st);
 
     let mut console_lanes = super::lane_constant_masks(st) || !st.wide.is_empty();
     let mut crosses_halves = console_lanes;
 
-    for block in &p.blocks {
-        for inst in &block.insts {
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
             let n = inst.name();
             if n.starts_with("v_mbcnt")
                 || matches!(n, "v_readlane_b32" | "v_writelane_b32")
@@ -215,15 +686,7 @@ pub(crate) fn needs_lane_pairs(
                     .writes
                     .first()
                     .is_some_and(|w| res.waterfall.reads.contains(&w.1));
-                let is_uniform_src = match &inst.fields {
-                    Fields::Valu(v) => match v.src.first() {
-                        Some(&Operand::Vector { reg, .. }) => {
-                            inst.read(Reg::V(reg)).is_some_and(|x| uniform.contains(&x))
-                        }
-                        _ => true,
-                    },
-                    _ => true,
-                };
+                let is_uniform_src = uniform_info.safe_rfl_sites.contains(&(b, i));
                 if !is_waterfall && !is_uniform_src {
                     console_lanes = true;
                     crosses_halves = true;
@@ -237,7 +700,18 @@ pub(crate) fn needs_lane_pairs(
         }
     }
 
-    crosses_halves || (lds_dwords > 0 && (console_lanes || group <= 64))
+    if crosses_halves {
+        return true;
+    }
+    if lds_dwords > 0 {
+        if console_lanes {
+            return true;
+        }
+        if group <= 64 {
+            return !can_split_lds_cleanly(p, st);
+        }
+    }
+    false
 }
 
 /// Computes the set of scalar SSA values transitively tainted by waterfall
@@ -302,6 +776,10 @@ pub(crate) fn lower_lane_pairs(parts: &Parts) -> Result<Lowered, ShaderError> {
     let rule = super::super::ei_fold::current_ei_fold_rule();
     if rule != super::super::ei_fold::EiFoldRule::None {
         super::super::ei_fold::apply_ei_fold(&mut ir.shader, &mut ir.root_srvs, rule, true)?;
+    }
+    let sr_rule = super::super::sr_fullres::current_sr_fullres_rule();
+    if sr_rule != super::super::sr_fullres::SrFullResRule::None {
+        super::super::sr_fullres::apply_sr_fullres(&mut ir.shader, sr_rule, true)?;
     }
     #[cfg(test)]
     let nonuniform_handles = ir.shader.nonuniform_handles;
@@ -775,13 +1253,17 @@ impl<'a> Lower<'a> {
     }
 
     /// Executes batched run `start..end` for the currently active half under `guard`,
-    /// creating merge phis ONLY for escaping writes.
+    /// guarding ONLY escaping writes. Pure-VALU `Cond` runs (`!has_mem`) run in the
+    /// same block and emit `select(g, inside, old)` tagged `Tag::Guard` on `escapes`
+    /// (zero extra blocks/phis, zero intermediate guard selects or float bitcast
+    /// roundtrips). Runs with memory ops (`has_mem`) keep `begin_guarded`/`end_guarded`.
     fn lp_run_batch_half(
         &mut self,
         b: usize,
         start: usize,
         end: usize,
         guard: HalfGuard,
+        has_mem: bool,
         written_all: &[Value],
         escapes: &[(Value, Option<Value>)],
     ) {
@@ -813,6 +1295,34 @@ impl<'a> Lower<'a> {
                 self.lane_pair.as_mut().unwrap().cur_guard = None;
                 for j in start..end {
                     self.lp_emit_batch_one(b, j);
+                }
+            }
+            HalfGuard::Cond(g) if !has_mem => {
+                self.lane_pair.as_mut().unwrap().cur_guard = None;
+                for j in start..end {
+                    self.lp_emit_batch_one(b, j);
+                }
+                let c = self.cur;
+                for &(w, pre) in escapes {
+                    let Some(Val::I32(inside)) = self.vals.get(&w).copied() else {
+                        self.floats.remove(&w);
+                        continue;
+                    };
+                    let old = pre
+                        .and_then(|pv| self.i32_of(pv).ok())
+                        .unwrap_or_else(|| self.s.m.i32(0));
+                    if inside == old {
+                        continue;
+                    }
+                    let v = self.s.m.select(c, g, inside, old);
+                    self.s.m.tag(v, Tag::Guard);
+                    self.vals.insert(w, Val::I32(v));
+                    self.floats.remove(&w);
+                }
+                for &w in written_all {
+                    if !escapes.iter().any(|&(ew, _)| ew == w) {
+                        self.floats.remove(&w);
+                    }
                 }
             }
             HalfGuard::Cond(g) => {
@@ -1359,6 +1869,17 @@ impl<'a> Lower<'a> {
         };
         let exec_lo_v = first.read(Reg::S(EXEC));
         let exec_hi_v = first.read(Reg::S(EXEC + 1));
+        let offset = first.machine.offset;
+        let (guard_lo, guard_hi) = self
+            .lp_exec_guards_pair(exec_lo_v, exec_hi_v)
+            .map_err(|w| unsupported(offset, w))?;
+
+        let has_dead = matches!(guard_lo, HalfGuard::Dead) || matches!(guard_hi, HalfGuard::Dead);
+        let both_full = matches!((guard_lo, guard_hi), (HalfGuard::Full, HalfGuard::Full));
+        let allow_mem = has_dead || both_full;
+        if first_mem && !allow_mem {
+            return Ok(None);
+        }
 
         let mut end = start + 1;
         let mut mem_count = usize::from(first_mem);
@@ -1367,6 +1888,9 @@ impl<'a> Lower<'a> {
             let Some(is_mem) = Self::lp_is_batchable_pure(inst) else {
                 break;
             };
+            if is_mem && !allow_mem {
+                break;
+            }
             if inst.read(Reg::S(EXEC)) != exec_lo_v || inst.read(Reg::S(EXEC + 1)) != exec_hi_v {
                 break;
             }
@@ -1374,20 +1898,21 @@ impl<'a> Lower<'a> {
             end += 1;
         }
         let len = end - start;
-        let offset = first.machine.offset;
-        let (guard_lo, guard_hi) = self
-            .lp_exec_guards_pair(exec_lo_v, exec_hi_v)
-            .map_err(|w| unsupported(offset, w))?;
 
-        // Only batch when a half is statically `Dead` (100% dead-half elision) or
-        // when BOTH halves are statically `Full` (halves peak temporary VGPR live
-        // range with zero extra blocks or merge phis). Never split `Cond` runs into
-        // `CondBr` diamonds, which inflate blocks/phis/bitcasts and defeat
-        // `sink_guarded_selects`.
-        let should_batch = match (guard_lo, guard_hi) {
-            (HalfGuard::Dead, _) | (_, HalfGuard::Dead) => true,
-            (HalfGuard::Full, HalfGuard::Full) => len >= 4,
-            _ => false,
+        // Batch when:
+        // - a half is statically `Dead` (100% dead-half elision),
+        // - both halves are statically `Full` (`len >= 4`, halves peak live temps), or
+        // - pure VALU (`mem_count == 0`, `len >= 2`) with `Cond` guard(s): each half runs
+        //   contiguously unguarded in the same block and emits `select(g, new, old)`
+        //   ONLY on escaping writes, eliminating intermediate guard selects and float
+        //   bitcast roundtrips while halving peak live VGPR range with zero extra blocks.
+        let should_batch = if has_dead {
+            true
+        } else if both_full {
+            len >= 4
+        } else {
+            debug_assert_eq!(mem_count, 0);
+            len >= 2
         };
         if !should_batch {
             return Ok(None);
@@ -1428,8 +1953,9 @@ impl<'a> Lower<'a> {
                     })
             });
 
+        let has_mem = mem_count > 0;
         if batch_uniform {
-            self.lp_run_batch_half(b, start, end, guard_lo, &written_all, &escapes);
+            self.lp_run_batch_half(b, start, end, guard_lo, has_mem, &written_all, &escapes);
             let lp = self.lane_pair.as_mut().unwrap();
             for &(w, _) in &escapes {
                 if let Some(&val) = self.vals.get(&w) {
@@ -1444,9 +1970,9 @@ impl<'a> Lower<'a> {
             return Ok(Some(end));
         }
 
-        self.lp_run_batch_half(b, start, end, guard_lo, &written_all, &escapes);
+        self.lp_run_batch_half(b, start, end, guard_lo, has_mem, &written_all, &escapes);
         self.lp_swap_half();
-        self.lp_run_batch_half(b, start, end, guard_hi, &written_all, &escapes);
+        self.lp_run_batch_half(b, start, end, guard_hi, has_mem, &written_all, &escapes);
         self.lp_swap_half();
         Ok(Some(end))
     }
@@ -1513,7 +2039,7 @@ impl<'a> Lower<'a> {
         let host_threads = [num_console_waves * 32, 1, 1];
 
         self.s.threads = Some(host_threads);
-        self.s.lds_dwords = cs.lds_bytes() / 4;
+        self.s.lds_dwords = (cs.lds_bytes() / 4).max(super::super::sr_fullres::min_lds_dwords());
         self.s.wave_size = Some(32);
         self.s.flags |= flags::WAVE_OPS;
         self.console_lanes = true;

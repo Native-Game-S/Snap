@@ -3757,7 +3757,7 @@ namespace GTA6Launcher {
             return Path.Combine(checkpointDir, "ttpf_" + SafeKey(normRel) + ".done");
         }
 
-        // Exact O(1) 56-byte structural check matching the cooked TTPF header layout.
+        // Exact O(1) 56-byte structural check matching tools/rpf9_cooker/src/cook_ttpf.rs::is_valid_cooked_ttpf_header.
         // Never reads full payloads, never hashes big archives, and never compares cooked size against source size.
         internal static bool IsValidCookedTtpfFile(string path, out string reason) {
             reason = null;
@@ -3974,6 +3974,31 @@ namespace GTA6Launcher {
             string emb0Sha,
             string emb1Sha)
         {
+            return ComputeStepTokenStatic(
+                step, inputsHash, wave, rpf9CookerSha, binkCookerSha, shaderCompilerSha, dxilSha,
+                peRelinkerSha, d3d12CoreSha, manifestSha, cpuSig, adapterId, driverHex,
+                cookedShadersSha, emb0Sha, emb1Sha, "");
+        }
+
+        internal static string ComputeStepTokenStatic(
+            int step,
+            string inputsHash,
+            int wave,
+            string rpf9CookerSha,
+            string binkCookerSha,
+            string shaderCompilerSha,
+            string dxilSha,
+            string peRelinkerSha,
+            string d3d12CoreSha,
+            string manifestSha,
+            string cpuSig,
+            string adapterId,
+            string driverHex,
+            string cookedShadersSha,
+            string emb0Sha,
+            string emb1Sha,
+            string shaderSrcSig)
+        {
             switch (step) {
                 case 1:
                     return string.Format("v3:s1:{0}", inputsHash);
@@ -3986,7 +4011,11 @@ namespace GTA6Launcher {
                 case 5:
                     return string.Format("v3:s5:{0}:{1}:scan-dir", inputsHash, binkCookerSha);
                 case 6:
-                    // Step 6: shader_compiler + rpf9_cooker cook-shaders (G6PR shaders.rpf + R2-03 SGD2 im + Sh#1/Sh#2)
+                    // Step 6: shader_compiler + optional clean-room shader_src_compiler + rpf9_cooker cook-shaders
+                    if (!string.IsNullOrEmpty(shaderSrcSig)) {
+                        return string.Format("v3:s6:{0}:w{1}:{2}:{3}:{4}:{5}:src:{6}",
+                            inputsHash, wave, shaderCompilerSha, dxilSha, rpf9CookerSha, manifestSha, shaderSrcSig);
+                    }
                     return string.Format("v3:s6:{0}:w{1}:{2}:{3}:{4}:{5}",
                         inputsHash, wave, shaderCompilerSha, dxilSha, rpf9CookerSha, manifestSha);
                 case 7:
@@ -4012,6 +4041,18 @@ namespace GTA6Launcher {
             "6A9055E4B104C1720DE24E192C03DDDF80C8C432D2A1FDC5984235AD88C38EB1";
         internal const string AgilityOnlyRebuildRpf9CookerSha256 =
             "2C706E56C9FD18844CB109DEFB47C84897714A7F9A05C164113BFD93EF3E5522";
+        // 0.0.19 rpf9_cooker.exe only adds PC Settings UI RBF0 prefab cooking on data.rpf (4 tiny UI
+        // files, ~1.3s in-place via EnsurePcUiPrefabsCooked during Step 7) while keeping every other
+        // RPF9, TTPF, G6RG, and G6PR shaders.rpf byte-identical to 0.0.18-0.0.18d.
+        internal const string Legacy0018Rpf9CookerSha256 =
+            "0B561B8EA13528C9A1AD51BA18D044BFD07328C7626A4CD605493C7E73C986A5";
+        internal const string PcUiPrefabs0019Rpf9CookerSha256 =
+            "CCC3751807A728B0D931DFF6DAC2DC9154F79CD870BA2F4CDAEDF9DED1E3097F";
+        // 0.1.0 rpf9_cooker.exe adds input icons v2 (independent LALT/RALT keycaps on data.rpf, ~0.8s
+        // in-place via EnsureInputIconsV2Cooked during Step 7) and --override-pak support on cook-shaders
+        // while keeping every Step 2/3/4 RPF9, TTPF, and G6RG output byte-identical to 0.0.18-0.0.19.
+        internal const string InputIconsV2010Rpf9CookerSha256 =
+            "B51DA99BCB63CB41BB226A503B975A9A3A486550026BF63B595398F5B505790C";
 
         // Previous bink_cooker.exe (0.0.1-0.0.5) produced compatible PC H.264 MP4 + index.bin outputs;
         // 0.0.6 upgrades only the encoder backend (cross-vendor native D3D12 Video Encoder + Agility SDK
@@ -4022,17 +4063,54 @@ namespace GTA6Launcher {
             "17036D24F5657C5AB70A807AF68181E6BC853572F6DE968F95CA99A85C49AD84";
         internal const string D3d12HwRebuildBinkCookerSha256 =
             "60E9A89F940538C609773F7D4876E15939C2FAB0B00587CA0E53273FB044A1B4";
+        internal const string Rebuild0019BinkCookerSha256 =
+            "C00098857CCCE2B53E6C132B92681FFC8CA2A0B632D736CA0C9849B88AF93385";
+        internal const string Rebuild010BinkCookerSha256 =
+            "9C2601EE7629B2EBA5C23D197283D85741DA61B814E9201FAF90D63517B4AAE3";
 
         internal static string CanonicalizeToolShaForTokenStatic(string toolName, string actualSha) {
-            if (string.Equals(toolName, "rpf9_cooker.exe", StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(actualSha, AgilityOnlyRebuildRpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
-                return LegacyByteIdenticalRpf9CookerSha256;
+            if (string.Equals(toolName, "rpf9_cooker.exe", StringComparison.OrdinalIgnoreCase)) {
+                if (string.Equals(actualSha, AgilityOnlyRebuildRpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
+                    return LegacyByteIdenticalRpf9CookerSha256;
+                }
+                if (string.Equals(actualSha, PcUiPrefabs0019Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(actualSha, InputIconsV2010Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
+                    return Legacy0018Rpf9CookerSha256;
+                }
             }
             if (string.Equals(toolName, "bink_cooker.exe", StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(actualSha, D3d12HwRebuildBinkCookerSha256, StringComparison.OrdinalIgnoreCase)) {
+                (string.Equals(actualSha, D3d12HwRebuildBinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(actualSha, Rebuild0019BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(actualSha, Rebuild010BinkCookerSha256, StringComparison.OrdinalIgnoreCase))) {
                 return LegacyByteIdenticalBinkCookerSha256;
             }
             return actualSha ?? "";
+        }
+
+        private string GetShaderSrcOverrideSig() {
+            if (string.IsNullOrEmpty(_toolsDir)) return "";
+            string srcCompiler = Path.Combine(_toolsDir, "shader_src_compiler.exe");
+            string dxcDll = Path.Combine(_toolsDir, "dxcompiler.dll");
+            string srcDir = Path.Combine(_toolsDir, "shaders_src");
+            string manifest = Path.Combine(srcDir, "manifest.toml");
+            if (!File.Exists(srcCompiler) || !File.Exists(dxcDll) || !File.Exists(manifest)) {
+                return "";
+            }
+            var sb = new StringBuilder();
+            sb.Append(GetToolSha256("shader_src_compiler.exe")).Append('|');
+            sb.Append(GetToolSha256("dxcompiler.dll")).Append('|');
+            string[] files = Directory.GetFiles(srcDir, "*", SearchOption.AllDirectories);
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < files.Length; i++) {
+                string rel = files[i].Substring(srcDir.Length).TrimStart('\\', '/').Replace('\\', '/');
+                sb.Append(rel).Append('=').Append(GetCachedFileSha256(files[i], 0)).Append(';');
+            }
+            using (var sha = SHA256.Create()) {
+                byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
+                var hex = new StringBuilder(16);
+                for (int i = 0; i < 8; i++) hex.Append(h[i].ToString("X2", CultureInfo.InvariantCulture));
+                return hex.ToString();
+            }
         }
 
         private string GetStepToken(int step) {
@@ -4055,7 +4133,8 @@ namespace GTA6Launcher {
                 drv,
                 step == 8 ? GetCookedShadersRpfHash() : "",
                 (step == 7 || step == 8) ? GetEmbShaderHash(0) : "",
-                (step == 7 || step == 8) ? GetEmbShaderHash(1) : "");
+                (step == 7 || step == 8) ? GetEmbShaderHash(1) : "",
+                step == 6 ? GetShaderSrcOverrideSig() : "");
         }
 
         private bool CheckStepOutputsExist(int step) {
@@ -5957,6 +6036,19 @@ namespace GTA6Launcher {
                 Quote(origShadersRpf), Quote(exePath), wave, Quote(dxilDll), threads, Quote(failReport), Quote(outPak));
         }
 
+        internal static string BuildStep6ShaderSrcCompilerArgs(
+            string manifestToml,
+            string oraclePak,
+            int wave,
+            string dxcDir,
+            string cacheDir,
+            string outSrcPak)
+        {
+            return string.Format(CultureInfo.InvariantCulture,
+                "--manifest {0} --oracle-pak {1} --wave {2} --dxc-dir {3} --cache-dir {4} --out-pak {5}",
+                Quote(manifestToml), Quote(oraclePak), wave, Quote(dxcDir), Quote(cacheDir), Quote(outSrcPak));
+        }
+
         internal static string BuildStep6CookShadersArgs(
             string exePath,
             string origShadersRpf,
@@ -5966,9 +6058,28 @@ namespace GTA6Launcher {
             string outSh0,
             string outSh1)
         {
-            return string.Format(CultureInfo.InvariantCulture,
-                "--exe {0} cook-shaders --orig-shaders-rpf {1} --dxil-pak {2} --manifest {3} --out-rpf {4} --out-sh0 {5} --out-sh1 {6}",
-                Quote(exePath), Quote(origShadersRpf), Quote(dxilPak), Quote(manifestGz), Quote(outRpf), Quote(outSh0), Quote(outSh1));
+            return BuildStep6CookShadersArgs(exePath, origShadersRpf, dxilPak, null, manifestGz, outRpf, outSh0, outSh1);
+        }
+
+        internal static string BuildStep6CookShadersArgs(
+            string exePath,
+            string origShadersRpf,
+            string dxilPak,
+            string overridePak,
+            string manifestGz,
+            string outRpf,
+            string outSh0,
+            string outSh1)
+        {
+            string baseArgs = string.Format(CultureInfo.InvariantCulture,
+                "--exe {0} cook-shaders --orig-shaders-rpf {1} --dxil-pak {2}",
+                Quote(exePath), Quote(origShadersRpf), Quote(dxilPak));
+            if (!string.IsNullOrEmpty(overridePak)) {
+                baseArgs += " --override-pak " + Quote(overridePak);
+            }
+            return baseArgs + string.Format(CultureInfo.InvariantCulture,
+                " --manifest {0} --out-rpf {1} --out-sh0 {2} --out-sh1 {3}",
+                Quote(manifestGz), Quote(outRpf), Quote(outSh0), Quote(outSh1));
         }
 
         internal static string BuildStep6VerifyShadersArgs(string exePath, string cookedRpf) {
@@ -6032,8 +6143,22 @@ namespace GTA6Launcher {
             if (File.Exists(tmpSh0)) File.Delete(tmpSh0);
             if (File.Exists(tmpSh1)) File.Delete(tmpSh1);
 
+            string srcCompilerPath = Path.Combine(_toolsDir, "shader_src_compiler.exe");
+            string dxcDllPath = Path.Combine(_toolsDir, "dxcompiler.dll");
+            string srcManifestPath = Path.Combine(_toolsDir, "shaders_src", "manifest.toml");
+            string tmpSrcPak = null;
+            if (File.Exists(srcCompilerPath) && File.Exists(dxcDllPath) && File.Exists(srcManifestPath)) {
+                tmpSrcPak = Path.Combine(toolsTmp, string.Format("shaders.w{0}.src.pak.pc_tmp", wave));
+                if (File.Exists(tmpSrcPak)) File.Delete(tmpSrcPak);
+                string srcCacheDir = Path.Combine(toolsTmp, string.Format("shader_src_cache_w{0}", wave));
+                Directory.CreateDirectory(srcCacheDir);
+                SetProgress(6, string.Format("编译源码化 HLSL 着色器（Wave{0}）", wave), lastTotal, lastTotal, 0.80);
+                string srcArgs = BuildStep6ShaderSrcCompilerArgs(srcManifestPath, tmpPak, wave, _toolsDir, srcCacheDir, tmpSrcPak);
+                RunTool(6, "shader_src_compiler", "shader_src_compiler.exe", srcArgs, null);
+            }
+
             SetProgress(6, "烘焙 G6PR shaders.rpf 与内嵌 Sh#1/Sh#2", lastTotal, lastTotal, 0.82);
-            string cookArgs = BuildStep6CookShadersArgs(exePath, origShadersRpf, tmpPak, manGz, tmpShadersRpf, tmpSh0, tmpSh1);
+            string cookArgs = BuildStep6CookShadersArgs(exePath, origShadersRpf, tmpPak, tmpSrcPak, manGz, tmpShadersRpf, tmpSh0, tmpSh1);
             RunTool(6, "rpf9_cooker:cook-shaders", "rpf9_cooker.exe", cookArgs, null);
 
             SetProgress(6, "校验已烘焙 G6PR shaders.rpf", lastTotal, lastTotal, 0.94);
@@ -6049,6 +6174,7 @@ namespace GTA6Launcher {
                     RunTool(6, "rpf9_cooker:verify-shaders", "rpf9_cooker.exe", verifyArgs, null);
                 });
             try { if (File.Exists(tmpPak)) File.Delete(tmpPak); } catch { }
+            try { if (!string.IsNullOrEmpty(tmpSrcPak) && File.Exists(tmpSrcPak)) File.Delete(tmpSrcPak); } catch { }
 
             lock (_tokenLock) { _fileHashCache.Clear(); }
             SetProgress(6, string.Format("着色器编译与 G6PR 烘焙（Wave{0}）", wave), lastTotal, lastTotal, 1.0);
@@ -6079,10 +6205,108 @@ namespace GTA6Launcher {
             if (File.Exists(dstExe)) File.Delete(dstExe);
             File.Move(tmpExe, dstExe);
             SyncRuntimeDllsToOutputAssets();
+            EnsurePcUiPrefabsCooked(exePath);
+            EnsureInputIconsV2Cooked(exePath);
             SetProgress(7, "配置显卡驱动参数", 1, 2, 0.5);
 
             ApplyNvidiaDrsIfNeeded();
             SetProgress(7, "生成 PC 原生执行文件与驱动配置", 2, 2, 1.0);
+        }
+
+        private int RunToolReturnCode(string toolPath, string arguments) {
+            var psi = CreateToolStartInfoStatic(toolPath, arguments, _rootDir, _assetsDir, _buildDir, null);
+            using (var p = Process.Start(psi)) {
+                if (p == null) return -1;
+                string stderr = null;
+                var errThread = new Thread(delegate() {
+                    try { stderr = p.StandardError.ReadToEnd(); } catch { }
+                });
+                errThread.IsBackground = true;
+                errThread.Start();
+                try { p.StandardOutput.ReadToEnd(); } catch { }
+                errThread.Join();
+                p.WaitForExit();
+                return p.ExitCode;
+            }
+        }
+
+        private void EnsurePcUiPrefabsCooked(string exePath) {
+            string dataRpf = Path.Combine(_assetsDir, "data.rpf");
+            if (!File.Exists(dataRpf)) return;
+            string cookerPath = Path.Combine(_toolsDir, "rpf9_cooker.exe");
+            if (!File.Exists(cookerPath)) return;
+            string verifyArgs = string.Format(CultureInfo.InvariantCulture,
+                "--exe {0} verify-pc-ui-prefabs {1}", Quote(exePath), Quote(dataRpf));
+            if (RunToolReturnCode(cookerPath, verifyArgs) == 0) {
+                AppendLog("[PC_UI_PREFABS] assets\\data.rpf 已包含 PC 原生设置页布局模板，跳过秒级增量烘焙");
+                return;
+            }
+            AppendLog("[PC_UI_PREFABS] 检测到旧版 assets\\data.rpf，正在秒级原位烘焙 PC 设置页 RBF0 布局模板（~1.3s，不重跑大文件）...");
+            string tmpRpf = dataRpf + ".pc_ui_tmp";
+            if (File.Exists(tmpRpf)) File.Delete(tmpRpf);
+            string cookArgs = string.Format(CultureInfo.InvariantCulture,
+                "--exe {0} cook-pc-ui-prefabs {1} {2} --level 3",
+                Quote(exePath), Quote(dataRpf), Quote(tmpRpf));
+            RunTool(7, "rpf9_cooker:cook-pc-ui-prefabs", "rpf9_cooker.exe", cookArgs, null);
+            string verifyTmpArgs = string.Format(CultureInfo.InvariantCulture,
+                "--exe {0} verify-pc-ui-prefabs {1}", Quote(exePath), Quote(tmpRpf));
+            RunTool(7, "rpf9_cooker:verify-pc-ui-prefabs", "rpf9_cooker.exe", verifyTmpArgs, null);
+            if (File.Exists(dataRpf)) File.Delete(dataRpf);
+            File.Move(tmpRpf, dataRpf);
+            string sigArgs = string.Format(CultureInfo.InvariantCulture,
+                "--exe {0} build-signature-manifest {1} {2}",
+                Quote(exePath), Quote(_assetsDir), Quote(Path.Combine(_assetsDir, "pc_rpf9_signatures.tsv")));
+            RunTool(7, "build-signature-manifest:pc-ui-prefabs", "rpf9_cooker.exe", sigArgs, null);
+            AppendLog("[PC_UI_PREFABS] assets\\data.rpf 与 pc_rpf9_signatures.tsv 秒级增量更新完成");
+        }
+
+        internal static bool EnsureInputIconsV2CookedStatic(
+            string exePath,
+            string dataRpf,
+            string assetsDir,
+            Func<string, int> runVerifyReturnCode,
+            Action<string, string> runToolChecked,
+            Action<string> logFn)
+        {
+            if (string.IsNullOrEmpty(dataRpf) || !File.Exists(dataRpf)) return false;
+            string verifyArgs = string.Format(CultureInfo.InvariantCulture,
+                "--exe {0} verify-input-icons {1}", Quote(exePath), Quote(dataRpf));
+            if (runVerifyReturnCode(verifyArgs) == 0) {
+                if (logFn != null) logFn("[INPUT_ICONS_V2] assets\\data.rpf 已包含键帽图标 v2（含独立 LALT/RALT），跳过秒级增量烘焙");
+                return false;
+            }
+            if (logFn != null) logFn("[INPUT_ICONS_V2] 检测到旧版 assets\\data.rpf（v1 键帽），正在秒级原位升级键帽图标 v2（~0.8s，不重跑 250 GB 大文件）...");
+            string tmpRpf = dataRpf + ".input_icons_v2_tmp";
+            if (File.Exists(tmpRpf)) File.Delete(tmpRpf);
+            string cookArgs = string.Format(CultureInfo.InvariantCulture,
+                "--exe {0} cook-input-icons {1} {2} --level 3",
+                Quote(exePath), Quote(dataRpf), Quote(tmpRpf));
+            runToolChecked("rpf9_cooker:cook-input-icons", cookArgs);
+            string verifyTmpArgs = string.Format(CultureInfo.InvariantCulture,
+                "--exe {0} verify-input-icons {1}", Quote(exePath), Quote(tmpRpf));
+            runToolChecked("rpf9_cooker:verify-input-icons", verifyTmpArgs);
+            if (File.Exists(dataRpf)) File.Delete(dataRpf);
+            File.Move(tmpRpf, dataRpf);
+            string sigArgs = string.Format(CultureInfo.InvariantCulture,
+                "--exe {0} build-signature-manifest {1} {2}",
+                Quote(exePath), Quote(assetsDir), Quote(Path.Combine(assetsDir, "pc_rpf9_signatures.tsv")));
+            runToolChecked("build-signature-manifest:input-icons-v2", sigArgs);
+            if (logFn != null) logFn("[INPUT_ICONS_V2] assets\\data.rpf 与 pc_rpf9_signatures.tsv 键帽图标 v2 秒级增量更新完成");
+            return true;
+        }
+
+        private void EnsureInputIconsV2Cooked(string exePath) {
+            string dataRpf = Path.Combine(_assetsDir, "data.rpf");
+            if (!File.Exists(dataRpf)) return;
+            string cookerPath = Path.Combine(_toolsDir, "rpf9_cooker.exe");
+            if (!File.Exists(cookerPath)) return;
+            EnsureInputIconsV2CookedStatic(
+                exePath,
+                dataRpf,
+                _assetsDir,
+                delegate(string verifyArgs) { return RunToolReturnCode(cookerPath, verifyArgs); },
+                delegate(string label, string toolArgs) { RunTool(7, label, "rpf9_cooker.exe", toolArgs, null); },
+                AppendLog);
         }
 
         private void ApplyNvidiaDrsIfNeeded() {
@@ -6557,7 +6781,7 @@ namespace GTA6Launcher {
                     string s = Path.Combine(_buildDir, fn);
                     if (File.Exists(s)) File.Copy(s, Path.Combine(logOut, fn), true);
                 }
-                foreach (string pat in new[] { "crash-*.dmp", "blackbox_*.txt", "env_snapshot*.txt", "auto_lowfps_*.txt" }) {
+                foreach (string pat in new[] { "crash-*.dmp", "blackbox_*.txt", "env_snapshot*.txt" }) {
                     foreach (string f in Directory.GetFiles(_buildDir, pat, SearchOption.TopDirectoryOnly)) {
                         var fi = new FileInfo(f);
                         if (fi.LastWriteTimeUtc >= launchUtc) {
@@ -6581,8 +6805,17 @@ namespace GTA6Launcher {
             AppendLog(string.Format("=== 游戏已退出，退出码={0} ({1}) | CPU版本={2} | 本次崩溃转储={3} ===",
                 hexCode, exitCode, GetCpuProfile(), newDumps));
             if (exitCode != 0) {
-                ShowError(string.Format("游戏异常退出（退出码 {0}）。请先不要重启，直接点击“导出日志”并将生成的压缩包发回排查。", hexCode));
+                ShowError(FormatGameExitErrorStatic(exitCode));
             }
+        }
+
+        internal static string FormatGameExitErrorStatic(int exitCode) {
+            uint ucode = unchecked((uint)exitCode);
+            string hexCode = string.Format("0x{0:X8}", ucode);
+            if (ucode == 0xDEAD0001u) {
+                return "游戏因系统可用内存或虚拟内存（页面文件）持续严重不足触发安全保护退出（退出码 0xDEAD0001）。\n\n建议排查：\n1. 关闭浏览器、录像软件等高内存后台程序后重试；\n2. 打开 Windows「系统属性 → 高级 → 性能设置 → 高级 → 虚拟内存」，勾选“自动管理所有驱动器的分页文件大小”（或将页面文件设为 ≥ 24 GB），并确保系统盘留足剩余空间；\n3. 若仍复现，请点击“导出日志”并将生成的压缩包发回排查。";
+            }
+            return string.Format("游戏异常退出（退出码 {0}）。请先不要重启，直接点击“导出日志”并将生成的压缩包发回排查。", hexCode);
         }
 
         private static void DetectDesktopSize(out int width, out int height) {

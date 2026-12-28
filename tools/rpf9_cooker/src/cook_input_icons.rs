@@ -958,6 +958,20 @@ fn append_classes_to_doabc(tag_body: &[u8], new_classes: &[(&str, String)]) -> R
         .find(|(_, arr)| arr.as_slice() == [ns_xbsx_pkg])
         .map(|(i, _)| i as u32)
         .context("ABC missing nsset [platform_xbsx.input_icons]")?;
+    let existing_ns_pc_pkg = nss
+        .iter()
+        .enumerate()
+        .find(|&(_, &(k, s))| {
+            k == 0x16 && strs.get(s as usize).is_some_and(|v| v == "pc.input_icons")
+        })
+        .map(|(i, _)| i as u32);
+    let existing_nsset_pc = existing_ns_pc_pkg.and_then(|ns_idx| {
+        nssets
+            .iter()
+            .enumerate()
+            .find(|(_, arr)| arr.as_slice() == [ns_idx])
+            .map(|(i, _)| i as u32)
+    });
 
     // 6. MethodInfo table
     let n_meth = read_u30(abc, &mut pos)?;
@@ -1101,9 +1115,16 @@ fn append_classes_to_doabc(tag_body: &[u8], new_classes: &[(&str, String)]) -> R
         idx
     };
 
-    let str_pc_pkg = push_str("pc.input_icons");
-    let ns_pc_pkg = push_ns(0x16, str_pc_pkg);
-    let nsset_pc = push_nsset1(ns_pc_pkg);
+    let (ns_pc_pkg, nsset_pc) = match (existing_ns_pc_pkg, existing_nsset_pc) {
+        (Some(ns), Some(nsset)) => (ns, nsset),
+        (Some(ns), None) => (ns, push_nsset1(ns)),
+        (None, _) => {
+            let str_pc_pkg = push_str("pc.input_icons");
+            let ns = push_ns(0x16, str_pc_pkg);
+            let nsset = push_nsset1(ns);
+            (ns, nsset)
+        }
+    };
 
     let mut add_meth: Vec<u8> = Vec::new();
     let mut add_inst: Vec<u8> = Vec::new();
@@ -1269,7 +1290,8 @@ fn append_classes_to_doabc(tag_body: &[u8], new_classes: &[(&str, String)]) -> R
 // =============================================================================
 
 /// Fast check: returns `true` iff `buf` is an uncompressed Scaleform `GFX*` `input_icons.gfx`
-/// movie containing `platform_xbsx.input_icons.Main_Button_` (and not yet cooked with `pc.input_icons.`).
+/// movie containing `platform_xbsx.input_icons.Main_Button_` and missing the latest PC icon catalog
+/// (either raw Xbox uncooked OR v1-cooked missing distinct `Key_LAlt` / `Key_RAlt` sprites).
 pub fn is_uncooked_input_icons_gfx(buf: &[u8]) -> bool {
     if buf.len() < 64 || (&buf[0..3] != b"GFX" && &buf[0..3] != b"FWS") {
         return false;
@@ -1280,10 +1302,13 @@ pub fn is_uncooked_input_icons_gfx(buf: &[u8]) -> bool {
     if !has_xbox {
         return false;
     }
-    let already_pc = buf
-        .windows(b"pc.input_icons.Mouse_LMB".len())
-        .any(|w| w == b"pc.input_icons.Mouse_LMB");
-    !already_pc
+    let has_v2_pc = buf
+        .windows(b"pc.input_icons.Key_LAlt".len())
+        .any(|w| w == b"pc.input_icons.Key_LAlt")
+        && buf
+            .windows(b"pc.input_icons.Key_RAlt".len())
+            .any(|w| w == b"pc.input_icons.Key_RAlt");
+    !has_v2_pc
 }
 
 fn write_swf_tag(out: &mut Vec<u8>, tag_code: u16, body: &[u8]) {
@@ -1317,9 +1342,11 @@ fn append_symbol_table(orig_body: &[u8], extra: &[(u16, String)]) -> Result<Vec<
     Ok(out)
 }
 
-/// Cooks `input_icons.gfx` in memory: appends all 100 original PC keycap & mouse sprites
-/// (`pc.input_icons.<Sym>` + `platform_xbsx.input_icons.Main_Button_<100..199>`) while keeping
-/// every original Xbox `Main_Button_4..59` sprite & AS3 class completely intact.
+/// Cooks `input_icons.gfx` in memory: appends all original PC keycap & mouse sprites
+/// (`pc.input_icons.<Sym>` + `platform_xbsx.input_icons.Main_Button_<100..200>`) while keeping
+/// every original Xbox `Main_Button_4..59` sprite & AS3 class completely intact. Also supports
+/// idempotent v1 -> v2 upgrades on already-cooked `input_icons.gfx` (updating `Main_Button_169`
+/// to `"LALT"` and appending `Key_LAlt` + `Key_RAlt` / `Main_Button_200`).
 pub fn cook_input_icons_gfx_bytes(src: &[u8]) -> Result<Vec<u8>> {
     if src.len() < 24 || (&src[0..3] != b"GFX" && &src[0..3] != b"FWS") {
         bail!("not a Scaleform GFX/SWF buffer");
@@ -1334,6 +1361,7 @@ pub fn cook_input_icons_gfx_bytes(src: &[u8]) -> Result<Vec<u8>> {
     let mut pos = tag_start;
     let mut orig_tags: Vec<(u16, &[u8])> = Vec::with_capacity(200);
     let mut max_cid: u16 = 0;
+    let mut existing_symcls = std::collections::HashMap::<String, u16>::new();
     while pos + 2 <= src.len() {
         let tc = u16::from_le_bytes(src[pos..pos + 2].try_into()?);
         pos += 2;
@@ -1355,6 +1383,24 @@ pub fn cook_input_icons_gfx_bytes(src: &[u8]) -> Result<Vec<u8>> {
             let cid = u16::from_le_bytes(body[0..2].try_into()?);
             max_cid = max_cid.max(cid);
         }
+        if tag == 76 && body.len() >= 2 {
+            let cnt = u16::from_le_bytes(body[0..2].try_into()?) as usize;
+            let mut p = 2usize;
+            for _ in 0..cnt {
+                if p + 2 > body.len() {
+                    break;
+                }
+                let cid = u16::from_le_bytes(body[p..p + 2].try_into()?);
+                p += 2;
+                let Some(rel_z) = body[p..].iter().position(|&b| b == 0) else {
+                    break;
+                };
+                if let Ok(name) = std::str::from_utf8(&body[p..p + rel_z]) {
+                    existing_symcls.insert(name.to_string(), cid);
+                }
+                p += rel_z + 1;
+            }
+        }
         orig_tags.push((tag, body));
         if tag == 0 {
             break;
@@ -1362,49 +1408,94 @@ pub fn cook_input_icons_gfx_bytes(src: &[u8]) -> Result<Vec<u8>> {
     }
 
     let mut next_cid = max_cid.checked_add(1).context("CharacterID overflow")?;
-    let mut new_def_tags: Vec<(u16, Vec<u8>)> = Vec::with_capacity(320);
+    let mut new_shape_tags: Vec<(u16, Vec<u8>)> = Vec::with_capacity(160);
+    let mut new_sprite_tags: Vec<(u16, Vec<u8>)> = Vec::with_capacity(220);
     let mut new_exports: Vec<(u16, String)> = Vec::with_capacity(PC_ICON_CATALOG.len() * 2);
     let mut new_abc_classes: Vec<(&'static str, String)> =
         Vec::with_capacity(PC_ICON_CATALOG.len() * 2);
+    let mut replace_sprite_shapes = std::collections::HashMap::<u16, Vec<u16>>::new();
 
-    let bases = emit_shared_bases(&mut next_cid, &mut new_def_tags);
+    let bases = emit_shared_bases(&mut next_cid, &mut new_shape_tags);
 
     for spec in PC_ICON_CATALOG {
-        let shape_cids = emit_icon_shapes(spec, &bases, &mut next_cid, &mut new_def_tags);
-
-        // Unique DefineSprite #1: `pc.input_icons.<Sym>`
-        let cid_pc = next_cid;
-        next_cid = next_cid.checked_add(1).context("CID overflow")?;
-        new_def_tags.push((39, build_define_sprite(cid_pc, &shape_cids)));
-        new_exports.push((cid_pc, format!("pc.input_icons.{}", spec.sym)));
-        new_abc_classes.push(("pc.input_icons", spec.sym.to_string()));
-
-        // Unique DefineSprite #2: `platform_xbsx.input_icons.Main_Button_<id>` (animated hold-ring compat!)
-        let cid_mb = next_cid;
-        next_cid = next_cid.checked_add(1).context("CID overflow")?;
-        new_def_tags.push((39, build_define_sprite(cid_mb, &shape_cids)));
+        let pc_full = format!("pc.input_icons.{}", spec.sym);
         let mb_cls = format!("Main_Button_{}", spec.id);
-        new_exports.push((cid_mb, format!("platform_xbsx.input_icons.{mb_cls}")));
-        new_abc_classes.push(("platform_xbsx.input_icons", mb_cls));
+        let mb_full = format!("platform_xbsx.input_icons.{mb_cls}");
+        let need_pc = !existing_symcls.contains_key(&pc_full);
+        let need_mb = !existing_symcls.contains_key(&mb_full);
+        let refresh_v1_lalt =
+            spec.id == crate::pc_input_icons_def::PC_ICON_LALT && !need_mb;
+        if !need_pc && !need_mb && !refresh_v1_lalt {
+            continue;
+        }
+        let shape_cids = emit_icon_shapes(spec, &bases, &mut next_cid, &mut new_shape_tags);
+
+        if need_pc {
+            // Unique DefineSprite #1: `pc.input_icons.<Sym>`
+            let cid_pc = next_cid;
+            next_cid = next_cid.checked_add(1).context("CID overflow")?;
+            new_sprite_tags.push((39, build_define_sprite(cid_pc, &shape_cids)));
+            new_exports.push((cid_pc, pc_full));
+            new_abc_classes.push(("pc.input_icons", spec.sym.to_string()));
+        }
+
+        if need_mb {
+            // Unique DefineSprite #2: `platform_xbsx.input_icons.Main_Button_<id>` (animated hold-ring compat!)
+            let cid_mb = next_cid;
+            next_cid = next_cid.checked_add(1).context("CID overflow")?;
+            new_sprite_tags.push((39, build_define_sprite(cid_mb, &shape_cids)));
+            new_exports.push((cid_mb, mb_full));
+            new_abc_classes.push(("platform_xbsx.input_icons", mb_cls));
+        } else if refresh_v1_lalt {
+            if let Some(&old_mb_cid) = existing_symcls.get(&mb_full) {
+                replace_sprite_shapes.insert(old_mb_cid, shape_cids.clone());
+            }
+            if let Some(&old_alt_cid) = existing_symcls.get("pc.input_icons.Key_Alt") {
+                replace_sprite_shapes.insert(old_alt_cid, shape_cids);
+            }
+        }
     }
 
-    // Reassemble SWF: insert new DefineShape3/DefineSprite tags right before ExportAssets (56)
+    // Reassemble SWF: emit new DefineShape3 before any replaced DefineSprite (preserving SWF
+    // forward-only CharacterID definition order), and emit new DefineSprite tags before ExportAssets (56).
     let mut out = Vec::with_capacity(src.len() + 65536);
     out.extend_from_slice(&src[..tag_start]);
 
-    let mut inserted_defs = false;
+    let mut inserted_shapes = false;
+    let mut inserted_sprites = false;
     let mut saw_export = false;
     let mut saw_doabc = false;
     let mut saw_symcls = false;
 
     for (tag, body) in orig_tags {
-        if !inserted_defs && matches!(tag, 56 | 82 | 76 | 1 | 0) {
-            for (nt, nb) in &new_def_tags {
+        if !inserted_shapes
+            && ((tag == 39
+                && body.len() >= 2
+                && replace_sprite_shapes
+                    .contains_key(&u16::from_le_bytes([body[0], body[1]])))
+                || matches!(tag, 56 | 82 | 76 | 1 | 0))
+        {
+            for (nt, nb) in &new_shape_tags {
                 write_swf_tag(&mut out, *nt, nb);
             }
-            inserted_defs = true;
+            inserted_shapes = true;
+        }
+        if !inserted_sprites && matches!(tag, 56 | 82 | 76 | 1 | 0) {
+            for (nt, nb) in &new_sprite_tags {
+                write_swf_tag(&mut out, *nt, nb);
+            }
+            inserted_sprites = true;
         }
         match tag {
+            39 if body.len() >= 2 => {
+                let cid = u16::from_le_bytes([body[0], body[1]]);
+                if let Some(new_shapes) = replace_sprite_shapes.get(&cid) {
+                    let rebuilt = build_define_sprite(cid, new_shapes);
+                    write_swf_tag(&mut out, 39, &rebuilt);
+                } else {
+                    write_swf_tag(&mut out, tag, body);
+                }
+            }
             56 => {
                 let merged = append_symbol_table(body, &new_exports)?;
                 write_swf_tag(&mut out, 56, &merged);
@@ -1566,15 +1657,29 @@ mod tests {
     #[test]
     fn cook_real_extracted_input_icons_gfx_if_present() {
         // Also verify against the real extracted input_icons.gfx when available locally.
-        let Some(p_os) = std::env::var_os("GTA6_TEST_DATA_RPF") else { return; };
-        let p = std::path::Path::new(&p_os);
+        let Ok(env_p) = std::env::var("GTA6_TEST_DATA_RPF") else {
+            return;
+        };
+        let p = std::path::Path::new(&env_p);
         if !p.exists() {
             return;
         }
-        // Quick smoke check of PC_ICON_CATALOG completeness (100 contiguous IDs 100..=199)
-        assert_eq!(PC_ICON_CATALOG.len(), 100);
+        // Quick smoke check of PC_ICON_CATALOG completeness (101 contiguous IDs 100..=200)
+        assert_eq!(PC_ICON_CATALOG.len(), 101);
         for (i, s) in PC_ICON_CATALOG.iter().enumerate() {
             assert_eq!(s.id, 100 + i as u32);
         }
+        assert_eq!(
+            crate::pc_input_icons_def::pc_icon_id_for_key(0xA4),
+            crate::pc_input_icons_def::PC_ICON_LALT
+        );
+        assert_eq!(
+            crate::pc_input_icons_def::pc_icon_id_for_key(0xA5),
+            crate::pc_input_icons_def::PC_ICON_RALT
+        );
+        assert_ne!(
+            crate::pc_input_icons_def::PC_ICON_LALT,
+            crate::pc_input_icons_def::PC_ICON_RALT
+        );
     }
 }

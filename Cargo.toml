@@ -4,6 +4,8 @@ members = [
     "tools/rpf9_cooker",
     "tools/bink_cooker",
     "tools/shader_compiler",
+    "tools/shader_src_compiler",
+    "tools/shader_verify",
     "tools/pe_relinker",
     "tools/gpu_healthcheck",
     "tools/pso_prewarm",
@@ -15,7 +17,6 @@ members = [
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
-license = "GPL-3.0-or-later"
 
 [profile.release]
 opt-level = 3

@@ -45,11 +45,11 @@ pub enum EiFoldRule {
     /// every `AtomicAdd(h, off, delta)` untouched and append
     /// `AtomicUMax(h, off + 16, (old + delta + 3) >> 2)`.
     ProducerModeAAtomicAll { expected_atomics: usize },
-    /// Mode A Atomic filtered by `MAT + mat_off` and constant `off == 0` (`581dab2c` SR Opaque,
-    /// `0d981141` SR Alpha, `1226dd44` SR Water, `mat_off = 128` = `SR_buf_B`, strictly isolating
-    /// `SR_buf_C` at `MAT + 320` and non-folded slots `32/64/96`): keep existing `AtomicAdd`
-    /// untouched and append `AtomicUMax(h, 16, (old + delta + 3) >> 2)`.
-    ProducerModeAAtomicMatOff0 { mat_off: u32 },
+    /// Mode A Atomic filtered by `MAT + mat_off` (`581dab2c` SR Opaque, `0d981141` SR Alpha,
+    /// `1226dd44` SR Water, `mat_off = 128` = `SR_buf_B`, strictly isolating `SR_buf_C` at
+    /// `MAT + 320`): keep all `expected_atomics` `AtomicAdd`s untouched and append
+    /// `AtomicUMax(h, off + 16, (old + delta + 3) >> 2)` after each slot (`0/32/64/96`).
+    ProducerModeAAtomicMatAll { mat_off: u32, expected_atomics: usize },
     /// `361772dc` (`meshlet_tessellation:CS_CalcChunkOffsets_bef0f0d3_Wrapped`):
     /// Console indirect `DispatchMesh` is 1D and ignores `ThreadGroupCountY`/`Z`, so the original
     /// compute shader writes `(groups_x, 0, 0, 0, mask=15)` into the indirect mesh dispatch args
@@ -148,9 +148,10 @@ pub(crate) fn apply_ei_fold(
         EiFoldRule::ProducerModeAAtomicAll { expected_atomics } => {
             rewrite_mode_a_atomic_all(s, expected_atomics * scale)
         }
-        EiFoldRule::ProducerModeAAtomicMatOff0 { mat_off } => {
-            rewrite_mode_a_atomic_mat_off0(s, mat_off, scale)
-        }
+        EiFoldRule::ProducerModeAAtomicMatAll {
+            mat_off,
+            expected_atomics,
+        } => rewrite_mode_a_atomic_mat_all(s, mat_off, expected_atomics * scale),
         EiFoldRule::ProducerMeshTessCalcChunkOffsets => {
             rewrite_mesh_tess_calc_chunk_offsets(s, scale)
         }
@@ -524,13 +525,13 @@ fn rewrite_mode_a_atomic_all(s: &mut Shader, expected_atomics: usize) -> Result<
     Ok(())
 }
 
-/// Mode A Atomic filtered by `MAT + mat_off` and constant `off == 0` (`581dab2c`, `0d981141`,
-/// `1226dd44`): strictly matches ONLY the `SR_buf_B` `off=0` `AtomicAdd`, leaving `SR_buf_C`
-/// (`MAT+0x140`) and non-folded slots (`off=32/64/96`) completely untouched.
-fn rewrite_mode_a_atomic_mat_off0(
+/// Mode A Atomic filtered by `MAT + mat_off` (`581dab2c`, `0d981141`, `1226dd44`): matches all
+/// `expected_atomics` `SR_buf_B` (`MAT+0x80`) `AtomicAdd`s (`off=0/32/64/96`), leaving `SR_buf_C`
+/// (`MAT+0x140`) completely untouched.
+fn rewrite_mode_a_atomic_mat_all(
     s: &mut Shader,
     mat_off: u32,
-    scale: usize,
+    expected_atomics: usize,
 ) -> Result<(), ShaderError> {
     let mut targets: Vec<(usize, usize, u32, V, V, V)> = Vec::new();
     for (blk_idx, blk) in s.m.blocks().iter().enumerate() {
@@ -538,17 +539,16 @@ fn rewrite_mode_a_atomic_mat_off0(
             if let Some((78, args)) = call_dxop_code(&s.m, inst_id)
                 && args.len() == 7
                 && s.m.int_value(args[2]) == Some(0) // atomicOp == Add
-                && s.m.int_value(args[3]) == Some(0) // const byte_off == 0
                 && trace_mat_byte_offset(&s.m, args[1]) == Some(mat_off)
             {
                 targets.push((blk_idx, pos, inst_id, args[1], args[3], args[6]));
             }
         }
     }
-    if targets.len() != scale {
+    if targets.len() != expected_atomics {
         return Err(ShaderError::Unsupported {
             offset: 0,
-            what: "R2-04 SR Generate expected exactly 1 AtomicAdd(MAT+0x80, off=0)",
+            what: "R2-04 SR Generate unexpected AtomicAdd count on SR_buf_B (MAT+0x80)",
         });
     }
     append_atomic_umax_fold(s, targets);

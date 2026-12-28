@@ -99,6 +99,16 @@ pub fn diag_lowframe_enabled() -> bool {
     *EN.get_or_init(|| std::env::var("GTA6_DIAG_LOWFRAME").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Default-OFF per-GFX-PSO GPU timestamp breakdown (`GTA6_PROF_PER_PSO=1`).
+/// When enabled alongside `GTA6_PROFILE=1`, splits graphics timestamp spans whenever
+/// `gfx_prog_hash` changes inside an RT epoch and emits `[3G] Per-GFX-PSO Breakdown`
+/// using `assets/shaders.gfx_names.w{wave}.tsv` (zero overhead when unset).
+#[inline]
+pub fn prof_per_pso_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| std::env::var("GTA6_PROF_PER_PSO").is_ok_and(|v| v.trim() == "1"))
+}
+
 static PREV_MAIN_SYNC_EXIT_QPC: AtomicU64 = AtomicU64::new(0);
 static PREV_MAIN_SYNC_EXIT_CYC: AtomicU64 = AtomicU64::new(0);
 static PREV_RT_EXEC_END_QPC: AtomicU64 = AtomicU64::new(0);
@@ -342,10 +352,20 @@ fn active_building_frame() -> u64 {
     if f > cur { f } else { cur.max(1) }
 }
 
+/// `true` ONLY during a full `GTA6_PROFILE=1` capture window (heavy CPU descriptor/buffer/DXR
+/// profiling). On-demand 3 s `PASS_TOP_CAPTURE` bursts (`F9` / `auto_lowfps`) intentionally do
+/// NOT enable `in_window()` — they use [`pass_ts_active()`] & [`lite_in_window()`] so GPU pass
+/// timestamp bursts stay zero-CPU-overhead.
 #[inline]
 pub fn in_window() -> bool {
-    (full_enabled() && IN_WINDOW.load(Ordering::Relaxed))
-        || ONDEMAND_PASS_ACTIVE.load(Ordering::Relaxed)
+    full_enabled() && IN_WINDOW.load(Ordering::Relaxed)
+}
+
+/// `true` whenever GPU pass timestamps should be emitted on command lists — during either a full
+/// `GTA6_PROFILE=1` window or an on-demand `PASS_TOP_CAPTURE` burst (`F9` / `auto_lowfps`).
+#[inline]
+pub fn pass_ts_active() -> bool {
+    in_window() || ONDEMAND_PASS_ACTIVE.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -2257,7 +2277,7 @@ pub fn pass_ts_before_gfx(
     is_mesh: bool,
 ) {
     let Some(ts) = gpu_ts() else { return };
-    let split_pso = split_gfx_pso_enabled();
+    let split_pso = split_gfx_pso_enabled() || prof_per_pso_enabled();
     let (stage, primary_key) = extract_gfx_primary_key(prog_hash);
     if let Some(ref mut open) = st.open {
         if let PassPayload::GfxPass {
@@ -5853,6 +5873,95 @@ pub fn finalize_and_write_report(reason: &str) {
             }
         }
 
+        if prof_per_pso_enabled() {
+            let gfx_total_ms = (gfx_sum_ns / (1e6 * gf)).max(1e-6);
+            // Aggregate per (prog_hash, bucket) and overall per prog_hash
+            let mut by_pso: FxHashMap<u64, (f64, u64, u64, String)> = FxHashMap::default();
+            let mut by_bucket: FxHashMap<&'static str, FxHashMap<u64, (f64, u64, u64)>> =
+                FxHashMap::default();
+            for (gk, &(ns, draws, mesh_d)) in &tot.gfx_rows {
+                let h = u64::from_le_bytes(gk.primary_key[0..8].try_into().unwrap_or([0; 8]));
+                let gname = crate::shaders::lookup_gfx_name(h);
+                let grp = classify_gfx_group(gk, gname);
+                let bucket: &'static str = if grp.contains("GBuffer") || gk.rtv_cnt >= 5 {
+                    "GBuffer 6RTV"
+                } else if grp.contains("Deferred Lighting") {
+                    "Deferred Lighting"
+                } else if grp.contains("CascadeShadows") {
+                    "CascadeShadows"
+                } else if grp.contains("DepthPrepass") {
+                    "DepthPrepass"
+                } else if gk.rtv_cnt == 1 && gk.has_dsv {
+                    "Forward 1RTV+DSV"
+                } else {
+                    "Other GFX"
+                };
+                let e = by_pso.entry(h).or_insert_with(|| (0.0, 0, 0, grp.clone()));
+                e.0 += ns;
+                e.1 += draws;
+                e.2 += mesh_d;
+                let be = by_bucket.entry(bucket).or_default().entry(h).or_insert((0.0, 0, 0));
+                be.0 += ns;
+                be.1 += draws;
+                be.2 += mesh_d;
+            }
+            let mut pso_sorted: Vec<_> = by_pso.into_iter().collect();
+            pso_sorted.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+            let _ = writeln!(
+                out,
+                "\n  [3G] Per-GFX-PSO Breakdown (GTA6_PROF_PER_PSO=1, unique_psos={}, gfx_sum={gfx_total_ms:.3} ms/f, dropped_slots={}):",
+                pso_sorted.len(),
+                tot.dropped_slots
+            );
+            let _ = writeln!(
+                out,
+                "    Top-60 GFX PSOs Overall:"
+            );
+            for (idx, (h, (ns, draws, mesh_d, grp))) in pso_sorted.iter().take(60).enumerate() {
+                let ms = ns / (1e6 * gf);
+                let df = *draws as f64 / gf;
+                let mf = *mesh_d as f64 / gf;
+                let pname = crate::shaders::lookup_gfx_name(*h).unwrap_or("<unnamed_gfx_pso>");
+                let _ = writeln!(
+                    out,
+                    "    #{:2} {ms:8.3} ms/f ({:5.2}% frame, {:5.2}% gfx, d={df:6.1}/f m={mf:6.1}/f) {h:016x} [{grp}] {pname}",
+                    idx + 1,
+                    100.0 * ms / ms_per_frame.max(1e-6),
+                    100.0 * ms / gfx_total_ms,
+                );
+            }
+            for bucket in [
+                "GBuffer 6RTV",
+                "Deferred Lighting",
+                "CascadeShadows",
+                "DepthPrepass",
+                "Forward 1RTV+DSV",
+                "Other GFX",
+            ] {
+                let Some(bmap) = by_bucket.get(bucket) else { continue };
+                let mut rows: Vec<_> = bmap.iter().collect();
+                rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+                let bsum_ms: f64 = rows.iter().map(|(_, v)| v.0).sum::<f64>() / (1e6 * gf);
+                let _ = writeln!(
+                    out,
+                    "\n    [3F.{bucket}] Top-20 GFX PSOs (bucket_sum={bsum_ms:.3} ms/f, unique={}):",
+                    rows.len()
+                );
+                for (idx, &(&h, &(ns, draws, mesh_d))) in rows.iter().take(20).enumerate() {
+                    let ms = ns / (1e6 * gf);
+                    let df = draws as f64 / gf;
+                    let mf = mesh_d as f64 / gf;
+                    let pname = crate::shaders::lookup_gfx_name(h).unwrap_or("<unnamed_gfx_pso>");
+                    let _ = writeln!(
+                        out,
+                        "      #{:2} {ms:8.3} ms/f ({:5.2}% bucket, d={df:6.1}/f m={mf:6.1}/f) {h:016x} {pname}",
+                        idx + 1,
+                        100.0 * ms / bsum_ms.max(1e-6),
+                    );
+                }
+            }
+        }
+
         // [3E] Per-Call-Site RTAS Build / Update / Copy Census (`二.4.b`)
         let mut site_list: Vec<_> = tot.rtas_sites.iter().collect();
         site_list.sort_by(|a, b| b.1.items.cmp(&a.1.items).then_with(|| b.1.gpu_ns.total_cmp(&a.1.gpu_ns)));
@@ -6953,5 +7062,31 @@ pub fn finalize_and_write_report(reason: &str) {
             fps,
             xbox_loaded.len()
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ondemand_pass_burst_activates_pass_ts_without_enabling_cpu_in_window() {
+        let prev_in = IN_WINDOW.swap(false, Ordering::AcqRel);
+        let prev_od = ONDEMAND_PASS_ACTIVE.swap(false, Ordering::AcqRel);
+        assert!(!in_window());
+        assert!(!pass_ts_active());
+
+        // Arming an on-demand 3s PASS_TOP_CAPTURE burst (F9 / auto_lowfps) MUST activate
+        // `pass_ts_active()` and `lite_in_window()` while keeping heavy CPU `in_window()` false!
+        ONDEMAND_PASS_ACTIVE.store(true, Ordering::Release);
+        assert!(
+            !in_window(),
+            "ONDEMAND_PASS_ACTIVE must NOT enable full CPU profiler in_window()"
+        );
+        assert!(pass_ts_active());
+        assert!(lite_in_window());
+
+        ONDEMAND_PASS_ACTIVE.store(prev_od, Ordering::Release);
+        IN_WINDOW.store(prev_in, Ordering::Release);
     }
 }
