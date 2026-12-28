@@ -2546,6 +2546,74 @@ namespace GTA6Launcher
             }
         }
 
+        private static bool HasCjk(string text) {
+            foreach (char c in text ?? "") {
+                if ((c >= 0x3000 && c <= 0x9FFF) || (c >= 0xFF00 && c <= 0xFFEF)) return true;
+            }
+            return false;
+        }
+
+        // The guide's real file name and the button that switches back to Chinese are the only Chinese texts allowed in English mode.
+        private static string FirstCjkUiLine(string allText) {
+            foreach (string line in (allText ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)) {
+                if (line == "中文") continue;
+                if (HasCjk(line.Replace("使用教程.txt", ""))) return line;
+            }
+            return null;
+        }
+
+        private static string PlaceholderSignature(string text) {
+            var found = new List<string>();
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, "\\{[0-9][^}]*\\}")) {
+                found.Add(m.Value);
+            }
+            found.Sort(StringComparer.Ordinal);
+            return string.Join("|", found.ToArray());
+        }
+
+        private static void TestLocalization(string workDir) {
+            Console.WriteLine("=== [LOCALIZATION] English table integrity, language resolution & preference ===");
+            string badEntry = null;
+            foreach (KeyValuePair<string, string> kv in Loc.English) {
+                if (string.IsNullOrEmpty(kv.Value) || HasCjk(kv.Value.Replace("使用教程.txt", ""))
+                    || PlaceholderSignature(kv.Key) != PlaceholderSignature(kv.Value)) {
+                    badEntry = kv.Key;
+                    break;
+                }
+            }
+            Assert(badEntry == null, "loc_entries_translated_with_matching_placeholders", badEntry);
+
+            var zhCn = new CultureInfo("zh-CN");
+            var itIt = new CultureInfo("it-IT");
+            Assert(Loc.Resolve("", zhCn) == LauncherLanguage.Chinese && Loc.Resolve("", itIt) == LauncherLanguage.English
+                && Loc.Resolve("zh", itIt) == LauncherLanguage.Chinese && Loc.Resolve("en", zhCn) == LauncherLanguage.English
+                && Loc.Resolve("xx", itIt) == LauncherLanguage.English,
+                "loc_resolve_explicit_choice_then_windows_language");
+
+            var pEn = new LauncherForm.LauncherPrefsData { Language = "en" };
+            Assert(LauncherForm.ParseLauncherPrefsStatic(LauncherForm.FormatLauncherPrefsStatic(pEn)).Language == "en"
+                && LauncherForm.ParseLauncherPrefsStatic("language=xx\n").Language == ""
+                && !LauncherForm.FormatLauncherPrefsStatic(new LauncherForm.LauncherPrefsData()).Contains("language="),
+                "loc_pref_roundtrip_and_unset_not_written");
+
+            string root = Path.Combine(workDir, "loc_root");
+            string la = Path.Combine(workDir, "loc_localappdata");
+            Directory.CreateDirectory(root);
+            Directory.CreateDirectory(Path.Combine(la, "doomsday"));
+            File.WriteAllText(Path.Combine(la, "doomsday", "launcher_prefs.txt"), "language=en\n", new UTF8Encoding(false));
+            bool userLevel = LauncherForm.ReadLanguagePrefStatic(root, la) == "en";
+            File.WriteAllText(Path.Combine(root, "launcher_prefs.txt"), "language=zh\n", new UTF8Encoding(false));
+            Assert(userLevel && LauncherForm.ReadLanguagePrefStatic(root, la) == "zh", "loc_pref_file_precedence");
+
+            try {
+                Loc.Current = LauncherLanguage.English;
+                Assert(Loc.T("开始转译") == "Start conversion" && Loc.T("no entry") == "no entry", "loc_lookup_and_fallback");
+                Assert(Loc.FeatureList("DXR 1.1 光线追踪、AVX2") == "DXR 1.1 ray tracing, AVX2", "loc_feature_list");
+            } finally {
+                Loc.Current = LauncherLanguage.Chinese;
+            }
+        }
+
         private static void TestDirectionHUiAndAnimations(string workDir) {
             Console.WriteLine("=== [DIRECTION H UI] WPF Single-EXE Layout, Controls, States, Branding & Animation Pause ===");
 
@@ -2559,6 +2627,9 @@ namespace GTA6Launcher
             // 2. Live WPF LauncherForm offscreen verification on an STA thread with isolated GTA6_TEST_LOCALAPPDATA
             string isoLocalApp = Path.Combine(workDir, "ui_h_localappdata");
             Directory.CreateDirectory(isoLocalApp);
+            // The assertions below check the Chinese texts, whatever the Windows language is.
+            Directory.CreateDirectory(Path.Combine(isoLocalApp, "doomsday"));
+            File.WriteAllText(Path.Combine(isoLocalApp, "doomsday", "launcher_prefs.txt"), "language=zh\n", new UTF8Encoding(false));
             string prevLocalApp = Environment.GetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA");
             Exception staErr = null;
 
@@ -2658,6 +2729,29 @@ namespace GTA6Launcher
                         Assert(!form.IsAmbientAnimationRunning && form.IsGameRunningState, "ui_h_storyboard_pauses_on_game_run");
                         form.SetGameRunningState(false);
                         Assert(form.IsAmbientAnimationRunning && !form.IsGameRunningState, "ui_h_storyboard_resumes_on_game_exit");
+
+                        // Language switch rebuilds the UI in place and keeps user settings
+                        form.InjectDemoUiStateForVerification("ready");
+                        string srcBefore = form.SourcePathText;
+                        Assert(form.LanguageButtonText == "English", "ui_lang_button_offers_english");
+                        form.SwitchLanguage(LauncherLanguage.English);
+                        Assert(form.LanguageButtonText == "中文" && form.PlayButtonText.Contains("Play")
+                            && form.Title.StartsWith("doomsday — Installer & Launcher (", StringComparison.Ordinal),
+                            "ui_lang_switches_to_english", form.Title);
+                        Assert(form.SourcePathText == srcBefore && form.GetDisplayModeStateForTest() == "2048x1152"
+                            && form.IsCustomResInputVisible && Math.Abs(form.MouseSensValue - 0.18) < 1e-6
+                            && form.MouseInvertYValue && !form.AutoUpdateValue && form.IsAmbientAnimationRunning,
+                            "ui_lang_switch_keeps_settings_and_animation");
+                        Assert(File.ReadAllText(savedPrefs, Encoding.UTF8).Contains("language=en"), "ui_lang_choice_persisted");
+                        foreach (string mode in new[] { "converting", "complete", "config", "log", "alert", "ready" }) {
+                            form.InjectDemoUiStateForVerification(mode);
+                            string cjkLine = FirstCjkUiLine(form.CollectAllUiVisibleTextForAudit());
+                            Assert(cjkLine == null, "ui_lang_english_no_chinese_left_" + mode, cjkLine);
+                        }
+                        form.SwitchLanguage(LauncherLanguage.Chinese);
+                        form.InjectDemoUiStateForVerification("ready");
+                        Assert(form.LanguageButtonText == "English" && form.ConvertButtonText == "开始转译",
+                            "ui_lang_switches_back_to_chinese");
                     } finally {
                         form.Close();
                     }
@@ -2694,6 +2788,7 @@ namespace GTA6Launcher
             TestKbmPrefsAndRamStatus();
             TestDisplayModeAndUnifiedPrefs();
             TestAutoUpdateCoreAndSecurity(workDir);
+            TestLocalization(workDir);
             TestDirectionHUiAndAnimations(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
