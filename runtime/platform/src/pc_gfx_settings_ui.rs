@@ -19,6 +19,8 @@
 //! - Strictly avoids `「`, `」` (missing in SC font) and raw `<`/`>` (parsed as HTML tags).
 
 use parking_lot::Mutex;
+use crate::ui_lang::tr;
+use crate::trf;
 use std::collections::HashMap;
 use std::ffi::{CString, c_char};
 use std::sync::OnceLock;
@@ -840,10 +842,10 @@ pub enum ApplyClass {
 impl ApplyClass {
     pub fn badge(self) -> &'static str {
         match self {
-            Self::Immediate => "即时生效",
-            Self::FrameReset => "帧边界重建",
-            Self::Restart => "需重启游戏",
-            Self::ReadOnly => "只读/安全锁定",
+            Self::Immediate => tr("即时生效", "Immediately"),
+            Self::FrameReset => tr("帧边界重建", "Rebuilt at the next frame"),
+            Self::Restart => tr("需重启游戏", "Restart required"),
+            Self::ReadOnly => tr("只读/安全锁定", "Read-only/Locked"),
         }
     }
 }
@@ -1084,106 +1086,106 @@ impl GfxField {
 
     pub fn zh_name(self) -> &'static str {
         match self {
-            Self::SubpageDisplay => "显示设置",
-            Self::SubpageGraphics => "画质设置",
-            Self::OutputMonitor => "输出显示器",
-            Self::WindowMode => "显示模式",
-            Self::Resolution => "分辨率",
-            Self::RefreshRate => "刷新率",
-            Self::FpsCap => "帧率上限",
-            Self::Vsync => "垂直同步",
-            Self::HdrStatus => "HDR 输出",
-            Self::OsdEnabled => "性能监视器 (OSD)",
-            Self::OsdMode => "监视器视图",
-            Self::QuickPreset => "画质预设",
-            Self::UpscaleMode => "超分辨率",
-            Self::UpscaleQuality => "超分质量",
-            Self::RenderScalePct => "渲染比例 (%)",
-            Self::FsrSharpnessPct => "FSR 锐化 (%)",
-            Self::FrameGenMode => "帧生成",
-            Self::TaaQuality => "抗锯齿质量",
-            Self::SharpenEnabled => "画面锐化",
-            Self::TaaSharpenIntensity => "TAA 锐化强度",
-            Self::GlobalIllumination => "全局光照",
-            Self::AmbientLighting => "环境光照",
-            Self::LightingQuality => "光照质量",
-            Self::TimecycleQuality => "天气与时间光照",
-            Self::CsmQuality => "太阳阴影",
-            Self::LocShadQuality => "局部阴影",
-            Self::SoftShad => "柔和阴影",
-            Self::SsShadQuality => "屏幕空间接触阴影",
-            Self::WorldHeightShadQuality => "远景高度图阴影",
-            Self::GrassShad => "草地阴影",
-            Self::AlphaShadQuality => "半透明阴影",
-            Self::AlphaTintedShad => "半透明着色阴影",
-            Self::PtfxShad => "粒子阴影",
-            Self::RtDynShad => "光追动态阴影",
-            Self::RtDirShad => "光追太阳阴影",
-            Self::RtLocShad => "光追局部阴影",
-            Self::BvhQuality => "光追几何细节",
-            Self::ReflectionQuality => "反射质量",
-            Self::MirrorQuality => "镜面反射",
-            Self::WaterLighting => "水面质量",
-            Self::WaterReflResX => "水面反射水平分辨率",
-            Self::WaterReflResY => "水面反射垂直分辨率",
-            Self::WaterSimQuality => "水面物理模拟",
-            Self::WaterWaveSimLocked => "水面波浪模拟",
-            Self::WaterTessellation => "水面网格细分",
-            Self::VolLighting => "体积雾与云",
-            Self::VolRaymarch => "体积雾步进精度",
-            Self::VolUnclamped => "体积雾无上限分辨率",
-            Self::ParticleQuality => "粒子效果",
-            Self::ParticleLighting => "粒子光照",
-            Self::TexStreamingQuality => "纹理质量",
-            Self::AnisotropicFiltering => "各向异性过滤",
-            Self::PedPropMaxTex => "行人配件贴图",
-            Self::VehicleMaxTex => "载具贴图",
-            Self::VehicleHdCount => "高清载具上限",
-            Self::WeaponMaxTex => "武器贴图",
-            Self::ManualMipBias => "Mipmap 偏移",
-            Self::TexLodScaleGlobal => "全局贴图距离 (%)",
-            Self::LodScale => "世界几何细节 (%)",
-            Self::VehicleLodBias => "载具细节偏移 (%)",
-            Self::Tessellation => "曲面细分",
-            Self::TerrainQuality => "地形网格",
-            Self::DeepsurfaceQuality => "地表位移细节",
-            Self::TreeQuality => "树木与植被",
-            Self::TreeTessellation => "树木曲面细分",
-            Self::ImposterQuality => "远景树木代理",
-            Self::AlphaTransmission => "植被透射质量",
-            Self::DecorResShift => "场景装饰分辨率",
-            Self::DecalQuality => "贴花质量",
-            Self::DamageModels => "损伤与破坏模型",
-            Self::HairQuality => "毛发质量",
-            Self::HairGpuMemBudget => "毛发显存预算",
-            Self::HairSimQuality => "毛发物理模拟",
-            Self::FurDisplayQuality => "皮毛显示质量",
-            Self::SssQuality => "次表面散射",
-            Self::DofQuality => "景深效果",
-            Self::MotionBlur => "动态模糊",
-            Self::MotionBlurScale => "动态模糊强度 (%)",
-            Self::MotionBlurLimit => "动态模糊采样上限",
-            Self::LensFlaresDivExp => "镜头光晕分辨率",
-            Self::ShowAdvancedGfxToggle => "高级画质微调",
-            Self::ShowExpertTexToggle => "高级贴图流送微调",
-            Self::ExpMatHigh => "高优先级材质倍率",
-            Self::ExpMatMed => "中优先级材质倍率",
-            Self::ExpMatLow => "低优先级材质倍率",
-            Self::ExpBuildings => "建筑贴图倍率",
-            Self::ExpObjects => "物件贴图倍率",
-            Self::ExpHd => "高清模型贴图倍率",
-            Self::ExpOrphanHd => "独立高清贴图倍率",
-            Self::ExpLod => "常规 LOD 贴图倍率",
-            Self::ExpSlod1 => "远景 SLOD1 倍率",
-            Self::ExpSlod2 => "远景 SLOD2 倍率",
-            Self::ExpSlod3 => "远景 SLOD3 倍率",
-            Self::ExpSlod4 => "远景 SLOD4 倍率",
-            Self::ExpSmallCull => "小物体剔除阈值",
-            Self::ExpMaxUpgrades => "每帧最大升阶数",
-            Self::ActionApply => "应用并保存",
-            Self::ActionResetPage => "恢复默认设置",
-            Self::ActionConfirmDisplay => "保留当前显示设置",
-            Self::ActionRevertDisplay => "还原之前显示设置",
+            Self::SubpageDisplay => tr("显示设置", "Display Settings"),
+            Self::SubpageGraphics => tr("画质设置", "Graphics Settings"),
+            Self::OutputMonitor => tr("输出显示器", "Monitor"),
+            Self::WindowMode => tr("显示模式", "Display Mode"),
+            Self::Resolution => tr("分辨率", "Resolution"),
+            Self::RefreshRate => tr("刷新率", "Refresh Rate"),
+            Self::FpsCap => tr("帧率上限", "Frame Rate Limit"),
+            Self::Vsync => tr("垂直同步", "VSync"),
+            Self::HdrStatus => tr("HDR 输出", "HDR Output"),
+            Self::OsdEnabled => tr("性能监视器 (OSD)", "Performance Overlay (OSD)"),
+            Self::OsdMode => tr("监视器视图", "Overlay View"),
+            Self::QuickPreset => tr("画质预设", "Graphics Preset"),
+            Self::UpscaleMode => tr("超分辨率", "Upscaling"),
+            Self::UpscaleQuality => tr("超分质量", "Upscaling Quality"),
+            Self::RenderScalePct => tr("渲染比例 (%)", "Render Scale (%)"),
+            Self::FsrSharpnessPct => tr("FSR 锐化 (%)", "FSR Sharpening (%)"),
+            Self::FrameGenMode => tr("帧生成", "Frame Generation"),
+            Self::TaaQuality => tr("抗锯齿质量", "Anti-Aliasing Quality"),
+            Self::SharpenEnabled => tr("画面锐化", "Image Sharpening"),
+            Self::TaaSharpenIntensity => tr("TAA 锐化强度", "TAA Sharpening Strength"),
+            Self::GlobalIllumination => tr("全局光照", "Global Illumination"),
+            Self::AmbientLighting => tr("环境光照", "Ambient Lighting"),
+            Self::LightingQuality => tr("光照质量", "Lighting Quality"),
+            Self::TimecycleQuality => tr("天气与时间光照", "Weather and Time Lighting"),
+            Self::CsmQuality => tr("太阳阴影", "Sun Shadows"),
+            Self::LocShadQuality => tr("局部阴影", "Local Shadows"),
+            Self::SoftShad => tr("柔和阴影", "Soft Shadows"),
+            Self::SsShadQuality => tr("屏幕空间接触阴影", "Screen-Space Contact Shadows"),
+            Self::WorldHeightShadQuality => tr("远景高度图阴影", "Distant Terrain Shadows"),
+            Self::GrassShad => tr("草地阴影", "Grass Shadows"),
+            Self::AlphaShadQuality => tr("半透明阴影", "Transparent Shadows"),
+            Self::AlphaTintedShad => tr("半透明着色阴影", "Tinted Transparent Shadows"),
+            Self::PtfxShad => tr("粒子阴影", "Particle Shadows"),
+            Self::RtDynShad => tr("光追动态阴影", "Ray-Traced Dynamic Shadows"),
+            Self::RtDirShad => tr("光追太阳阴影", "Ray-Traced Sun Shadows"),
+            Self::RtLocShad => tr("光追局部阴影", "Ray-Traced Local Shadows"),
+            Self::BvhQuality => tr("光追几何细节", "Ray Tracing Geometry Detail"),
+            Self::ReflectionQuality => tr("反射质量", "Reflection Quality"),
+            Self::MirrorQuality => tr("镜面反射", "Mirror Reflections"),
+            Self::WaterLighting => tr("水面质量", "Water Quality"),
+            Self::WaterReflResX => tr("水面反射水平分辨率", "Water Reflection Width"),
+            Self::WaterReflResY => tr("水面反射垂直分辨率", "Water Reflection Height"),
+            Self::WaterSimQuality => tr("水面物理模拟", "Water Physics Simulation"),
+            Self::WaterWaveSimLocked => tr("水面波浪模拟", "Water Wave Simulation"),
+            Self::WaterTessellation => tr("水面网格细分", "Water Mesh Tessellation"),
+            Self::VolLighting => tr("体积雾与云", "Volumetric Fog and Clouds"),
+            Self::VolRaymarch => tr("体积雾步进精度", "Volumetric Fog Precision"),
+            Self::VolUnclamped => tr("体积雾无上限分辨率", "Uncapped Volumetric Resolution"),
+            Self::ParticleQuality => tr("粒子效果", "Particle Effects"),
+            Self::ParticleLighting => tr("粒子光照", "Particle Lighting"),
+            Self::TexStreamingQuality => tr("纹理质量", "Texture Quality"),
+            Self::AnisotropicFiltering => tr("各向异性过滤", "Anisotropic Filtering"),
+            Self::PedPropMaxTex => tr("行人配件贴图", "Pedestrian Accessory Textures"),
+            Self::VehicleMaxTex => tr("载具贴图", "Vehicle Textures"),
+            Self::VehicleHdCount => tr("高清载具上限", "HD Vehicle Limit"),
+            Self::WeaponMaxTex => tr("武器贴图", "Weapon Textures"),
+            Self::ManualMipBias => tr("Mipmap 偏移", "Mipmap Bias"),
+            Self::TexLodScaleGlobal => tr("全局贴图距离 (%)", "Global Texture Distance (%)"),
+            Self::LodScale => tr("世界几何细节 (%)", "World Geometry Detail (%)"),
+            Self::VehicleLodBias => tr("载具细节偏移 (%)", "Vehicle Detail Bias (%)"),
+            Self::Tessellation => tr("曲面细分", "Tessellation"),
+            Self::TerrainQuality => tr("地形网格", "Terrain Mesh"),
+            Self::DeepsurfaceQuality => tr("地表位移细节", "Ground Displacement Detail"),
+            Self::TreeQuality => tr("树木与植被", "Trees and Vegetation"),
+            Self::TreeTessellation => tr("树木曲面细分", "Tree Tessellation"),
+            Self::ImposterQuality => tr("远景树木代理", "Distant Tree Impostors"),
+            Self::AlphaTransmission => tr("植被透射质量", "Vegetation Translucency"),
+            Self::DecorResShift => tr("场景装饰分辨率", "Scene Decoration Resolution"),
+            Self::DecalQuality => tr("贴花质量", "Decal Quality"),
+            Self::DamageModels => tr("损伤与破坏模型", "Damage and Destruction Models"),
+            Self::HairQuality => tr("毛发质量", "Hair Quality"),
+            Self::HairGpuMemBudget => tr("毛发显存预算", "Hair VRAM Budget"),
+            Self::HairSimQuality => tr("毛发物理模拟", "Hair Physics"),
+            Self::FurDisplayQuality => tr("皮毛显示质量", "Fur Quality"),
+            Self::SssQuality => tr("次表面散射", "Subsurface Scattering"),
+            Self::DofQuality => tr("景深效果", "Depth of Field"),
+            Self::MotionBlur => tr("动态模糊", "Motion Blur"),
+            Self::MotionBlurScale => tr("动态模糊强度 (%)", "Motion Blur Strength (%)"),
+            Self::MotionBlurLimit => tr("动态模糊采样上限", "Motion Blur Sample Limit"),
+            Self::LensFlaresDivExp => tr("镜头光晕分辨率", "Lens Flare Resolution"),
+            Self::ShowAdvancedGfxToggle => tr("高级画质微调", "Advanced Graphics Options"),
+            Self::ShowExpertTexToggle => tr("高级贴图流送微调", "Advanced Texture Streaming"),
+            Self::ExpMatHigh => tr("高优先级材质倍率", "High-Priority Material Scale"),
+            Self::ExpMatMed => tr("中优先级材质倍率", "Medium-Priority Material Scale"),
+            Self::ExpMatLow => tr("低优先级材质倍率", "Low-Priority Material Scale"),
+            Self::ExpBuildings => tr("建筑贴图倍率", "Building Texture Scale"),
+            Self::ExpObjects => tr("物件贴图倍率", "Object Texture Scale"),
+            Self::ExpHd => tr("高清模型贴图倍率", "HD Model Texture Scale"),
+            Self::ExpOrphanHd => tr("独立高清贴图倍率", "Standalone HD Texture Scale"),
+            Self::ExpLod => tr("常规 LOD 贴图倍率", "Standard LOD Texture Scale"),
+            Self::ExpSlod1 => tr("远景 SLOD1 倍率", "Distant SLOD1 Scale"),
+            Self::ExpSlod2 => tr("远景 SLOD2 倍率", "Distant SLOD2 Scale"),
+            Self::ExpSlod3 => tr("远景 SLOD3 倍率", "Distant SLOD3 Scale"),
+            Self::ExpSlod4 => tr("远景 SLOD4 倍率", "Distant SLOD4 Scale"),
+            Self::ExpSmallCull => tr("小物体剔除阈值", "Small Object Culling Threshold"),
+            Self::ExpMaxUpgrades => tr("每帧最大升阶数", "Max Upgrades per Frame"),
+            Self::ActionApply => tr("应用并保存", "Apply and Save"),
+            Self::ActionResetPage => tr("恢复默认设置", "Restore Defaults"),
+            Self::ActionConfirmDisplay => tr("保留当前显示设置", "Keep Current Display Settings"),
+            Self::ActionRevertDisplay => tr("还原之前显示设置", "Revert Display Settings"),
         }
     }
 
@@ -1235,106 +1237,106 @@ impl GfxField {
 
     pub fn zh_summary(self) -> &'static str {
         match self {
-            Self::SubpageDisplay => "配置输出显示器、窗口模式、分辨率、帧率上限、垂直同步、性能监视器 (OSD) 及原版亮度/安全区校准。",
-            Self::SubpageGraphics => "逐项独立微调超分辨率与全部 66 项已核实活跃画质项，并可按需展开尾部 14 项专家贴图流送微调；默认与 Series X 原厂画质 1:1 等价。",
-            Self::OutputMonitor => "选择游戏窗口所在的物理显示器（来自 Windows/DXGI 真实枚举）。切换后将触发 15 秒自动回退保护。",
-            Self::WindowMode => "在无边框全屏（推荐，支持低延迟 Flip-Model）与可拖动窗口化之间切换。切换后将触发 15 秒自动回退保护。",
-            Self::Resolution => "调整游戏主输出分辨率。无边框全屏下自动铺满屏幕，窗口化下同步缩放窗口大小，切换后 15 秒未确认自动恢复。",
-            Self::RefreshRate => "当前 Windows 桌面刷新率（只读）。PC 版无边框/窗口模式下自动同步桌面刷新率，开启垂直同步时按此频率对齐。",
-            Self::FpsCap => "使用原生高分辨率 WaitableTimer 精确限制帧率上限，可降低满载功耗或稳定帧时间。",
-            Self::Vsync => "控制垂直同步间隔：关闭（允许撕裂以获得最低延迟）、开启（对齐刷新率）或半速刷新（1/2 刷新率）。",
-            Self::HdrStatus => "当前 PC 交换链为纯 SDR (RGBA8_UNORM)，尚未启用 10-bit/FP16 HDR 输出，因此诚实保持只读禁用。",
-            Self::OsdEnabled => "开启或关闭右上角原生 D3D12 性能监视器，与键盘 F10 快捷键实时双向同步；默认关闭且零性能开销。",
-            Self::OsdMode => "切换性能监视器视图：精简模式仅显示 FPS、帧时间与 1% low；详细模式额外显示 GPU/VRAM/CPU 与当前超分及分辨率信息。",
-            Self::QuickPreset => "一键填充下方全部独立画质项的快捷入口；修改任意单项后将自动切回“自定义”。极高*档位仅在明确验证安全的范围内提升，绝不启用不安全档位。",
-            Self::UpscaleMode => "选择原生时间抗锯齿 (TAA2) 或官方 PC 版 AMD FidelityFX FSR 超分辨率（按当前显卡自动识别启用 FSR 4 或 FSR 3.1）；缺少官方 DLL 时诚实回退原生 TAA2。",
-            Self::UpscaleQuality => "选择常用超分渲染比例档位（100% 原生抗锯齿 / 75% 超高质量 / 67% 质量 / 59% 平衡 / 50% 性能），或拖动下方滑块自定义。",
-            Self::RenderScalePct => "精确调整内部 3D 渲染分辨率比例（50% 至 100%）。UI 始终以原生高清画布合成不被模糊；首版禁用超过 100% 的超采样。",
-            Self::FsrSharpnessPct => "调整 AMD FSR 内置 RCAS 锐化强度（0% 关闭至 100% 最强），仅在超分辨率方式设为 AMD FSR 时生效。",
-            Self::FrameGenMode => "使用官方 PC 版 AMD FidelityFX 显式帧生成（按当前显卡自动识别启用 FSR 4 机器学习帧生成或 FSR 3 帧生成，零代理交换链，默认关闭）。插帧仅提升显示流畅度，绝不计入原生帧率统计；开启后性能监视器将同时显示原生帧率与显示帧率。镜头切换与暂停菜单期间自动重置，绝不输出伪造重复帧。",
-            Self::TaaQuality => "调整原生 TAA 抗锯齿采样质量。为保护时间全局光照与反射稳定性，最低限定为标准 (1)，禁止完全关闭。",
-            Self::SharpenEnabled => "开关原生 TAA 后期锐化通道（CSettings +0x5b0）。关闭时下方 TAA 锐化强度滑块将置灰。",
-            Self::TaaSharpenIntensity => "调整原生 TAA 后期锐化强度（CSettings +0x2c8，默认 1.00，最高 4.00）。",
-            Self::GlobalIllumination => "调整光线追踪全局光照与反射 (RTGI/SR) 质量（0 低 / 1 中[默认] / 2 高 / 3 极高：全分辨率 RT 反射）。切换至或退出极高 (3) 需重启游戏生效，1440p 约额外占用 420 MB 显存。",
-            Self::AmbientLighting => "调整环境光照与间接环境遮蔽质量，降低档位可释放部分 GPU 像素开销。",
-            Self::LightingQuality => "调整场景主光源与局部光照计算质量，低档在复杂城市场景可显著节省 GPU 耗时。",
-            Self::TimecycleQuality => "调整天气系统与昼夜时间周期光照采样精度。",
-            Self::CsmQuality => "调整太阳级联阴影贴图 (CSM) 分辨率（0:1536 / 1:1280 省电 / 2:2048 默认 / 3:4096 锐利）。",
-            Self::LocShadQuality => "调整路灯、车灯等局部光源的阴影贴图质量与显存池开销（调低可显著减少显存占用）。",
-            Self::SoftShad => "调整阴影边缘柔化滤波抽头数（低档更快，高/极高档阴影边缘更平滑）。",
-            Self::SsShadQuality => "调整屏幕空间接触阴影精度（0% 关闭至 100% 最高），增强细小物件与地面的贴合感。",
-            Self::WorldHeightShadQuality => "调整大范围远景地形高度图阴影精度（0% 关闭至 100% 最高）。",
-            Self::GrassShad => "控制草地与低矮植被是否接收及投射阴影。",
-            Self::AlphaShadQuality => "控制树叶、栅栏等半透明贴图投射阴影的采样质量。",
-            Self::AlphaTintedShad => "开启后允许彩色半透明材质（如彩绘玻璃）投射带色彩倾向的阴影。",
-            Self::PtfxShad => "开启后允许烟雾、尘土等粒子特效参与阴影接收与投射。",
-            Self::RtDynShad => "控制动态移动物体是否加入光追阴影加速结构。",
-            Self::RtDirShad => "启用 RAGE 原生光线追踪太阳方向光阴影（含接触硬化与时序降噪，中/高档显著提升阴影锐度，但增加光追开销）。",
-            Self::RtLocShad => "启用 RAGE 原生光线追踪局部光源阴影（大幅提升室内与夜间多光源阴影精度，会增加 RTAS 与光追耗时）。",
-            Self::BvhQuality => "控制光线追踪 BVH 加速结构池大小与几何细节（低档可节省约 150 MB 显存并降低 RTAS 构建耗时；需重启生效）。",
-            Self::ReflectionQuality => "调整水面、车身与玻璃的光线追踪反射采样质量与距离。",
-            Self::MirrorQuality => "调整室内镜子与高光反射面的分辨率与更新精度（调低可节省约 150-240 MB 显存）。",
-            Self::WaterLighting => "调整海洋与水体表面光照、散射与焦散计算质量。",
-            Self::WaterReflResX => "独立调整水体平面反射贴图的水平像素宽度（128 至 2048）。",
-            Self::WaterReflResY => "独立调整水体平面反射贴图的垂直像素高度（64 至 1024）。",
-            Self::WaterSimQuality => "调整水体交互波纹与流体模拟更新质量。",
-            Self::WaterWaveSimLocked => "实测降档至 1 会在进入 3D 时稳定触发引擎空指针崩溃，已由 PC 安全门禁永久锁定为 Series X 原厂高档 (2)。",
-            Self::WaterTessellation => "调整海面网格细分密度（标准 512 / 中 768 / 高 1024 网格）。",
-            Self::VolLighting => "调整体积雾、云层与丁达尔光束的光照散射质量。",
-            Self::VolRaymarch => "调整体积雾光线步进采样密度（调低可减少约 120-250 MB 显存与像素着色耗时）。",
-            Self::VolUnclamped => "解除体积雾内部步进分辨率限制，提升高分辨率下的体积光锐度，但会增加显存与 GPU 负载。",
-            Self::ParticleQuality => "调整爆炸、火花、水花与烟雾等粒子特效的分辨率与发射密度。",
-            Self::ParticleLighting => "调整粒子特效接收环境光与局部光源照亮的精度。",
-            Self::TexStreamingQuality => "调整贴图流送清晰度预算（提高增强材质锐度，调低有助于 8-12 GB 显卡减少显存占用）。",
-            Self::AnisotropicFiltering => "PC 原生各向异性过滤（直接重建原生 D3D12 采样器，绝不影响点采样与阴影 PCF；推荐 16x 显著提升斜角路面清晰度）。",
-            Self::PedPropMaxTex => "设置行人配饰贴图最高分辨率档位（启动期池配置，需重启生效）。",
-            Self::VehicleMaxTex => "设置载具车身与内饰贴图最高分辨率档位（启动期池配置，需重启生效）。",
-            Self::VehicleHdCount => "设置附近同时保持高清贴图流送的载具数量上限（0 至 10，需重启生效）。",
-            Self::WeaponMaxTex => "设置武器模型贴图最高分辨率档位（启动期池配置，需重启生效）。",
-            Self::ManualMipBias => "手动调整全局采样器 Mipmap 偏移（负值更锐利但可能增加闪烁，正值更柔和；0.00 为原厂默认）。",
-            Self::TexLodScaleGlobal => "全局缩放贴图流送距离倍率（10% 至 100%，降低可减少远景高清贴图压力）。",
-            Self::LodScale => "调整世界建筑、道路与物件的几何细节切换距离（50% 至 100%）。",
-            Self::VehicleLodBias => "调整远景载具几何细节切换偏移（值越大越早切换至简化模型，可节省网格着色开销）。",
-            Self::Tessellation => "调整通用几何曲面细分质量。",
-            Self::TerrainQuality => "调整地面与海滩地形网格细分及高度图细节（调低可减少约 100-200 MB 显存）。",
-            Self::DeepsurfaceQuality => "调整泥地、沙地等深层可变形地表的位移细节。",
-            Self::TreeQuality => "调整树木枝干与树冠的几何细节与切换距离。",
-            Self::TreeTessellation => "开启或关闭近景树木树干的曲面细分细节。",
-            Self::ImposterQuality => "调整远景树木代理广告牌的贴图与切换质量（调低可节省约 175-350 MB 显存）。",
-            Self::AlphaTransmission => "调整树叶与半透明植被的透光散射质量，丛林场景降档可提升帧率。",
-            Self::DecorResShift => "对草丛、碎石等装饰物缓冲执行降分辨率偏移（0 全分辨率，数值越大分辨率越低）。",
-            Self::DecalQuality => "调整弹孔、轮胎印与墙面涂鸦等贴花显示距离与数量。",
-            Self::DamageModels => "开关载具碰撞形变与场景破坏模型（关闭可节省可观的 Mesh Shader 几何开销）。",
-            Self::HairQuality => "调整角色发丝着色与渲染细节档位。",
-            Self::HairGpuMemBudget => "调整发丝渲染专用显存预算（45 / 64 / 90 / 128 MB）。",
-            Self::HairSimQuality => "调整实时发丝物理模拟的人数与精度上限。",
-            Self::FurDisplayQuality => "调整动物与服装皮毛渲染细节档位。",
-            Self::SssQuality => "调整角色皮肤次表面散射 (SSS) 光照质量。",
-            Self::DofQuality => "PC 原生景深控制（直接写入 DoFManager，可完全关闭过场与瞄准景深模糊）。",
-            Self::MotionBlur => "开关全局镜头与物体动态模糊。",
-            Self::MotionBlurScale => "调整动态模糊拖影强度（0% 至 400%）。",
-            Self::MotionBlurLimit => "调整动态模糊最大采样步数上限（8 至 32）。",
-            Self::LensFlaresDivExp => "调整太阳与车灯镜头光晕缓冲的降采样指数（0 为全分辨率，2 为 1/4 默认）。",
-            Self::ShowAdvancedGfxToggle => "展开或收起全部 45 项引擎底层画质微调（含光追细项、水面反射分辨率、地形细分、毛发预算等）；收起时不重置已修改的草稿值。",
-            Self::ShowExpertTexToggle => "展开或收起 14 项专家级分类贴图流送倍率微调；收起时不重置已修改的草稿值。",
-            Self::ExpMatHigh => "专家微调：高优先级材质贴图流送距离倍率（默认 1.00）。",
-            Self::ExpMatMed => "专家微调：中优先级材质贴图流送距离倍率（默认 1.00）。",
-            Self::ExpMatLow => "专家微调：低优先级材质贴图流送距离倍率（默认 1.00）。",
-            Self::ExpBuildings => "专家微调：建筑群贴图流送距离倍率（默认 1.00）。",
-            Self::ExpObjects => "专家微调：场景物件贴图流送距离倍率（默认 1.00）。",
-            Self::ExpHd => "专家微调：近景高清资产贴图流送倍率（默认 1.00）。",
-            Self::ExpOrphanHd => "专家微调：独立高清资产贴图流送倍率（默认 1.00）。",
-            Self::ExpLod => "专家微调：常规 LOD 模型贴图流送倍率（默认 1.00）。",
-            Self::ExpSlod1 => "专家微调：中远景 SLOD1 贴图流送倍率（默认 1.00）。",
-            Self::ExpSlod2 => "专家微调：远景 SLOD2 贴图流送倍率（默认 1.00）。",
-            Self::ExpSlod3 => "专家微调：超远景 SLOD3 贴图流送倍率（默认 1.00）。",
-            Self::ExpSlod4 => "专家微调：极远景 SLOD4 贴图流送倍率（默认 1.00）。",
-            Self::ExpSmallCull => "专家微调：小尺寸物件贴图剔除阈值（默认 1.00）。",
-            Self::ExpMaxUpgrades => "专家微调：每帧允许升级至高清 Mipmap 的最大贴图数量（5 至 10，默认 5）。",
-            Self::ActionApply => "应用全部已修改的显示与画质设置并原子保存至 %LocalAppData%\\doomsday\\settings.json（即时项立即生效，帧边界项安全重建，需重启项自动提示）。",
-            Self::ActionResetPage => "将当前子页的全部设置恢复为 Series X 原厂默认基准（点击“应用并保存设置”或退出确认后生效并落盘）。",
-            Self::ActionConfirmDisplay => "确认保留刚刚应用的新分辨率与窗口模式，立即停止 15 秒自动回退倒计时。",
-            Self::ActionRevertDisplay => "立即取消新分辨率并回退至修改前的显示器、窗口模式与分辨率。",
+            Self::SubpageDisplay => tr("配置输出显示器、窗口模式、分辨率、帧率上限、垂直同步、性能监视器 (OSD) 及原版亮度/安全区校准。", "Set the monitor, window mode, resolution, frame rate limit, VSync, performance overlay (OSD) and the original brightness/safe area calibration."),
+            Self::SubpageGraphics => tr("逐项独立微调超分辨率与全部 66 项已核实活跃画质项，并可按需展开尾部 14 项专家贴图流送微调；默认与 Series X 原厂画质 1:1 等价。", "Adjust upscaling and all 66 verified graphics options one by one, plus 14 expert texture streaming options at the bottom if needed. The defaults match the original Series X quality."),
+            Self::OutputMonitor => tr("选择游戏窗口所在的物理显示器（来自 Windows/DXGI 真实枚举）。切换后将触发 15 秒自动回退保护。", "Choose the monitor the game window is on (as reported by Windows/DXGI). Changing it starts a 15-second automatic revert timer."),
+            Self::WindowMode => tr("在无边框全屏（推荐，支持低延迟 Flip-Model）与可拖动窗口化之间切换。切换后将触发 15 秒自动回退保护。", "Switch between borderless fullscreen (recommended, supports low-latency Flip-Model) and a movable window. Changing it starts a 15-second automatic revert timer."),
+            Self::Resolution => tr("调整游戏主输出分辨率。无边框全屏下自动铺满屏幕，窗口化下同步缩放窗口大小，切换后 15 秒未确认自动恢复。", "Set the main output resolution. Borderless fullscreen fills the screen; in windowed mode the window is resized too. Reverts automatically if not confirmed within 15 seconds."),
+            Self::RefreshRate => tr("当前 Windows 桌面刷新率（只读）。PC 版无边框/窗口模式下自动同步桌面刷新率，开启垂直同步时按此频率对齐。", "Current Windows desktop refresh rate (read-only). The PC version follows the desktop refresh rate in borderless/windowed mode, and VSync aligns to it."),
+            Self::FpsCap => tr("使用原生高分辨率 WaitableTimer 精确限制帧率上限，可降低满载功耗或稳定帧时间。", "Limits the frame rate precisely with a native high-resolution WaitableTimer. Can lower power use or steady the frame time."),
+            Self::Vsync => tr("控制垂直同步间隔：关闭（允许撕裂以获得最低延迟）、开启（对齐刷新率）或半速刷新（1/2 刷新率）。", "VSync interval: Off (allows tearing, lowest latency), On (matches the refresh rate) or Half (1/2 refresh rate)."),
+            Self::HdrStatus => tr("当前 PC 交换链为纯 SDR (RGBA8_UNORM)，尚未启用 10-bit/FP16 HDR 输出，因此诚实保持只读禁用。", "The PC swap chain is currently pure SDR (RGBA8_UNORM). 10-bit/FP16 HDR output is not implemented yet, so this stays read-only and off."),
+            Self::OsdEnabled => tr("开启或关闭右上角原生 D3D12 性能监视器，与键盘 F10 快捷键实时双向同步；默认关闭且零性能开销。", "Turns the native D3D12 performance overlay in the top right corner on or off, in sync with the F10 key. Off by default, with no performance cost."),
+            Self::OsdMode => tr("切换性能监视器视图：精简模式仅显示 FPS、帧时间与 1% low；详细模式额外显示 GPU/VRAM/CPU 与当前超分及分辨率信息。", "Overlay view: Compact shows only FPS, frame time and 1% low; Detailed adds GPU/VRAM/CPU and the current upscaling and resolution."),
+            Self::QuickPreset => tr("一键填充下方全部独立画质项的快捷入口；修改任意单项后将自动切回“自定义”。极高*档位仅在明确验证安全的范围内提升，绝不启用不安全档位。", "Fills in all the graphics options below in one step. Changing any single option switches back to 'Custom'. The Ultra* level only raises options verified as safe and never enables unsafe ones."),
+            Self::UpscaleMode => tr("选择原生时间抗锯齿 (TAA2) 或官方 PC 版 AMD FidelityFX FSR 超分辨率（按当前显卡自动识别启用 FSR 4 或 FSR 3.1）；缺少官方 DLL 时诚实回退原生 TAA2。", "Choose native temporal anti-aliasing (TAA2) or the official PC version of AMD FidelityFX FSR upscaling (FSR 4 or FSR 3.1 is chosen automatically for your graphics card). Without the official DLLs the game falls back to native TAA2."),
+            Self::UpscaleQuality => tr("选择常用超分渲染比例档位（100% 原生抗锯齿 / 75% 超高质量 / 67% 质量 / 59% 平衡 / 50% 性能），或拖动下方滑块自定义。", "Choose a common upscaling ratio (100% native AA / 75% ultra quality / 67% quality / 59% balanced / 50% performance), or drag the slider below for a custom value."),
+            Self::RenderScalePct => tr("精确调整内部 3D 渲染分辨率比例（50% 至 100%）。UI 始终以原生高清画布合成不被模糊；首版禁用超过 100% 的超采样。", "Sets the internal 3D render resolution precisely (50% to 100%). The interface is always drawn at native resolution and stays sharp. Supersampling above 100% is not available in this version."),
+            Self::FsrSharpnessPct => tr("调整 AMD FSR 内置 RCAS 锐化强度（0% 关闭至 100% 最强），仅在超分辨率方式设为 AMD FSR 时生效。", "Strength of the RCAS sharpening built into AMD FSR (0% off to 100% strongest). Only works when upscaling is set to AMD FSR."),
+            Self::FrameGenMode => tr("使用官方 PC 版 AMD FidelityFX 显式帧生成（按当前显卡自动识别启用 FSR 4 机器学习帧生成或 FSR 3 帧生成，零代理交换链，默认关闭）。插帧仅提升显示流畅度，绝不计入原生帧率统计；开启后性能监视器将同时显示原生帧率与显示帧率。镜头切换与暂停菜单期间自动重置，绝不输出伪造重复帧。", "Uses the official PC version of AMD FidelityFX frame generation (FSR 4 machine learning or FSR 3 is chosen automatically for your graphics card, no proxy swap chain, off by default). Generated frames only make motion look smoother and are never counted as native frames; the overlay then shows both native and displayed frame rates. It resets automatically on camera cuts and in the pause menu and never outputs fake duplicate frames."),
+            Self::TaaQuality => tr("调整原生 TAA 抗锯齿采样质量。为保护时间全局光照与反射稳定性，最低限定为标准 (1)，禁止完全关闭。", "Sampling quality of native TAA. To keep temporal global illumination and reflections stable, the minimum is Standard (1) and it cannot be turned off completely."),
+            Self::SharpenEnabled => tr("开关原生 TAA 后期锐化通道（CSettings +0x5b0）。关闭时下方 TAA 锐化强度滑块将置灰。", "Turns the native TAA sharpening pass on or off (CSettings +0x5b0). When off, the TAA strength slider below is greyed out."),
+            Self::TaaSharpenIntensity => tr("调整原生 TAA 后期锐化强度（CSettings +0x2c8，默认 1.00，最高 4.00）。", "Strength of native TAA sharpening (CSettings +0x2c8, default 1.00, maximum 4.00)."),
+            Self::GlobalIllumination => tr("调整光线追踪全局光照与反射 (RTGI/SR) 质量（0 低 / 1 中[默认] / 2 高 / 3 极高：全分辨率 RT 反射）。切换至或退出极高 (3) 需重启游戏生效，1440p 约额外占用 420 MB 显存。", "Quality of ray-traced global illumination and reflections (RTGI/SR) (0 Low / 1 Medium [default] / 2 High / 3 Ultra: full-resolution RT reflections). Switching to or from Ultra (3) needs a game restart and uses about 420 MB more VRAM at 1440p."),
+            Self::AmbientLighting => tr("调整环境光照与间接环境遮蔽质量，降低档位可释放部分 GPU 像素开销。", "Quality of ambient lighting and indirect ambient occlusion. Lower levels free some GPU pixel cost."),
+            Self::LightingQuality => tr("调整场景主光源与局部光照计算质量，低档在复杂城市场景可显著节省 GPU 耗时。", "Quality of the main scene light and local lighting. Low saves noticeable GPU time in complex city scenes."),
+            Self::TimecycleQuality => tr("调整天气系统与昼夜时间周期光照采样精度。", "Lighting sampling precision for the weather system and the day/night cycle."),
+            Self::CsmQuality => tr("调整太阳级联阴影贴图 (CSM) 分辨率（0:1536 / 1:1280 省电 / 2:2048 默认 / 3:4096 锐利）。", "Resolution of the sun's cascaded shadow maps (CSM) (0: 1536 / 1: 1280 power saving / 2: 2048 default / 3: 4096 sharp)."),
+            Self::LocShadQuality => tr("调整路灯、车灯等局部光源的阴影贴图质量与显存池开销（调低可显著减少显存占用）。", "Shadow map quality and VRAM pool of local lights such as street lights and headlights (lower levels reduce VRAM use significantly)."),
+            Self::SoftShad => tr("调整阴影边缘柔化滤波抽头数（低档更快，高/极高档阴影边缘更平滑）。", "Number of filter taps that soften shadow edges (lower is faster, High/Ultra give smoother edges)."),
+            Self::SsShadQuality => tr("调整屏幕空间接触阴影精度（0% 关闭至 100% 最高），增强细小物件与地面的贴合感。", "Precision of screen-space contact shadows (0% off to 100% highest). Makes small objects look better grounded."),
+            Self::WorldHeightShadQuality => tr("调整大范围远景地形高度图阴影精度（0% 关闭至 100% 最高）。", "Precision of large-scale height map shadows on distant terrain (0% off to 100% highest)."),
+            Self::GrassShad => tr("控制草地与低矮植被是否接收及投射阴影。", "Whether grass and low vegetation receive and cast shadows."),
+            Self::AlphaShadQuality => tr("控制树叶、栅栏等半透明贴图投射阴影的采样质量。", "Sampling quality of shadows cast by transparent textures such as leaves and fences."),
+            Self::AlphaTintedShad => tr("开启后允许彩色半透明材质（如彩绘玻璃）投射带色彩倾向的阴影。", "When on, coloured transparent materials (such as stained glass) cast tinted shadows."),
+            Self::PtfxShad => tr("开启后允许烟雾、尘土等粒子特效参与阴影接收与投射。", "When on, particle effects such as smoke and dust receive and cast shadows."),
+            Self::RtDynShad => tr("控制动态移动物体是否加入光追阴影加速结构。", "Whether moving objects are added to the ray-traced shadow acceleration structure."),
+            Self::RtDirShad => tr("启用 RAGE 原生光线追踪太阳方向光阴影（含接触硬化与时序降噪，中/高档显著提升阴影锐度，但增加光追开销）。", "Turns on RAGE's native ray-traced sun shadows (with contact hardening and temporal denoising; Medium/High make shadows much sharper but add ray tracing cost)."),
+            Self::RtLocShad => tr("启用 RAGE 原生光线追踪局部光源阴影（大幅提升室内与夜间多光源阴影精度，会增加 RTAS 与光追耗时）。", "Turns on RAGE's native ray-traced shadows for local lights (much more precise indoor and night shadows, at the cost of more RTAS and ray tracing time)."),
+            Self::BvhQuality => tr("控制光线追踪 BVH 加速结构池大小与几何细节（低档可节省约 150 MB 显存并降低 RTAS 构建耗时；需重启生效）。", "Pool size and geometry detail of the ray tracing BVH (Low saves about 150 MB of VRAM and RTAS build time; needs a restart)."),
+            Self::ReflectionQuality => tr("调整水面、车身与玻璃的光线追踪反射采样质量与距离。", "Sampling quality and distance of ray-traced reflections on water, car bodies and glass."),
+            Self::MirrorQuality => tr("调整室内镜子与高光反射面的分辨率与更新精度（调低可节省约 150-240 MB 显存）。", "Resolution and update precision of indoor mirrors and glossy reflective surfaces (lower levels save about 150-240 MB of VRAM)."),
+            Self::WaterLighting => tr("调整海洋与水体表面光照、散射与焦散计算质量。", "Quality of surface lighting, scattering and caustics on the sea and other water."),
+            Self::WaterReflResX => tr("独立调整水体平面反射贴图的水平像素宽度（128 至 2048）。", "Horizontal pixel width of the planar water reflection map (128 to 2048)."),
+            Self::WaterReflResY => tr("独立调整水体平面反射贴图的垂直像素高度（64 至 1024）。", "Vertical pixel height of the planar water reflection map (64 to 1024)."),
+            Self::WaterSimQuality => tr("调整水体交互波纹与流体模拟更新质量。", "Update quality of interactive ripples and fluid simulation."),
+            Self::WaterWaveSimLocked => tr("实测降档至 1 会在进入 3D 时稳定触发引擎空指针崩溃，已由 PC 安全门禁永久锁定为 Series X 原厂高档 (2)。", "In testing, lowering this to 1 reliably caused an engine null pointer crash when entering 3D, so the PC version locks it to the original Series X High level (2)."),
+            Self::WaterTessellation => tr("调整海面网格细分密度（标准 512 / 中 768 / 高 1024 网格）。", "Mesh density of the sea surface (Standard 512 / Medium 768 / High 1024 grid)."),
+            Self::VolLighting => tr("调整体积雾、云层与丁达尔光束的光照散射质量。", "Light scattering quality of volumetric fog, clouds and light shafts."),
+            Self::VolRaymarch => tr("调整体积雾光线步进采样密度（调低可减少约 120-250 MB 显存与像素着色耗时）。", "Ray march sampling density of volumetric fog (lower levels save about 120-250 MB of VRAM and pixel shading time)."),
+            Self::VolUnclamped => tr("解除体积雾内部步进分辨率限制，提升高分辨率下的体积光锐度，但会增加显存与 GPU 负载。", "Removes the internal ray march resolution limit of volumetric fog. Sharper volumetric light at high resolutions, but more VRAM and GPU load."),
+            Self::ParticleQuality => tr("调整爆炸、火花、水花与烟雾等粒子特效的分辨率与发射密度。", "Resolution and emission density of particle effects such as explosions, sparks, splashes and smoke."),
+            Self::ParticleLighting => tr("调整粒子特效接收环境光与局部光源照亮的精度。", "Precision of ambient and local lighting on particle effects."),
+            Self::TexStreamingQuality => tr("调整贴图流送清晰度预算（提高增强材质锐度，调低有助于 8-12 GB 显卡减少显存占用）。", "Texture streaming budget (higher makes materials sharper, lower reduces VRAM use on 8-12 GB cards)."),
+            Self::AnisotropicFiltering => tr("PC 原生各向异性过滤（直接重建原生 D3D12 采样器，绝不影响点采样与阴影 PCF；推荐 16x 显著提升斜角路面清晰度）。", "Native PC anisotropic filtering (rebuilds the native D3D12 samplers directly, without affecting point sampling or shadow PCF; 16x is recommended for much sharper roads at an angle)."),
+            Self::PedPropMaxTex => tr("设置行人配饰贴图最高分辨率档位（启动期池配置，需重启生效）。", "Maximum texture resolution of pedestrian accessories (pool set at startup, needs a restart)."),
+            Self::VehicleMaxTex => tr("设置载具车身与内饰贴图最高分辨率档位（启动期池配置，需重启生效）。", "Maximum texture resolution of vehicle bodies and interiors (pool set at startup, needs a restart)."),
+            Self::VehicleHdCount => tr("设置附近同时保持高清贴图流送的载具数量上限（0 至 10，需重启生效）。", "Maximum number of nearby vehicles that keep HD textures (0 to 10, needs a restart)."),
+            Self::WeaponMaxTex => tr("设置武器模型贴图最高分辨率档位（启动期池配置，需重启生效）。", "Maximum texture resolution of weapon models (pool set at startup, needs a restart)."),
+            Self::ManualMipBias => tr("手动调整全局采样器 Mipmap 偏移（负值更锐利但可能增加闪烁，正值更柔和；0.00 为原厂默认）。", "Global sampler mipmap bias (negative is sharper but may shimmer more, positive is softer; 0.00 is the original default)."),
+            Self::TexLodScaleGlobal => tr("全局缩放贴图流送距离倍率（10% 至 100%，降低可减少远景高清贴图压力）。", "Global scale of the texture streaming distance (10% to 100%, lower reduces the load of distant HD textures)."),
+            Self::LodScale => tr("调整世界建筑、道路与物件的几何细节切换距离（50% 至 100%）。", "Distance at which buildings, roads and objects switch geometry detail (50% to 100%)."),
+            Self::VehicleLodBias => tr("调整远景载具几何细节切换偏移（值越大越早切换至简化模型，可节省网格着色开销）。", "Detail switching bias of distant vehicles (higher values switch to simplified models earlier and save mesh shading cost)."),
+            Self::Tessellation => tr("调整通用几何曲面细分质量。", "Quality of general geometry tessellation."),
+            Self::TerrainQuality => tr("调整地面与海滩地形网格细分及高度图细节（调低可减少约 100-200 MB 显存）。", "Mesh subdivision and height map detail of ground and beaches (lower levels save about 100-200 MB of VRAM)."),
+            Self::DeepsurfaceQuality => tr("调整泥地、沙地等深层可变形地表的位移细节。", "Displacement detail of deformable ground such as mud and sand."),
+            Self::TreeQuality => tr("调整树木枝干与树冠的几何细节与切换距离。", "Geometry detail and switching distance of tree branches and crowns."),
+            Self::TreeTessellation => tr("开启或关闭近景树木树干的曲面细分细节。", "Turns tessellation of nearby tree trunks on or off."),
+            Self::ImposterQuality => tr("调整远景树木代理广告牌的贴图与切换质量（调低可节省约 175-350 MB 显存）。", "Texture and switching quality of distant tree billboards (lower levels save about 175-350 MB of VRAM)."),
+            Self::AlphaTransmission => tr("调整树叶与半透明植被的透光散射质量，丛林场景降档可提升帧率。", "Light transmission quality of leaves and translucent vegetation. Lowering it can improve the frame rate in jungle areas."),
+            Self::DecorResShift => tr("对草丛、碎石等装饰物缓冲执行降分辨率偏移（0 全分辨率，数值越大分辨率越低）。", "Lowers the buffer resolution of decorations such as grass and gravel (0 is full resolution, higher numbers mean lower resolution)."),
+            Self::DecalQuality => tr("调整弹孔、轮胎印与墙面涂鸦等贴花显示距离与数量。", "Distance and number of decals such as bullet holes, tyre marks and graffiti."),
+            Self::DamageModels => tr("开关载具碰撞形变与场景破坏模型（关闭可节省可观的 Mesh Shader 几何开销）。", "Turns vehicle deformation and destructible scene models on or off (off saves considerable mesh shader geometry cost)."),
+            Self::HairQuality => tr("调整角色发丝着色与渲染细节档位。", "Shading and rendering detail of character hair."),
+            Self::HairGpuMemBudget => tr("调整发丝渲染专用显存预算（45 / 64 / 90 / 128 MB）。", "VRAM budget for hair rendering (45 / 64 / 90 / 128 MB)."),
+            Self::HairSimQuality => tr("调整实时发丝物理模拟的人数与精度上限。", "Limit on the number of characters and the precision of real-time hair physics."),
+            Self::FurDisplayQuality => tr("调整动物与服装皮毛渲染细节档位。", "Rendering detail of animal and clothing fur."),
+            Self::SssQuality => tr("调整角色皮肤次表面散射 (SSS) 光照质量。", "Quality of subsurface scattering (SSS) on character skin."),
+            Self::DofQuality => tr("PC 原生景深控制（直接写入 DoFManager，可完全关闭过场与瞄准景深模糊）。", "Native PC depth of field control (writes directly to DoFManager; can fully turn off blur in cutscenes and while aiming)."),
+            Self::MotionBlur => tr("开关全局镜头与物体动态模糊。", "Turns global camera and object motion blur on or off."),
+            Self::MotionBlurScale => tr("调整动态模糊拖影强度（0% 至 400%）。", "Strength of the motion blur trail (0% to 400%)."),
+            Self::MotionBlurLimit => tr("调整动态模糊最大采样步数上限（8 至 32）。", "Maximum number of motion blur samples (8 to 32)."),
+            Self::LensFlaresDivExp => tr("调整太阳与车灯镜头光晕缓冲的降采样指数（0 为全分辨率，2 为 1/4 默认）。", "Downsampling exponent of the sun and headlight lens flare buffer (0 is full resolution, 2 is 1/4, the default)."),
+            Self::ShowAdvancedGfxToggle => tr("展开或收起全部 45 项引擎底层画质微调（含光追细项、水面反射分辨率、地形细分、毛发预算等）；收起时不重置已修改的草稿值。", "Shows or hides all 45 low-level graphics options (ray tracing details, water reflection resolution, terrain subdivision, hair budget and so on). Hiding them does not reset your changes."),
+            Self::ShowExpertTexToggle => tr("展开或收起 14 项专家级分类贴图流送倍率微调；收起时不重置已修改的草稿值。", "Shows or hides 14 expert texture streaming scales by category. Hiding them does not reset your changes."),
+            Self::ExpMatHigh => tr("专家微调：高优先级材质贴图流送距离倍率（默认 1.00）。", "Expert: texture streaming distance scale of high-priority materials (default 1.00)."),
+            Self::ExpMatMed => tr("专家微调：中优先级材质贴图流送距离倍率（默认 1.00）。", "Expert: texture streaming distance scale of medium-priority materials (default 1.00)."),
+            Self::ExpMatLow => tr("专家微调：低优先级材质贴图流送距离倍率（默认 1.00）。", "Expert: texture streaming distance scale of low-priority materials (default 1.00)."),
+            Self::ExpBuildings => tr("专家微调：建筑群贴图流送距离倍率（默认 1.00）。", "Expert: texture streaming distance scale of buildings (default 1.00)."),
+            Self::ExpObjects => tr("专家微调：场景物件贴图流送距离倍率（默认 1.00）。", "Expert: texture streaming distance scale of scene objects (default 1.00)."),
+            Self::ExpHd => tr("专家微调：近景高清资产贴图流送倍率（默认 1.00）。", "Expert: texture streaming scale of nearby HD assets (default 1.00)."),
+            Self::ExpOrphanHd => tr("专家微调：独立高清资产贴图流送倍率（默认 1.00）。", "Expert: texture streaming scale of standalone HD assets (default 1.00)."),
+            Self::ExpLod => tr("专家微调：常规 LOD 模型贴图流送倍率（默认 1.00）。", "Expert: texture streaming scale of standard LOD models (default 1.00)."),
+            Self::ExpSlod1 => tr("专家微调：中远景 SLOD1 贴图流送倍率（默认 1.00）。", "Expert: texture streaming scale of mid-distance SLOD1 (default 1.00)."),
+            Self::ExpSlod2 => tr("专家微调：远景 SLOD2 贴图流送倍率（默认 1.00）。", "Expert: texture streaming scale of distant SLOD2 (default 1.00)."),
+            Self::ExpSlod3 => tr("专家微调：超远景 SLOD3 贴图流送倍率（默认 1.00）。", "Expert: texture streaming scale of very distant SLOD3 (default 1.00)."),
+            Self::ExpSlod4 => tr("专家微调：极远景 SLOD4 贴图流送倍率（默认 1.00）。", "Expert: texture streaming scale of extremely distant SLOD4 (default 1.00)."),
+            Self::ExpSmallCull => tr("专家微调：小尺寸物件贴图剔除阈值（默认 1.00）。", "Expert: texture culling threshold of small objects (default 1.00)."),
+            Self::ExpMaxUpgrades => tr("专家微调：每帧允许升级至高清 Mipmap 的最大贴图数量（5 至 10，默认 5）。", "Expert: maximum number of textures upgraded to HD mipmaps per frame (5 to 10, default 5)."),
+            Self::ActionApply => tr("应用全部已修改的显示与画质设置并原子保存至 %LocalAppData%\\doomsday\\settings.json（即时项立即生效，帧边界项安全重建，需重启项自动提示）。", "Applies all changed display and graphics settings and saves them to %LocalAppData%\\doomsday\\settings.json (immediate options take effect now, others are rebuilt safely at the next frame, and you are told if a restart is needed)."),
+            Self::ActionResetPage => tr("将当前子页的全部设置恢复为 Series X 原厂默认基准（点击“应用并保存设置”或退出确认后生效并落盘）。", "Restores all settings on this page to the original Series X defaults (takes effect and is saved after 'Apply and Save' or when you confirm on leaving)."),
+            Self::ActionConfirmDisplay => tr("确认保留刚刚应用的新分辨率与窗口模式，立即停止 15 秒自动回退倒计时。", "Keeps the new resolution and window mode and stops the 15-second automatic revert timer."),
+            Self::ActionRevertDisplay => tr("立即取消新分辨率并回退至修改前的显示器、窗口模式与分辨率。", "Cancels the new resolution now and goes back to the previous monitor, window mode and resolution."),
         }
     }
 }
@@ -1375,24 +1377,25 @@ fn nearest_idx_f32(slice: &[f32], val: f32) -> u32 {
         .map_or(0, |(i, _)| i as u32)
 }
 
-const SUBHDR_NAMES: &[&str] = &[
-    "屏幕与输出",               // 0
-    "屏幕与输出",               // 1
-    "性能监视器",               // 2
-    "操作",                     // 3
-    "画质预设",                 // 4
-    "超分辨率与帧生成",         // 5
-    "核心画质",                 // 6
-    "高级微调",                 // 7
-    "抗锯齿与光照微调",         // 8
-    "阴影与光追微调",           // 9
-    "反射与水面微调",           // 10
-    "体积雾与粒子微调",         // 11
-    "贴图与几何微调",           // 12
-    "毛发与后期微调",           // 13
-    "专家贴图流送微调",         // 14
-    "操作",                     // 15
-    "分辨率更改确认（15 秒倒计时）", // 16
+/// (zh, en)
+const SUBHDR_NAMES: &[(&str, &str)] = &[
+    ("屏幕与输出", "Screen and Output"),               // 0
+    ("屏幕与输出", "Screen and Output"),               // 1
+    ("性能监视器", "Performance Overlay"),               // 2
+    ("操作", "Actions"),                     // 3
+    ("画质预设", "Graphics Preset"),                 // 4
+    ("超分辨率与帧生成", "Upscaling and Frame Generation"),         // 5
+    ("核心画质", "Main Graphics"),                 // 6
+    ("高级微调", "Advanced Options"),                 // 7
+    ("抗锯齿与光照微调", "Anti-Aliasing and Lighting"),         // 8
+    ("阴影与光追微调", "Shadows and Ray Tracing"),           // 9
+    ("反射与水面微调", "Reflections and Water"),           // 10
+    ("体积雾与粒子微调", "Volumetrics and Particles"),         // 11
+    ("贴图与几何微调", "Textures and Geometry"),           // 12
+    ("毛发与后期微调", "Hair and Post-Processing"),           // 13
+    ("专家贴图流送微调", "Expert Texture Streaming"),         // 14
+    ("操作", "Actions"),                     // 15
+    ("分辨率更改确认（15 秒倒计时）", "Confirm Resolution Change (15-second timer)"), // 16
 ];
 
 // ============================================================================
@@ -1648,7 +1651,7 @@ struct GfxSettingsUiState {
     displays: Vec<DisplayMonitorEntry>,
     owned_items: Vec<OwnedGfxItem>,
     tracked_items: Vec<TrackedItem>,
-    text_cache: HashMap<u32, CString>,
+    text_cache: HashMap<(u32, bool), CString>,
 }
 
 static GFX_UI_OPEN_FAST: AtomicBool = AtomicBool::new(false);
@@ -1775,23 +1778,23 @@ impl GfxSettingsUiState {
         match self.rt_status.fg_ver_major {
             4..=9 => {
                 if ver.is_empty() {
-                    "AMD FSR 4 帧生成".into()
+                    tr("AMD FSR 4 帧生成", "AMD FSR 4 Frame Generation").into()
                 } else {
-                    format!("AMD FSR 4 帧生成 ({ver})")
+                    trf!("AMD FSR 4 帧生成 ({ver})", "AMD FSR 4 Frame Generation ({ver})")
                 }
             }
             3 => {
                 if ver.is_empty() {
-                    "AMD FSR 3 帧生成".into()
+                    tr("AMD FSR 3 帧生成", "AMD FSR 3 Frame Generation").into()
                 } else {
-                    format!("AMD FSR 3 帧生成 ({ver})")
+                    trf!("AMD FSR 3 帧生成 ({ver})", "AMD FSR 3 Frame Generation ({ver})")
                 }
             }
             _ => {
                 if ver.is_empty() {
-                    "AMD FSR 帧生成".into()
+                    tr("AMD FSR 帧生成", "AMD FSR Frame Generation").into()
                 } else {
-                    format!("AMD FSR 帧生成 ({ver})")
+                    trf!("AMD FSR 帧生成 ({ver})", "AMD FSR Frame Generation ({ver})")
                 }
             }
         }
@@ -2047,15 +2050,15 @@ impl GfxSettingsUiState {
     fn format_stepper_value_for(&self, field: GfxField, opt_val: i32) -> String {
         let idx = opt_val.max(0) as u32;
         let q4 = |v: i32| match v {
-            0 => "低",
-            1 => "中",
-            2 => "高",
-            _ => "极高",
+            0 => tr("低", "Low"),
+            1 => tr("中", "Medium"),
+            2 => tr("高", "High"),
+            _ => tr("极高", "Ultra"),
         };
         let q3_off = |v: i32| match v {
-            0 => "关闭",
-            1 => "中",
-            _ => "高",
+            0 => tr("关闭", "Off"),
+            1 => tr("中", "Medium"),
+            _ => tr("高", "High"),
         };
         match field {
             GfxField::OutputMonitor => {
@@ -2068,15 +2071,15 @@ impl GfxSettingsUiState {
                             .next()
                             .unwrap_or(&d.name)
                             .trim()
-                            .to_string()
                     })
-                    .unwrap_or_else(|| format!("显示器 {}", idx + 1))
+                    .map(localize_monitor_name)
+                    .unwrap_or_else(|| trf!("显示器 {}", "Monitor {}", idx + 1))
             }
             GfxField::WindowMode => {
                 if idx == 1 {
-                    "窗口化".into()
+                    tr("窗口化", "Windowed").into()
                 } else {
-                    "无边框全屏".into()
+                    tr("无边框全屏", "Borderless Fullscreen").into()
                 }
             }
             GfxField::Resolution => {
@@ -2098,75 +2101,75 @@ impl GfxSettingsUiState {
             GfxField::FpsCap => {
                 let cap = FPS_CAPS.get(idx as usize).copied().unwrap_or(self.staged.fps_cap);
                 if cap == 0 {
-                    "无限制".into()
+                    tr("无限制", "Unlimited").into()
                 } else {
                     format!("{cap} FPS")
                 }
             }
             GfxField::Vsync => match idx {
-                0 => "关闭".into(),
-                1 => "开启".into(),
-                _ => "半速".into(),
+                0 => tr("关闭", "Off").into(),
+                1 => tr("开启", "On").into(),
+                _ => tr("半速", "Half").into(),
             },
-            GfxField::HdrStatus => "关闭 (SDR)".into(),
+            GfxField::HdrStatus => tr("关闭 (SDR)", "Off (SDR)").into(),
             GfxField::OsdMode => {
                 if idx == 0 {
-                    "精简".into()
+                    tr("精简", "Compact").into()
                 } else {
-                    "详细".into()
+                    tr("详细", "Detailed").into()
                 }
             }
             GfxField::QuickPreset => match idx {
-                1 => "低".into(),
-                2 => "中".into(),
-                3 => "高 (XSX 原厂)".into(),
-                4 => "极高".into(),
-                _ => "自定义".into(),
+                1 => tr("低", "Low").into(),
+                2 => tr("中", "Medium").into(),
+                3 => tr("高 (XSX 原厂)", "High (Series X)").into(),
+                4 => tr("极高", "Ultra").into(),
+                _ => tr("自定义", "Custom").into(),
             },
             GfxField::UpscaleMode => {
                 if idx == 1 && self.rt_status.fsr_available != 0 {
                     self.format_fsr_label()
                 } else if self.rt_status.fsr_available == 0 {
-                    "原生 TAA2 (无 FSR)".into()
+                    tr("原生 TAA2 (无 FSR)", "Native TAA2 (no FSR)").into()
                 } else {
-                    "原生 TAA2".into()
+                    tr("原生 TAA2", "Native TAA2").into()
                 }
             }
             GfxField::UpscaleQuality => match idx {
-                0 => "原生抗锯齿 (100%)".into(),
-                1 => "超高质量 (75%)".into(),
-                2 => "质量 (67%)".into(),
-                3 => "平衡 (59%)".into(),
-                4 => "性能 (50%)".into(),
-                _ => "自定义".into(),
+                0 => tr("原生抗锯齿 (100%)", "Native AA (100%)").into(),
+                1 => tr("超高质量 (75%)", "Ultra Quality (75%)").into(),
+                2 => tr("质量 (67%)", "Quality (67%)").into(),
+                3 => tr("平衡 (59%)", "Balanced (59%)").into(),
+                4 => tr("性能 (50%)", "Performance (50%)").into(),
+                _ => tr("自定义", "Custom").into(),
             },
             GfxField::FrameGenMode => {
                 if self.rt_status.fg_available == 0 {
                     match self.rt_status.fg_unavail_reason {
-                        1 => "不可用 (缺少组件)".into(),
-                        2 => "不可用 (软渲染)".into(),
-                        3 => "不可用 (4K)".into(),
-                        4 => "不可用 (初始化失败)".into(),
-                        _ => "不可用".into(),
+                        1 => tr("不可用 (缺少组件)", "Unavailable (missing files)").into(),
+                        2 => tr("不可用 (软渲染)", "Unavailable (software rendering)").into(),
+                        3 => tr("不可用 (4K)", "Unavailable (4K)").into(),
+                        4 => tr("不可用 (初始化失败)", "Unavailable (startup failed)").into(),
+                        _ => tr("不可用", "Unavailable").into(),
                     }
                 } else if idx == 1 {
                     self.format_fg_label()
                 } else {
-                    "关闭".into()
+                    tr("关闭", "Off").into()
                 }
             }
             GfxField::TaaQuality => {
                 if idx == 0 {
-                    "标准".into()
+                    tr("标准", "Standard").into()
                 } else {
-                    "高".into()
+                    tr("高", "High").into()
                 }
             }
             GfxField::GlobalIllumination => match opt_val {
-                0 => "低".into(),
-                1 => "中".into(),
-                2 => "高".into(),
-                _ => "极高 (全分辨率 RT)".into(),
+                0 => tr("低", "Low").into(),
+                1 => tr("中", "Medium").into(),
+                2 => tr("高", "High").into(),
+                _ => tr("极高 (全分辨率 RT)", "Ultra (full-res RT)").into(),
             },
             GfxField::AmbientLighting
             | GfxField::LightingQuality
@@ -2196,25 +2199,25 @@ impl GfxSettingsUiState {
             | GfxField::HairQuality
             | GfxField::HairSimQuality => q4(opt_val).into(),
             GfxField::CsmQuality => match opt_val {
-                0 => "标准 (1536)".into(),
-                1 => "低 (1280)".into(),
-                2 => "高 (2048)".into(),
-                _ => "极高 (4096)".into(),
+                0 => tr("标准 (1536)", "Standard (1536)").into(),
+                1 => tr("低 (1280)", "Low (1280)").into(),
+                2 => tr("高 (2048)", "High (2048)").into(),
+                _ => tr("极高 (4096)", "Ultra (4096)").into(),
             },
             GfxField::GrassShad | GfxField::AlphaShadQuality | GfxField::SssQuality => {
                 q3_off(opt_val).into()
             }
             GfxField::RtDirShad => match opt_val {
-                0 => "关闭".into(),
-                1 => "低 (2 RPP)".into(),
-                2 => "中 (4 RPP)".into(),
-                _ => "高 (8 RPP)".into(),
+                0 => tr("关闭", "Off").into(),
+                1 => tr("低 (2 RPP)", "Low (2 RPP)").into(),
+                2 => tr("中 (4 RPP)", "Medium (4 RPP)").into(),
+                _ => tr("高 (8 RPP)", "High (8 RPP)").into(),
             },
             GfxField::RtLocShad => match opt_val {
-                0 => "关闭".into(),
-                1 => "低".into(),
-                2 => "中".into(),
-                _ => "高".into(),
+                0 => tr("关闭", "Off").into(),
+                1 => tr("低", "Low").into(),
+                2 => tr("中", "Medium").into(),
+                _ => tr("高", "High").into(),
             },
             GfxField::WaterReflResX => {
                 let px = WATER_RES_X.get(idx as usize).copied().unwrap_or(self.staged.water_reflection_res_x);
@@ -2224,30 +2227,30 @@ impl GfxSettingsUiState {
                 let px = WATER_RES_Y.get(idx as usize).copied().unwrap_or(self.staged.water_reflection_res_y);
                 format!("{px} px")
             }
-            GfxField::WaterWaveSimLocked => "高 (安全锁定)".into(),
+            GfxField::WaterWaveSimLocked => tr("高 (安全锁定)", "High (locked)").into(),
             GfxField::WaterTessellation => match opt_val {
-                0 => "标准 (512)".into(),
-                1 => "中 (768)".into(),
-                _ => "高 (1024)".into(),
+                0 => tr("标准 (512)", "Standard (512)").into(),
+                1 => tr("中 (768)", "Medium (768)").into(),
+                _ => tr("高 (1024)", "High (1024)").into(),
             },
             GfxField::AnisotropicFiltering => match idx {
-                1 => "关闭 (1x)".into(),
+                1 => tr("关闭 (1x)", "Off (1x)").into(),
                 2 => "2x".into(),
                 3 => "4x".into(),
                 4 => "8x".into(),
                 5 => "16x".into(),
-                _ => "游戏默认".into(),
+                _ => tr("游戏默认", "Game Default").into(),
             },
             GfxField::ManualMipBias => {
                 let bias = MIP_BIASES.get(idx as usize).copied().unwrap_or(self.staged.manual_mip_bias);
                 if bias.abs() < 0.01 {
-                    "0.00 (默认)".into()
+                    tr("0.00 (默认)", "0.00 (default)").into()
                 } else {
                     format!("{bias:+.2}")
                 }
             }
             GfxField::DecorResShift => match opt_val {
-                0 => "全分辨率".into(),
+                0 => tr("全分辨率", "Full Resolution").into(),
                 1 => "1/2".into(),
                 2 => "1/4".into(),
                 _ => "1/8".into(),
@@ -2260,18 +2263,18 @@ impl GfxSettingsUiState {
             },
             GfxField::FurDisplayQuality => {
                 if idx == 0 {
-                    "标准".into()
+                    tr("标准", "Standard").into()
                 } else {
-                    "高".into()
+                    tr("高", "High").into()
                 }
             }
             GfxField::DofQuality => match opt_val {
-                0 => "关闭".into(),
-                1 => "标准".into(),
-                _ => "高".into(),
+                0 => tr("关闭", "Off").into(),
+                1 => tr("标准", "Standard").into(),
+                _ => tr("高", "High").into(),
             },
             GfxField::LensFlaresDivExp => match opt_val {
-                0 => "全分辨率".into(),
+                0 => tr("全分辨率", "Full Resolution").into(),
                 1 => "1/2".into(),
                 2 => "1/4".into(),
                 3 => "1/8".into(),
@@ -2320,8 +2323,9 @@ impl GfxSettingsUiState {
                 } else {
                     let defs = self.defaults;
                     apply_quick_preset(&mut self.staged, &defs, pid);
-                    self.status_note = format!(
+                    self.status_note = trf!(
                         "已按“{}”填充画质草稿，您仍可继续逐项微调。",
+                        "Graphics options filled in from '{}'. You can still adjust each one.",
                         self.format_stepper_value(GfxField::QuickPreset)
                     );
                 }
@@ -2694,7 +2698,7 @@ impl GfxSettingsUiState {
             self.staged.vsync = d.vsync;
             self.staged.osd_enabled = d.osd_enabled;
             self.staged.osd_mode = d.osd_mode;
-            self.status_note = "已将显示与 OSD 设置恢复为默认值（选择“应用并保存设置”后生效）。".into();
+            self.status_note = tr("已将显示与 OSD 设置恢复为默认值（选择“应用并保存设置”后生效）。", "Display and overlay settings restored to defaults (takes effect after 'Apply and Save').").into();
         } else {
             apply_quick_preset(&mut self.staged, &d, 3);
             self.staged.upscale_mode = d.upscale_mode;
@@ -2702,7 +2706,7 @@ impl GfxSettingsUiState {
             self.staged.render_scale_pct = d.render_scale_pct;
             self.staged.fsr_sharpness_pct = d.fsr_sharpness_pct;
             self.staged.frame_gen_mode = d.frame_gen_mode;
-            self.status_note = "已将全部超分、帧生成与画质设置恢复为 Series X 原厂默认（选择“应用并保存设置”后生效）。".into();
+            self.status_note = tr("已将全部超分、帧生成与画质设置恢复为 Series X 原厂默认（选择“应用并保存设置”后生效）。", "All upscaling, frame generation and graphics settings restored to the original Series X defaults (takes effect after 'Apply and Save').").into();
         }
         self.text_phase ^= 1;
     }
@@ -2712,7 +2716,7 @@ impl GfxSettingsUiState {
         let budget = self.rt_status.vram_budget_mb;
         let delta = self.rt_status.vram_est_delta_mb;
         if budget == 0 {
-            return format!("显存占用：等待显卡上报（预计变化 {:+} MB）", delta);
+            return trf!("显存占用：等待显卡上报（预计变化 {:+} MB）", "VRAM: waiting for data from the graphics card (expected change {:+} MB)", delta);
         }
         let est_mb = (used as i64 + delta as i64).max(0) as u64;
         let pct = ((est_mb * 100) / (budget as u64).max(1)).min(199);
@@ -2721,29 +2725,29 @@ impl GfxSettingsUiState {
         let delta_str = if delta == 0 {
             String::new()
         } else {
-            format!("，预计 {:+} MB", delta)
+            trf!("，预计 {:+} MB", ", expected {:+} MB", delta)
         };
         let warn = if pct > 95 {
-            " · 警告：接近显存上限"
+            tr(" · 警告：接近显存上限", " · Warning: close to the VRAM limit")
         } else {
             ""
         };
-        format!("显存占用：{est_gb:.1} / {bud_gb:.1} GB ({pct}%{delta_str}){warn}")
+        trf!("显存占用：{est_gb:.1} / {bud_gb:.1} GB ({pct}%{delta_str}){warn}", "VRAM: {est_gb:.1} / {bud_gb:.1} GB ({pct}%{delta_str}){warn}")
     }
 
     fn format_text_for_hash(&self, hash: u32) -> Option<String> {
         if hash == H_GFX_TAB_TITLE {
-            return Some("画质".to_string());
+            return Some(tr("画质", "Graphics").to_string());
         }
         if hash == H_FOLD_COLLAPSED {
-            return Some("已折叠".to_string());
+            return Some(tr("已折叠", "Hidden").to_string());
         }
         if hash == H_FOLD_EXPANDED {
-            return Some("已展开".to_string());
+            return Some(tr("已展开", "Shown").to_string());
         }
         if (H_SUBHDR_BASE..H_SUBHDR_BASE + 64).contains(&hash) {
             let idx = (hash - H_SUBHDR_BASE) as usize;
-            return SUBHDR_NAMES.get(idx).map(|s| (*s).to_string());
+            return SUBHDR_NAMES.get(idx).map(|&(zh, en)| tr(zh, en).to_string());
         }
         if (H_NAME_BASE..H_NAME_BASE + 256).contains(&hash) {
             let fid = hash - H_NAME_BASE;
@@ -2757,27 +2761,28 @@ impl GfxSettingsUiState {
             return Some(match f {
                 GfxField::ActionConfirmDisplay => {
                     if self.rt_status.rollback_active != 0 {
-                        format!(
+                        trf!(
                             "保留当前显示设置（剩余 {} 秒）",
+                            "Keep current display settings ({} s left)",
                             self.rt_status.rollback_remaining_sec
                         )
                     } else {
-                        "当前显示设置已确认".into()
+                        tr("当前显示设置已确认", "Current display settings confirmed").into()
                     }
                 }
-                GfxField::ActionRevertDisplay => "还原之前显示设置".into(),
+                GfxField::ActionRevertDisplay => tr("还原之前显示设置", "Revert Display Settings").into(),
                 GfxField::ActionApply => {
                     if self.has_unapplied() {
-                        "应用并保存（有未保存修改）".into()
+                        tr("应用并保存（有未保存修改）", "Apply and Save (unsaved changes)").into()
                     } else {
-                        "应用并保存".into()
+                        tr("应用并保存", "Apply and Save").into()
                     }
                 }
                 GfxField::ActionResetPage => {
                     if self.selected_subpage == 0 {
-                        "恢复显示默认设置".into()
+                        tr("恢复显示默认设置", "Restore Display Defaults").into()
                     } else {
-                        "恢复画质为默认".into()
+                        tr("恢复画质为默认", "Restore Graphics Defaults").into()
                     }
                 }
                 _ => f.zh_name().to_string(),
@@ -2803,31 +2808,31 @@ impl GfxSettingsUiState {
                 && (self.staged.global_illumination_quality == 3
                     || self.boot.global_illumination_quality == 3)
             {
-                "需重启游戏（低/中/高可帧边界重建）"
+                tr("需重启游戏（低/中/高可帧边界重建）", "Restart required (Low/Medium/High can be rebuilt at the next frame)")
             } else {
                 f.apply_class().badge()
             };
-            out.push_str(&format!("生效方式：{badge}"));
+            out.push_str(&trf!("生效方式：{badge}", "Takes effect: {badge}"));
             if f == GfxField::RenderScalePct {
                 let rw = (((self.staged.width as f32) * (self.staged.render_scale_pct as f32) / 100.0).round() as u32) & !1;
                 let rh = (((self.staged.height as f32) * (self.staged.render_scale_pct as f32) / 100.0).round() as u32) & !1;
-                out.push_str(&format!("  |  内部渲染：{rw}x{rh} → 输出：{}x{}", self.staged.width, self.staged.height));
+                out.push_str(&trf!("  |  内部渲染：{rw}x{rh} → 输出：{}x{}", "  |  Internal render: {rw}x{rh}, output: {}x{}", self.staged.width, self.staged.height));
             }
             if f == GfxField::UpscaleMode && self.rt_status.fsr_available != 0 {
-                out.push_str(&format!("\n当前显卡已识别：{}", self.format_fsr_label()));
+                out.push_str(&trf!("\n当前显卡已识别：{}", "\nDetected for this graphics card: {}", self.format_fsr_label()));
             }
             if f == GfxField::FrameGenMode && self.rt_status.fg_available != 0 {
-                out.push_str(&format!("\n当前显卡已识别：{}", self.format_fg_label()));
+                out.push_str(&trf!("\n当前显卡已识别：{}", "\nDetected for this graphics card: {}", self.format_fg_label()));
             }
             if f == GfxField::FrameGenMode && self.rt_status.fg_available == 0 {
                 let why = match self.rt_status.fg_unavail_reason {
-                    1 => "未检测到官方组件 amd_fidelityfx_framegeneration_dx12.dll 或 amd_fidelityfx_loader_dx12.dll，已保持关闭且不产生伪造帧。",
-                    2 => "当前运行在 WARP 软件渲染器上，已诚实禁用帧生成。",
-                    3 => "当前 4K 输出未启用独立 UI 分离通道，为避免界面与小地图重影已禁用帧生成。",
-                    4 => "AMD FidelityFX 帧生成上下文初始化失败，已自动安全回退关闭。",
-                    _ => "当前环境暂不可用，已保持关闭。",
+                    1 => tr("未检测到官方组件 amd_fidelityfx_framegeneration_dx12.dll 或 amd_fidelityfx_loader_dx12.dll，已保持关闭且不产生伪造帧。", "The official files amd_fidelityfx_framegeneration_dx12.dll or amd_fidelityfx_loader_dx12.dll were not found. It stays off and no fake frames are produced."),
+                    2 => tr("当前运行在 WARP 软件渲染器上，已诚实禁用帧生成。", "The game is running on the WARP software renderer, so frame generation is disabled."),
+                    3 => tr("当前 4K 输出未启用独立 UI 分离通道，为避免界面与小地图重影已禁用帧生成。", "The separate UI layer is not enabled for the current 4K output. Frame generation is disabled to avoid ghosting of the interface and minimap."),
+                    4 => tr("AMD FidelityFX 帧生成上下文初始化失败，已自动安全回退关闭。", "AMD FidelityFX frame generation could not be initialized and was safely turned off."),
+                    _ => tr("当前环境暂不可用，已保持关闭。", "Not available on this system right now, so it stays off."),
                 };
-                out.push_str(&format!("\n不可用原因：{why}"));
+                out.push_str(&trf!("\n不可用原因：{why}", "\nUnavailable because: {why}"));
             }
             if f.is_graphics_item()
                 || matches!(
@@ -2849,13 +2854,14 @@ impl GfxSettingsUiState {
                 out.push_str(&self.format_vram_bar());
             }
             if self.rt_status.rollback_active != 0 {
-                out.push_str(&format!(
+                out.push_str(&trf!(
                     "\n分辨率确认倒计时：剩余 {} 秒，请在上方选择“确认保留当前分辨率”，超时将自动回退。",
+                    "\nResolution confirmation: {} seconds left. Choose 'Keep current display settings' above, or it reverts automatically.",
                     self.rt_status.rollback_remaining_sec
                 ));
             }
             if self.rt_status.restart_required != 0 {
-                out.push_str("\n提示：已保存包含“需重启游戏”项的修改，重启游戏后完全生效。");
+                out.push_str(tr("\n提示：已保存包含“需重启游戏”项的修改，重启游戏后完全生效。", "\nNote: some saved changes need a restart and take full effect after you restart the game."));
             }
             if !self.status_note.is_empty() {
                 out.push('\n');
@@ -2872,12 +2878,26 @@ impl GfxSettingsUiState {
         };
         let clean = text.replace('\0', " ");
         let cstr = CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap());
-        let entry = self.text_cache.entry(hash).or_insert_with(|| cstr.clone());
+        let entry = self
+            .text_cache
+            .entry((hash, crate::ui_lang::is_english())).or_insert_with(|| cstr.clone());
         if entry.as_bytes() != cstr.as_bytes() {
             *entry = cstr;
         }
         entry.as_ptr()
     }
+}
+
+/// `present.rs` 枚举的显示器名带中文前缀，英文界面下只替换该前缀。
+fn localize_monitor_name(name: &str) -> String {
+    if crate::ui_lang::is_english() {
+        for (zh, en) in [("主显示器", "Primary Monitor"), ("显示器", "Monitor")] {
+            if let Some(rest) = name.strip_prefix(zh) {
+                return format!("{en}{rest}");
+            }
+        }
+    }
+    name.to_string()
 }
 
 fn parse_displays_text(raw: &str) -> Vec<DisplayMonitorEntry> {
@@ -3589,19 +3609,19 @@ fn commit_and_apply_staged(st: &mut GfxSettingsUiState, reason: &str) -> bool {
     st.refresh_rt_status_from_native();
     let mut parts = Vec::new();
     if (res & APPLY_RES_SAVED) != 0 {
-        parts.push("已保存至 settings.json");
+        parts.push(tr("已保存至 settings.json", "Saved to settings.json"));
     }
     if (res & APPLY_RES_ROLLBACK_STARTED) != 0 {
-        parts.push("新分辨率已应用，请在 15 秒内确认");
+        parts.push(tr("新分辨率已应用，请在 15 秒内确认", "New resolution applied, confirm it within 15 seconds"));
     } else if (res & APPLY_RES_FRAME_RESET) != 0 {
-        parts.push("已触发安全帧边界重建");
+        parts.push(tr("已触发安全帧边界重建", "Safe rebuild at the next frame started"));
     } else {
-        parts.push("即时项已生效");
+        parts.push(tr("即时项已生效", "Immediate options are active"));
     }
     if (res & APPLY_RES_RESTART_REQ) != 0 {
-        parts.push("含需重启游戏项");
+        parts.push(tr("含需重启游戏项", "some options need a game restart"));
     }
-    st.status_note = parts.join("；");
+    st.status_note = parts.join(tr("；", "; "));
     st.text_phase ^= 1;
     pc_log!(
         "[GFX_SET] commit_and_apply ({reason}) res={res:#x} preset={} up={} scale={}% res={}x{}",
@@ -3672,7 +3692,7 @@ pub fn on_discard_unapplied(base: usize) {
         let mut st = gfx_state().lock();
         if st.has_unapplied() {
             st.staged = st.snapshot;
-            st.status_note = "已放弃未保存的显示/画质修改。".into();
+            st.status_note = tr("已放弃未保存的显示/画质修改。", "Unsaved display/graphics changes discarded.").into();
             st.text_phase ^= 1;
             st.refresh_rt_status_from_native();
             pc_log!("[GFX_SET] discarded unapplied staged changes");
@@ -4051,7 +4071,7 @@ fn execute_gfx_action(action_id: u32, dp_opt: Option<usize>) -> bool {
                 let _ = unsafe { (api.rollback_cmd)(1) };
             }
             st.refresh_rt_status_from_native();
-            st.status_note = "已确认保留当前分辨率与显示设置。".into();
+            st.status_note = tr("已确认保留当前分辨率与显示设置。", "Current resolution and display settings kept.").into();
             st.text_phase ^= 1;
             true
         }
@@ -4060,7 +4080,7 @@ fn execute_gfx_action(action_id: u32, dp_opt: Option<usize>) -> bool {
                 let _ = unsafe { (api.rollback_cmd)(2) };
             }
             st.sync_from_native(true);
-            st.status_note = "已立即恢复修改前的分辨率与窗口模式。".into();
+            st.status_note = tr("已立即恢复修改前的分辨率与窗口模式。", "Previous resolution and window mode restored.").into();
             st.text_phase ^= 1;
             true
         }
@@ -4142,7 +4162,7 @@ pub unsafe fn try_restore_single(base: usize, dp: *mut u8) -> bool {
         let mut st = gfx_state().lock();
         if let Some(t) = st.tracked_items.iter().find(|t| t.ptr == ptr_u).copied() {
             if st.reset_single_field(t.field) {
-                st.status_note = format!("已将“{}”恢复为 Series X 默认值。", t.field.zh_name());
+                st.status_note = trf!("已将“{}”恢复为 Series X 默认值。", "'{}' restored to the Series X default.", t.field.zh_name());
                 st.text_phase ^= 1;
                 st.refresh_rt_status_from_native();
                 pc_log!("[GFX_SET] restore_single {:?}", t.field);
@@ -4208,7 +4228,7 @@ pub unsafe fn poll_periodic_refresh(base: usize) {
             if st.rt_status.rollback_reverted_seq != st.last_rollback_seq {
                 st.last_rollback_seq = st.rt_status.rollback_reverted_seq;
                 st.sync_from_native(true);
-                st.status_note = "15 秒未确认，已自动回退至原分辨率与窗口模式。".into();
+                st.status_note = tr("15 秒未确认，已自动回退至原分辨率与窗口模式。", "Not confirmed within 15 seconds: previous resolution and window mode restored automatically.").into();
                 st.text_phase ^= 1;
                 repop = true;
             } else if prev_rb != st.rt_status.rollback_active {
@@ -4353,7 +4373,7 @@ mod tests {
         st.rt_status.rollback_remaining_sec = 12;
         st.rt_status.restart_required = 1;
 
-        for (i, &hdr) in SUBHDR_NAMES.iter().enumerate() {
+        for (i, &(hdr, _)) in SUBHDR_NAMES.iter().enumerate() {
             assert!(
                 !hdr.contains('「') && !hdr.contains('」') && !hdr.contains('<') && !hdr.contains('>'),
                 "hdr[{i}] has forbidden chars: {hdr}"
@@ -4501,5 +4521,67 @@ mod tests {
         st.rt_status.fg_ver_str[..5].copy_from_slice(b"3.1.6");
         assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "AMD FSR 3.1 (3.1.6)");
         assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 3 帧生成 (3.1.6)");
+    }
+
+    #[test]
+    fn test_english_ui_text_covers_every_field_option_and_status() {
+        use crate::ui_lang::{assert_english_ui_text, set_test_english};
+        set_test_english(true);
+        let mut st = GfxSettingsUiState::new();
+        st.session_open = true;
+        st.displays = parse_displays_text(
+            "0|显示器 1 (2560x1440) DISPLAY1|1280x720\n1|主显示器 (1920x1080)|1920x1080\n",
+        );
+        for i in 0..SUBHDR_NAMES.len() as u32 {
+            assert_english_ui_text(&st.format_text_for_hash(H_SUBHDR_BASE + i).unwrap());
+        }
+        for h in [H_GFX_TAB_TITLE, H_FOLD_COLLAPSED, H_FOLD_EXPANDED] {
+            assert_english_ui_text(&st.format_text_for_hash(h).unwrap());
+        }
+        for (fsr, fg, reason, ver, budget, active) in
+            [(1, 1, 0, 4, 16000, 1), (1, 1, 0, 3, 0, 0), (0, 0, 1, 0, 16000, 1), (0, 0, 2, 0, 0, 0),
+             (0, 0, 3, 0, 0, 0), (0, 0, 4, 0, 0, 0), (0, 0, 9, 0, 0, 0), (1, 1, 0, 0, 0, 0)]
+        {
+            st.rt_status.fsr_available = fsr;
+            st.rt_status.fg_available = fg;
+            st.rt_status.fg_unavail_reason = reason;
+            st.rt_status.fsr_ver_major = ver;
+            st.rt_status.fg_ver_major = ver;
+            st.rt_status.vram_budget_mb = budget;
+            st.rt_status.vram_used_mb = 15900;
+            st.rt_status.vram_est_delta_mb = 200;
+            st.rt_status.rollback_active = active;
+            st.rt_status.restart_required = active;
+            for &f in ALL_FIELDS {
+                assert_english_ui_text(&st.format_text_for_hash(H_NAME_BASE + f as u32).unwrap());
+                assert_english_ui_text(&st.format_text_for_hash(st.act_name_hash(f)).unwrap());
+                assert_english_ui_text(&st.format_text_for_hash(st.desc_hash(f)).unwrap());
+                for v in 0..6 {
+                    let label = st.format_stepper_value_for(f, v);
+                    if !label.is_empty() {
+                        assert_english_ui_text(&label);
+                    }
+                }
+            }
+        }
+        assert_eq!(st.format_stepper_value_for(GfxField::OutputMonitor, 0), "Monitor 1 (2560x1440)");
+        assert_eq!(
+            st.format_stepper_value_for(GfxField::OutputMonitor, 1),
+            "Primary Monitor (1920x1080)"
+        );
+        set_test_english(false);
+    }
+
+    #[test]
+    fn test_language_change_keeps_previously_returned_pointers_valid() {
+        use crate::ui_lang::set_test_english;
+        let read = |p| unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+        let mut st = GfxSettingsUiState::new();
+        let zh = st.resolve_cstr_ptr(H_GFX_TAB_TITLE);
+        set_test_english(true);
+        let en = st.resolve_cstr_ptr(H_GFX_TAB_TITLE);
+        set_test_english(false);
+        assert_eq!((read(zh), read(en)), ("画质".to_owned(), "Graphics".to_owned()));
+        assert_eq!(st.resolve_cstr_ptr(H_GFX_TAB_TITLE), zh);
     }
 }

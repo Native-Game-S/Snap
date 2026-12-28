@@ -97,3 +97,4 @@
 - 选择保存为 `launcher_prefs.txt` 的 `language=zh|en`。用户没有选过时跟随 Windows 显示语言：中文系统为中文，其他为英文。
 - 文本表在 `tools/installer/LauncherLocalization.cs`，以中文原文为键。新增界面、错误或日志文本时写 `Loc.T("中文")` 并在表中补英文；缺少英文条目时显示中文。不要把 `Loc.T` 的结果缓存到静态字段，否则切换后不会更新。
 - 文件名（`doomsday启动器.exe`、`使用教程.txt`）不翻译；切换前已写入的日志行保持原语言；子工具自身的输出不翻译。
+- 启动器按钮只影响启动器。游戏内 PC 自有界面（设置页、改键、Mod 管理、右侧按键提示）的语言见 [`PC_INPUT.md`](PC_INPUT.md) 的“PC 自有界面语言”。

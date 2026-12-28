@@ -27,3 +27,4 @@ mod pc_xma2;
 #[allow(dead_code)]
 pub(crate) mod pc_v2_layout;
 mod pc_xgameruntime;
+mod ui_lang;
