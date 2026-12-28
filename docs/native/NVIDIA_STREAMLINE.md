@@ -1,6 +1,6 @@
 # NVIDIA DLSS、DLSS 帧生成与 Reflex（`NVIDIA_STREAMLINE.md`）
 
-> 状态：用户已在一台 RTX 机器（4K）上确认 DLSS 75%（2880×1620→3840×2160）与 DLSS 帧生成 x2 可运行：OSD 截图 `Nat 42 (23.6ms) -> Disp 85`（当时的 `Disp` 为原生帧率 × 2 的推算值）。**即时开关（§3）尚未在真卡上运行**，仅经编译与 Wine 单元测试；RTX 4090 上收到帧生成 / Reflex 开启时切换画质预设崩溃的反馈，首个候选修复无效，用户确认第二版修复可用（见 [`OPEN_ISSUES.md`](OPEN_ISSUES.md) 末节）。真卡清单见 §6。
+> 状态：用户已在一台 RTX 机器（4K）上确认 DLSS 75%（2880×1620→3840×2160）与 DLSS 帧生成 x2 可运行：OSD 截图 `Nat 42 (23.6ms) -> Disp 85`（当时的 `Disp` 为原生帧率 × 2 的推算值）。用户随后在 RTX 4090 / Ryzen 9 9950X3D / 32 GB 内存上实测本功能，反馈全部正常，**包括 MFG Unlocker**（口述，无日志与帧耗时数据；范围见 §5）；RTX 4090 上收到帧生成 / Reflex 开启时切换画质预设崩溃的反馈，首个候选修复无效，用户确认第二版修复可用（见 [`OPEN_ISSUES.md`](OPEN_ISSUES.md) 末节）。真卡清单见 §6。
 
 ## 1. 功能与开关
 
@@ -72,7 +72,8 @@
 - Streamline 2.14.16 官方头文件编译出的结构体大小、偏移、枚举值与 Rust 侧一致。
 - `gta6_native`（Wine，windows-gnu，合入 0.1.2 后）：170 项中 158 通过、12 失败；接入前同环境失败的是**同样 12 项**。
 - `gta6_platform`（同上）：129 项中 126 通过、3 失败（NTFS junction、WMA 解码 MFT、依赖中文系统区域的 `test_ctext_dynamic_hashes_and_capture_text`）；未含本功能的 0.1.2 原版在同环境失败的是**同样 3 项**。
-- 未做：MSVC 发布构建、WARP、即时开关的真卡运行、3D 稳态帧耗时。
+- 真卡（用户口述，RTX 4090 / Ryzen 9 9950X3D / 32 GB 内存；DLL 由用户在本机以 `x86_64-pc-windows-msvc` 工具链发布构建）：DLSS、DLSS 帧生成、Reflex、MFG Unlocker、启动器“运行库”页与切换画质预设均正常。未附日志，也未逐条对应 §6 清单，§6 中需核对日志或测量的项目仍待完成。
+- 未做：MSVC 下的单元测试、WARP、3D 稳态帧耗时（含会话空载开销）、其他型号 N 卡（含 RTX 30 / 20 上的 MFG Unlocker）。
 
 ## 6. 真卡验收清单
 
