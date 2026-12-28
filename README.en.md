@@ -431,6 +431,8 @@ $wpf = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
     /out:doomsday启动器.exe `
     tools\installer\Program.cs `
     tools\installer\LauncherDirectionH.cs `
+    tools\installer\LauncherStrings.cs `
+    tools\installer\LauncherRuntimes.cs `
     tools\installer\NvProfile.cs
 ```
 

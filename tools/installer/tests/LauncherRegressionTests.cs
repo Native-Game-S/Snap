@@ -2641,6 +2641,14 @@ namespace GTA6Launcher
                         Assert(form.CurrentTab == LauncherTab.Log && form.LogText.Contains("levels.rpf") && Math.Abs(form.Height - 580.0) < 0.1,
                             "ui_h_state_log_view_populated");
 
+                        // Runtime page
+                        form.InjectDemoUiStateForVerification("runtime");
+                        string rtSl = form.RuntimeRowTextForTest(0), rtMfg = form.RuntimeRowTextForTest(1);
+                        Assert(form.CurrentTab == LauncherTab.Runtime && !form.IsRuntimeBusy && Math.Abs(form.Height - 580.0) < 0.1
+                            && rtSl.Contains("NVIDIA Streamline 2.14.16") && rtSl.Contains("assets\\streamline") && rtSl.Contains("42%")
+                            && rtMfg.Contains("MFG Unlocker 1.8.2") && rtMfg.Contains("assets\\mfg") && rtMfg.Contains("已安装 1.8.2 · CRC 正常"),
+                            "ui_h_state_runtime_page", rtSl + rtMfg);
+
                         // Alert state
                         form.InjectDemoUiStateForVerification("alert");
                         Assert(form.CurrentTab == LauncherTab.Config && form.HasActiveError
@@ -2671,6 +2679,123 @@ namespace GTA6Launcher
             sta.Start();
             sta.Join();
             Assert(staErr == null, "ui_h_sta_suite_completed_without_exception", staErr == null ? "" : staErr.ToString());
+        }
+
+        private static byte[] MakeRuntimeZip(string[] names, byte[][] bodies) {
+            using (var ms = new MemoryStream()) {
+                using (var za = new ZipArchive(ms, ZipArchiveMode.Create, true)) {
+                    for (int i = 0; i < names.Length; i++) {
+                        using (Stream st = za.CreateEntry(names[i]).Open()) st.Write(bodies[i], 0, bodies[i].Length);
+                    }
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private static string Sha256Bytes(byte[] data) {
+            using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
+        }
+
+        private static void TestRuntimeDownloads(string workDir) {
+            Console.WriteLine("=== [RUNTIME] Streamline / MFG Unlocker download, placement, rollback & temp cleanup ===");
+            string root = Path.Combine(workDir, "runtime_tests");
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            string assets = Path.Combine(root, "assets");
+            Directory.CreateDirectory(assets);
+
+            // Pinned packages: official HTTPS release URLs, full hashes, only the DLLs the game loads.
+            foreach (RuntimePackage p in new RuntimePackage[] { LauncherForm.StreamlinePackage, LauncherForm.MfgUnlockerPackage }) {
+                bool ok = p.Url.StartsWith("https://github.com/", StringComparison.Ordinal) && p.Url.Contains(p.Version) && p.ZipSha256.Length == 64;
+                foreach (RuntimeFile f in p.Files) ok = ok && f.Sha256.Length == 64 && f.Size > 0 && f.Name.EndsWith(".dll", StringComparison.Ordinal);
+                Assert(ok, "rt_pinned_package_" + p.Folder);
+            }
+            var need = new List<string>(new string[] { "sl.interposer.dll", "sl.common.dll", "sl.pcl.dll", "sl.dlss.dll", "nvngx_dlss.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll", "sl.reflex.dll" });
+            foreach (RuntimeFile f in LauncherForm.StreamlinePackage.Files) need.Remove(f.Name);
+            Assert(need.Count == 0 && LauncherForm.StreamlinePackage.Files.Length == 8
+                && LauncherForm.StreamlinePackage.Folder == "streamline"
+                && LauncherForm.MfgUnlockerPackage.Folder == "mfg" && LauncherForm.MfgUnlockerPackage.Files[0].Name == "MFGUnlocker.dll",
+                "rt_folders_and_names_match_native_loader");
+
+            byte[] a = Encoding.ASCII.GetBytes("new-a"), b = Encoding.ASCII.GetBytes("new-bb");
+            byte[] zip = MakeRuntimeZip(new string[] { "bin/x64/a.dll", "bin/x64/b.dll", "bin/x64/unused.dll", "readme.txt" }, new byte[][] { a, b, a, b });
+            byte[] big = new byte[4 * 1024 * 1024];
+            var routes = new Dictionary<string, Func<byte[]>>();
+            routes["/rt.zip"] = delegate { return LoopbackHttpTestServer.MakeResponse("200 OK", "application/zip", zip); };
+            routes["/big.zip"] = delegate { return LoopbackHttpTestServer.MakeResponse("200 OK", "application/zip", big); };
+            using (var srv = new LoopbackHttpTestServer(routes)) {
+                string url = "http://127.0.0.1:" + srv.Port;
+                var fa = new RuntimeFile("bin/x64/a.dll", a.Length, Sha256Bytes(a));
+                var fb = new RuntimeFile("bin/x64/b.dll", b.Length, Sha256Bytes(b));
+                var pkg = new RuntimePackage("streamline", "1", url + "/rt.zip", zip.Length, Sha256Bytes(zip), fa, fb);
+                string dir = Path.Combine(assets, "streamline");
+                string pa = Path.Combine(dir, "a.dll"), pb = Path.Combine(dir, "b.dll");
+                Func<string> layout = delegate {
+                    var names = new List<string>();
+                    foreach (string f in Directory.GetFileSystemEntries(assets, "*", SearchOption.AllDirectories)) names.Add(f.Substring(assets.Length + 1).Replace('\\', '/'));
+                    names.Sort(StringComparer.Ordinal);
+                    return string.Join(",", names.ToArray());
+                };
+                const string clean = "streamline,streamline/a.dll,streamline/b.dll";
+                string err;
+
+                Assert(LauncherForm.InspectRuntimeStatic(pkg, assets, out err) == RuntimeState.NotInstalled, "rt_state_not_installed");
+                int lastPct = -1;
+                bool installing = false;
+                Assert(LauncherForm.InstallRuntimePackageStatic(pkg, assets, delegate(int pct, long got, long total) { lastPct = pct; }, delegate { installing = true; }, null, out err)
+                    && err == null && lastPct == 100 && installing, "rt_install_ok", err);
+                Assert(layout() == clean, "rt_only_listed_files_and_no_temp", layout());
+                Assert(LauncherForm.InspectRuntimeStatic(pkg, assets, out err) == RuntimeState.Installed, "rt_state_installed");
+
+                File.Delete(pb);
+                Assert(LauncherForm.InspectRuntimeStatic(pkg, assets, out err) == RuntimeState.Incomplete && err == "b.dll", "rt_state_incomplete", err);
+                File.WriteAllText(pb, "bad-bb");
+                Assert(LauncherForm.InspectRuntimeStatic(pkg, assets, out err) == RuntimeState.CheckFailed && err == "b.dll", "rt_state_same_size_wrong_content", err);
+                File.WriteAllText(pa, "old-a");
+                File.WriteAllText(pb, "old-b");
+                Assert(LauncherForm.InspectRuntimeStatic(pkg, assets, out err) == RuntimeState.CheckFailed && err == "a.dll, b.dll", "rt_state_check_failed", err);
+
+                // Failures keep the DLLs that were there and leave no temporary files.
+                var badSha = new RuntimePackage("streamline", "1", pkg.Url, zip.Length, Sha256Bytes(a), fa, fb);
+                Assert(!LauncherForm.InstallRuntimePackageStatic(badSha, assets, null, null, null, out err) && err.Contains("SHA-256")
+                    && layout() == clean && File.ReadAllText(pa) == "old-a", "rt_bad_sha_keeps_old_files", err);
+                var missing = new RuntimePackage("streamline", "1", pkg.Url, zip.Length, pkg.ZipSha256, fa, new RuntimeFile("bin/x64/gone.dll", 1, fb.Sha256));
+                Assert(!LauncherForm.InstallRuntimePackageStatic(missing, assets, null, null, null, out err) && err.Contains("gone.dll")
+                    && layout() == clean && File.ReadAllText(pa) == "old-a", "rt_missing_entry_keeps_old_files", err);
+                var http404 = new RuntimePackage("streamline", "1", url + "/none.zip", zip.Length, pkg.ZipSha256, fa, fb);
+                Assert(!LauncherForm.InstallRuntimePackageStatic(http404, assets, null, null, null, out err) && !string.IsNullOrEmpty(err)
+                    && layout() == clean, "rt_http_404_leaves_no_temp", err);
+
+                var bigPkg = new RuntimePackage("streamline", "1", url + "/big.zip", big.Length, Sha256Bytes(big), fa, fb);
+                bool cancel = false, sawTemp = false;
+                Assert(!LauncherForm.InstallRuntimePackageStatic(bigPkg, assets, delegate(int pct, long got, long total) {
+                        if (pct >= 20) { cancel = true; sawTemp = Directory.Exists(LauncherForm.RuntimeTempDirStatic(bigPkg, assets)); }
+                    }, null, delegate { return cancel; }, out err)
+                    && sawTemp && layout() == clean && File.ReadAllText(pa) == "old-a", "rt_cancel_removes_partial_download", err);
+
+                using (new FileStream(pb, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                    Assert(!LauncherForm.InstallRuntimePackageStatic(pkg, assets, null, null, null, out err) && err == LauncherStrings.T("rt.err.in_use")
+                        && File.ReadAllText(pa) == "old-a", "rt_files_in_use_refused", err);
+                }
+                Assert(layout() == clean, "rt_files_in_use_no_temp", layout());
+
+                // b.dll cannot be placed (a folder has its name): a.dll must come back.
+                File.Delete(pb);
+                Directory.CreateDirectory(pb);
+                Assert(!LauncherForm.InstallRuntimePackageStatic(pkg, assets, null, null, null, out err)
+                    && File.ReadAllText(pa) == "old-a" && Directory.Exists(pb) && layout() == clean, "rt_failed_replace_rolls_back", err);
+                Directory.Delete(pb);
+
+                // Leftovers of a killed launcher; other files in the folder are not touched.
+                string stale = LauncherForm.RuntimeTempDirStatic(pkg, assets);
+                Directory.CreateDirectory(Path.Combine(stale, "old"));
+                File.WriteAllText(Path.Combine(stale, "package.zip"), "partial");
+                LauncherForm.CleanupRuntimeTempStatic(assets);
+                Assert(!Directory.Exists(stale) && File.Exists(pa), "rt_stale_temp_removed_at_start");
+                File.WriteAllText(Path.Combine(dir, "user.txt"), "keep");
+                Assert(LauncherForm.InstallRuntimePackageStatic(pkg, assets, null, null, null, out err)
+                    && LauncherForm.InspectRuntimeStatic(pkg, assets, out err) == RuntimeState.Installed
+                    && layout() == clean + ",streamline/user.txt", "rt_reinstall_over_other_version", err);
+            }
         }
 
         private static void TestLauncherI18n(string workDir) {
@@ -2954,6 +3079,7 @@ namespace GTA6Launcher
             TestDisplayModeAndUnifiedPrefs();
             TestAutoUpdateCoreAndSecurity(workDir);
             TestDirectionHUiAndAnimations(workDir);
+            TestRuntimeDownloads(workDir);
             TestLauncherI18n(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,

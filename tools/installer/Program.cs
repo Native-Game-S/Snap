@@ -674,6 +674,7 @@ namespace GTA6Launcher {
                 ProbeGpu();
                 ProbeRamInfo();
                 ValidateOutputFolder();
+                CleanupRuntimeTempStatic(_assetsDir);
                 LoadLauncherPrefs();
                 // If output folder is an existing install and source is still empty, restore source from output\build\launcher_config.txt
                 if (_outputValid && string.IsNullOrWhiteSpace(_txtSource.Text) && File.Exists(_configPath)) {
@@ -766,7 +767,7 @@ namespace GTA6Launcher {
                     }
                 }
                 bool en = LauncherStrings.IsEnglish;
-                // Capture all 7 Direction H visual states cleanly on the hidden desktop
+                // Capture all 8 Direction H visual states cleanly on the hidden desktop
                 InjectDemoUiStateForVerification("ready");
                 CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "01_ready.png" : "01_就绪.png"), dpiScale);
 
@@ -790,6 +791,9 @@ namespace GTA6Launcher {
                 SetHelpModalVisible(true, false);
                 CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "07_guide_modal.png" : "07_操作表弹窗.png"), dpiScale);
                 SetHelpModalVisible(false, false);
+
+                InjectDemoUiStateForVerification("runtime");
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "08_runtime.png" : "08_运行库.png"), dpiScale);
 
                 AutoExitCode = 0;
             } catch (Exception ex) {
@@ -846,6 +850,7 @@ namespace GTA6Launcher {
             }
             _updateCancelRequested = true;
             _isClosingOrClosed = true;
+            StopRuntimeDownloadForExit();
         }
 
         private void OnToggleLogClicked(object sender, EventArgs e) {
@@ -3300,8 +3305,8 @@ namespace GTA6Launcher {
         }
 
         private void ApplyStagedUpdateAndRestart(bool interactive) {
-            if (_busy) {
-                AppendLog("[UPDATE] APPLY_DEFERRED: launcher is busy (conversion or game running)");
+            if (_busy || IsRuntimeBusy) {
+                AppendLog("[UPDATE] APPLY_DEFERRED: launcher is busy (conversion, game running or runtime download)");
                 if (interactive) {
                     MessageBox.Show(this, LauncherStrings.T("msg.upd_busy.body"), LauncherStrings.T("msg.upd_busy.title"), MessageBoxButton.OK, MessageBoxImage.Information);
                 } else if (_autoUpdateApply) {
@@ -4505,10 +4510,12 @@ namespace GTA6Launcher {
                 HideErrorImmediate();
             }
 
+            RenderRuntimeRows();
+
             _txtSource.IsEnabled = !_busy;
             _btnBrowse.IsEnabled = !_busy;
-            _txtOutput.IsEnabled = !_busy;
-            _btnBrowseOutput.IsEnabled = !_busy;
+            _txtOutput.IsEnabled = !_busy && !IsRuntimeBusy;
+            _btnBrowseOutput.IsEnabled = !_busy && !IsRuntimeBusy;
             if (_cmbDisplayMode != null) _cmbDisplayMode.IsEnabled = !_busy;
             if (_txtCustomRes != null) _txtCustomRes.IsEnabled = !_busy;
             if (_btnApplyCustomRes != null) _btnApplyCustomRes.IsEnabled = !_busy;
@@ -4516,7 +4523,7 @@ namespace GTA6Launcher {
                 bool hasStaged;
                 lock (_updateStateLock) { hasStaged = (_stagedManifest != null && !string.IsNullOrEmpty(_stagedDir)); }
                 _btnApplyUpdate.Visibility = hasStaged ? Visibility.Visible : Visibility.Collapsed;
-                _btnApplyUpdate.IsEnabled = hasStaged && !_busy && !_updateInProgress;
+                _btnApplyUpdate.IsEnabled = hasStaged && !_busy && !IsRuntimeBusy && !_updateInProgress;
             }
             _btnExportLogs.IsEnabled = true;
 
@@ -4600,6 +4607,12 @@ namespace GTA6Launcher {
                 _btnConvert.IsEnabled = hwOk && _outputValid && _pathLenOk && _diskOk && (_sourceValid || IsCoreStepsDone());
             }
 
+            if (IsRuntimeBusy) {
+                // Neither may start while DLLs in the game folder are being replaced.
+                playReady = false;
+                _btnConvert.IsEnabled = false;
+                _lblStepStatus.Text = LauncherStrings.T("rt.home.busy");
+            }
             _btnPlay.IsEnabled = playReady;
             StylePrimaryActionButtons(_btnConvert.IsEnabled, playReady, allDone, false);
             RefreshHomeTelemetryStrip();
@@ -4808,7 +4821,7 @@ namespace GTA6Launcher {
         }
 
         private void OnConvertClicked(object sender, EventArgs e) {
-            if (_busy) return;
+            if (_busy || IsRuntimeBusy) return;
             HideError();
             ProbeGpu();
             ProbeRamInfo();
@@ -4843,7 +4856,7 @@ namespace GTA6Launcher {
         }
 
         private void OnPlayClicked(object sender, EventArgs e) {
-            if (_busy) return;
+            if (_busy || IsRuntimeBusy) return;
             HideError();
             ProbeGpu();
             ProbeRamInfo();

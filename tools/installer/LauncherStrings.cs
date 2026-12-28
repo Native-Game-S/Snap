@@ -231,6 +231,7 @@ namespace GTA6Launcher {
             Add("win.title", "doomsday — 安装与启动器 ({0})", "doomsday — Installer & Launcher ({0})");
             Add("nav.home", "启动", "Launch");
             Add("nav.config", "配置与硬件", "Config & HW");
+            Add("nav.runtime", "运行库", "Runtime");
             Add("nav.log", "日志", "Logs");
             Add("top.help", "操作表", "Guide");
             Add("top.min.tooltip", "最小化", "Minimize");
@@ -707,6 +708,37 @@ namespace GTA6Launcher {
             Add("upd.fetch.too_large", "清单文件超过 1 MB 上限", "Manifest exceeds 1 MB limit");
             Add("upd.fetch.timeout", "连接或请求超时", "Connection or request timed out");
             Add("upd.fetch.req_timeout", "请求超时", "Request timed out");
+
+            Add("rt.kicker", "04 // 可选运行库", "04 // OPTIONAL RUNTIMES");
+            Add("rt.intro", "均为可选，仅用于 GeForce RTX 显卡。点击下载后自动放入游戏目录，然后在游戏的图形设置中开启。", "Optional, for GeForce RTX cards only. Each download goes into the game folder; then turn the feature on in the game's graphics settings.");
+            Add("rt.foot", "下载内容会校验 SHA-256；安装包与临时文件在完成后自动删除。文件受各自作者的许可条款约束。", "Downloads are checked by SHA-256; the package and all temporary files are deleted afterwards. The files are covered by their authors' own licenses.");
+            Add("rt.details", "{0} · 下载 {1} MB · {2} 个文件 → {3}", "{0} · {1} MB download · files: {2} -> {3}");
+            Add("rt.sl.title", "NVIDIA Streamline {0}", "NVIDIA Streamline {0}");
+            Add("rt.sl.desc", "DLSS / DLAA、DLSS 帧生成与 Reflex 所需的 NVIDIA 官方正式版文件。", "Official NVIDIA release files needed for DLSS / DLAA, DLSS Frame Generation and Reflex.");
+            Add("rt.mfg.title", "MFG Unlocker {0}（第三方）", "MFG Unlocker {0} (third-party)");
+            Add("rt.mfg.desc", "在 RTX 40、RTX 30 和 RTX 20 系列显卡上解锁 DLSS 多帧生成，固定倍数最高 6x。需要先安装上面的 Streamline，非 NVIDIA 组件；在游戏设置中开启后需重启游戏。", "Unlocks DLSS Multi Frame Generation controls on RTX 40, RTX 30 and RTX 20 series GPUs, with fixed multipliers up to 6x. Needs Streamline above; not an NVIDIA component. Turn it on in the game's settings, then restart the game.");
+            Add("rt.st.checking", "正在校验 CRC…", "Checking CRC...");
+            Add("rt.st.none", "未安装", "Not installed");
+            Add("rt.st.incomplete", "缺少文件：{0}。请重新安装。", "Missing files: {0}. Reinstall to fix it.");
+            Add("rt.st.bad", "CRC 错误（SHA-256）：{0}。文件损坏或版本不同，请重新安装。", "CRC ERROR (SHA-256): {0}. Damaged or a different version; reinstall to fix it.");
+            Add("rt.st.installed", "已安装 {0} · CRC 正常（SHA-256）", "Installed: {0} · CRC OK (SHA-256)");
+            Add("rt.st.no_output", "请先在“配置与硬件”中设置输出目录", "Set the output directory in Config & HW first");
+            Add("rt.st.downloading", "正在下载 {0}%（{1} / {2} MB）", "Downloading {0}% ({1} / {2} MB)");
+            Add("rt.st.installing", "正在安装…", "Installing...");
+            Add("rt.st.canceling", "正在取消…", "Canceling...");
+            Add("rt.btn.download", "下载并安装", "Download");
+            Add("rt.btn.reinstall", "重新安装", "Reinstall");
+            Add("rt.btn.installed", "已安装", "Installed");
+            Add("rt.btn.cancel", "取消", "Cancel");
+            Add("rt.home.busy", "正在下载运行库，完成后即可继续", "Runtime download in progress; you can continue when it finishes");
+            Add("rt.err.in_use", "文件正在使用中，请关闭游戏后重试", "The files are in use; close the game and try again");
+            Add("rt.err.temp", "无法删除临时文件夹：{0}", "Could not delete the temporary folder: {0}");
+            Add("rt.err.entry", "安装包中缺少预期的文件：{0}", "The package does not contain the expected file: {0}");
+            Add("rt.err.failed", "安装失败：{0}", "Installation failed: {0}");
+            Add("rt.log.check", "[RUNTIME] {0} 校验未通过：{1}", "[RUNTIME] {0} check failed: {1}");
+            Add("rt.log.start", "[RUNTIME] 下载 {0} -> {1}", "[RUNTIME] Downloading {0} -> {1}");
+            Add("rt.log.done", "[RUNTIME] {0} {1} 已安装，临时文件已删除", "[RUNTIME] {0} {1} installed, temporary files deleted");
+            Add("rt.log.failed", "[RUNTIME] {0} 未安装：{1}", "[RUNTIME] {0} not installed: {1}");
 
             Add("upd.dl.http_err", "下载返回 HTTP {0}", "Download returned HTTP {0}");
             Add("upd.dl.size_mismatch", "下载文件大小不符（服务器={0}, 清单={1}）", "Download size mismatch (server={0}, manifest={1})");

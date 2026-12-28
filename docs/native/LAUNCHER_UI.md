@@ -14,7 +14,7 @@
 
 ### 编译与可复现性
 - 编译器：`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`（C# 5.0 语法，`/warnaserror+ /target:winexe /platform:x64 /optimize+ /debug- /utf8output`）。
-- 源文件：`tools/installer/Program.cs` + `tools/installer/LauncherDirectionH.cs`（`partial class LauncherForm : System.Windows.Window`）+ `tools/installer/LauncherStrings.cs`（中英双语资源表与语言切换）+ `scripts/portable/NvProfile.cs`。
+- 源文件：`tools/installer/Program.cs` + `tools/installer/LauncherDirectionH.cs`（`partial class LauncherForm : System.Windows.Window`）+ `tools/installer/LauncherRuntimes.cs`（“运行库”页与下载）+ `tools/installer/LauncherStrings.cs`（中英双语资源表与语言切换）+ `scripts/portable/NvProfile.cs`。
 - 文件夹选择器仅在点击「浏览…」时按需调用 `System.Windows.Forms.FolderBrowserDialog`（经 `WindowInteropHelper` 绑定 WPF 所有者句柄），窗口本体零 WinForms 界面元素。
 - 确定性构建：经 `scripts/package_playtest.ps1` 的 `Normalize-ManagedPe` 归一化 PE `TimeDateStamp` 与 CLR MVID 后，间隔双遍独立编译产物 **246,784 字节逐字节完全一致**（实测双遍 SHA-256 均为 `8B7F2B4870696530074944B4A090C96AE926C6D70B43AC191F064A4C34F74E17`，`BYTE_IDENTICAL=True`），零本机路径/用户名泄漏。
 
@@ -29,7 +29,8 @@
 | 原 WinForms 控件/功能 | 方向 H 归属视图 | 新控件与交互说明 |
 | :--- | :--- | :--- |
 | 窗口标题 / 最小化 / 关闭 | 顶部悬浮栏 | 钛金属 `D` 徽章 + `doomsday — 安装与启动器 (<rev>)` + 拖拽移动 + 圆形最小化/关闭按钮 |
-| 顶部导航切换 | 顶部居中胶囊 | iOS 磨砂三段胶囊：`启动` / `配置与硬件` / `日志`（`Esc` 返回主舞台或关闭弹窗） |
+| 顶部导航切换 | 顶部居中胶囊 | iOS 磨砂四段胶囊：`启动` / `配置与硬件` / `运行库` / `日志`（`Esc` 返回主舞台或关闭弹窗） |
+| 下载 NVIDIA Streamline / MFG Unlocker | `运行库` 全页 | 见 [`NVIDIA_STREAMLINE.md`](NVIDIA_STREAMLINE.md) §2：下载、校验、只放入所需 DLL、删除临时文件；下载期间不能启动游戏或转译 |
 | 游戏本体目录 / 浏览 / 状态 | `配置与硬件` 左列 `01` | `_txtSource` + `_btnBrowse` + `_lblSourceStatus`（保留 88 项 1.0.2.1 预检与重叠拦截） |
 | 游戏转译目录 / 浏览 / 状态 | `配置与硬件` 左列 `01` | `_txtOutput` + `_btnBrowseOutput` + `_lblOutputStatus` + 盘型徽章（NVMe/SSD/HDD/重叠） |
 | 显卡 / CPU / 内存 / 磁盘 4 项检测 | `启动` 单行遥测条 + `配置与硬件` 右列 `03` | 主舞台以可点击单行状态胶囊展示摘要；配置舱以 4 行细线列表呈现完整检测信息与徽章 |

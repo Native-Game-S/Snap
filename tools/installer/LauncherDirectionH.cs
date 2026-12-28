@@ -20,7 +20,8 @@ namespace GTA6Launcher {
     internal enum LauncherTab {
         Home = 0,
         Config = 1,
-        Log = 2
+        Log = 2,
+        Runtime = 3
     }
 
     internal enum UiSemanticTone {
@@ -347,24 +348,28 @@ namespace GTA6Launcher {
             // Outer chrome container (top bar + view host)
             var chromeDock = new DockPanel { LastChildFill = true };
 
-            // Layer 1: Minimal Floating Header with 3-Segment Frosted Nav
+            // Layer 1: Minimal Floating Header with 4-Segment Frosted Nav
             Grid topBar = BuildTopBar();
             DockPanel.SetDock(topBar, Dock.Top);
             chromeDock.Children.Add(topBar);
 
-            // Layer 2: Fixed-size View Host (Home / Config / Log)
+            // Layer 2: Fixed-size View Host (Home / Config / Runtime / Log)
             var viewHost = new Grid { ClipToBounds = true };
             _viewHome = BuildHomeView();
             _viewConfig = BuildConfigView();
+            _viewRuntime = BuildRuntimeView();
             _viewLog = BuildLogView();
 
             _viewConfig.Visibility = Visibility.Collapsed;
             _viewConfig.Opacity = 0.0;
+            _viewRuntime.Visibility = Visibility.Collapsed;
+            _viewRuntime.Opacity = 0.0;
             _viewLog.Visibility = Visibility.Collapsed;
             _viewLog.Opacity = 0.0;
 
             viewHost.Children.Add(_viewHome);
             viewHost.Children.Add(_viewConfig);
+            viewHost.Children.Add(_viewRuntime);
             viewHost.Children.Add(_viewLog);
             chromeDock.Children.Add(viewHost);
             _rootGrid.Children.Add(chromeDock);
@@ -669,7 +674,7 @@ namespace GTA6Launcher {
             leftStack.Children.Add(_lblWinTitle);
             bar.Children.Add(leftStack);
 
-            // Center: Floating iOS Frosted 3-Segment Nav Capsule
+            // Center: Floating iOS Frosted 4-Segment Nav Capsule
             var segOuter = new Border {
                 Height = 32,
                 CornerRadius = new CornerRadius(16),
@@ -702,6 +707,11 @@ namespace GTA6Launcher {
             _btnNavConfig.Margin = new Thickness(2, 0, 0, 0);
             _btnNavConfig.Click += delegate { SwitchTab(LauncherTab.Config, true); };
 
+            _lblNavRuntime = new TextBlock { Text = LauncherStrings.T("nav.runtime"), VerticalAlignment = VerticalAlignment.Center };
+            _btnNavRuntime = CreateSegButton(_lblNavRuntime, false);
+            _btnNavRuntime.Margin = new Thickness(2, 0, 0, 0);
+            _btnNavRuntime.Click += delegate { SwitchTab(LauncherTab.Runtime, true); };
+
             _lblNavLog = new TextBlock { Text = LauncherStrings.T("nav.log"), VerticalAlignment = VerticalAlignment.Center };
             _btnNavLog = CreateSegButton(_lblNavLog, false);
             _btnNavLog.Margin = new Thickness(2, 0, 0, 0);
@@ -709,6 +719,7 @@ namespace GTA6Launcher {
 
             segPanel.Children.Add(_btnNavHome);
             segPanel.Children.Add(_btnNavConfig);
+            segPanel.Children.Add(_btnNavRuntime);
             segPanel.Children.Add(_btnNavLog);
             segOuter.Child = segPanel;
             bar.Children.Add(segOuter);
@@ -1783,6 +1794,7 @@ namespace GTA6Launcher {
 
             StyleSegButton(_btnNavHome, tab == LauncherTab.Home);
             StyleSegButton(_btnNavConfig, tab == LauncherTab.Config);
+            StyleSegButton(_btnNavRuntime, tab == LauncherTab.Runtime);
             StyleSegButton(_btnNavLog, tab == LauncherTab.Log);
 
             // Background Eclipse depth-of-field blur & subtle zoom when leaving Home Stage
@@ -1809,7 +1821,9 @@ namespace GTA6Launcher {
 
             SetViewVisible(_viewHome, tab == LauncherTab.Home, animate);
             SetViewVisible(_viewConfig, tab == LauncherTab.Config, animate);
+            SetViewVisible(_viewRuntime, tab == LauncherTab.Runtime, animate);
             SetViewVisible(_viewLog, tab == LauncherTab.Log, animate);
+            if (tab == LauncherTab.Runtime && !IsRuntimeBusy && string.IsNullOrEmpty(_activeDemoMode)) RefreshRuntimeStatus();
 
             if (tab == LauncherTab.Log && _txtLog != null) {
                 RefreshLogTextBoxDisplay();
@@ -2320,6 +2334,8 @@ namespace GTA6Launcher {
                 if (_lblHwKeyDisk != null) _lblHwKeyDisk.Text = LauncherStrings.T("cfg.hw.disk_key");
                 if (_lblConfigFootHint != null) _lblConfigFootHint.Text = LauncherStrings.T("cfg.foot.saved");
                 if (_btnConfigBack != null) _btnConfigBack.Content = LauncherStrings.T("cfg.foot.back");
+
+                ApplyRuntimeTexts();
 
                 // Log view static elements
                 if (_btnLogFoldToggle != null) _btnLogFoldToggle.Content = LauncherStrings.T(_logCompactTail ? "log.btn.full" : "log.btn.compact");
@@ -3203,6 +3219,18 @@ namespace GTA6Launcher {
                 InjectDemoUiStateForVerification("ready");
                 _activeDemoMode = "config";
                 SwitchTab(LauncherTab.Config, false);
+            } else if (string.Equals(mode, "runtime", StringComparison.OrdinalIgnoreCase)) {
+                InjectDemoUiStateForVerification("ready");
+                _activeDemoMode = "runtime";
+                _runtimeRows[0].State = RuntimeState.NotInstalled;
+                _runtimeRows[0].Checked = true;
+                _runtimeRows[1].State = RuntimeState.Installed;
+                _runtimeRows[1].Checked = true;
+                _runtimeActive = _runtimeRows[0];
+                _runtimePct = 42;
+                RenderRuntimeRows();
+                _runtimeActive = null;
+                SwitchTab(LauncherTab.Runtime, false);
             } else if (string.Equals(mode, "log", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("converting");
                 _activeDemoMode = "log";

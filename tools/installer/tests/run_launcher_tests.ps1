@@ -4,7 +4,7 @@ Standalone build and regression test runner for the open-source doomsday launche
 
 .DESCRIPTION
 Compiles the public launcher UI shell (tools/installer/Program.cs, LauncherDirectionH.cs,
-LauncherStrings.cs, NvProfile.cs, app.manifest) with /warnaserror+ and /define:GITHUB_RELEASE, then builds and
+LauncherStrings.cs, LauncherRuntimes.cs, NvProfile.cs, app.manifest) with /warnaserror+ and /define:GITHUB_RELEASE, then builds and
 runs the standalone LauncherRegressionTests suite into an isolated temporary directory.
 #>
 param(
@@ -44,6 +44,7 @@ try {
         (Join-Path $installerDir 'Program.cs') `
         (Join-Path $installerDir 'LauncherDirectionH.cs') `
         (Join-Path $installerDir 'LauncherStrings.cs') `
+        (Join-Path $installerDir 'LauncherRuntimes.cs') `
         (Join-Path $installerDir 'NvProfile.cs')
     if ($LASTEXITCODE -ne 0) { throw "Launcher UI shell csc build failed (exit $LASTEXITCODE)" }
     $guiSize = (Get-Item -LiteralPath $guiExe).Length
@@ -65,6 +66,7 @@ try {
         (Join-Path $installerDir 'Program.cs') `
         (Join-Path $installerDir 'LauncherDirectionH.cs') `
         (Join-Path $installerDir 'LauncherStrings.cs') `
+        (Join-Path $installerDir 'LauncherRuntimes.cs') `
         (Join-Path $installerDir 'NvProfile.cs')
     if ($LASTEXITCODE -ne 0) { throw "LauncherRegressionTests csc build failed (exit $LASTEXITCODE)" }
 

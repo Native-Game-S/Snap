@@ -20,9 +20,14 @@
 - DLSS 帧生成会自动开启 Reflex；选中期间菜单只提供“开启 / 开启 + 增强”，离开后恢复之前的 Reflex 设置。曾试过允许关闭：用户在 RTX 真卡上反馈，设为关闭后 Reflex 仍会恢复开启（SDK 头文件亦要求开启），故撤回。x3 及以上受驱动上报的 `numFramesToGenerateMax` 限制，超出时降到该上限；菜单只列出上限以内的倍数。
 - DLSS 帧生成与 AMD FSR 帧生成互斥，但可即时互换：选 FSR 帧生成时先卸载 DLSS 帧生成插件。FSR 超分不受影响。
 
-## 2. 需要用户自备的文件
+## 2. 需要的文件
 
-仓库与发行包**不含** NVIDIA DLL。从 NVIDIA 官方 [Streamline Releases](https://github.com/NVIDIA-RTX/Streamline/releases) 取 `bin/x64` 的**正式签名版**（不是 `development` 目录），接口按 2.14.x 头文件编写。放入游戏 EXE 同级的 `streamline\`：
+仓库与发行包**不含** NVIDIA DLL。两种放入方式：
+
+- **启动器“运行库”页（推荐）**：点“下载并安装”，从 NVIDIA 官方 GitHub 发布页下载 Streamline 2.14.16，从作者的 GitHub 发布页下载 MFG Unlocker 1.8.2，只把下列 DLL 放入输出目录的 `assets\streamline` 与 `assets\mfg`。URL、大小与 SHA-256 固定在 `tools/installer/LauncherRuntimes.cs`；校验失败、取消或文件被占用时保留原有 DLL。每次打开该页都会校验已安装的 DLL：正常显示“CRC 正常（SHA-256）”；缺失或不符（损坏或版本不同）时列出文件名，按钮变为“重新安装”。下载与解压只使用 `assets\.runtime_tmp_*`，成功、失败、取消或关闭窗口后都删除；若启动器被强行结束，下次启动时删除。
+- **手动**：按下文放置。
+
+手动放置时，从 NVIDIA 官方 [Streamline Releases](https://github.com/NVIDIA-RTX/Streamline/releases) 取 `bin/x64` 的**正式签名版**（不是 `development` 目录），接口按 2.14.x 头文件编写。放入游戏 EXE 同级的 `streamline\`：
 
 | 功能 | 文件 |
 |---|---|
@@ -41,7 +46,7 @@
 
 [MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker)（MIT，内含 Intel XeSS 数据）按其作者说明，可在 RTX 40、RTX 30 和 RTX 20 系列显卡上解锁 DLSS 多帧生成，固定倍数最高 6x。它**不是** NVIDIA 或本项目的组件，仓库与发行包不含该文件。
 
-- 用户自行将 `MFGUnlocker.dll` 放入游戏 `assets\mfg\`（即 EXE 同级的 `mfg\`，与 NVIDIA DLL 分开），**保持原名**；不要再按其说明改名为 `version.dll` 等放在 EXE 旁，否则会重复加载。
+- 由启动器“运行库”页下载，或用户自行将 `MFGUnlocker.dll` 放入游戏 `assets\mfg\`（即 EXE 同级的 `mfg\`，与 NVIDIA DLL 分开），**保持原名**；不要再按其说明改名为 `version.dll` 等放在 EXE 旁，否则会重复加载。
 - 设置默认关闭；N 卡且 Streamline 与该文件齐全时可开启，不要求 DLSS 帧生成已可用（RTX 30 / 20 要在它加载后才会上报支持，此路径未在真卡上验证）。开启后**下次启动**才在 `sl.interposer.dll` 之前加载；它会把自己固定在进程内，因此关闭也要重启。日志记录路径与结果。
 - 它在内存中修改 NVIDIA 代码，不做签名校验；游戏因此无法启动时，删除 `assets\mfg` 文件夹即可。登记为 **BD-019**，不属于本项目的验收范围。
 - 倍数上限仍取驱动上报值；它自带的菜单（默认 Backspace）改动的倍数不会回写本游戏设置。
