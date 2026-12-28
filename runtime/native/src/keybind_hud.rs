@@ -1117,7 +1117,12 @@ fn rasterize_keybind_hud(
         0.72,
     );
     if let Some(ref g) = gdi {
-        let hint = "隐藏提示";
+        // Same language as the platform DLL's rows (its Chinese header always contains Han).
+        let hint = if cstr_utf8(&snap.header_utf8).is_ascii() {
+            "Hide Guide"
+        } else {
+            "隐藏提示"
+        };
         let (_, hh) = g.measure(g.font_hint, hint);
         let tx = (left_x + fw + text_gap).round() as i32;
         let ty = (fcy - hh as f32 * 0.5 - 0.5 * s).round() as i32;
