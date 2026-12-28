@@ -3043,6 +3043,12 @@ pub struct PartnerMenuInputs {
     pub en_42: bool,
     pub en_706: bool,
     pub emergency_switch_703: bool,
+    /// True once native `UiHudDataProvider._characterSwitchData` highlight binding is live.
+    /// In `story000#r366`, `41` (`0x08eee6`) only toggles `_jasonHighlighted`/`_luciaHighlighted`
+    /// while `42` release (`0x30fb27`) reads those exact bools to execute the switch (and `0x258150`
+    /// natively clears them). When true, `Switch41` confirms cleanly by releasing `42` with the
+    /// target highlight set — NEVER pulsing `41` (which would invert the highlight back to self!).
+    pub char_switch_highlight_bound: bool,
     pub current_protagonist: Option<ProtagonistSlot>,
     pub mouse_dx: i64,
     pub key_e: bool,
@@ -3054,11 +3060,29 @@ pub struct PartnerMenuInputs {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PortraitHighlightCmd {
+    /// Idle / gamepad / post-reset: do not touch vanilla `UiHudDataProvider` fields.
+    #[default]
+    Inactive,
+    /// Highlight Jason (`_jasonHighlighted = true, _luciaHighlighted = false`).
+    HighlightJason,
+    /// Highlight Lucia (`_jasonHighlighted = false, _luciaHighlighted = true`).
+    HighlightLucia,
+    /// One-shot clear back to `(_jasonHighlighted = false, _luciaHighlighted = false)`
+    /// on back-slide cancel, command/cancel key, overlay abort, focus loss, or switch completion.
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PartnerMenuOutputs {
     pub emit_show_42: bool,
     pub emit_switch_pulse: Option<SwitchConfirmTarget>,
+    /// True on the release tick when `Switch41` confirms natively via `story000#r366` `0x30fb27`
+    /// (target `_jasonHighlighted`/`_luciaHighlighted` committed + `42` released cleanly, zero `41` pulse).
+    pub confirm_via_highlight_release: bool,
     pub capture_mouse_select: bool,
     pub selected_protagonist: Option<ProtagonistSlot>,
+    pub portrait_highlight: PortraitHighlightCmd,
     pub armed_to_switch: bool,
     pub suppress_world_key_mask: u8,
     pub emit_701_e: bool,
@@ -3079,11 +3103,16 @@ pub struct PartnerMenuController {
     last_protagonist: Option<ProtagonistSlot>,
     confirm_ticks: u8,
     confirm_target: Option<SwitchConfirmTarget>,
+    confirm_highlight_slot: Option<ProtagonistSlot>,
+    highlight_override_active: bool,
     release_latch: u8,
 }
 
 impl PartnerMenuController {
-    pub fn reset(&mut self) {
+    /// Resets session state. Returns `true` if a live portrait highlight override was active
+    /// and callers must schedule a `PortraitHighlightCmd::Clear` on the Main Update Thread.
+    pub fn reset(&mut self) -> bool {
+        let had_highlight = self.highlight_override_active;
         self.prev_trigger_held = false;
         self.accum_dx = 0;
         self.selected = None;
@@ -3093,7 +3122,18 @@ impl PartnerMenuController {
         self.last_protagonist = None;
         self.confirm_ticks = 0;
         self.confirm_target = None;
+        self.confirm_highlight_slot = None;
+        self.highlight_override_active = false;
         self.release_latch = 0;
+        had_highlight
+    }
+
+    #[inline]
+    fn slot_to_highlight_cmd(slot: ProtagonistSlot) -> PortraitHighlightCmd {
+        match slot {
+            ProtagonistSlot::Jason => PortraitHighlightCmd::HighlightJason,
+            ProtagonistSlot::Lucia => PortraitHighlightCmd::HighlightLucia,
+        }
     }
 
     pub fn step(&mut self, inp: PartnerMenuInputs) -> PartnerMenuOutputs {
@@ -3141,6 +3181,10 @@ impl PartnerMenuController {
         // session cleanly without treating interruption as a Left-Alt release confirmation pulse,
         // while preserving `release_latch` so still-held partner keys never leak to world actions.
         if inp.context_aborted {
+            if self.highlight_override_active {
+                out.portrait_highlight = PortraitHighlightCmd::Clear;
+                self.highlight_override_active = false;
+            }
             self.prev_trigger_held = false;
             self.accum_dx = 0;
             self.selected = None;
@@ -3150,6 +3194,7 @@ impl PartnerMenuController {
             self.last_protagonist = None;
             self.confirm_ticks = 0;
             self.confirm_target = None;
+            self.confirm_highlight_slot = None;
             return out;
         }
 
@@ -3175,6 +3220,11 @@ impl PartnerMenuController {
             if !inp.en_42 {
                 self.confirm_ticks = 0;
                 self.confirm_target = None;
+                self.confirm_highlight_slot = None;
+                if self.highlight_override_active {
+                    out.portrait_highlight = PortraitHighlightCmd::Clear;
+                    self.highlight_override_active = false;
+                }
             } else {
                 let rem = self.confirm_ticks;
                 self.confirm_ticks -= 1;
@@ -3184,12 +3234,20 @@ impl PartnerMenuController {
                 }
                 if self.confirm_ticks == 0 {
                     self.confirm_target = None;
+                    self.confirm_highlight_slot = None;
+                    if self.highlight_override_active {
+                        out.portrait_highlight = PortraitHighlightCmd::Clear;
+                        self.highlight_override_active = false;
+                    }
+                } else if let Some(slot) = self.confirm_highlight_slot {
+                    out.portrait_highlight = Self::slot_to_highlight_cmd(slot);
                 }
             }
         } else {
             if inp.trigger_held && self.confirm_ticks > 0 {
                 self.confirm_ticks = 0;
                 self.confirm_target = None;
+                self.confirm_highlight_slot = None;
             }
 
             if inp.trigger_held && !self.prev_trigger_held {
@@ -3245,6 +3303,18 @@ impl PartnerMenuController {
                     _ => false,
                 };
                 out.selected_protagonist = self.selected;
+                if !self.action_used {
+                    if let Some(slot) = self.selected {
+                        out.portrait_highlight = Self::slot_to_highlight_cmd(slot);
+                        self.highlight_override_active = true;
+                    } else if self.highlight_override_active {
+                        out.portrait_highlight = PortraitHighlightCmd::Clear;
+                        self.highlight_override_active = false;
+                    }
+                } else if self.highlight_override_active {
+                    out.portrait_highlight = PortraitHighlightCmd::Clear;
+                    self.highlight_override_active = false;
+                }
                 out.armed_to_switch =
                     !self.action_used && is_other && self.last_switch_target.is_some();
                 out.emit_show_42 = inp.en_42;
@@ -3256,13 +3326,48 @@ impl PartnerMenuController {
                     _ => false,
                 };
                 let target = switch_target_now.or(self.last_switch_target);
+                let mut confirming_switch = false;
                 if inp.en_42 && !self.action_used && self.ever_opened_switch_ctx && is_other {
                     if let Some(t) = target {
-                        self.confirm_target = Some(t);
-                        self.confirm_ticks = PARTNER_CONFIRM_HOLD42_TICKS.saturating_sub(1);
-                        out.emit_show_42 = true;
-                        out.emit_switch_pulse = Some(t);
+                        if t == SwitchConfirmTarget::Switch41 && inp.char_switch_highlight_bound {
+                            // Native `story000#r366` switch path (`0x30fb27` on `42` release):
+                            // Commit target highlight byte before `42` drops and hand ownership back
+                            // to RAGE (which executes the switch and resets both highlights in `0x258150`).
+                            // Do NOT pulse `41` (`0x08eee6` would invert the highlight back to self!)
+                            // and do NOT emit `Clear` before `42` releases.
+                            if let Some(slot) = self.selected {
+                                out.portrait_highlight = Self::slot_to_highlight_cmd(slot);
+                            }
+                            out.emit_show_42 = false;
+                            out.emit_switch_pulse = None;
+                            out.confirm_via_highlight_release = true;
+                            self.highlight_override_active = false;
+                            self.confirm_highlight_slot = None;
+                            confirming_switch = true;
+                        } else {
+                            self.confirm_target = Some(t);
+                            self.confirm_ticks = PARTNER_CONFIRM_HOLD42_TICKS.saturating_sub(1);
+                            self.confirm_highlight_slot = self.selected;
+                            out.emit_show_42 = true;
+                            out.emit_switch_pulse = Some(t);
+                            confirming_switch = true;
+                            if self.confirm_ticks > 0 {
+                                if let Some(slot) = self.selected {
+                                    out.portrait_highlight = Self::slot_to_highlight_cmd(slot);
+                                    self.highlight_override_active = true;
+                                }
+                            } else if self.highlight_override_active {
+                                out.portrait_highlight = PortraitHighlightCmd::Clear;
+                                self.highlight_override_active = false;
+                                self.confirm_highlight_slot = None;
+                            }
+                        }
                     }
+                }
+                if !confirming_switch && self.highlight_override_active {
+                    out.portrait_highlight = PortraitHighlightCmd::Clear;
+                    self.highlight_override_active = false;
+                    self.confirm_highlight_slot = None;
                 }
                 self.accum_dx = 0;
                 self.selected = None;
@@ -3270,6 +3375,10 @@ impl PartnerMenuController {
                 self.ever_opened_switch_ctx = false;
                 self.last_switch_target = None;
                 self.last_protagonist = None;
+            } else if self.highlight_override_active {
+                out.portrait_highlight = PortraitHighlightCmd::Clear;
+                self.highlight_override_active = false;
+                self.confirm_highlight_slot = None;
             }
         }
 
@@ -4126,7 +4235,9 @@ fn reset_state_machines_on_focus_lost() {
     wr.y = 0.0;
     drop(wr);
     WHEEL_WAS_ACTIVE.store(false, Ordering::Release);
-    partner_menu_ctrl().lock().reset();
+    if partner_menu_ctrl().lock().reset() {
+        crate::pc_phone_probe::request_character_switch_highlight_clear();
+    }
     PARTNER_MENU_ACTIVE.store(false, Ordering::Release);
     PARTNER_EMERGENCY_SWITCH_703.store(false, Ordering::Release);
     PARTNER_MOUSE_SELECT_ACTIVE.store(false, Ordering::Release);
@@ -4902,7 +5013,7 @@ unsafe fn get_ui_component_state(base: usize, mgr_rva: usize, comp_hash: u32) ->
     out_state
 }
 
-/// Pure phone-interactivity predicate mirroring RAGE `0x023bf947..0x023bf98d`:
+/// Pure phone-UIApp predicate mirroring RAGE `0x023bf947..0x023bf98d`:
 /// returns `true` iff `HASH_UI_CELLPHONE` is open AND not in passive idle/incoming-call state
 /// `HASH_CELLPHONE_IDLE_STATE` (`0x4aa67983`).
 #[inline]
@@ -4910,21 +5021,64 @@ pub fn eval_phone_ui_active(comp_open: bool, comp_state: u32) -> bool {
     comp_open && comp_state != HASH_CELLPHONE_IDLE_STATE
 }
 
+/// Pure interactive-phone predicate combining RAGE `0x023bf947..0x023bf98d` (`CELLPHONE` UIApp
+/// open and not in passive incoming-call banner `0x4aa67983`) with RAGE's native Phone
+/// `ActionMapper` input context (`M.bin 0x3ec0..0x4560`: actions `46`, `47`, or hash-only
+/// `0x8f87bfd6` `INPUT_CELLPHONE_ZOOM`).
+///
+/// When a protagonist spawns in an ambient idle animation holding their physical 3D phone prop
+/// (or rests in bed), RAGE opens `HASH_UI_CELLPHONE` (`state == 0xc44a10d7`) to render the live
+/// 3D prop screen WITHOUT activating any Phone `ActionMapper` context (`46=0, 47=0, zoom=0`,
+/// full 303 on-foot World3D actions including `41/42/51/52/309` stay enabled). Requiring
+/// `phone_input_ctx_active` keeps ambient 3D phone props from falsely blocking Left-Alt character
+/// switch, aiming/shooting/melee, and Esc pause, while still detecting every interactive Phone
+/// screen (Home, Apps, Camera / AI Peek, Scrollable lists, on-foot & in-vehicle).
 #[inline]
-unsafe fn is_phone_ui_active(base: usize) -> bool {
-    // Mirrors RAGE `0x023bf947..0x023bf98d` byte-for-byte:
-    // - `375 INPUT_CELLPHONE_CANCEL` is completely unused in GTA VI v1.0.2.1 (`P=-, M=-`, 0 `.text`
-    //   refs), so gating on `375` kept `phone_open` permanently `false` and broke Backspace in phone.
-    // - Checking `is_ui_component_open(APP_MGR, HASH_UI_CELLPHONE)` (`0x6e5d0`) +
-    //   `get_ui_component_state != 0x4aa67983` (`0x6affb0`) distinguishes passive incoming-call
-    //   banner (`0x4aa67983`, returns `false` so driving/camera stay unblocked) from active phone
-    //   home screen & subpages (returns `true` so Backspace/Esc/LMB/RMB work cleanly).
+pub fn eval_phone_input_interactive(
+    comp_open: bool,
+    comp_state: u32,
+    phone_input_ctx_active: bool,
+) -> bool {
+    eval_phone_ui_active(comp_open, comp_state) && phone_input_ctx_active
+}
+
+#[inline]
+unsafe fn is_phone_ui_app_open(base: usize) -> bool {
     let open = unsafe { is_ui_component_open(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) };
     if !open {
         return false;
     }
     let st = unsafe { get_ui_component_state(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) };
     eval_phone_ui_active(open, st)
+}
+
+#[inline]
+unsafe fn is_phone_input_ctx_active(base: usize) -> bool {
+    unsafe {
+        is_action_enabled(base, 46)
+            || is_action_enabled(base, 47)
+            || resolve_action_node_by_hash(base, HASH_ACTION_CELLPHONE_ZOOM)
+                .is_some_and(|(node, _)| is_action_node_enabled(base, node))
+    }
+}
+
+#[inline]
+unsafe fn is_phone_ui_active(base: usize) -> bool {
+    // Mirrors RAGE `0x023bf947..0x023bf98d` AND gates on RAGE's native Phone `ActionMapper`
+    // input context (`M.bin 0x3ec0..0x4560`: actions `46`/`47`/`0x8f87bfd6`) so:
+    // - Passive incoming-call banner (`0x4aa67983`) -> `false`
+    // - Ambient 3D handheld phone prop (`open=1, st=0xc44a10d7`, no Phone `ActionMapper` context) -> `false`
+    // - Real interactive Phone Home / Apps / Camera / Scrollable UI -> `true`
+    let open = unsafe { is_ui_component_open(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) };
+    if !open {
+        return false;
+    }
+    let st = unsafe { get_ui_component_state(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) };
+    if !eval_phone_ui_active(open, st) {
+        return false;
+    }
+    let input_ctx = unsafe { is_phone_input_ctx_active(base) };
+    eval_phone_input_interactive(open, st, input_ctx)
 }
 
 /// RAGE's native Handheld Item Inspection predicate (mirrors EXE `0x036ed8a0`, `0x036b3290` Flip
@@ -6635,10 +6789,11 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
     let sys_ui = unsafe { is_system_ui_showing(base) };
     let map_canvas_live = unsafe { is_live_map_canvas_active(base) };
     let map_open = map_canvas_live || unsafe { is_map_menu_active(base) };
-    let phone_open = unsafe { is_phone_ui_active(base) };
+    let phone_app_open = unsafe { is_phone_ui_app_open(base) };
+    let phone_open = phone_app_open && unsafe { is_phone_input_ctx_active(base) };
     // Native Phase 3 Phone "Mod" app tile injection & Settings deep-link launch on the Main Update Thread
-    // (1 relaxed atomic fast-path when phone is closed).
-    crate::pc_phone_probe::poll_on_game_thread(phone_open);
+    // (1 relaxed atomic fast-path when phone UIApp is closed).
+    crate::pc_phone_probe::poll_on_game_thread(phone_app_open);
     let wheel_open = unsafe { is_wheel_menu_active(base) };
     let cutscene_active = unsafe { is_cutscene_skip_active(base) };
     let mut settings_open = is_settings_open();
@@ -6828,11 +6983,23 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             if d.last_ui_mask != ui_mask {
                 d.last_ui_mask = ui_mask;
                 let ph_open_raw = unsafe { is_ui_component_open(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) };
+                let ph_vis_raw = if ph_open_raw {
+                    unsafe { is_ui_component_visible(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) }
+                } else {
+                    false
+                };
                 let ph_st = if ph_open_raw {
                     unsafe { get_ui_component_state(base, RVA_UI_APP_MGR, HASH_UI_CELLPHONE) }
                 } else {
                     0
                 };
+                let ph_c46 = ph_open_raw && unsafe { is_action_enabled(base, 46) };
+                let ph_c47 = ph_open_raw && unsafe { is_action_enabled(base, 47) };
+                let ph_czm = ph_open_raw
+                    && unsafe {
+                        resolve_action_node_by_hash(base, HASH_ACTION_CELLPHONE_ZOOM)
+                            .is_some_and(|(n, _)| is_action_node_enabled(base, n))
+                    };
                 if verbose_on {
                     let scene_id_fn: unsafe extern "C" fn() -> u32 =
                         unsafe { std::mem::transmute(base + RVA_ACTIVE_SCENE_ID) };
@@ -6880,12 +7047,16 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
                     );
                 }
                 pc_log!(
-                    "[KBM_DIAG] ui_ctx pause={} map={} phone={} (raw={} st=0x{:08x}) wheel={} cursor={} cut={} scene={} insp={} settings={} look={} in_veh={} ped={} cap={}({})",
+                    "[KBM_DIAG] ui_ctx pause={} map={} phone={} (raw={} vis={} st=0x{:08x} ctx={}/{}/{}) wheel={} cursor={} cut={} scene={} insp={} settings={} look={} in_veh={} ped={} cap={}({})",
                     u8::from(pause_open),
                     u8::from(map_open),
                     u8::from(phone_open),
                     u8::from(ph_open_raw),
+                    u8::from(ph_vis_raw),
                     ph_st,
+                    u8::from(ph_c46),
+                    u8::from(ph_c47),
+                    u8::from(ph_czm),
                     u8::from(wheel_open),
                     u8::from(cursor_ui_active),
                     u8::from(cutscene_active),
@@ -7075,7 +7246,13 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
     KBM_LOOK_NORM_XY_BITS.store(0, Ordering::Release);
 
     if sys_ui || capture_guard {
-        partner_menu_ctrl().lock().reset();
+        if partner_menu_ctrl().lock().reset() {
+            crate::pc_phone_probe::request_character_switch_highlight_clear();
+        }
+        crate::pc_phone_probe::poll_character_switch_highlight_on_game_thread(
+            PortraitHighlightCmd::Inactive,
+            diag_on,
+        );
         PARTNER_MENU_ACTIVE.store(false, Ordering::Release);
         PARTNER_EMERGENCY_SWITCH_703.store(false, Ordering::Release);
         PARTNER_MOUSE_SELECT_ACTIVE.store(false, Ordering::Release);
@@ -7245,6 +7422,11 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
         } else {
             None
         };
+        let char_switch_hl_bound = if switch_ctx_open_now || switch_trigger_held {
+            crate::pc_phone_probe::ensure_character_switch_highlight_bound_on_game_thread(diag_on)
+        } else {
+            crate::pc_phone_probe::is_character_switch_highlight_bound()
+        };
         let pm_out = partner_menu_ctrl().lock().step(PartnerMenuInputs {
             trigger_held: switch_trigger_held,
             context_aborted: !partner_ctx_allowed,
@@ -7253,6 +7435,7 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             en_42: pm_en_42,
             en_706: pm_en_706,
             emergency_switch_703,
+            char_switch_highlight_bound: char_switch_hl_bound,
             current_protagonist: cur_protag,
             mouse_dx: pm_mouse_dx,
             key_e: snap.keys[b'E' as usize],
@@ -7276,6 +7459,10 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             snap.mouse_dx = 0;
             snap.mouse_dy = 0;
         }
+        crate::pc_phone_probe::poll_character_switch_highlight_on_game_thread(
+            pm_out.portrait_highlight,
+            diag_on,
+        );
         if diag_on {
             static LAST_PM_SIG: AtomicU32 = AtomicU32::new(0);
             let sel_bits: u32 = match pm_out.selected_protagonist {
@@ -7296,12 +7483,14 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
                 | (u32::from(pm_out.armed_to_switch) << 4)
                 | (sel_bits << 5)
                 | (pulse_bits << 7)
-                | (u32::from(pm_out.emit_show_42) << 9);
+                | (u32::from(pm_out.emit_show_42) << 9)
+                | (u32::from(pm_out.confirm_via_highlight_release) << 10);
             if LAST_PM_SIG.swap(pm_sig, Ordering::AcqRel) != pm_sig
                 || pm_out.emit_switch_pulse.is_some()
+                || pm_out.confirm_via_highlight_release
             {
                 pc_log!(
-                    "[KBM_DIAG] partner_menu active={} emerg703={} trig={} cap_mouse={} cur={:?} sel={:?} armed={} emit42={} pulse={:?} en=(41:{},42:{},703:{},706:{},802:{}) dx={pm_mouse_dx} sup={:#04x}",
+                    "[KBM_DIAG] partner_menu active={} emerg703={} trig={} cap_mouse={} cur={:?} sel={:?} armed={} emit42={} pulse={:?} hl_rel={} hl_bnd={} en=(41:{},42:{},703:{},706:{},802:{}) dx={pm_mouse_dx} sup={:#04x}",
                     u8::from(partner_menu_active),
                     u8::from(emergency_switch_703),
                     u8::from(switch_trigger_held),
@@ -7311,6 +7500,8 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
                     u8::from(pm_out.armed_to_switch),
                     u8::from(pm_out.emit_show_42),
                     pm_out.emit_switch_pulse,
+                    u8::from(pm_out.confirm_via_highlight_release),
+                    u8::from(char_switch_hl_bound),
                     u8::from(pm_en_41),
                     u8::from(pm_en_42),
                     u8::from(pm_en_703),
@@ -10303,7 +10494,7 @@ pub(crate) fn is_phone_ui_active_for_diag() -> bool {
     if base == 0 {
         return false;
     }
-    unsafe { is_phone_ui_active(base) }
+    unsafe { is_phone_ui_app_open(base) }
 }
 
 // ============================================================================
@@ -12951,6 +13142,129 @@ mod tests {
     }
 
     #[test]
+    fn test_r16_partner_menu_portrait_highlight_four_states_and_reset() {
+        let mut ctrl = PartnerMenuController::default();
+        let base_inp = PartnerMenuInputs {
+            partner_menu_active: true,
+            en_41: true,
+            en_42: true,
+            en_706: true,
+            current_protagonist: Some(ProtagonistSlot::Jason),
+            ..Default::default()
+        };
+
+        // Idle & small deadzone jitter -> Inactive (never disturbs vanilla DataBinding)
+        let o_idle = ctrl.step(PartnerMenuInputs { trigger_held: false, ..base_inp });
+        assert_eq!(o_idle.portrait_highlight, PortraitHighlightCmd::Inactive);
+        let o_dz = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: 10, ..base_inp });
+        assert_eq!(o_dz.portrait_highlight, PortraitHighlightCmd::Inactive);
+
+        // 1. 选中杰森 (swipe Left) -> HighlightJason
+        let o_jason = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: -60, ..base_inp });
+        assert_eq!(o_jason.selected_protagonist, Some(ProtagonistSlot::Jason));
+        assert_eq!(o_jason.portrait_highlight, PortraitHighlightCmd::HighlightJason);
+
+        // 2. 选中露西娅 (swipe Right) -> HighlightLucia
+        let o_lucia = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: 120, ..base_inp });
+        assert_eq!(o_lucia.selected_protagonist, Some(ProtagonistSlot::Lucia));
+        assert_eq!(o_lucia.portrait_highlight, PortraitHighlightCmd::HighlightLucia);
+
+        // 3. 回滑取消 (slide back across center) -> one-shot Clear, then Inactive
+        let o_cancel = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: -100, ..base_inp });
+        assert_eq!(o_cancel.selected_protagonist, None);
+        assert_eq!(o_cancel.portrait_highlight, PortraitHighlightCmd::Clear);
+        let o_cancel_hold = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: 0, ..base_inp });
+        assert_eq!(o_cancel_hold.portrait_highlight, PortraitHighlightCmd::Inactive);
+        let o_rel_after_cancel = ctrl.step(PartnerMenuInputs { trigger_held: false, ..base_inp });
+        assert_eq!(o_rel_after_cancel.portrait_highlight, PortraitHighlightCmd::Inactive);
+
+        // 4. 叠层打断 (Map/Phone/Pause overlay while Lucia highlighted) -> one-shot Clear, then Inactive
+        let o_lucia2 = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: 80, ..base_inp });
+        assert_eq!(o_lucia2.portrait_highlight, PortraitHighlightCmd::HighlightLucia);
+        let o_abort = ctrl.step(PartnerMenuInputs {
+            trigger_held: false,
+            context_aborted: true,
+            partner_menu_active: false,
+            en_41: false,
+            en_42: false,
+            current_protagonist: None,
+            ..Default::default()
+        });
+        assert_eq!(o_abort.portrait_highlight, PortraitHighlightCmd::Clear);
+        assert_eq!(o_abort.emit_switch_pulse, None);
+        let o_post_abort = ctrl.step(PartnerMenuInputs { trigger_held: false, ..base_inp });
+        assert_eq!(o_post_abort.portrait_highlight, PortraitHighlightCmd::Inactive);
+
+        // 5a. Native r366 bound path (`char_switch_highlight_bound = true`):
+        //     Swipe Right Lucia -> release Left Alt -> commits HighlightLucia & releases 42
+        //     immediately with ZERO `41` pulse (so r366 `0x08eee6` never inverts highlight back!)
+        //     and hands cleanup to r366 `0x30fb27` -> `0x258150`; subsequent ticks are Inactive.
+        let bound_inp = PartnerMenuInputs {
+            char_switch_highlight_bound: true,
+            ..base_inp
+        };
+        let o_arm_b = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: 80, ..bound_inp });
+        assert_eq!(o_arm_b.portrait_highlight, PortraitHighlightCmd::HighlightLucia);
+        assert!(o_arm_b.armed_to_switch);
+        let rel_b = ctrl.step(PartnerMenuInputs { trigger_held: false, ..bound_inp });
+        assert!(rel_b.confirm_via_highlight_release);
+        assert!(!rel_b.emit_show_42, "42 must release immediately for r366 0x30fb27");
+        assert_eq!(rel_b.emit_switch_pulse, None, "must NOT pulse 41 when highlight is bound");
+        assert_eq!(
+            rel_b.portrait_highlight,
+            PortraitHighlightCmd::HighlightLucia,
+            "target highlight must remain set across 42 release edge"
+        );
+        let post_b = ctrl.step(PartnerMenuInputs { trigger_held: false, ..bound_inp });
+        assert_eq!(post_b.portrait_highlight, PortraitHighlightCmd::Inactive);
+        assert!(!post_b.confirm_via_highlight_release);
+        assert!(!post_b.emit_show_42);
+
+        // 5b. Unbound fallback path (`char_switch_highlight_bound = false`, e.g. pre-bind or non-r366):
+        //     swipe Right Lucia -> release Left Alt -> 3-tick confirm pulse -> Clear -> Inactive.
+        let o_arm = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: 80, ..base_inp });
+        assert_eq!(o_arm.portrait_highlight, PortraitHighlightCmd::HighlightLucia);
+        assert!(o_arm.armed_to_switch);
+        let p1 = ctrl.step(PartnerMenuInputs { trigger_held: false, ..base_inp });
+        assert!(!p1.confirm_via_highlight_release);
+        assert_eq!(p1.emit_switch_pulse, Some(SwitchConfirmTarget::Switch41));
+        assert_eq!(p1.portrait_highlight, PortraitHighlightCmd::HighlightLucia);
+        let p2 = ctrl.step(PartnerMenuInputs { trigger_held: false, ..base_inp });
+        assert_eq!(p2.emit_switch_pulse, Some(SwitchConfirmTarget::Switch41));
+        assert_eq!(p2.portrait_highlight, PortraitHighlightCmd::HighlightLucia);
+        let p3 = ctrl.step(PartnerMenuInputs { trigger_held: false, ..base_inp });
+        assert_eq!(p3.emit_switch_pulse, None);
+        assert_eq!(
+            p3.portrait_highlight,
+            PortraitHighlightCmd::Clear,
+            "final switch confirm tick must reset _jasonHighlighted/_luciaHighlighted cleanly"
+        );
+        let p4 = ctrl.step(PartnerMenuInputs { trigger_held: false, ..base_inp });
+        assert_eq!(p4.portrait_highlight, PortraitHighlightCmd::Inactive);
+
+        // 5c. Scene 6 Emergency703 STILL pulses 703 even when char_switch_highlight_bound = true!
+        let emerg_bound = PartnerMenuInputs {
+            char_switch_highlight_bound: true,
+            en_41: false,
+            emergency_switch_703: true,
+            ..base_inp
+        };
+        let _ = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: 80, ..emerg_bound });
+        let e1 = ctrl.step(PartnerMenuInputs { trigger_held: false, ..emerg_bound });
+        assert!(!e1.confirm_via_highlight_release);
+        assert!(e1.emit_show_42);
+        assert_eq!(e1.emit_switch_pulse, Some(SwitchConfirmTarget::Emergency703));
+        let _ = ctrl.step(PartnerMenuInputs { trigger_held: false, ..emerg_bound });
+        let e3 = ctrl.step(PartnerMenuInputs { trigger_held: false, ..emerg_bound });
+        assert_eq!(e3.portrait_highlight, PortraitHighlightCmd::Clear);
+
+        // 6. Focus-loss/sys_ui hard reset reports active override so caller queues Clear
+        let _ = ctrl.step(PartnerMenuInputs { trigger_held: true, mouse_dx: -80, ..base_inp });
+        assert!(ctrl.reset(), "reset() must report active highlight override");
+        assert!(!ctrl.reset(), "second reset() must report no active override");
+    }
+
+    #[test]
     fn test_partner_menu_contexts_306_8_vs_314_and_scene6_emergency_switch() {
         let mut ctrl = PartnerMenuController::default();
 
@@ -13344,5 +13658,57 @@ mod tests {
         let mut out = Vec::new();
         let _ = arb.eval_key(InputCond::MouseBtn(MOUSE_BTN_LEFT), true, 1000, &cands, &mut out);
         assert_eq!(out, vec![308, 309, 310, 312, 321, 322]);
+    }
+
+    #[test]
+    fn test_r16_ambient_phone_prop_vs_interactive_phone_overlay_partner_menu() {
+        // 1. Ambient 3D handheld phone prop (`CELLPHONE` UIApp open with `st=0xc44a10d7`,
+        //    NO Phone `ActionMapper` input context `46/47/0x8f87bfd6`): MUST return `false`!
+        let ambient_prop_phone = eval_phone_input_interactive(true, HASH_UI_CELLPHONE, false);
+        assert!(
+            !ambient_prop_phone,
+            "ambient 3D handheld phone prop must NOT be treated as interactive phone UI"
+        );
+        // Passive incoming-call banner (`0x4aa67983`): MUST return `false` even if context bits set.
+        assert!(!eval_phone_input_interactive(true, HASH_CELLPHONE_IDLE_STATE, true));
+        // Closed UIApp: MUST return `false`.
+        assert!(!eval_phone_input_interactive(false, 0, true));
+        // Real interactive Phone UI (`CELLPHONE` open + `M.bin` Phone input context active): `true`!
+        let interactive_phone = eval_phone_input_interactive(true, HASH_UI_CELLPHONE, true);
+        assert!(interactive_phone);
+
+        // 2. While ambient 3D phone prop is in hand (`phone_open=false`), Left-Alt Partner Menu
+        //    opens, highlights Lucia, and commits cleanly on release!
+        let mut ctrl = PartnerMenuController::default();
+        let base_inp = PartnerMenuInputs {
+            partner_menu_active: true,
+            en_41: true,
+            en_42: true,
+            char_switch_highlight_bound: true,
+            current_protagonist: Some(ProtagonistSlot::Jason),
+            ..Default::default()
+        };
+        let o1 = ctrl.step(PartnerMenuInputs {
+            trigger_held: true,
+            context_aborted: ambient_prop_phone,
+            mouse_dx: 80,
+            ..base_inp
+        });
+        assert!(o1.emit_show_42 && o1.armed_to_switch);
+        assert_eq!(o1.portrait_highlight, PortraitHighlightCmd::HighlightLucia);
+
+        // 3. When REAL interactive Phone UI opens (`interactive_phone=true`) mid-hold,
+        //    `context_aborted` aborts the session, clears portrait highlight, and blocks switch!
+        let o_abort = ctrl.step(PartnerMenuInputs {
+            trigger_held: false,
+            context_aborted: interactive_phone,
+            partner_menu_active: false,
+            en_41: false,
+            en_42: false,
+            ..base_inp
+        });
+        assert_eq!(o_abort.portrait_highlight, PortraitHighlightCmd::Clear);
+        assert!(!o_abort.confirm_via_highlight_release);
+        assert_eq!(o_abort.emit_switch_pulse, None);
     }
 }

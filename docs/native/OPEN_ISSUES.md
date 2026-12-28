@@ -1185,7 +1185,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 ## 2026-12-27 超分/画质 Phase 3（分支 `features/upscale-settings-design`，未合入 `master`）诚实未证实项与收口边界（详证见 [`UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md`](UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md) §D.7）
 
 1. **[本 Xbox 开发版无独立标题主菜单设置页，仅实测 3D 暂停菜单入口]**：
-   - `r3c_main_menu_probe`、`r3c_main_menu_after_signin` 与 `r3b_clean_first_run`（`out_f22925_t17.5s.png`）截屏实证：本 Xbox Series X 开发版（`930.048.020`）在账号登录提示（`选择账户 [Y] <LOCAL_USER> [ENTER]`）确认后直接载入 3D 剧情，无独立前导主菜单；且暂停菜单 `游戏` 子项仅有 `保存游戏 / 加载游戏 / 新游戏`，无 `"退出至标题界面"`。因此本轮仅在 3D 暂停菜单 `设置 → 显示` 完整实测（底层复接全局 `SettingsMenuDataProvider`，若其他构建含主菜单设置页将天然共用同一套实现）。
+   - `r3c_main_menu_probe`、`r3c_main_menu_after_signin` 与 `r3b_clean_first_run`（`out_f22925_t17.5s.png`）截屏实证：本 Xbox Series X 开发版（`930.048.020`）在账号登录提示（`选择账户 [Y] <user> [ENTER]`）确认后直接载入 3D 剧情，无独立前导主菜单；且暂停菜单 `游戏` 子项仅有 `保存游戏 / 加载游戏 / 新游戏`，无 `"退出至标题界面"`。因此本轮仅在 3D 暂停菜单 `设置 → 显示` 完整实测（底层复接全局 `SettingsMenuDataProvider`，若其他构建含主菜单设置页将天然共用同一套实现）。
 2. **[25 项 `Restart-Only` 运行期边界（遵循 `§D.5.2` 安全阀）]**：
    - 5 项启动池（`bvh_quality`/`ped_prop_max_texture_quality`/`vehicle_max_texture_quality`/`vehicle_hd_count`/`weapon_max_texture_quality`）+ 2 项光追阴影初始化项（`rt_dir_shad`/`rt_loc_shad`）+ 3 项毛发预算/曲面细分项（`hair_gpu_memory_budget`/`water_tessellation_quality`/`tree_tessellation_enabled`）+ 15 项尚未逐项完成运行期帧重建压测的 `NeedsReset (0x022448c0)` 字段当前统一标记为 `需重启游戏`，运行期由 `IN_LIVE_RUNTIME_APPLY` + `present::current_frame() > 0` 禁止写入活体 `CSettings`（保存 `settings.json` v2 后冷启动 100% 生效）。初版 `r2_gfx_live_debug_v2` 曾暴露在未隔离时运行期直写启动表项导致退暂停于 `doomsday.exe+0x4eab97e` 访问违规，隔离后 `r2_gfx_live_debug_v3` 与 `r3a` 全程 0 崩溃、`D3D12_DEBUG_SUMMARY: total=0`。后续若需将 15 项 `NeedsReset` 逐项开放运行期热切，须逐项通过 `GTA6_D3D12_DEBUG=1` 连续压测后再放宽。
 3. **[Phase 4 已收口 `129` 条 `Ultra*` 冷编 PSO 入清单与随包热集，干净首局冷编由 `129 → 1 (0.1 ms)`]**：
@@ -1224,7 +1224,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ## 2026-12-26 Mod 系统 Phase 2（独立分支 `features/mods-design` `04d0194`，tag `pre-mods-phase2` = `3da2117`，未合入 `master`）诚实未实测与阶段边界
 
-1. **[启动直入 3D 故事模式与共享 `SettingsMenuDataProvider` 入口边界]**：GTA VI Xbox Series `v1.0.2.1` 当前流程在账户选择页（`选择账户 [Y] | <LOCAL_USER> [ENTER]`）按下确认后直接载入 3D 故事模式，不存在独立于 3D 之外的二级主菜单“设置”落脚页；但全 EXE 仅存在唯一共享的 `SettingsMenuDataProvider`（`0x02350ee0 -> 0x023512b0 -> 0x023a5490 -> 0x023a5590`），任何原版设置入口（含暂停菜单 `设置`）均自动呈现原生 `MOD 管理` 顶栏页签。若用户在进 3D 前即因问题 Mod 崩溃，须使用已实证的 `--no-mods` / `GTA6_NO_MODS=1` 安全模式进入 3D 后打开暂停菜单 `设置 -> MOD 管理` 禁用或卸载（连续 2 次故障亦会自动隔离并跳过）。
+1. **[启动直入 3D 故事模式与共享 `SettingsMenuDataProvider` 入口边界]**：GTA VI Xbox Series `v1.0.2.1` 当前流程在账户选择页（`选择账户 [Y] | <user> [ENTER]`）按下确认后直接载入 3D 故事模式，不存在独立于 3D 之外的二级主菜单“设置”落脚页；但全 EXE 仅存在唯一共享的 `SettingsMenuDataProvider`（`0x02350ee0 -> 0x023512b0 -> 0x023a5490 -> 0x023a5590`），任何原版设置入口（含暂停菜单 `设置`）均自动呈现原生 `MOD 管理` 顶栏页签。若用户在进 3D 前即因问题 Mod 崩溃，须使用已实证的 `--no-mods` / `GTA6_NO_MODS=1` 安全模式进入 3D 后打开暂停菜单 `设置 -> MOD 管理` 禁用或卸载（连续 2 次故障亦会自动隔离并跳过）。
 2. **[未处理后台线程硬崩溃归因的真卡实弹边界]**：SEH 边界内故障（`mod_fault_test` `0xC0000005`）的连续 2 次自动隔离、重启跳过与双路径解除隔离均已在 RX 9070 实机全链验证；而 Mod 私有后台线程绕过 SEH 的未处理异常归因（`diagnostic_crash_handler` 查 `MOD_RANGE_SLOTS` 写 `<state_path>.blame` → 下次启动合并并隔离）目前通过 Rust 单测 `pc_mods::tests::test_phase2_crash_blame_auto_quarantine_and_unquarantine` 覆盖，未在真卡上刻意让游戏进程以未处理异常强退实测。
 3. **[非回归 5 趟与最终 3 处 `DoesTextLabelExist*` 补丁的先后关系]**：5 趟 1440p 1:1 稳态非回归（`p2_nomod_*` + `p2_mod_hello_city_1209`）跑于追加 3 处 `CText::LookupInner (0x0375d280)` 补丁之前（`1,427` 补丁版，`protected_rvas=1423`）；追加该 3 处纯 UI 文本查询补丁后的最终 `1,430` 补丁版（`protected_rvas=1426`, `doomsday.exe` `FAF4E0F3...F11A`）已完整通过 2-pass 逐字节一致、`221/221` 单测、`bridge_guard EXIT 0`、最终 Wave32 WARP 75 s Debug+GBV `total=0` 及全部 5 趟 RX 9070 1440p 1:1 UI/生命周期/安全模式 E2E（且 `git diff pre-mods-phase2..HEAD -- runtime/native/` 为 0 行，零渲染管线改动）。非回归单趟录得 `p2_nomod_city_1209` 1 次非 PSO 宿主机毛刺（`max 94.66 ms`）与 `city_2148`/`drive_real` 单趟波动（`16.92 / 18.68 ms`），`master` 既有 §4 `drive_real` 与 1% low 差距未变更。
 4. **[Phase 3/4 刻意未实施与跨卡边界]**：
@@ -1347,7 +1347,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 ## 2026-12-28 主窗口第 15 轮：`0.1.0` 前 BUG #22 / #26 修复、BUG #33 定性与 5 条冷编 PSO 热键（`35799d4` / `f787000` / `94cb535`，基线 `f27f788`，回滚 tag `pre-010-bugfix`）诚实未证实项与留档项
 
 1. **[BUG #33 定性留档：原版 `1.0.2.1` 蝴蝶门超跑受损维修后上下车瞬移回退（非 PC 移植缺陷）]**：
-   - 取证来源：`<root>/证据_BUG单_20261228\33_a0001`（`0.0.19`, `0 mods`）。全量审查 `pe_relinker` 1,448 条补丁、`runtime/platform/src/pc_kbm*.rs` 与 `runtime/native/` 确认：**0 处**改动触及载具车门碰撞、修车状态、车门铰链或 `CTaskEnterVehicle`/`CTaskExitVehicle` 状态机；该现象为原版 Xbox `1.0.2.1` RAGE 引擎对蝴蝶门超跑（Emerus 等）受损维修后门位受阻触发的内置瞬移入座/离座兜底行为，按规则不作魔改脚本或伪造结果；
+   - 取证来源：`<bug-evidence>`（`0.0.19`, `0 mods`）。全量审查 `pe_relinker` 1,448 条补丁、`runtime/platform/src/pc_kbm*.rs` 与 `runtime/native/` 确认：**0 处**改动触及载具车门碰撞、修车状态、车门铰链或 `CTaskEnterVehicle`/`CTaskExitVehicle` 状态机；该现象为原版 Xbox `1.0.2.1` RAGE 引擎对蝴蝶门超跑（Emerus 等）受损维修后门位受阻触发的内置瞬移入座/离座兜底行为，按规则不作魔改脚本或伪造结果；
    - **未实跑项**：本轮未在隐藏隔离桌面生成受损维修后的 Emerus 实车复现并对照正常街车 `F`/`Y` 上下车，仅完成完整静态与证据取证定性。
 2. **[旁路崩溃留档：`33_a0001` (`0.0.19`) 中捕获的 FFX FG `PrepareV2` 空指针 SEH 崩溃]**：
    - `33_a0001` 反馈包日志与崩溃记录暴露 `amd_fidelityfx_framegeneration_dx12.dll+0x2995`（`0xC0000005` 空指针解引用），属独立于 `#33` 车门动画的帧生成管线缺陷，当前由独立分支 `fgfix` 专项跟进修复，本轮未在 `master` 重复修改。
@@ -1396,3 +1396,88 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - **BUG #29（实车内按 `E` 触发氮气加速）**：已在 RX 9070 实证 `INPUT_VEH_QUICK_ABILITY_TAP -> Key_E` 图标统一，但 `r18_drive_lot` 刷出上锁货车、`city_drive` 传送在人行道前车距 ~30 m，尚未在氮气装备车 `in_veh=1` 下实测喷射特效，留待 `0.1.0` 实车复测；
    - **BUG #32F（`mark_001` 早餐店肌肉车 `F` 进车）**：经静态审计 `50 INPUT_ENTER` 与 `F` 路径无键鼠缺陷，且验证租机 `save_waitress` 为“9 个月前”咖啡馆女侍者过场而非早餐店停车场存档；结合 `32_a0001/clip.mp4` 中 `0.0.18b` 左上角 `长按 [ALT] 与您的伴侣互动`（现已由第 14 轮迁回左 Alt），建议在 `0.1.0` 合入后按 **`needs_retest`** 复测，未做无效特判；
    - **旁路观察与范围声明**：`r15_city_drive_inveh_bug29_bug32f` 在跑完 18 s 触发 `SETTLE_AUTO_EXIT` 31 ms 后再次命中上条已登记的非 KBM 既有竞态 `runtime/platform/src/pc_bink.rs:297`（PRE/POST HC 均 `0.02 ms PASS`）；按 `GPU队列纪律_通用.md` 本轮未跑 WARP 及 1440p 30 s 七路线全矩阵（留待合入 `0.1.0` 主窗口回归门禁）。
+
+---
+
+## 2026-12-28 主窗口第 16 轮：`doomsday 0.1.0` 合入发布（`e79446b`, `seq=1055`, 公开 `v0.1.0 = 680d629`, GPL tag `shader-compiler-3d13fd6`）诚实未证实项与遗留边界
+
+1. **[明确未合入 `0.1.0` 的分支与特性]**：
+   - `fix/fg-crash-30-32`（`<worktree>/`）仍为未提交/未合入状态，不在 `0.1.0` 发布清单中；因此 `0.1.0` 公告已如实写明**帧生成（FG）开启时的崩溃/黑影/荧光绿专项仍在独立分支修复中**（默认帧生成关闭不受影响），未作任何失实宣称。
+2. **[诚实保留的已知性能与硬件边界]**：
+   - **AGENTS §4 参照线现状**：RX 9070 1440p 1:1 默认最高画质 `city_1209` 稳态达 **`15.79 ms / 63.31 fps`**（`>33.3 ms = 0`），但 1% low 倍率 `1.601×`（`25.28 ms`）仍高于 `≤1.25×` 目标线，且本次发版门禁未重跑完整 7 路线矩阵（`drive_real`/`veg_walk`/`coast_walk`/`suburb_walk` 等）；
+   - **RTX 4060 Ti 16 GB（非 ReBAR）**：`city_1209` 提升至 **`37.92 ms / 26.37 fps`**（`1% low 47.62 ms [1.256×]`），但其它 NVIDIA 型号（RTX 20/30/40/50 其余 SKU）、RDNA2 实机与 8 GB 显存（低于 12 GB 最低配置）仍待后续扩展覆盖；
+   - **Clean S1 单条 0.4 ms 动态 P1 PSO**：RX 9070 Clean S1 `03_s1_city_1209_clean_noprof` 全程 `fg_fresh_pso=0 / load_miss(fg)=0 / fg_disk_hit=0 / >50 ms=0`，仅在后台记录 1 条已登记的 `0.4 ms` 动态 gfx PSO（`4e7f5e03...`, `rage_hash=0xe093a5357d25abb8`），留待后续离线 `G6TC` 采集补入 `gfx_pso_manifest.tsv.gz`。
+3. **[源码化着色器与任务点位留待后续]**：
+   - 2 支 WIP 源码着色器（`a3ab37da548f` / `7238682add31`）在 `shaders_src/manifest.toml` 中保持 `enabled = false` 退回 Oracle（`burndown.py 16 / 25,905`, `Verify 16/16`）；
+   - 键鼠第 15 轮 BUG #23/#24/#27/#29/#32F 的特定任务中期实景存档、以及既有偶发 `pc_bink.rs:297` 退出竞态与 `gfx10_dxil` 上游 26 项遗留 `valu_tests`/`wave64_tests` 单测，均按原样留待 `0.1.x` 专项收口；
+   - **私仓本地 tag 说明**：私仓 `v0.1.0` 本地 tag 按 `AGENTS.md §5` 不删除、不强推，仍指向 `5cef9f1`，最终发包及 `Program.cs` `--workspace` SHA 校准提交位于 `e79446b`（`seq=1055`）；公开仓 GitHub 与 GTA HUB 的 `v0.1.0` 与 `shader-compiler-3d13fd6` 均直接指向包含 `e79446b` 完整校准的最终脱敏提交 `680d629`。
+
+---
+
+## 2026-12-28 主窗口第 17 轮：`P1 #1 (G-01 / R2-09)` 全量 PC Native v2 `.ttpf` 切换与 `tex_layout.rs` 删除（`ddc0b10..0ac698a`，回滚 tag `pre-r209-v2-default = 3e1adbf`）诚实边界与留待后续项
+
+1. **[原生化清单剩余项]**：`R2-09` 已正式由 **`桥 → 原生`**（`runtime/native/src/tex_layout.rs` 整删 `-1,110` 行，`bridge_guard --report --check-inventory EXIT 0`），`BRIDGE_INVENTORY.md` §1 `R2-01..R2-11` 仅余 **`1` 项：`R2-07`（桥（仅 T1））** 留待下一原生化专项清除。
+2. **[性能与硬件覆盖边界]**：
+   - RX 9070 1440p 1:1 Clean S1 `city_1209` 稳态达 **`15.50 ms/f (64.50 fps)`**（优于 `0.1.0` `-0.29 ms`），但 1% low 倍率 `1.621×`（`25.12 ms`）与单帧 `>33.3 ms`（`1` 帧 `35.57 ms`）尚未达到 `AGENTS.md §4` 终态目标线（`≤1.25×` 且 `>33.3=0`），且本轮按定向门禁未跑完整 7 路线矩阵（留待 `0.2.0` 发版验收）；
+   - Clean S1 仍保留与 `0.1.0` 同源的 1 条后台 `0.4 ms` 动态 gfx PSO（`4e7f5e03...` / `rage_hash=0xe093a5357d25abb8`，`fg_fresh_pso=0 / fg_disk_hit=0 / load_miss(fg)=0`），留待后续 `G6TC` 补入 `gfx_pso_manifest.tsv.gz`；
+   - RTX 4060 Ti 16 GB（`nvgpu`）实测 `city_1209` **`37.23 ms/f (26.86 fps)`**（优于 `0.1.0` `-0.69 ms`），其余 NVIDIA/AMD/Intel GPU 型号留待后续扩展验证。
+3. **[开发期单测栈深说明]**：`tools/rpf9_cooker/tests/r52_pc_v2_e2e.rs` 在 Windows 默认 1 MiB 调试栈下调用非优化 `cook_ttpf_v2` 会触发主线程栈溢出（`--release` 下 `0.71 s` 全 PASS，且 `rpf9_cooker --lib` 24/24 debug 全 PASS）；留待后续将测试/烘焙器内大栈帧迁堆或为 `rpf9_cooker` 增加 `/STACK:4194304`。
+4. **[未发版与 `0.2.0` 升级说明]**：本轮仅合入 `master` 本地闭环（未推 GitHub、未发版）；因 57 `.ttpf` 格式由 `0x50` 升级为 PC Native v2 `0x52`（体积 `66.382 → 72.730 GiB`，`+6.348 GiB`），安装器 `T-01` 已接入 `v4-pcv2:s3:` 增量重烘路径，发版至 `0.2.0` 时须在更新公告中告知老用户需重跑 Step 3（自动跳过 Steps 2/4/5）。
+
+---
+
+## 2026-12-28 第 7 轮：FG 崩溃 P0（`#33`）+ BUG #30 + BUG #32② 修复（分支 `fix/fg-crash-30-32`，提交 `0eb925c` / `afe7ad9` / `fcfed54` / `dd53cde`，回滚 tag `pre-fgfix = f27f788`；已合入 `master` 待发 `0.1.1`）闭环与诚实边界
+
+1. **[已闭环项]**：
+   - **P0 `#33`（`0eb925c`）**：纯原生修复 `runtime/native/src/{framegen.rs, present.rs}` 中 `0.0.19` 帧生成 `SEH 0xC0000005`（`amd_fidelityfx_framegeneration_dx12.dll+0x2995`）生命周期、GPU 同步与前置校验，保留 `RequestDeviceReset`、实时 FG 开关与切镜重置；RX 9070 压测（`gate3_p0_stress`, `Alt+Enter`×6 + 缩放 + 实时关/开 FG + `D3D12Debug=1`）实证 `ExitCode=0 / fg_gen=3036 / resets=14 / resize_kept=8 / preflight_fail=0 / first_err=0 / total=0`；RTX 4060 Ti Wave32 compat 跨厂冒烟（`nv_fgfix_fsr75_fg_on`）实证 `EXIT=0 / fg_gen=1208 / disp 0.281 ms / pace_err 0.150 ms / Nat 30->Disp 60`。
+   - **BUG #30（`afe7ad9` + `fcfed54` + `dd53cde`）**：离线着色器完成 `ProducerRTShadowsModeB`（13 支 Mode-B `shadowmask` 折叠）、`rayquery.rs` `tmin_spec` 跳过 AnyHit 候选体与 `lower.rs` 单波组 LDS 屏障，EXE 改写于 `0x05b2814d` 关闭与 240 支 `TL_PS_*` 线性 `b/255` 解码不兼容的 `g_bRTConstantCostShadows`/`g_bRTHairShadowMask`（保持 `g_bRTLocalShadows=1` 走 RAGE 经典逐像素线性 RT 局部阴影管线），并补齐 4 支经典 RT shadowmask CS 随包热键；RX 9070 `b30_part3b_check`（终版 EXE `F41F0627...` + 终版 W64 着色器 `2A072D43...`）`mark_001`/`mark_002` `D3D12 total=0` 且 1:1 裁切目检 `8×8` 暗/灰块与泊松盘黑斑完全消除、实时光追阴影平滑。
+   - **BUG #32②（`fcfed54` + `dd53cde`）**：`taa2_entitymask_patches.rs` 3 条补丁消除 `TAA2 75%` 凝神模式整屏荧光绿及水平/竖直接缝（Ultra+FG 与 Default+FG OFF 双趟 `D3D12 total=0` 目检全通）。
+2. **[诚实未证实项与后续前置项]**：
+   - **14:06 主仓并行 R2-09 `PC_V2_0x52` 共享资产覆写导致终版未能在本地复跑 `gate3`/`gate5`/`gate6`**：主仓 `<repo>/` 并行 R2-09 窗口于 14:06:05 原地将所有工作树共享 Junction 的 `assets/data/ttdb/*.ttpf` 转换为 `PC_V2_0x52`，导致基于 `f27f788` 的本分支加载 `.ttpf` 时报 `DStorage hr=0x8007000d` 并在进 3D 前触发既有 `pc_bink.rs:297` panic（`d3d12_errors=0, POST HC=0.02 ms`）。终版重建产物已通过 Wave32 WARP 75 s Debug+GBV（`gate1`）、RX 9070 Clean Step 8（`gate2`）、RX 9070 BUG #30 `mark_001`/`mark_002`（`b30_part3b_check`）与 RTX 4060 Ti Wave32 FG ON 冒烟（`nv_fgfix_fsr75_fg_on`）；`gate3`/`gate5`/`gate6` 采用本分支在 14:06 前同源实测证据（`rt_local_shadows_patches.rs` 在默认 `rt_local_shadows=0` 下零执行）。**本分支合入包含 R2-09 的 `master` 后，须在合入树补跑一趟默认 1440p 1:1 `r18_city_walk`/`newgame` 回归与 P0 压测终验**。
+   - **默认 `city_walk` 稳态 `1% low` 与 1 条启动期 `0.3 ms` P1 gfx 冷编**：`gate6a_def_city_walk` 录得 30 s 稳态 `17.31 ms/f (57.78 fps, 1% low 27.27 ms, >33.3=1, >50=0)`（与 `master` 基线 `17.13 ms` 一致，属既有非本轮引入基线）及 1 条启动期 `P1` 后台 `0.3 ms` gfx PSO（`key=4e7f5e036b98bc23c84ff991101284f9, rage_hash=0xe093a5357d25abb8`，0 前台阻塞，`post_anchor=0`）。
+   - **BUG #32①③ 归属分流**：`#32①③` 属键鼠输入/交互问题，按范围未在本分支改动，建议由键鼠窗口跟进。
+   - **后续发版刷新**：本分支含 `shader_compiler`（`afe7ad9`）与 `pe_relinker`（`fcfed54`）改动，合入发版时须同步刷新启动器工具 SHA-256 及重烤双波 `shaders.rpf` / `shaders.w32.rpf`。
+
+---
+
+## 2026-12-28 第 8 轮收口（分支 `fix/fg-crash-30-32`，合入 `master @ fe27986` = `e8a02fb`，回滚 tag `pre-fgfix = f27f788` / `pre-fgfix-r8-merge = e0aa3bf`；已合入 `master` 待发 `0.1.1`）闭环、污染标废与诚实边界
+
+1. **[正式标废并发污染趟次并已全量重跑替代]**：
+   - 第 7 轮于 `14:05–14:10` 期间经共享 Junction 运行的 `build/runs/fgfix_v3_final/{gate1_warp_w32_75s, gate2_step8_clean, gate3_p0_stress}` **正式标废（作废原因：并发污染）**；
+   - 第 8 轮已彻底断开 5/5 指向主仓的 Junction（`<isolated-assets>/` `157.55 GiB` + 本地 `d3d12` `4.95 MiB`，`verify-all-ttpf-v2 57/57 PASS`），对齐合入 `master @ fe27986` 重建全套产物并单批通过 `build/runs/fgfix_r8_v3_gates/` 全 6 组门禁（WARP 75 s `total=0`、Clean Step 8 `96,505 PSO PASS_FAST`、P0 `#33` 压测 `total=0 / fg_gen=3027 / resize_kept=8`、BUG `#30` `mark_001`/`mark_002` `total=0` 1:1 裁切目检归零、BUG `#32②` Ultra/Default `total=0 / gcast40=0` 目检归零、默认 Series X 1440p 1:1 `r18_city_walk` `17.22 ms / 58.08 fps` & `newgame` `13.77 ms / 72.61 fps` 均 `cold_compile=0 / fg_fresh_pso=0 / FG_MENTIONS=0`、同路线 FG ON `16.65 ms Nat -> Disp 107–123 fps [FG4 x2]`、`24/24 PNG exact_mag=0`）。
+2. **[按 `AGENTS.md §2` 登记 2 条非默认模式动态 `db=0` 图形 PSO（无法离线预热之证据）]**：
+   - 干净首局默认 Series X 1440p 1:1（`gate6a_def_city_walk`、`gate6b_def_newgame`）严格达标 **`fg_fresh_pso=0 / cold_compile=0 / load_miss(fg)=0 / fg_disk_hit=0 / 含 PSO >50 ms 帧=0`**；
+   - 在非默认缩放/凝神模式下捕获 2 条不在 Xbox 离线 `shaders.rpf` 清单（Step 8 已 100% 预编译全部 `96,505` 条清单 PSO，`failed=0`）中的运行时动态 `size=688, db=0` 图形 PSO：
+     - `key=4e7f5e036b98bc23c84ff991101284f9`（`rage_hash=0xe093a5357d25abb8`，与主窗口第 15/16/17 轮已登记项同源）：于 `FSR4 75%`（`gate3` / `gate4a` / `gate6c`）首次以 `prio=P1` 在后台编译 `0.3–0.9 ms`（`fg_fresh_pso=0, fg_disk_hit=0`）并写回 `pso_cache_w64_v6.bin`（`gate4b` 复用即 `cold_compile=0`）；
+     - `key=26841e636011306df649d7bc2d4e868a`（`rage_hash=0xa26b3fbe19298707`）：于 `TAA2 75%` 凝神模式 `CAPSLOCK`（`gate5a` / `gate5b`）首次以 `prio=P1` 在后台编译 `0.1 ms`（`fg_fresh_pso=0, fg_disk_hit=0`）并写回 `pso_cache_w64_v6.bin`；
+   - 原因与后续路线：上述 2 条 PSO 的流描述符（`688 B`）在 Xbox 原版 `shaders.rpf` 离线清单的 `106,696` 行中均不存在，仅在 PC 特定缩放/凝神路径运行期首次构造，因此 Step 8 无法凭原清单离线预编；其仅在后台异步编 `0.1–0.9 ms`（0 前台阻塞、0 `>50 ms` 卡顿），留待后续用 `GTA6_PSO_CAPTURE_COLD=1` 采得 `G6TC` 描述符行并入 `tools/pso_prewarm/gfx_pso_manifest.tsv.gz` 后即可彻底清零。
+3. **[诚实未证实项与 `0.1.1` 合入发版前置项]**：
+   - **合并后 `nvgpu`（RTX 4060 Ti Wave32）未重跑**：本分支在合并前 `e0aa3bf` 已实证 `nvgpu` Wave32 Compat FG ON 冒烟 PASS（`EXIT=0, fg_gen=1208, disp 0.281 ms, pace_err 0.150 ms, Nat 30->Disp 60`），且 `master @ fe27986` 已实证 `nvgpu` R2-09 `city_1209` `37.23 ms` PASS；第 8 轮在合并树 `e8a02fb` 上未再次排远程 `nvgpu` 复跑，建议主窗口合入 `0.1.1` 发版门禁时补跑 1 趟 `nvgpu` Wave32 FG ON 终验；
+   - **默认 `r18_city_walk` 稳态与 `AGENTS.md §4` 终态目标线**：合并后默认 1440p 1:1 `r18_city_walk` 30 s 稳态 `17.22 ms/f (58.08 fps, 1% low 28.99 ms, >33.3=1, >50=0)` 与合并前基线 `17.31 ms` 持平（零回归，略高于 `≤16.67 ms` 目标线且 1% low `1.68× > 1.25×`），全 7 路线矩阵留待 `0.1.1`/`0.2.0` 主窗口发版门禁；
+   - **`#32①③` 分流**：仍属键鼠窗口范围，未在本分支修改；
+   - **`0.1.1` 发版打包注意**：主窗口合入本分支后，须按发版流程重烘主仓双波 `shaders.rpf`/`shaders.w32.rpf`（含 16 支源码覆写）、同步刷新 `tools/installer/Program.cs` 中锁定的工具（`shader_compiler.exe` / `pe_relinker.exe` 等）SHA-256，并在公告中说明 `0.1.0 → 0.1.1` 的 R2-09 Step 3 增量升级与本分支修复的 P0 `#33` / `#30` / `#32②`。
+
+---
+
+## 2026-12-28 BUG #34 T0 热修旁路登记：长跑 VRAM 堆碎片（`CookedTex Placed16M` ~45% / `RtasSlab16M` ~62%）
+
+- **来源证据**：`<bug-evidence>`（`session_20261228_164236`，RX 9070 16 GiB 原生 1440p TAA2 100% 连续游玩 46.5 分钟，`mark_001` `mem_ledger.txt`）。
+- **已由 T0 热修立即闭环的故障链（`9e12083`，并入 `0.1.1`）**：
+  - `mem_pressure.rs` 为 `High` 及其退出滞回补齐与 `Moderate` 同口径的保守显存绝对余量门控（`min(dxgi_free, phys_free) < 1.5 GiB` / 滞回 `< 1.75 GiB`）+ `is_sys_ram_tight()`，杜绝 16 GiB 卡在 82%（余量 ~2.5 GiB）直接跳过 `Moderate` 跳入 `High` 或因堆碎片卡在 79% 长达 12–19 秒；
+  - `PsoLru` 缩容（`mem_pressure.rs`）、后台 PSO worker 暂停（`pipeline.rs`）与侧车主机预解码缓存清空（`dxr_geom_sidecar.rs`）在 `High` 分支全部补齐 `is_sys_ram_tight()` 门控，防止主机空闲 8–11 GiB 时被 VRAM 压力误杀；
+  - Mip 流送保留期改为 `High` 阶梯目标 `1,000 ms` + 每次轮询限速渐降（`-1,500 ms/poll`，`Critical` `-3,000 ms/poll`），消除单帧 `6,000 ms → 0` 雪崩驱逐。
+- **中期留待治理的根因（堆碎片膨胀）**：
+  1. **`CookedTex Placed16M` 45.1% 堆碎片**：长跑驾驶 34+ 分钟后实测 `alloc = 3,744 MiB` vs `live = 2,055.6 MiB`；当 RAGE 释放 ~1 GiB 逻辑纹理时，由于零散小纹理钉住多个 16 MiB 堆块，仅能整块归还极少 `16 MiB` 堆给 DXGI，导致 DXGI Local VRAM 长期滞留高位；
+  2. **`RtasSlab16M` 62.5% 堆碎片**：长跑实测 `alloc = 1,072 MiB` vs `used = 402 MiB`，同样因混合生命周期 BLAS 钉住 16 MiB Slab 而无法整块回收。
+  - **后续方向**：中期引入尺寸分桶 / 生命周期隔离（或后台低优先级置放重整 / 紧凑子分配器），使逻辑纹理与 BLAS 释放能真实归还 DXGI 本地显存预算。
+
+---
+
+## 2026-12-28 键鼠第 16 轮：伴侣菜单原生头像高亮 + 第 2 章双主角双向实机切镜闭环（分支 `feat/kbm-pc-redesign`，对齐 `master fe27986`，回滚 tag `pre-kbm-r16 = 0f7506e`，代码提交 `7e2d9cf`；已合入 `master` 待发 `0.1.1`；详证见 [`KBM_IMPL.md`](KBM_IMPL.md) §23）
+
+1. **[已闭环并由 RX 9070 实机像素证实（关闭第 14 轮两项主遗留）]**：
+   - **原生头像高亮（`_jasonHighlighted` / `_luciaHighlighted`）**：复用既有 RAGE9 `fwui` + Script DataBinding 基础设施动态绑定 `UiHudDataProvider._characterSwitchData`（`mode=ref, sw_off=0x20, sub_tid=0x112824c0, jason_off=0x5c, lucia_off=0x1c`），0 新增 EXE 补丁、0 新增桥标记、0 自绘叠层；第 1 章与第 2 章 RX 9070 实机截图全像素证实 4 态切换（杰森亮框 / 露西娅亮框 / 回滑双暗取消 / 地图 `M` 叠层打断复位）；
+   - **第 2 章双主角真实跨人双向切镜（Jason ↔ Lucia）**：反汇编 `story000#r366` 根治松手 `41` 脉冲翻转清零高亮缺陷（改由绑定就绪时原生释放 `42` 触发 `0x30fb27` 切人与 `0x258150` 自动复位），并修复第 2 章出生持 3D 手机道具误判 `phone_open=true` 拦死左 Alt/瞄准射击/Esc 暂停的真实缺陷（`M.bin 0x3ec0..0x4560` 原生 `46/47/0x8f87bfd6` 上下文门控）；RX 9070 `r16_ch2_sarc0015_real_switch_v5` 实机跑通 Jason → Lucia（`201公寓`）→ Jason（公寓楼梯间）完整双向切镜与坐标跳转，且 `r16_city_center_phone_and_steady` 实证真实交互手机 `phone=1 ctx=1/1/1` 正常拦截左 Alt 并保留原生 `"Mod"` 瓷砖注入（`city_center` 30 s 稳态 `16.36 ms/f [61.13 fps], >50=0`）。
+2. **[诚实未覆盖边界（继续保留）]**：
+   - **场景 6 伴侣遇险紧急切人（`emergency_switch_703`）**：核查用户上传第 2 章存档包（`SARC0000..SARC0009` + `SARC0015` 共 10 槽，均处于任务后自由漫游或安全屋落地态）确认无交战中伴侣遇险点位；`detect_emergency_switch_703` 与 `SwitchConfirmTarget::Emergency703` 状态机及松手脉冲路径保持 `test_partner_menu_contexts_306_8_vs_314_and_scene6_emergency_switch` 单元测试覆盖，真实交战遇险场景留待含遇险瞬间的实景存档或可见桌面手测复核；
+   - **第 15 轮特定任务点位、物理 Xbox 手柄与全 7 路线性能矩阵**：同前条按原样留待合入 `master` 发版前或原任务存档复测；本轮初跑 `r16_city_1209_highlight_verify` 退场后 1 ms 再次偶现既有非 KBM 竞态 `pc_bink.rs:297`（后续终态 4 趟 `v3/v4/v5`、`city_1209_final_verify`、`city_center_phone_and_steady` 均 `ExitCode=0`）。

@@ -2570,3 +2570,112 @@ fn offline_warp_r04_vbuffer_pos_o2w_and_dynamic_mask_tmin() {
         println!("  OK offline WARP R-04 BlasGeomMeta + InstMeta + Transform3x4 + ObjectToWorld3x4 + dynamic mask & tmin verified!");
     }
 }
+
+/// Regression test for BUG #30 (`rt_local_shadows=1` `shadowmask:CS_TraceShadowRays_*`):
+/// verifies `RayQueryPlan::analyze` extracts `tmin` strictly from BVH traversal blocks and
+/// never overwrites it with a `v_cmp_*_f32(cand_t, light_dist - bias - radius)` threshold
+/// inside the candidate AnyHit body (which previously caused `tMin > tMax` and skipped RT
+/// local shadow rays).
+#[test]
+fn shadowmask_rt_tmin_ignores_candidate_body_compares() {
+    let Some(shaders_rpf_path) = resolve_shaders_rpf_path() else {
+        eprintln!(
+            "skipping shadowmask_rt_tmin_ignores_candidate_body_compares: set GTA6_SHADERS_RPF or place build/shaders.rpf"
+        );
+        return;
+    };
+    let mut f = File::open(&shaders_rpf_path).expect("open shaders.rpf");
+    let mut sgd0 = vec![0u8; 0x1027_df13];
+    f.seek(SeekFrom::Start(0x9000)).unwrap();
+    f.read_exact(&mut sgd0).unwrap();
+    let mut sgd2 = vec![0u8; 0x2f_1a2b];
+    f.seek(SeekFrom::Start(0x1028_7000)).unwrap();
+    f.read_exact(&mut sgd2).unwrap();
+
+    // All 5 `shadowmask:CS_TraceShadowRays_*` RT shaders (Eighth, Quarter, Half, Full, FullAdaptive).
+    let targets: &[(&str, &str)] = &[
+        ("8114a919cef52eef", "CS_TraceShadowRays_Eighth"),
+        ("7f86da71fd3b9b34", "CS_TraceShadowRays_Quarter"),
+        ("c0673b5ec223d568", "CS_TraceShadowRays_Half"),
+        ("11f20e64179a01ca", "CS_TraceShadowRays_Full"),
+        ("ea343a03f9669443", "CS_TraceShadowRays_FullAdaptive"),
+    ];
+    let mut found = 0usize;
+    for data in [&sgd0, &sgd2] {
+        for at in memchr::memmem::find_iter(data, &SGD5_MARKER) {
+            if at < 6 || at + 12 > data.len() {
+                continue;
+            }
+            let n1 = u32::from_le_bytes(data[at - 4..at].try_into().unwrap()) as usize;
+            let n2 = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
+            let unpacked_size = u32::from_le_bytes(data[at + 8..at + 12].try_into().unwrap()) as usize;
+            if n1 != n2 || n1 < 12 || unpacked_size > (64 << 20) || at + n1 > data.len() {
+                continue;
+            }
+            let Some(dxbc) = inflate_raw_deflate(&data[at + 12..at + n1], unpacked_size) else {
+                continue;
+            };
+            if dxbc.len() < 32 || &dxbc[0..4] != b"DXBC" {
+                continue;
+            }
+            let key_hex: String = dxbc[4..12].iter().map(|b| format!("{b:02x}")).collect();
+            let Some(&(_, label)) = targets.iter().find(|&&(p, _)| p == key_hex) else {
+                continue;
+            };
+            found += 1;
+            let c = crate::dxbc::Container::parse(&dxbc).expect("parse DXBC");
+            let dxil_part = c.part(crate::dxbc::FourCC::DXIL).expect("DXIL part");
+            let nps = crate::native_programs(dxil_part.data).expect("native_programs");
+            let np = nps
+                .iter()
+                .find(|np| np.stage == HwStage::Cs)
+                .expect("CS native program");
+            let prog = crate::spill::build(np).expect("spill::build");
+            let st = structure::structure(&prog).expect("structure");
+            let io_r = io::raise(&prog, np).expect("io::raise");
+            let res = resource::track(&prog, &np.layout, np.stage, Some(&st))
+                .expect("resource::track");
+            let parts = lower::Parts {
+                native: np,
+                p: &prog,
+                st: &st,
+                io: &io_r,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let plan = RayQueryPlan::analyze(&parts)
+                .expect("RayQueryPlan::analyze")
+                .expect("expected Some(RayQueryPlan)");
+            assert!(
+                !plan.walks.is_empty(),
+                "{label} ({key_hex}) expected at least one BVH walk"
+            );
+            for (wi, w) in plan.walks.iter().enumerate() {
+                let crate::emit::lower::rayquery::TminSpec::Val(tv) = w.tmin else {
+                    panic!("{label} walk {wi}: expected dynamic bias TminSpec::Val, got {:?}", w.tmin);
+                };
+                // Locate the defining instruction of `tv` — must be the small bias (`v_add_f32`),
+                // NEVER the candidate-body light-proximity subtract (`v_sub_f32` = `light_dist - bias - radius`).
+                let def_name = prog
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.insts.iter())
+                    .find(|i| i.writes.iter().any(|&(_, wv)| wv == tv))
+                    .map(|i| i.name())
+                    .unwrap_or("<phi>");
+                assert_ne!(
+                    def_name, "v_sub_f32",
+                    "{label} ({key_hex}) walk {wi}: tmin regressed to candidate-body v_sub_f32 (`light_dist - bias - radius`)"
+                );
+                assert_eq!(
+                    def_name, "v_add_f32",
+                    "{label} ({key_hex}) walk {wi}: expected traversal bias v_add_f32 for tmin, got {def_name}"
+                );
+            }
+        }
+    }
+    assert_eq!(found, targets.len(), "must locate all 5 shadowmask RT shaders");
+}

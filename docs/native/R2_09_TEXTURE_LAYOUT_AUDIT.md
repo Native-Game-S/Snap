@@ -23,8 +23,8 @@
 完整逐包台账见 [`build/runs/r45_r209/_meta/ttpf_57_inventory.tsv`](build/runs/r45_r209/_meta/ttpf_57_inventory.tsv)、[`inventory_summary.txt`](build/runs/r45_r209/_meta/inventory_summary.txt)、[`audit_packs_rx9070.tsv`](build/runs/r45_r209/_meta/audit_packs_rx9070.tsv)。
 
 ### 1.1 目录与 Junction 展开
-- `<repo>\build\assets_warp_w32\{data,pack}` → Junction 指向 `<repo>\assets\{data,pack}`。
-- 原始只读源：`<xbox-1.0.2.1-original-dir>\{data\ttdb,pack}`（`xbox_clean_1021_view\{data,pack}` 同指该处）。
+- `<repo>/build\assets_warp_w32\{data,pack}` → Junction 指向 `<repo>/assets\{data,pack}`。
+- 原始只读源：`<root>/GTA6.Xbox.v1.0.2.1-CYBERLEEK\{data\ttdb,pack}`（`xbox_clean_1021_view\{data,pack}` 同指该处）。
 - 精确包数：**57**（`data/ttdb = 46`，`pack = 11`），源盘与 `assets/` 1:1 完整对应。
 
 ### 1.2 容量、硬链接与解压/重烘焙空间核算表
@@ -32,7 +32,7 @@
 | 项目 | 包数 | 磁盘占用 | 未压缩总字节 | 最大单包 | 硬链接与标记实测 |
 |---|---:|---:|---:|---|---|
 | 原始 Xbox `.ttpf`（只读） | 57 | `57.944 GiB` (`62,217,061,888 B`) | `141.180 GiB` (`151,591,378,944 B`) | `6.107 GiB` 未压缩 (`ttdb_vehicles_loose_1_1.ttpf`) | 57/57 `NumberOfLinks=1`；标记 `0x00`/无 `trailer16` |
-| 现部署 `assets/` 遗留 `0x50` `.ttpf` | 57 | `66.382 GiB` (`71,277,616,384 B`) | `141.180 GiB` (`151,591,378,944 B`) | `2.788 GiB` 磁盘 (`ttdb_terrain_7_7.ttpf`) | **57/57 `NumberOfLinks=2`**（与 `<worktree-repo>\assets\` 共享，`same_id_as_src=0`）；标记 `0x50` |
+| 现部署 `assets/` 遗留 `0x50` `.ttpf` | 57 | `66.382 GiB` (`71,277,616,384 B`) | `141.180 GiB` (`151,591,378,944 B`) | `2.788 GiB` 磁盘 (`ttdb_terrain_7_7.ttpf`) | **57/57 `NumberOfLinks=2`**（与 `<worktree>/assets\` 共享，`same_id_as_src=0`）；标记 `0x50` |
 | **PC 原生 v2 独立版本目录物理新增预算（同卷 `D:\`）** | 57 新 `.ttpf` + 新二进制/shaders + 883 非 `.ttpf` 同卷只读硬链接 | **57 包 `66.5–68.6 GiB` + 二进制/shaders `1.40–3.76 GiB` + `.pc_tmp` 峰值 `3.00 GiB` + 安全余量 `5.0–10.0 GiB` = `78.0–83.0 GiB`**（跨卷完全独立复制需 `~295.4–302.8 GiB`） | **`145.929 GiB`** (`156,689,825,792 B`，较 Xbox **`+4.748 GiB` / `+3.36%`**) | **`6.144 GiB` 未压缩** (`ttdb_vehicles_loose_1_1.ttpf`，`< 8.000 GiB` ETPF 21-bit 上限) | 新 `.ttpf` 为独立文件（`NumberOfLinks=1`），标记 **`0x52` (`'R'`) + `G6T2` v2** |
 | **本机磁盘可用空间（R47 复测 `2026-12-20 00:53:52 +08:00`）** | — | `C:\ 45.00 GiB` / **`D:\ 134.89 GiB`** (`144,837,103,616 B`) / `E:\ 644.29 GiB` / `F:\ 763.21 GiB` | — | — | `D:\` 同卷方案余量 **`+48.7–56.9 GiB`**（不假定 `E:\`/`F:\` 许可；**空间够不代表获准转换**） |
 
@@ -194,11 +194,11 @@ R45 证据：[`build/runs/r45_r209/sample_v2/sample_pc_v2.ttpf`](build/runs/r45_
 
 ### 5.1 独立版本目录整套交付架构（EXE + DLL + 57 包 + 版本清单作为不可分割的一套）
 
-将每一个完整可运行版本封装为**不可变的独立版本目录**（现有遗留 `0x50` 目录 `<repo>\assets\` 与 `<worktree-repo>\assets\` 全程零修改、零解链）：
+将每一个完整可运行版本封装为**不可变的独立版本目录**（现有遗留 `0x50` 目录 `<repo>/assets\` 与 `<worktree>/assets\` 全程零修改、零解链）：
 
 ```text
 <ApprovedVolume>\GTA6_Releases\
-├── v1_legacy_0x50\                    # 旧版完整不动（或直接保留既有 <repo>\assets\ 只读不变）
+├── v1_legacy_0x50\                    # 旧版完整不动（或直接保留既有 <repo>/assets\ 只读不变）
 │   ├── gta6pc.exe / gta6_native.dll / gta6_platform.dll   (pre-r209-cutover)
 │   ├── data\ttdb\*.ttpf (46) + pack\*.ttpf (11)           (0x50 遗留，NumberOfLinks=2 不触碰)
 │   └── release_manifest.json          (format="pc_v1_0x50")
@@ -245,7 +245,7 @@ R45 证据：[`build/runs/r45_r209/sample_v2/sample_pc_v2.ttpf`](build/runs/r45_
 **静态核查发现的真实风险点**（[`tools/bench/run_teleport_run.ps1`](tools/bench/run_teleport_run.ps1#L288-L350)）：
 - 第 `288–289` 行硬编码 `$AssetsDir = Join-Path $RepoRoot "assets"` 并设 `$env:GTA6_ASSETS_DIR = $AssetsDir`；
 - 第 `303` 行默认 `$exeFile = Join-Path $AssetsDir "gta6pc.exe"`；
-- 第 `321 & 323` 行执行 `Set-Location $AssetsDir` 与 `-WorkingDirectory $AssetsDir`——即使调用方试图经 `-ExtraEnv @{ GTA6_ASSETS_DIR = ... }` 覆盖环境变量，默认 EXE 路径、Windows DLL 搜索顺序（EXE 目录优先）及当前工作目录仍指向 `<repo>\assets\`！
+- 第 `321 & 323` 行执行 `Set-Location $AssetsDir` 与 `-WorkingDirectory $AssetsDir`——即使调用方试图经 `-ExtraEnv @{ GTA6_ASSETS_DIR = ... }` 覆盖环境变量，默认 EXE 路径、Windows DLL 搜索顺序（EXE 目录优先）及当前工作目录仍指向 `<repo>/assets\`！
 - 第 `315 & 349` 行还会读写仓库根 `build\WARP_ONLY`。
 
 **解阻实施全量候选验收前必须补齐的路径核实闭环（R46 不修改正式脚本/runtime，此处定稿规范）**：
@@ -255,29 +255,29 @@ R45 证据：[`build/runs/r45_r209/sample_v2/sample_pc_v2.ttpf`](build/runs/r45_
    - `[TTPF_OPEN] rel=<name> final_path=<final_path> marker=0x52 g6t2_ver=2`（若 `final_path` 不以预期 `assets_root` 规范前缀开头，或 `marker != 0x52`，直接 fail-closed 报错中止！）。
 3. **跑后自动断言**：验收脚本解析 `gta6pc.log` / `gta6_native.log`，强制确认：
    - `exe` / `gta6_native.dll` / `gta6_platform.dll` / `assets_root` / 全部已打开 `.ttpf` 的 `final_path` 100% 落于目标候选 `r209_v2_<id>\` 下；
-   - 指向旧 `<repo>\assets\` 或 `<worktree-repo>\assets\` 的打开次数严格等于 **`0`**。
+   - 指向旧 `<repo>/assets\` 或 `<worktree>/assets\` 的打开次数严格等于 **`0`**。
 
 ---
 
 ## 6. 第 47 轮隔离实测结果、真实命令、原始证据与后续协调清单
 
-### 6.1 第 47 轮实测批次与真实命令（`B = <repo>\build\runs\r47_r209\20261220_0048_r47`）
+### 6.1 第 47 轮实测批次与真实命令（`B = <repo>/build\runs\r47_r209\20261220_0048_r47`）
 
-- **只读输入路径**：`SRC = <xbox-1.0.2.1-original-dir>`（57 源包），`OLD = <repo>\assets`（仅用于 `[R1]` 旧 `0x50` 拒绝验证，零修改）。
+- **只读输入路径**：`SRC = <workspace>/ref\xbox_clean_1021_view`（57 源包），`OLD = <repo>/assets`（仅用于 `[R1]` 旧 `0x50` 拒绝验证，零修改）。
 - **排队与隐藏桌面**：全部步骤经 `<gpu-queue>/queue.ps1 -Run -Owner native-port` 排队；全部 D3D12 与体检子进程（共 9 次进程启动）均经 `tools/bench/hidden_desktop.ps1` 运行于 `WinSta0\gta6-bench`（完整留盘 [`hidden_desktop.log`](build/runs/r47_r209/20261220_0048_r47/hidden_desktop.log)，9/9 条均核验 `desktop='WinSta0\gta6-bench' input_desktop='Default' verified=HDESK+PEB`）。
 - **构建与单测（零警告，全通过）**：
-  - `cargo build --release --offline --locked -p r209_audit --target-dir <repo>\build\runs\r47_r209\20261220_0048_r47\target` → `BUILD_EXIT=0`（[`01_cargo_build.log`](build/runs/r47_r209/20261220_0048_r47/01_cargo_build.log)）
-  - `cargo test --release --offline --locked -p r209_audit --target-dir <repo>\build\runs\r47_r209\20261220_0048_r47\target -- --nocapture` → `TEST_EXIT=0`，**`28 passed; 0 failed; 2 ignored`**（含 `pc_v2_layout::tests` **8/8 PASS**，[`02_cargo_test.log`](build/runs/r47_r209/20261220_0048_r47/02_cargo_test.log)）
-  - **唯一被测发布程序**：`<repo>\build\runs\r47_r209\20261220_0048_r47\target\release\r209_audit.exe`（`1,397,248 B`，SHA-256 **`1d90b727acdb11c9666a70dca1f375e81d35b7a0afedb8f4d22a2ade23c46f2c`**）
+  - `cargo build --release --offline --locked -p r209_audit --target-dir <repo>/build\runs\r47_r209\20261220_0048_r47\target` → `BUILD_EXIT=0`（[`01_cargo_build.log`](build/runs/r47_r209/20261220_0048_r47/01_cargo_build.log)）
+  - `cargo test --release --offline --locked -p r209_audit --target-dir <repo>/build\runs\r47_r209\20261220_0048_r47\target -- --nocapture` → `TEST_EXIT=0`，**`28 passed; 0 failed; 2 ignored`**（含 `pc_v2_layout::tests` **8/8 PASS**，[`02_cargo_test.log`](build/runs/r47_r209/20261220_0048_r47/02_cargo_test.log)）
+  - **唯一被测发布程序**：`<repo>/build\runs\r47_r209\20261220_0048_r47\target\release\r209_audit.exe`（`1,397,248 B`，SHA-256 **`1d90b727acdb11c9666a70dca1f375e81d35b7a0afedb8f4d22a2ade23c46f2c`**）
   - **CLI `--reuse-cooked` 缺文件回归**：对不存在目录 `cli_reuse_missing_test` 执行 `sample-v2 ... --reuse-cooked` → **`CLI_REUSE_MISSING_EXIT=1`**、`FILE_EXISTS=False`、`DIR_EXISTS=False`（[`02b_cli_reuse_missing.log`](build/runs/r47_r209/20261220_0048_r47/02b_cli_reuse_missing.log)）。
 - **WARP 先行（Debug + GBV，均 `ExitCode=0`）**：
-  - `r209_audit.exe audit-all --src-root <xbox-1.0.2.1-original-dir> --out-dir ...\20261220_0048_r47\_meta --tag warp --warp --d3d12-debug` → `ExitCode=0`，`Microsoft Basic Render Driver (ven=0x1414 dev=0x008c software=true)`，`debug_active=true iq_verified=true iq_stored=0 iq_discarded=0 debug_errors=0`，`57` 包 / `357,115` 纹理 / `792` 形态，`0` 边界溢出（[`03_warp_audit_all.log`](build/runs/r47_r209/20261220_0048_r47/03_warp_audit_all.log)、[`audit_summary_warp.txt`](build/runs/r47_r209/20261220_0048_r47/_meta/audit_summary_warp.txt)）。
-  - `r209_audit.exe sample-v2 --src-root <xbox-1.0.2.1-original-dir> --legacy-assets-root <repo>\assets --out-dir ...\20261220_0048_r47\sample_v2 --tag warp_dbg_gbv --warp --d3d12-debug --gbv` → `ExitCode=0`，**`debug_active=true gbv_active=true gbv_dev_patch_mode=2 gbv_dev_max_msgs_per_cl=1024 gbv_cl_patch_mode=2 info_queue_verified=true iq_stored=0 iq_discarded=0 d3d12_debug_errors=0`**，**`samples=11/11 PASS`**（`1,658` subs / `105,609,668` valid B / `56` paged stages）、**`reject_cases=11/11 PASS`**、**`extra_reuse_checks=2/2 PASS`**（[`04_warp_sample_v2.log`](build/runs/r47_r209/20261220_0048_r47/04_warp_sample_v2.log)、[`sample_v2_verify_warp_dbg_gbv.txt`](build/runs/r47_r209/20261220_0048_r47/sample_v2/sample_v2_verify_warp_dbg_gbv.txt)、[`sample_v2_stream_trace_warp_dbg_gbv.tsv`](build/runs/r47_r209/20261220_0048_r47/sample_v2/sample_v2_stream_trace_warp_dbg_gbv.tsv)）。
+  - `r209_audit.exe audit-all --src-root <workspace>/ref\xbox_clean_1021_view --out-dir ...\20261220_0048_r47\_meta --tag warp --warp --d3d12-debug` → `ExitCode=0`，`Microsoft Basic Render Driver (ven=0x1414 dev=0x008c software=true)`，`debug_active=true iq_verified=true iq_stored=0 iq_discarded=0 debug_errors=0`，`57` 包 / `357,115` 纹理 / `792` 形态，`0` 边界溢出（[`03_warp_audit_all.log`](build/runs/r47_r209/20261220_0048_r47/03_warp_audit_all.log)、[`audit_summary_warp.txt`](build/runs/r47_r209/20261220_0048_r47/_meta/audit_summary_warp.txt)）。
+  - `r209_audit.exe sample-v2 --src-root <workspace>/ref\xbox_clean_1021_view --legacy-assets-root <repo>/assets --out-dir ...\20261220_0048_r47\sample_v2 --tag warp_dbg_gbv --warp --d3d12-debug --gbv` → `ExitCode=0`，**`debug_active=true gbv_active=true gbv_dev_patch_mode=2 gbv_dev_max_msgs_per_cl=1024 gbv_cl_patch_mode=2 info_queue_verified=true iq_stored=0 iq_discarded=0 d3d12_debug_errors=0`**，**`samples=11/11 PASS`**（`1,658` subs / `105,609,668` valid B / `56` paged stages）、**`reject_cases=11/11 PASS`**、**`extra_reuse_checks=2/2 PASS`**（[`04_warp_sample_v2.log`](build/runs/r47_r209/20261220_0048_r47/04_warp_sample_v2.log)、[`sample_v2_verify_warp_dbg_gbv.txt`](build/runs/r47_r209/20261220_0048_r47/sample_v2/sample_v2_verify_warp_dbg_gbv.txt)、[`sample_v2_stream_trace_warp_dbg_gbv.tsv`](build/runs/r47_r209/20261220_0048_r47/sample_v2/sample_v2_stream_trace_warp_dbg_gbv.tsv)）。
 - **RX 9070 真卡两趟独立实测（每趟独立 PRE/POST `gpu_healthcheck 100`，均 `ExitCode=0`）**：
-  - **第 1 趟（`audit-all`）**：PRE [`hc_pre_rx9070_audit.txt`](build/runs/r47_r209/20261220_0048_r47/_meta/hc_pre_rx9070_audit.txt) `0.01 ms PASS` → `r209_audit.exe audit-all --src-root <xbox-1.0.2.1-original-dir> --out-dir ...\20261220_0048_r47\_meta --tag rx9070 --d3d12-debug` `ExitCode=0`（`AMD Radeon RX 9070 ven=0x1002 dev=0x7550 software=false`, `debug_active=true iq_verified=true iq_stored=0 iq_discarded=0 debug_errors=0`, `57` 包 / `357,115` 纹理 / `792` 形态, `live_std < canon_std: 22 shapes / 2,102 tex [single=2,094, array=8]`）→ POST [`hc_post_rx9070_audit.txt`](build/runs/r47_r209/20261220_0048_r47/_meta/hc_post_rx9070_audit.txt) `0.01 ms PASS`（[`05_rx9070_audit_all.log`](build/runs/r47_r209/20261220_0048_r47/05_rx9070_audit_all.log)、[`audit_summary_rx9070.txt`](build/runs/r47_r209/20261220_0048_r47/_meta/audit_summary_rx9070.txt)）。
-  - **第 2 趟（`sample-v2 --reuse-cooked` 复用 WARP 同份样本）**：PRE [`hc_pre_rx9070_sample.txt`](build/runs/r47_r209/20261220_0048_r47/sample_v2/hc_pre_rx9070_sample.txt) `0.01 ms PASS` → `r209_audit.exe sample-v2 --src-root <xbox-1.0.2.1-original-dir> --legacy-assets-root <repo>\assets --out-dir ...\20261220_0048_r47\sample_v2 --tag rx9070_dbg --d3d12-debug --reuse-cooked` `ExitCode=0`（`debug_active=true iq_verified=true iq_stored=0 iq_discarded=0 d3d12_debug_errors=0`，**`samples=11/11 PASS`**，**`divergent_live_lt_canon_verified=2 (single=1, array=1)`**，`1,671` subs / `105,664,276` valid B / `58` paged stages，**`reject_cases=11/11 PASS`**，**`extra_reuse_checks=2/2 PASS`**）→ POST [`hc_post_rx9070_sample.txt`](build/runs/r47_r209/20261220_0048_r47/sample_v2/hc_post_rx9070_sample.txt) `0.01 ms PASS`（[`06_rx9070_sample_v2.log`](build/runs/r47_r209/20261220_0048_r47/06_rx9070_sample_v2.log)、[`sample_v2_verify_rx9070_dbg.txt`](build/runs/r47_r209/20261220_0048_r47/sample_v2/sample_v2_verify_rx9070_dbg.txt)、[`sample_v2_stream_trace_rx9070_dbg.tsv`](build/runs/r47_r209/20261220_0048_r47/sample_v2/sample_v2_stream_trace_rx9070_dbg.tsv)）。
+  - **第 1 趟（`audit-all`）**：PRE [`hc_pre_rx9070_audit.txt`](build/runs/r47_r209/20261220_0048_r47/_meta/hc_pre_rx9070_audit.txt) `0.01 ms PASS` → `r209_audit.exe audit-all --src-root <workspace>/ref\xbox_clean_1021_view --out-dir ...\20261220_0048_r47\_meta --tag rx9070 --d3d12-debug` `ExitCode=0`（`AMD Radeon RX 9070 ven=0x1002 dev=0x7550 software=false`, `debug_active=true iq_verified=true iq_stored=0 iq_discarded=0 debug_errors=0`, `57` 包 / `357,115` 纹理 / `792` 形态, `live_std < canon_std: 22 shapes / 2,102 tex [single=2,094, array=8]`）→ POST [`hc_post_rx9070_audit.txt`](build/runs/r47_r209/20261220_0048_r47/_meta/hc_post_rx9070_audit.txt) `0.01 ms PASS`（[`05_rx9070_audit_all.log`](build/runs/r47_r209/20261220_0048_r47/05_rx9070_audit_all.log)、[`audit_summary_rx9070.txt`](build/runs/r47_r209/20261220_0048_r47/_meta/audit_summary_rx9070.txt)）。
+  - **第 2 趟（`sample-v2 --reuse-cooked` 复用 WARP 同份样本）**：PRE [`hc_pre_rx9070_sample.txt`](build/runs/r47_r209/20261220_0048_r47/sample_v2/hc_pre_rx9070_sample.txt) `0.01 ms PASS` → `r209_audit.exe sample-v2 --src-root <workspace>/ref\xbox_clean_1021_view --legacy-assets-root <repo>/assets --out-dir ...\20261220_0048_r47\sample_v2 --tag rx9070_dbg --d3d12-debug --reuse-cooked` `ExitCode=0`（`debug_active=true iq_verified=true iq_stored=0 iq_discarded=0 d3d12_debug_errors=0`，**`samples=11/11 PASS`**，**`divergent_live_lt_canon_verified=2 (single=1, array=1)`**，`1,671` subs / `105,664,276` valid B / `58` paged stages，**`reject_cases=11/11 PASS`**，**`extra_reuse_checks=2/2 PASS`**）→ POST [`hc_post_rx9070_sample.txt`](build/runs/r47_r209/20261220_0048_r47/sample_v2/hc_post_rx9070_sample.txt) `0.01 ms PASS`（[`06_rx9070_sample_v2.log`](build/runs/r47_r209/20261220_0048_r47/06_rx9070_sample_v2.log)、[`sample_v2_verify_rx9070_dbg.txt`](build/runs/r47_r209/20261220_0048_r47/sample_v2/sample_v2_verify_rx9070_dbg.txt)、[`sample_v2_stream_trace_rx9070_dbg.tsv`](build/runs/r47_r209/20261220_0048_r47/sample_v2/sample_v2_stream_trace_rx9070_dbg.tsv)）。
 - **同份样本文件五点路径/长度/SHA-256 全一致证据**：
-  - 路径：`<repo>\build\runs\r47_r209\20261220_0048_r47\sample_v2\sample_pc_v2.ttpf`
+  - 路径：`<repo>/build\runs\r47_r209\20261220_0048_r47\sample_v2\sample_pc_v2.ttpf`
   - 长度：**`8,212,224 B`**，SHA-256：**`82aebbce8e47f5c35af14cb57badcacdd27481b844288bb14dbfb3b7d097eadd`**（WARP 烘焙后工具内校验 + PowerShell 独立校验 + RX 9070 复用前 PowerShell 与工具内校验 + RX 9070 复用后工具内与 PowerShell 校验均逐字一致，`unchanged=true`）。
 - **两端全形态交叉比对证据（[`shapes_diff_rx9070_vs_warp.txt`](build/runs/r47_r209/20261220_0048_r47/_meta/shapes_diff_rx9070_vs_warp.txt)、[`shapes_live_tiling_diffs.tsv`](build/runs/r47_r209/20261220_0048_r47/_meta/shapes_live_tiling_diffs.tsv)）**：
   - `rx9070_rows=792 (dups=0, tex=357,115)` vs `warp_rows=792 (dups=0, tex=357,115)`，`missing=0 / 0`，`audit_packs_tsv_byte_identical=True`；
@@ -318,6 +318,27 @@ R45 证据：[`build/runs/r45_r209/sample_v2/sample_pc_v2.ttpf`](build/runs/r45_
    - 离线锁定构建（[`01_cargo_build.log`](build/runs/r52_r209_offline/20261220_r52/01_cargo_build.log)）：`rpf9_cooker` + `r209_audit` **0 警告 0 错**（`rpf9_cooker.exe` SHA-256 `e68a18e58fb93f14...`，`r209_audit.exe` SHA-256 `0c44d195fe4ea591...`）。
    - 单测与真实 CLI 端到端（[`02_r209_audit_tests.log`](build/runs/r52_r209_offline/20261220_r52/02_r209_audit_tests.log)、[`03_rpf9_cooker_unit_tests.log`](build/runs/r52_r209_offline/20261220_r52/03_rpf9_cooker_unit_tests.log)、[`04_r52_cli_e2e.log`](build/runs/r52_r209_offline/20261220_r52/04_r52_cli_e2e.log)、[`05_standalone_cli_and_hashes.log`](build/runs/r52_r209_offline/20261220_r52/05_standalone_cli_and_hashes.log)）：`r209_audit` 28/28 PASS、`rpf9_cooker` lib 32/32 + bin 34/34 + `r52_pc_v2_e2e` 1/1 PASS；7 张非空合成纹理（`1,430,272 B` 原始夹具 → `1,205,760 B` PC v2，SHA-256 `0c53045354507b05edde41aa9521b0762ef1b55e03aecc73655ea354ff674d87`）在 `--threads 1/4/2` 三趟转换中逐字节一致；独立读端对照预平铺真值及 `--orig` 验证 **7 纹理 / 16 级 / 188 子资源 / `2,845,084` 有效字节 + `149,860` 零填充字节全过**（含 `bit59` `slot29=57344`）；18/18 拒绝（含 1-bit 载荷篡改）、3/3 失败原子性及默认 `0x50` 产出/续转/防 `0x52` 误认回归全过。
    - **未测项**：3D、性能、GPU、WARP 与全量 57 包转换本轮均未测（R47 设备数据仅作历史参照）；`R2-09` 保持 **`桥`**（`R2 剩余 = 2`）。
+
+---
+
+## 9. 主窗口第 17 轮（2026-12-28）：全量 57 包切换 PC Native v2 默认、彻底删除 `tex_layout.rs` 与双卡 + WARP 门禁验收（`ddc0b10..0ac698a`，回滚 tag `pre-r209-v2-default = 3e1adbf`，`R2-09` 翻转为 **`原生`**，`R2 剩余 2 → 1`）
+
+1. **全量 57 包离线烘焙、校验与体积明细（[`build/runs/20261228_r17_r209/ttpf_v2_vs_0x50.tsv`](build/runs/20261228_r17_r209/ttpf_v2_vs_0x50.tsv)）**：
+   - 新增有界内存流式 `cook-all-ttpf-v2` 与并发 `verify-all-ttpf-v2`（`ddc0b10` / `da7f7bf`），完成全部 **57/57** `.ttpf` 离线转换并独立回读校验 PASS（`37.9 s`）：**`357,115` 纹理、`1,030,666` 级、`2,411,468` 子资源、`valid_bytes=149,510,160,728`、`pad_zero_bytes=1,750,541,644`、`total_bytes=78,093,566,720 (72.730 GiB)`、`lut29_packs=57`**（较 `0x50` `66.382 GiB` 增 `+6.348 GiB / +9.56%`，原盘 Xbox `57.944 GiB`）；
+   - `ttdb_graphics.ttpf`（`A6FA797E...24B8`）、`ttdb_vfx.ttpf`（`B91305ED...D4AC`）、`ttdb_interiors_0_3.ttpf`（`71C896E9...733A`）三包均实证 `assets == t1 == t8` 逐字节 SHA-256 一致。
+2. **默认 fail-closed、彻底删除 `tex_layout.rs` 与安装器 `T-01` 升级（`20b0593` / `e30b282`）**：
+   - 整删 `runtime/native/src/tex_layout.rs`（`-1,110` 行）及 `tex_cooked.rs` 内全部旧 `0x50` 偏移反推与运行时窄 mip 逐行重打包路径（`-778` 行）；`runtime/platform/src/pc_storage.rs` 默认切换为 `TtpfOpenMode::StrictPcV2Only`（零静默回退 `0x50` / `0x00`）；`tools/pe_relinker` 默认 `--pc-ttpf-v2 = true`；
+   - 安装器 `T-01`（[`tools/installer/Program.cs`](tools/installer/Program.cs)）Step 3 切换 `cook-all-ttpf-v2` 并校准 `PcNativeV2Rpf9CookerSha256 = 520ED37C...EC2B`，`0.1.0 (0x50) → v2` 自动原地增量升级 Step 3 并跳过 Steps 2/4/5（`LauncherRegressionTests 263/263` + `HIDDEN_DESKTOP_VERIFIED=2/2` PASS）。
+3. **联调期捕获的 4 项真机/反汇编根因与纯原生闭环（零运行时桥/零回退）**：
+   - **Discovery #1（`1a0e5d6`）**：保留块 0 原始 `etpf_hdr[12..16]` 与 RAGE 哈希/字符串元数据，将 144 B `G6T2 v2` 放至块 0 末尾零填充区 `[c0_uncomp_len - 144 .. c0_uncomp_len)`；
+   - **Discovery #2（`25e7cd4`）**：`127` 张 64 KiB 多片数组（`spA`）在 `sparse_level_chunk_spans` 改为逐 `(disk_entry, slice)` 切分 RDS5 块，匹配 `0x043c4af2..0x043c4b56` 逐片读盘契约；
+   - **Discovery #3（`25e7cd4`）**：`267,300` 张 Cat D（`bit59=0 has_lut=1`）4 KiB 纹理与 `49,965` 张 Cat C 统一采用纯 PC `(m0, m1)` 无关最粗优先布局 `PcV2FourKbCoarsestLayout`（`stage_pc_v2_4kb_coarsest_direct`，`row_repack_calls == 0`），并定义全包唯一 **`PC_V2_GLOBAL_LUT32`**（`lut[29..31] = [36864, 61440, 126976]`，`tools/pe_relinker/src/r2_09_pc_v2_patches.rs` 静态补丁 `.rdata 0x06535364..0x06535370`，彻底取代第 53 轮仅单槽 `lut[29]=57344` 方案并消除跨包 LUT 漂移）；
+   - **Discovery #4（`0ac698a`）**：反汇编 `0x051fb8c0` / `0x00122e6e` / `0x00122f57` / `0x043c49df` / `0x043c4e4d` / `0x0221ba07` 实锤 Cat D 的 `hi[53..57]`（`[entry+0x30]` Pool1 4 KiB 尾部对齐偏移）与 `lo[56..59]`（小池最大流送级数，`0x18001` 阈值）须随 PC 总字节重算；在共享 [`pc_v2_layout.rs`](tools/rpf9_cooker/src/pc_v2_layout.rs) 实现 `compute_pc_v2_4kb_pool1_meta`（修正 `116,285` 项 `hi[53..57]` 与 `129` 项 `lo[56..59]`）并在 `compute_pc_v2_4kb_streaming_levels` 中对全部 `357,115` 张纹理可达 Pool1 `commit`/`decommit` 页迁移强制 fail-closed 验证（0 违例）。
+4. **架构守卫与全套 GPU / WARP 门禁闭环（[`build/runs/20261228_r17_r209_gates/summary.txt`](build/runs/20261228_r17_r209_gates/summary.txt)）**：
+   - `bridge_guard.py --report --check-inventory`：**`EXIT 0`**，`runtime/ = 172,963` 行（较 `pre-r209-v2-default` `174,653` 净删 **`-1,690` 行**），桥标记 **`5`**（`DepthUavBlitter: 5`），**`R2-09` 翻转为 `原生`**（`R2 剩余 2 → 1`，仅余 `R2-07(仅 T1)`）；
+   - Wave32 WARP 75 s Debug+GBV：`rc=0 / v2_opens=46 / rej=0 / D3D12_DEBUG_SUMMARY total=0 / d3d12_errors=0`；
+   - RX 9070（1440p 1:1，PRE/POST HC `0.02 ms PASS`）：Clean Step 8 `PASS_FAST (60/60) / remaining_device_refs=0`；Clean S1 `city_1209` **`15.50 ms/f (64.50 fps)`**（`1% low 25.12 ms`, 较 `0.1.0` **`-0.29 ms`**，`v2_opens=57 / rej=0 / fg_fresh_pso=0 / load_miss(fg)=0 / fg_disk_hit=0`）；Profiler 搬运全 `0`（`upring=0 / big0_cp=0 / reup=0 / dyncbv=0`, `cooked_tex=4.61/f [0.079 ms/f]`）；`newgame` `"是为了我妈才偷的。"` `magenta=0`；`gi=3 city_1209` **`22.49 ms/f (44.46 fps)`**（`>33.3=0, >50=0`, 较 `0.1.0` **`-0.45 ms`**）；
+   - RTX 4060 Ti 16 GB（`nvgpu` Wave32，1440p 1:1，PRE/POST HC `0`）：`city_1209` **`37.23 ms/f (26.86 fps)`**（`1% low 47.20 ms`, 较 `0.1.0` **`-0.69 ms`**, `v2_opens=57 / rej=0 / d3d12_errors=0`）；全部 4 组截图对照 `0.1.0` 目检 PASS。
 
 ---
 

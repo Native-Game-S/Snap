@@ -2875,7 +2875,7 @@ fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
             return;
         }
     }
-    crate::framegen::on_resize_or_mode_change("resize_buffers");
+    crate::framegen::on_resize_or_mode_change("resize_buffers", sc.width, sc.height);
     sc.ui_comp = None;
     sc.backbuffers.clear();
     let sc_flags = swap_chain_flags(sc.allow_tearing, sc.use_waitable);

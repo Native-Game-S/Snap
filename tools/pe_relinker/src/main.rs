@@ -50,8 +50,8 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     test_harness: bool,
 
-    /// Opt-in R2-09 PC Native v2 `.ttpf` `.rdata` LUT patch (`0x06535364 lut[29]=57344`, default OFF).
-    #[arg(long, default_value_t = false)]
+    /// R2-09 PC Native v2 `.ttpf` `.rdata` LUT patch (`0x06535364 lut[29..31]=[36864,61440,126976]`, default ON).
+    #[arg(long, default_value_t = true)]
     pc_ttpf_v2: bool,
 }
 
@@ -212,7 +212,7 @@ pub(crate) enum PatchAction {
     PcR203DrawTriFanIndexed,
     /// R2-03: redirect 5-byte `call 0x04f54050` at `QUADLIST` producer sites to shared `.gta6pc`
     /// static-IB `DrawIndexedInstanced` (`0x0248ce00`) helper using `g_QuadListStaticIB` (`0x075e77c8`).
-    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub), PcGi3FullResSr(gi3_fullres_sr_patches::Gi3FullResSrStub),
+    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub), PcGi3FullResSr(gi3_fullres_sr_patches::Gi3FullResSrStub), PcTaa2EntityMask(taa2_entitymask_patches::Taa2EntityMaskStub),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3449,18 +3449,8 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
         expected: &[0xff, 0x90, 0xd0, 0x00, 0x00, 0x00],
         action: PatchAction::CallExport { dll: TargetDll::Gta6Native, symbol: "gta6_native_cl_barrier", prefix: &[], suffix: &[] },
     },
-    // P3-1: Build-time link XGameRuntime loader (`0x055e29dc`, sole LoadLibrary("xgameruntime.dll") site),
-    // eliminating all runtime LoadLibrary/GetModuleHandle/GetProcAddress/FreeLibrary interception!
-    FnPatchSpec {
-        label: "xgameruntime_load_dead_0x55e29dc",
-        phase: "Plat",
-        rva: 0x055e29dc,
-        expected: &[
-            0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0x3d, 0xb8, 0x24, 0x82, 0x01, 0x00, 0x74, 0x04,
-            0x33, 0xc0,
-        ],
-        action: PatchAction::ReturnConstU32(0),
-    },
+    // (P0 P-04: removed dead `xgameruntime_load_dead_0x55e29dc` [0x055e29dc]: sole caller 0x055e2aac
+    //  lived inside whole-replaced `xgr_init_0x55e2a70`; 0 callers/abs64/rip refs in patched EXE.)
     // Step 21: Direct `sga::Image*` SRV creation & mip-residency update (`0x04ecc510` & `0x0501f530`),
     // routing 100% of textures (RT/DSV/UAV/Bink/cooked RPF/sparse TTPF) directly via `sga::Image*` (`rdi`)
     // and eliminating `CreatePlacedSRV_X` (`0x04ecc800`), `image::by_addr`, `COOKED_TEX_CACHE`, & `COOKED_BY_ADDR`!
@@ -4569,20 +4559,9 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             symbol: "gta6_pc_heap_free",
         },
     },
-    FnPatchSpec {
-        label: "acp_thunk_shape_alloc_0x5f40160",
-        phase: "Plat",
-        rva: 0x05f4_0160,
-        expected: &[0xff, 0x25, 0x0a, 0x40, 0x85, 0x00],
-        action: PatchAction::ReturnConstU32(0),
-    },
-    FnPatchSpec {
-        label: "acp_thunk_create_0x5f40170",
-        phase: "Plat",
-        rva: 0x05f4_0170,
-        expected: &[0xff, 0x25, 0x02, 0x40, 0x85, 0x00],
-        action: PatchAction::ReturnConstU32(0),
-    },
+    // (P0 P-04: removed 7 proven-dead ACP thunks with 0 live callers in patched EXE:
+    //  0x05f40160/170/190/1b0/1c0/1d0/1e0; retained 0x05f40180 [live caller 0x043ae899]
+    //  and 0x05f401a0 [live caller 0x043ad933].)
     FnPatchSpec {
         label: "acp_thunk_shape_rel_0x5f40180",
         phase: "Plat",
@@ -4591,45 +4570,10 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
         action: PatchAction::ReturnConstU32(0),
     },
     FnPatchSpec {
-        label: "acp_thunk_apu_alloc_0x5f40190",
-        phase: "Plat",
-        rva: 0x05f4_0190,
-        expected: &[0xff, 0x25, 0xf2, 0x3f, 0x85, 0x00],
-        action: PatchAction::ReturnConstU32(0),
-    },
-    FnPatchSpec {
         label: "acp_thunk_apu_create_0x5f401a0",
         phase: "Plat",
         rva: 0x05f4_01a0,
         expected: &[0xff, 0x25, 0xea, 0x3f, 0x85, 0x00],
-        action: PatchAction::ReturnConstU32(0),
-    },
-    FnPatchSpec {
-        label: "acp_thunk_apu_free_0x5f401b0",
-        phase: "Plat",
-        rva: 0x05f4_01b0,
-        expected: &[0xff, 0x25, 0xe2, 0x3f, 0x85, 0x00],
-        action: PatchAction::ReturnConstU32(0),
-    },
-    FnPatchSpec {
-        label: "acp_thunk_apu_valid_0x5f401c0",
-        phase: "Plat",
-        rva: 0x05f4_01c0,
-        expected: &[0xff, 0x25, 0xda, 0x3f, 0x85, 0x00],
-        action: PatchAction::ReturnConstU32(0),
-    },
-    FnPatchSpec {
-        label: "acp_thunk_apu_map_apu_0x5f401d0",
-        phase: "Plat",
-        rva: 0x05f4_01d0,
-        expected: &[0xff, 0x25, 0xd2, 0x3f, 0x85, 0x00],
-        action: PatchAction::RawBytes(&[0x31, 0xc0, 0xc3, 0xcc, 0xcc, 0xcc]),
-    },
-    FnPatchSpec {
-        label: "acp_thunk_apu_map_va_0x5f401e0",
-        phase: "Plat",
-        rva: 0x05f4_01e0,
-        expected: &[0xff, 0x25, 0xca, 0x3f, 0x85, 0x00],
         action: PatchAction::ReturnConstU32(0),
     },
 
@@ -4838,13 +4782,8 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             suffix: &[],
         },
     },
-    FnPatchSpec {
-        label: "ds_thunk_get_factory_0x5f3ff80",
-        phase: "Plat",
-        rva: 0x05f3_ff80,
-        expected: &[0xff, 0x25, 0x32, 0x40, 0x85, 0x00],
-        action: PatchAction::ReturnConstU32(0),
-    },
+    // (P0 P-04: removed dead `ds_thunk_get_factory_0x5f3ff80` [0x05f3ff80]: sole caller 0x01d8e4f0
+    //  was overwritten by `ds_init_0x1d8e4f0`; 0 callers/abs64/rip refs in patched EXE.)
 
     // 3. xmem.dll elimination (in-EXE direct jumps for __XMemAllocationHooks__,
     //    1-arg pure Windows heap alloc/free, build-time Xbox flag strip for VirtualAlloc)
@@ -4927,34 +4866,9 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
         expected: &[0xff, 0x25, 0x32, 0x3d, 0x85, 0x00],
         action: PatchAction::ReturnConstU32(0),
     },
-    FnPatchSpec {
-        label: "xmem_phys_free_thunk_0x5f3fd10",
-        phase: "Plat",
-        rva: 0x05f3_fd10,
-        expected: &[0xff, 0x25, 0x12, 0x3d, 0x85, 0x00],
-        action: PatchAction::ReturnConstU32(1),
-    },
-    FnPatchSpec {
-        label: "xmem_phys_scatter_thunk_0x5f3fd20",
-        phase: "Plat",
-        rva: 0x05f3_fd20,
-        expected: &[0xff, 0x25, 0x22, 0x3d, 0x85, 0x00],
-        action: PatchAction::ReturnConstU32(1),
-    },
-    FnPatchSpec {
-        label: "xmem_alloc_def_thunk_0x5f3fd40",
-        phase: "Plat",
-        rva: 0x05f3_fd40,
-        expected: &[0xff, 0x25, 0xc2, 0x3c, 0x85, 0x00],
-        action: PatchAction::InlineRet,
-    },
-    FnPatchSpec {
-        label: "xmem_free_def_thunk_0x5f3fd50",
-        phase: "Plat",
-        rva: 0x05f3_fd50,
-        expected: &[0xff, 0x25, 0xca, 0x3c, 0x85, 0x00],
-        action: PatchAction::InlineRet,
-    },
+    // (P0 P-04: removed 4 proven-dead XMem thunks with 0 live callers in patched EXE:
+    //  0x05f3fd10/fd20/fd40/fd50; retained 0x05f3fcd0 [live caller 0x02216493],
+    //  0x05f3fd00 [live caller 0x02215fd7], and 0x05f3fd70 [live caller 0x0221608e].)
     FnPatchSpec {
         label: "xmem_transfer_thunk_0x5f3fd70",
         phase: "Plat",
@@ -9482,6 +9396,8 @@ mod r65_exe_cleanup_patches;
 mod r68_p2_tail_patches;
 mod veh_2lyr_pool_patches;
 mod gi3_fullres_sr_patches;
+mod rt_local_shadows_patches;
+mod taa2_entitymask_patches;
 
 #[derive(Debug, Clone, Copy)]
 struct Section {
@@ -9542,6 +9458,8 @@ fn all_patches(
     out.extend(r2_08_patches::R2_08_PATCHES.iter());
     out.extend(r2_10_patches::R2_10_PATCHES.iter());
     out.extend(gi3_fullres_sr_patches::GI3_FULLRES_SR_PATCHES.iter());
+    out.extend(rt_local_shadows_patches::RT_LOCAL_SHADOWS_PATCHES.iter());
+    out.extend(taa2_entitymask_patches::TAA2_ENTITYMASK_PATCHES.iter());
     if test_harness {
         out.extend(test_harness_patches::TEST_HARNESS_PATCHES.iter());
     }
@@ -9561,6 +9479,8 @@ fn patch_count(profile: ResolvedCpuProfile, test_harness: bool, pc_ttpf_v2: bool
         + r2_08_patches::R2_08_PATCHES.len()
         + r2_10_patches::R2_10_PATCHES.len()
         + gi3_fullres_sr_patches::GI3_FULLRES_SR_PATCHES.len()
+        + rt_local_shadows_patches::RT_LOCAL_SHADOWS_PATCHES.len()
+        + taa2_entitymask_patches::TAA2_ENTITYMASK_PATCHES.len()
         + if test_harness {
             test_harness_patches::TEST_HARNESS_PATCHES.len()
         } else {
@@ -9635,7 +9555,8 @@ fn validate_patch_table() -> Result<()> {
             | PatchAction::PcR65ExeCleanup(_)
             | PatchAction::PcR68P2Tail(_)
             | PatchAction::PcVeh2LyrPool(_)
-            | PatchAction::PcGi3FullResSr(_) => 5,
+            | PatchAction::PcGi3FullResSr(_)
+            | PatchAction::PcTaa2EntityMask(_) => 5,
             PatchAction::PcR210EmbeddedSh { .. } => 13,
             PatchAction::LeaTempPathW { prefix } => prefix.len() + 4,
         };
@@ -9876,43 +9797,53 @@ fn main() -> Result<()> {
         pe.resize(xbld2_new_raw_end, 0);
     }
 
-    // Update section headers in-place for strict W^X permissions (zero discardable/RWX flags!).
-    // `.retplne`: 512B RO initialized (`0x4000_0040`)
+    // Update section headers in-place for strict W^X permissions (zero discardable/RWX flags!)
+    // and rename the 4 repurposed Xbox PE sections to clean standard PC COFF names (P0 P-01),
+    // preserving exact NumberOfSections == 10, SizeOfImage == 0x0b06d000, and all section RVAs:
+    //   `.retplne` -> `.edata`  (512B RO Agility SDK export directory + RO tail)
+    //   `.voltbl`  -> `.rdata2` (2048B RO static relinker data)
+    //   `.xbld` #1 -> `.data2`  (2048B init + 2048B zero-BSS RW globals)
+    //   `.xbld` #2 -> `.idata2` (4096B RW relinker IAT arrays)
+    // `.retplne` -> `.edata`: 512B RO initialized (`0x4000_0040`)
     {
         let so = sec_tbl_off + retplne_idx * 40;
         let rs = sections[retplne_idx].raw_size;
         sections[retplne_idx].vsize = rs;
+        pe[so..so + 8].copy_from_slice(PC_SEC_NAME_EDATA);
         write_u32(&mut pe, so + 8, rs);
         write_u32(&mut pe, so + 36, 0x4000_0040);
         let rp = sections[retplne_idx].raw_ptr as usize;
         pe[rp..rp + rs as usize].fill(0);
     }
-    // `.voltbl`: 2048B RO initialized (`0x4000_0040`)
+    // `.voltbl` -> `.rdata2`: 2048B RO initialized (`0x4000_0040`)
     {
         let so = sec_tbl_off + voltbl_idx * 40;
         let rs = sections[voltbl_idx].raw_size;
         sections[voltbl_idx].vsize = rs;
+        pe[so..so + 8].copy_from_slice(PC_SEC_NAME_RDATA2);
         write_u32(&mut pe, so + 8, rs);
         write_u32(&mut pe, so + 36, 0x4000_0040);
         let rp = sections[voltbl_idx].raw_ptr as usize;
         pe[rp..rp + rs as usize].fill(0);
     }
-    // `.xbld` #1: 2048B initialized RW + 2048B zero-BSS RW (`vsize=0x1000`, `0xC000_0040`)
+    // `.xbld` #1 -> `.data2`: 2048B initialized RW + 2048B zero-BSS RW (`vsize=0x1000`, `0xC000_0040`)
     {
         let so = sec_tbl_off + xbld1_idx * 40;
         let rs = sections[xbld1_idx].raw_size;
         anyhow::ensure!(rs == 0x800, "unexpected .xbld #1 raw_size {rs:#x}");
         sections[xbld1_idx].vsize = 0x1000;
+        pe[so..so + 8].copy_from_slice(PC_SEC_NAME_DATA2);
         write_u32(&mut pe, so + 8, 0x1000);
         write_u32(&mut pe, so + 36, 0xC000_0040);
         let rp = sections[xbld1_idx].raw_ptr as usize;
         pe[rp..rp + rs as usize].fill(0);
     }
-    // `.xbld` #2: extended in-place to 4096B initialized RW (`vsize=0x1000, raw_size=0x1000`, `0xC000_0040`, non-discardable!)
+    // `.xbld` #2 -> `.idata2`: extended in-place to 4096B initialized RW (`vsize=0x1000, raw_size=0x1000`, `0xC000_0040`, non-discardable!)
     {
         let so = sec_tbl_off + xbld2_idx * 40;
         sections[xbld2_idx].vsize = 0x1000;
         sections[xbld2_idx].raw_size = 0x1000;
+        pe[so..so + 8].copy_from_slice(PC_SEC_NAME_IDATA2);
         write_u32(&mut pe, so + 8, 0x1000);
         write_u32(&mut pe, so + 16, 0x1000);
         write_u32(&mut pe, so + 36, 0xC000_0040);
@@ -10229,6 +10160,12 @@ fn main() -> Result<()> {
             PatchAction::PcGi3FullResSr(kind) => {
                 let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
                     gi3_fullres_sr_patches::emit_gi3_fullres_sr_stub(rva, kind)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcTaa2EntityMask(kind) => {
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    taa2_entitymask_patches::emit_taa2_entitymask_stub(rva, kind)
                 })?;
                 stub_rvas.insert(p.rva, stub_rva);
             }
@@ -11043,7 +10980,8 @@ fn main() -> Result<()> {
             | PatchAction::PcR65ExeCleanup(_)
             | PatchAction::PcR68P2Tail(_)
             | PatchAction::PcVeh2LyrPool(_)
-            | PatchAction::PcGi3FullResSr(_) => {
+            | PatchAction::PcGi3FullResSr(_)
+            | PatchAction::PcTaa2EntityMask(_) => {
                 let target_rva = stub_rvas[&p.rva];
                 let rel = (target_rva as i64) - ((p.rva as i64) + 5);
                 anyhow::ensure!(
@@ -11248,7 +11186,16 @@ fn main() -> Result<()> {
         }
     }
 
-    // 7. Update PE Optional Header IN-PLACE (ZERO new sections; SizeOfImage preserved verbatim!)
+    // 7. Sanitize CodeView RSDS PDB path in-place (P0 P-02) & update PE Optional Header IN-PLACE
+    //    (ZERO new sections; SizeOfImage preserved verbatim!)
+    let rsds_sanitized = sanitize_codeview_pdb_path(&mut pe, opt_off, &sections)?;
+    println!(
+        "  Sanitized {} CodeView RSDS debug record(s) -> '{}' (GUID & Age preserved)",
+        rsds_sanitized,
+        std::str::from_utf8(&PC_RSDS_PDB_PATH[..PC_RSDS_PDB_PATH.len() - 1]).unwrap_or("doomsday.pdb")
+    );
+    verify_pc_section_table_clean(&pe, sec_tbl_off, num_sec)?;
+
     write_u32(&mut pe, opt_off + 16, new_entry_rva);
     write_u32(&mut pe, opt_off + 56, orig_size_of_image);
     write_u32(&mut pe, opt_off + 64, 0);
@@ -11289,4 +11236,155 @@ fn main() -> Result<()> {
         new_entry_rva
     );
     Ok(())
+}
+
+const PC_SEC_NAME_EDATA: &[u8; 8] = b".edata\0\0";
+const PC_SEC_NAME_RDATA2: &[u8; 8] = b".rdata2\0";
+const PC_SEC_NAME_DATA2: &[u8; 8] = b".data2\0\0";
+const PC_SEC_NAME_IDATA2: &[u8; 8] = b".idata2\0";
+const PC_RSDS_PDB_PATH: &[u8] = b"doomsday.pdb\0";
+const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
+
+/// Replaces Xbox Scarlett CodeView RSDS PDB paths in `DataDirectory[6]` in-place with
+/// `PC_RSDS_PDB_PATH` (`"doomsday.pdb\0"`), zeroing all trailing bytes of the original string
+/// and updating `IMAGE_DEBUG_DIRECTORY::SizeOfData` while preserving RSDS signature, GUID, and Age.
+fn sanitize_codeview_pdb_path(pe: &mut [u8], opt_off: usize, sections: &[Section]) -> Result<usize> {
+    let dd_debug_off = opt_off + 112 + 6 * 8;
+    let dbg_rva = read_u32(pe, dd_debug_off);
+    let dbg_size = read_u32(pe, dd_debug_off + 4) as usize;
+    if dbg_rva == 0 || dbg_size == 0 {
+        bail!("PE missing IMAGE_DIRECTORY_ENTRY_DEBUG");
+    }
+    anyhow::ensure!(
+        dbg_size % 28 == 0,
+        "unexpected IMAGE_DEBUG_DIRECTORY size {dbg_size:#x}"
+    );
+    let dbg_off = rva_to_off(sections, dbg_rva).context("debug directory RVA unmapped")?;
+    let mut sanitized = 0usize;
+    let mut cur = dbg_off;
+    while cur + 28 <= dbg_off + dbg_size {
+        let dbg_type = read_u32(pe, cur + 12);
+        let size_of_data = read_u32(pe, cur + 16) as usize;
+        let addr_of_raw = read_u32(pe, cur + 20);
+        let ptr_to_raw = read_u32(pe, cur + 24) as usize;
+        if dbg_type == IMAGE_DEBUG_TYPE_CODEVIEW {
+            anyhow::ensure!(
+                size_of_data >= 25 && ptr_to_raw + size_of_data <= pe.len(),
+                "invalid CodeView RSDS record (ptr={ptr_to_raw:#x}, size={size_of_data})"
+            );
+            if addr_of_raw != 0 {
+                let mapped = rva_to_off(sections, addr_of_raw)
+                    .context("CodeView AddressOfRawData unmapped")?;
+                anyhow::ensure!(
+                    mapped == ptr_to_raw,
+                    "CodeView RVA offset {mapped:#x} != PointerToRawData {ptr_to_raw:#x}"
+                );
+            }
+            anyhow::ensure!(
+                &pe[ptr_to_raw..ptr_to_raw + 4] == b"RSDS",
+                "expected RSDS CodeView signature at {ptr_to_raw:#x}"
+            );
+            let old_path_cap = size_of_data - 24;
+            anyhow::ensure!(
+                PC_RSDS_PDB_PATH.len() <= old_path_cap,
+                "PC PDB path ({}B) exceeds RSDS slot ({old_path_cap}B)",
+                PC_RSDS_PDB_PATH.len()
+            );
+            pe[ptr_to_raw + 24..ptr_to_raw + size_of_data].fill(0);
+            pe[ptr_to_raw + 24..ptr_to_raw + 24 + PC_RSDS_PDB_PATH.len()]
+                .copy_from_slice(PC_RSDS_PDB_PATH);
+            let new_size = (24 + PC_RSDS_PDB_PATH.len()) as u32;
+            write_u32(pe, cur + 16, new_size);
+            sanitized += 1;
+        }
+        cur += 28;
+    }
+    anyhow::ensure!(sanitized > 0, "no CodeView RSDS entry found in debug directory");
+    Ok(sanitized)
+}
+
+/// Verifies the output PE section table contains zero Xbox-specific section names and zero RWX sections.
+fn verify_pc_section_table_clean(pe: &[u8], sec_tbl_off: usize, num_sec: usize) -> Result<()> {
+    const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    for i in 0..num_sec {
+        let so = sec_tbl_off + i * 40;
+        let name_end = pe[so..so + 8].iter().position(|&b| b == 0).unwrap_or(8);
+        let name = std::str::from_utf8(&pe[so..so + name_end]).unwrap_or("");
+        anyhow::ensure!(
+            !matches!(name, ".xbld" | ".retplne" | ".voltbl"),
+            "legacy Xbox PE section '{name}' remained at section[{i}]"
+        );
+        let chars = read_u32(pe, so + 36);
+        anyhow::ensure!(
+            (chars & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE))
+                != (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE),
+            "RWX section '{name}' forbidden (chars={chars:#x})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod pe_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_rsds_pdb_path_preserving_guid_and_age() {
+        let mut pe = vec![0u8; 0x1000];
+        let opt_off = 0x100usize;
+        let sections = vec![Section {
+            vsize: 0x400,
+            vaddr: 0x1000,
+            raw_size: 0x400,
+            raw_ptr: 0x400,
+        }];
+        // DataDirectory[6] -> debug dir at RVA 0x1000 (file 0x400), size 28
+        write_u32(&mut pe, opt_off + 112 + 6 * 8, 0x1000);
+        write_u32(&mut pe, opt_off + 112 + 6 * 8 + 4, 28);
+        // IMAGE_DEBUG_DIRECTORY[0]: Type=2, Size=129, RVA=0x1020, Raw=0x420
+        let old_pdb = b"X:/americas/src/sub_story/game/vs_project/Gaming.Xbox.Scarlett.x64/Build/master/game_scarlett_master.pdb\0";
+        assert_eq!(old_pdb.len(), 105);
+        write_u32(&mut pe, 0x400 + 12, IMAGE_DEBUG_TYPE_CODEVIEW);
+        write_u32(&mut pe, 0x400 + 16, (24 + old_pdb.len()) as u32);
+        write_u32(&mut pe, 0x400 + 20, 0x1020);
+        write_u32(&mut pe, 0x400 + 24, 0x420);
+        // RSDS record at 0x420
+        pe[0x420..0x424].copy_from_slice(b"RSDS");
+        let guid = [0xba, 0x12, 0x69, 0x2a, 0x4f, 0xeb, 0x7f, 0x42, 0x4c, 0x4c, 0x44, 0x20, 0x50, 0x44, 0x42, 0x2e];
+        pe[0x424..0x434].copy_from_slice(&guid);
+        write_u32(&mut pe, 0x434, 1); // Age = 1
+        pe[0x438..0x438 + old_pdb.len()].copy_from_slice(old_pdb);
+
+        let count = sanitize_codeview_pdb_path(&mut pe, opt_off, &sections).expect("sanitize");
+        assert_eq!(count, 1);
+        assert_eq!(read_u32(&pe, 0x400 + 16), 24 + PC_RSDS_PDB_PATH.len() as u32);
+        assert_eq!(&pe[0x420..0x424], b"RSDS");
+        assert_eq!(&pe[0x424..0x434], &guid);
+        assert_eq!(read_u32(&pe, 0x434), 1);
+        assert_eq!(&pe[0x438..0x438 + PC_RSDS_PDB_PATH.len()], PC_RSDS_PDB_PATH);
+        // All trailing bytes wiped to 0 (zero Scarlet/americas residue)
+        assert!(pe[0x438 + PC_RSDS_PDB_PATH.len()..0x438 + old_pdb.len()].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn rejects_legacy_xbox_sections_and_rwx() {
+        let mut pe = vec![0u8; 0x400];
+        let sec_tbl_off = 0x100;
+        let names: [&[u8; 8]; 4] = [PC_SEC_NAME_EDATA, PC_SEC_NAME_RDATA2, PC_SEC_NAME_DATA2, PC_SEC_NAME_IDATA2];
+        let chars: [u32; 4] = [0x4000_0040, 0x4000_0040, 0xC000_0040, 0xC000_0040];
+        for i in 0..4 {
+            let so = sec_tbl_off + i * 40;
+            pe[so..so + 8].copy_from_slice(names[i]);
+            write_u32(&mut pe, so + 36, chars[i]);
+        }
+        verify_pc_section_table_clean(&pe, sec_tbl_off, 4).expect("clean PC sections pass");
+
+        pe[sec_tbl_off..sec_tbl_off + 8].copy_from_slice(b".xbld\0\0\0");
+        assert!(verify_pc_section_table_clean(&pe, sec_tbl_off, 4).is_err());
+
+        pe[sec_tbl_off..sec_tbl_off + 8].copy_from_slice(PC_SEC_NAME_EDATA);
+        write_u32(&mut pe, sec_tbl_off + 36, 0xE000_0020);
+        assert!(verify_pc_section_table_clean(&pe, sec_tbl_off, 4).is_err());
+    }
 }

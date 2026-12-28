@@ -1801,55 +1801,6 @@ impl RayQueryPlan {
             let cand_bary_i = find_mul(bvh_res[2]);
             let cand_bary_j = find_mul(bvh_res[3]);
 
-            // Extract general `tmin` (`0.0`, non-zero float constant, or pre-walk loop-invariant register)
-            let tmax_entry_peeled = ray_entry_vals[0].map(|v| vm.peel_reg_invariant(v, reg));
-            let mut tmin_spec: Option<TminSpec> = None;
-            for &b in reg {
-                for inst in &p.blocks[b].insts {
-                    let inm = inst.name();
-                    if (inm.starts_with("v_cmp_") || inm.starts_with("v_cmpx_"))
-                        && inm.ends_with("_f32")
-                        && !inm.contains("class")
-                        && let Fields::Valu(vf) = &inst.fields
-                        && vf.src.len() >= 2
-                    {
-                        let op_val = |op: &Operand| -> Option<Value> {
-                            match *op {
-                                Operand::Vector { reg: vr, .. } => inst.read(Reg::V(vr)),
-                                Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
-                                _ => None,
-                            }
-                        };
-                        let is_cand0 =
-                            op_val(&vf.src[0]).is_some_and(|v| vm.reaches_val(v, cand_t, reg));
-                        let is_cand1 =
-                            op_val(&vf.src[1]).is_some_and(|v| vm.reaches_val(v, cand_t, reg));
-                        let other_op = if is_cand1 && !is_cand0 {
-                            Some(&vf.src[0])
-                        } else if is_cand0 && !is_cand1 {
-                            Some(&vf.src[1])
-                        } else {
-                            None
-                        };
-                        if let Some(oop) = other_op {
-                            if let Some(k) = vm.const_of_op(inst, oop) {
-                                tmin_spec = Some(TminSpec::Const(k));
-                                break;
-                            } else if let Some(ov) = op_val(oop) {
-                                let pov = vm.peel_reg_invariant(ov, reg);
-                                if vm.is_outside_reg(pov, reg) && Some(pov) != tmax_entry_peeled {
-                                    tmin_spec = Some(TminSpec::Val(pov));
-                                }
-                            }
-                        }
-                    }
-                }
-                if matches!(tmin_spec, Some(TminSpec::Const(_))) {
-                    break;
-                }
-            }
-            let tmin = tmin_spec.ok_or("missing BVH tmin compare")?;
-
             // Detect `opq_cmpx`: `v_cmpx_ne_u32 exec, 1, opq` where `opq` comes from `v_and_or_b32`
             let mut opq_cmpx: Option<(usize, usize)> = None;
             for &b in reg {
@@ -2395,6 +2346,64 @@ impl RayQueryPlan {
             } else {
                 BodyPlan::None
             };
+
+            // Extract general `tmin` (`0.0`, non-zero float constant, or pre-walk loop-invariant register)
+            // strictly from BVH traversal blocks — NEVER from candidate AnyHit body blocks (which can
+            // compare `CandidateTriangleRayT` against light-proximity or material distance thresholds
+            // like `light_dist - bias - radius` in `shadowmask:CS_TraceShadowRays_*`).
+            let tmax_entry_peeled = ray_entry_vals[0].map(|v| vm.peel_reg_invariant(v, reg));
+            let mut tmin_spec: Option<TminSpec> = None;
+            for &b in reg {
+                if body_blocks_set.contains(&b) {
+                    continue;
+                }
+                for (ii, inst) in p.blocks[b].insts.iter().enumerate() {
+                    if single_range.is_some_and(|(scb, c_ii, j_ii)| b == scb && ii >= c_ii && ii < j_ii) {
+                        continue;
+                    }
+                    let inm = inst.name();
+                    if (inm.starts_with("v_cmp_") || inm.starts_with("v_cmpx_"))
+                        && inm.ends_with("_f32")
+                        && !inm.contains("class")
+                        && let Fields::Valu(vf) = &inst.fields
+                        && vf.src.len() >= 2
+                    {
+                        let op_val = |op: &Operand| -> Option<Value> {
+                            match *op {
+                                Operand::Vector { reg: vr, .. } => inst.read(Reg::V(vr)),
+                                Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
+                                _ => None,
+                            }
+                        };
+                        let is_cand0 =
+                            op_val(&vf.src[0]).is_some_and(|v| vm.reaches_val(v, cand_t, reg));
+                        let is_cand1 =
+                            op_val(&vf.src[1]).is_some_and(|v| vm.reaches_val(v, cand_t, reg));
+                        let other_op = if is_cand1 && !is_cand0 {
+                            Some(&vf.src[0])
+                        } else if is_cand0 && !is_cand1 {
+                            Some(&vf.src[1])
+                        } else {
+                            None
+                        };
+                        if let Some(oop) = other_op {
+                            if let Some(k) = vm.const_of_op(inst, oop) {
+                                tmin_spec = Some(TminSpec::Const(k));
+                                break;
+                            } else if let Some(ov) = op_val(oop) {
+                                let pov = vm.peel_reg_invariant(ov, reg);
+                                if vm.is_outside_reg(pov, reg) && Some(pov) != tmax_entry_peeled {
+                                    tmin_spec = Some(TminSpec::Val(pov));
+                                }
+                            }
+                        }
+                    }
+                }
+                if matches!(tmin_spec, Some(TminSpec::Const(_))) {
+                    break;
+                }
+            }
+            let tmin = tmin_spec.ok_or("missing BVH tmin compare")?;
 
             // Reject any `MEMORY` store/atomic inside `reg`!
             for &b in reg {

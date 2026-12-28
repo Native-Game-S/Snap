@@ -3139,7 +3139,7 @@ pub unsafe fn t2_depth_upscale_ps(src_img: *mut u8, dst_rt: *mut u8, gfx_ctx: *m
     }
     let Some(g) = device::gpu() else { return };
     let Some(mtx) = t2_upscale_pipe(g) else {
-        panic!("R38 T2 PS_DepthUpscale shader missing from shaders.dxil.pak");
+        panic!("R38 T2 PS_DepthUpscale shader missing from cooked G6PR shaders.rpf");
     };
 
     // 1. Transition src_img -> SHADER_RESOURCE (0x103) and dst_img -> DEPTH_STENCIL_WRITE (0x10f)

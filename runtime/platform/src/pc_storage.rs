@@ -239,18 +239,11 @@ fn is_ttpf_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("ttpf"))
 }
 
+#[inline]
 fn default_ttpf_open_mode() -> TtpfOpenMode {
-    static STRICT_V2: OnceLock<bool> = OnceLock::new();
-    let strict = *STRICT_V2.get_or_init(|| {
-        std::env::var("GTA6_TTPF_V2_STRICT")
-            .ok()
-            .is_some_and(|v| v.trim() == "1")
-    });
-    if strict {
-        TtpfOpenMode::StrictPcV2Only
-    } else {
-        TtpfOpenMode::LegacyDefaultWithV2Guard
-    }
+    // R2-09 PC Native v2 default cutover: strictly require ETPF[7]=0x52 + G6T2 v2 on every `.ttpf`.
+    // Legacy `0x50` and raw Xbox `0x00` packs fail closed with ZERO runtime repacking fallback.
+    TtpfOpenMode::StrictPcV2Only
 }
 
 /// Opens a file with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` and explicit `.ttpf`
@@ -2017,8 +2010,8 @@ pub unsafe extern "system" fn gta6_pc_ds_destroy_queue(this: *mut DsQueue) {
 mod pc_v2_tests {
     use super::*;
     use crate::pc_v2_layout::{
-        ETPF_MAX_OFFSET_4K, PcTexDesc, PcTexDim, TTPF_4KB_LEVEL_SIZE_LUT,
-        align_pc_v2_4kb_span, compute_pc_copyable_footprints, compute_pc_v2_bit59_levels,
+        ETPF_MAX_OFFSET_4K, PC_V2_GLOBAL_LUT32, PcTexDesc, PcTexDim,
+        compute_pc_v2_4kb_coarsest_layout, compute_pc_v2_bit59_levels,
         compute_pc_v2_sparse_disk_layout, write_pc_v2_ttpf_archive_with_level,
     };
     use std::path::PathBuf;
@@ -2072,16 +2065,21 @@ mod pc_v2_tests {
     }
 
     fn build_valid_v2_fixture(path: &Path) -> (u64, usize, usize, u64, usize, u64, usize) {
-        let mut lut = TTPF_4KB_LEVEL_SIZE_LUT;
-        lut[29] = 57344;
-        // tex[0]: 4KB ordinary 64x64 m=5 BC1 (8192 B, compressible -> zlib codec4=8)
+        let lut = PC_V2_GLOBAL_LUT32;
+        // tex[0]: 4KB ordinary 64x64 m=5 BC1 (coarsest-first 16384 B, compressible -> zlib codec4=8)
         let lo0 = make_etpf_lo(PcTexDim::Tex2d, 64, 64, 1, 5, 0, 71, false, false);
-        let len0 = align_pc_v2_4kb_span(
-            compute_pc_copyable_footprints(PcTexDim::Tex2d, 64, 64, 1, 5, 71)
-                .unwrap()
-                .total_bytes,
-        );
-        // tex[1]: bit59=1 cubemap 64x64x6 m=7 BC7 (32768 + 57344 = 90112 B using lut[29]=57344)
+        let len0 = compute_pc_v2_4kb_coarsest_layout(&PcTexDesc {
+            dimension: PcTexDim::Tex2d,
+            width: 64,
+            height: 64,
+            depth_or_array: 1,
+            mips: 5,
+            format: 71,
+            samples: 1,
+        })
+        .unwrap()
+        .total_bytes;
+        // tex[1]: bit59=1 cubemap 64x64x6 m=7 BC7 (32768 [lut 8] + 65536 [lut 11] = 98304 B)
         let lo1 = make_etpf_lo(PcTexDim::Tex2d, 64, 64, 6, 6, 1, 98, false, true);
         // tex[2]: 64KB sparse 512x512 m=8 BC1 (2 std + tail = 256 KiB)
         let lo2 = make_etpf_lo(PcTexDim::Tex2d, 512, 512, 1, 6, 2, 71, true, false);
@@ -2100,7 +2098,7 @@ mod pc_v2_tests {
         let u0 = hdr_len;
         let hi0 = u0 / 4096;
         let u1 = u0 + len0 as u64;
-        let hi1 = (u1 / 4096) | (8u64 << 21) | (29u64 << 26);
+        let hi1 = (u1 / 4096) | (8u64 << 21) | (11u64 << 26);
         let (_, len1) = compute_pc_v2_bit59_levels(
             &PcTexDesc {
                 dimension: PcTexDim::Tex2d,
@@ -2126,7 +2124,7 @@ mod pc_v2_tests {
         pay0[len0 - 1] = 0xBB;
         let mut pay1_lv0 = vec![0x55u8; 32768];
         pay1_lv0[0] = 0xC1;
-        let mut pay1_lv1 = vec![0x66u8; 57344];
+        let mut pay1_lv1 = vec![0x66u8; 65536];
         pay1_lv1[0] = 0xC2;
         let pay2_tail = vec![0x77u8; 65536];
         let pay2_m1 = vec![0x88u8; 65536];
@@ -2157,7 +2155,7 @@ mod pc_v2_tests {
     fn r53_platform_valid_v2_open_read_and_legacy_0x50_regression() {
         let dir = temp_dir("valid_and_legacy");
         let v2_path = dir.join("valid_pc_v2.ttpf");
-        let (c0_off, cnt, _g6_off, u0, len0, u1, len1) = build_valid_v2_fixture(&v2_path);
+        let (c0_off, cnt, g6_off, u0, len0, u1, len1) = build_valid_v2_fixture(&v2_path);
 
         // 1. Strict PC v2 open validates ETPF[7]=0x52, G6T2 v2, pc_lut32, RDS5, spans, canonical path
         let ds_v2 = open_pc_v2_ttpf_strict(&v2_path).expect("valid v2 must open in strict mode");
@@ -2250,30 +2248,38 @@ mod pc_v2_tests {
             .expect("default mode opens valid 0x52");
         assert!(matches!(ds_auto_v2.ttpf_format(), DsTtpfFormat::PcNativeV2 { .. }));
 
-        // 4. Legacy 0x50 .ttpf regression: works untouched under default LegacyDefaultWithV2Guard
-        //    (and via C ABI gta6_pc_ds_open_file), while rejected fail-closed under StrictPcV2Only!
+        // 4. Default C ABI `gta6_pc_ds_open_file` runs in StrictPcV2Only mode:
+        //    accepts valid `0x52` PC Native v2 and REJECTS legacy `0x50` fail-closed (ZERO fallback!).
+        let mut wide_v2: Vec<u16> = v2_path.to_string_lossy().encode_utf16().collect();
+        wide_v2.push(0);
+        let mut v2_raw_ptr: *mut DsFile = std::ptr::null_mut();
+        let hr_v2 = unsafe { gta6_pc_ds_open_file(wide_v2.as_ptr(), &mut v2_raw_ptr) };
+        assert_eq!(hr_v2, S_OK);
+        assert!(!v2_raw_ptr.is_null());
+        unsafe { drop(Box::from_raw(v2_raw_ptr)) };
+
         let mut leg_bytes = std::fs::read(&v2_path).unwrap();
         let tr_off = 16 + cnt * 8;
         let c0 = c0_off as usize;
         // Convert to legacy 0x50 (strip G6T2 magic + set marker 0x50)
         leg_bytes[tr_off + 7] = ETPF_LEGACY_V1_MARKER;
         leg_bytes[c0 + 7] = ETPF_LEGACY_V1_MARKER;
-        let g6_pos = c0 + 16 + 3 * 16;
+        let g6_pos = c0 + g6_off;
         leg_bytes[g6_pos..g6_pos + 4].copy_from_slice(&[0u8; 4]);
         let leg_path = dir.join("legacy_0x50.ttpf");
         std::fs::write(&leg_path, &leg_bytes).unwrap();
 
+        // Explicit legacy helper still recognizes 0x50 for diagnostic comparison
         let ds_leg = open_ds_file_with_mode(&leg_path, TtpfOpenMode::LegacyDefaultWithV2Guard)
-            .expect("default mode must keep legacy 0x50 working untouched");
+            .expect("explicit legacy mode recognizes 0x50");
         assert!(matches!(ds_leg.ttpf_format(), DsTtpfFormat::LegacyV1_0x50));
-        // C ABI open_file works for legacy 0x50 too
+        // Default C ABI open_file MUST reject legacy 0x50 fail-closed!
         let mut wide: Vec<u16> = leg_path.to_string_lossy().encode_utf16().collect();
         wide.push(0);
         let mut raw_ptr: *mut DsFile = std::ptr::null_mut();
         let hr = unsafe { gta6_pc_ds_open_file(wide.as_ptr(), &mut raw_ptr) };
-        assert_eq!(hr, S_OK);
-        assert!(!raw_ptr.is_null());
-        unsafe { drop(Box::from_raw(raw_ptr)) };
+        assert_eq!(hr, ERROR_INVALID_DATA_HR);
+        assert!(raw_ptr.is_null());
 
         // StrictPcV2Only MUST reject legacy 0x50 fail-closed (ZERO fallback!)
         let err_leg = open_pc_v2_ttpf_strict(&leg_path).err().unwrap();
@@ -2455,8 +2461,7 @@ mod pc_v2_tests {
         // Gapped / uncovered texture range: inflate uncomp_total by +4096 with extra chunk so trailing 4 KiB is uncovered!
         {
             let gap_path = dir.join("bad_gapped_uncovered.ttpf");
-            let mut lut = TTPF_4KB_LEVEL_SIZE_LUT;
-            lut[29] = 57344;
+            let lut = PC_V2_GLOBAL_LUT32;
             let lo0 = pack.etpf_descs[0].0;
             let hi0 = pack.etpf_descs[0].1;
             let uncomp_with_gap = u0 + len0 as u64 + 4096;

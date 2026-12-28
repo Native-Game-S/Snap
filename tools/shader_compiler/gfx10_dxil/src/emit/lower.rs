@@ -253,6 +253,14 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsOp {
+    Read,
+    Write,
+    Atomic,
+    Barrier,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -322,6 +330,18 @@ struct Lower<'a> {
     fence_only: HashSet<usize>,
     /// A group barrier before conflicting LDS accesses (a console wave run as two host waves).
     split_lds: bool,
+    /// Single-wave compute shaders that access LDS (`group <= wave`, `!split_lds`,
+    /// `!lane_pair_mode`): per IR block, whether every lane in the group reaches it on
+    /// every visit (not inside a lane branch region, not a divergent-loop header, and
+    /// not `cut_short`). On console RDNA2, intra-wave LDS communication relies on
+    /// `s_waitcnt lgkmcnt(0)` (stripped by IR) without `s_barrier`; in DXIL/LLVM,
+    /// un-fenced `addrspace(3)` loads/stores allow LoadPRE hoisting across divergent
+    /// lane-0 writes and reordering of LDS atomic reductions, and lack warp reconvergence
+    /// on NVIDIA ITS. Emit `dx.op.barrier(80, 1|8)` where `safe_sync[b]` and fence-only
+    /// `dx.op.barrier(80, 8)` otherwise.
+    single_wave_lds: Option<Vec<bool>>,
+    /// Most recent LDS access category in the current IR block (for `single_wave_lds`).
+    last_lds: Option<LdsOp>,
     /// Exact `(block_idx, inst_idx)` sites needing a `split_lds` barrier before the LDS op.
     split_lds_barriers: HashSet<(usize, usize)>,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
@@ -2028,6 +2048,8 @@ impl<'a> Lower<'a> {
         let mut crosses_halves = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
+        // Single-wave compute shader with real LDS instructions (`ds_*` other than swizzle/permute)
+        let mut one_wave_lds = false;
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
@@ -2180,63 +2202,95 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            let has_real_lds = insts().any(|i| {
+                matches!(i.fields, Fields::Ds { .. })
+                    && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+            });
+            one_wave_lds = !lane_pair_mode
+                && !split_lds
+                && group <= wave
+                && s.lds_dwords > 0
+                && has_real_lds;
         }
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
         // do not run, and all of them in a program with a loop closed by a
         // plain jump (a lane still in it at the iteration limit leaves the
         // program there, `abort_block`).
-        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
-            let order = crate::ir::reverse_postorder(&p.blocks);
-            let mut place = vec![usize::MAX; p.blocks.len()];
-            for (n, &b) in order.iter().enumerate() {
-                place[b] = n;
-            }
-            let back = |from: usize, to: usize| {
-                let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
-                at(from) != usize::MAX && at(to) <= at(from)
+        let has_s_barrier = insts().any(|i| i.name() == "s_barrier");
+        let (fence_only, single_wave_lds): (HashSet<usize>, Option<Vec<bool>>) =
+            if has_s_barrier || one_wave_lds {
+                let order = crate::ir::reverse_postorder(&p.blocks);
+                let mut place = vec![usize::MAX; p.blocks.len()];
+                for (n, &b) in order.iter().enumerate() {
+                    place[b] = n;
+                }
+                let back = |from: usize, to: usize| {
+                    let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
+                    at(from) != usize::MAX && at(to) <= at(from)
+                };
+                let mut can_reach_end = vec![false; p.blocks.len()];
+                let mut rev_preds: Vec<Vec<usize>> = vec![Vec::new(); p.blocks.len()];
+                let mut q_end = VecDeque::new();
+                for (b, e) in x.st.exits.iter().enumerate() {
+                    match *e {
+                        LaneExit::End => {
+                            can_reach_end[b] = true;
+                            q_end.push_back(b);
+                        }
+                        LaneExit::Jump(t) => rev_preds[t].push(b),
+                        LaneExit::Branch { taken, not_taken, .. } => {
+                            rev_preds[taken].push(b);
+                            rev_preds[not_taken].push(b);
+                        }
+                        LaneExit::Indirect => {}
+                    }
+                }
+                while let Some(u) = q_end.pop_front() {
+                    for &pr in &rev_preds[u] {
+                        if !can_reach_end[pr] {
+                            can_reach_end[pr] = true;
+                            q_end.push_back(pr);
+                        }
+                    }
+                }
+                let cut_short = x.st.exits.iter().enumerate().any(|(b, e)| {
+                    matches!(*e, LaneExit::Jump(t) if back(b, t) && (super::loop_limit() != 0 || !can_reach_end[t]))
+                });
+                let all = all_lane_blocks(x.st);
+                let fo = if has_s_barrier {
+                    (0..p.blocks.len())
+                        .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+                        .filter(|&b| {
+                            cut_short
+                                || all
+                                    .as_ref()
+                                    .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
+                        })
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                let swl = if one_wave_lds {
+                    let mut safe_sync = vec![false; p.blocks.len()];
+                    if !cut_short && let Some(ref all_v) = all {
+                        for b in 0..p.blocks.len() {
+                            if all_v.get(b).copied().unwrap_or(false) {
+                                let div_loop_hdr = rev_preds[b]
+                                    .iter()
+                                    .any(|&u| back(u, b) && !all_v.get(u).copied().unwrap_or(false));
+                                safe_sync[b] = !div_loop_hdr;
+                            }
+                        }
+                    }
+                    Some(safe_sync)
+                } else {
+                    None
+                };
+                (fo, swl)
+            } else {
+                (HashSet::new(), None)
             };
-            let mut can_reach_end = vec![false; p.blocks.len()];
-            let mut rev_preds: Vec<Vec<usize>> = vec![Vec::new(); p.blocks.len()];
-            let mut q_end = VecDeque::new();
-            for (b, e) in x.st.exits.iter().enumerate() {
-                match *e {
-                    LaneExit::End => {
-                        can_reach_end[b] = true;
-                        q_end.push_back(b);
-                    }
-                    LaneExit::Jump(t) => rev_preds[t].push(b),
-                    LaneExit::Branch { taken, not_taken, .. } => {
-                        rev_preds[taken].push(b);
-                        rev_preds[not_taken].push(b);
-                    }
-                    LaneExit::Indirect => {}
-                }
-            }
-            while let Some(u) = q_end.pop_front() {
-                for &pr in &rev_preds[u] {
-                    if !can_reach_end[pr] {
-                        can_reach_end[pr] = true;
-                        q_end.push_back(pr);
-                    }
-                }
-            }
-            let cut_short = x.st.exits.iter().enumerate().any(|(b, e)| {
-                matches!(*e, LaneExit::Jump(t) if back(b, t) && (super::loop_limit() != 0 || !can_reach_end[t]))
-            });
-            let all = all_lane_blocks(x.st);
-            (0..p.blocks.len())
-                .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
-                .filter(|&b| {
-                    cut_short
-                        || all
-                            .as_ref()
-                            .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -2370,6 +2424,8 @@ impl<'a> Lower<'a> {
             src0: None,
             console_lanes,
             split_lds,
+            single_wave_lds,
+            last_lds: None,
             split_lds_barriers,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -3269,6 +3325,7 @@ impl<'a> Lower<'a> {
                 }
             }
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            self.last_lds = None;
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
@@ -7568,6 +7625,8 @@ impl<'a> Lower<'a> {
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
                     || name.contains("permute"));
+        let is_real_lds = matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"));
         if self.split_lds && self.split_lds_barriers.contains(&(b, i)) {
             // The two host waves of a console wave meet before conflicting LDS
             // accesses (RAW/WAR/WAW) so writes are visible and prior reads complete.
@@ -7575,6 +7634,37 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
+        let swl_op = if is_real_lds {
+            self.single_wave_lds.as_ref().map(|safe| {
+                let kind = if name.starts_with("ds_read") {
+                    LdsOp::Read
+                } else if name.starts_with("ds_write_b8")
+                    || name.starts_with("ds_write_b16")
+                    || !name.starts_with("ds_write")
+                {
+                    LdsOp::Atomic
+                } else {
+                    LdsOp::Write
+                };
+                (kind, safe[b])
+            })
+        } else {
+            None
+        };
+        if let Some((kind, sync_ok)) = swl_op {
+            if !matches!(self.last_lds, Some(prev) if prev == kind || prev == LdsOp::Barrier) {
+                let mode = if sync_ok && super::group_sync() != 0 {
+                    1 | 8
+                } else {
+                    8
+                };
+                let mode = self.s.m.i32(mode);
+                let void = self.s.t.void;
+                self.s
+                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            }
+        }
+        let before_cur = self.cur;
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
@@ -7597,6 +7687,7 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                self.last_lds = Some(LdsOp::Barrier);
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -7616,6 +7707,21 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        if r.is_ok()
+            && let Some((kind, sync_ok)) = swl_op
+        {
+            if kind != LdsOp::Read && !sync_ok {
+                let mode = self.s.m.i32(8);
+                let void = self.s.t.void;
+                self.s
+                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                self.last_lds = Some(LdsOp::Barrier);
+            } else if self.cur != before_cur {
+                self.last_lds = None;
+            } else {
+                self.last_lds = Some(kind);
+            }
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),

@@ -34,6 +34,10 @@ pub enum EiFoldRule {
     /// `7334bda1` (`CS_SetShadowMaskIndirectArgs`): rewrite both `RawBufferStore(h, 0, X)`
     /// in-place to `RawBufferStore(h, 0, (X + 3) >> 2, 4, 1, X, mask=15)`.
     ProducerShadowmaskModeB,
+    /// `225f079e` (`CS_SetRTShadowsIndirectArgs`): rewrite all 6 `RawBufferStore(h, off, X, 1, 1)`
+    /// slots (`off ∈ {0, 32, 64, 96, 128, 160}`, `mask=7`) in-place to
+    /// `RawBufferStore(h, off, (X + 3) >> 2, 4, 1, X, mask=15)`.
+    ProducerRTShadowsModeB,
     /// Mode A Clear/Reset (`70e2fecb` GI Clear, `5cc27812` ProjDecal Reset): keep all existing
     /// `RawBufferStore(h, off, 0, 1, 1)` untouched and append `RawBufferStore(h, off+16, 0, 4, 1)`.
     ProducerModeAClearAll { expected_stores: usize },
@@ -136,6 +140,7 @@ pub(crate) fn apply_ei_fold(
             Ok(())
         }
         EiFoldRule::ProducerShadowmaskModeB => rewrite_shadowmask_mode_b(s, scale),
+        EiFoldRule::ProducerRTShadowsModeB => rewrite_rtshadows_mode_b(s, scale),
         EiFoldRule::ProducerModeAClearAll { expected_stores } => {
             rewrite_mode_a_clear_all(s, expected_stores * scale)
         }
@@ -341,6 +346,52 @@ fn rewrite_shadowmask_mode_b(s: &mut Shader, scale: usize) -> Result<(), ShaderE
     let c1 = s.m.i32(1);
     let mask15 = s.m.i8(15);
     // Process in reverse order per block so earlier indices stay valid.
+    for (blk_idx, pos, inst_id, x_val) in targets.into_iter().rev() {
+        let rest = s.m.blocks_mut()[blk_idx].body.split_off(pos);
+        let x_plus_3 = s.m.bin(blk_idx, Bin::Add, x_val, c3);
+        let gx = s.m.bin(blk_idx, Bin::LShr, x_plus_3, c2);
+        s.m.blocks_mut()[blk_idx].body.extend(rest);
+        if let Op::Call(_, ref mut args) = s.m.insts_mut()[inst_id as usize].op {
+            args[4] = gx;
+            args[5] = c4;
+            args[6] = c1;
+            args[7] = x_val;
+            args[8] = mask15;
+        }
+    }
+    Ok(())
+}
+
+/// `225f079e` (`CS_SetRTShadowsIndirectArgs`): Mode B in-place rewrite of all 6
+/// `rawBufferStore(h, off, undef, X, 1, 1, undef, mask=7)` slots (`off ∈ {0,32,64,96,128,160}`)
+/// to `((X + 3) >> 2, 4, 1, X, mask=15)`, supporting 1D >65,535 RT local shadow ray-trace dispatches
+/// at 4K without runtime `CS_GUARD_EI`.
+fn rewrite_rtshadows_mode_b(s: &mut Shader, scale: usize) -> Result<(), ShaderError> {
+    let mut targets: Vec<(usize, usize, u32, V)> = Vec::new();
+    for (blk_idx, blk) in s.m.blocks().iter().enumerate() {
+        for (pos, &inst_id) in blk.body.iter().enumerate() {
+            if let Some((140, args)) = call_dxop_code(&s.m, inst_id)
+                && args.len() == 10
+                && matches!(s.m.int_value(args[2]), Some(0 | 32 | 64 | 96 | 128 | 160))
+                && s.m.int_value(args[5]) == Some(1)
+                && s.m.int_value(args[6]) == Some(1)
+                && s.m.int_value(args[8]) == Some(7)
+            {
+                targets.push((blk_idx, pos, inst_id, args[4]));
+            }
+        }
+    }
+    if targets.len() != 6 * scale {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "R2-04 225f079e Mode B expected exactly 6 rawBufferStore(off=0..160, X, 1, 1, mask=7)",
+        });
+    }
+    let c3 = s.m.i32(3);
+    let c2 = s.m.i32(2);
+    let c4 = s.m.i32(4);
+    let c1 = s.m.i32(1);
+    let mask15 = s.m.i8(15);
     for (blk_idx, pos, inst_id, x_val) in targets.into_iter().rev() {
         let rest = s.m.blocks_mut()[blk_idx].body.split_off(pos);
         let x_plus_3 = s.m.bin(blk_idx, Bin::Add, x_val, c3);
@@ -1084,5 +1135,57 @@ mod tests {
         assert_eq!(s.m.int_value(m), Some(511));
         // Second call must fail closed (no 255 remaining).
         assert!(rewrite_scat_gather_9bit_y(&mut s, 1).is_err());
+    }
+
+    #[test]
+    fn rtshadows_mode_b_rewrites_all_6_slots_and_fails_closed() {
+        let build = |copies: usize| {
+            let mut s = Shader::new(false);
+            let void = s.t.void;
+            let i32t = s.t.i32;
+            let iu = s.m.undef(i32t);
+            let c0 = s.m.i32(0);
+            let c1 = s.m.i32(1);
+            let mask7 = s.m.i8(7);
+            let align4 = s.m.i32(4);
+            let h_raw = s.m.undef(s.t.handle);
+            let x_val = s.op(0, "groupId.i32", Attr::ReadNone, i32t, 94, &[c0]);
+            let mut store_ids = Vec::new();
+            for _ in 0..copies {
+                for off in [0u32, 32, 64, 96, 128, 160] {
+                    let off_v = s.m.i32(off);
+                    let st = s.op(
+                        0,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        void,
+                        140,
+                        &[h_raw, off_v, iu, x_val, c1, c1, iu, mask7, align4],
+                    );
+                    let V::Inst(id) = st else { unreachable!() };
+                    store_ids.push(id);
+                }
+            }
+            (s, x_val, store_ids)
+        };
+
+        let (mut s, x_val, store_ids) = build(1);
+        rewrite_rtshadows_mode_b(&mut s, 1).expect("must rewrite all 6 RTShadows slots");
+        for id in store_ids {
+            let (code, args) = call_dxop_code(&s.m, id).expect("store dxop");
+            assert_eq!(code, 140);
+            assert_ne!(args[4], x_val, "ThreadGroupCountX must be folded (X+3)>>2");
+            assert_eq!(s.m.int_value(args[5]), Some(4), "ThreadGroupCountY must become 4");
+            assert_eq!(s.m.int_value(args[6]), Some(1), "ThreadGroupCountZ must remain 1");
+            assert_eq!(args[7], x_val, "+12 tail-guard dword must preserve original X");
+            assert_eq!(s.m.int_value(args[8]), Some(15), "mask must widen 7 -> 15");
+        }
+        // Fail closed when already rewritten (mask=15 != 7) or mismatched scale.
+        assert!(rewrite_rtshadows_mode_b(&mut s, 1).is_err());
+
+        // Lane-pair (scale=2) requires exactly 12 stores.
+        let (mut lp, _, _) = build(2);
+        assert!(rewrite_rtshadows_mode_b(&mut lp, 1).is_err());
+        rewrite_rtshadows_mode_b(&mut lp, 2).expect("lane-pair scale=2 must rewrite 12 slots");
     }
 }

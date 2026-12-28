@@ -623,6 +623,8 @@ namespace GTA6Launcher
                     == LauncherForm.Legacy0018Rpf9CookerSha256
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.InputIconsV2010Rpf9CookerSha256)
                     == LauncherForm.Legacy0018Rpf9CookerSha256
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.PcNativeV2Rpf9CookerSha256)
+                    == LauncherForm.Legacy0018Rpf9CookerSha256
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", "OTHER_SHA") == "OTHER_SHA"
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.AgilityOnlyRebuildRpf9CookerSha256)
                     == LauncherForm.AgilityOnlyRebuildRpf9CookerSha256
@@ -632,8 +634,29 @@ namespace GTA6Launcher
                     == LauncherForm.LegacyByteIdenticalBinkCookerSha256
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Rebuild010BinkCookerSha256)
                     == LauncherForm.LegacyByteIdenticalBinkCookerSha256
+                && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Rebuild011BinkCookerSha256)
+                    == LauncherForm.LegacyByteIdenticalBinkCookerSha256
                 && LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", "OTHER_BINK_SHA") == "OTHER_BINK_SHA",
                 "core_rpf9_and_bink_token_equivalence");
+
+            // 0.1.0 -> PC Native v2 (0.1.1) incremental upgrade guard: Step 2/4/5 tokens MUST stay identical
+            // (zero 250 GB RPF9 / 45 GB G6RG / 789-movie re-cook) while Step 3 cleanly switches v3:s3 -> v4-pcv2:s3!
+            string canon010 = LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.InputIconsV2010Rpf9CookerSha256);
+            string canonV2 = LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.PcNativeV2Rpf9CookerSha256);
+            string canonB010 = LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Rebuild010BinkCookerSha256);
+            string canonB011 = LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Rebuild011BinkCookerSha256);
+            string tok2_010_u = LauncherForm.ComputeStepTokenStatic(2, "in", 64, canon010, canonB010, "s1", "d", "p0", "", "man", "cpu", "", "", "", "", "");
+            string tok2_v2_u = LauncherForm.ComputeStepTokenStatic(2, "in", 64, canonV2, canonB011, "s1", "d", "p1", "", "man", "cpu", "", "", "", "", "");
+            string tok4_010_u = LauncherForm.ComputeStepTokenStatic(4, "in", 64, canon010, canonB010, "s1", "d", "p0", "", "man", "cpu", "", "", "", "", "");
+            string tok4_v2_u = LauncherForm.ComputeStepTokenStatic(4, "in", 64, canonV2, canonB011, "s1", "d", "p1", "", "man", "cpu", "", "", "", "", "");
+            string tok5_010_u = LauncherForm.ComputeStepTokenStatic(5, "in", 64, canon010, canonB010, "s1", "d", "p0", "", "man", "cpu", "", "", "", "", "");
+            string tok5_v2_u = LauncherForm.ComputeStepTokenStatic(5, "in", 64, canonV2, canonB011, "s1", "d", "p1", "", "man", "cpu", "", "", "", "", "");
+            string tok3_v2_u = LauncherForm.ComputeStepTokenStatic(3, "in", 64, canonV2, canonB011, "s1", "d", "p1", "", "man", "cpu", "", "", "", "", "");
+            Assert(tok2_010_u == tok2_v2_u
+                && tok4_010_u == tok4_v2_u
+                && tok5_010_u == tok5_v2_u
+                && tok3_v2_u.StartsWith("v4-pcv2:s3:", StringComparison.Ordinal),
+                "core_010_to_v2_skips_step2_step4_and_invalidates_only_step3");
 
             // 0.1.0 incremental upgrade guard: 0.0.19 -> 0.1.0 Step 2/3/4/5 tokens MUST remain identical
             // (zero 250 GB / 789-movie re-cook) while Step 6 cleanly invalidates on shader_compiler or HLSL src override.

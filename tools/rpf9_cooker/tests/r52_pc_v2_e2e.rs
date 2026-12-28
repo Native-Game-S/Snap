@@ -154,22 +154,25 @@ fn write_synthetic_raw_xbox_fixture(out_path: &Path) -> Vec<ReferenceTexture> {
         fmt: u32,
         is_64kb: bool,
         bit59: bool,
+        cat_d_xbox_luts: &'static [usize],
     }
     let specs = [
-        // 0: 4KB ordinary non-sparse BC1 with narrow mips (<256B/row)
-        Spec { dim: Dimension::Tex2d, w: 64, h: 64, d_or_arr: 1, m0: 7, m1: 0, fmt: 71, is_64kb: false, bit59: false },
-        // 1: 4KB uncompressed RGBA8 spanning >=256B wide rows AND <256B narrow rows
-        Spec { dim: Dimension::Tex2d, w: 128, h: 64, d_or_arr: 1, m0: 8, m1: 0, fmt: 28, is_64kb: false, bit59: false },
+        // 0: 4KB Cat C ordinary non-sparse BC1 with narrow mips (<256B/row)
+        Spec { dim: Dimension::Tex2d, w: 64, h: 64, d_or_arr: 1, m0: 7, m1: 0, fmt: 71, is_64kb: false, bit59: false, cat_d_xbox_luts: &[] },
+        // 1: 4KB Cat C uncompressed RGBA8 spanning >=256B wide rows AND <256B narrow rows
+        Spec { dim: Dimension::Tex2d, w: 128, h: 64, d_or_arr: 1, m0: 8, m1: 0, fmt: 28, is_64kb: false, bit59: false, cat_d_xbox_luts: &[] },
         // 2: 64KB single-slice sparse BC7 (standard slots + 8-mip packed tail)
-        Spec { dim: Dimension::Tex2d, w: 1024, h: 1024, d_or_arr: 1, m0: 8, m1: 3, fmt: 98, is_64kb: true, bit59: false },
+        Spec { dim: Dimension::Tex2d, w: 1024, h: 1024, d_or_arr: 1, m0: 8, m1: 3, fmt: 98, is_64kb: true, bit59: false, cat_d_xbox_luts: &[] },
         // 3: 64KB non-square sparse BC1 (2048x512, standard/tail split & narrow tail)
-        Spec { dim: Dimension::Tex2d, w: 2048, h: 512, d_or_arr: 1, m0: 6, m1: 3, fmt: 71, is_64kb: true, bit59: false },
+        Spec { dim: Dimension::Tex2d, w: 2048, h: 512, d_or_arr: 1, m0: 6, m1: 3, fmt: 71, is_64kb: true, bit59: false, cat_d_xbox_luts: &[] },
         // 4: 64KB 3-slice array BC1 (512x512x3 m1=1 < canon_std=2, level-entry-major slice order)
-        Spec { dim: Dimension::Tex2d, w: 512, h: 512, d_or_arr: 3, m0: 7, m1: 1, fmt: 71, is_64kb: true, bit59: false },
-        // 5: 4KB bit59=1 3-level packed cubemap BC7 (128x128x6 m=8, remaps LUT [6,10,14] -> [8,29(57344),14])
-        Spec { dim: Dimension::Tex2d, w: 128, h: 128, d_or_arr: 6, m0: 6, m1: 2, fmt: 98, is_64kb: false, bit59: true },
-        // 6: 4KB 3D volume texture R16F (16x16x8 m=3, depth slices + narrow rows)
-        Spec { dim: Dimension::Tex3d, w: 16, h: 16, d_or_arr: 8, m0: 3, m1: 0, fmt: 54, is_64kb: false, bit59: false },
+        Spec { dim: Dimension::Tex2d, w: 512, h: 512, d_or_arr: 3, m0: 7, m1: 1, fmt: 71, is_64kb: true, bit59: false, cat_d_xbox_luts: &[] },
+        // 5: 4KB Cat B bit59=1 3-level packed cubemap BC7 (128x128x6 m=8 -> global LUT [8,11,14])
+        Spec { dim: Dimension::Tex2d, w: 128, h: 128, d_or_arr: 6, m0: 6, m1: 2, fmt: 98, is_64kb: false, bit59: true, cat_d_xbox_luts: &[] },
+        // 6: 4KB Cat C 3D volume texture R16F (16x16x8 m=3, depth slices + narrow rows)
+        Spec { dim: Dimension::Tex3d, w: 16, h: 16, d_or_arr: 8, m0: 3, m1: 0, fmt: 54, is_64kb: false, bit59: false, cat_d_xbox_luts: &[] },
+        // 7: 4KB Cat D bit59=0 has_lut=1 4-level streaming BC7 (512x512 m0=5 m1=3 n4k=2 -> [8K,16K,64K,256K])
+        Spec { dim: Dimension::Tex2d, w: 512, h: 512, d_or_arr: 1, m0: 5, m1: 3, fmt: 98, is_64kb: false, bit59: false, cat_d_xbox_luts: &[8192, 16384, 65536, 262144] },
     ];
 
     let tex_count = specs.len();
@@ -180,7 +183,7 @@ fn write_synthetic_raw_xbox_fixture(out_path: &Path) -> Vec<ReferenceTexture> {
     let mut refs_out: Vec<ReferenceTexture> = Vec::with_capacity(tex_count);
 
     for (ti, sp) in specs.iter().enumerate() {
-        let lo = make_etpf_lo(
+        let mut lo = make_etpf_lo(
             sp.dim,
             sp.w,
             sp.h,
@@ -191,7 +194,22 @@ fn write_synthetic_raw_xbox_fixture(out_path: &Path) -> Vec<ReferenceTexture> {
             sp.is_64kb,
             sp.bit59,
         );
+        if !sp.cat_d_xbox_luts.is_empty() {
+            lo = (lo & !(7u64 << 56)) | (2u64 << 56);
+        }
         let mut hi = (cur_u / 4096) & ETPF_MAX_OFFSET_4K;
+        if !sp.cat_d_xbox_luts.is_empty() {
+            for (k, &lv_sz) in sp.cat_d_xbox_luts.iter().enumerate() {
+                let lut_idx = TTPF_4KB_LEVEL_SIZE_LUT
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, v)| **v == lv_sz)
+                    .map(|(i, _)| i)
+                    .expect("Cat D Xbox LUT match");
+                hi |= ((lut_idx as u64) & 0x1F) << (21 + 5 * k);
+            }
+        }
 
         if sp.bit59 {
             let entry_count = (sp.m1 + u32::from(sp.m0 > 0)) as usize;
@@ -368,7 +386,7 @@ fn r52_cli_e2e_cook_v2_readback_repro_rejections_and_default_0x50_regression() {
         raw_len,
         raw_sha
     );
-    assert_eq!(pre_tiled_refs.len(), 7);
+    assert_eq!(pre_tiled_refs.len(), 8);
 
     // 2. Explicit non-default CLI entry `cook-ttpf-v2` (Run 1: threads=1, Run 2: threads=4) -> reproducibility check
     let v2_run1 = work_dir.join("out_v2_run1").join("sample_pc_v2.ttpf");
@@ -433,8 +451,10 @@ fn r52_cli_e2e_cook_v2_readback_repro_rejections_and_default_0x50_regression() {
         ref_ver.padding_bytes_checked,
         ref_ver.pc_lut32[29]
     );
-    assert_eq!(ref_ver.textures_checked, 7);
-    assert_eq!(ref_ver.pc_lut32[29], 57344);
+    assert_eq!(ref_ver.textures_checked, 8);
+    assert_eq!(ref_ver.pc_lut32[29], 36864);
+    assert_eq!(ref_ver.pc_lut32[30], 61440);
+    assert_eq!(ref_ver.pc_lut32[31], 126976);
     assert_eq!(ref_ver.sha256, v2_sha1);
 
     // 3B. Real CLI `verify-ttpf-v2 <v2> --orig <raw>` independent read-back & detailed report
@@ -452,8 +472,8 @@ fn r52_cli_e2e_cook_v2_readback_repro_rejections_and_default_0x50_regression() {
     );
     println!("[CLI_VERIFY_V2] rc={rc_ver}\n{}", out_ver.trim());
     assert_eq!(rc_ver, 0, "verify-ttpf-v2 failed: {err_ver}");
-    assert!(out_ver.contains("PC_V2_VERIFY_PASS textures=7"));
-    assert!(out_ver.contains("slot29=57344"));
+    assert!(out_ver.contains("PC_V2_VERIFY_PASS textures=8"));
+    assert!(out_ver.contains("slot29=36864 slot30=61440 slot31=126976"));
     // Verify file unchanged after verify-ttpf-v2
     let (post_len, post_sha) = compute_file_sha256_and_len(&v2_run1).unwrap();
     assert_eq!((v2_len1, v2_sha1.as_str()), (post_len, post_sha.as_str()));
@@ -569,7 +589,7 @@ fn r52_cli_e2e_cook_v2_readback_repro_rejections_and_default_0x50_regression() {
     let (recook_len, recook_sha) = compute_file_sha256_and_len(&cooked_all_pack).unwrap();
     assert_ne!(recook_sha, v2_sha1, "cook-all-ttpf MUST have replaced 0x52 v2 with 0x50");
     assert_eq!((recook_len, recook_sha), (all_v1_len, all_v1_sha));
-    assert!(out_a3.contains("7 textures cooked"), "expected recook of 7 textures, got: {out_a3}");
+    assert!(out_a3.contains("8 textures cooked"), "expected recook of 8 textures, got: {out_a3}");
     println!(
         "[ANTI_CONTAMINATION] v2_recognized_by_0x50={recognized_v2_as_0x50} cook_all_recooked_to_0x50=true rc={rc_a3}"
     );
@@ -582,7 +602,9 @@ fn r52_cli_e2e_cook_v2_readback_repro_rejections_and_default_0x50_regression() {
     let cnt = parsed.chunks.len() + 1;
     let c0_off = parsed.chunks[0].file_off as usize;
     let tr_off = 16 + cnt * 8;
-    let g6_off = 16 + parsed.etpf_descs.len() * 16;
+    let g6_off =
+        pc_v2_layout::g6t2_block_offset(parsed.chunks[0].uncomp_len, parsed.etpf_descs.len())
+            .unwrap();
 
     let mut reject_pass = 0usize;
     let mut check_cli_reject =
@@ -961,7 +983,7 @@ fn r52_cli_e2e_cook_v2_readback_repro_rejections_and_default_0x50_regression() {
     let _ = ETPF_LEGACY_V1_MARKER;
 
     println!(
-        "R52_CLI_E2E_SUMMARY textures=7 repro=PASS pre_tiled_readback=PASS cli_verify=PASS rejects={reject_pass}/18 fail_atomicity=5/5 default_0x50_regression=PASS"
+        "R52_CLI_E2E_SUMMARY textures=8 repro=PASS pre_tiled_readback=PASS cli_verify=PASS rejects={reject_pass}/18 fail_atomicity=5/5 default_0x50_regression=PASS"
     );
 
     if !keep_evidence {

@@ -45,7 +45,6 @@ use windows_core::Interface;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::device::{self, NativeGpu};
-use crate::tex_layout::{self, Dimension, Swizzle, Texture, TextureDesc};
 use crate::{safety, vmem};
 
 unsafe extern "system" {
@@ -5070,7 +5069,7 @@ struct PcD3d12SubFootprint {
 }
 
 fn compute_pc_d3d12_footprints(spec: &CookedTexSpec) -> Option<(Vec<PcD3d12SubFootprint>, usize)> {
-    let fmt = tex_layout::format(spec.format)?;
+    let (fmt_bytes, fmt_block) = crate::pc_v2_tex::dxgi_format_bytes_block(spec.format)?;
     let is_3d = spec.dimension == 4;
     let is_1d = spec.dimension == 2;
     let depth3d = if is_3d {
@@ -5084,14 +5083,14 @@ fn compute_pc_d3d12_footprints(spec: &CookedTexSpec) -> Option<(Vec<PcD3d12SubFo
         spec.depth_or_array.max(1) as u32
     };
     let mips = spec.mips.max(1) as u32;
-    let base_w = if fmt.block > 1 && !is_1d {
+    let base_w = if fmt_block > 1 && !is_1d {
         (spec.width.max(1) + 3) & !3
     } else {
         spec.width.max(1)
     };
     let base_h = if is_1d {
         1
-    } else if fmt.block > 1 {
+    } else if fmt_block > 1 {
         (spec.height.max(1) + 3) & !3
     } else {
         spec.height.max(1)
@@ -5105,9 +5104,9 @@ fn compute_pc_d3d12_footprints(spec: &CookedTexSpec) -> Option<(Vec<PcD3d12SubFo
             let w_tex = (base_w >> mip).max(1);
             let h_tex = if is_1d { 1 } else { (base_h >> mip).max(1) };
             let d_tex = if is_3d { (depth3d >> mip).max(1) as usize } else { 1 };
-            let w_elem = w_tex.div_ceil(fmt.block) as usize;
-            let h_elem = h_tex.div_ceil(fmt.block) as usize;
-            let active_row = w_elem * fmt.bytes as usize;
+            let w_elem = w_tex.div_ceil(fmt_block) as usize;
+            let h_elem = h_tex.div_ceil(fmt_block) as usize;
+            let active_row = w_elem * fmt_bytes as usize;
             let row_pitch = (active_row + 255) & !255;
             let sub_bytes = row_pitch * h_elem * d_tex;
             out.push(PcD3d12SubFootprint {
@@ -5124,27 +5123,6 @@ fn compute_pc_d3d12_footprints(spec: &CookedTexSpec) -> Option<(Vec<PcD3d12SubFo
 #[inline]
 pub fn pc_d3d12_total_bytes(spec: &CookedTexSpec) -> Option<usize> {
     compute_pc_d3d12_footprints(spec).map(|(_, total)| total)
-}
-
-fn resident_slice0_bytes(plane0: &crate::tex_layout::Layout, req_first_mip: u32) -> u64 {
-    let mips = plane0.mips.len() as u32;
-    if mips == 0 || req_first_mip == 0 {
-        return plane0.slice_size;
-    }
-    let fm = req_first_mip.min(mips.saturating_sub(1));
-    if fm >= plane0.first_tail_mip {
-        if plane0.first_tail_mip > 0 {
-            plane0.mips[(plane0.first_tail_mip - 1) as usize]
-                .offset
-                .max(plane0.alignment.max(4096))
-        } else {
-            plane0.slice_size
-        }
-    } else {
-        plane0.mips[(fm - 1) as usize]
-            .offset
-            .max(plane0.alignment.max(4096))
-    }
 }
 
 fn stage_pc_d3d12_cooked(
@@ -5224,243 +5202,6 @@ fn stage_pc_d3d12_cooked(
             }
         }
     }
-}
-
-fn stage_pc_linear_subresources(
-    spec: &CookedTexSpec,
-    src_cpu_addr: u64,
-    tex_layout: &Texture,
-    bpe: usize,
-    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
-    num_rows: &[u32],
-    row_sizes: &[u64],
-    first_mip: u32,
-    orig_mips: u32,
-    sh_mips: u32,
-    slices: u32,
-    total_upload_bytes: u64,
-    ra: usize,
-    staging_cpu: *mut u8,
-) {
-    let src_base = src_cpu_addr as *const u8;
-    if spec.layout == 1 {
-        let n = (total_upload_bytes as usize).min(ra);
-        unsafe {
-            std::ptr::copy_nonoverlapping(src_base, staging_cpu, n);
-            if n < total_upload_bytes as usize {
-                std::ptr::write_bytes(staging_cpu.add(n), 0, total_upload_bytes as usize - n);
-            }
-        }
-        return;
-    }
-    // Avoid blanket zeroing of Write-Combined `UPLOAD` memory: write active texels once and zero
-    // only uncovered slices/rows/tails where source bytes fall short of `CopyTextureRegion` bounds.
-    let plane0 = &tex_layout.planes[0].layout;
-    let per_slice_sparse_holes = slices > 1 && first_mip > 0;
-    let slice_limit = if per_slice_sparse_holes {
-        resident_slice0_bytes(plane0, first_mip) as usize
-    } else {
-        0
-    };
-    for s in 0..slices {
-        let slice_base = (s as u64 * plane0.slice_size) as usize;
-        let slice_end = if per_slice_sparse_holes {
-            let s_avail = pool1_or_full_len(
-                src_cpu_addr.saturating_add(slice_base as u64),
-                slice_limit,
-            );
-            slice_base.saturating_add(s_avail)
-        } else {
-            ra
-        };
-        let mut tail_cursor = 0usize;
-        for orig_mip in 0..orig_mips {
-            let m = &plane0.mips[orig_mip as usize];
-            let src_row_bytes = m.width as usize * bpe;
-            let src_slice_bytes = src_row_bytes * m.height as usize;
-            let src_mip_off = if m.tail.is_none() {
-                slice_base + m.offset as usize
-            } else {
-                tail_cursor = (tail_cursor + 15) & !15;
-                let o = slice_base + tail_cursor;
-                tail_cursor += src_slice_bytes * m.depth as usize;
-                o
-            };
-            if orig_mip < first_mip {
-                continue;
-            }
-            let local_mip = orig_mip - first_mip;
-            if local_mip >= sh_mips {
-                continue;
-            }
-            let sub = (s * sh_mips + local_mip) as usize;
-            let fp = &footprints[sub];
-            let dst_pitch = fp.Footprint.RowPitch as usize;
-            let dst_rows = num_rows[sub] as usize;
-            let dst_depth = fp.Footprint.Depth as usize;
-            let dst_slice_pitch = dst_pitch * dst_rows;
-            let dst_row_bytes = row_sizes[sub] as usize;
-            let copy_row = src_row_bytes.min(dst_row_bytes);
-            let rows = (m.height as usize).min(dst_rows);
-            let depth = (m.depth as usize).min(dst_depth);
-            for z in 0..depth {
-                let sz_off = src_mip_off + z * src_slice_bytes;
-                let dz_off = fp.Offset as usize + z * dst_slice_pitch;
-                if src_slice_bytes >= 4096 && sz_off.saturating_add(src_row_bytes * rows) > slice_end {
-                    if dst_slice_pitch > 0 {
-                        unsafe {
-                            std::ptr::write_bytes(staging_cpu.add(dz_off), 0, dst_slice_pitch);
-                        }
-                    }
-                    continue;
-                }
-                if dst_pitch == src_row_bytes
-                    && copy_row == dst_row_bytes
-                    && sz_off.saturating_add(src_row_bytes * rows) <= slice_end
-                {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src_base.add(sz_off),
-                            staging_cpu.add(dz_off),
-                            src_row_bytes * rows,
-                        );
-                    }
-                    if rows < dst_rows {
-                        unsafe {
-                            std::ptr::write_bytes(
-                                staging_cpu.add(dz_off + rows * dst_pitch),
-                                0,
-                                (dst_rows - rows) * dst_pitch,
-                            );
-                        }
-                    }
-                } else {
-                    for y in 0..rows {
-                        let sy = sz_off + y * src_row_bytes;
-                        let dy = dz_off + y * dst_pitch;
-                        if sy.saturating_add(copy_row) <= slice_end {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    src_base.add(sy),
-                                    staging_cpu.add(dy),
-                                    copy_row,
-                                );
-                                if copy_row < dst_row_bytes {
-                                    std::ptr::write_bytes(
-                                        staging_cpu.add(dy + copy_row),
-                                        0,
-                                        dst_row_bytes - copy_row,
-                                    );
-                                }
-                            }
-                        } else if dst_row_bytes > 0 {
-                            unsafe {
-                                std::ptr::write_bytes(staging_cpu.add(dy), 0, dst_row_bytes);
-                            }
-                        }
-                    }
-                    if rows < dst_rows {
-                        unsafe {
-                            std::ptr::write_bytes(
-                                staging_cpu.add(dz_off + rows * dst_pitch),
-                                0,
-                                (dst_rows - rows) * dst_pitch,
-                            );
-                        }
-                    }
-                }
-            }
-            if depth < dst_depth {
-                unsafe {
-                    std::ptr::write_bytes(
-                        staging_cpu.add(fp.Offset as usize + depth * dst_slice_pitch),
-                        0,
-                        (dst_depth - depth) * dst_slice_pitch,
-                    );
-                }
-            }
-        }
-        if orig_mips < first_mip.saturating_add(sh_mips) {
-            for local_mip in orig_mips.saturating_sub(first_mip)..sh_mips {
-                let sub = (s * sh_mips + local_mip) as usize;
-                let fp = &footprints[sub];
-                let dst_bytes = (fp.Footprint.RowPitch as usize)
-                    * (num_rows[sub] as usize)
-                    * (fp.Footprint.Depth as usize);
-                if dst_bytes > 0 {
-                    unsafe {
-                        std::ptr::write_bytes(
-                            staging_cpu.add(fp.Offset as usize),
-                            0,
-                            dst_bytes,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct LayoutDescKey {
-    dimension: u32,
-    lw: u32,
-    lh: u32,
-    depth_or_array: u16,
-    mips: u16,
-    format: u32,
-    swizzle_raw: u32,
-}
-
-fn build_layout_desc(spec: &CookedTexSpec) -> Option<Arc<(Dimension, Texture, usize)>> {
-    static CACHE: OnceLock<RwLock<FxHashMap<LayoutDescKey, Arc<(Dimension, Texture, usize)>>>> =
-        OnceLock::new();
-    let dim_enum = match spec.dimension {
-        2 => Dimension::Tex1d,
-        3 => Dimension::Tex2d,
-        4 => Dimension::Tex3d,
-        _ => return None,
-    };
-    let swizzle = if spec.layout == 1 || spec.layout == LAYOUT_PC_D3D12_FOOTPRINT {
-        Swizzle::LINEAR
-    } else if (spec.layout & !0xFF) == 0x100 {
-        Swizzle(spec.layout & 0xFF)
-    } else {
-        Swizzle::SW_4KB_S
-    };
-    let (lw, lh) = if (spec.layout & !0xFF) == 0x100 && (spec.layout & 0xFF) != 0 {
-        (spec.orig_width.max(1), spec.orig_height.max(1))
-    } else {
-        (spec.width.max(1), spec.height.max(1))
-    };
-    let key = LayoutDescKey {
-        dimension: spec.dimension,
-        lw,
-        lh,
-        depth_or_array: spec.depth_or_array.max(1),
-        mips: spec.mips.max(1),
-        format: spec.format,
-        swizzle_raw: swizzle.0,
-    };
-    let cache = CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
-    if let Some(hit) = cache.read().get(&key) {
-        return Some(Arc::clone(hit));
-    }
-    let tdesc = TextureDesc {
-        dimension: dim_enum,
-        width: lw,
-        height: lh,
-        depth_or_array: key.depth_or_array as u32,
-        mips: key.mips as u32,
-        format: spec.format,
-        samples: 1,
-        swizzle,
-    };
-    let fmt_info = tex_layout::format(spec.format)?;
-    let tl = Texture::new(&tdesc).ok()?;
-    let val = Arc::new((dim_enum, tl, fmt_info.bytes as usize));
-    cache.write().insert(key, Arc::clone(&val));
-    Some(val)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -5638,7 +5379,18 @@ pub fn create_for_image_with_owner_ex(
     } else {
         None
     };
-    let pc_v2_linear_opt = if is_pc_v2_linear {
+    let slices = if spec.dimension == 4 {
+        1u32
+    } else {
+        spec.depth_or_array.max(1) as u32
+    };
+    let pc_v2_4kb_coarsest_opt = if is_pc_v2_linear && slices == 1 {
+        let pdesc = crate::pc_v2_tex::pc_tex_desc_from_cooked(&spec)?;
+        crate::pc_v2_tex::cached_pc_v2_4kb_coarsest(&pdesc).ok()
+    } else {
+        None
+    };
+    let pc_v2_linear_opt = if is_pc_v2_linear && slices > 1 {
         let pdesc = crate::pc_v2_tex::pc_tex_desc_from_cooked(&spec)?;
         crate::pc_v2_tex::cached_pc_v2_linear(&pdesc).ok()
     } else {
@@ -5650,26 +5402,18 @@ pub fn create_for_image_with_owner_ex(
     } else {
         None
     };
-    if is_pc_v2_linear && pc_v2_linear_opt.is_none() {
+    if !(is_pc_d3d12_rpf || is_pc_v2) {
+        return None;
+    }
+    if is_pc_d3d12_rpf && pc_d3d12_opt.is_none() {
+        return None;
+    }
+    if is_pc_v2_linear && pc_v2_4kb_coarsest_opt.is_none() && pc_v2_linear_opt.is_none() {
         return None;
     }
     if is_pc_v2_sparse && pc_v2_sparse_opt.is_none() {
         return None;
     }
-    let (dim_enum, layout_arc_opt, bpe) = if pc_d3d12_opt.is_some() || is_pc_v2 {
-        let dim = match spec.dimension {
-            2 => Dimension::Tex1d,
-            3 => Dimension::Tex2d,
-            4 => Dimension::Tex3d,
-            _ => return None,
-        };
-        (dim, None, 0usize)
-    } else {
-        let arc = build_layout_desc(&spec)?;
-        let (dim, b) = (arc.0, arc.2);
-        (dim, Some(arc), b)
-    };
-    let tex_layout_opt: Option<&Texture> = layout_arc_opt.as_ref().map(|a| &a.1);
 
     let d3d_dim = match spec.dimension {
         2 => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
@@ -5688,31 +5432,28 @@ pub fn create_for_image_with_owner_ex(
 
     let src_expected_bytes = if let Some(ref sp) = pc_v2_sparse_opt {
         sp.total_bytes
+    } else if let Some(ref c4k) = pc_v2_4kb_coarsest_opt {
+        c4k.total_bytes
     } else if let Some(ref lin) = pc_v2_linear_opt {
-        crate::pc_v2_layout::align_pc_v2_4kb_span(lin.total_bytes)
+        let req = crate::pc_v2_layout::align_pc_v2_4kb_span(lin.total_bytes);
+        crate::pc_v2_layout::pc_v2_bit59_lut_ceil(req)
+            .map(|(_, v)| v)
+            .unwrap_or(req)
     } else {
-        pc_d3d12_opt
-            .as_deref()
-            .map_or_else(|| tex_layout_opt.as_ref().unwrap().size as usize, |(_, tot)| *tot)
+        pc_d3d12_opt.as_deref()?.1
     };
     let region_avail = pool1_or_full_len(src_cpu_addr, src_expected_bytes.max(65536));
     let readable_src = region_avail >= 16;
-
-    let slices = if dim_enum == Dimension::Tex3d {
-        1u32
-    } else {
-        spec.depth_or_array.max(1) as u32
-    };
-    let full_rpf_ready = (is_pc_d3d12_rpf || is_pc_v2_linear) && region_avail >= src_expected_bytes;
-    let want_sparse = !is_pc_d3d12_rpf
-        && !is_pc_v2_linear
+    // Only offline-cooked `.rpf9` textures are always fully resident at `mip_shift = 0`.
+    // PC v2 `bit59=1` cubemaps (`is_pc_v2_linear && slices > 1`) stream individual LODs at
+    // `req_first_mip > 0` into `src_cpu_addr + 0` and MUST honor `req_first_mip`.
+    let full_rpf_ready = is_pc_d3d12_rpf && region_avail >= src_expected_bytes;
+    let want_sparse = is_pc_v2_sparse
         && spec.dimension == 3
         && slices == 1
         && !allow_uav_3d
-        && spec.layout != 1
-        && spec.layout != 0x100
         && mips > 1
-        && (is_pc_v2_sparse || src_expected_bytes >= 2 * 1024 * 1024);
+        && src_expected_bytes >= 2 * 1024 * 1024;
 
     if want_sparse {
         let deep = crate::stutter::diag_deep_enabled();
@@ -5774,17 +5515,7 @@ pub fn create_for_image_with_owner_ex(
                                 None,
                             )
                         } else {
-                            upload_sparse_cooked_texture_timed(
-                                g,
-                                &spec,
-                                src_cpu_addr,
-                                &dst_res,
-                                &sp_state,
-                                tex_layout_opt.as_ref().unwrap(),
-                                bpe,
-                                req_first_mip,
-                                None,
-                            )
+                            (None, 0, 0, 0)
                         }
                     } else {
                         (None, 0, 0, 0)
@@ -6073,34 +5804,34 @@ pub fn create_for_image_with_owner_ex(
     let mut pl_stg_us = 0u64;
     let mut pl_sub_us = 0u64;
 
-    // For `SW_4KB_S` (`0x105`) multi-slice `.ttpf` textures (`bit59 == 1`, all 567 `arr=6` cubemaps),
+    // For PC Native v2 `bit59 == 1` multi-slice 4 KiB `.ttpf` textures (all 567 `arr=6` cubemaps),
     // `0x051fb993..0x051fba7e` + `0x043c4b81` streams each LOD `mip_shift` as a self-contained
-    // shifted `SW_4KB_S` cubemap (`sh_width x sh_height, sh_mips, slices`) contiguously at
-    // `src_cpu_addr + 0` (NOT sparse slices strided by the full unshifted `slice_size`).
-    let shifted_4kb_array_layout = if !is_pc_d3d12_rpf
-        && spec.layout == 0x105
-        && slices > 1
-        && mip_shift > 0
-    {
-        let sh_spec = CookedTexSpec {
-            width: sh_width,
-            height: sh_height,
-            orig_width: (spec.orig_width.max(1) >> mip_shift).max(1),
-            orig_height: if spec.dimension == 2 {
-                1
-            } else {
-                (spec.orig_height.max(1) >> mip_shift).max(1)
-            },
-            mips: sh_mips as u16,
-            ..spec
-        };
-        build_layout_desc(&sh_spec)
+    // shifted `PcLinearFootprints` (`sh_width x sh_height, sh_mips, slices`) contiguously at
+    // `src_cpu_addr + 0` (offset 0 of that streaming level, NOT an offset inside the unshifted cubemap).
+    let shifted_pc_v2_linear = if is_pc_v2_linear && slices > 1 && mip_shift > 0 {
+        crate::pc_v2_tex::pc_tex_dim_from_d3d_u32(spec.dimension).and_then(|dimension| {
+            let sh_pdesc = crate::pc_v2_layout::PcTexDesc {
+                dimension,
+                width: sh_width,
+                height: if spec.dimension == 2 { 1 } else { sh_height },
+                depth_or_array: slices,
+                mips: sh_mips,
+                format: spec.format,
+                samples: 1,
+            };
+            crate::pc_v2_tex::cached_pc_v2_linear(&sh_pdesc).ok()
+        })
     } else {
         None
     };
 
-    let res_src_bytes = if let Some(ref sh_arc) = shifted_4kb_array_layout {
-        sh_arc.1.size
+    let res_src_bytes = if let Some(ref sh_lin) = shifted_pc_v2_linear {
+        let req = crate::pc_v2_layout::align_pc_v2_4kb_span(sh_lin.total_bytes);
+        crate::pc_v2_layout::pc_v2_bit59_lut_ceil(req)
+            .map(|(_, v)| v)
+            .unwrap_or(req) as u64
+    } else if let Some(ref c4k) = pc_v2_4kb_coarsest_opt {
+        c4k.resident_bytes(mip_shift) as u64
     } else if let Some(ref sp) = pc_v2_sparse_opt {
         if mip_shift == 0 {
             sp.total_bytes as u64
@@ -6110,19 +5841,11 @@ pub fn create_for_image_with_owner_ex(
                 .saturating_mul(sp.slice_bytes as u64)
                 .saturating_add(s0)
         }
-    } else if is_pc_d3d12_rpf || is_pc_v2_linear || mip_shift == 0 {
-        src_expected_bytes as u64
     } else {
-        let plane0 = &tex_layout_opt.as_ref().unwrap().planes[0].layout;
-        if slices <= 1 {
-            resident_slice0_bytes(plane0, mip_shift)
-        } else {
-            (slices as u64 - 1)
-                .saturating_mul(plane0.slice_size)
-                .saturating_add(resident_slice0_bytes(plane0, mip_shift))
-        }
+        src_expected_bytes as u64
     };
 
+    let mut staged_complete = readable_src;
     let total_upload_bytes = cached_af.total_upload_bytes;
     if readable_src {
         let footprints = &cached_af.footprints;
@@ -6143,6 +5866,7 @@ pub fn create_for_image_with_owner_ex(
         let t_new = std::time::Instant::now();
         let alloc_upload_bytes = (total_upload_bytes + 511) & !511;
         let max_need = (res_src_bytes as usize).max(total_upload_bytes as usize);
+        let staged_full_flag = std::sync::atomic::AtomicBool::new(true);
 
         let stage_into = |staging_cpu: *mut u8| {
             let _vmem_r = vmem::read_guard();
@@ -6151,7 +5875,114 @@ pub fn create_for_image_with_owner_ex(
             } else {
                 pool1_or_full_len(src_cpu_addr, max_need)
             };
-            if let Some(ref lin) = pc_v2_linear_opt {
+            if let Some(ref sh_lin) = shifted_pc_v2_linear {
+                let targets: Vec<crate::pc_v2_tex::PlacedStagingTarget> = footprints
+                    .iter()
+                    .enumerate()
+                    .map(|(i, fp)| crate::pc_v2_tex::PlacedStagingTarget {
+                        sub: i as u32,
+                        dst_offset: fp.Offset,
+                        row_pitch: fp.Footprint.RowPitch,
+                        num_rows: num_rows[i],
+                        row_size_bytes: row_sizes[i],
+                    })
+                    .collect();
+                if let Err(e) = unsafe {
+                    crate::pc_v2_tex::stage_pc_v2_linear_direct(
+                        sh_lin,
+                        src_cpu_addr as *const u8,
+                        ra.min(res_src_bytes as usize),
+                        &targets,
+                        total_upload_bytes,
+                        0,
+                        sh_mips,
+                        staging_cpu,
+                    )
+                } {
+                    staged_full_flag.store(false, Ordering::Relaxed);
+                    safety::log_line(&format!(
+                        "ERROR: PC v2 bit59 shifted cubemap staging rejected {}x{}x{} m={mips} sh={mip_shift}: {e}",
+                        spec.width, spec.height, slices
+                    ));
+                    unsafe {
+                        std::ptr::write_bytes(staging_cpu, 0, total_upload_bytes as usize);
+                    }
+                }
+            } else if let Some(ref c4k) = pc_v2_4kb_coarsest_opt {
+                let avail = ra.min(res_src_bytes as usize);
+                let targets: Vec<crate::pc_v2_tex::PlacedStagingTarget> = footprints
+                    .iter()
+                    .enumerate()
+                    .map(|(i, fp)| crate::pc_v2_tex::PlacedStagingTarget {
+                        sub: i as u32,
+                        dst_offset: fp.Offset,
+                        row_pitch: fp.Footprint.RowPitch,
+                        num_rows: num_rows[i],
+                        row_size_bytes: row_sizes[i],
+                    })
+                    .collect();
+                if !in_stream_pool || avail >= res_src_bytes as usize {
+                    if let Err(e) = unsafe {
+                        crate::pc_v2_tex::stage_pc_v2_4kb_coarsest_direct(
+                            c4k,
+                            src_cpu_addr as *const u8,
+                            avail,
+                            &targets,
+                            total_upload_bytes,
+                            mip_shift,
+                            sh_mips,
+                            staging_cpu,
+                        )
+                    } {
+                        staged_full_flag.store(false, Ordering::Relaxed);
+                        safety::log_line(&format!(
+                            "ERROR: PC v2 4KB coarsest direct staging rejected {}x{} m={mips} sh={mip_shift}: {e}",
+                            spec.width, spec.height
+                        ));
+                        unsafe {
+                            std::ptr::write_bytes(staging_cpu, 0, total_upload_bytes as usize);
+                        }
+                    }
+                } else {
+                    // Pool1 has only partially committed coarser levels for this streaming texture:
+                    // stage committed mips verbatim (1 direct memcpy each), zero uncommitted finer
+                    // mips, and mark `src_populated = false` so `img_write_srv` promotes once committed.
+                    staged_full_flag.store(false, Ordering::Relaxed);
+                    for local_mip in 0..sh_mips {
+                        let orig_mip = mip_shift + local_mip;
+                        let tgt = &targets[local_mip as usize];
+                        let sfp = &c4k.linear.subs[orig_mip as usize];
+                        let copy_len = sfp.sub_exact_bytes as usize;
+                        let src_off = c4k.mip_off[orig_mip as usize];
+                        let dst_off = tgt.dst_offset as usize;
+                        if tgt.row_pitch == sfp.row_pitch
+                            && tgt.num_rows == sfp.num_rows
+                            && tgt.row_size_bytes == sfp.row_size_bytes
+                            && src_off.saturating_add(copy_len) <= avail
+                            && dst_off.saturating_add(copy_len) <= total_upload_bytes as usize
+                        {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    (src_cpu_addr as *const u8).add(src_off),
+                                    staging_cpu.add(dst_off),
+                                    copy_len,
+                                );
+                            }
+                        } else {
+                            let dst_bytes = (tgt.row_pitch as usize)
+                                * (tgt.num_rows as usize)
+                                * (footprints[local_mip as usize].Footprint.Depth as usize);
+                            if dst_bytes > 0
+                                && dst_off.saturating_add(dst_bytes) <= total_upload_bytes as usize
+                            {
+                                unsafe {
+                                    std::ptr::write_bytes(staging_cpu.add(dst_off), 0, dst_bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(ref lin) = pc_v2_linear_opt {
                 let targets: Vec<crate::pc_v2_tex::PlacedStagingTarget> = footprints
                     .iter()
                     .enumerate()
@@ -6175,10 +6006,14 @@ pub fn create_for_image_with_owner_ex(
                         staging_cpu,
                     )
                 } {
+                    staged_full_flag.store(false, Ordering::Relaxed);
                     safety::log_line(&format!(
                         "ERROR: PC v2 linear direct staging rejected {}x{} m={mips} sh={mip_shift}: {e}",
                         spec.width, spec.height
                     ));
+                    unsafe {
+                        std::ptr::write_bytes(staging_cpu, 0, total_upload_bytes as usize);
+                    }
                 }
             } else if let Some(ref disk) = pc_v2_sparse_opt {
                 let mut items = Vec::with_capacity((slices * sh_mips) as usize);
@@ -6188,28 +6023,44 @@ pub fn create_for_image_with_owner_ex(
                         let sub = (s * sh_mips + local_mip) as usize;
                         let fp = &footprints[sub];
                         let sfp = disk.linear.slice0_sub(orig_mip);
+                        let exact_len = sfp.sub_exact_bytes as usize;
                         let src_off = (s as usize) * disk.slice_bytes
                             + disk.mip_off_in_slice[orig_mip as usize];
                         let mip_avail = if in_stream_pool {
                             pool1_or_full_len(
                                 src_cpu_addr.saturating_add(src_off as u64),
-                                sfp.sub_exact_bytes as usize,
+                                exact_len,
                             )
                         } else {
-                            ra.saturating_sub(src_off).min(sfp.sub_exact_bytes as usize)
+                            ra.saturating_sub(src_off).min(exact_len)
                         };
-                        items.push(crate::pc_v2_tex::SparsePcV2CopyItem {
-                            slice: s,
-                            mip: orig_mip,
-                            target: crate::pc_v2_tex::PlacedStagingTarget {
-                                sub: sub as u32,
-                                dst_offset: fp.Offset,
-                                row_pitch: fp.Footprint.RowPitch,
-                                num_rows: num_rows[sub],
-                                row_size_bytes: row_sizes[sub],
-                            },
-                            mip_avail,
-                        });
+                        if mip_avail >= exact_len {
+                            items.push(crate::pc_v2_tex::SparsePcV2CopyItem {
+                                slice: s,
+                                mip: orig_mip,
+                                target: crate::pc_v2_tex::PlacedStagingTarget {
+                                    sub: sub as u32,
+                                    dst_offset: fp.Offset,
+                                    row_pitch: fp.Footprint.RowPitch,
+                                    num_rows: num_rows[sub],
+                                    row_size_bytes: row_sizes[sub],
+                                },
+                                mip_avail,
+                            });
+                        } else {
+                            let dst_bytes = (fp.Footprint.RowPitch as usize)
+                                * (num_rows[sub] as usize)
+                                * (fp.Footprint.Depth as usize);
+                            if dst_bytes > 0 {
+                                unsafe {
+                                    std::ptr::write_bytes(
+                                        staging_cpu.add(fp.Offset as usize),
+                                        0,
+                                        dst_bytes,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 if let Err(e) = unsafe {
@@ -6224,6 +6075,9 @@ pub fn create_for_image_with_owner_ex(
                         "ERROR: PC v2 sparse placed/committed direct staging rejected {}x{}x{} m={mips}: {e}",
                         spec.width, spec.height, slices
                     ));
+                    unsafe {
+                        std::ptr::write_bytes(staging_cpu, 0, total_upload_bytes as usize);
+                    }
                 }
             } else if let Some((pc_fps, _)) = pc_d3d12_opt.as_deref() {
                 stage_pc_d3d12_cooked(
@@ -6240,40 +6094,6 @@ pub fn create_for_image_with_owner_ex(
                     staging_cpu,
                 );
                 DIRECT_PC_RPF_UPLOADS.fetch_add(1, Ordering::Relaxed);
-            } else if let Some(ref sh_arc) = shifted_4kb_array_layout {
-                stage_pc_linear_subresources(
-                    &spec,
-                    src_cpu_addr,
-                    &sh_arc.1,
-                    sh_arc.2,
-                    footprints,
-                    num_rows,
-                    row_sizes,
-                    0,
-                    sh_mips,
-                    sh_mips,
-                    slices,
-                    total_upload_bytes,
-                    ra.min(res_src_bytes as usize),
-                    staging_cpu,
-                );
-            } else {
-                stage_pc_linear_subresources(
-                    &spec,
-                    src_cpu_addr,
-                    tex_layout_opt.as_ref().unwrap(),
-                    bpe,
-                    footprints,
-                    num_rows,
-                    row_sizes,
-                    mip_shift,
-                    mips,
-                    sh_mips,
-                    slices,
-                    total_upload_bytes,
-                    ra.min(res_src_bytes as usize),
-                    staging_cpu,
-                );
             }
         };
 
@@ -6432,6 +6252,7 @@ pub fn create_for_image_with_owner_ex(
         }
         PERF_NEW_US.fetch_add(t_new.elapsed().as_micros() as u64, Ordering::Relaxed);
         PERF_NEW_CALLS.fetch_add(1, Ordering::Relaxed);
+        staged_complete = staged_full_flag.load(Ordering::Relaxed);
     }
 
     let vram_bytes = placed_info.map_or(total_upload_bytes, |(_, _, cnt, is_small)| {
@@ -6473,7 +6294,7 @@ pub fn create_for_image_with_owner_ex(
             spec,
             mip_shift,
             src_addr: src_cpu_addr,
-            src_populated: readable_src,
+            src_populated: staged_complete,
             backing,
         },
         async_submitted,
@@ -7185,58 +7006,27 @@ fn update_sparse_mips_with_owner_impl(
         return SparseUpdateReady::Ready(state.lock().max_ready_fv_from(req_first_mip));
     }
     let async_atom = allow_async_offload.then(|| Arc::new(AtomicU64::new(u64::MAX)));
-    if handle.spec.layout == LAYOUT_PC_V2_SPARSE {
-        let Some(pdesc) = crate::pc_v2_tex::pc_tex_desc_from_cooked(&handle.spec) else {
-            return SparseUpdateReady::Ready(state.lock().max_ready_fv_from(req_first_mip));
-        };
-        let Ok(disk) = crate::pc_v2_tex::cached_pc_v2_sparse(&pdesc) else {
-            return SparseUpdateReady::Ready(state.lock().max_ready_fv_from(req_first_mip));
-        };
-        {
-            let mut sp = state.lock();
-            sp.last_src_addr = src_cpu_addr;
-        }
-        let t_reup = crate::stutter::io_tex_enabled().then(std::time::Instant::now);
-        let up_opt = upload_sparse_pc_v2_cooked_texture_timed(
-            g,
-            &handle.spec,
-            src_cpu_addr,
-            res,
-            state,
-            &disk,
-            req_first_mip,
-            async_atom.clone(),
-        )
-        .0;
-        if up_opt.is_some() {
-            if let Some(t0) = t_reup {
-                crate::stutter::note_reup_cooked_tex(t0.elapsed().as_micros() as u64);
-            }
-        }
-        if up_opt == Some(u64::MAX)
-            && let Some(atom) = async_atom
-        {
-            return SparseUpdateReady::Pending(atom);
-        }
+    if handle.spec.layout != LAYOUT_PC_V2_SPARSE {
         return SparseUpdateReady::Ready(state.lock().max_ready_fv_from(req_first_mip));
     }
-    let Some(layout_arc) = build_layout_desc(&handle.spec) else {
+    let Some(pdesc) = crate::pc_v2_tex::pc_tex_desc_from_cooked(&handle.spec) else {
         return SparseUpdateReady::Ready(state.lock().max_ready_fv_from(req_first_mip));
     };
-    let (_, ref tex_layout, bpe) = *layout_arc;
+    let Ok(disk) = crate::pc_v2_tex::cached_pc_v2_sparse(&pdesc) else {
+        return SparseUpdateReady::Ready(state.lock().max_ready_fv_from(req_first_mip));
+    };
     {
         let mut sp = state.lock();
         sp.last_src_addr = src_cpu_addr;
     }
     let t_reup = crate::stutter::io_tex_enabled().then(std::time::Instant::now);
-    let up_opt = upload_sparse_cooked_texture_timed(
+    let up_opt = upload_sparse_pc_v2_cooked_texture_timed(
         g,
         &handle.spec,
         src_cpu_addr,
         res,
         state,
-        &tex_layout,
-        bpe,
+        &disk,
         req_first_mip,
         async_atom.clone(),
     )
@@ -7246,13 +7036,13 @@ fn update_sparse_mips_with_owner_impl(
             let in_stream_pool = vmem::is_in_streaming_pool_bitmap(src_cpu_addr);
             let avail = crate::mem_support::diag_committed_bytes_vq(
                 src_cpu_addr,
-                (tex_layout.size as usize).max(65536),
+                disk.total_bytes.max(65536),
             );
             note_tex_audit_event(
-                "ttpf_pc_linear_sparse_mip",
+                "ttpf_pc_v2_sparse_mip",
                 &handle.spec,
                 src_cpu_addr,
-                tex_layout.size as usize,
+                disk.total_bytes,
                 avail,
                 req_first_mip,
                 true,
@@ -7387,6 +7177,7 @@ fn upload_sparse_pc_v2_cooked_texture_timed(
                     if sub_srcs[sub].mip_avail >= need_b {
                         if let Some((hidx, heap, tiles)) = alloc_sparse_tiles(&g.device, need_t) {
                             let n = tiles.len() as u64;
+                            let prev_gen = sp.sub_map_gen.get(sub).copied().unwrap_or(0);
                             sp.std_owned[sub] = Some((hidx, tiles.clone()));
                             sp.std_mapped[sub] = true;
                             let exp_gen = if sub < sp.sub_map_gen.len() {
@@ -7395,6 +7186,9 @@ fn upload_sparse_pc_v2_cooked_texture_timed(
                             } else {
                                 0
                             };
+                            if prev_gen >= 2 && crate::profile::PROF_ENABLED_FAST.load(Ordering::Relaxed) {
+                                prof_note_sparse_mip_reloaded(1, n * 65536);
+                            }
                             new_mappings.push((
                                 sub as u32,
                                 need_t,
@@ -7674,547 +7468,6 @@ fn upload_sparse_pc_v2_cooked_texture_timed(
                 drop(ap);
                 if let Some(q) = staged_q {
                     ring_mtx.lock().finish_staging_quarter(q, 0);
-                }
-                return (None, sp_alloc_us, sp_map_us, sp_stg_us);
-            };
-            {
-                let slot = &mut ap.slots[idx];
-                for &(sub, fp, _, _, _) in &packed_fps {
-                    let mut placed = fp;
-                    placed.Offset += staging_base_off;
-                    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::ManuallyDrop::new(Some(dst_res.clone())),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
-                    };
-                    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::ManuallyDrop::new(Some(staging_res.clone())),
-                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed },
-                    };
-                    slot.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
-                    let mut dl = dst_loc;
-                    let mut sl = src_loc;
-                    std::mem::ManuallyDrop::drop(&mut dl.pResource);
-                    std::mem::ManuallyDrop::drop(&mut sl.pResource);
-                }
-                slot.keep_alive.push(dst_res.clone());
-                if let Some(src_keep) = keep_src {
-                    slot.recycle_uploads.push(src_keep);
-                }
-            }
-            ap.open_ops += 1;
-            let seq = ASYNC_TEX_RECORDED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-            ap.open_max_seq = ap.open_max_seq.max(seq);
-            ASYNC_TEX_OPS.fetch_add(1, Ordering::Relaxed);
-            let sub_fv = if force_flush || ap.open_ops >= ASYNC_TEX_MAX_BATCH_OPS {
-                ap.flush_open_batch(g)
-            } else {
-                ap.fence_val + 1
-            };
-            drop(ap);
-            if let Some(q) = staged_q {
-                ring_mtx.lock().finish_staging_quarter(q, sub_fv);
-            }
-            if sub_fv != 0 {
-                let mut sp = sparse_mtx.lock();
-                for &(sub, _, _, _, _) in &packed_fps {
-                    if let Some(slot) = sp.sub_ready_fv.get_mut(sub as usize) {
-                        *slot = (*slot).max(sub_fv);
-                    }
-                }
-            }
-            if let Some(t) = t_stg1 {
-                sp_stg_us += t.elapsed().as_micros() as u64;
-            }
-            return (Some(sub_fv), sp_alloc_us, sp_map_us, sp_stg_us);
-        } else if !new_mappings.is_empty() {
-            let seq = ASYNC_TEX_RECORDED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-            ap.open_max_seq = ap.open_max_seq.max(seq);
-            let map_fv = if ap.open_slot.is_some() {
-                ap.flush_open_batch(g)
-            } else {
-                let _uq = g.tex_copy_queue_lock.lock();
-                let fv = safety::on_queue_execute(g.tex_copy_queue_slot);
-                drop(_uq);
-                if fv != 0 {
-                    ap.fence_val = fv;
-                    let ridx = (fv as usize) & 63;
-                    ASYNC_TEX_BATCH_FV[ridx].store(fv, Ordering::Relaxed);
-                    ASYNC_TEX_BATCH_SEQ[ridx].store(seq, Ordering::Release);
-                    ASYNC_TEX_LAST_FV.store(fv, Ordering::Release);
-                    ASYNC_TEX_FLUSHED_SEQ.fetch_max(seq, Ordering::Release);
-                }
-                fv
-            };
-            drop(ap);
-            if map_fv != 0 {
-                let mut sp = sparse_mtx.lock();
-                for s in 0..slices {
-                    let base = (s * mips) as usize;
-                    for mip in min_mip..mips {
-                        if let Some(slot) = sp.sub_ready_fv.get_mut(base + mip as usize) {
-                            *slot = (*slot).max(map_fv);
-                        }
-                    }
-                }
-            }
-            if let Some(t) = t_stg1 {
-                sp_stg_us += t.elapsed().as_micros() as u64;
-            }
-            return (Some(map_fv), sp_alloc_us, sp_map_us, sp_stg_us);
-        }
-        if let Some(t) = t_stg1 {
-            sp_stg_us += t.elapsed().as_micros() as u64;
-        }
-    }
-    (Some(0), sp_alloc_us, sp_map_us, sp_stg_us)
-}
-
-fn upload_sparse_cooked_texture_timed(
-    g: &NativeGpu,
-    spec: &CookedTexSpec,
-    src_cpu_addr: u64,
-    dst_res: &ID3D12Resource,
-    sparse_mtx: &Arc<Mutex<SparseTexState>>,
-    tex_layout: &Texture,
-    bpe: usize,
-    min_mip: u32,
-    async_ready: Option<Arc<AtomicU64>>,
-) -> (Option<u64>, u64, u64, u64) {
-    if safety::is_submission_frozen() || src_cpu_addr == 0 {
-        return (None, 0, 0, 0);
-    }
-    let deep = crate::stutter::diag_deep_enabled();
-    let t_alloc0 = deep.then(std::time::Instant::now);
-    let mips = spec.mips.max(1) as u32;
-    let min_mip = if g.caps.is_warp && mips > 4 && spec.width.max(spec.height) >= 1024 {
-        let warp_floor = (spec.width.max(spec.height) / 512).ilog2().min(mips - 4);
-        min_mip.max(warp_floor)
-    } else {
-        min_mip
-    };
-    let slices = spec.depth_or_array.max(1) as u32;
-    let total_subs = (mips * slices) as usize;
-    let plane0 = &tex_layout.planes[0].layout;
-    let in_stream_pool = vmem::is_in_streaming_pool_bitmap(src_cpu_addr);
-    let non_stream_avail = if !in_stream_pool {
-        tex_layout.size as usize
-    } else {
-        0
-    };
-
-    struct SubSrc {
-        sub: u32,
-        s: u32,
-        mip: u32,
-        src_mip_off: usize,
-        src_row_bytes: usize,
-        rows: usize,
-        mip_avail: usize,
-    }
-    let mut sub_srcs = Vec::with_capacity(total_subs);
-    for s in 0..slices {
-        let slice_base = (s as u64 * plane0.slice_size) as usize;
-        let mut tail_cursor = 0usize;
-        for mip in 0..mips {
-            let sub = s * mips + mip;
-            let m = &plane0.mips[mip as usize];
-            let src_row_bytes = m.width as usize * bpe;
-            let rows = m.height as usize;
-            let src_bytes = src_row_bytes * rows;
-            let src_mip_off = if m.tail.is_none() {
-                slice_base + m.offset as usize
-            } else {
-                tail_cursor = (tail_cursor + 15) & !15;
-                let o = slice_base + tail_cursor;
-                tail_cursor += src_bytes * m.depth as usize;
-                o
-            };
-            let mip_avail = if in_stream_pool {
-                pool1_or_full_len(
-                    src_cpu_addr.saturating_add(src_mip_off as u64),
-                    src_bytes.max(16),
-                )
-            } else {
-                non_stream_avail
-                    .saturating_sub(src_mip_off)
-                    .min(src_bytes.max(16))
-            };
-            sub_srcs.push(SubSrc {
-                sub,
-                s,
-                mip,
-                src_mip_off,
-                src_row_bytes,
-                rows,
-                mip_avail,
-            });
-        }
-    }
-
-    let mut new_mappings: Vec<SparseMappingReq> = Vec::new();
-    let mut copy_indices: Vec<usize> = Vec::new();
-    let num_std_mips: u32;
-    {
-        let mut sp = sparse_mtx.lock();
-        num_std_mips = sp.num_std_mips;
-        for s in 0..slices {
-            if sp.num_packed_mips > 0 && sp.packed_tiles > 0 && !sp.packed_mapped[s as usize] {
-                let any_packed_committed = (sp.num_std_mips.max(min_mip)..mips).any(|mip| {
-                    let ss = &sub_srcs[(s * mips + mip) as usize];
-                    let need = ss.src_row_bytes * ss.rows;
-                    need > 0 && ss.mip_avail >= need
-                });
-                if any_packed_committed {
-                    if let Some((hidx, heap, tiles)) = alloc_sparse_tiles(&g.device, sp.packed_tiles) {
-                        let n = tiles.len() as u64;
-                        sp.owned_tiles.push((hidx, tiles.clone()));
-                        sp.packed_mapped[s as usize] = true;
-                        new_mappings.push((
-                            s * mips + sp.num_std_mips,
-                            sp.packed_tiles,
-                            0,
-                            true,
-                            s,
-                            heap,
-                            tiles,
-                        ));
-                        COOKED_TEX_VRAM.fetch_add(n * 65536, Ordering::Relaxed);
-                        SPARSE_TILES_LIVE.fetch_add(n, Ordering::Relaxed);
-                    } else {
-                        crate::diag_vram_fail::on_sparse_tile_alloc_fail(
-                            "std_packed",
-                            spec.width,
-                            spec.height,
-                            spec.format,
-                            s * mips + sp.num_std_mips,
-                            sp.packed_tiles,
-                        );
-                    }
-                }
-            }
-            for mip in min_mip..sp.num_std_mips.min(mips) {
-                let sub = (s * mips + mip) as usize;
-                let need_t = sp.sub_tile_counts[sub];
-                let need_b = sub_srcs[sub].src_row_bytes * sub_srcs[sub].rows;
-                if !sp.std_mapped[sub] && need_t > 0 && need_b > 0 {
-                    if sub_srcs[sub].mip_avail >= need_b {
-                        if let Some((hidx, heap, tiles)) = alloc_sparse_tiles(&g.device, need_t) {
-                            let n = tiles.len() as u64;
-                            let prev_gen = sp.sub_map_gen.get(sub).copied().unwrap_or(0);
-                            sp.std_owned[sub] = Some((hidx, tiles.clone()));
-                            sp.std_mapped[sub] = true;
-                            let exp_gen = if sub < sp.sub_map_gen.len() {
-                                sp.sub_map_gen[sub] += 1;
-                                sp.sub_map_gen[sub]
-                            } else {
-                                0
-                            };
-                            if prev_gen >= 2 && crate::profile::PROF_ENABLED_FAST.load(Ordering::Relaxed) {
-                                prof_note_sparse_mip_reloaded(1, n * 65536);
-                            }
-                            new_mappings.push((
-                                sub as u32,
-                                need_t,
-                                exp_gen,
-                                false,
-                                s,
-                                heap,
-                                tiles,
-                            ));
-                            COOKED_TEX_VRAM.fetch_add(n * 65536, Ordering::Relaxed);
-                            SPARSE_TILES_LIVE.fetch_add(n, Ordering::Relaxed);
-                        } else {
-                            crate::diag_vram_fail::on_sparse_tile_alloc_fail(
-                                "std_mip",
-                                spec.width,
-                                spec.height,
-                                spec.format,
-                                sub as u32,
-                                need_t,
-                            );
-                        }
-                    } else {
-                        crate::diag_vram_fail::on_sparse_mip_avail_short(
-                            "std_mip",
-                            spec.width,
-                            spec.height,
-                            spec.format,
-                            mip,
-                            sub_srcs[sub].mip_avail,
-                            need_b,
-                        );
-                    }
-                }
-            }
-        }
-        for (i, ss) in sub_srcs.iter().enumerate() {
-            if ss.mip < min_mip {
-                continue;
-            }
-            let sub = ss.sub as usize;
-            let src_bytes = ss.src_row_bytes * ss.rows;
-            if src_bytes > 0
-                && ss.mip_avail >= src_bytes
-                && sp.is_sub_mapped(ss.s, ss.mip)
-                && !sp.sub_uploaded.get(sub).copied().unwrap_or(false)
-            {
-                if sub < sp.sub_uploaded.len() {
-                    sp.sub_uploaded[sub] = true;
-                }
-                copy_indices.push(i);
-            }
-        }
-    }
-
-    if new_mappings.is_empty() && copy_indices.is_empty() {
-        return (None, t_alloc0.map_or(0, |t| t.elapsed().as_micros() as u64), 0, 0);
-    }
-
-    let res_desc = unsafe { dst_res.GetDesc() };
-    let mut packed_fps: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, usize)> =
-        Vec::with_capacity(copy_indices.len());
-    let mut stage_cursor = 0u64;
-    for &idx in &copy_indices {
-        let sub = sub_srcs[idx].sub;
-        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut nrows = 0u32;
-        let mut rsz = 0u64;
-        let mut sub_bytes = 0u64;
-        unsafe {
-            g.device.GetCopyableFootprints(
-                &res_desc,
-                sub,
-                1,
-                stage_cursor,
-                Some(&mut fp),
-                Some(&mut nrows),
-                Some(&mut rsz),
-                Some(&mut sub_bytes),
-            );
-        }
-        if sub_bytes > 0 {
-            packed_fps.push((sub, fp, nrows, rsz, idx));
-            stage_cursor = (stage_cursor + sub_bytes + 511) & !511;
-        }
-    }
-
-    let sp_alloc_us = t_alloc0.map_or(0, |t| t.elapsed().as_micros() as u64);
-    let mut sp_stg_us = 0u64;
-    let mut sp_map_us = 0u64;
-
-    let Some(ring_mtx) = async_tex_staging_ring(g) else {
-        return (None, sp_alloc_us, 0, 0);
-    };
-    let Some(pipe_mtx) = async_tex_pipe(g) else {
-        return (None, sp_alloc_us, 0, 0);
-    };
-    let stage_sparse_into = |staging_cpu: *mut u8| {
-        let _vmem_r = vmem::read_guard();
-        let src_base = src_cpu_addr as *const u8;
-        for &(_, fp, nrows, rsz, idx) in &packed_fps {
-            let ss = &sub_srcs[idx];
-            let cur_avail = if in_stream_pool {
-                pool1_or_full_len(
-                    src_cpu_addr.saturating_add(ss.src_mip_off as u64),
-                    ss.src_row_bytes * ss.rows,
-                )
-            } else {
-                non_stream_avail
-                    .saturating_sub(ss.src_mip_off)
-                    .min(ss.src_row_bytes * ss.rows)
-            };
-            let dst_pitch = fp.Footprint.RowPitch as usize;
-            let copy_row = ss.src_row_bytes.min(rsz as usize);
-            let rows = ss.rows.min(nrows as usize);
-            let dst_base = unsafe { staging_cpu.add(fp.Offset as usize) };
-            if dst_pitch == ss.src_row_bytes && ss.src_row_bytes * rows <= cur_avail {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src_base.add(ss.src_mip_off),
-                        dst_base,
-                        ss.src_row_bytes * rows,
-                    );
-                }
-            } else {
-                for y in 0..rows {
-                    let y_off = y * ss.src_row_bytes;
-                    let dst_row = unsafe { dst_base.add(y * dst_pitch) };
-                    if y_off.saturating_add(copy_row) <= cur_avail {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src_base.add(ss.src_mip_off + y_off),
-                                dst_row,
-                                copy_row,
-                            );
-                        }
-                    } else {
-                        unsafe { std::ptr::write_bytes(dst_row, 0, copy_row) };
-                    }
-                }
-            }
-        }
-    };
-    let t_stg0 = deep.then(std::time::Instant::now);
-    let mut staged_q: Option<usize> = None;
-    let staged: Option<(ID3D12Resource, u64, Option<ID3D12Resource>)> = if stage_cursor == 0 {
-        None
-    } else {
-        let reserved = reserve_async_staging(g, ring_mtx, pipe_mtx, stage_cursor);
-        if let Some((q, r, cpu, off)) = reserved {
-            stage_sparse_into(cpu);
-            safety::note_new_tex();
-            staged_q = Some(q);
-            Some((r, off, None))
-        } else {
-            let Some(tmp) = acquire_upload_buf(&g.device, stage_cursor) else {
-                return (None, sp_alloc_us, 0, t_stg0.map_or(0, |t| t.elapsed().as_micros() as u64));
-            };
-            note_mapped_fb_upload(stage_cursor);
-            let mut mp: *mut c_void = std::ptr::null_mut();
-            if unsafe { tmp.Map(0, None, Some(&mut mp)) }.is_err() || mp.is_null() {
-                return (None, sp_alloc_us, 0, t_stg0.map_or(0, |t| t.elapsed().as_micros() as u64));
-            }
-            stage_sparse_into(mp.cast::<u8>());
-            safety::note_new_tex();
-            unsafe { tmp.Unmap(0, None) };
-            Some((tmp.clone(), 0u64, Some(tmp)))
-        }
-    };
-    if let Some(t) = t_stg0 {
-        sp_stg_us += t.elapsed().as_micros() as u64;
-    }
-    // R6: release strictly interior 64 KiB Pool1 CPU pages of uploaded standard sparse mips.
-    if in_stream_pool && staged.is_some() {
-        for &(_, _, _, _, idx) in &packed_fps {
-            let ss = &sub_srcs[idx];
-            let mip_bytes = ss.src_row_bytes.saturating_mul(ss.rows);
-            if ss.mip < num_std_mips && mip_bytes >= 65536 {
-                vmem::enqueue_r6_texture_release(
-                    src_cpu_addr.saturating_add(ss.src_mip_off as u64),
-                    mip_bytes as u64,
-                );
-            }
-        }
-    }
-    if let Some(ready_atom) = async_ready {
-        let fps_min: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> =
-            packed_fps.iter().map(|&(sub, fp, _, _, _)| (sub, fp)).collect();
-        dispatch_async_tex_submit(AsyncTexSubmitJob::SparseRewrite {
-            dst_res: dst_res.clone(),
-            sparse_state: Arc::clone(sparse_mtx),
-            new_mappings,
-            packed_fps: fps_min,
-            staged,
-            staged_q,
-            slices,
-            mips,
-            min_mip,
-            ready_atom,
-        });
-        return (Some(u64::MAX), sp_alloc_us, 0, sp_stg_us);
-    }
-    unsafe {
-        let t_map0 = deep.then(std::time::Instant::now);
-        if !new_mappings.is_empty() {
-            // Execute `UpdateTileMappings` on `g.tex_copy_queue` OUTSIDE `pipe_mtx` so WDDM tile
-            // mapping IOCTLs never block `SubmissionThread` or concurrent texture staging workers.
-            let mut heap_groups: Vec<(usize, &ID3D12Heap, Vec<usize>)> = Vec::new();
-            for (mi, (_, _, _, _, _, heap, _)) in new_mappings.iter().enumerate() {
-                let raw = heap.as_raw() as usize;
-                if let Some(grp) = heap_groups.iter_mut().find(|g| g.0 == raw) {
-                    grp.2.push(mi);
-                } else {
-                    heap_groups.push((raw, heap, vec![mi]));
-                }
-            }
-            let _uq = g.tex_copy_queue_lock.lock();
-            for (_, heap, indices) in heap_groups {
-                let mut coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-                    Vec::with_capacity(indices.len());
-                let mut regs: Vec<D3D12_TILE_REGION_SIZE> = Vec::with_capacity(indices.len());
-                let mut starts: Vec<u32> = Vec::new();
-                let mut counts: Vec<u32> = Vec::new();
-                for mi in indices {
-                    let (sub_coord, num_tiles, _, _, _, _, ref tiles) = new_mappings[mi];
-                    coords.push(D3D12_TILED_RESOURCE_COORDINATE {
-                        X: 0,
-                        Y: 0,
-                        Z: 0,
-                        Subresource: sub_coord,
-                    });
-                    regs.push(D3D12_TILE_REGION_SIZE {
-                        NumTiles: num_tiles,
-                        UseBox: false.into(),
-                        Width: 0,
-                        Height: 0,
-                        Depth: 0,
-                    });
-                    let base_run = starts.len();
-                    for &t in tiles {
-                        if starts.len() > base_run {
-                            if let (Some(&ls), Some(lc)) = (starts.last(), counts.last_mut()) {
-                                if ls + *lc == t {
-                                    *lc += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                        starts.push(t);
-                        counts.push(1);
-                    }
-                }
-                let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; starts.len()];
-                g.tex_copy_queue.UpdateTileMappings(
-                    dst_res,
-                    coords.len() as u32,
-                    Some(coords.as_ptr()),
-                    Some(regs.as_ptr()),
-                    heap,
-                    starts.len() as u32,
-                    Some(flags.as_ptr()),
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
-                let tot_tiles: u32 = counts.iter().copied().sum();
-                crate::diag_hang::record_tile_op(
-                    false,
-                    dst_res.as_raw() as usize,
-                    heap.as_raw() as usize,
-                    coords.first().map_or(0, |c| c.Subresource),
-                    tot_tiles,
-                    coords.len() as u32,
-                );
-            }
-            crate::sync_ring::record(
-                g.tex_copy_queue_slot as usize,
-                crate::sync_ring::OP_TILE_MAP,
-                crate::sync_ring::TAG_TILE_MAP,
-                std::ptr::null_mut(),
-                new_mappings.len() as u64,
-                0,
-            );
-        }
-        if let Some(t) = t_map0 {
-            sp_map_us = t.elapsed().as_micros() as u64;
-        }
-        let t_stg1 = deep.then(std::time::Instant::now);
-
-        let mut ap = pipe_mtx.lock();
-        if let Some((staging_res, staging_base_off, keep_src)) = staged {
-            let force_flush = keep_src.is_some();
-            if ap.open_ops >= ASYNC_TEX_MAX_BATCH_OPS {
-                ap.flush_open_batch(g);
-            }
-            let Some(idx) = ap.ensure_open_slot(g) else {
-                drop(ap);
-                if let Some(q) = staged_q {
-                    ring_mtx.lock().finish_staging_quarter(q, 0);
-                }
-                if let Some(t) = t_stg1 {
-                    sp_stg_us += t.elapsed().as_micros() as u64;
                 }
                 return (None, sp_alloc_us, sp_map_us, sp_stg_us);
             };

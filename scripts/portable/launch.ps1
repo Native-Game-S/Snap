@@ -75,7 +75,7 @@ try {
         foreach ($rel in $list.path | Where-Object { $_ -like '*.ttpf' }) {
             $dst = Join-Path $assets $rel
             MakeDir (Split-Path $dst -Parent)
-            Tool rpf9_cooker --exe $exe cook-ttpf (Join-Path $src $rel) $dst
+            Tool rpf9_cooker --exe $exe cook-ttpf-v2 (Join-Path $src $rel) $dst
         }
         Tool rpf9_cooker --exe $exe build-signature-manifest $assets (Join-Path $assets 'pc_rpf9_signatures.tsv')
         $geom = Join-Path $assets 'pc_rt_geom'

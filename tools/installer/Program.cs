@@ -3757,8 +3757,9 @@ namespace GTA6Launcher {
             return Path.Combine(checkpointDir, "ttpf_" + SafeKey(normRel) + ".done");
         }
 
-        // Exact O(1) 56-byte structural check matching tools/rpf9_cooker/src/cook_ttpf.rs::is_valid_cooked_ttpf_header.
-        // Never reads full payloads, never hashes big archives, and never compares cooked size against source size.
+        // Exact O(1) structural check matching tools/rpf9_cooker/src/cook_ttpf_v2.rs::is_valid_cooked_ttpf_v2_header.
+        // Verifies RDS5 header, exact sentinel file length, ETPF[7] == 0x52 (PC Native v2), AND G6T2 v2 metadata block.
+        // Rejects legacy 0x50 and raw Xbox 0x00 packs fail-closed without reading full payloads.
         internal static bool IsValidCookedTtpfFile(string path, out string reason) {
             reason = null;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) {
@@ -3789,8 +3790,8 @@ namespace GTA6Launcher {
                     }
                     ulong hdrQ1 = BitConverter.ToUInt64(hdr, 8);
                     ulong uncompTotal = hdrQ1 & ((1UL << 40) - 1UL);
-                    if (uncompTotal == 0UL) {
-                        reason = "RDS5 未压缩总长为 0";
+                    if (uncompTotal == 0UL || (uncompTotal % 4096UL) != 0UL) {
+                        reason = "RDS5 未压缩总长无效";
                         return false;
                     }
                     ulong idxAreaEnd = 16UL + cnt * 8UL + 16UL;
@@ -3800,16 +3801,18 @@ namespace GTA6Launcher {
                         return false;
                     }
 
-                    byte[] idx0Raw = new byte[8];
-                    if (ReadExact(fs, idx0Raw, 0, 8) != 8) {
-                        reason = "读取块 0 索引失败";
+                    byte[] idx01Raw = new byte[16];
+                    if (ReadExact(fs, idx01Raw, 0, 16) != 16) {
+                        reason = "读取块 0/1 索引失败";
                         return false;
                     }
-                    ulong idx0 = BitConverter.ToUInt64(idx0Raw, 0);
+                    ulong idx0 = BitConverter.ToUInt64(idx01Raw, 0);
+                    ulong idx1 = BitConverter.ToUInt64(idx01Raw, 8);
                     ulong c0Off = (idx0 & 0x03FFFFFFUL) * 256UL;
                     ulong c0Codec4 = (idx0 >> 26) & 0xFUL;
-                    if (c0Off != expectedC0Off || c0Codec4 != 0UL) {
-                        reason = "块 0 偏移或编码标记无效";
+                    ulong c0UncompLen = (cnt == 2UL) ? uncompTotal : (((idx1 >> 30) & 0x3FFFFFUL) * 4096UL);
+                    if (c0Off != expectedC0Off || c0Codec4 != 0UL || c0UncompLen < 160UL) {
+                        reason = "块 0 偏移、长度或编码标记无效";
                         return false;
                     }
 
@@ -3822,27 +3825,60 @@ namespace GTA6Launcher {
                     }
                     ulong sentinel = BitConverter.ToUInt64(tail24, 0);
                     ulong sentinelEnd = (sentinel & 0x03FFFFFFUL) * 256UL;
-                    if (sentinelEnd <= c0Off || (ulong)fileLen != sentinelEnd) {
+                    ulong sentinelU = ((sentinel >> 30) & 0x3FFFFFUL) * 4096UL;
+                    if (sentinelEnd <= c0Off || (ulong)fileLen != sentinelEnd || sentinelU != uncompTotal) {
                         reason = "文件明显截断或长度与索引哨兵不符";
                         return false;
                     }
                     // trailer16 starts at tail24[8..24]
-                    if (tail24[8] != (byte)'E' || tail24[9] != (byte)'T' || tail24[10] != (byte)'P' || tail24[11] != (byte)'F' || tail24[15] != 0x50) {
-                        reason = "缺少 PC 已转换 ETPF(0x50) 标记";
+                    if (tail24[8] != (byte)'E' || tail24[9] != (byte)'T' || tail24[10] != (byte)'P' || tail24[11] != (byte)'F') {
+                        reason = "缺少 ETPF 贴图库标记";
+                        return false;
+                    }
+                    if (tail24[15] == 0x50) {
+                        reason = "旧版 0x50 贴图库需升级为 PC Native v2 (0x52)";
+                        return false;
+                    }
+                    if (tail24[15] != 0x52) {
+                        reason = "缺少 PC Native v2 ETPF(0x52) 标记";
                         return false;
                     }
 
                     fs.Seek((long)c0Off, SeekOrigin.Begin);
-                    byte[] c0Head8 = new byte[8];
-                    if (ReadExact(fs, c0Head8, 0, 8) != 8) {
+                    byte[] c0Head16 = new byte[16];
+                    if (ReadExact(fs, c0Head16, 0, 16) != 16) {
                         reason = "读取块 0 ETPF 头失败";
                         return false;
                     }
-                    for (int i = 0; i < 8; i++) {
-                        if (c0Head8[i] != tail24[8 + i]) {
+                    for (int i = 0; i < 16; i++) {
+                        if (c0Head16[i] != tail24[8 + i]) {
                             reason = "块 0 ETPF 头与索引尾摘要不一致";
                             return false;
                         }
+                    }
+                    ulong texCount = BitConverter.ToUInt32(c0Head16, 8);
+                    ulong descEnd = 16UL + texCount * 16UL;
+                    if (c0UncompLen < 144UL || c0UncompLen - 144UL < descEnd) {
+                        reason = "块 0 空间不足以容纳 G6T2 v2 元数据";
+                        return false;
+                    }
+                    ulong g6Rel = c0UncompLen - 144UL;
+                    fs.Seek((long)(c0Off + g6Rel), SeekOrigin.Begin);
+                    byte[] g6Hdr = new byte[16];
+                    if (ReadExact(fs, g6Hdr, 0, 16) != 16) {
+                        reason = "读取 G6T2 v2 元数据头失败";
+                        return false;
+                    }
+                    if (g6Hdr[0] != (byte)'G' || g6Hdr[1] != (byte)'6' || g6Hdr[2] != (byte)'T' || g6Hdr[3] != (byte)'2') {
+                        reason = "缺少 G6T2 v2 元数据魔数";
+                        return false;
+                    }
+                    uint g6Ver = BitConverter.ToUInt32(g6Hdr, 4);
+                    uint g6TexCnt = BitConverter.ToUInt32(g6Hdr, 8);
+                    uint g6Flags = BitConverter.ToUInt32(g6Hdr, 12);
+                    if (g6Ver != 2u || (ulong)g6TexCnt != texCount || g6Flags != 1u) {
+                        reason = "G6T2 版本、贴图计数或标志位无效";
+                        return false;
                     }
                     return true;
                 }
@@ -4005,7 +4041,7 @@ namespace GTA6Launcher {
                 case 2:
                     return string.Format("v3:s2:{0}:{1}", inputsHash, rpf9CookerSha);
                 case 3:
-                    return string.Format("v3:s3:{0}:{1}", inputsHash, rpf9CookerSha);
+                    return string.Format("v4-pcv2:s3:{0}:{1}", inputsHash, rpf9CookerSha);
                 case 4:
                     return string.Format("v3:s4:{0}:{1}", inputsHash, rpf9CookerSha);
                 case 5:
@@ -4053,6 +4089,11 @@ namespace GTA6Launcher {
         // while keeping every Step 2/3/4 RPF9, TTPF, and G6RG output byte-identical to 0.0.18-0.0.19.
         internal const string InputIconsV2010Rpf9CookerSha256 =
             "B51DA99BCB63CB41BB226A503B975A9A3A486550026BF63B595398F5B505790C";
+        // PC Native v2 TTPF (R2-09 / G-01) rpf9_cooker.exe adds streaming cook-all-ttpf-v2 & verify-all-ttpf-v2
+        // while keeping Step 2 (~250 GB RPF9), Step 4 (~45 GB G6RG), and Step 6 (G6PR shaders.rpf) byte-identical.
+        // Step 3 uses its own bumped `v4-pcv2:s3:` token so 0.1.0 users automatically upgrade ONLY the 57 .ttpf packs (+ Step 7 ~1s).
+        internal const string PcNativeV2Rpf9CookerSha256 =
+            "C45C4DDCBF7B3ED46672E69C0A0588C0756D1A764AB097ECEE61B6F6A7FD27C4";
 
         // Previous bink_cooker.exe (0.0.1-0.0.5) produced compatible PC H.264 MP4 + index.bin outputs;
         // 0.0.6 upgrades only the encoder backend (cross-vendor native D3D12 Video Encoder + Agility SDK
@@ -4067,6 +4108,8 @@ namespace GTA6Launcher {
             "C00098857CCCE2B53E6C132B92681FFC8CA2A0B632D736CA0C9849B88AF93385";
         internal const string Rebuild010BinkCookerSha256 =
             "9C2601EE7629B2EBA5C23D197283D85741DA61B814E9201FAF90D63517B4AAE3";
+        internal const string Rebuild011BinkCookerSha256 =
+            "C49A2F52868CB84F01FD520B8A15DBD8C49669254564D4DA9C4FE7E2469B8700";
 
         internal static string CanonicalizeToolShaForTokenStatic(string toolName, string actualSha) {
             if (string.Equals(toolName, "rpf9_cooker.exe", StringComparison.OrdinalIgnoreCase)) {
@@ -4074,14 +4117,16 @@ namespace GTA6Launcher {
                     return LegacyByteIdenticalRpf9CookerSha256;
                 }
                 if (string.Equals(actualSha, PcUiPrefabs0019Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(actualSha, InputIconsV2010Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
+                    string.Equals(actualSha, InputIconsV2010Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(actualSha, PcNativeV2Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
                     return Legacy0018Rpf9CookerSha256;
                 }
             }
             if (string.Equals(toolName, "bink_cooker.exe", StringComparison.OrdinalIgnoreCase) &&
                 (string.Equals(actualSha, D3d12HwRebuildBinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(actualSha, Rebuild0019BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(actualSha, Rebuild010BinkCookerSha256, StringComparison.OrdinalIgnoreCase))) {
+                 string.Equals(actualSha, Rebuild010BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(actualSha, Rebuild011BinkCookerSha256, StringComparison.OrdinalIgnoreCase))) {
                 return LegacyByteIdenticalBinkCookerSha256;
             }
             return actualSha ?? "";
@@ -5922,13 +5967,13 @@ namespace GTA6Launcher {
                 }
             }
 
-            // Step 3: Cook all 57 TTPF texture databases in a single persistent-pool process
+            // Step 3: Cook all 57 TTPF texture databases into PC Native v2 (ETPF[7]=0x52 + G6T2 v2)
             if (!step3Done) {
                 foreach (var it in ttpfEntries) {
                     gate.WaitFor(it.RelPath, isCanceled);
                 }
                 var sw3 = Stopwatch.StartNew();
-                AppendLog(string.Format("=== [第 3/8 步] 开始单进程流式转换 57 个 TTPF 贴图库（{0} 线程） ===", ttpfThreads));
+                AppendLog(string.Format("=== [第 3/8 步] 开始单进程流式转换 57 个 PC Native v2 TTPF 贴图库（{0} 线程） ===", ttpfThreads));
                 RunStep3CookTtpfsFast(srcDir, exePath, ttpfThreads);
                 gate.WaitForAll(isCanceled);
                 string step3VerifyErr;
@@ -5938,7 +5983,7 @@ namespace GTA6Launcher {
                     _checkpointDir,
                     GetStepToken(3),
                     out step3VerifyErr)) {
-                    throw new InvalidOperationException("第 3 步贴图库转换后校验未通过，拒绝写入 step3.done：" + step3VerifyErr);
+                    throw new InvalidOperationException("第 3 步 PC Native v2 贴图库转换后校验未通过，拒绝写入 step3.done：" + step3VerifyErr);
                 }
                 MarkStepDone(3);
                 MarkStepProgressDone(3);
@@ -5956,15 +6001,15 @@ namespace GTA6Launcher {
                     totalMb += it.Bytes / (1024L * 1024L);
                 }
             }
-            SetProgress(3, "转换贴图库（TTPF）", 0, Math.Max(1, totalMb), 0.0);
-            string args = string.Format("--exe {0} cook-all-ttpf {1} {2} --level 1 --threads {3} --checkpoint-dir {4} --checkpoint-token {5}",
+            SetProgress(3, "转换贴图库（PC Native v2 TTPF）", 0, Math.Max(1, totalMb), 0.0);
+            string args = string.Format("--exe {0} cook-all-ttpf-v2 {1} {2} --level 1 --threads {3} --checkpoint-dir {4} --checkpoint-token {5}",
                 Quote(exePath), Quote(srcDir), Quote(_assetsDir), threads, Quote(_checkpointDir), Quote(GetStepToken(3)));
-            RunTool(3, "cook-all-ttpf", "rpf9_cooker.exe", args, delegate(string step, long d, long t) {
+            RunTool(3, "cook-all-ttpf-v2", "rpf9_cooker.exe", args, delegate(string step, long d, long t) {
                 if (step == "ttpf" && t > 0) {
-                    SetProgress(3, "转换贴图库（TTPF）", d / (1024L * 1024L), t / (1024L * 1024L), (double)d / t);
+                    SetProgress(3, "转换贴图库（PC Native v2 TTPF）", d / (1024L * 1024L), t / (1024L * 1024L), (double)d / t);
                 }
             });
-            SetProgress(3, "转换贴图库（TTPF）", Math.Max(1, totalMb), Math.Max(1, totalMb), 1.0);
+            SetProgress(3, "转换贴图库（PC Native v2 TTPF）", Math.Max(1, totalMb), Math.Max(1, totalMb), 1.0);
         }
 
         internal static string BuildStep5BinkArgs(

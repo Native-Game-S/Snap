@@ -5089,8 +5089,10 @@ struct CreateBgScheduler {
 }
 
 /// Pure pressure-check predicate executed BEFORE popping from `bg_mtx`
-/// (`G2-B2` + `R2` + `0.0.18a` `S3-B2`): prevents silently dropping a popped `bp_id` under low
-/// physical RAM, tight OS commit/pagefile (`AvailPageFile < 1536 MiB`), or High pressure.
+/// (`G2-B2` + `R2` + `0.0.18a` `S3-B2` + BUG #34): prevents silently dropping a popped `bp_id`
+/// under low physical RAM, tight OS commit/pagefile (`AvailPageFile < 1536 MiB`), `Critical`
+/// pressure, or `High` pressure when host RAM/commit is actually tight (`is_sys_ram_tight_eval`).
+/// VRAM-only `High` with ample host RAM MUST NOT pause background PSO workers.
 #[inline]
 fn bg_worker_should_pause_under_pressure(
     processed: u64,
@@ -5103,7 +5105,10 @@ fn bg_worker_should_pause_under_pressure(
     }
     let low_ram = (avail_phys_bytes > 0 && avail_phys_bytes < 1536 * 1024 * 1024)
         || (avail_pagefile_bytes > 0 && avail_pagefile_bytes < 1536 * 1024 * 1024);
-    let high_p = pressure >= crate::mem_pressure::PressureLevel::High;
+    let sys_ram_tight =
+        crate::mem_pressure::is_sys_ram_tight_eval(avail_phys_bytes, avail_pagefile_bytes);
+    let high_p = pressure >= crate::mem_pressure::PressureLevel::Critical
+        || (pressure == crate::mem_pressure::PressureLevel::High && sys_ram_tight);
     low_ram || high_p
 }
 
@@ -11032,17 +11037,35 @@ mod tests {
         let gib = 1024u64 * 1024 * 1024;
 
         // 1. Pressure predicate fires only on 16-item cadence and triggers BEFORE pop_front().
+        //    BUG #34: VRAM-only High with ample host RAM (16 GiB) MUST NOT pause background PSO
+        //    workers; High pauses ONLY when host RAM/commit is tight (`is_sys_ram_tight_eval`),
+        //    and Critical / low RAM (<1536 MiB) always pause.
         assert!(bg_worker_should_pause_under_pressure(
             0,
             1 * gib,
             16 * gib,
             crate::mem_pressure::PressureLevel::Normal
         ));
+        assert!(
+            !bg_worker_should_pause_under_pressure(
+                16,
+                16 * gib,
+                16 * gib,
+                crate::mem_pressure::PressureLevel::High
+            ),
+            "VRAM-only High with 16 GiB free RAM/pagefile must NOT pause bg PSO workers"
+        );
+        assert!(bg_worker_should_pause_under_pressure(
+            16,
+            4 * gib,
+            16 * gib,
+            crate::mem_pressure::PressureLevel::High
+        ));
         assert!(bg_worker_should_pause_under_pressure(
             16,
             16 * gib,
             16 * gib,
-            crate::mem_pressure::PressureLevel::High
+            crate::mem_pressure::PressureLevel::Critical
         ));
         assert!(!bg_worker_should_pause_under_pressure(
             0,
@@ -11083,10 +11106,10 @@ mod tests {
         }
         assert!(enqueue_p1_bg_or_fallback(&sched_p, id_p1));
         assert!(try_push_p2_bg(&sched_p, id_p2, HotPrewarmTier::Tier1LocalOrHeavy));
-        // Under High pressure at processed=0, pre-pop guard breaks/pauses WITHOUT popping!
+        // Under High pressure with tight host RAM at processed=0, pre-pop guard breaks/pauses WITHOUT popping!
         assert!(bg_worker_should_pause_under_pressure(
             0,
-            16 * gib,
+            4 * gib,
             16 * gib,
             crate::mem_pressure::PressureLevel::High
         ));

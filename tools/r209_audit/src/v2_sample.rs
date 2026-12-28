@@ -2244,7 +2244,11 @@ pub fn run_sample_v2(
     std::fs::create_dir_all(&bad_dir)?;
     let cnt = parsed.chunks.len() + 1;
     let c0_off = parsed.chunks[0].file_off as usize;
-    let g6_off = 16 + parsed.etpf_descs.len() * 16;
+    let g6_off = pc_v2_layout::g6t2_block_offset(
+        parsed.chunks[0].uncomp_len,
+        parsed.etpf_descs.len(),
+    )
+    .unwrap();
 
     let mut run_corrupt = |name: &str,
                            mut bytes: Vec<u8>,

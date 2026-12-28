@@ -181,7 +181,7 @@
 {
   "schema_version": 1,
   "profiles": {
-    "D:\\GTA6-PC\\Mods": {
+    "<install-dir>\\Mods": {
       "safe_mode_notice_ack": true,
       "mods": {
         "hello_world": {

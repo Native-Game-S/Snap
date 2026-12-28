@@ -28,7 +28,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -596,6 +596,13 @@ static FG_CTX_INIT_FAILED: AtomicBool = AtomicBool::new(false);
 static FG_4K_UI_SPLIT_UNVERIFIED: AtomicBool = AtomicBool::new(false);
 static FG_ACTIVE_GENERATING: AtomicBool = AtomicBool::new(false);
 static FG_PENDING_DESTROY_FAST: AtomicBool = AtomicBool::new(false);
+static FG_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+// Verified from `amd_fidelityfx_framegeneration_dx12.dll` v4.0.2.4555 `CreateBackendContextDX12`
+// (`+0x26f4` & `+0x2727`): the DLL allocates two shader-visible CBV/SRV/UAV descriptor heaps
+// without checking HRESULT before calling `GetDesc()` on the first heap (`+0x2995` -> 0xC0000005).
+const FFX_FG_PROBE_HEAP_SMALL: u32 = 512;
+const FFX_FG_PROBE_HEAP_LARGE: u32 = 475_136;
 
 /// Synchronously drains `Q_DIRECT_0` so all already-submitted Direct command lists (including any
 /// `PrepareV2` or `ffxDispatch(FG)`) finish executing on the GPU before `ffxDestroyContext` frees
@@ -620,6 +627,9 @@ static FG_RESET_FRAMES: AtomicU64 = AtomicU64::new(0);
 static FG_SKIPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static FG_CREATE_COUNT: AtomicU32 = AtomicU32::new(0);
 static FG_DESTROY_COUNT: AtomicU32 = AtomicU32::new(0);
+static FG_PREFLIGHT_FAIL_COUNT: AtomicU32 = AtomicU32::new(0);
+static FG_RESIZE_PRESERVED_COUNT: AtomicU32 = AtomicU32::new(0);
+static FG_RESIZE_DEFERRED_COUNT: AtomicU32 = AtomicU32::new(0);
 static FG_DISPATCH_US_SUM: AtomicU64 = AtomicU64::new(0);
 static FG_DISPATCH_US_LAST: AtomicU64 = AtomicU64::new(0);
 static FG_PACING_ERR_US_SUM: AtomicU64 = AtomicU64::new(0);
@@ -716,7 +726,10 @@ pub fn set_live_mode(mode: FrameGenMode) {
             let mut st = FG_RUNTIME.lock();
             st.prepared_valid = false;
             st.need_reset_next = true;
-            if !st.ctx.is_null() || st.input_tex.is_some() || st.output_tex.is_some() {
+            if st.creating {
+                st.lifecycle_gen = st.lifecycle_gen.wrapping_add(1);
+            }
+            if !st.pending_destroy_for_resize && st.has_live_resources() {
                 st.pending_destroy_after_frame = Some(target_frame);
                 st.pending_destroy_reason = "live_toggle_off";
                 FG_PENDING_DESTROY_FAST.store(true, Ordering::Release);
@@ -725,11 +738,15 @@ pub fn set_live_mode(mode: FrameGenMode) {
                 ));
             }
         } else {
-            // Re-enable cleanly: cancel any pending teardown and reset history on first frame.
+            // Re-enable cleanly: cancel any pending `live_toggle_off` teardown (while preserving
+            // any genuine dimension-change teardown in progress) and reset history on first frame.
             FG_CTX_INIT_FAILED.store(false, Ordering::Release);
-            FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
             let mut st = FG_RUNTIME.lock();
-            st.pending_destroy_after_frame = None;
+            if !st.pending_destroy_for_resize {
+                st.pending_destroy_after_frame = None;
+                st.pending_destroy_reason = "";
+                FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
+            }
             st.need_reset_next = true;
             st.prepared_valid = false;
         }
@@ -929,8 +946,269 @@ pub fn want_prepare() -> bool {
 }
 
 // =============================================================================
-// Runtime FG Context + Staging Resources + Frame Pacing State
+// Runtime FG Context + Staging Resources + Decoupled Frame Pacing State
 // =============================================================================
+
+/// Lightweight Present-thread pacing & OSD telemetry state, strictly decoupled from
+/// `FG_RUNTIME` so `note_display_present` / `osd_snapshot` NEVER stall behind slow
+/// `ffxCreateContext` / `ffxDestroyContext` calls on the Render thread.
+struct FgPacingState {
+    /// Rolling EMA of native real-frame interval (ms) for half-frame pacing.
+    ema_native_ms: f64,
+    /// Rolling 0.55s timestamps of ALL displayed presents (real + interpolated) for dual-metric OSD.
+    disp_present_times: VecDeque<f64>,
+}
+
+impl FgPacingState {
+    const fn new() -> Self {
+        Self {
+            ema_native_ms: 16.67,
+            disp_present_times: VecDeque::new(),
+        }
+    }
+
+    fn note_present(&mut self, t_sec: f64, is_real_frame: bool, real_frame_ms: f64) {
+        if is_real_frame && real_frame_ms.is_finite() && real_frame_ms > 1.0 && real_frame_ms < 250.0
+        {
+            self.ema_native_ms = self.ema_native_ms * 0.85 + real_frame_ms * 0.15;
+        }
+        self.disp_present_times.push_back(t_sec);
+        let cutoff = t_sec - 0.55;
+        while let Some(&front) = self.disp_present_times.front() {
+            if front < cutoff {
+                self.disp_present_times.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn display_fps_05s(&self) -> Option<f64> {
+        if self.disp_present_times.len() >= 2 {
+            let dt =
+                self.disp_present_times.back().unwrap() - self.disp_present_times.front().unwrap();
+            if dt > 0.05 {
+                Some(((self.disp_present_times.len() - 1) as f64) / dt)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+static FG_PACING: Mutex<FgPacingState> = Mutex::new(FgPacingState::new());
+
+#[inline]
+fn current_ema_native_ms() -> f64 {
+    FG_PACING.lock().ema_native_ms
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FgResizeAction {
+    PreservedSameSize,
+    ScheduledDeferredDestroy {
+        target_frame: u64,
+        old_w: u32,
+        old_h: u32,
+    },
+    ResetNoContext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FgPreflightErr {
+    DeviceRemoved(i32),
+    DescriptorHeapAlloc { num_descriptors: u32, hr: i32 },
+}
+
+/// Pre-flight check run BEFORE calling `amd_fidelityfx_framegeneration_dx12.dll`'s
+/// `ffxCreateContext`: verifies the device is healthy and can simultaneously allocate the
+/// two shader-visible CBV/SRV/UAV descriptor heaps (`512` + `475_136`) that AMD's
+/// `CreateBackendContextDX12` creates without checking HRESULT (`+0x26f4`, `+0x2727` -> `+0x2995`
+/// NULL deref `0xC0000005`). Both probe heaps are dropped immediately before `(dll.create)`.
+fn preflight_probe_fg_backend(device: &ID3D12Device) -> Result<(), FgPreflightErr> {
+    if let Err(e) = unsafe { device.GetDeviceRemovedReason() } {
+        return Err(FgPreflightErr::DeviceRemoved(e.code().0));
+    }
+    let desc_small = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: FFX_FG_PROBE_HEAP_SMALL,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        NodeMask: 0,
+    };
+    let h_small: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc_small) }
+        .map_err(|e| FgPreflightErr::DescriptorHeapAlloc {
+            num_descriptors: FFX_FG_PROBE_HEAP_SMALL,
+            hr: e.code().0,
+        })?;
+    let desc_large = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: FFX_FG_PROBE_HEAP_LARGE,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        NodeMask: 0,
+    };
+    let h_large: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc_large) }
+        .map_err(|e| FgPreflightErr::DescriptorHeapAlloc {
+            num_descriptors: FFX_FG_PROBE_HEAP_LARGE,
+            hr: e.code().0,
+        })?;
+    drop(h_large);
+    drop(h_small);
+    Ok(())
+}
+
+/// Creates staging textures + FFX FG context WITHOUT holding `FG_RUNTIME`, preventing
+/// Present-thread stalls during the ~80-125ms FFX backend + PSO initialization.
+fn create_fg_context_unlocked(
+    g: &device::NativeGpu,
+    dll: &PcFgDll,
+    disp_w: u32,
+    disp_h: u32,
+) -> Option<(*mut c_void, ID3D12Resource, ID3D12Resource)> {
+    if disp_w < 640 || disp_h < 360 || disp_w > 7680 || disp_h > 4320 {
+        return None;
+    }
+
+    if let Err(err) = preflight_probe_fg_backend(&g.device) {
+        FG_PREFLIGHT_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+        match err {
+            FgPreflightErr::DeviceRemoved(hr) => {
+                safety::log_line(&format!(
+                    "[NativeFG] ERROR: pre-flight GetDeviceRemovedReason failed before ffxCreateContext: hr={:#010x} dims={disp_w}x{disp_h}; falling back to OFF (0 crash)",
+                    hr as u32
+                ));
+            }
+            FgPreflightErr::DescriptorHeapAlloc {
+                num_descriptors,
+                hr,
+            } => {
+                safety::log_line(&format!(
+                    "[NativeFG] ERROR: pre-flight shader-visible CBV_SRV_UAV descriptor heap probe (num={num_descriptors}) failed: hr={:#010x} dims={disp_w}x{disp_h}; falling back to OFF (preventing FFX CreateBackendContextDX12 NULL deref)",
+                    hr as u32
+                ));
+            }
+        }
+        FG_CTX_INIT_FAILED.store(true, Ordering::Release);
+        return None;
+    }
+
+    // Allocate dedicated legacy-created R8G8B8A8_UNORM textures for FFX FG input & output.
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+        CreationNodeMask: 0,
+        VisibleNodeMask: 0,
+    };
+    let tex_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: disp_w as u64,
+        Height: disp_h,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    };
+    let mut in_tex: Option<ID3D12Resource> = None;
+    let mut out_tex: Option<ID3D12Resource> = None;
+    let hr_in = unsafe {
+        g.device.CreateCommittedResource(
+            &heap_props,
+            D3D12_HEAP_FLAG_NONE,
+            &tex_desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut in_tex,
+        )
+    };
+    let hr_out = if hr_in.is_ok() {
+        unsafe {
+            g.device.CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut out_tex,
+            )
+        }
+    } else {
+        Ok(())
+    };
+    if let Err(e) = hr_in.and(hr_out) {
+        safety::log_line(&format!(
+            "[NativeFG] ERROR: failed to create {disp_w}x{disp_h} FG input/output textures (hr={:#010x}); disabling FG",
+            e.code().0 as u32
+        ));
+        FG_CTX_INIT_FAILED.store(true, Ordering::Release);
+        return None;
+    }
+    let (Some(in_res), Some(out_res)) = (in_tex, out_tex) else {
+        FG_CTX_INIT_FAILED.store(true, Ordering::Release);
+        return None;
+    };
+    if g.debug_enabled {
+        let n1: Vec<u16> = "NativeFG_HudlessInput\0".encode_utf16().collect();
+        let n2: Vec<u16> = "NativeFG_InterpOutput\0".encode_utf16().collect();
+        unsafe {
+            let _ = in_res.SetName(windows::core::PCWSTR(n1.as_ptr()));
+            let _ = out_res.SetName(windows::core::PCWSTR(n2.as_ptr()));
+        }
+    }
+
+    // Create explicit-dispatch FFX Frame Generation context (ZERO swapchain wrapper!).
+    // Depth flags match RAGE's reversed depth (0x08). Debug checking enabled when D3D12 debug is ON.
+    let mut flags = FFX_FG_ENABLE_DEPTH_INVERTED;
+    if fg_debug_checking_enabled() {
+        flags |= FFX_FG_ENABLE_DEBUG_CHECKING;
+    }
+    let mut ver_desc = FfxCreateContextDescFgVersion {
+        header: FfxApiHeader {
+            r#type: FFX_API_CREATE_CONTEXT_DESC_TYPE_FG_VERSION,
+            p_next: std::ptr::null_mut(),
+        },
+        version: FFX_FG_API_VERSION_LATEST,
+        _pad: 0,
+    };
+    let mut backend_desc = FfxCreateBackendDX12Desc {
+        header: FfxApiHeader {
+            r#type: FFX_API_CREATE_BACKEND_DX12,
+            p_next: (&mut ver_desc.header as *mut FfxApiHeader),
+        },
+        device: g.device.as_raw(),
+    };
+    let mut create_desc = FfxCreateContextDescFg {
+        header: FfxApiHeader {
+            r#type: FFX_API_CREATE_CONTEXT_DESC_TYPE_FG,
+            p_next: (&mut backend_desc.header as *mut FfxApiHeader),
+        },
+        flags,
+        display_size: FfxApiDimensions2D {
+            width: disp_w,
+            height: disp_h,
+        },
+        max_render_size: FfxApiDimensions2D {
+            width: disp_w,
+            height: disp_h,
+        },
+        back_buffer_format: FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM,
+    };
+    let mut ctx_ptr: *mut c_void = std::ptr::null_mut();
+    let res = unsafe { (dll.create)(&mut ctx_ptr, &mut create_desc.header, std::ptr::null()) };
+    if res != FFX_API_RETURN_OK || ctx_ptr.is_null() {
+        safety::log_line(&format!(
+            "[NativeFG] ERROR: ffxCreateContext(FG explicit) failed: res={res} dims={disp_w}x{disp_h} flags={flags:#x}; falling back to OFF"
+        ));
+        FG_CTX_INIT_FAILED.store(true, Ordering::Release);
+        return None;
+    }
+    Some((ctx_ptr, in_res, out_res))
+}
 
 struct FgRuntimeState {
     ctx: *mut c_void,
@@ -948,13 +1226,18 @@ struct FgRuntimeState {
     need_reset_next: bool,
     prev_cam: Option<(CameraBasis, f32)>,
     prev_paused_or_menu: bool,
-    /// Rolling EMA of native real-frame interval (ms) for half-frame pacing.
-    ema_native_ms: f64,
-    /// Rolling 0.5s timestamps of ALL displayed presents (real + interpolated) for dual-metric OSD.
-    disp_present_times: VecDeque<f64>,
     last_logged_unavail: Option<FrameGenUnavailReason>,
     pending_destroy_after_frame: Option<u64>,
     pending_destroy_reason: &'static str,
+    /// `true` when deferred teardown was triggered by a genuine display dimension change
+    /// (must execute even while `requested_mode() == Fsr3Fg`, unlike `live_toggle_off`).
+    pending_destroy_for_resize: bool,
+    /// `true` while the Render thread is inside unlocked `create_fg_context_unlocked`.
+    creating: bool,
+    creating_w: u32,
+    creating_h: u32,
+    /// Monotonic generation bumped whenever a resize/toggle/shutdown invalidates an in-flight create.
+    lifecycle_gen: u64,
 }
 
 unsafe impl Send for FgRuntimeState {}
@@ -975,12 +1258,67 @@ impl FgRuntimeState {
             need_reset_next: true,
             prev_cam: None,
             prev_paused_or_menu: false,
-            ema_native_ms: 16.67,
-            disp_present_times: VecDeque::new(),
             last_logged_unavail: None,
             pending_destroy_after_frame: None,
             pending_destroy_reason: "",
+            pending_destroy_for_resize: false,
+            creating: false,
+            creating_w: 0,
+            creating_h: 0,
+            lifecycle_gen: 0,
         }
+    }
+
+    #[inline]
+    fn has_live_resources(&self) -> bool {
+        !self.ctx.is_null() || self.input_tex.is_some() || self.output_tex.is_some()
+    }
+
+    fn handle_resize_locked(
+        &mut self,
+        reason: &'static str,
+        new_w: u32,
+        new_h: u32,
+        cur_frame: u64,
+    ) -> FgResizeAction {
+        self.prepared_valid = false;
+        self.need_reset_next = true;
+        self.prev_cam = None;
+        if self.has_live_resources() {
+            if new_w > 0 && new_h > 0 && self.disp_w == new_w && self.disp_h == new_h {
+                // Explicit NO_SWAPCHAIN_CONTEXT_NOTIFY context is decoupled from DXGI backbuffer
+                // pointers — preserve the live context & staging textures on same-size Alt+Enter /
+                // window-style / client-area resizes, resetting temporal history only.
+                if self.pending_destroy_for_resize {
+                    self.pending_destroy_after_frame = None;
+                    self.pending_destroy_reason = "";
+                    self.pending_destroy_for_resize = false;
+                }
+                return FgResizeAction::PreservedSameSize;
+            }
+            // Genuine dimension change (or explicit 0x0 teardown): NEVER destroy synchronously on
+            // the Present thread while the Render thread may hold an open unsubmitted Direct CL
+            // referencing `self.ctx`. Gate teardown + recreate behind `+2` present frames + GPU drain.
+            self.lifecycle_gen = self.lifecycle_gen.wrapping_add(1);
+            let target_frame = cur_frame.saturating_add(2);
+            let old_w = self.disp_w;
+            let old_h = self.disp_h;
+            self.pending_destroy_after_frame = Some(target_frame);
+            self.pending_destroy_reason = reason;
+            self.pending_destroy_for_resize = true;
+            return FgResizeAction::ScheduledDeferredDestroy {
+                target_frame,
+                old_w,
+                old_h,
+            };
+        }
+        if self.creating && (new_w == 0 || new_h == 0 || self.creating_w != new_w || self.creating_h != new_h) {
+            self.lifecycle_gen = self.lifecycle_gen.wrapping_add(1);
+        }
+        self.pending_destroy_after_frame = None;
+        self.pending_destroy_reason = "";
+        self.pending_destroy_for_resize = false;
+        FgResizeAction::ResetNoContext
     }
 
     fn destroy_context_locked(&mut self, reason: &str) {
@@ -1005,157 +1343,149 @@ impl FgRuntimeState {
         self.prev_cam = None;
         self.pending_destroy_after_frame = None;
         self.pending_destroy_reason = "";
+        self.pending_destroy_for_resize = false;
         FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
         FG_ACTIVE_GENERATING.store(false, Ordering::Release);
     }
+}
 
-    fn ensure_context_locked(
-        &mut self,
-        g: &device::NativeGpu,
-        disp_w: u32,
-        disp_h: u32,
-    ) -> bool {
-        if !self.ctx.is_null() && self.disp_w == disp_w && self.disp_h == disp_h {
+/// Ensures an explicit FFX FG context exists for `(disp_w, disp_h)` without holding `FG_RUNTIME`
+/// across slow `ffxCreateContext` or GPU queue drains, and without ever destroying a live context
+/// while an earlier Render-thread CL may still be open.
+fn ensure_context_for_dispatch(
+    g: &device::NativeGpu,
+    dll: &PcFgDll,
+    disp_w: u32,
+    disp_h: u32,
+) -> bool {
+    if FG_SHUTTING_DOWN.load(Ordering::Acquire) {
+        return false;
+    }
+    let cur_frame = crate::present::current_frame();
+    let start_gen = {
+        let mut st = FG_RUNTIME.lock();
+        if st.creating {
+            return false;
+        }
+        if let Some(target_frame) = st.pending_destroy_after_frame {
+            if st.pending_destroy_for_resize {
+                if cur_frame < target_frame {
+                    // Wait for any pre-resize open Render-thread CL to close & submit first.
+                    return false;
+                }
+                let reason = if st.pending_destroy_reason.is_empty() {
+                    "resize_dims_changed"
+                } else {
+                    st.pending_destroy_reason
+                };
+                drop(st);
+                drain_direct_queue_idle();
+                if safety::is_submission_frozen()
+                    || FG_SHUTTING_DOWN.load(Ordering::Acquire)
+                    || requested_mode() != FrameGenMode::Fsr3Fg
+                {
+                    return false;
+                }
+                st = FG_RUNTIME.lock();
+                if st.creating {
+                    return false;
+                }
+                if st.pending_destroy_for_resize && st.pending_destroy_after_frame.is_some() {
+                    st.destroy_context_locked(reason);
+                }
+            } else {
+                // Pending `live_toggle_off` superseded by active `Fsr3Fg` mode.
+                st.pending_destroy_after_frame = None;
+                st.pending_destroy_reason = "";
+                FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
+            }
+        }
+        if !st.ctx.is_null() && st.disp_w == disp_w && st.disp_h == disp_h {
             return true;
         }
-        if !self.ctx.is_null() {
-            self.destroy_context_locked("dims_changed");
-        }
-        let Some(dll) = pc_fg_dll() else {
-            return false;
-        };
-        if disp_w < 640 || disp_h < 360 || disp_w > 7680 || disp_h > 4320 {
-            return false;
-        }
-
-        // Allocate dedicated legacy-created R8G8B8A8_UNORM textures for FFX FG input & output.
-        let heap_props = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
-            CreationNodeMask: 0,
-            VisibleNodeMask: 0,
-        };
-        let tex_desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Alignment: 0,
-            Width: disp_w as u64,
-            Height: disp_h,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-                | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        };
-        let mut in_tex: Option<ID3D12Resource> = None;
-        let mut out_tex: Option<ID3D12Resource> = None;
-        unsafe {
-            if g.device
-                .CreateCommittedResource(
-                    &heap_props,
-                    D3D12_HEAP_FLAG_NONE,
-                    &tex_desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut in_tex,
-                )
-                .is_err()
-                || g.device
-                    .CreateCommittedResource(
-                        &heap_props,
-                        D3D12_HEAP_FLAG_NONE,
-                        &tex_desc,
-                        D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut out_tex,
-                    )
-                    .is_err()
+        if st.has_live_resources() {
+            // Dimension mismatch observed on Render thread before `resize_swap_chain_buffers`:
+            // defer teardown by +2 present frames so no open CL can UAF the old context.
+            let act = st.handle_resize_locked("dispatch_dims_changed", disp_w, disp_h, cur_frame);
+            if let FgResizeAction::ScheduledDeferredDestroy {
+                target_frame,
+                old_w,
+                old_h,
+            } = act
             {
+                FG_PENDING_DESTROY_FAST.store(true, Ordering::Release);
+                FG_ACTIVE_GENERATING.store(false, Ordering::Release);
+                FG_RESIZE_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
                 safety::log_line(&format!(
-                    "[NativeFG] ERROR: failed to create {disp_w}x{disp_h} FG input/output textures; disabling FG"
+                    "[NativeFG] deferred ffxDestroyContext (dispatch_dims_changed {old_w}x{old_h} -> {disp_w}x{disp_h}) scheduled after frame #{target_frame}"
                 ));
-                FG_CTX_INIT_FAILED.store(true, Ordering::Release);
-                return false;
             }
-        }
-        let (Some(in_res), Some(out_res)) = (in_tex, out_tex) else {
-            FG_CTX_INIT_FAILED.store(true, Ordering::Release);
-            return false;
-        };
-        if g.debug_enabled {
-            let n1: Vec<u16> = "NativeFG_HudlessInput\0".encode_utf16().collect();
-            let n2: Vec<u16> = "NativeFG_InterpOutput\0".encode_utf16().collect();
-            unsafe {
-                let _ = in_res.SetName(windows::core::PCWSTR(n1.as_ptr()));
-                let _ = out_res.SetName(windows::core::PCWSTR(n2.as_ptr()));
-            }
-        }
-
-        // Create explicit-dispatch FFX Frame Generation context (ZERO swapchain wrapper!).
-        // Depth flags match RAGE's reversed depth (0x08). Debug checking enabled when D3D12 debug is ON.
-        let mut flags = FFX_FG_ENABLE_DEPTH_INVERTED;
-        if fg_debug_checking_enabled() {
-            flags |= FFX_FG_ENABLE_DEBUG_CHECKING;
-        }
-        let mut ver_desc = FfxCreateContextDescFgVersion {
-            header: FfxApiHeader {
-                r#type: FFX_API_CREATE_CONTEXT_DESC_TYPE_FG_VERSION,
-                p_next: std::ptr::null_mut(),
-            },
-            version: FFX_FG_API_VERSION_LATEST,
-            _pad: 0,
-        };
-        let mut backend_desc = FfxCreateBackendDX12Desc {
-            header: FfxApiHeader {
-                r#type: FFX_API_CREATE_BACKEND_DX12,
-                p_next: (&mut ver_desc.header as *mut FfxApiHeader),
-            },
-            device: g.device.as_raw(),
-        };
-        let mut create_desc = FfxCreateContextDescFg {
-            header: FfxApiHeader {
-                r#type: FFX_API_CREATE_CONTEXT_DESC_TYPE_FG,
-                p_next: (&mut backend_desc.header as *mut FfxApiHeader),
-            },
-            flags,
-            display_size: FfxApiDimensions2D {
-                width: disp_w,
-                height: disp_h,
-            },
-            max_render_size: FfxApiDimensions2D {
-                width: disp_w,
-                height: disp_h,
-            },
-            back_buffer_format: FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM,
-        };
-        let mut ctx_ptr: *mut c_void = std::ptr::null_mut();
-        let res = unsafe { (dll.create)(&mut ctx_ptr, &mut create_desc.header, std::ptr::null()) };
-        if res != FFX_API_RETURN_OK || ctx_ptr.is_null() {
-            safety::log_line(&format!(
-                "[NativeFG] ERROR: ffxCreateContext(FG explicit) failed: res={res} dims={disp_w}x{disp_h} flags={flags:#x}; falling back to OFF"
-            ));
-            FG_CTX_INIT_FAILED.store(true, Ordering::Release);
             return false;
         }
+        st.creating = true;
+        st.creating_w = disp_w;
+        st.creating_h = disp_h;
+        st.lifecycle_gen
+    };
 
-        FG_CREATE_COUNT.fetch_add(1, Ordering::Relaxed);
-        self.ctx = ctx_ptr;
-        self.disp_w = disp_w;
-        self.disp_h = disp_h;
-        self.input_tex = Some(in_res);
-        self.output_tex = Some(out_res);
-        self.need_reset_next = true;
-        self.prepared_valid = false;
-        self.prev_cam = None;
-        let (fg_maj, fg_ver) = detected_fg_version();
+    // Run pre-flight probe + staging texture alloc + `ffxCreateContext` OUTSIDE `FG_RUNTIME`!
+    let created = create_fg_context_unlocked(g, dll, disp_w, disp_h);
+
+    let mut discard_ctx: *mut c_void = std::ptr::null_mut();
+    let installed = {
+        let mut st = FG_RUNTIME.lock();
+        st.creating = false;
+        st.creating_w = 0;
+        st.creating_h = 0;
+        match created {
+            Some((ctx_ptr, in_res, out_res)) => {
+                let still_valid = st.lifecycle_gen == start_gen
+                    && !FG_SHUTTING_DOWN.load(Ordering::Acquire)
+                    && requested_mode() == FrameGenMode::Fsr3Fg
+                    && crate::present::display_size() == (disp_w, disp_h)
+                    && st.ctx.is_null()
+                    && !st.pending_destroy_for_resize;
+                if still_valid {
+                    FG_CREATE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    st.ctx = ctx_ptr;
+                    st.disp_w = disp_w;
+                    st.disp_h = disp_h;
+                    st.input_tex = Some(in_res);
+                    st.output_tex = Some(out_res);
+                    st.need_reset_next = true;
+                    st.prepared_valid = false;
+                    st.prev_cam = None;
+                    let (fg_maj, fg_ver) = detected_fg_version();
+                    let flags = FFX_FG_ENABLE_DEPTH_INVERTED
+                        | if fg_debug_checking_enabled() {
+                            FFX_FG_ENABLE_DEBUG_CHECKING
+                        } else {
+                            0
+                        };
+                    safety::log_line(&format!(
+                        "[NativeFG] ffxCreateContext OK (explicit NO_SWAPCHAIN_CONTEXT_NOTIFY, 0 proxy swapchain): ctx={:#x} provider_ver={fg_ver}(major={fg_maj}) dims={disp_w}x{disp_h} flags={flags:#x} api_ver={FFX_FG_API_VERSION_LATEST:#x}",
+                        ctx_ptr as usize
+                    ));
+                    true
+                } else {
+                    // Never used on any command list yet -> safe to destroy immediately outside lock.
+                    discard_ctx = ctx_ptr;
+                    drop(in_res);
+                    drop(out_res);
+                    false
+                }
+            }
+            None => false,
+        }
+    };
+    if !discard_ctx.is_null() {
+        let res = unsafe { (dll.destroy)(&mut discard_ctx, std::ptr::null()) };
+        FG_DESTROY_COUNT.fetch_add(1, Ordering::Relaxed);
         safety::log_line(&format!(
-            "[NativeFG] ffxCreateContext OK (explicit NO_SWAPCHAIN_CONTEXT_NOTIFY, 0 proxy swapchain): ctx={:#x} provider_ver={fg_ver}(major={fg_maj}) dims={disp_w}x{disp_h} flags={flags:#x} api_ver={FFX_FG_API_VERSION_LATEST:#x}",
-            ctx_ptr as usize
+            "[NativeFG] discarded superseded context created mid-resize/toggle: res={res} dims={disp_w}x{disp_h}"
         ));
-        true
     }
+    installed
 }
 
 static FG_RUNTIME: Mutex<FgRuntimeState> = Mutex::new(FgRuntimeState::new());
@@ -1397,17 +1727,16 @@ pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
         return;
     };
 
-    let mut st = FG_RUNTIME.lock();
-    if !st.ctx.is_null() && (st.disp_w != disp_w || st.disp_h != disp_h) {
-        // Drain GPU outside `FG_RUNTIME` lock before destroying the old-sized context.
-        drop(st);
-        drain_direct_queue_idle();
-        if safety::is_submission_frozen() || requested_mode() != FrameGenMode::Fsr3Fg {
-            return;
-        }
-        st = FG_RUNTIME.lock();
+    if !ensure_context_for_dispatch(g, dll, disp_w, disp_h) {
+        return;
     }
-    if !st.ensure_context_locked(g, disp_w, disp_h) {
+    let mut st = FG_RUNTIME.lock();
+    if st.ctx.is_null()
+        || st.creating
+        || st.pending_destroy_for_resize
+        || st.disp_w != disp_w
+        || st.disp_h != disp_h
+    {
         return;
     }
 
@@ -1429,7 +1758,7 @@ pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
     let dt_ms = if dt_raw.is_finite() && dt_raw > 0.1 && dt_raw < 500.0 {
         dt_raw
     } else {
-        st.ema_native_ms.clamp(1.0, 250.0) as f32
+        current_ema_native_ms().clamp(1.0, 250.0) as f32
     };
 
     let cam_cut = detect_camera_discontinuity(st.prev_cam, cam, fov_clamped);
@@ -1641,12 +1970,19 @@ pub fn record_fg_dispatch_on_present_list(
         return default_out;
     };
 
+    let ema_native_ms = current_ema_native_ms();
     let mut st = FG_RUNTIME.lock();
-    if st.ctx.is_null() || !st.prepared_valid || st.disp_w != disp_w || st.disp_h != disp_h {
+    if st.ctx.is_null()
+        || st.creating
+        || st.pending_destroy_for_resize
+        || !st.prepared_valid
+        || st.disp_w != disp_w
+        || st.disp_h != disp_h
+    {
         FG_ACTIVE_GENERATING.store(false, Ordering::Release);
         return FgDispatchResult {
             interp_tex: None,
-            ema_native_ms: st.ema_native_ms,
+            ema_native_ms,
         };
     }
 
@@ -1776,7 +2112,7 @@ pub fn record_fg_dispatch_on_present_list(
         }
         return FgDispatchResult {
             interp_tex: None,
-            ema_native_ms: st.ema_native_ms,
+            ema_native_ms,
         };
     }
 
@@ -1794,7 +2130,7 @@ pub fn record_fg_dispatch_on_present_list(
         }
         return FgDispatchResult {
             interp_tex: None,
-            ema_native_ms: st.ema_native_ms,
+            ema_native_ms,
         };
     }
 
@@ -1802,37 +2138,27 @@ pub fn record_fg_dispatch_on_present_list(
     FG_ACTIVE_GENERATING.store(true, Ordering::Release);
     if gen_n <= 3 || gen_n == 100 {
         safety::log_line(&format!(
-            "[NativeFG] Generated interpolated frame #{gen_n} OK: fid={fid} dims={disp_w}x{disp_h} cpu_record={:.2}ms ema_native={:.2}ms",
+            "[NativeFG] Generated interpolated frame #{gen_n} OK: fid={fid} dims={disp_w}x{disp_h} cpu_record={:.2}ms ema_native={ema_native_ms:.2}ms",
             disp_us as f64 / 1000.0,
-            st.ema_native_ms
         ));
     }
     FgDispatchResult {
         interp_tex: Some(out_tex),
-        ema_native_ms: st.ema_native_ms,
+        ema_native_ms,
     }
 }
 
 /// Records an interpolated or real display present timestamp for dual-metric OSD display rate,
-/// and updates `ema_native_ms` on real frames ONLY.
+/// and updates `ema_native_ms` on real frames ONLY. Uses dedicated `FG_PACING` mutex so Present
+/// thread NEVER blocks on Render-thread `ffxCreateContext` / `ffxDestroyContext`.
 pub fn note_display_present(now_qpc: u64, qpc_freq: f64, is_real_frame: bool, real_frame_ms: f64) {
     if requested_mode() != FrameGenMode::Fsr3Fg && !FG_ACTIVE_GENERATING.load(Ordering::Relaxed) {
         return;
     }
     let t_sec = (now_qpc as f64) / qpc_freq.max(1.0);
-    let mut st = FG_RUNTIME.lock();
-    if is_real_frame && real_frame_ms.is_finite() && real_frame_ms > 1.0 && real_frame_ms < 250.0 {
-        st.ema_native_ms = st.ema_native_ms * 0.85 + real_frame_ms * 0.15;
-    }
-    st.disp_present_times.push_back(t_sec);
-    let cutoff = t_sec - 0.55;
-    while let Some(&front) = st.disp_present_times.front() {
-        if front < cutoff {
-            st.disp_present_times.pop_front();
-        } else {
-            break;
-        }
-    }
+    FG_PACING
+        .lock()
+        .note_present(t_sec, is_real_frame, real_frame_ms);
 }
 
 pub fn note_pacing_error_ms(err_ms: f64) {
@@ -1850,17 +2176,7 @@ pub fn osd_snapshot() -> FrameGenOsdSnapshot {
     if !active {
         return FrameGenOsdSnapshot::default();
     }
-    let st = FG_RUNTIME.lock();
-    let disp_fps = if st.disp_present_times.len() >= 2 {
-        let dt = st.disp_present_times.back().unwrap() - st.disp_present_times.front().unwrap();
-        if dt > 0.05 {
-            Some(((st.disp_present_times.len() - 1) as f64) / dt)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let disp_fps = FG_PACING.lock().display_fps_05s();
     let (ver_major, _) = detected_fg_version();
     FrameGenOsdSnapshot {
         active: true,
@@ -1874,15 +2190,17 @@ pub fn osd_snapshot() -> FrameGenOsdSnapshot {
 
 /// Safe frame-boundary deferred teardown called at the end of `present.rs::present_resource`
 /// (with zero swapchain/queue locks held). Waits until `+2` present frames after `live_toggle_off`
-/// so any open render-thread `PrepareV2` CL has closed and submitted, drains `Q_DIRECT_0` idle,
-/// and then calls `ffxDestroyContext` & drops staging textures cleanly.
+/// OR genuine display dimension changes so any open render-thread `PrepareV2` CL has closed and
+/// submitted, drains `Q_DIRECT_0` idle, and then calls `ffxDestroyContext` cleanly.
 pub fn poll_deferred_destroy(frame: u64) {
     if !FG_PENDING_DESTROY_FAST.load(Ordering::Acquire) {
         return;
     }
     let ready = {
         let mut st = FG_RUNTIME.lock();
-        if requested_mode() != FrameGenMode::Off {
+        if st.creating {
+            false
+        } else if !st.pending_destroy_for_resize && requested_mode() != FrameGenMode::Off {
             st.pending_destroy_after_frame = None;
             st.pending_destroy_reason = "";
             FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
@@ -1892,6 +2210,7 @@ pub fn poll_deferred_destroy(frame: u64) {
                 Some(target) if frame >= target => true,
                 Some(_) => false,
                 None => {
+                    st.pending_destroy_for_resize = false;
                     FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
                     false
                 }
@@ -1906,9 +2225,16 @@ pub fn poll_deferred_destroy(frame: u64) {
         return;
     }
     let mut st = FG_RUNTIME.lock();
-    if requested_mode() == FrameGenMode::Off && st.pending_destroy_after_frame.is_some() {
+    let should_destroy = !st.creating
+        && st.pending_destroy_after_frame.is_some()
+        && (st.pending_destroy_for_resize || requested_mode() == FrameGenMode::Off);
+    if should_destroy {
         let reason = if st.pending_destroy_reason.is_empty() {
-            "live_toggle_off"
+            if st.pending_destroy_for_resize {
+                "resize_dims_changed"
+            } else {
+                "live_toggle_off"
+            }
         } else {
             st.pending_destroy_reason
         };
@@ -1916,23 +2242,63 @@ pub fn poll_deferred_destroy(frame: u64) {
     }
 }
 
-/// Destroys the FFX FG context cleanly before `ResizeBuffers`, `Alt+Enter`, or display mode changes.
-/// Caller (`resize_swap_chain_buffers`) has already drained `Q_DIRECT_0` idle.
-pub fn on_resize_or_mode_change(reason: &str) {
-    let mut st = FG_RUNTIME.lock();
-    if !st.ctx.is_null() || st.input_tex.is_some() || st.output_tex.is_some() {
-        st.destroy_context_locked(reason);
-    } else {
-        st.prepared_valid = false;
-        st.need_reset_next = true;
-        st.pending_destroy_after_frame = None;
-        st.pending_destroy_reason = "";
-        FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
+/// Notifies explicit FG of a swapchain `ResizeBuffers`, `Alt+Enter`, or display mode change.
+/// - Same `(new_w, new_h)` as the active context: preserves the live context & staging textures
+///   (zero spurious `ffxDestroyContext`/`ffxCreateContext` churn!) and resets temporal history only.
+/// - Genuine dimension change: schedules deferred teardown `+2` present frames later so any open
+///   Render-thread `PrepareV2` CL closes and submits before `Q_DIRECT_0` drain + `ffxDestroyContext`.
+pub fn on_resize_or_mode_change(reason: &'static str, new_w: u32, new_h: u32) {
+    FG_ACTIVE_GENERATING.store(false, Ordering::Release);
+    let cur_frame = crate::present::current_frame();
+    let act = {
+        let mut st = FG_RUNTIME.lock();
+        let act = st.handle_resize_locked(reason, new_w, new_h, cur_frame);
+        match act {
+            FgResizeAction::PreservedSameSize => {
+                if st.pending_destroy_after_frame.is_none() {
+                    FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
+                }
+            }
+            FgResizeAction::ScheduledDeferredDestroy { .. } => {
+                FG_PENDING_DESTROY_FAST.store(true, Ordering::Release);
+            }
+            FgResizeAction::ResetNoContext => {
+                FG_PENDING_DESTROY_FAST.store(false, Ordering::Release);
+            }
+        }
+        act
+    };
+    match act {
+        FgResizeAction::PreservedSameSize => {
+            let n = FG_RESIZE_PRESERVED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || (n % 16) == 0 {
+                safety::log_line(&format!(
+                    "[NativeFG] resize/mode change ({reason}) kept explicit context alive #{n} (same dims {new_w}x{new_h}, temporal history reset)"
+                ));
+            }
+        }
+        FgResizeAction::ScheduledDeferredDestroy {
+            target_frame,
+            old_w,
+            old_h,
+        } => {
+            FG_RESIZE_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
+            safety::log_line(&format!(
+                "[NativeFG] deferred ffxDestroyContext ({reason}: dims {old_w}x{old_h} -> {new_w}x{new_h}) scheduled after frame #{target_frame}"
+            ));
+        }
+        FgResizeAction::ResetNoContext => {}
     }
 }
 
 /// Clean shutdown before `ID3D12Device` / `ID3D12PipelineLibrary` teardown + logs independent summary.
 pub fn shutdown_and_log_summary(reason: &str) {
+    FG_SHUTTING_DOWN.store(true, Ordering::Release);
+    // Wait briefly if Render thread is mid-flight inside unlocked `ffxCreateContext`.
+    let t_wait = Instant::now();
+    while FG_RUNTIME.lock().creating && t_wait.elapsed() < Duration::from_millis(2000) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let req = requested_mode();
     let gen_frames = FG_GENERATED_FRAMES.load(Ordering::Relaxed);
     let disp_ok = FG_DISPATCH_OK.load(Ordering::Relaxed);
@@ -1968,24 +2334,26 @@ pub fn shutdown_and_log_summary(reason: &str) {
         (0, String::new())
     };
     safety::log_line(&format!(
-        "[NativeFG] summary[{reason}]: fg_enabled={} avail={}({}) provider_ver={fg_ver} fg_generated_frames={gen_frames} fg_dispatch_ms={avg_disp_ms:.3} fg_pacing_err_ms={avg_pace_err_ms:.3} prepare=({prep_ok}/{prep_err}) dispatch=({disp_ok}/{disp_err}) resets={resets} skipped={skips} create={} destroy={} first_err={}",
+        "[NativeFG] summary[{reason}]: fg_enabled={} avail={}({}) provider_ver={fg_ver} fg_generated_frames={gen_frames} fg_dispatch_ms={avg_disp_ms:.3} fg_pacing_err_ms={avg_pace_err_ms:.3} prepare=({prep_ok}/{prep_err}) dispatch=({disp_ok}/{disp_err}) resets={resets} skipped={skips} create={} destroy={} preflight_fail={} resize_kept={} resize_deferred={} first_err={}",
         u8::from(req == FrameGenMode::Fsr3Fg && avail),
         u8::from(avail),
         avail_reason.label(),
         FG_CREATE_COUNT.load(Ordering::Relaxed),
         FG_DESTROY_COUNT.load(Ordering::Relaxed),
+        FG_PREFLIGHT_FAIL_COUNT.load(Ordering::Relaxed),
+        FG_RESIZE_PRESERVED_COUNT.load(Ordering::Relaxed),
+        FG_RESIZE_DEFERRED_COUNT.load(Ordering::Relaxed),
         FG_FIRST_ERR_CODE.load(Ordering::Relaxed),
     ));
-    // Wait GPU idle before releasing FFX FG internal D3D12 resources so zero live GPU refs remain.
-    if let Some(g) = device::try_gpu() {
-        let mut st = FG_RUNTIME.lock();
-        if !st.ctx.is_null() {
-            let fv = device::signal_main_fence();
-            if fv > 0 {
-                let _ = g;
-                device::wait_queue_fence_inner(0, fv, false);
+    // Drain GPU OUTSIDE `FG_RUNTIME` before releasing FFX FG internal D3D12 resources so zero live GPU refs remain.
+    if device::try_gpu().is_some() {
+        let has_live = FG_RUNTIME.lock().has_live_resources();
+        if has_live {
+            drain_direct_queue_idle();
+            let mut st = FG_RUNTIME.lock();
+            if st.has_live_resources() {
+                st.destroy_context_locked(reason);
             }
-            st.destroy_context_locked(reason);
         }
     }
 }
@@ -2145,5 +2513,98 @@ mod tests {
         // Rapid re-enable clears pending teardown cleanly
         st.pending_destroy_after_frame = None;
         assert!(st.pending_destroy_after_frame.is_none());
+    }
+
+    #[test]
+    fn same_size_resize_preserves_explicit_context_and_resets_history() {
+        let mut st = FgRuntimeState::new();
+        st.ctx = 0x1234usize as *mut c_void;
+        st.disp_w = 2560;
+        st.disp_h = 1440;
+        st.prepared_valid = true;
+        st.need_reset_next = false;
+        st.prev_cam = Some((
+            CameraBasis {
+                pos: [1.0, 2.0, 3.0],
+                right: [1.0, 0.0, 0.0],
+                up: [0.0, 0.0, 1.0],
+                forward: [0.0, 1.0, 0.0],
+            },
+            0.87,
+        ));
+        let gen0 = st.lifecycle_gen;
+        let act = st.handle_resize_locked("resize_buffers", 2560, 1440, 500);
+        assert_eq!(act, FgResizeAction::PreservedSameSize);
+        // Context stays alive with zero destroy/recreate churn!
+        assert_eq!(st.ctx, 0x1234usize as *mut c_void);
+        assert_eq!(st.disp_w, 2560);
+        assert_eq!(st.disp_h, 1440);
+        assert_eq!(st.lifecycle_gen, gen0);
+        assert!(st.pending_destroy_after_frame.is_none());
+        assert!(!st.pending_destroy_for_resize);
+        // Temporal history is cleanly invalidated so next frame resets FFX history.
+        assert!(!st.prepared_valid);
+        assert!(st.need_reset_next);
+        assert!(st.prev_cam.is_none());
+        st.ctx = std::ptr::null_mut();
+    }
+
+    #[test]
+    fn genuine_dimension_change_defers_destroy_and_supersedes_inflight_create() {
+        let mut st = FgRuntimeState::new();
+        st.ctx = 0x5678usize as *mut c_void;
+        st.disp_w = 2560;
+        st.disp_h = 1440;
+        st.prepared_valid = true;
+        let act = st.handle_resize_locked("resize_buffers", 1920, 1080, 100);
+        assert_eq!(
+            act,
+            FgResizeAction::ScheduledDeferredDestroy {
+                target_frame: 102,
+                old_w: 2560,
+                old_h: 1440,
+            }
+        );
+        // Context pointer is NOT destroyed synchronously on Present thread; gated behind +2 frames.
+        assert_eq!(st.ctx, 0x5678usize as *mut c_void);
+        assert_eq!(st.pending_destroy_after_frame, Some(102));
+        assert!(st.pending_destroy_for_resize);
+        assert!(!st.prepared_valid);
+        assert!(st.need_reset_next);
+
+        // Resizing back to original dims before frame 102 cancels deferred teardown cleanly.
+        let act_back = st.handle_resize_locked("resize_buffers", 2560, 1440, 101);
+        assert_eq!(act_back, FgResizeAction::PreservedSameSize);
+        assert!(st.pending_destroy_after_frame.is_none());
+        assert!(!st.pending_destroy_for_resize);
+        st.ctx = std::ptr::null_mut();
+
+        // Mid-create dimension change bumps lifecycle_gen so Render thread discards stale ctx.
+        st.creating = true;
+        st.creating_w = 2560;
+        st.creating_h = 1440;
+        let gen_before = st.lifecycle_gen;
+        let act_same = st.handle_resize_locked("resize_buffers", 2560, 1440, 200);
+        assert_eq!(act_same, FgResizeAction::ResetNoContext);
+        assert_eq!(st.lifecycle_gen, gen_before);
+        let act_diff = st.handle_resize_locked("resize_buffers", 1920, 1080, 201);
+        assert_eq!(act_diff, FgResizeAction::ResetNoContext);
+        assert_eq!(st.lifecycle_gen, gen_before.wrapping_add(1));
+    }
+
+    #[test]
+    fn pacing_state_tracks_ema_and_display_fps_independently() {
+        let mut p = FgPacingState::new();
+        assert!((p.ema_native_ms - 16.67).abs() < 1e-3);
+        assert_eq!(p.display_fps_05s(), None);
+        // Simulate 120 Hz displayed presents (60 Hz native + 60 Hz interpolated) over 0.25s.
+        for i in 0..31 {
+            let t = 10.0 + (i as f64) * (1.0 / 120.0);
+            let is_real = (i % 2) == 0;
+            p.note_present(t, is_real, if is_real { 16.0 } else { 0.0 });
+        }
+        let fps = p.display_fps_05s().expect("valid 0.5s display fps");
+        assert!((fps - 120.0).abs() < 1.0, "expected ~120 fps, got {fps}");
+        assert!(p.ema_native_ms < 16.67 && p.ema_native_ms > 15.9);
     }
 }

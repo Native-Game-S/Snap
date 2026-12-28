@@ -573,14 +573,26 @@ fn predecode_queue() -> &'static (Mutex<PredecodeQueue>, Condvar) {
 }
 
 /// Pre-decoded sidecar cache lives purely in host RAM (not local VRAM): keep it active on
-/// `Normal` or VRAM-only `Moderate`, pausing/trimming only when host RAM/commit is tight or
-/// overall pressure reaches `High`/`Critical`.
+/// `Normal` and on VRAM-only `Moderate`/`High` (BUG #34 fix), pausing/trimming only when host
+/// RAM/commit is actually tight (`sys_ram_tight`) or overall pressure reaches `Critical`.
+#[inline]
+pub(crate) fn predecode_allowed_eval(
+    pl: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
+) -> bool {
+    pl == crate::mem_pressure::PressureLevel::Normal
+        || (matches!(
+            pl,
+            crate::mem_pressure::PressureLevel::Moderate | crate::mem_pressure::PressureLevel::High
+        ) && !sys_ram_tight)
+}
+
 #[inline]
 fn predecode_allowed() -> bool {
-    let pl = crate::mem_pressure::level();
-    pl == crate::mem_pressure::PressureLevel::Normal
-        || (pl == crate::mem_pressure::PressureLevel::Moderate
-            && !crate::mem_pressure::is_sys_ram_tight())
+    predecode_allowed_eval(
+        crate::mem_pressure::level(),
+        crate::mem_pressure::is_sys_ram_tight(),
+    )
 }
 
 fn ensure_predecode_workers() {
@@ -687,13 +699,24 @@ fn evict_predecoded_keys(keys: &[PredecodeKey], record_recent_dtor: bool) {
     }
 }
 
-/// Releases all pre-decoded sidecar host RAM when pressure reaches `High`/`Critical`, or on
-/// `Moderate` only when host system RAM / OS commit is actually tight.
+/// Pure predicate deciding whether `trim_for_pressure` should flush host-RAM sidecar predecode
+/// queues/caches: true on `Critical`, or on `Moderate`/`High` only when `sys_ram_tight == true`.
+#[inline]
+pub(crate) fn should_trim_predecode_for_pressure_eval(
+    level: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
+) -> bool {
+    level >= crate::mem_pressure::PressureLevel::Critical
+        || (matches!(
+            level,
+            crate::mem_pressure::PressureLevel::Moderate | crate::mem_pressure::PressureLevel::High
+        ) && sys_ram_tight)
+}
+
+/// Releases all pre-decoded sidecar host RAM on `Critical`, or on `Moderate`/`High` only when
+/// host system RAM / OS commit is actually tight (BUG #34 fix).
 pub fn trim_for_pressure(level: crate::mem_pressure::PressureLevel) {
-    let should_trim = level >= crate::mem_pressure::PressureLevel::High
-        || (level == crate::mem_pressure::PressureLevel::Moderate
-            && crate::mem_pressure::is_sys_ram_tight());
-    if !should_trim {
+    if !should_trim_predecode_for_pressure_eval(level, crate::mem_pressure::is_sys_ram_tight()) {
         return;
     }
     if let Some((mtx, _)) = PREDECODE_QUEUE.get() {
@@ -1840,5 +1863,32 @@ mod tests {
         assert!(cache.on_place_check(&k3));
         cache.clear();
         assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn bug34_sidecar_predecode_and_trim_gated_by_sys_ram_tight_on_high() {
+        use crate::mem_pressure::PressureLevel;
+
+        // Normal: always allowed, never trimmed.
+        assert!(predecode_allowed_eval(PressureLevel::Normal, false));
+        assert!(predecode_allowed_eval(PressureLevel::Normal, true));
+        assert!(!should_trim_predecode_for_pressure_eval(PressureLevel::Normal, false));
+        assert!(!should_trim_predecode_for_pressure_eval(PressureLevel::Normal, true));
+
+        // Moderate & High: VRAM-only (sys_ram_tight == false) MUST keep predecode allowed and NOT clear cache.
+        assert!(predecode_allowed_eval(PressureLevel::Moderate, false));
+        assert!(!should_trim_predecode_for_pressure_eval(PressureLevel::Moderate, false));
+        assert!(predecode_allowed_eval(PressureLevel::High, false));
+        assert!(!should_trim_predecode_for_pressure_eval(PressureLevel::High, false));
+
+        // Moderate & High with tight host RAM/commit (sys_ram_tight == true): pause & trim cleanly.
+        assert!(!predecode_allowed_eval(PressureLevel::Moderate, true));
+        assert!(should_trim_predecode_for_pressure_eval(PressureLevel::Moderate, true));
+        assert!(!predecode_allowed_eval(PressureLevel::High, true));
+        assert!(should_trim_predecode_for_pressure_eval(PressureLevel::High, true));
+
+        // Critical: emergency backstop always pauses & trims.
+        assert!(!predecode_allowed_eval(PressureLevel::Critical, false));
+        assert!(should_trim_predecode_for_pressure_eval(PressureLevel::Critical, false));
     }
 }

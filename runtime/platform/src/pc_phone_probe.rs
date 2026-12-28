@@ -103,6 +103,35 @@ pub const HASH_IS_APP_ENABLED_CS: u32 = 0xea35_08ca;
 pub const HASH_NOTIF_VISIBLE_CS: u32 = 0xf43e_b017;
 pub const HASH_LIST_ITEM_DATA_FIELD: u32 = 0xbe9e_0d90;
 
+// Verified JOAAT hashes for `data.rpf:602#824` (`character_switch` HUD portrait highlight bindings):
+//   - `UiHudDataProvider._characterSwitchData._jasonHighlighted` (bool, rage__fwuiBoolHashValueConversion)
+//   - `UiHudDataProvider._characterSwitchData._luciaHighlighted` (bool, rage__fwuiBoolHashValueConversion)
+pub const HASH_UI_HUD_DATA_PROVIDER_CS: u32 = 0xc725_8f1e;
+pub const HASH_UI_HUD_DATA_PROVIDER_LO: u32 = 0x67ba_ad20;
+pub const HASH_CHARACTER_SWITCH_DATA_CS: u32 = 0x376f_ec68;
+pub const HASH_CHARACTER_SWITCH_DATA_LO: u32 = 0x7d49_096a;
+pub const HASH_JASON_HIGHLIGHTED_CS: u32 = 0xe00f_8301;
+pub const HASH_JASON_HIGHLIGHTED_LO: u32 = 0xc5a8_3060;
+pub const HASH_LUCIA_HIGHLIGHTED_CS: u32 = 0x5b48_4dc8;
+pub const HASH_LUCIA_HIGHLIGHTED_LO: u32 = 0x2c9f_27f4;
+pub const HASH_JASON_STATE_CS: u32 = 0x07a1_dcf2;
+pub const HASH_JASON_STATE_LO: u32 = 0xb0d5_618c;
+pub const HASH_LUCIA_STATE_CS: u32 = 0x736b_a9b8;
+pub const HASH_LUCIA_STATE_LO: u32 = 0x374b_2f0a;
+pub const HASH_VISIBLE_SWITCH_CHARS_CS: u32 = 0x660d_8c9f;
+pub const HASH_VISIBLE_SWITCH_CHARS_LO: u32 = 0xb78d_6f60;
+
+pub const PATH_JASON_HIGHLIGHTED_CS: [u32; 3] = [
+    HASH_UI_HUD_DATA_PROVIDER_CS,
+    HASH_CHARACTER_SWITCH_DATA_CS,
+    HASH_JASON_HIGHLIGHTED_CS,
+];
+pub const PATH_LUCIA_HIGHLIGHTED_CS: [u32; 3] = [
+    HASH_UI_HUD_DATA_PROVIDER_CS,
+    HASH_CHARACTER_SWITCH_DATA_CS,
+    HASH_LUCIA_HIGHLIGHTED_CS,
+];
+
 /// Disjoint `_cellphoneAppId` for our native Phone `"Mod"` app tile.
 pub const HASH_APP_MODS: u32 = 0x7F20_AA01;
 
@@ -277,7 +306,180 @@ pub fn is_phone_interest_hash(h: u32) -> Option<&'static str> {
         HASH_IS_APP_ENABLED_CS => Some("_isAppEnabled"),
         HASH_NOTIF_VISIBLE_CS => Some("_notificationVisible"),
         HASH_SHOW_APP_NAME_CS | HASH_SHOW_APP_NAME_LO => Some("_showAppName"),
+        HASH_UI_HUD_DATA_PROVIDER_CS | HASH_UI_HUD_DATA_PROVIDER_LO => Some("UiHudDataProvider"),
+        HASH_CHARACTER_SWITCH_DATA_CS | HASH_CHARACTER_SWITCH_DATA_LO => {
+            Some("_characterSwitchData")
+        }
+        HASH_JASON_HIGHLIGHTED_CS | HASH_JASON_HIGHLIGHTED_LO => Some("_jasonHighlighted"),
+        HASH_LUCIA_HIGHLIGHTED_CS | HASH_LUCIA_HIGHLIGHTED_LO => Some("_luciaHighlighted"),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CharSwitchHighlightLeafOffsets {
+    pub jason_hl_off: usize,
+    pub lucia_hl_off: usize,
+    pub jason_state_off: Option<usize>,
+    pub lucia_state_off: Option<usize>,
+    pub visible_chars_off: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CharSwitchLayout {
+    sw_field_off: usize,
+    is_ref_obj: bool,
+    leaf: CharSwitchHighlightLeafOffsets,
+}
+
+/// Resolves `_jasonHighlighted` / `_luciaHighlighted` (and optional diagnostic state fields)
+/// from a RAGE9 `ScriptReflectionMgr` field list. `base_hdr` is `8` for heap GC objects
+/// (`[type_desc_ptr(8B), fields...]`) or `0` for inline value structs embedded in a parent object.
+pub fn resolve_char_switch_leaf_offsets(
+    fields: &[(u32, u32, u32, u32)],
+    base_hdr: usize,
+    max_size: usize,
+) -> Option<CharSwitchHighlightLeafOffsets> {
+    let mut jason_hl_off: Option<usize> = None;
+    let mut lucia_hl_off: Option<usize> = None;
+    let mut jason_state_off: Option<usize> = None;
+    let mut lucia_state_off: Option<usize> = None;
+    let mut visible_chars_off: Option<usize> = None;
+    for &(fh, foff, _, _) in fields {
+        let off = base_hdr.saturating_add(foff as usize);
+        if off >= max_size {
+            continue;
+        }
+        match fh {
+            HASH_JASON_HIGHLIGHTED_CS | HASH_JASON_HIGHLIGHTED_LO => jason_hl_off = Some(off),
+            HASH_LUCIA_HIGHLIGHTED_CS | HASH_LUCIA_HIGHLIGHTED_LO => lucia_hl_off = Some(off),
+            HASH_JASON_STATE_CS | HASH_JASON_STATE_LO if off + 4 <= max_size => {
+                jason_state_off = Some(off);
+            }
+            HASH_LUCIA_STATE_CS | HASH_LUCIA_STATE_LO if off + 4 <= max_size => {
+                lucia_state_off = Some(off);
+            }
+            HASH_VISIBLE_SWITCH_CHARS_CS | HASH_VISIBLE_SWITCH_CHARS_LO
+                if off + 4 <= max_size =>
+            {
+                visible_chars_off = Some(off);
+            }
+            _ => {}
+        }
+    }
+    Some(CharSwitchHighlightLeafOffsets {
+        jason_hl_off: jason_hl_off?,
+        lucia_hl_off: lucia_hl_off?,
+        jason_state_off,
+        lucia_state_off,
+        visible_chars_off,
+    })
+}
+
+/// Maps a high-level `PortraitHighlightCmd` to the desired `(_jasonHighlighted, _luciaHighlighted)`
+/// boolean bytes (`0`/`1`), or `None` when idle (`Inactive`).
+#[inline]
+pub fn desired_portrait_highlight_bytes(
+    cmd: crate::pc_kbm::PortraitHighlightCmd,
+) -> Option<(u8, u8)> {
+    use crate::pc_kbm::PortraitHighlightCmd;
+    match cmd {
+        PortraitHighlightCmd::Inactive => None,
+        PortraitHighlightCmd::HighlightJason => Some((1, 0)),
+        PortraitHighlightCmd::HighlightLucia => Some((0, 1)),
+        PortraitHighlightCmd::Clear => Some((0, 0)),
+    }
+}
+
+/// Pure transition helper: updates `cur_jason` / `cur_lucia` only when they differ from desired
+/// and returns `(dirty_jason, dirty_lucia)` to avoid redundant `g_fwuiDataBinding` notifications.
+#[inline]
+pub fn apply_portrait_highlight_bytes(
+    cur_jason: &mut u8,
+    cur_lucia: &mut u8,
+    cmd: crate::pc_kbm::PortraitHighlightCmd,
+) -> (bool, bool) {
+    let Some((want_j, want_l)) = desired_portrait_highlight_bytes(cmd) else {
+        return (false, false);
+    };
+    let dirty_j = *cur_jason != want_j;
+    let dirty_l = *cur_lucia != want_l;
+    if dirty_j {
+        *cur_jason = want_j;
+    }
+    if dirty_l {
+        *cur_lucia = want_l;
+    }
+    (dirty_j, dirty_l)
+}
+
+static HUD_HIGHLIGHT_PENDING_CLEAR: AtomicBool = AtomicBool::new(false);
+static HUD_CHAR_SWITCH_BOUND: AtomicBool = AtomicBool::new(false);
+
+/// Thread-safe request to clear `_jasonHighlighted` / `_luciaHighlighted` on the next
+/// Main Update Thread tick (safe to call from WndProc focus-loss / `reset()` paths).
+pub fn request_character_switch_highlight_clear() {
+    HUD_HIGHLIGHT_PENDING_CLEAR.store(true, Ordering::Release);
+}
+
+/// Lock-free query: true once `UiHudDataProvider._characterSwitchData` has been dynamically
+/// resolved on the active save so `PartnerMenuController` knows native highlight bytes directly
+/// drive `story000#r366` `0x30fb27` on `42` release (avoiding redundant `41` inversion pulses).
+#[inline]
+pub fn is_character_switch_highlight_bound() -> bool {
+    HUD_CHAR_SWITCH_BOUND.load(Ordering::Acquire)
+}
+
+/// Read-only fast probe called while the Partner Menu (`42`) is open so `CharSwitchLayout` is
+/// resolved before the player even moves the mouse (zero writes to `_jasonHighlighted`/`_luciaHighlighted`).
+pub fn ensure_character_switch_highlight_bound_on_game_thread(diag_on: bool) -> bool {
+    if HUD_CHAR_SWITCH_BOUND.load(Ordering::Acquire) {
+        return true;
+    }
+    let base = exe_base();
+    if base == 0 {
+        return false;
+    }
+    let Some(vm_idx) = active_script_vm_idx() else {
+        return false;
+    };
+    let (cached_hud_sobj, mut layout_opt) = {
+        let st = phone_state().lock();
+        (st.last_hud_sobj, st.char_switch_layout)
+    };
+    let _scope = unsafe { ScriptVmGcScope::enter(base, vm_idx) };
+    let hud_sobj = resolve_live_hud_provider_sobj(base, cached_hud_sobj);
+    if hud_sobj == 0 {
+        return false;
+    }
+    if layout_opt.is_none() {
+        if let Some(resolved) = resolve_char_switch_layout_in_scope(base, hud_sobj, diag_on) {
+            phone_state().lock().char_switch_layout = Some(resolved);
+            layout_opt = Some(resolved);
+        } else {
+            return false;
+        }
+    }
+    let layout = layout_opt.unwrap();
+    let sw_base = if layout.is_ref_obj {
+        if !is_readable_range(hud_sobj + layout.sw_field_off, 8) {
+            return false;
+        }
+        let ptr = unsafe { *((hud_sobj + layout.sw_field_off) as *const usize) };
+        if !is_heap_ptr(base, ptr) {
+            return false;
+        }
+        ptr
+    } else {
+        hud_sobj + layout.sw_field_off
+    };
+    if is_readable_range(sw_base + layout.leaf.jason_hl_off, 1)
+        && is_readable_range(sw_base + layout.leaf.lucia_hl_off, 1)
+    {
+        HUD_CHAR_SWITCH_BOUND.store(true, Ordering::Release);
+        true
+    } else {
+        false
     }
 }
 
@@ -322,6 +524,10 @@ struct PhoneRuntimeState {
     last_homescreen_sobj: usize,
     hs_offsets: HomeScreenOffsets,
     hs_offsets_resolved: bool,
+    // Native Character Switch HUD portrait highlight state (`UiHudDataProvider._characterSwitchData`)
+    last_hud_sobj: usize,
+    char_switch_layout: Option<CharSwitchLayout>,
+    char_switch_diag_dumped: bool,
     // Default-OFF diagnostic probe state (`GTA6_DIAG_PHONE_PROBE=1`)
     t0: Instant,
     was_phone_open_diag: bool,
@@ -345,6 +551,9 @@ impl PhoneRuntimeState {
             last_homescreen_sobj: 0,
             hs_offsets: HomeScreenOffsets::default(),
             hs_offsets_resolved: false,
+            last_hud_sobj: 0,
+            char_switch_layout: None,
+            char_switch_diag_dumped: false,
             t0: Instant::now(),
             was_phone_open_diag: false,
             phone_open_ms: 0,
@@ -677,10 +886,11 @@ unsafe fn alloc_script_object(base: usize, type_desc: usize) -> usize {
     unsafe { f(type_desc, 0) }
 }
 
-/// Notifies Rockstar's native `g_fwuiDataBinding` (`0x09e24da8`) that `root_hash.field_hash`
-/// changed (exact match to `0x003877d0` + `0x00787a70`, thread-safe; call outside `ScriptVmGcScope`).
-unsafe fn notify_fwui_databinding_path(base: usize, root_hash: u32, field_hash: u32) {
-    if !is_readable_range(base + RVA_FWUI_DATABINDING_MGR, 8) {
+/// Notifies Rockstar's native `g_fwuiDataBinding` (`0x09e24da8`) that an arbitrary dotted path
+/// `[root_hash, ..., leaf_hash]` changed (exact match to `0x003877d0` + `0x00787a70`,
+/// thread-safe via `db_mgr + 0x1a48` off-thread queue; call outside `ScriptVmGcScope`).
+unsafe fn notify_fwui_databinding_slice(base: usize, path: &[u32]) {
+    if path.len() < 2 || !is_readable_range(base + RVA_FWUI_DATABINDING_MGR, 8) {
         return;
     }
     let db_mgr = unsafe { *((base + RVA_FWUI_DATABINDING_MGR) as *const usize) };
@@ -691,11 +901,278 @@ unsafe fn notify_fwui_databinding_path(base: usize, root_hash: u32, field_hash: 
     type FnMarkDirty = unsafe extern "C" fn(usize, *const [u32; 2]);
     let build_key: FnBuildKey = unsafe { std::mem::transmute(base + RVA_DATABINDING_BUILD_KEY) };
     let mark_dirty: FnMarkDirty = unsafe { std::mem::transmute(base + RVA_DATABINDING_MARK_DIRTY) };
-    let path = [root_hash, field_hash];
     let mut key = [0u32; 2];
     unsafe {
         build_key(&mut key, path.as_ptr(), path.len());
         mark_dirty(db_mgr, &key);
+    }
+}
+
+/// Notifies Rockstar's native `g_fwuiDataBinding` (`0x09e24da8`) that `root_hash.field_hash`
+/// changed (exact match to `0x003877d0` + `0x00787a70`, thread-safe; call outside `ScriptVmGcScope`).
+unsafe fn notify_fwui_databinding_path(base: usize, root_hash: u32, field_hash: u32) {
+    let path = [root_hash, field_hash];
+    unsafe { notify_fwui_databinding_slice(base, &path) };
+}
+
+fn find_live_script_root_ctr_and_handle(
+    base: usize,
+    hash_cs: u32,
+    hash_lo: u32,
+) -> (usize, u32) {
+    if !is_readable_range(base + RVA_SCRIPT_DB_MAP_GROUPS, 16) {
+        return (0, 0);
+    }
+    let grp_cnt = unsafe { *((base + RVA_SCRIPT_DB_MAP_GROUPS) as *const u32) };
+    let tbl_ptr = unsafe { *((base + RVA_SCRIPT_DB_MAP_TABLE) as *const usize) };
+    for (root_hash, ctr_ptr, _) in read_swisstable_0x190(grp_cnt, tbl_ptr) {
+        if root_hash == hash_cs || root_hash == hash_lo {
+            if is_readable_range(ctr_ptr + 0x4c0, 12) {
+                let bound_flag = unsafe { *((ctr_ptr + 0x4c8) as *const u32) };
+                let gc_handle = unsafe { *((ctr_ptr + 0x4c0) as *const u32) };
+                if bound_flag != 0 && gc_handle != 0 {
+                    return (ctr_ptr, gc_handle);
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+fn resolve_live_hud_provider_sobj(base: usize, cached: usize) -> usize {
+    let (_, gc_handle) = find_live_script_root_ctr_and_handle(
+        base,
+        HASH_UI_HUD_DATA_PROVIDER_CS,
+        HASH_UI_HUD_DATA_PROVIDER_LO,
+    );
+    if gc_handle != 0 {
+        let live = unsafe { resolve_gc_handle_in_scope(gc_handle) };
+        if is_heap_ptr(base, live) {
+            return live;
+        }
+    }
+    if is_heap_ptr(base, cached) {
+        cached
+    } else {
+        0
+    }
+}
+
+fn resolve_char_switch_layout_in_scope(
+    base: usize,
+    hud_sobj: usize,
+    diag_on: bool,
+) -> Option<CharSwitchLayout> {
+    let (hud_td, _, hud_sz) = read_script_obj_meta(hud_sobj)?;
+    let hud_fields = query_script_refl_fields_with_parents(base, hud_td);
+    let mut sw_field: Option<(usize, u32)> = None;
+    for &(fh, foff, fty, _) in &hud_fields {
+        if fh == HASH_CHARACTER_SWITCH_DATA_CS || fh == HASH_CHARACTER_SWITCH_DATA_LO {
+            let off = 8 + foff as usize;
+            if off < 8 + hud_sz {
+                sw_field = Some((off, fty));
+                break;
+            }
+        }
+    }
+    let (sw_field_off, sw_ty_hash) = sw_field?;
+    let sw_addr = hud_sobj + sw_field_off;
+
+    // Case A: `_characterSwitchData` is a GC heap object reference (`usize` pointer).
+    if is_readable_range(sw_addr, 8) {
+        let cand_ptr = unsafe { *(sw_addr as *const usize) };
+        if is_heap_ptr(base, cand_ptr) {
+            if let Some((sub_td, sub_tid, sub_sz)) = read_script_obj_meta(cand_ptr) {
+                let sub_fields = query_script_refl_fields_with_parents(base, sub_td);
+                if let Some(leaf) = resolve_char_switch_leaf_offsets(&sub_fields, 8, 8 + sub_sz) {
+                    if diag_on {
+                        pc_log!(
+                            "[KBM_DIAG] hud_highlight resolved mode=ref hud_sobj={hud_sobj:#x} sw_off=0x{sw_field_off:x} sub_obj={cand_ptr:#x} sub_tid={sub_tid:#010x} jason_off=0x{:x} lucia_off=0x{:x} jstate={:?} lstate={:?} vis={:?}",
+                            leaf.jason_hl_off,
+                            leaf.lucia_hl_off,
+                            leaf.jason_state_off,
+                            leaf.lucia_state_off,
+                            leaf.visible_chars_off,
+                        );
+                    }
+                    return Some(CharSwitchLayout {
+                        sw_field_off,
+                        is_ref_obj: true,
+                        leaf,
+                    });
+                }
+            }
+        }
+    }
+
+    // Case B: `_characterSwitchData` is an inline embedded value struct inside `UiHudDataProvider`.
+    if sw_ty_hash != 0 {
+        let sub_fields = query_script_refl_fields(base, sw_ty_hash);
+        let max_rem = (8 + hud_sz).saturating_sub(sw_field_off);
+        if let Some(leaf) = resolve_char_switch_leaf_offsets(&sub_fields, 0, max_rem) {
+            if diag_on {
+                pc_log!(
+                    "[KBM_DIAG] hud_highlight resolved mode=inline hud_sobj={hud_sobj:#x} sw_off=0x{sw_field_off:x} sw_ty={sw_ty_hash:#010x} jason_off=0x{:x} lucia_off=0x{:x} jstate={:?} lstate={:?} vis={:?}",
+                    leaf.jason_hl_off,
+                    leaf.lucia_hl_off,
+                    leaf.jason_state_off,
+                    leaf.lucia_state_off,
+                    leaf.visible_chars_off,
+                );
+            }
+            return Some(CharSwitchLayout {
+                sw_field_off,
+                is_ref_obj: false,
+                leaf,
+            });
+        }
+    }
+
+    None
+}
+
+/// Applies native RAGE9 `UiHudDataProvider._characterSwitchData._jasonHighlighted` /
+/// `_luciaHighlighted` updates on the Main Update Thread (inside `ScriptVmGcScope`) and marks
+/// changed 3-segment paths dirty in `g_fwuiDataBinding` (`0x09e24da8`) outside GC scope.
+/// Fast path when `cmd == Inactive` and no pending clear returns immediately in 1 branch (~1 ns).
+pub fn poll_character_switch_highlight_on_game_thread(
+    cmd: crate::pc_kbm::PortraitHighlightCmd,
+    diag_on: bool,
+) {
+    use crate::pc_kbm::PortraitHighlightCmd;
+    let effective_cmd = if cmd != PortraitHighlightCmd::Inactive {
+        HUD_HIGHLIGHT_PENDING_CLEAR.store(false, Ordering::Release);
+        cmd
+    } else if HUD_HIGHLIGHT_PENDING_CLEAR.swap(false, Ordering::AcqRel) {
+        PortraitHighlightCmd::Clear
+    } else {
+        return;
+    };
+
+    let base = exe_base();
+    if base == 0 {
+        return;
+    }
+    let Some(vm_idx) = active_script_vm_idx() else {
+        return;
+    };
+
+    let (cached_hud_sobj, mut layout_opt, diag_dumped) = {
+        let st = phone_state().lock();
+        (
+            st.last_hud_sobj,
+            st.char_switch_layout,
+            st.char_switch_diag_dumped,
+        )
+    };
+
+    let (dirty_j, dirty_l) = {
+        let _scope = unsafe { ScriptVmGcScope::enter(base, vm_idx) };
+        let hud_sobj = resolve_live_hud_provider_sobj(base, cached_hud_sobj);
+        if hud_sobj == 0 {
+            if diag_on && !diag_dumped {
+                let mut roots = Vec::new();
+                if is_readable_range(base + RVA_SCRIPT_DB_MAP_GROUPS, 16) {
+                    let grp_cnt = unsafe { *((base + RVA_SCRIPT_DB_MAP_GROUPS) as *const u32) };
+                    let tbl_ptr = unsafe { *((base + RVA_SCRIPT_DB_MAP_TABLE) as *const usize) };
+                    for (rh, _, _) in read_swisstable_0x190(grp_cnt, tbl_ptr) {
+                        roots.push(format!("{rh:#010x}"));
+                    }
+                }
+                phone_state().lock().char_switch_diag_dumped = true;
+                pc_log!(
+                    "[KBM_DIAG] hud_highlight UiHudDataProvider not bound yet (vm_idx={vm_idx}, db_roots=[{}])",
+                    roots.join(",")
+                );
+            }
+            return;
+        }
+
+        if layout_opt.is_none() {
+            if let Some(resolved) = resolve_char_switch_layout_in_scope(base, hud_sobj, diag_on) {
+                phone_state().lock().char_switch_layout = Some(resolved);
+                layout_opt = Some(resolved);
+            } else {
+                if diag_on && !diag_dumped {
+                    phone_state().lock().char_switch_diag_dumped = true;
+                    pc_log!(
+                        "[KBM_DIAG] hud_highlight layout resolution failed for hud_sobj={hud_sobj:#x}"
+                    );
+                }
+                return;
+            }
+        }
+
+        let layout = layout_opt.unwrap();
+        let sw_base = if layout.is_ref_obj {
+            if !is_readable_range(hud_sobj + layout.sw_field_off, 8) {
+                return;
+            }
+            let ptr = unsafe { *((hud_sobj + layout.sw_field_off) as *const usize) };
+            if !is_heap_ptr(base, ptr) {
+                return;
+            }
+            ptr
+        } else {
+            hud_sobj + layout.sw_field_off
+        };
+
+        let j_addr = sw_base + layout.leaf.jason_hl_off;
+        let l_addr = sw_base + layout.leaf.lucia_hl_off;
+        if !is_readable_range(j_addr, 1) || !is_readable_range(l_addr, 1) {
+            return;
+        }
+        HUD_CHAR_SWITCH_BOUND.store(true, Ordering::Release);
+
+        unsafe {
+            let mut j_val = *(j_addr as *const u8);
+            let mut l_val = *(l_addr as *const u8);
+            let prev_j = j_val;
+            let prev_l = l_val;
+            let (dj, dl) = apply_portrait_highlight_bytes(&mut j_val, &mut l_val, effective_cmd);
+            if dj {
+                *(j_addr as *mut u8) = j_val;
+            }
+            if dl {
+                *(l_addr as *mut u8) = l_val;
+            }
+            if diag_on && (dj || dl) {
+                let j_st = layout
+                    .leaf
+                    .jason_state_off
+                    .filter(|&o| is_readable_range(sw_base + o, 4))
+                    .map(|o| *((sw_base + o) as *const i32));
+                let l_st = layout
+                    .leaf
+                    .lucia_state_off
+                    .filter(|&o| is_readable_range(sw_base + o, 4))
+                    .map(|o| *((sw_base + o) as *const i32));
+                let vis = layout
+                    .leaf
+                    .visible_chars_off
+                    .filter(|&o| is_readable_range(sw_base + o, 4))
+                    .map(|o| *((sw_base + o) as *const i32));
+                let sw_allow = if layout.is_ref_obj && is_readable_range(sw_base + 0x94, 1) {
+                    Some(*((sw_base + 0x94) as *const u8))
+                } else {
+                    None
+                };
+                pc_log!(
+                    "[KBM_DIAG] hud_highlight cmd={effective_cmd:?} jason={prev_j}->{j_val} lucia={prev_l}->{l_val} jstate={j_st:?} lstate={l_st:?} vis={vis:?} allow={sw_allow:?} sw_base={sw_base:#x}"
+                );
+            }
+            (dj, dl)
+        }
+    };
+
+    // Notify `g_fwuiDataBinding` cleanly outside `ScriptVmGcScope`.
+    unsafe {
+        if dirty_j {
+            notify_fwui_databinding_slice(base, &PATH_JASON_HIGHLIGHTED_CS);
+        }
+        if dirty_l {
+            notify_fwui_databinding_slice(base, &PATH_LUCIA_HIGHLIGHTED_CS);
+        }
     }
 }
 
@@ -1370,6 +1847,21 @@ pub unsafe extern "system" fn gta6_pc_phone_bind_script_class(
         SCRIPT_VM_IDX.store(vm_idx, Ordering::Release);
     }
 
+    let is_hud_provider =
+        root_hash == HASH_UI_HUD_DATA_PROVIDER_CS || root_hash == HASH_UI_HUD_DATA_PROVIDER_LO;
+    if is_hud_provider {
+        let sobj = if !script_obj_pp.is_null() && is_readable_range(script_obj_pp as usize, 8) {
+            unsafe { *script_obj_pp }
+        } else {
+            0
+        };
+        let mut st = phone_state().lock();
+        st.last_hud_sobj = sobj;
+        st.char_switch_layout = None;
+        st.char_switch_diag_dumped = false;
+        HUD_CHAR_SWITCH_BOUND.store(false, Ordering::Release);
+    }
+
     let is_homescreen =
         root_hash == HASH_UI_HOMESCREEN_APP_CS || root_hash == HASH_UI_HOMESCREEN_APP_LO;
     if is_homescreen {
@@ -1750,5 +2242,75 @@ mod tests {
         assert_eq!(p.has_start_cat, 1);
         assert_eq!(p.start_cat_hash, CAT_MODS_SETTING);
         assert_eq!(p.entry_point_hash, 0);
+    }
+
+    #[test]
+    fn test_char_switch_highlight_binding_layout_and_paths() {
+        use crate::pc_kbm::PortraitHighlightCmd;
+        // Verify exact JOAAT-32 hashes for `data.rpf:602#824` binding path:
+        // `UiHudDataProvider._characterSwitchData._jasonHighlighted` / `_luciaHighlighted`.
+        fn joaat_cs(s: &str) -> u32 {
+            let mut h: u32 = 0;
+            for &b in s.as_bytes() {
+                h = h.wrapping_add(b as u32);
+                h = h.wrapping_add(h << 10);
+                h ^= h >> 6;
+            }
+            h = h.wrapping_add(h << 3);
+            h ^= h >> 11;
+            h.wrapping_add(h << 15)
+        }
+        assert_eq!(joaat_cs("UiHudDataProvider"), HASH_UI_HUD_DATA_PROVIDER_CS);
+        assert_eq!(joaat_cs("_characterSwitchData"), HASH_CHARACTER_SWITCH_DATA_CS);
+        assert_eq!(joaat_cs("_jasonHighlighted"), HASH_JASON_HIGHLIGHTED_CS);
+        assert_eq!(joaat_cs("_luciaHighlighted"), HASH_LUCIA_HIGHLIGHTED_CS);
+        assert_eq!(
+            PATH_JASON_HIGHLIGHTED_CS,
+            [
+                HASH_UI_HUD_DATA_PROVIDER_CS,
+                HASH_CHARACTER_SWITCH_DATA_CS,
+                HASH_JASON_HIGHLIGHTED_CS
+            ]
+        );
+        assert_eq!(
+            PATH_LUCIA_HIGHLIGHTED_CS,
+            [
+                HASH_UI_HUD_DATA_PROVIDER_CS,
+                HASH_CHARACTER_SWITCH_DATA_CS,
+                HASH_LUCIA_HIGHLIGHTED_CS
+            ]
+        );
+
+        // Reflection offset resolution: both GC ref object (`base_hdr=8`) & inline struct (`base_hdr=0`).
+        let fields = [
+            (HASH_JASON_STATE_CS, 0x10u32, 0u32, 0u32),
+            (HASH_JASON_HIGHLIGHTED_CS, 0x18u32, 0u32, 0u32),
+            (HASH_LUCIA_STATE_CS, 0x1cu32, 0u32, 0u32),
+            (HASH_LUCIA_HIGHLIGHTED_CS, 0x24u32, 0u32, 0u32),
+            (HASH_VISIBLE_SWITCH_CHARS_CS, 0x28u32, 0u32, 0u32),
+        ];
+        let ref_leaf = resolve_char_switch_leaf_offsets(&fields, 8, 0x40).unwrap();
+        assert_eq!(ref_leaf.jason_hl_off, 0x20);
+        assert_eq!(ref_leaf.lucia_hl_off, 0x2c);
+        assert_eq!(ref_leaf.jason_state_off, Some(0x18));
+        assert_eq!(ref_leaf.lucia_state_off, Some(0x24));
+        assert_eq!(ref_leaf.visible_chars_off, Some(0x30));
+
+        let inline_leaf = resolve_char_switch_leaf_offsets(&fields, 0, 0x30).unwrap();
+        assert_eq!(inline_leaf.jason_hl_off, 0x18);
+        assert_eq!(inline_leaf.lucia_hl_off, 0x24);
+
+        // Pure byte write & dirty-notification transitions (no redundant dirty on steady frame).
+        let (mut j, mut l) = (0u8, 0u8);
+        assert_eq!(apply_portrait_highlight_bytes(&mut j, &mut l, PortraitHighlightCmd::Inactive), (false, false));
+        assert_eq!((j, l), (0, 0));
+        assert_eq!(apply_portrait_highlight_bytes(&mut j, &mut l, PortraitHighlightCmd::HighlightJason), (true, false));
+        assert_eq!((j, l), (1, 0));
+        assert_eq!(apply_portrait_highlight_bytes(&mut j, &mut l, PortraitHighlightCmd::HighlightJason), (false, false));
+        assert_eq!(apply_portrait_highlight_bytes(&mut j, &mut l, PortraitHighlightCmd::HighlightLucia), (true, true));
+        assert_eq!((j, l), (0, 1));
+        assert_eq!(apply_portrait_highlight_bytes(&mut j, &mut l, PortraitHighlightCmd::Clear), (false, true));
+        assert_eq!((j, l), (0, 0));
+        assert_eq!(apply_portrait_highlight_bytes(&mut j, &mut l, PortraitHighlightCmd::Clear), (false, false));
     }
 }

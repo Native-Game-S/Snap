@@ -122,7 +122,7 @@ enum Cmd {
         #[arg(long)]
         report_out: Option<PathBuf>,
     },
-    /// Cook all .ttpf files recursively from src_root into dst_root preserving relative directory layout
+    /// Cook all .ttpf files recursively from src_root into dst_root preserving relative directory layout (legacy 0x50)
     CookAllTtpf {
         src_root: PathBuf,
         dst_root: PathBuf,
@@ -136,6 +136,28 @@ enum Cmd {
         /// Token written into and required by each per-file checkpoint marker
         #[arg(long, default_value = "done")]
         checkpoint_token: String,
+    },
+    /// Cook all raw Xbox .ttpf files recursively into PC Native v2 (`ETPF[7]=0x52` + `G6T2 v2`)
+    /// with bounded-memory streaming, pre-publish structural validation, and atomic per-pack checkpoints
+    CookAllTtpfV2 {
+        src_root: PathBuf,
+        dst_root: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        level: i32,
+        #[arg(long, default_value_t = 6)]
+        threads: usize,
+        /// Optional checkpoint directory for per-file `ttpf_<safe_key>.done` resume markers
+        #[arg(long)]
+        checkpoint_dir: Option<PathBuf>,
+        /// Token written into and required by each per-file checkpoint marker
+        #[arg(long, default_value = "pc_v2_done")]
+        checkpoint_token: String,
+    },
+    /// Independently validate all PC Native v2 .ttpf packs recursively under v2_root (header/G6T2/LUT + full chunk decompression + zero-padding check)
+    VerifyAllTtpfV2 {
+        v2_root: PathBuf,
+        #[arg(long, default_value_t = 6)]
+        threads: usize,
     },
     /// Parallel SHA-NI verification of original Xbox 1.0.2.1 inputs listed in `inputs.csv`
     VerifyInputs {
@@ -694,6 +716,184 @@ fn main() -> Result<()> {
                 tot_bc,
                 tot_in as f64 / 1e9,
                 tot_out as f64 / 1e9,
+            );
+        }
+        Cmd::CookAllTtpfV2 {
+            src_root,
+            dst_root,
+            level,
+            threads,
+            checkpoint_dir,
+            checkpoint_token,
+        } => {
+            use std::io::Write;
+            let tables = bcpack::Tables::builtin()
+                .map_err(|e| anyhow::anyhow!("loading bcpack tables: {e}"))?;
+            let mut files = Vec::new();
+            collect_ttpfs(&src_root, &mut files)?;
+            files.sort();
+            let mut file_sizes = Vec::with_capacity(files.len());
+            let mut total_bytes = 0u64;
+            for src in &files {
+                let sz = std::fs::metadata(src)?.len().max(1);
+                file_sizes.push(sz);
+                total_bytes += sz;
+            }
+            let total_bytes = total_bytes.max(1);
+
+            if let Some(ref cp) = checkpoint_dir {
+                std::fs::create_dir_all(cp)?;
+            }
+
+            let total_start = Instant::now();
+            let mut tot_tex = 0usize;
+            let mut tot_sparse_s = 0usize;
+            let mut tot_sparse_a = 0usize;
+            let mut tot_bit59 = 0usize;
+            let mut tot_lin4k = 0usize;
+            let mut tot_chunks = 0usize;
+            let mut tot_in = 0u64;
+            let mut tot_out = 0u64;
+            let mut skipped = 0usize;
+            let mut done_bytes = 0u64;
+            println!(
+                "Cooking {} PC Native v2 TTPF archives (marker=0x52, G6T2 v2, zlib level={}, threads={})...",
+                files.len(),
+                level,
+                threads
+            );
+            println!("@@PROGRESS step=ttpf done=0 total={total_bytes}");
+            let _ = std::io::stdout().flush();
+            for (idx, src) in files.iter().enumerate() {
+                let rel = src.strip_prefix(&src_root)?;
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                let dst = dst_root.join(rel);
+                let sz = file_sizes[idx];
+                let marker_opt = checkpoint_dir.as_ref().map(|cp| {
+                    let safe = rel_slash.replace(['/', '\\', ':'], "_");
+                    cp.join(format!("ttpf_{safe}.done"))
+                });
+                if let Some(ref marker) = marker_opt
+                    && checkpoint_marker_matches(marker, &checkpoint_token)
+                    && cook_ttpf_v2::is_valid_cooked_ttpf_v2_header(&dst)
+                {
+                    skipped += 1;
+                    done_bytes += sz;
+                    println!("@@PROGRESS step=ttpf done={done_bytes} total={total_bytes}");
+                    let _ = std::io::stdout().flush();
+                    continue;
+                }
+                if let Some(ref marker) = marker_opt
+                    && marker.exists()
+                {
+                    let _ = std::fs::remove_file(marker);
+                }
+                let t0 = Instant::now();
+                let cp_arg = marker_opt
+                    .as_deref()
+                    .map(|p| (p, checkpoint_token.as_str()));
+                let s = cook_ttpf_v2::cook_ttpf_v2_file_with_checkpoint_fast(
+                    src, &dst, cp_arg, &tables, level, threads,
+                )?;
+                tot_tex += s.textures_total;
+                tot_sparse_s += s.textures_sparse_single;
+                tot_sparse_a += s.textures_sparse_array;
+                tot_bit59 += s.textures_4kb_bit59;
+                tot_lin4k += s.textures_4kb_linear;
+                tot_chunks += s.rds5_chunks_out;
+                tot_in += s.bytes_in;
+                tot_out += s.bytes_out;
+                done_bytes += sz;
+                println!(
+                    "  [{:2}/{}] {:55} {:6} tex (sp1={} spA={} b59={} l4k={}) lut29={} {:.2} -> {:.2} MiB ({:.2}s)",
+                    idx + 1,
+                    files.len(),
+                    rel_slash,
+                    s.textures_total,
+                    s.textures_sparse_single,
+                    s.textures_sparse_array,
+                    s.textures_4kb_bit59,
+                    s.textures_4kb_linear,
+                    s.pc_lut32[29],
+                    s.bytes_in as f64 / (1024.0 * 1024.0),
+                    s.bytes_out as f64 / (1024.0 * 1024.0),
+                    t0.elapsed().as_secs_f64()
+                );
+                println!("@@PROGRESS step=ttpf done={done_bytes} total={total_bytes}");
+                let _ = std::io::stdout().flush();
+            }
+            let dt = total_start.elapsed().as_secs_f64();
+            println!(
+                "ALL {} TTPF_V2 DONE in {:.1}s ({:.1} MiB/s, skipped={}): {} textures (sp1={}, spA={}, bit59={}, lin4k={}), {} chunks, {:.3} GiB -> {:.3} GiB",
+                files.len(),
+                dt,
+                (tot_in as f64 / (1024.0 * 1024.0)) / dt.max(0.001),
+                skipped,
+                tot_tex,
+                tot_sparse_s,
+                tot_sparse_a,
+                tot_bit59,
+                tot_lin4k,
+                tot_chunks,
+                tot_in as f64 / (1024.0 * 1024.0 * 1024.0),
+                tot_out as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
+        Cmd::VerifyAllTtpfV2 { v2_root, threads } => {
+            let mut files = Vec::new();
+            collect_ttpfs(&v2_root, &mut files)?;
+            files.sort();
+            let t_all = Instant::now();
+            let mut tot_tex = 0usize;
+            let mut tot_levels = 0usize;
+            let mut tot_subs = 0usize;
+            let mut tot_valid = 0u64;
+            let mut tot_pad = 0u64;
+            let mut tot_bytes = 0u64;
+            let mut lut29_packs = 0usize;
+            for (idx, p) in files.iter().enumerate() {
+                let rel = p
+                    .strip_prefix(&v2_root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let t0 = Instant::now();
+                let s = cook_ttpf_v2::verify_ttpf_v2_file_parallel(p, threads)?;
+                tot_tex += s.textures_checked;
+                tot_levels += s.levels_checked;
+                tot_subs += s.subs_checked;
+                tot_valid += s.valid_bytes_checked as u64;
+                tot_pad += s.padding_bytes_checked as u64;
+                tot_bytes += s.file_bytes;
+                if s.pc_lut32[29] != 0 {
+                    lut29_packs += 1;
+                }
+                println!(
+                    "  [PASS {:2}/{}] {:55} {:6} tex {:6} lv {:7} subs {:.2} MiB lut29={} ({:.2}s)",
+                    idx + 1,
+                    files.len(),
+                    rel,
+                    s.textures_checked,
+                    s.levels_checked,
+                    s.subs_checked,
+                    s.file_bytes as f64 / (1024.0 * 1024.0),
+                    s.pc_lut32[29],
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            println!(
+                "ALL {}/{} TTPF_V2 VERIFIED PASS in {:.1}s: textures={} levels={} subs={} valid_bytes={} pad_zero_bytes={} total_bytes={} ({:.3} GiB) lut29_packs={}",
+                files.len(),
+                files.len(),
+                t_all.elapsed().as_secs_f64(),
+                tot_tex,
+                tot_levels,
+                tot_subs,
+                tot_valid,
+                tot_pad,
+                tot_bytes,
+                tot_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                lut29_packs,
             );
         }
         Cmd::VerifyInputs {

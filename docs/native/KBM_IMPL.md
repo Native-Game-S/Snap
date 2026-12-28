@@ -448,7 +448,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 基于 `master` 基线 `23e7526`（回滚 tag **`pre-kbm-r8`**），在独立工作树 `<worktree>/`（分支 `fix/kbm-r8`）提交代码修复 **`1b41d88`**（仅改 `runtime/platform/src/pc_kbm.rs` 与 `docs/native/bridge_inventory_items.md` 7 处行号；零新增桥、零伪造输入、零 per-action 白名单、零 `pe_relinker`/`gta6_native`/游戏逻辑改动、Xbox 手柄 100% 透传）：
 
 ### 16.1 BUG #12 / #14（P0 同根因）：交互式过场按住 `[LMB] 握手` / `[E] 提起布莱恩要金盆洗手` 无响应
-- **玩家证据（`<root>/证据_BUG单_20261225\{12,14}_a0001\`）**：
+- **玩家证据（`<bug-evidence>`）**：
   - `#12`（船长小屋 `mark_001`: `-2260.584:-5247.051:2.249`）：`doomsday.log` L3458→L4166 连续 55.2 s 锁死 `reason=pause`（`cap=0`）；
   - `#14`（杰森室内雨窗 `mark_005`: `-2351.051:-5525.740:6.474`）：`doomsday.log` L27351→L29052 连续 47.6 s 锁死 `reason=pause`（`cap=0`）。
 - **EXE 反汇编实锤根因**：
@@ -461,7 +461,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
   - 新增 `eval_pause_open(raw_pause_ui_open, settings_open, in_game_fallback)` 并在 `scene_active || faded_out` 时压制时钟空闲回退，防止过场/淡出误判 `pause=1`；保留主标题页（`ped_ptr == 0`）光标与菜单可用（`cursor_ui_active`）。
 
 ### 16.2 BUG #16（P1）：手持照片 / 笔记本检视按 `[X] 翻转` / `[Y] 显示文字` 无响应
-- **玩家证据（`<root>/证据_BUG单_20261225\16_a0001\`）**：
+- **玩家证据（`<bug-evidence>`）**：
   - 唐尼拖车内 `mark_003`（手持照片 `[X] 翻转 / [BKSP] 放进包里`）与 `mark_004/005`（手持笔记本 `[Y] 显示文字 / [X] 翻转 / [BKSP] 放进包里`）：全程处于 `reason=3d_active`（`cam_fov=0.13`，鼠标视角可动）；`BKSP`（`397/426`）经 `Always` / `eval_esc_dispatch` 正常生效，而 `X`（`398/427/386`）与 `Y`（`399/428/385`）属 `MenuAny` 被 `m3d=0` 拦截。
 - **EXE 反汇编实锤根因**：
   - 反汇编 `LABEL_TYPE_INSPECTTEXT_*`（`0x03084a70` / `0x03084940` / `0x01ff2620`）及手持物件提示虚表（`0x064b4b80` `ShowText`、`0x064b31e0` `Flip`、`0x064b1d60` `Stow`、`0x064b55c0/0x064b5ae0` `Prev/NextPage`）：
@@ -765,3 +765,39 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
      - **第 14 轮 + `KBM1-M1` 完整非回归**：`RAlt` 0 反应；`LAlt` 呼出伴侣/切换界面（`out_f27326_t42.3s.png`，`active=1 cur=Some(Jason) sup=0x1f`），右滑选中露西娅（`sel=Some(Lucia) armed=1`），镜头偏移 `0.00°`，松手脉冲 `42`×3+`41`×2 后干净复位（`out_f27417_t44.3s.png`，`sup=0x00`）。
   3. **`r15_waitress_bug32_r14_bug29`**（`ExitCode=0`）确认 `save_waitress` 实为“9 个月前”咖啡馆女侍者过场；**`r15_city_drive_inveh_bug29_bug32f`** 完成全部 18 s 脚本并落盘 `KBM_DIAG_SUMMARY`/`4` 张 1440p 截图（传送落在人行道，前车距 ~30 m 未上车），退场后 31 ms 偶现既有 `pc_bink.rs:297` 停机上传竞态（与本轮 KBM 无关，PRE/POST HC 均 `0.02 ms PASS`）。
 - **诚实未覆盖边界**：见 [`OPEN_ISSUES.md`](OPEN_ISSUES.md) 2026-12-28 第 15 轮条目。
+
+---
+
+## 23. 第 16 轮：伴侣/切角色菜单原生头像高亮（`UiHudDataProvider._characterSwitchData`）、第 2 章双主角双向实机切镜与持机 3D 道具防误拦（分支 `feat/kbm-pc-redesign`，对齐 `master fe27986`，回滚 tag `pre-kbm-r16 = 0f7506e`，代码提交 `7e2d9cf`）
+
+### 23.1 对齐主干与零新增侵入边界
+- 先于旧 `HEAD = 0f7506e` 打回滚 tag `pre-kbm-r16`，再 fast-forward 对齐 `master fe27986`（含 `0.1.0` 合入及主窗口第 17 轮 `R2-09` PC Native v2 全量切换）。
+- 本轮全部实现均在 `runtime/platform/src/{pc_phone_probe.rs,pc_kbm.rs}`（类别：`平台服务`），**0 新增 EXE 补丁（`1,502 → 1,502`）、0 新增桥特征标记（`5 → 5`）、0 新增 DLL 导出、0 自绘叠层、0 猜测偏移**。
+
+### 23.2 原生头像高亮 DataBinding 路径（复用既有 RAGE9 `fwui` + Script DataBinding 基础设施）
+1. **动态反射解析（零硬编码偏移，复用既有 `BindScriptClassToUI 0x044ccf63` 挂钩 + `g_ScriptDataBindingMap 0x09e24948` + `ScriptReflectionMgr 0x09e24db0`）**：
+   - 在 `pc_phone_probe.rs` 新增 `UiHudDataProvider`（CS `0xc7258f1e` / LO `0x67baad20`）→ `_characterSwitchData`（CS `0x376fec68` / LO `0x7d49096a`）反射解析与绑定缓存（`HUD_CHAR_SWITCH_BOUND` / `ensure_character_switch_highlight_bound_on_game_thread`）；
+   - 运行时动态解析并核验子对象布局：`mode=ref, sw_off=0x20, sub_tid=0x112824c0, jason_off=0x5c, lucia_off=0x1c, jstate=0x60, lstate=0x20, vis=0x08`（与 `data.rpf:602#824` 及 `story000_script.rpf@0x18000#r366` 字节码 `op 57 54`/`op 57 14`/`op 57 8c` [`+8` 对象头偏移] 完全吻合）；
+   - 经 `ScriptVmGcScope::enter` 在主游戏线程写入 `_jasonHighlighted` / `_luciaHighlighted` 布尔字段，并调用原生 `NOTIFY_SCRIPT_DATA_FIELD_CHANGED`（`0x0038_77d0` + `0x0078_7a70`）通知 `fwui` 刷新，支持 `PortraitHighlightCmd::{Inactive, HighlightJason, HighlightLucia, Clear}` 全四态切换（左滑杰森亮框、右滑露西娅亮框、回滑取消双暗、命令/叠层打断/失焦/退出全复位），手柄模式 `Inactive` 零触碰原版状态。
+2. **第 2 章实机捕获并根治的 2 项真实缺陷**：
+   - **缺陷 #1 — 松手补发 `41` 脉冲反而翻转清零高亮、致 `r366` 不触发切人**：
+     - 离线反汇编 `story000_script.rpf@0x18000#r366` 实锤 RAGE 原生切角色状态机：① `ON_PRESS(42)`（`0x30f7cc`）将当前主角高亮置 `1`；② `41`（`PROMPT_41_RB 0x98e6e599`）的回调 **`0x08eee6..0x08ef7f`**（全函仅 41 条指令）**只负责翻转** `_jasonHighlighted = !_jasonHighlighted` 与 `_luciaHighlighted = !_luciaHighlighted` 并播放提示音，**绝不执行切人**；③ 真正执行切人的是 `ON_RELEASE(42)`（**`0x30fb27..0x30fe6f`**），它先读 `sub_obj + 0x94`（`allow`）与目标主角高亮位，再校验可用态并调用 `0x04bc6130(0xa1d3a97d, ...)` 发起切人，随后 `0x30fdcb → 0x258150` 自动清零双高亮。
+     - 旧实现松手发 `41` 脉冲会把已写好的目标高亮翻转回 `0`，且松手立即发 `Clear` 抢在 `42` 释放前清零。
+     - **纯原生修复**：`PartnerMenuInputs` 增 `char_switch_highlight_bound: bool`，`PartnerMenuOutputs` 增 `confirm_via_highlight_release: bool`。当 `Switch41` 且高亮绑定已就绪时，武装态松开左 Alt **直接保持目标高亮并立即释放 `42`（`emit_show_42=false, emit_switch_pulse=None`，零 `41` 翻转脉冲、零提前 `Clear`）**，交由原版 `r366 0x30fb27` 原生拉起切镜并由 `0x258150` 自动清零；未绑定时的兜底脉冲路径以及 `Emergency703` / `Switch706` 脉冲路径完整保留。
+   - **缺陷 #2 — 第 2 章出生待机手持 3D 手机道具触发 `phone_open=true` 误拦左 Alt / 瞄准射击 / Esc 暂停**：
+     - RX 9070 `r16_ch2_sarc0015_real_switch_v2` 捕获：Jason 读档出生若随机播放低头看手中 3D 手机道具的待机动画（屏幕无任何交互手机 UI），RAGE 为渲染 3D 机身屏幕会打开 `HASH_UI_CELLPHONE`（`open=1, st=0xc44a10d7 != 0x4aa67983`），但**从未激活 `M.bin`（`0x3ec0..0x4560`）手机输入上下文**（全 303 个正常徒步动作含 `41/42/51/52/309` 保持启用，`46/47/0x8f87bfd6` 均为 `0`），而旧 `is_phone_ui_active()` 仅查 `open && st != 0x4aa67983`，导致 43+ 秒内误判 `phone_open=true` 拦死左 Alt 伴侣菜单、瞄准/开火/近战与 Esc 暂停。
+     - **纯原生修复**：拆分 `is_phone_ui_app_open(base)`（仍供 `pc_phone_probe::poll_on_game_thread` 注入原生 `"Mod"` 瓷砖）与 `eval_phone_input_interactive(comp_open, comp_state, phone_input_ctx_active)`，`is_phone_ui_active(base)` 要求同时命中 RAGE 原生 `M.bin 0x3ec0..0x4560` 手机输入上下文（`is_action_enabled(46) || is_action_enabled(47) || is_action_node_enabled(HASH_ACTION_CELLPHONE_ZOOM 0x8f87bfd6)`）。
+
+### 23.3 离线门禁与 RX 9070 隔离桌面实机验收（`build/runs/kbm_r16/`，`WinSta0\gta6-bench HDESK+PEB`，PRE/POST HC `0.02–0.03 ms PASS`）
+- **离线门禁**：
+  - `cargo test --release --offline --locked -p gta6_platform --lib`：**`121/121 PASS`**（较 `fe27986` `118/118` 新增 3 项第 16 轮专项单测：`test_r16_partner_portrait_highlight_four_states_cancel_abort_and_reset`、`test_r16_partner_switch41_release_confirms_via_native_highlight_without_41_inversion_pulse`、`test_r16_ambient_phone_prop_vs_interactive_phone_overlay_partner_menu`）；
+  - `python tools/arch_guard/bridge_guard.py --report --check-inventory`：**`EXIT 0`**（`runtime/ = 173,891` 行 [`minidump.rs=183, native=121,713, platform=51,995`]，桥特征标记 **`5`** [`DepthUavBlitter: 5`, **0 新增**]，`4B=410 / 5B=1,502` [**0 新增**]，`subst=0`，Xbox 导出 `0`，`R2=1 [R2-07 仅 T1]`）。
+- **RX 9070 隔离桌面 2560×1440 1:1 实机验收（全趟 `ExitCode=0`、`d3d12_errors=0`、`cold_compile=0`、`load_miss(fg)=0`、`fg_disk_hit=0`、`fg_fresh_pso=0`、搬运全 `0` [`upring=0.0M`, `big0_cp=0.00M/f`, `reup=0/0.0ms`, `nat_desc=(0,0,unres=0)`, `dc=0/0.0ms`]）**：
+  1. **第 2 章双主角双向实机切镜闭环（`r16_ch2_sarc0015_real_switch_v5`，用户提供存档 `SARC0015 (自动保存) 穿城而过`，`steady_30_60s=19.80 ms/f [50.52 fps]`）**：
+     - 4 态头像高亮（`jstate=1, lstate=1, vis=2, allow=1`）：右滑高亮露西娅（`out_f25022_t26.1s.png`）→ 回滑取消双暗（`out_f25081_t27.4s.png`）→ 左滑高亮杰森（`out_f25139_t28.7s.png`）→ 再右滑高亮露西娅武装（`out_f25193_t30.0s.png`），同步渲染 `[Mouse_Move]` 与 `与两人会面 [E]`；
+     - **Jason → Lucia 实机切镜**：`80.666s` 松开左 Alt 以原生 `hl_rel=1 hl_bnd=1, emit42=0, pulse=None` 触发切人，`81.759s` `[PRINT_POS] sw=1` 坐标自户外 `(-464.178, 1233.884, 3.410)` 跳入 `201公寓` 内露西娅 `(-467.536, 1236.311, 8.036)`，截图捕获切镜闪光（`out_f25274_t31.8s.png`）、到场露西娅徽章（`out_f25385_t34.0s.png`）与稳态实操（`out_f25749_t41.0s.png`）；
+     - **Lucia → Jason 实机切回**：`97.170s` 露西娅态自动识别 `cur=Some(Lucia)`，左 Alt 左滑高亮杰森（`out_f26137_t48.6s.png`，`jason=0->1, lucia=1->0`），`100.176s` 松手 `hl_rel=1` 触发 `sw=1` 并切回公寓楼梯间杰森 `(-482.043, 1229.175, 5.917)`（切镜闪光 `out_f26262_t51.5s.png`、落地杰森徽章 `out_f26442_t55.0s.png`）。
+  2. **第 1 章 4 态高亮 + 地图 `M` 打断 + 真实交互手机拦截左 Alt + 30 s 稳态非回归**：
+     - `r16_city_1209_final_verify`（`ExitCode=0`）：实证第 1 章 4 态头像高亮（`out_f24812_t14.1s.png`）与按住左 Alt 期间按 `M` 切出大地图（`out_f25421_t21.0s.png`）瞬间执行 `hud_highlight cmd=Clear (lucia=1->0)` 且 `partner_menu` 干净打断零误切；
+     - `r16_city_center_phone_and_steady`（`ExitCode=0`，`city_center` 2560×1440 1:1 30 s 稳态 **`16.36 ms/f [61.13 fps]`**，`1% low=30.80 ms, max=48.88 ms, >50 ms=0`）：实证短按 `UP` 注入原生 `"Mod"` 瓷砖（`count=10->11`）并进入真实交互手机 `phone=1 (raw=1 vis=1 st=0xedd9eccd ctx=1/1/1)`（`out_f25954_t26.8s.png`），期间按 `LALT` 被干净拦截零误呼伴侣菜单。
+- **诚实未覆盖边界**：见 [`OPEN_ISSUES.md`](OPEN_ISSUES.md) 2026-12-28 第 16 轮条目（伴侣遇险紧急切人 `703` 因存档包 10 槽均非交战遇险瞬间，保持单测覆盖、实机遇险点位待实战存档复测）。

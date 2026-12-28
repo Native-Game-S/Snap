@@ -165,28 +165,14 @@ impl SgaImageSpec {
         }
     }
 
-    fn xg_layout_code(&self) -> u32 {
+    fn pc_cooked_layout_code(&self) -> u32 {
         if (self.flags_0c & 0x80) != 0 {
             return crate::tex_cooked::LAYOUT_PC_D3D12_FOOTPRINT;
         }
-        let is_uav_only_2d_ff =
-            (self.usage_flags & 0xe0) == 0x80 && self.swizzle_code == 0xff && self.dim_code == 1;
-        if self.swizzle_code != 0 && is_uav_only_2d_ff {
-            return 0x102;
-        }
-        if (self.flags_0c & 0x08) != 0 {
-            return if self.swizzle_code == 0 { 0x100 } else { 0 };
-        }
         if (self.flags_0c & 0x10) != 0 {
-            return 0x10a;
+            return crate::tex_cooked::LAYOUT_PC_V2_SPARSE;
         }
-        if self.swizzle_code == 0 {
-            0x100
-        } else if self.swizzle_code == 0xff {
-            1
-        } else {
-            0x100 | (self.swizzle_code as u32)
-        }
+        crate::tex_cooked::LAYOUT_PC_V2_LINEAR
     }
 
     fn to_d3d12_resource_desc(&self) -> D3D12_RESOURCE_DESC {
@@ -2667,7 +2653,7 @@ fn materialize_cooked_on_image_ex(
         depth_or_array: ispec.depth_or_array.max(1),
         mips: ispec.mips.max(1),
         format: ispec.format,
-        layout: ispec.xg_layout_code(),
+        layout: ispec.pc_cooked_layout_code(),
     };
     let (res, _native_flags, init_state, init_layout, cooked, async_submitted) =
         crate::tex_cooked::create_for_image_with_owner_ex(
@@ -3773,46 +3759,7 @@ pub fn get_depth_companion_write_params(
 // `0x055acdd0` (`GetTexelOffset`), `0x02484b70` (`CopyInto`), `0x00979e30` (`CopyFrom`).
 // =============================================================================
 
-fn build_tex_layout(d: &SgaImageSpec, force_64kb: bool) -> Option<crate::tex_layout::Texture> {
-    use crate::tex_layout::{Dimension, Swizzle, Texture, TextureDesc};
-    let dim_e = match d.dim {
-        2 => Dimension::Tex1d,
-        3 => Dimension::Tex2d,
-        4 => Dimension::Tex3d,
-        _ => return None,
-    };
-    let lcode = d.xg_layout_code();
-    let swizzle = if force_64kb {
-        Swizzle::SW_64KB_S
-    } else if lcode == 1 || lcode == 0 {
-        Swizzle::LINEAR
-    } else if (lcode & !0xFF) == 0x100 {
-        Swizzle(lcode & 0xFF)
-    } else {
-        Swizzle::LINEAR
-    };
-    let mut w = d.width.max(1);
-    let mut h = d.height.max(1);
-    if matches!(d.format, 70..=84 | 94..=99) && d.dim >= 3 {
-        w = (w + 3) & !3;
-        h = (h + 3) & !3;
-    }
-    Texture::new(&TextureDesc {
-        dimension: dim_e,
-        width: w,
-        height: h,
-        depth_or_array: d.depth_or_array.max(1) as u32,
-        mips: d.mips.max(1) as u32,
-        format: d.format,
-        samples: d.samples.max(1),
-        swizzle,
-    })
-    .ok()
-}
-
 /// Pure PC Native v2 `SparseTilingInfo` entry (shared `pc_v2_layout`, ZERO `tex_layout`, ZERO GPU calls).
-/// Kept explicitly separate from default legacy `0x50` `query_sparse_tiling` until full R2-09 cutover.
-#[allow(dead_code)]
 pub fn query_sparse_tiling_pc_v2(img_desc: *const u8, out_info: *mut u8) -> u8 {
     match unsafe { crate::pc_v2_tex::query_sparse_tiling_pc_v2_raw(img_desc, out_info) } {
         Ok(()) => 1,
@@ -3820,102 +3767,10 @@ pub fn query_sparse_tiling_pc_v2(img_desc: *const u8, out_info: *mut u8) -> u8 {
     }
 }
 
-/// Replaces `0x003441f0` (fills 32B `SparseTilingInfo` directly without `XGCreateTextureComputer`).
-/// Legacy `0x50` default path retained intact until R2-09 full cutover.
+/// Replaces `0x003441f0` (fills 32B `SparseTilingInfo` directly using pure PC Native v2 `pc_v2_layout`,
+/// ZERO `XGCreateTextureComputer`, ZERO Xbox `tex_layout` math).
 pub extern "C" fn query_sparse_tiling(img_desc: *const u8, out_info: *mut u8) -> u8 {
-    use crate::tex_layout::{Dimension, Layout, Swizzle};
-    if img_desc.is_null() || out_info.is_null() {
-        return 0;
-    }
-    if (unsafe { *img_desc.add(0x0c) } & 0x10) == 0 {
-        return 0;
-    }
-    let spec = unsafe { SgaImageSpec::from_raw(img_desc, 8) };
-    let Some(tex) = build_tex_layout(&spec, false) else {
-        return 0;
-    };
-    let Some(p0) = tex.planes.first() else {
-        return 0;
-    };
-    let fallback_layout;
-    let l = if p0.layout.desc.swizzle.block_log2() == Some(16) {
-        &p0.layout
-    } else {
-        let mut d64 = p0.layout.desc;
-        d64.swizzle = Swizzle::SW_64KB_S;
-        match Layout::new(&d64) {
-            Ok(built) => {
-                fallback_layout = built;
-                &fallback_layout
-            }
-            Err(_) => &p0.layout,
-        }
-    };
-    let total_mips = (l.mips.len() as u32).max(1);
-    let is_3d = l.desc.dimension == Dimension::Tex3d;
-    let array_slices = if is_3d { 1 } else { l.slices.max(1) };
-    let tiles_per_slice = if is_3d {
-        (l.size.div_ceil(65536)).max(1) as u32
-    } else {
-        (l.slice_size.div_ceil(65536)).max(1) as u32
-    };
-    let total_tiles = tiles_per_slice.saturating_mul(array_slices).max(1);
-    let mut num_std = l.first_tail_mip.min(total_mips);
-    let mut num_packed = total_mips.saturating_sub(num_std);
-    if num_packed > 0 && num_std > 5 {
-        num_packed += num_std - 5;
-        num_std = 5;
-    } else if num_packed == 0 && num_std > 6 {
-        num_packed = num_std - 5;
-        num_std = 5;
-    }
-    unsafe { std::ptr::write_bytes(out_info, 0, 32) };
-    let total_m = (num_std + num_packed) as u8;
-    let std_m = num_std as u8;
-    unsafe {
-        *out_info.add(0x18) = total_m;
-        *out_info.add(0x19) = std_m;
-    }
-    let slots_needed = num_std + u32::from(num_packed > 0);
-    if slots_needed >= 7 {
-        return 0;
-    }
-    let mut sum_std_tiles = 0u32;
-    for mip in 0..num_std {
-        let m = &l.mips[mip as usize];
-        let mut w_tiles = (m.pitch / l.block[0].max(1)).max(1);
-        let h_tiles = (m.rows / l.block[1].max(1)).max(1);
-        let d_tiles = if is_3d {
-            (m.depth_pitch / l.block[2].max(1)).max(1)
-        } else {
-            1
-        };
-        if is_3d && d_tiles > 1 {
-            w_tiles = w_tiles.saturating_mul(d_tiles);
-        }
-        let start_tile = (m.offset / 65536) as u32;
-        sum_std_tiles = sum_std_tiles.saturating_add((h_tiles & 0xFF).saturating_mul(w_tiles));
-        let packed = ((h_tiles & 0xFF) << 24) | ((w_tiles & 0xFF) << 16) | (start_tile & 0xFFFF);
-        unsafe { std::ptr::write_unaligned(out_info.add((mip as usize) * 4) as *mut u32, packed) };
-    }
-    let is_3d_desc = unsafe { *img_desc.add(6) } == 3;
-    let img_slices = if is_3d_desc {
-        1u16
-    } else {
-        unsafe { std::ptr::read_unaligned(img_desc.add(4) as *const u16) }.max(1)
-    };
-    let tps = total_tiles / (img_slices as u32);
-    unsafe {
-        std::ptr::write_unaligned(out_info.add(0x1a) as *mut u16, total_tiles as u16);
-        std::ptr::write_unaligned(out_info.add(0x1c) as *mut u16, tps as u16);
-        std::ptr::write_unaligned(out_info.add(0x1e) as *mut u16, img_slices);
-        if total_m > std_m {
-            let packed_t = tps.saturating_sub(sum_std_tiles);
-            *out_info.add((std_m as usize) * 4 + 2) = packed_t as u8;
-            *out_info.add((std_m as usize) * 4 + 3) = 1;
-        }
-    }
-    1
+    query_sparse_tiling_pc_v2(img_desc, out_info)
 }
 
 /// Inline `sub_base_off` storage inside `sga::TextureMapper`'s unused alignment padding
@@ -3968,7 +3823,7 @@ pub extern "C" fn tex_mapper_init(
     let slice_pitch = row_pitch.saturating_mul(rows);
     let sub_size = slice_pitch.saturating_mul(depth);
     let sub_base_off = fp.Offset as usize;
-    let bpe = crate::tex_layout::format(spec.format).map_or(4, |f| f.bytes as usize);
+    let bpe = crate::pc_v2_tex::dxgi_format_bytes_block(spec.format).map_or(4, |(b, _)| b as usize);
     let mips_in_img = unsafe { *img_desc.add(0x0a) } as u32;
     let subresource = slice.saturating_mul(mips_in_img.max(sl.mips)).saturating_add(mip);
 
@@ -4188,16 +4043,45 @@ pub fn tex_stream_alloc_info_pc_v2(
     Ok(swizzle_code)
 }
 
-/// Replaces `0x051fbd80` (`sga::GetImageStreamedByteSize` — archive decompression / virtual
-/// memory byte footprint for read-only `.rpf` / `.ttpf` streamed textures; real PC VRAM resources
-/// call Windows `ID3D12Device::GetResourceAllocationInfo` directly).
+fn tex_stream_alloc_info_pc_linear_standard(
+    img_desc: *const u8,
+    out_size: *mut u32,
+    out_align: *mut u32,
+) -> Result<u8, crate::pc_v2_layout::LayoutReject> {
+    let Some((desc, swizzle_code, _)) =
+        (unsafe { crate::pc_v2_tex::pc_tex_desc_from_img_desc(img_desc) })
+    else {
+        return Err(crate::pc_v2_layout::LayoutReject::InvalidExtent {
+            width: 0,
+            height: 0,
+            depth_or_array: 0,
+            mips: 0,
+        });
+    };
+    let (sz, align) = crate::pc_v2_tex::stream_alloc_info_pc_linear_standard(&desc)?;
+    unsafe {
+        if !out_size.is_null() {
+            *out_size = sz;
+        }
+        if !out_align.is_null() {
+            *out_align = align;
+        }
+    }
+    Ok(swizzle_code)
+}
+
+/// Replaces `0x051fbd80` (`sga::GetImageStreamedByteSize` — pure native PC allocation sizing:
+/// - `.rpf9` (`flags_0c & 0x80`): D3D12 linear footprint total (`pc_d3d12_total_bytes`),
+/// - `.ttpf` (`flags_0c & 0x40`): pure PC Native v2 layout (`pc_v2_tex::stream_alloc_info_pc_v2`),
+/// - runtime CPU-filled SRV (`usage == 8`, `samples == 1`): pure `GetCopyableFootprints` spec,
+/// - VRAM RenderGraph / RT / DSV / UAV / MSAA targets: native `ID3D12Device::GetResourceAllocationInfo`).
+/// ZERO `tex_layout` / Xbox addrlib math.
 pub extern "C" fn tex_stream_alloc_info(
     img_desc: *const u8,
     usage: u32,
     out_size: *mut u32,
     out_align: *mut u32,
 ) -> u8 {
-    use crate::tex_layout::{Dimension, Swizzle, Texture, TextureDesc};
     if img_desc.is_null() {
         return 0;
     }
@@ -4208,6 +4092,7 @@ pub extern "C" fn tex_stream_alloc_info(
         cw = (cw + 3) & !3;
         ch = (ch + 3) & !3;
     }
+    // 1. Offline-cooked `.rpf9` linear texture (`flags_0c & 0x80`)
     if (spec.flags_0c & 0x80) != 0 {
         let cspec = crate::tex_cooked::CookedTexSpec {
             dimension: spec.dim,
@@ -4232,46 +4117,72 @@ pub extern "C" fn tex_stream_alloc_info(
         }
         return spec.swizzle_code;
     }
-    let dim_e = match spec.dim {
-        2 => Dimension::Tex1d,
-        3 => Dimension::Tex2d,
-        4 => Dimension::Tex3d,
-        _ => Dimension::Tex2d,
-    };
-    let is_uav_only_2d_ff =
-        (usage & 0xe0) == 0x80 && spec.swizzle_code == 0xff && spec.dim_code == 1;
-    let swizzle = if spec.swizzle_code == 0 && (spec.flags_0c & 0x10) == 0 {
-        Swizzle::LINEAR
-    } else if is_uav_only_2d_ff {
-        Swizzle(2)
-    } else if (spec.flags_0c & 0x10) != 0 {
-        Swizzle(10) // SW_64KB_D (matches cook_ttpf.rs:51 & xg_layout_code 0x10a)
-    } else if spec.swizzle_code != 0 && spec.swizzle_code != 0xff {
-        Swizzle(spec.swizzle_code as u32)
-    } else {
-        Swizzle::SW_4KB_S
-    };
-    let (w, h) = if (spec.flags_0c & 0x40) != 0 {
-        (spec.width.max(1), spec.height.max(1))
-    } else {
-        (cw, ch)
-    };
-    let (sz, align) = match Texture::new(&TextureDesc {
-        dimension: dim_e,
-        width: w,
-        height: h,
-        depth_or_array: spec.depth_or_array.max(1) as u32,
-        mips: spec.mips.max(1) as u32,
-        format: spec.format,
-        samples: spec.samples.max(1),
-        swizzle,
-    }) {
-        Ok(t) => {
-            let a = t.alignment.max(4096);
-            let s = (t.size.max(4096) + a - 1) & !(a - 1);
-            (s as u32, a as u32)
+    // 2. Offline-cooked `.ttpf` PC Native v2 texture (`flags_0c & 0x40`)
+    if (spec.flags_0c & 0x40) != 0 {
+        if let Ok(swz) = tex_stream_alloc_info_pc_v2(img_desc, out_size, out_align) {
+            return swz;
         }
-        Err(_) => (65536u32, 65536u32),
+    }
+    // 3. Runtime CPU-filled SRV-only texture paired with `TextureMapper` (`0x0274c561` DDS/JPG/PNG)
+    if (spec.flags_0c & 0xC0) == 0
+        && (usage & 0x08) != 0
+        && (usage & 0xE0) == 0
+        && spec.samples <= 1
+        && (spec.flags_0c & 0x10) == 0
+    {
+        if let Ok(swz) = tex_stream_alloc_info_pc_linear_standard(img_desc, out_size, out_align) {
+            return swz;
+        }
+        if let Some(g) = device::gpu()
+            && let Some(sl) = compute_native_copyable_footprints(g, &spec)
+        {
+            let sz = ((sl.total_bytes.max(4096) + 4095) & !4095) as u32;
+            unsafe {
+                if !out_size.is_null() {
+                    *out_size = sz;
+                }
+                if !out_align.is_null() {
+                    *out_align = 4096;
+                }
+            }
+            return spec.swizzle_code;
+        }
+    }
+    // 4. Native VRAM resource sizing (15 RenderGraph / RT / DSV / UAV / MSAA pool callers)
+    let (sz, align) = if let Some(g) = device::gpu() {
+        let rd = spec.to_d3d12_resource_desc();
+        let info = unsafe {
+            g.device
+                .GetResourceAllocationInfo(0, std::slice::from_ref(&rd))
+        };
+        if info.SizeInBytes != 0 && info.SizeInBytes != u64::MAX {
+            let a = info.Alignment.max(4096);
+            let s = (info.SizeInBytes.max(4096) + a - 1) & !(a - 1);
+            (s.min(u32::MAX as u64) as u32, a.min(u32::MAX as u64) as u32)
+        } else {
+            (65536u32, 65536u32)
+        }
+    } else if let Ok(swz_ok) = tex_stream_alloc_info_pc_v2(img_desc, out_size, out_align) {
+        return swz_ok;
+    } else {
+        let (bpe, blk) =
+            crate::pc_v2_tex::dxgi_format_bytes_block(spec.format).unwrap_or((4, 1));
+        let ew = cw.div_ceil(blk) as u64;
+        let eh = ch.div_ceil(blk) as u64;
+        let est = ew
+            .saturating_mul(eh)
+            .saturating_mul(spec.depth_or_array.max(1) as u64)
+            .saturating_mul(spec.samples.max(1) as u64)
+            .saturating_mul(bpe as u64)
+            .saturating_mul(if spec.mips > 1 { 4 } else { 3 })
+            / 3;
+        let a = if (spec.flags_0c & 0x10) != 0 || spec.samples > 1 {
+            65536u64
+        } else {
+            4096u64
+        };
+        let s = (est.max(a) + a - 1) & !(a - 1);
+        (s.min(u32::MAX as u64) as u32, a as u32)
     };
     unsafe {
         if !out_size.is_null() {

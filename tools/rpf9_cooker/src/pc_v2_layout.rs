@@ -50,14 +50,55 @@ pub const ETPF_PC_NATIVE_V2_MARKER: u8 = 0x52;
 pub const G6T2_MAGIC: &[u8; 4] = b"G6T2";
 pub const G6T2_VERSION: u32 = 2;
 pub const G6T2_FLAGS_PC_V2: u32 = 1;
+/// Exact byte size of the `G6T2 v2` metadata block (16B header + 32 x u32 `pc_lut32`).
+pub const G6T2_BLOCK_LEN: usize = 16 + 32 * 4;
 
-/// Exact 32-entry streaming-level byte-size LUT at RVA `0x065352f0` (`0x051fb9b5`).
-/// Slots `29..32` are unused zero slots on Xbox and available for PC Native v2 extensions (e.g. `57344`).
+/// Byte offset of the 144-byte `G6T2 v2` metadata block inside uncompressed chunk 0.
+/// Placed at the tail `[c0_uncomp_len - G6T2_BLOCK_LEN .. c0_uncomp_len)` so RAGE's
+/// original ETPF chunk-0 metadata (64-bit texture hash & name tables immediately following
+/// `16 + tex_count * 16`) is preserved byte-for-byte with zero offset shift.
+#[inline]
+pub fn g6t2_block_offset(c0_uncomp_len: usize, tex_count: usize) -> Option<usize> {
+    let desc_end = 16usize.checked_add(tex_count.checked_mul(16)?)?;
+    let g6_off = c0_uncomp_len.checked_sub(G6T2_BLOCK_LEN)?;
+    (g6_off >= desc_end).then_some(g6_off)
+}
+
+/// Exact 32-entry retail Xbox streaming-level byte-size LUT at RVA `0x065352f0` (`0x051fb9b5`).
+/// Slots `29..32` are unused zero slots on Xbox.
 pub const TTPF_4KB_LEVEL_SIZE_LUT: [usize; 32] = [
     0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 45056, 49152, 65536, 98304, 131072,
     196608, 262144, 524288, 1048576, 2097152, 4194304, 90112, 73728, 327680, 393216, 589824,
     786432, 1114112, 1572864, 2162688, 0, 0, 0,
 ];
+
+/// Global PC Native v2 32-entry streaming-level byte-size LUT shared identically by
+/// `doomsday.exe` (`.rdata 0x065352f0`, patched by `pe_relinker`) and every `.ttpf` `G6T2::pc_lut32`.
+/// - Slots `0..29`: identical to retail Xbox `TTPF_4KB_LEVEL_SIZE_LUT[0..29]` (every entry `>= 0x18001`
+///   is strictly 64 KiB aligned, used by Cat B `bit59=1` cubemaps via `pc_v2_bit59_lut_ceil`).
+/// - Slots `29..32`: `[36864, 61440, 126976]` (`36 KiB`, `60 KiB`, `124 KiB`) providing exact matches
+///   for all 267,300 Cat D `bit59=0 has_lut=1` 4 KiB coarsest-first streaming textures across all 57 packs.
+pub const PC_V2_GLOBAL_LUT32: [usize; 32] = [
+    0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 45056, 49152, 65536, 98304, 131072,
+    196608, 262144, 524288, 1048576, 2097152, 4194304, 90112, 73728, 327680, 393216, 589824,
+    786432, 1114112, 1572864, 2162688, 36864, 61440, 126976,
+];
+
+/// Bitmask of the four 5-bit LUT indices inside ETPF `hi` (bits `21..51`, matching `0x051fb993`).
+pub const ETPF_HI_LUT_MASK: u64 = 0x0007_FFFF_FFE0_0000;
+
+/// Bitmask of `lo[56..59]` (`small_pool_max_level`: levels `1..=sw` use non-virtual small/linear
+/// allocator `0x04fd2840`; levels `sw+1..=n_levels` use 64 KiB `Pool1_alloc` at `0x0221b9e0`).
+pub const ETPF_LO_SMALL_POOL_LV_MASK: u64 = 0x0700_0000_0000_0000;
+
+/// Bitmask of `hi[53..57]` (Pool1 4 KiB base slack offset `[entry + 0x30] = ((hi >> 41) & 0xF000)`,
+/// added to 64 KiB `pool_base` at `0x00122e6e`, `0x00122f57`, `0x043c4c89` so `ext_ptr + total_bytes`
+/// lands cleanly on `pool_base + align_up_64k(total_bytes)`).
+pub const ETPF_HI_BASE_OFF_4K_MASK: u64 = 0x01E0_0000_0000_0000;
+
+/// Exact threshold (`0x18001` = 96 KiB + 1B) in `0x051fb96b` (`cmp r8d, 0x18001; cmovb eax, r8d`)
+/// above which `[entry + 0x2c]` is rounded up to 64 KiB for `Pool1_alloc` (`0x0221ba07: shr rax, 16`).
+pub const RAGE_POOL1_MIN_BYTES: usize = 0x18001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rds5Chunk {
@@ -99,6 +140,18 @@ fn zlib_compress_v2(src: &[u8], level: i32) -> Result<Vec<u8>, String> {
     let len = slice.len();
     out.truncate(len);
     Ok(out)
+}
+
+/// Compresses one PC Native v2 RDS5 chunk identically to `write_pc_v2_ttpf_archive_with_level`:
+/// returns `(8, compressed)` if strictly smaller than `src`, else `(0, src.to_vec())`.
+#[allow(dead_code)]
+pub fn zlib_compress_v2_chunk(src: &[u8], level: i32) -> Result<(u8, Vec<u8>), String> {
+    let comp = zlib_compress_v2(src, level)?;
+    if comp.len() < src.len() {
+        Ok((8, comp))
+    } else {
+        Ok((0, src.to_vec()))
+    }
 }
 
 pub const D3D12_ROW_PITCH_ALIGN: u64 = 256;
@@ -976,6 +1029,41 @@ pub fn encode_pc_v2_sparse_tiling_info_32b(
     Ok(out)
 }
 
+/// Finds the smallest entry in `PC_V2_GLOBAL_LUT32[1..29]` that is `>= required_bytes`.
+///
+/// Every entry in `1..29` is 4 KiB aligned AND strictly 64 KiB aligned whenever `>= 0x18001`,
+/// ensuring Cat B (`bit59=1`) self-contained multi-LOD cubemaps never need per-pack LUT drift
+/// and always satisfy RAGE's 64 KiB alignment invariant.
+pub fn pc_v2_bit59_lut_ceil(required_bytes: usize) -> Result<(usize, usize), LayoutReject> {
+    if required_bytes == 0 {
+        return Err(LayoutReject::Bit59LutTableFull { required_bytes: 0 });
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (i, &v) in PC_V2_GLOBAL_LUT32.iter().enumerate().take(29).skip(1) {
+        if v >= required_bytes && best.map_or(true, |(_, bv)| v < bv) {
+            best = Some((i, v));
+        }
+    }
+    best.ok_or(LayoutReject::Bit59LutTableFull { required_bytes })
+}
+
+/// Finds the exact slot `1..32` in `pc_lut32` matching `required_bytes` (never uses slot 0).
+pub fn pc_v2_exact_lut_index(
+    pc_lut32: &[usize; 32],
+    required_bytes: usize,
+) -> Result<usize, LayoutReject> {
+    if required_bytes == 0 {
+        return Err(LayoutReject::Bit59LutTableFull { required_bytes: 0 });
+    }
+    pc_lut32
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, v)| **v == required_bytes)
+        .map(|(i, _)| i)
+        .ok_or(LayoutReject::Bit59LutTableFull { required_bytes })
+}
+
 /// Pure PC v2 `bit59=1` multi-LOD 4 KiB level layout (strictly validates LUT32 against PC footprints).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PcV2Bit59Level {
@@ -1030,12 +1118,13 @@ pub fn compute_pc_v2_bit59_levels(
             sh_desc.format,
         )?;
         let required_bytes = align_pc_v2_4kb_span(linear.total_bytes);
-        if lut_bytes == 0 || lut_bytes != required_bytes {
+        let (_exp_idx, exp_lut_bytes) = pc_v2_bit59_lut_ceil(required_bytes)?;
+        if lut_bytes == 0 || lut_bytes != exp_lut_bytes {
             return Err(LayoutReject::Bit59LutMismatch {
                 level_idx: k,
                 lut_idx,
                 lut_bytes,
-                required_bytes,
+                required_bytes: exp_lut_bytes,
             });
         }
         levels.push(PcV2Bit59Level {
@@ -1052,7 +1141,310 @@ pub fn compute_pc_v2_bit59_levels(
     Ok((levels, rel_off))
 }
 
+/// Pure, `(m0, m1)`-independent coarsest-to-finest PC Native v2 layout for ALL single-slice
+/// 4 KiB `bit59=0` `.ttpf` textures (both Cat C single-level and Cat D multi-level streaming).
+///
+/// Layout invariants (ZERO Xbox/addrlib rules, ZERO GPU queries, ZERO `(m0, m1)` runtime dependency):
+/// - Tail mips `3..mips` (when `mips > 3`): packed sequentially at `offset = 0` with standard D3D12
+///   `256B RowPitch + 512B` subresource placement, followed by `4 KiB` alignment (`tail_bytes`).
+/// - Top mips `m` in `(0..mips.min(3)).rev()` (`mip 2`, `mip 1`, `mip 0`): each placed at a
+///   `4 KiB`-aligned offset with exact D3D12 `256B RowPitch`, padded up to `4 KiB`.
+/// - Because every Cat D streaming split (`m1 in {1, 3}`) cuts ONLY at `mip 2`, `mip 1`, or `mip 0`,
+///   every streaming level `k = 0..entry_count` is an EXACT `4 KiB`-aligned contiguous range starting
+///   at `0`, and `total_bytes == sum(level_bytes)` identically for both Cat C and Cat D!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcV2FourKbCoarsestLayout {
+    pub dim: PcTexDim,
+    pub width: u32,
+    pub height: u32,
+    pub depth_or_array: u32,
+    pub mips: u32,
+    pub format: u32,
+    /// Standard D3D12 `GetCopyableFootprints` per-mip metadata (`subs[m]` holds mip `m` pitch/rows/exact).
+    pub linear: PcLinearFootprints,
+    /// Exact byte offset of each mip `0..mips` inside the coarsest-first 4 KiB `.ttpf` buffer.
+    pub mip_off: Vec<usize>,
+    /// 4 KiB-aligned byte length of the coarsest tail block (`mips 3..mips`; `0` if `mips <= 3`).
+    pub tail_bytes: usize,
+    /// Total 4 KiB-aligned disk & Pool1 virtual buffer size (`== sum(Cat D LUT levels)`).
+    pub total_bytes: usize,
+}
+
+impl PcV2FourKbCoarsestLayout {
+    /// Exact committed byte span `[0 .. resident_bytes(first_mip))` guaranteed to contain all
+    /// mips `first_mip..mips` in coarsest-first order.
+    pub fn resident_bytes(&self, first_mip: u32) -> usize {
+        if self.mips == 0 || first_mip == 0 {
+            return self.total_bytes;
+        }
+        let fm = first_mip.min(self.mips.saturating_sub(1));
+        match fm {
+            1 => self.mip_off[0],
+            2 => self.mip_off[1],
+            _ => self.tail_bytes,
+        }
+    }
+}
+
+pub fn compute_pc_v2_4kb_coarsest_layout(
+    desc: &PcTexDesc,
+) -> Result<PcV2FourKbCoarsestLayout, LayoutReject> {
+    let slices = if desc.dimension == PcTexDim::Tex3d {
+        1
+    } else {
+        desc.depth_or_array
+    };
+    if slices != 1 || desc.mips == 0 {
+        return Err(LayoutReject::InvalidExtent {
+            width: desc.width,
+            height: desc.height,
+            depth_or_array: desc.depth_or_array,
+            mips: desc.mips,
+        });
+    }
+    let linear = compute_pc_copyable_footprints(
+        desc.dimension,
+        desc.width,
+        desc.height,
+        desc.depth_or_array,
+        desc.mips,
+        desc.format,
+    )?;
+    let mips = desc.mips as usize;
+    let mut mip_off = vec![0usize; mips];
+    let mut cursor = 0usize;
+    if mips > 3 {
+        for m in 3..mips {
+            if cursor != 0 {
+                cursor = (cursor + (D3D12_SUBRESOURCE_PLACEMENT_ALIGN as usize - 1))
+                    & !(D3D12_SUBRESOURCE_PLACEMENT_ALIGN as usize - 1);
+            }
+            mip_off[m] = cursor;
+            cursor = cursor.saturating_add(linear.subs[m].sub_exact_bytes as usize);
+        }
+        cursor = align_pc_v2_4kb_span(cursor as u64);
+    }
+    let tail_bytes = cursor;
+    let top_count = mips.min(3);
+    for m in (0..top_count).rev() {
+        mip_off[m] = cursor;
+        cursor = cursor.saturating_add(align_pc_v2_4kb_span(linear.subs[m].sub_exact_bytes));
+    }
+    Ok(PcV2FourKbCoarsestLayout {
+        dim: desc.dimension,
+        width: desc.width,
+        height: desc.height,
+        depth_or_array: desc.depth_or_array,
+        mips: desc.mips,
+        format: desc.format,
+        linear,
+        mip_off,
+        tail_bytes,
+        total_bytes: cursor,
+    })
+}
+
+/// One streaming level of a Cat D (`4 KiB bit59=0 has_lut=1`) texture inside `PcV2FourKbCoarsestLayout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcV2FourKbStreamLevel {
+    pub level_idx: usize,
+    pub lut_idx: usize,
+    pub rel_off: usize,
+    pub disk_len: usize,
+    pub mip_start: u32,
+    pub mip_end: u32,
+}
+
+/// Plans Cat D streaming levels and computes the exact `hi` LUT bits `[21..41]` using `pc_lut32`.
+pub fn plan_pc_v2_4kb_streaming_levels(
+    layout: &PcV2FourKbCoarsestLayout,
+    lo: u64,
+    pc_lut32: &[usize; 32],
+) -> Result<(Vec<PcV2FourKbStreamLevel>, u64), LayoutReject> {
+    let m0 = ((lo >> 28) & 0xF) as u32;
+    let m1 = ((lo >> 32) & 0x7) as u32;
+    if m0 + m1 != layout.mips || m1 > 3 {
+        return Err(LayoutReject::InvalidExtent {
+            width: layout.width,
+            height: layout.height,
+            depth_or_array: layout.depth_or_array,
+            mips: m0 + m1,
+        });
+    }
+    let entry_count = (m1 + u32::from(m0 > 0)) as usize;
+    if !(1..=4).contains(&entry_count) {
+        return Err(LayoutReject::Bit59InvalidEntryCount(entry_count));
+    }
+    let mut bounds = Vec::with_capacity(entry_count + 1);
+    bounds.push(0usize);
+    for k in 1..entry_count {
+        let mi = entry_count - 1 - k;
+        bounds.push(layout.mip_off[mi]);
+    }
+    bounds.push(layout.total_bytes);
+
+    let mut levels = Vec::with_capacity(entry_count);
+    let mut hi_lut_bits = 0u64;
+    for k in 0..entry_count {
+        let rel_off = bounds[k];
+        let end_off = bounds[k + 1];
+        if end_off <= rel_off || rel_off % 4096 != 0 || (end_off - rel_off) % 4096 != 0 {
+            return Err(LayoutReject::OverlappingOrGappedDiskEntries {
+                detail: format!(
+                    "4kb stream level[{k}] invalid bounds [{rel_off:#x}..{end_off:#x})"
+                ),
+            });
+        }
+        let disk_len = end_off - rel_off;
+        let lut_idx = pc_v2_exact_lut_index(pc_lut32, disk_len)?;
+        hi_lut_bits |= ((lut_idx as u64) & 0x1F) << (21 + 5 * k);
+        let (mip_start, mip_end) = if k == 0 && m0 > 0 {
+            (m1, layout.mips)
+        } else {
+            let mi = (entry_count - 1 - k) as u32;
+            (mi, mi + 1)
+        };
+        levels.push(PcV2FourKbStreamLevel {
+            level_idx: k,
+            lut_idx,
+            rel_off,
+            disk_len,
+            mip_start,
+            mip_end,
+        });
+    }
+    Ok((levels, hi_lut_bits))
+}
+
+/// Computes exact PC Native v2 `lo[56..59]` (`small_pool_max_level`) and `hi[53..57]`
+/// (Pool1 4 KiB base slack offset `[entry + 0x30]`) for a Cat D (`bit59=0 has_lut=1`) 4 KiB texture.
+///
+/// Exact `doomsday.exe` invariants (`0x051fb8c0`, `0x051fb96b`, `0x0221ba07`, `0x043c49df`, `0x043c4e4d`):
+/// 1. If `total_bytes < 0x18001` (<= 96 KiB), `[entry + 0x2c]` is NOT rounded to 64 KiB, so entering
+///    64 KiB `Pool1_alloc` (`0x0221ba07: shr rax, 16`) would under-allocate! Raise `sw = n_levels`
+///    so all streaming levels stay in the non-virtual small allocator (`0x04fd2840`) and set `hi[53..57] = 0`.
+/// 2. If `total_bytes >= 0x18001` and `sw < n_levels`, Pool1 allocates `alloc_sz = align_up_64k(total_bytes)`
+///    and sets `ext_ptr = pool_base + hi[53..57] * 4096`. Setting `hi[53..57] = (alloc_sz - total_bytes) >> 12`
+///    aligns the end of the finest mip to `pool_base + alloc_sz` and keeps every reachable Pool1
+///    `vmem_commit_pages` (`0x043c49df`) and `vmem_decommit` (`0x043c4e4d`) strictly in-bounds.
+/// 3. If `sw >= n_levels`, Pool1 is never entered; `hi[53..57] = 0`.
+pub fn compute_pc_v2_4kb_pool1_meta(total_bytes: usize, orig_lo: u64, n_levels: usize) -> (u64, u64) {
+    let orig_sw = ((orig_lo >> 56) & 0x7) as usize;
+    let new_sw = if total_bytes < RAGE_POOL1_MIN_BYTES && orig_sw < n_levels {
+        n_levels
+    } else {
+        orig_sw
+    };
+    let v2_lo = (orig_lo & !ETPF_LO_SMALL_POOL_LV_MASK) | (((new_sw as u64) & 0x7) << 56);
+    let base_off_4k: u64 = if new_sw < n_levels {
+        let alloc_sz = (total_bytes + 0xFFFF) & !0xFFFF;
+        (((alloc_sz - total_bytes) >> 12) & 0xF) as u64
+    } else {
+        0
+    };
+    (v2_lo, base_off_4k << 53)
+}
+
+/// Validates a cooked Cat D (`4 KiB bit59=0 has_lut=1`) descriptor's `hi` LUT bits `[21..41]`,
+/// `lo[56..59]` (`small_pool_max_level`), `hi[53..57]` (Pool1 base slack), and every reachable
+/// Pool1 `vmem_commit_pages` / `vmem_decommit` page transition strictly against `PcV2FourKbCoarsestLayout`.
+pub fn compute_pc_v2_4kb_streaming_levels(
+    layout: &PcV2FourKbCoarsestLayout,
+    lo: u64,
+    hi: u64,
+    pc_lut32: &[usize; 32],
+) -> Result<Vec<PcV2FourKbStreamLevel>, LayoutReject> {
+    let (planned, _) = plan_pc_v2_4kb_streaming_levels(layout, lo, pc_lut32)?;
+    let mut out = Vec::with_capacity(planned.len());
+    for lv in planned {
+        let lut_idx = ((hi >> (21 + 5 * lv.level_idx)) & 0x1F) as usize;
+        let lut_bytes = pc_lut32[lut_idx];
+        if lut_bytes == 0 || lut_bytes != lv.disk_len {
+            return Err(LayoutReject::Bit59LutMismatch {
+                level_idx: lv.level_idx,
+                lut_idx,
+                lut_bytes,
+                required_bytes: lv.disk_len,
+            });
+        }
+        out.push(PcV2FourKbStreamLevel { lut_idx, ..lv });
+    }
+    let n_lv = out.len();
+    let sw = ((lo >> 56) & 0x7) as usize;
+    let base_off_4k = ((hi >> 53) & 0xF) as usize;
+    let tot = layout.total_bytes;
+    if sw < n_lv {
+        if tot < RAGE_POOL1_MIN_BYTES {
+            return Err(LayoutReject::OverlappingOrGappedDiskEntries {
+                detail: format!(
+                    "Cat D Pool1 under-min size: tot={tot:#x} < {RAGE_POOL1_MIN_BYTES:#x} with sw={sw} < n_lv={n_lv}"
+                ),
+            });
+        }
+        let alloc_sz = (tot + 0xFFFF) & !0xFFFF;
+        let exp_off_4k = ((alloc_sz - tot) >> 12) & 0xF;
+        if base_off_4k != exp_off_4k {
+            return Err(LayoutReject::OverlappingOrGappedDiskEntries {
+                detail: format!(
+                    "Cat D Pool1 hi[53..57] mismatch: got={base_off_4k} ({:#x}) exp={exp_off_4k} ({:#x}) for tot={tot:#x}",
+                    base_off_4k << 12,
+                    exp_off_4k << 12
+                ),
+            });
+        }
+        let base_off = base_off_4k << 12;
+        if base_off + tot != alloc_sz {
+            return Err(LayoutReject::OverlappingOrGappedDiskEntries {
+                detail: format!(
+                    "Cat D Pool1 bounds mismatch: base_off={base_off:#x} + tot={tot:#x} != alloc_sz={alloc_sz:#x}"
+                ),
+            });
+        }
+        // Fail-closed proof of every reachable Pool1 commit (`0x043c49df`) and decommit (`0x043c4e4d`)!
+        for edi in (sw + 1)..=n_lv {
+            for ebp_raw in 0..edi {
+                let s = if ebp_raw <= sw { 0 } else { ebp_raw };
+                let e = edi - 1;
+                let start_off = out[s].rel_off;
+                let read_bytes = (out[e].rel_off + out[e].disk_len) - start_off;
+                let commit_base = (base_off + start_off) & !0xFFFF;
+                let commit_len = (read_bytes + 0xFFFF) & !0xFFFF;
+                if commit_base + commit_len < base_off + start_off + read_bytes
+                    || base_off + start_off + read_bytes > alloc_sz
+                {
+                    return Err(LayoutReject::OverlappingOrGappedDiskEntries {
+                        detail: format!(
+                            "Cat D Pool1 commit under-coverage: s={s} e={e} base_off={base_off:#x} start={start_off:#x} len={read_bytes:#x} commit=[{commit_base:#x}..+{commit_len:#x})"
+                        ),
+                    });
+                }
+            }
+        }
+        for old_lv in (sw + 1)..=n_lv {
+            for new_lv in (sw + 1)..old_lv {
+                let start_off = out[new_lv].rel_off;
+                let dec_start = (start_off + 0xFFFF) & !0xFFFF;
+                if dec_start < base_off + start_off {
+                    return Err(LayoutReject::OverlappingOrGappedDiskEntries {
+                        detail: format!(
+                            "Cat D Pool1 decommit overlaps live level: new_lv={new_lv} base_off={base_off:#x} start={start_off:#x} dec_start={dec_start:#x}"
+                        ),
+                    });
+                }
+            }
+        }
+    } else if base_off_4k != 0 {
+        return Err(LayoutReject::OverlappingOrGappedDiskEntries {
+            detail: format!(
+                "Cat D non-Pool1 (sw={sw} >= n_lv={n_lv}) has non-zero hi[53..57]={base_off_4k}"
+            ),
+        });
+    }
+    Ok(out)
+}
+
 /// Allocates or reuses a slot in the 32-entry `G6T2::pc_lut32` table (never uses slot 0).
+#[allow(dead_code)]
 pub fn alloc_pc_v2_lut_slot(
     pc_lut32: &mut [usize; 32],
     required_bytes: usize,
@@ -1082,14 +1474,27 @@ pub fn alloc_pc_v2_lut_slot(
     Err(LayoutReject::Bit59LutTableFull { required_bytes })
 }
 
-/// Returns level-aligned `(rel_off, byte_len)` spans sorted ascending for RDS5 chunk splitting
-/// of a PC Native v2 64 KiB sparse texture (`disk_entries` for arrays, `canon_slots` for single-slice).
+/// Returns streaming-aligned `(rel_off, byte_len)` spans sorted ascending for RDS5 chunk splitting
+/// of a PC Native v2 64 KiB sparse texture:
+/// - Multi-slice arrays (`slices > 1`): RAGE `0x043c4af2..0x043c4b56` issues one RDS5 read of
+///   `e.bytes_per_slice` per `(disk_entry, slice)`, and `0x04ffd669` traps (`int3`) if a
+///   compressed RDS5 chunk spans more than the requested read length (`r14 < r8`). Therefore each
+///   `(disk_entry, slice)` MUST be its own RDS5 chunk boundary.
+/// - Single-slice (`slices == 1`): RAGE `0x043c4a47..0x043c4a7f` reads whole `canon_slots` /
+///   merged `disk_entries`, so `canon_slots` boundaries satisfy `r14 >= r8` for every read.
 pub fn sparse_level_chunk_spans(disk: &PcV2SparseDiskLayout) -> Result<Vec<(usize, usize)>, LayoutReject> {
     let mut spans: Vec<(usize, usize)> = if disk.slices > 1 {
-        disk.disk_entries
-            .iter()
-            .map(|e| (e.disk_rel_off, e.disk_total_bytes))
-            .collect()
+        let slices = disk.slices as usize;
+        let mut out = Vec::with_capacity(disk.disk_entries.len().saturating_mul(slices));
+        for e in &disk.disk_entries {
+            for s in 0..slices {
+                out.push((
+                    e.disk_rel_off + s * e.part_bytes_per_slice,
+                    e.part_bytes_per_slice,
+                ));
+            }
+        }
+        out
     } else {
         disk.canon_slots
             .iter()
@@ -1492,12 +1897,8 @@ pub fn probe_ttpf_marker_from_handle(f: &mut File) -> Result<Option<u8>, V2Rejec
                         }
                         let tex_count =
                             u32::from_le_bytes(etpf_hdr[8..12].try_into().unwrap()) as usize;
-                        if let Some(desc_end) =
-                            tex_count.checked_mul(16).and_then(|v| v.checked_add(16))
-                        {
-                            if desc_end + 4 <= etpf_hdr.len()
-                                && &etpf_hdr[desc_end..desc_end + 4] == G6T2_MAGIC
-                            {
+                        if let Some(g6_off) = g6t2_block_offset(etpf_hdr.len(), tex_count) {
+                            if &etpf_hdr[g6_off..g6_off + 4] == G6T2_MAGIC {
                                 return Ok(Some(ETPF_PC_NATIVE_V2_MARKER));
                             }
                         }
@@ -1644,16 +2045,9 @@ pub fn open_and_validate_pc_v2_ttpf_handle(f: &mut File) -> Result<ParsedV2Pack,
         return Err(V2RejectReason::BadEtpfMagic);
     }
     let tex_count = u32::from_le_bytes(etpf_hdr[8..12].try_into().unwrap()) as usize;
-    let desc_end = 16usize
-        .checked_add(tex_count.checked_mul(16).ok_or(V2RejectReason::MissingOrBadG6T2)?)
+    let g6_off = g6t2_block_offset(etpf_hdr.len(), tex_count)
         .ok_or(V2RejectReason::MissingOrBadG6T2)?;
-    if desc_end
-        .checked_add(16 + 32 * 4)
-        .is_none_or(|e| e > etpf_hdr.len())
-    {
-        return Err(V2RejectReason::MissingOrBadG6T2);
-    }
-    let g6 = &etpf_hdr[desc_end..];
+    let g6 = &etpf_hdr[g6_off..g6_off + G6T2_BLOCK_LEN];
     if &g6[0..4] != G6T2_MAGIC {
         return Err(V2RejectReason::MissingOrBadG6T2);
     }
@@ -1670,13 +2064,8 @@ pub fn open_and_validate_pc_v2_ttpf_handle(f: &mut File) -> Result<ParsedV2Pack,
     for i in 0..32 {
         pc_lut32[i] = u32::from_le_bytes(g6[16 + i * 4..20 + i * 4].try_into().unwrap()) as usize;
     }
-    if pc_lut32[..29] != TTPF_4KB_LEVEL_SIZE_LUT[..29] {
+    if pc_lut32 != PC_V2_GLOBAL_LUT32 {
         return Err(V2RejectReason::Bit59LutMismatch);
-    }
-    for &ext in &pc_lut32[29..32] {
-        if ext != 0 && ext % 4096 != 0 {
-            return Err(V2RejectReason::Bit59LutMismatch);
-        }
     }
 
     let mut etpf_descs = Vec::with_capacity(tex_count);
@@ -1691,10 +2080,24 @@ pub fn open_and_validate_pc_v2_ttpf_handle(f: &mut File) -> Result<ParsedV2Pack,
             return Err(V2RejectReason::DescriptorOutOfBounds);
         }
         let span_bytes: u64 = if is_64kb_d {
+            if (hi & ETPF_HI_BASE_OFF_4K_MASK) != 0 {
+                return Err(V2RejectReason::InvalidLayout(
+                    LayoutReject::OverlappingOrGappedDiskEntries {
+                        detail: format!("64KB sparse tex[{t}] has non-zero hi[53..57]"),
+                    },
+                ));
+            }
             let sp =
                 compute_pc_v2_sparse_disk_layout(&desc, lo).map_err(V2RejectReason::InvalidLayout)?;
             sp.total_bytes as u64
         } else if bit59 {
+            if (hi & ETPF_HI_BASE_OFF_4K_MASK) != 0 {
+                return Err(V2RejectReason::InvalidLayout(
+                    LayoutReject::OverlappingOrGappedDiskEntries {
+                        detail: format!("bit59 tex[{t}] has non-zero hi[53..57]"),
+                    },
+                ));
+            }
             let (_, tot_len) = compute_pc_v2_bit59_levels(&desc, lo, hi, &pc_lut32).map_err(|e| {
                 if matches!(e, LayoutReject::Bit59LutMismatch { .. }) {
                     V2RejectReason::Bit59LutMismatch
@@ -1704,16 +2107,26 @@ pub fn open_and_validate_pc_v2_ttpf_handle(f: &mut File) -> Result<ParsedV2Pack,
             })?;
             tot_len as u64
         } else {
-            let fp = compute_pc_copyable_footprints(
-                desc.dimension,
-                desc.width,
-                desc.height,
-                desc.depth_or_array,
-                desc.mips,
-                desc.format,
-            )
-            .map_err(V2RejectReason::InvalidLayout)?;
-            align_pc_v2_4kb_span(fp.total_bytes) as u64
+            let layout = compute_pc_v2_4kb_coarsest_layout(&desc)
+                .map_err(V2RejectReason::InvalidLayout)?;
+            if (hi & ETPF_HI_LUT_MASK) != 0 {
+                let _ = compute_pc_v2_4kb_streaming_levels(&layout, lo, hi, &pc_lut32).map_err(
+                    |e| {
+                        if matches!(e, LayoutReject::Bit59LutMismatch { .. }) {
+                            V2RejectReason::Bit59LutMismatch
+                        } else {
+                            V2RejectReason::InvalidLayout(e)
+                        }
+                    },
+                )?;
+            } else if (hi & ETPF_HI_BASE_OFF_4K_MASK) != 0 {
+                return Err(V2RejectReason::InvalidLayout(
+                    LayoutReject::OverlappingOrGappedDiskEntries {
+                        detail: format!("Cat C 4KB tex[{t}] has non-zero hi[53..57]"),
+                    },
+                ));
+            }
+            layout.total_bytes as u64
         };
         let u_end = u_off
             .checked_add(span_bytes)
@@ -2157,10 +2570,8 @@ pub fn write_pc_v2_ttpf_archive_with_level(
 ) -> Result<(u64, usize, usize), String> {
     use std::io::Write;
     let tex_count = tex_descs.len();
-    let g6_off = 16 + tex_count * 16;
-    if g6_off + 16 + 32 * 4 > hdr_uncomp_len as usize {
-        return Err("hdr_uncomp_len too small for ETPF + G6T2".to_string());
-    }
+    let g6_off = g6t2_block_offset(hdr_uncomp_len as usize, tex_count)
+        .ok_or_else(|| "hdr_uncomp_len too small for ETPF + G6T2".to_string())?;
     let mut etpf_hdr = vec![0u8; hdr_uncomp_len as usize];
     etpf_hdr[0..4].copy_from_slice(ETPF_MAGIC);
     etpf_hdr[4..8].copy_from_slice(&[0x7a, 0x02, 0x00, ETPF_PC_NATIVE_V2_MARKER]);
@@ -2754,7 +3165,7 @@ mod tests {
         write_pc_v2_ttpf_archive(
             &path,
             &[(lo, hi)],
-            &TTPF_4KB_LEVEL_SIZE_LUT,
+            &PC_V2_GLOBAL_LUT32,
             &chunks_in,
             hdr_len,
             uncomp_total,
@@ -2906,7 +3317,7 @@ mod tests {
         write_pc_v2_ttpf_archive(
             &path,
             &[(lo, hi)],
-            &TTPF_4KB_LEVEL_SIZE_LUT,
+            &PC_V2_GLOBAL_LUT32,
             &chunks_in,
             hdr_len,
             u_off + disk_payload.len() as u64,
@@ -3087,26 +3498,25 @@ mod tests {
     /// unknown markers, corrupt headers, and illegal BCPack codecs inside v2 archives.
     #[test]
     fn reject_overlapping_short_read_lut_mismatch_and_legacy_packs() {
-        // Build a valid 2-texture archive:
-        // tex[0]: 64x64 m=5 BC1 (4KB b0 -> 8192 B)
-        // tex[1]: 64x64x6 m=7 BC7 (4KB bit59=1, 2 levels -> 32768 B + 57344 B = 90112 B, using lut[29]=57344)
-        let mut lut = TTPF_4KB_LEVEL_SIZE_LUT;
-        lut[29] = 57344;
+        // Build a valid 3-texture archive:
+        // tex[0]: 64x64 m=5 BC1 (Cat C 4KB coarsest-first)
+        // tex[1]: 64x64x6 m=7 BC7 (Cat B bit59=1, 2 levels -> 32768 B [lut 8] + 65536 B [lut 11])
+        // tex[2]: 512x512 m=8 BC7 (Cat D bit59=0 has_lut=1, 4 levels -> 8K + 16K + 64K + 256K)
+        let lut = PC_V2_GLOBAL_LUT32;
         let lo0 = make_etpf_lo(Dimension::Tex2d, 64, 64, 1, 5, 0, 71, false, false);
         let lo1 = make_etpf_lo(Dimension::Tex2d, 64, 64, 6, 6, 1, 98, false, true);
+        let lo2 = make_etpf_lo(Dimension::Tex2d, 512, 512, 1, 5, 3, 98, false, false);
         let hdr_len = 4096u64;
         let u0 = hdr_len;
-        let len0 = align_pc_v2_4kb_span(
-            compute_pc_copyable_footprints(Dimension::Tex2d, 64, 64, 1, 5, 71)
-                .unwrap()
-                .total_bytes,
-        );
-        assert_eq!(len0, 8192);
+        let lay0 = compute_pc_v2_4kb_coarsest_layout(&make_desc(Dimension::Tex2d, 64, 64, 1, 5, 71))
+            .unwrap();
+        let len0 = lay0.total_bytes;
+        assert_eq!(len0, 16384);
         let u1 = u0 + len0 as u64;
         let hi0 = u0 / 4096;
-        // Level 0 (mip_shift=1: 32x32x6 m=6 BC7 -> 30224 -> align4k = 32768 = lut[8])
-        // Level 1 (mip_shift=0: 64x64x6 m=7 BC7 -> 54800 -> align4k = 57344 = lut[29])
-        let hi1 = (u1 / 4096) | (8u64 << 21) | (29u64 << 26);
+        // Level 0 (mip_shift=1: 32x32x6 m=6 BC7 -> 30224 -> ceil = 32768 = lut[8])
+        // Level 1 (mip_shift=0: 64x64x6 m=7 BC7 -> 54800 -> ceil = 65536 = lut[11])
+        let hi1 = (u1 / 4096) | (8u64 << 21) | (11u64 << 26);
         let (b59_levels, len1) = compute_pc_v2_bit59_levels(
             &make_desc(Dimension::Tex2d, 64, 64, 6, 7, 98),
             lo1,
@@ -3115,18 +3525,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b59_levels.len(), 2);
-        assert_eq!(len1, 32768 + 57344);
+        assert_eq!(len1, 32768 + 65536);
 
-        let chunks_in = vec![
+        let u2 = u1 + len1 as u64;
+        let lay2 = compute_pc_v2_4kb_coarsest_layout(&make_desc(Dimension::Tex2d, 512, 512, 1, 8, 98))
+            .unwrap();
+        let (cat_d_lvs, hi2_lut_bits) = plan_pc_v2_4kb_streaming_levels(&lay2, lo2, &lut).unwrap();
+        assert_eq!(cat_d_lvs.len(), 4);
+        assert_eq!(
+            cat_d_lvs.iter().map(|l| l.disk_len).collect::<Vec<_>>(),
+            vec![8192, 16384, 65536, 262144]
+        );
+        let (lo2, hi2_base_off) = compute_pc_v2_4kb_pool1_meta(lay2.total_bytes, lo2, cat_d_lvs.len());
+        let hi2 = (u2 / 4096) | hi2_lut_bits | hi2_base_off;
+        let checked_d = compute_pc_v2_4kb_streaming_levels(&lay2, lo2, hi2, &lut).unwrap();
+        assert_eq!(checked_d, cat_d_lvs);
+        assert!(
+            compute_pc_v2_4kb_streaming_levels(&lay2, lo2, (u2 / 4096) | hi2_lut_bits, &lut).is_err(),
+            "missing hi[53..57] base offset on Pool1 Cat D texture must fail closed"
+        );
+
+        let mut chunks_in = vec![
             (u0, vec![0x11u8; len0]),
             (u1, vec![0x22u8; 32768]),
-            (u1 + 32768, vec![0x33u8; 57344]),
+            (u1 + 32768, vec![0x33u8; 65536]),
         ];
-        let uncomp_total = u1 + len1 as u64;
+        for lv in &cat_d_lvs {
+            chunks_in.push((u2 + lv.rel_off as u64, vec![0x44u8; lv.disk_len]));
+        }
+        let uncomp_total = u2 + lay2.total_bytes as u64;
         let valid_path = temp_test_path("valid_reject_base");
         let (c0_file_off, cnt, g6_off) = write_pc_v2_ttpf_archive(
             &valid_path,
-            &[(lo0, hi0), (lo1, hi1)],
+            &[(lo0, hi0), (lo1, hi1), (lo2, hi2)],
             &lut,
             &chunks_in,
             hdr_len,
@@ -3134,11 +3565,11 @@ mod tests {
         )
         .unwrap();
         let parsed = open_and_validate_pc_v2_ttpf(&valid_path).expect("valid base archive");
-        assert_eq!(parsed.etpf_descs.len(), 2);
+        assert_eq!(parsed.etpf_descs.len(), 3);
 
         // Short-read check on range extending past uncomp_total:
         assert_eq!(
-            read_v2_range_traced(&valid_path, &parsed.chunks, u1, len1 + 4096).err(),
+            read_v2_range_traced(&valid_path, &parsed.chunks, u2, lay2.total_bytes + 4096).err(),
             Some(V2RejectReason::ShortRead)
         );
 
@@ -3194,21 +3625,23 @@ mod tests {
             },
             V2RejectReason::OverlappingTextureRanges,
         );
-        // 5. bit59 LUT mismatch (zero out lut[29]!)
+        // 5. Global LUT mismatch (zero out lut[29]!)
         check_mut(
-            "bit59_lut_zero",
+            "global_lut_zero_29",
             &|b| {
                 let o = c0_off + g6_off + 16 + 29 * 4;
                 b[o..o + 4].copy_from_slice(&0u32.to_le_bytes());
             },
             V2RejectReason::Bit59LutMismatch,
         );
-        // 6. bit59 LUT undersized (set lut[29] = 49152 instead of 57344!)
+        // 6. Cat D LUT index mismatch (corrupt tex[2] level-0 LUT idx from 2 (8K) -> 1 (4K)!)
         check_mut(
-            "bit59_lut_undersized",
+            "cat_d_lut_mismatch",
             &|b| {
-                let o = c0_off + g6_off + 16 + 29 * 4;
-                b[o..o + 4].copy_from_slice(&49152u32.to_le_bytes());
+                let o = c0_off + 16 + 2 * 16 + 8; // tex[2].hi
+                let mut h = u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+                h = (h & !(0x1Fu64 << 21)) | (1u64 << 21);
+                b[o..o + 8].copy_from_slice(&h.to_le_bytes());
             },
             V2RejectReason::Bit59LutMismatch,
         );
@@ -3299,7 +3732,7 @@ mod tests {
         );
 
         let lo0 = make_etpf_lo(Dimension::Tex2d, 64, 64, 1, 5, 0, 71, false, false);
-        let r2 = validate_reuse_cooked_matches(&missing, &[(lo0, 1)], &TTPF_4KB_LEVEL_SIZE_LUT, 12288);
+        let r2 = validate_reuse_cooked_matches(&missing, &[(lo0, 1)], &PC_V2_GLOBAL_LUT32, 20480);
         assert!(r2.is_err(), "expected error on missing reuse-cooked archive");
         assert!(
             !missing.exists(),
@@ -3313,18 +3746,16 @@ mod tests {
         let lo0 = make_etpf_lo(Dimension::Tex2d, 64, 64, 1, 5, 0, 71, false, false);
         let hdr_len = 4096u64;
         let u0 = hdr_len;
-        let len0 = align_pc_v2_4kb_span(
-            compute_pc_copyable_footprints(Dimension::Tex2d, 64, 64, 1, 5, 71)
-                .unwrap()
-                .total_bytes,
-        );
+        let len0 = compute_pc_v2_4kb_coarsest_layout(&make_desc(Dimension::Tex2d, 64, 64, 1, 5, 71))
+            .unwrap()
+            .total_bytes;
         let hi0 = u0 / 4096;
         let uncomp_total = u0 + len0 as u64;
         let path = temp_test_path("reuse_valid_and_mismatch");
         write_pc_v2_ttpf_archive(
             &path,
             &[(lo0, hi0)],
-            &TTPF_4KB_LEVEL_SIZE_LUT,
+            &PC_V2_GLOBAL_LUT32,
             &[(u0, vec![0x5Au8; len0])],
             hdr_len,
             uncomp_total,
@@ -3337,7 +3768,7 @@ mod tests {
             validate_reuse_cooked_matches(
                 &path,
                 &[(lo0, hi0)],
-                &TTPF_4KB_LEVEL_SIZE_LUT,
+                &PC_V2_GLOBAL_LUT32,
                 uncomp_total
             )
             .is_ok()
@@ -3349,7 +3780,7 @@ mod tests {
             validate_reuse_cooked_matches(
                 &path,
                 &[(lo0, hi0), (lo0, hi0 + 2)],
-                &TTPF_4KB_LEVEL_SIZE_LUT,
+                &PC_V2_GLOBAL_LUT32,
                 uncomp_total
             )
             .is_err()
@@ -3357,7 +3788,7 @@ mod tests {
         assert_eq!(compute_file_sha256_and_len(&path).unwrap(), (orig_len, orig_sha.clone()));
 
         // LUT mismatch rejected without touching file:
-        let mut alt_lut = TTPF_4KB_LEVEL_SIZE_LUT;
+        let mut alt_lut = PC_V2_GLOBAL_LUT32;
         alt_lut[29] = 57344;
         assert!(
             validate_reuse_cooked_matches(&path, &[(lo0, hi0)], &alt_lut, uncomp_total).is_err()
@@ -3369,7 +3800,7 @@ mod tests {
             validate_reuse_cooked_matches(
                 &path,
                 &[(lo0, hi0)],
-                &TTPF_4KB_LEVEL_SIZE_LUT,
+                &PC_V2_GLOBAL_LUT32,
                 uncomp_total + 4096
             )
             .is_err()
@@ -3385,7 +3816,7 @@ mod tests {
             validate_reuse_cooked_matches(
                 &path,
                 &[(lo0, hi0)],
-                &TTPF_4KB_LEVEL_SIZE_LUT,
+                &PC_V2_GLOBAL_LUT32,
                 uncomp_total
             )
             .is_err()
@@ -3393,5 +3824,76 @@ mod tests {
         assert_eq!(compute_file_sha256_and_len(&path).unwrap(), (cor_len, cor_sha));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Verifies Cat D (`bit59=0 has_lut=1`) coarsest-first 4 KiB streaming layouts across all 3
+    /// global extension LUT slots (`[29]=36864, [30]=61440, [31]=126976`), `m0=0` 3-mip textures,
+    /// `m1=1` textures, and `m1=3` textures (`ttdb_peds_1_3[2015]` 512x512 BC7).
+    #[test]
+    fn cat_d_4kb_coarsest_first_all_extension_lut_slots_exact() {
+        let cases: &[(&str, u32, u32, u32, u32, u32, &[usize])] = &[
+            ("peds_512x512_bc7_m5_m3", 512, 512, 5, 3, 98, &[8192, 16384, 65536, 262144]),
+            ("vfx_512x512_bc4_m5_m3_disc4", 512, 512, 5, 3, 80, &[8192, 8192, 32768, 131072]),
+            ("interiors_1024x64_bc7_lt96k", 1024, 64, 2, 3, 99, &[4096, 4096, 16384, 65536]),
+            ("256x256_bc7_m6_m1", 256, 256, 6, 1, 98, &[24576, 65536]),
+            ("1024x1024_bc1_m0_m3", 1024, 1024, 0, 3, 71, &[32768, 131072, 524288]),
+            ("64x512_bc1_lut29_36k", 64, 512, 9, 1, 71, &[36864, 32768]),
+            ("64x256_r8_lut30_60k", 64, 256, 4, 1, 65, &[61440, 65536]),
+            ("128x512_r8_lut31_124k", 128, 512, 5, 1, 65, &[126976, 131072]),
+        ];
+        for &(name, w, h, m0, m1, fmt, exp_lvs) in cases {
+            let desc = make_desc(Dimension::Tex2d, w, h, 1, m0 + m1, fmt);
+            let orig_lo = make_etpf_lo(Dimension::Tex2d, w, h, 1, m0, m1, fmt, false, false);
+            let lay = compute_pc_v2_4kb_coarsest_layout(&desc).expect(name);
+            let (lvs, hi_bits) =
+                plan_pc_v2_4kb_streaming_levels(&lay, orig_lo, &PC_V2_GLOBAL_LUT32).expect(name);
+            let got: Vec<usize> = lvs.iter().map(|l| l.disk_len).collect();
+            assert_eq!(got.as_slice(), exp_lvs, "case={name}");
+            let sum: usize = got.iter().sum();
+            assert_eq!(sum, lay.total_bytes, "case={name} sum == total_bytes");
+            let (v2_lo, hi_base_off) = compute_pc_v2_4kb_pool1_meta(lay.total_bytes, orig_lo, lvs.len());
+            let v2_hi = hi_bits | hi_base_off;
+            let recheck = compute_pc_v2_4kb_streaming_levels(&lay, v2_lo, v2_hi, &PC_V2_GLOBAL_LUT32)
+                .expect(name);
+            assert_eq!(recheck, lvs, "case={name} roundtrip");
+
+            // Regression check for Discovery #4 (`ttdb_vfx[909]` 512x512 BC4): stale Xbox hi[53..57]=5
+            // MUST be rejected fail-closed while PC v2 hi[53..57]=4 passes!
+            if name == "vfx_512x512_bc4_m5_m3_disc4" {
+                let sw3_lo = (orig_lo & !ETPF_LO_SMALL_POOL_LV_MASK) | (3u64 << 56);
+                let (fixed_lo, fixed_off) = compute_pc_v2_4kb_pool1_meta(lay.total_bytes, sw3_lo, lvs.len());
+                assert_eq!((fixed_lo >> 56) & 7, 3);
+                assert_eq!((fixed_off >> 53) & 0xF, 4, "0x30000 - 0x2c000 == 0x4000");
+                compute_pc_v2_4kb_streaming_levels(&lay, fixed_lo, hi_bits | fixed_off, &PC_V2_GLOBAL_LUT32)
+                    .expect("PC v2 hi53=4 must pass");
+                let stale_xbox_hi = hi_bits | (5u64 << 53);
+                assert!(
+                    compute_pc_v2_4kb_streaming_levels(&lay, fixed_lo, stale_xbox_hi, &PC_V2_GLOBAL_LUT32).is_err(),
+                    "stale Xbox hi53=5 must be rejected fail-closed"
+                );
+            }
+            // Regression check for `< 0x18001` (`ttdb_interiors_0_3[25]` 1024x64 BC7, tot=0x16000):
+            // sw=3 < n_lv=4 MUST be bumped to sw=4 with hi53=0, and unbumped sw=3 rejected fail-closed!
+            if name == "interiors_1024x64_bc7_lt96k" {
+                let sw3_lo = (orig_lo & !ETPF_LO_SMALL_POOL_LV_MASK) | (3u64 << 56);
+                let (fixed_lo, fixed_off) = compute_pc_v2_4kb_pool1_meta(lay.total_bytes, sw3_lo, lvs.len());
+                assert_eq!((fixed_lo >> 56) & 7, 4, "tot=0x16000 < 0x18001 must bump sw 3 -> 4");
+                assert_eq!(fixed_off, 0);
+                compute_pc_v2_4kb_streaming_levels(&lay, fixed_lo, hi_bits, &PC_V2_GLOBAL_LUT32)
+                    .expect("bumped sw=4 hi53=0 must pass");
+                assert!(
+                    compute_pc_v2_4kb_streaming_levels(&lay, sw3_lo, hi_bits | (1u64 << 53), &PC_V2_GLOBAL_LUT32).is_err(),
+                    "unbumped sw=3 with tot < 0x18001 must be rejected fail-closed"
+                );
+            }
+            // Verify resident_bytes covers every mip fm..mips strictly
+            for fm in 0..(m0 + m1) {
+                let res = lay.resident_bytes(fm);
+                for m in fm..(m0 + m1) {
+                    let end = lay.mip_off[m as usize] + lay.linear.subs[m as usize].sub_exact_bytes as usize;
+                    assert!(end <= res, "case={name} fm={fm} m={m} end={end} > res={res}");
+                }
+            }
+        }
     }
 }

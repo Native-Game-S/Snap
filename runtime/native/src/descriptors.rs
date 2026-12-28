@@ -66,7 +66,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows_core::Interface;
 
-use crate::{big0, buffer, device, image, safety, tex_layout};
+use crate::{big0, buffer, device, image, safety};
 
 pub const POOL0_SLOTS: u32 = 327_680;
 pub const HEAP0_PERSISTENT_SLOTS: u32 = 360_448;
@@ -1693,8 +1693,8 @@ fn buffer_view_elem_bytes(fmt: DXGI_FORMAT, struct_stride: u32, is_raw: bool) ->
     if matches!(fmt.0 as u32, 5..=8) {
         return 12;
     }
-    tex_layout::format(fmt.0 as u32)
-        .map(|f| (f.bytes as u64).max(1))
+    crate::pc_v2_tex::dxgi_format_bytes_block(fmt.0 as u32)
+        .map(|(b, _)| (b as u64).max(1))
         .unwrap_or(4)
 }
 

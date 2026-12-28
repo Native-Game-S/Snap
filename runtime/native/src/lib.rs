@@ -40,7 +40,7 @@ mod smh_hair;
 mod stutter;
 mod sync_ring;
 mod tex_cooked;
-mod tex_layout;
+// (tex_layout.rs deleted in R2-09 PC Native v2 cutover — 0 Xbox addrlib layout math in runtime)
 mod user_mark;
 mod vmem;
 mod vram_ledger;

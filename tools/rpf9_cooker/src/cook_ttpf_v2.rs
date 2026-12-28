@@ -19,15 +19,17 @@ use crate::cook_ttpf::{
     gather_64kb_array_disk_to_slice_major,
 };
 use crate::pc_v2_layout::{
-    self, ETPF_MAGIC, ETPF_MAX_OFFSET_4K, ETPF_PC_NATIVE_V2_MARKER, LayoutReject,
-    PcLinearFootprints, PcTexDesc, PcTexDim, PcV2SparseDiskLayout, RDS5_MAGIC, Rds5Chunk,
-    TTPF_4KB_LEVEL_SIZE_LUT,
+    self, ETPF_HI_LUT_MASK, ETPF_MAGIC, ETPF_MAX_OFFSET_4K, ETPF_PC_NATIVE_V2_MARKER, LayoutReject,
+    PC_V2_GLOBAL_LUT32, PcLinearFootprints, PcTexDesc, PcTexDim, PcV2FourKbCoarsestLayout,
+    PcV2SparseDiskLayout, RDS5_MAGIC, Rds5Chunk,
 };
 use crate::rpf9::zlib_decompress_exact;
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 const MAX_V2_CHUNK_UNCOMP: usize = 256 * 1024;
 
@@ -189,7 +191,7 @@ fn decompress_raw_xbox_chunk_strict(
 fn parse_raw_xbox_ttpf(
     path: &Path,
     bc_tables: &bcpack::Tables,
-) -> Result<(u64, u64, Vec<Rds5Chunk>, Vec<EtpfTexture>)> {
+) -> Result<(u64, u64, Vec<Rds5Chunk>, Vec<u8>, Vec<EtpfTexture>)> {
     let mut f = File::open(path).with_context(|| format!("opening raw Xbox TTPF {}", path.display()))?;
     let file_len = f.metadata()?.len();
     anyhow::ensure!(file_len >= 32, "source TTPF too small: {file_len} B");
@@ -203,14 +205,13 @@ fn parse_raw_xbox_ttpf(
 
     let idx_area_bytes = 16u64
         .checked_add((cnt as u64).checked_mul(8).context("idx size overflow")?)
-        .and_then(|v| v.checked_add(16))
         .context("idx_area overflow")?;
     anyhow::ensure!(
         idx_area_bytes <= file_len,
         "truncated RDS5 index table: need {idx_area_bytes} B, file_len={file_len} B"
     );
 
-    let mut idx_raw = vec![0u8; cnt * 8 + 16];
+    let mut idx_raw = vec![0u8; cnt * 8];
     f.read_exact(&mut idx_raw)?;
     let mut idx = Vec::with_capacity(cnt);
     for i in 0..cnt {
@@ -302,7 +303,7 @@ fn parse_raw_xbox_ttpf(
         textures.push(etex);
     }
 
-    Ok((file_len, uncomp_total, chunks, textures))
+    Ok((file_len, uncomp_total, chunks, etpf_hdr, textures))
 }
 
 fn read_raw_xbox_range_strict(
@@ -386,6 +387,7 @@ fn detile_xbox_subresources_tight(
 fn pack_tight_into_pc_linear_padded(
     desc: &TextureDesc,
     subs: &[ReferenceSubresource],
+    padded_len: Option<usize>,
 ) -> Result<(Vec<u8>, PcLinearFootprints, usize)> {
     let linear = pc_v2_layout::compute_pc_copyable_footprints(
         to_pc_dim(desc.dimension),
@@ -402,7 +404,17 @@ fn pack_tight_into_pc_linear_padded(
         subs.len(),
         linear.subs.len()
     );
-    let span_len = pc_v2_layout::align_pc_v2_4kb_span(linear.total_bytes);
+    let min_span = pc_v2_layout::align_pc_v2_4kb_span(linear.total_bytes);
+    let span_len = match padded_len {
+        Some(n) => {
+            anyhow::ensure!(
+                n >= min_span && n % 4096 == 0,
+                "padded_len {n:#x} < min_span {min_span:#x} or unaligned"
+            );
+            n
+        }
+        None => min_span,
+    };
     let mut buf = vec![0u8; span_len];
     for (si, (sub, fp)) in subs.iter().zip(linear.subs.iter()).enumerate() {
         let pitch = fp.row_pitch as usize;
@@ -436,6 +448,52 @@ fn pack_tight_into_pc_linear_padded(
         }
     }
     Ok((buf, linear, span_len))
+}
+
+fn pack_tight_into_pc_4kb_coarsest(
+    layout: &PcV2FourKbCoarsestLayout,
+    subs: &[ReferenceSubresource],
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        subs.len() == layout.linear.subs.len(),
+        "4KB coarsest subresource count mismatch: detiled={} != spec={}",
+        subs.len(),
+        layout.linear.subs.len()
+    );
+    let mut buf = vec![0u8; layout.total_bytes];
+    for (si, (sub, fp)) in subs.iter().zip(layout.linear.subs.iter()).enumerate() {
+        let pitch = fp.row_pitch as usize;
+        let num_rows = fp.num_rows as usize;
+        let row_bytes = fp.row_size_bytes as usize;
+        let depth = fp.fp_depth as usize;
+        anyhow::ensure!(
+            sub.slice == 0
+                && sub.mip == fp.mip
+                && sub.row_bytes == row_bytes
+                && sub.rows == num_rows
+                && sub.depth == depth,
+            "4KB coarsest sub[{si}] (s={} m={}) mismatch: detiled=({}B x {} x {}) vs spec=({}B x {} x {})",
+            sub.slice,
+            sub.mip,
+            sub.row_bytes,
+            sub.rows,
+            sub.depth,
+            row_bytes,
+            num_rows,
+            depth
+        );
+        let base_off = layout.mip_off[sub.mip as usize];
+        let slice_pitch = pitch * num_rows;
+        for z in 0..depth {
+            for y in 0..num_rows {
+                let src_off = (z * num_rows + y) * row_bytes;
+                let dst_off = base_off + z * slice_pitch + y * pitch;
+                buf[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&sub.tight_bytes[src_off..src_off + row_bytes]);
+            }
+        }
+    }
+    Ok(buf)
 }
 
 fn pack_tight_into_pc_sparse_disk(
@@ -492,11 +550,6 @@ enum CookedTexKind {
 }
 
 struct CookedV2TexPayload {
-    kind: CookedTexKind,
-    v2_lo: u64,
-    v2_hi_template: u64,
-    bit59_level_lengths: Vec<usize>,
-    level_chunk_spans: Vec<(usize, usize)>,
     payload: Vec<u8>,
 }
 
@@ -525,26 +578,9 @@ fn cook_one_texture_to_v2(
                 )
             })?;
         let payload = pack_tight_into_pc_sparse_disk(&disk_layout, &subs)?;
-        let level_chunk_spans = pc_v2_layout::sparse_level_chunk_spans(&disk_layout)
-            .map_err(|e| anyhow::anyhow!("tex[{}] sparse_level_chunk_spans failed: {e}", etex.index))?;
-        let kind = if disk_layout.slices > 1 {
-            CookedTexKind::SparseArray
-        } else {
-            CookedTexKind::SparseSingle
-        };
-        Ok(CookedV2TexPayload {
-            kind,
-            v2_lo: etex.lo,
-            v2_hi_template: etex.hi,
-            bit59_level_lengths: Vec::new(),
-            level_chunk_spans,
-            payload,
-        })
+        Ok(CookedV2TexPayload { payload })
     } else if let Some(levels) = compute_4kb_packed_levels(etex)? {
         let mut payload = Vec::new();
-        let mut level_chunk_spans = Vec::with_capacity(levels.len());
-        let mut bit59_level_lengths = Vec::with_capacity(levels.len());
-        let mut rel_off = 0usize;
         for lv in &levels {
             let xbox_sz = lv.xbox_tex.size as usize;
             anyhow::ensure!(
@@ -555,33 +591,28 @@ fn cook_one_texture_to_v2(
             );
             let src_slice = &xbox_disk[lv.rel_off..lv.rel_off + xbox_sz];
             let subs = detile_xbox_subresources_tight(&lv.desc, &lv.xbox_tex, src_slice)?;
-            let (lv_buf, _, lv_disk_len) = pack_tight_into_pc_linear_padded(&lv.desc, &subs)?;
+            let linear = pc_v2_layout::compute_pc_copyable_footprints(
+                to_pc_dim(lv.desc.dimension),
+                lv.desc.width,
+                lv.desc.height,
+                lv.desc.depth_or_array,
+                lv.desc.mips,
+                lv.desc.format,
+            )
+            .map_err(|e| anyhow::anyhow!("tex[{}] bit59 level[{}] footprint rejected: {e}", etex.index, lv.level_idx))?;
+            let min_span = pc_v2_layout::align_pc_v2_4kb_span(linear.total_bytes);
+            let (_, lv_disk_len) = pc_v2_layout::pc_v2_bit59_lut_ceil(min_span)
+                .map_err(|e| anyhow::anyhow!("tex[{}] bit59 level[{}] LUT ceil failed: {e}", etex.index, lv.level_idx))?;
+            let (lv_buf, _, _) = pack_tight_into_pc_linear_padded(&lv.desc, &subs, Some(lv_disk_len))?;
             payload.extend_from_slice(&lv_buf);
-            level_chunk_spans.push((rel_off, lv_disk_len));
-            bit59_level_lengths.push(lv_disk_len);
-            rel_off += lv_disk_len;
         }
-        // Clear old Xbox LUT bits [21..41]; deterministic PC LUT slot indices will be filled in order 0..tex_count.
-        let v2_hi_template = etex.hi & !0x0007_FFFF_FFE0_0000u64;
-        Ok(CookedV2TexPayload {
-            kind: CookedTexKind::Bit59Packed4kb,
-            v2_lo: etex.lo,
-            v2_hi_template,
-            bit59_level_lengths,
-            level_chunk_spans,
-            payload,
-        })
+        Ok(CookedV2TexPayload { payload })
     } else {
         let subs = detile_xbox_subresources_tight(&etex.desc, &etex.xbox_tex, xbox_disk)?;
-        let (payload, _, v2_len) = pack_tight_into_pc_linear_padded(&etex.desc, &subs)?;
-        Ok(CookedV2TexPayload {
-            kind: CookedTexKind::Linear4kb,
-            v2_lo: etex.lo,
-            v2_hi_template: etex.hi,
-            bit59_level_lengths: Vec::new(),
-            level_chunk_spans: vec![(0, v2_len)],
-            payload,
-        })
+        let layout = pc_v2_layout::compute_pc_v2_4kb_coarsest_layout(&to_pc_desc(&etex.desc))
+            .map_err(|e| anyhow::anyhow!("tex[{}] pure PC 4KB coarsest layout rejected: {e}", etex.index))?;
+        let payload = pack_tight_into_pc_4kb_coarsest(&layout, &subs)?;
+        Ok(CookedV2TexPayload { payload })
     }
 }
 
@@ -631,6 +662,125 @@ pub fn cook_ttpf_v2_file_with_checkpoint(
     )
 }
 
+/// Fast O(1) structural check for an already-cooked PC Native v2 `.ttpf` archive
+/// (`ETPF[7] == 0x52` + `G6T2 v2` + `flags == 1` + exact file length == RDS5 sentinel).
+/// Mirrors `tools/installer/Program.cs::IsValidCookedTtpfFile` without reading full payloads.
+pub fn is_valid_cooked_ttpf_v2_header(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    let file_len = meta.len();
+    if file_len < 256 {
+        return false;
+    }
+    let mut hdr = [0u8; 16];
+    if f.read_exact(&mut hdr).is_err() || &hdr[0..4] != RDS5_MAGIC {
+        return false;
+    }
+    let cnt = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as u64;
+    if !(2..=16_777_216).contains(&cnt) {
+        return false;
+    }
+    let uncomp_total = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) & ((1u64 << 40) - 1);
+    if uncomp_total == 0 || uncomp_total % 4096 != 0 {
+        return false;
+    }
+    let idx_area_end = 16u64 + cnt * 8 + 16;
+    let expected_c0_off = (idx_area_end + 255) & !255;
+    if file_len <= expected_c0_off {
+        return false;
+    }
+    let mut idx01 = [0u8; 16];
+    if f.read_exact(&mut idx01).is_err() {
+        return false;
+    }
+    let q0 = u64::from_le_bytes(idx01[0..8].try_into().unwrap());
+    let q1 = u64::from_le_bytes(idx01[8..16].try_into().unwrap());
+    let c0_off = (q0 & 0x03FF_FFFF) * 256;
+    let c0_codec4 = (q0 >> 26) & 0xF;
+    let c0_uncomp_len = if cnt == 2 {
+        uncomp_total
+    } else {
+        ((q1 >> 30) & 0x3F_FFFF) * 4096
+    };
+    if c0_off != expected_c0_off || c0_codec4 != 0 || c0_uncomp_len < 16 + 16 + 128 {
+        return false;
+    }
+    let sentinel_off = 16 + (cnt - 1) * 8;
+    if f.seek(SeekFrom::Start(sentinel_off)).is_err() {
+        return false;
+    }
+    let mut tail24 = [0u8; 24];
+    if f.read_exact(&mut tail24).is_err() {
+        return false;
+    }
+    let sentinel = u64::from_le_bytes(tail24[0..8].try_into().unwrap());
+    let sentinel_end = (sentinel & 0x03FF_FFFF) * 256;
+    let sentinel_u = ((sentinel >> 30) & 0x3F_FFFF) * 4096;
+    if sentinel_end <= c0_off || file_len != sentinel_end || sentinel_u != uncomp_total {
+        return false;
+    }
+    let trailer16 = &tail24[8..24];
+    if &trailer16[0..4] != ETPF_MAGIC || trailer16[7] != ETPF_PC_NATIVE_V2_MARKER {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(c0_off)).is_err() {
+        return false;
+    }
+    let mut c0_head16 = [0u8; 16];
+    if f.read_exact(&mut c0_head16).is_err() || c0_head16 != trailer16 {
+        return false;
+    }
+    let tex_count = u32::from_le_bytes(c0_head16[8..12].try_into().unwrap()) as usize;
+    let Some(g6_rel) = pc_v2_layout::g6t2_block_offset(c0_uncomp_len as usize, tex_count) else {
+        return false;
+    };
+    if f.seek(SeekFrom::Start(c0_off + g6_rel as u64)).is_err() {
+        return false;
+    }
+    let mut g6_hdr = [0u8; 16];
+    if f.read_exact(&mut g6_hdr).is_err() {
+        return false;
+    }
+    if &g6_hdr[0..4] != pc_v2_layout::G6T2_MAGIC {
+        return false;
+    }
+    let g6_ver = u32::from_le_bytes(g6_hdr[4..8].try_into().unwrap());
+    let g6_tex_cnt = u32::from_le_bytes(g6_hdr[8..12].try_into().unwrap()) as usize;
+    let g6_flags = u32::from_le_bytes(g6_hdr[12..16].try_into().unwrap());
+    g6_ver == pc_v2_layout::G6T2_VERSION
+        && g6_tex_cnt == tex_count
+        && g6_flags == pc_v2_layout::G6T2_FLAGS_PC_V2
+}
+
+/// Fast batch variant of `cook_ttpf_v2_file_with_checkpoint`: streams with bounded 512 MiB RAM,
+/// runs strict `open_and_validate_pc_v2_ttpf` pre-publish verification (header/G6T2/LUT/all
+/// descriptors/zero gaps/overlaps/exact sentinel size) without re-decoding Xbox BCPack a second time,
+/// and atomically publishes `.ttpf` + optional checkpoint.
+pub fn cook_ttpf_v2_file_with_checkpoint_fast(
+    src_path: &Path,
+    dst_path: &Path,
+    checkpoint: Option<(&Path, &str)>,
+    bc_tables: &bcpack::Tables,
+    zlib_level: i32,
+    threads: usize,
+) -> Result<CookTtpfV2Summary> {
+    cook_ttpf_v2_file_core(
+        src_path,
+        dst_path,
+        checkpoint,
+        bc_tables,
+        zlib_level,
+        threads,
+        false,
+        None,
+        None,
+    )
+}
+
 /// Internal variant allowing failure-injection tests to verify fail-closed staging/no-publish
 /// atomicity when post-write verification or checkpoint publication fails.
 #[allow(clippy::too_many_arguments)]
@@ -641,6 +791,41 @@ pub(crate) fn cook_ttpf_v2_file_with_hooks(
     bc_tables: &bcpack::Tables,
     zlib_level: i32,
     threads: usize,
+    extra_post_verify: Option<&dyn Fn(&Path) -> Result<()>>,
+    extra_pre_cp_publish: Option<&dyn Fn(&Path) -> Result<()>>,
+) -> Result<CookTtpfV2Summary> {
+    cook_ttpf_v2_file_core(
+        src_path,
+        dst_path,
+        checkpoint,
+        bc_tables,
+        zlib_level,
+        threads,
+        true,
+        extra_post_verify,
+        extra_pre_cp_publish,
+    )
+}
+
+struct TexV2Plan {
+    src_chunk_range: std::ops::Range<usize>,
+    src_span_bytes: usize,
+    out_u_off: u64,
+    out_chunk_start: usize,
+    out_chunk_count: usize,
+    expected_payload_len: usize,
+    level_chunk_spans: Vec<(usize, usize)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cook_ttpf_v2_file_core(
+    src_path: &Path,
+    dst_path: &Path,
+    checkpoint: Option<(&Path, &str)>,
+    bc_tables: &bcpack::Tables,
+    zlib_level: i32,
+    threads: usize,
+    deep_orig_verify: bool,
     extra_post_verify: Option<&dyn Fn(&Path) -> Result<()>>,
     extra_pre_cp_publish: Option<&dyn Fn(&Path) -> Result<()>>,
 ) -> Result<CookTtpfV2Summary> {
@@ -666,73 +851,150 @@ pub(crate) fn cook_ttpf_v2_file_with_hooks(
         None => None,
     };
 
-    let (bytes_in, _src_uncomp_total, src_chunks, src_textures) =
+    let (bytes_in, _src_uncomp_total, src_chunks, orig_etpf_hdr, src_textures) =
         parse_raw_xbox_ttpf(src_path, bc_tables)?;
     let tex_count = src_textures.len();
+    let desc_end = 16usize
+        .checked_add(tex_count.checked_mul(16).context("tex_count overflow")?)
+        .context("desc_end overflow")?;
+    // Preserve 100% of original Xbox chunk 0 (including `etpf_hdr[12..16]` and RAGE's texture-hash
+    // & string metadata tables immediately following `desc_end`), placing the 144-byte `G6T2 v2`
+    // block in the trailing zero padding `[hdr_uncomp_len - 144 .. hdr_uncomp_len)` (growing by
+    // 4 KiB only if fewer than 144 trailing zero bytes exist after the last non-zero metadata byte).
+    let last_nz = orig_etpf_hdr
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(desc_end, |i| i + 1)
+        .max(desc_end);
+    let min_hdr_len = orig_etpf_hdr
+        .len()
+        .max(last_nz + pc_v2_layout::G6T2_BLOCK_LEN);
+    let hdr_uncomp_len = ((min_hdr_len + 4095) & !4095) as u64;
 
-    // Parallel per-texture Xbox decode + detile + pure PC v2 packing (strictly indexed 0..tex_count for determinism).
-    let n_workers = threads.max(1).min(tex_count.max(1));
-    let mut cooked_per_tex: Vec<Option<CookedV2TexPayload>> =
-        (0..tex_count).map(|_| None).collect();
-
-    if tex_count > 0 {
-        let per_worker = tex_count.div_ceil(n_workers);
-        let worker_results: Vec<Result<Vec<(usize, CookedV2TexPayload)>>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(n_workers);
-                for w in 0..n_workers {
-                    let start = w * per_worker;
-                    let end = ((w + 1) * per_worker).min(tex_count);
-                    if start >= end {
-                        continue;
-                    }
-                    let chunks_ref = &src_chunks;
-                    let texs_ref = &src_textures;
-                    handles.push(scope.spawn(move || -> Result<Vec<(usize, CookedV2TexPayload)>> {
-                        let mut f = File::open(src_path)?;
-                        let mut out = Vec::with_capacity(end - start);
-                        for ti in start..end {
-                            let etex = &texs_ref[ti];
-                            let span = etex.disk_span_bytes()? as usize;
-                            let xbox_disk = read_raw_xbox_range_strict(
-                                &mut f,
-                                chunks_ref,
-                                etex.uncomp_off,
-                                span,
-                                bc_tables,
-                            )?;
-                            let cooked = cook_one_texture_to_v2(etex, &xbox_disk)?;
-                            out.push((ti, cooked));
-                        }
-                        Ok(out)
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-
-        for res in worker_results {
-            for (ti, item) in res? {
-                cooked_per_tex[ti] = Some(item);
-            }
-        }
-    }
-
-    // Deterministic sequential assembly in texture index order 0..tex_count:
-    // allocates `pc_lut32` slots and assigns 4 KiB-aligned `uncomp_off` + level-aligned RDS5 chunks.
-    let mut pc_lut32 = TTPF_4KB_LEVEL_SIZE_LUT;
-    let hdr_uncomp_len = ((16 + tex_count * 16 + 16 + 32 * 4 + 4095) & !4095) as u64;
+    // Pass 0 (pure metadata, <5 ms, zero pixel reads): deterministically compute exact v2
+    // descriptors, `uncomp_off`, level-aligned output chunk spans, and total chunk count using
+    // the single global `PC_V2_GLOBAL_LUT32` shared with `doomsday.exe` (`.rdata 0x065352f0`).
+    let pc_lut32 = PC_V2_GLOBAL_LUT32;
     let mut cur_uncomp = hdr_uncomp_len;
     let mut tex_descs: Vec<(u64, u64)> = Vec::with_capacity(tex_count);
-    let mut chunk_slices: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut plans: Vec<TexV2Plan> = Vec::with_capacity(tex_count);
+    let mut total_data_chunks = 0usize;
 
     let mut textures_sparse_single = 0usize;
     let mut textures_sparse_array = 0usize;
     let mut textures_4kb_bit59 = 0usize;
     let mut textures_4kb_linear = 0usize;
 
-    for (ti, item_opt) in cooked_per_tex.into_iter().enumerate() {
-        let item = item_opt.with_context(|| format!("missing cooked result for tex[{ti}]"))?;
-        match item.kind {
+    for (ti, etex) in src_textures.iter().enumerate() {
+        let src_span_bytes = etex.disk_span_bytes()? as usize;
+        anyhow::ensure!(src_span_bytes > 0, "tex[{ti}] zero-length source span");
+        let src_u_end = etex
+            .uncomp_off
+            .checked_add(src_span_bytes as u64)
+            .context("src u_end overflow")?;
+        let ch_start = src_chunks[1..]
+            .partition_point(|c| c.uncomp_off + c.uncomp_len as u64 <= etex.uncomp_off)
+            + 1;
+        let mut ch_end = ch_start;
+        while ch_end < src_chunks.len() && src_chunks[ch_end].uncomp_off < src_u_end {
+            ch_end += 1;
+        }
+        anyhow::ensure!(
+            ch_end > ch_start,
+            "tex[{ti}] source range [{:#x}..{:#x}) has no covering RDS5 chunks",
+            etex.uncomp_off,
+            src_u_end
+        );
+
+        let (kind, v2_lo, mut v2_hi, payload_len, mut spans) =
+            if etex.desc.swizzle == Swizzle::SW_64KB_D {
+                let disk_layout = pc_v2_layout::compute_pc_v2_sparse_disk_layout(
+                    &to_pc_desc(&etex.desc),
+                    etex.lo,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "tex[{ti}] ({}x{}x{} m={} fmt={}) pure PC v2 sparse layout rejected: {e}",
+                        etex.desc.width,
+                        etex.desc.height,
+                        etex.desc.depth_or_array,
+                        etex.desc.mips,
+                        etex.desc.format
+                    )
+                })?;
+                let spans = pc_v2_layout::sparse_level_chunk_spans(&disk_layout).map_err(|e| {
+                    anyhow::anyhow!("tex[{ti}] sparse_level_chunk_spans failed: {e}")
+                })?;
+                let k = if disk_layout.slices > 1 {
+                    CookedTexKind::SparseArray
+                } else {
+                    CookedTexKind::SparseSingle
+                };
+                (k, etex.lo, etex.hi, disk_layout.total_bytes, spans)
+            } else if let Some(levels) = compute_4kb_packed_levels(etex)? {
+                let mut spans = Vec::with_capacity(levels.len());
+                let mut rel_off = 0usize;
+                let mut v2_hi = etex.hi & !ETPF_HI_LUT_MASK;
+                for (k, lv) in levels.iter().enumerate() {
+                    let linear = pc_v2_layout::compute_pc_copyable_footprints(
+                        to_pc_dim(lv.desc.dimension),
+                        lv.desc.width,
+                        lv.desc.height,
+                        lv.desc.depth_or_array,
+                        lv.desc.mips,
+                        lv.desc.format,
+                    )
+                    .map_err(|e| anyhow::anyhow!("tex[{ti}] bit59 level[{k}] footprint rejected: {e}"))?;
+                    let min_span = pc_v2_layout::align_pc_v2_4kb_span(linear.total_bytes);
+                    let (lut_idx, lv_disk_len) = pc_v2_layout::pc_v2_bit59_lut_ceil(min_span)
+                        .map_err(|e| {
+                            anyhow::anyhow!("tex[{ti}] bit59 level[{k}] LUT ceil failed: {e}")
+                        })?;
+                    v2_hi |= ((lut_idx as u64) & 0x1F) << (21 + 5 * k);
+                    spans.push((rel_off, lv_disk_len));
+                    rel_off += lv_disk_len;
+                }
+                (CookedTexKind::Bit59Packed4kb, etex.lo, v2_hi, rel_off, spans)
+            } else {
+                let layout = pc_v2_layout::compute_pc_v2_4kb_coarsest_layout(&to_pc_desc(&etex.desc))
+                    .map_err(|e| anyhow::anyhow!("tex[{ti}] pure PC 4KB coarsest layout rejected: {e}"))?;
+                let (v2_lo, v2_hi, spans) = if (etex.hi & ETPF_HI_LUT_MASK) != 0 {
+                    let (stream_lvs, hi_lut_bits) =
+                        pc_v2_layout::plan_pc_v2_4kb_streaming_levels(&layout, etex.lo, &pc_lut32)
+                            .map_err(|e| {
+                                anyhow::anyhow!("tex[{ti}] Cat D 4KB streaming level plan rejected: {e}")
+                            })?;
+                    let (new_lo, hi_base_off_bits) = pc_v2_layout::compute_pc_v2_4kb_pool1_meta(
+                        layout.total_bytes,
+                        etex.lo,
+                        stream_lvs.len(),
+                    );
+                    let new_hi = (etex.hi
+                        & !(ETPF_HI_LUT_MASK | pc_v2_layout::ETPF_HI_BASE_OFF_4K_MASK))
+                        | hi_lut_bits
+                        | hi_base_off_bits;
+                    let lv_spans: Vec<(usize, usize)> = stream_lvs
+                        .iter()
+                        .map(|lv| (lv.rel_off, lv.disk_len))
+                        .collect();
+                    (new_lo, new_hi, lv_spans)
+                } else {
+                    (
+                        etex.lo,
+                        etex.hi & !pc_v2_layout::ETPF_HI_BASE_OFF_4K_MASK,
+                        vec![(0, layout.total_bytes)],
+                    )
+                };
+                (
+                    CookedTexKind::Linear4kb,
+                    v2_lo,
+                    v2_hi,
+                    layout.total_bytes,
+                    spans,
+                )
+            };
+
+        match kind {
             CookedTexKind::SparseSingle => textures_sparse_single += 1,
             CookedTexKind::SparseArray => textures_sparse_array += 1,
             CookedTexKind::Bit59Packed4kb => textures_4kb_bit59 += 1,
@@ -750,41 +1012,65 @@ pub(crate) fn cook_ttpf_v2_file_with_hooks(
                 LayoutReject::EtpfOffsetOverflow { off_4k: u_off_4k }
             ));
         }
-        let mut v2_hi = (item.v2_hi_template & !ETPF_MAX_OFFSET_4K) | u_off_4k;
-        if item.kind == CookedTexKind::Bit59Packed4kb {
-            for (k, &lv_len) in item.bit59_level_lengths.iter().enumerate() {
-                let lut_idx = pc_v2_layout::alloc_pc_v2_lut_slot(&mut pc_lut32, lv_len)
-                    .map_err(|e| anyhow::anyhow!("tex[{ti}] bit59 level[{k}] LUT alloc failed: {e}"))?;
-                v2_hi |= ((lut_idx as u64) & 0x1F) << (21 + 5 * k);
-            }
-        }
+        v2_hi = (v2_hi & !ETPF_MAX_OFFSET_4K) | u_off_4k;
 
-        let mut spans = item.level_chunk_spans;
         spans.sort_by_key(|&(off, _)| off);
-        pc_v2_layout::validate_disjoint_full_coverage(&spans, item.payload.len())
+        pc_v2_layout::validate_disjoint_full_coverage(&spans, payload_len)
             .map_err(|e| anyhow::anyhow!("tex[{ti}] level chunk span validation failed: {e}"))?;
-        for (rel_off, len) in spans {
+        let mut out_chunk_count = 0usize;
+        for &(rel_off, len) in &spans {
             anyhow::ensure!(
                 rel_off % 4096 == 0 && len % 4096 == 0,
                 "tex[{ti}] level span [{rel_off:#x}..+{len:#x}) is not 4 KiB aligned"
             );
-            let mut pos = 0usize;
-            while pos < len {
-                let take = (len - pos).min(MAX_V2_CHUNK_UNCOMP);
-                chunk_slices.push((
-                    cur_uncomp + (rel_off + pos) as u64,
-                    item.payload[rel_off + pos..rel_off + pos + take].to_vec(),
-                ));
-                pos += take;
-            }
+            out_chunk_count += len.div_ceil(MAX_V2_CHUNK_UNCOMP);
         }
 
-        tex_descs.push((item.v2_lo, v2_hi));
+        tex_descs.push((v2_lo, v2_hi));
+        plans.push(TexV2Plan {
+            src_chunk_range: ch_start..ch_end,
+            src_span_bytes,
+            out_u_off: cur_uncomp,
+            out_chunk_start: total_data_chunks,
+            out_chunk_count,
+            expected_payload_len: payload_len,
+            level_chunk_spans: spans,
+        });
+        total_data_chunks += out_chunk_count;
         cur_uncomp = cur_uncomp
-            .checked_add(item.payload.len() as u64)
+            .checked_add(payload_len as u64)
             .context("uncomp_total overflow")?;
     }
     let uncomp_total = cur_uncomp;
+
+    // Build chunk 0 ETPF (preserving original `[12..16]` + RAGE hash/metadata tail) + G6T2 v2 at tail
+    let g6_off = pc_v2_layout::g6t2_block_offset(hdr_uncomp_len as usize, tex_count)
+        .context("hdr_uncomp_len too small for ETPF + G6T2")?;
+    anyhow::ensure!(
+        g6_off >= last_nz,
+        "G6T2 block [{g6_off:#x}..+{:#x}) would overlap source chunk-0 metadata ending at {last_nz:#x}",
+        pc_v2_layout::G6T2_BLOCK_LEN
+    );
+    let mut etpf_hdr = vec![0u8; hdr_uncomp_len as usize];
+    etpf_hdr[..orig_etpf_hdr.len()].copy_from_slice(&orig_etpf_hdr);
+    etpf_hdr[0..4].copy_from_slice(ETPF_MAGIC);
+    etpf_hdr[4..8].copy_from_slice(&[0x7a, 0x02, 0x00, ETPF_PC_NATIVE_V2_MARKER]);
+    etpf_hdr[8..12].copy_from_slice(&(tex_count as u32).to_le_bytes());
+    // Note: `etpf_hdr[12..16]` and `etpf_hdr[desc_end..last_nz]` remain verbatim from `orig_etpf_hdr`!
+    for (i, &(lo, hi)) in tex_descs.iter().enumerate() {
+        let o = 16 + i * 16;
+        etpf_hdr[o..o + 8].copy_from_slice(&lo.to_le_bytes());
+        etpf_hdr[o + 8..o + 16].copy_from_slice(&hi.to_le_bytes());
+    }
+    etpf_hdr[g6_off..g6_off + 4].copy_from_slice(pc_v2_layout::G6T2_MAGIC);
+    etpf_hdr[g6_off + 4..g6_off + 8].copy_from_slice(&pc_v2_layout::G6T2_VERSION.to_le_bytes());
+    etpf_hdr[g6_off + 8..g6_off + 12].copy_from_slice(&(tex_count as u32).to_le_bytes());
+    etpf_hdr[g6_off + 12..g6_off + 16]
+        .copy_from_slice(&pc_v2_layout::G6T2_FLAGS_PC_V2.to_le_bytes());
+    for (i, &sz) in pc_lut32.iter().enumerate() {
+        etpf_hdr[g6_off + 16 + i * 4..g6_off + 20 + i * 4]
+            .copy_from_slice(&(sz as u32).to_le_bytes());
+    }
 
     // Stage to temporary file in destination directory; never touch `dst_path` until verified!
     if let Some(parent) = dst_path.parent() {
@@ -796,25 +1082,416 @@ pub(crate) fn cook_ttpf_v2_file_with_hooks(
     }
 
     let write_and_verify_res: Result<(u64, String, usize)> = (|| {
-        let (_c0_off, cnt, _g6_off) = pc_v2_layout::write_pc_v2_ttpf_archive_with_level(
-            &tmp_path,
-            &tex_descs,
-            &pc_lut32,
-            &chunk_slices,
-            hdr_uncomp_len,
-            uncomp_total,
-            zlib_level,
-        )
-        .map_err(|e| anyhow::anyhow!("write_pc_v2_ttpf_archive_with_level failed: {e}"))?;
+        let cnt = 1 + total_data_chunks + 1;
+        let idx_area_end = 16 + cnt * 8 + 16;
+        let c0_file_off = ((idx_area_end + 255) & !255) as u64;
 
-        // Mandatory pre-publish independent read-back & layout/decompression verification
-        let _ = verify_ttpf_v2_file(&tmp_path, Some(src_path), bc_tables)?;
+        let out_raw = File::create(&tmp_path)
+            .with_context(|| format!("creating {}", tmp_path.display()))?;
+        let mut out_writer = BufWriter::with_capacity(16 * 1024 * 1024, out_raw);
+        let zeros_256 = [0u8; 256];
+        out_writer.write_all(&vec![0u8; c0_file_off as usize])?;
+
+        let mut new_idx = vec![0u64; cnt];
+        let c0_aligned = (etpf_hdr.len() + 255) & !255;
+        let c0_pad = c0_aligned - etpf_hdr.len();
+        out_writer.write_all(&etpf_hdr)?;
+        if c0_pad > 0 {
+            out_writer.write_all(&zeros_256[..c0_pad])?;
+        }
+        new_idx[0] = ((c0_file_off / 256) & 0x03FF_FFFF) | (((c0_pad as u64) & 0xFFF) << 52);
+        let mut cursor = c0_file_off + c0_aligned as u64;
+
+        // Build micro-batches of consecutive textures (~16 textures or ~4 MiB) for 3-stage
+        // bounded-memory streaming (Coalesced Reader -> Parallel Workers -> 16 MiB Ordered Writer).
+        let mut batch_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut t_pos = 0usize;
+        while t_pos < tex_count {
+            let mut cur = t_pos;
+            let mut approx = 0usize;
+            while cur < tex_count && (cur - t_pos) < 16 {
+                let need = plans[cur].src_span_bytes + plans[cur].expected_payload_len;
+                if cur > t_pos && approx + need > 4 * 1024 * 1024 {
+                    break;
+                }
+                approx += need;
+                cur += 1;
+            }
+            batch_ranges.push(t_pos..cur);
+            t_pos = cur;
+        }
+
+        if !batch_ranges.is_empty() {
+            struct RawTexBatch {
+                seq: usize,
+                tex_range: std::ops::Range<usize>,
+                // Unique source chunks needed by `tex_range`: `(chunk_idx, raw_bytes)` sorted by chunk_idx
+                raw_chunks: Vec<(usize, Vec<u8>)>,
+                charge: u64,
+            }
+            struct CookedV2Batch {
+                // `(out_chunk_idx, codec4, u_off, bytes)` in strict ascending `out_chunk_idx` order
+                out_chunks: Vec<(usize, u8, u64, Vec<u8>)>,
+                charge: u64,
+            }
+
+            const MAX_INFLIGHT_BYTES: u64 = 512 * 1024 * 1024;
+            let n_workers = threads.max(1).min(batch_ranges.len());
+            let budget = Arc::new((Mutex::new(0u64), Condvar::new()));
+            let (job_tx, job_rx) = mpsc::sync_channel::<Result<RawTexBatch>>(n_workers * 3);
+            let job_rx = Arc::new(Mutex::new(job_rx));
+            let reorder: Arc<(Mutex<(BTreeMap<usize, Result<CookedV2Batch>>, bool)>, Condvar)> =
+                Arc::new((Mutex::new((BTreeMap::new(), false)), Condvar::new()));
+
+            let src_file = File::open(src_path)?;
+            let mut src_reader = BufReader::with_capacity(4 * 1024 * 1024, src_file);
+            let mut reader_pos = src_reader.stream_position()?;
+
+            let pipe_res: Result<()> = std::thread::scope(|scope| {
+                let r_budget = Arc::clone(&budget);
+                let r_ro = Arc::clone(&reorder);
+                let chunks_ref = &src_chunks;
+                let plans_ref = &plans;
+                let ranges_ref = &batch_ranges;
+
+                // Stage 1: Sequential coalesced reader thread
+                let reader_h = scope.spawn(move || {
+                    for (seq, tr) in ranges_ref.iter().enumerate() {
+                        if r_ro.0.lock().unwrap().1 {
+                            break;
+                        }
+                        // Collect deduplicated sorted source chunk indices for this micro-batch
+                        let mut need_cis: Vec<usize> = Vec::new();
+                        let mut est_bytes = 0usize;
+                        for ti in tr.clone() {
+                            est_bytes += plans_ref[ti].expected_payload_len;
+                            for ci in plans_ref[ti].src_chunk_range.clone() {
+                                need_cis.push(ci);
+                            }
+                        }
+                        need_cis.sort_unstable();
+                        need_cis.dedup();
+                        for &ci in &need_cis {
+                            est_bytes += chunks_ref[ci].comp_span + chunks_ref[ci].uncomp_len;
+                        }
+                        let charge = (est_bytes as u64).max(4096);
+                        {
+                            let (lk, cv) = &*r_budget;
+                            let mut inflight = lk.lock().unwrap();
+                            while *inflight > 0 && *inflight + charge > MAX_INFLIGHT_BYTES {
+                                if r_ro.0.lock().unwrap().1 {
+                                    return;
+                                }
+                                inflight = cv.wait(inflight).unwrap();
+                            }
+                            *inflight += charge;
+                        }
+
+                        let mut raw_chunks = Vec::with_capacity(need_cis.len());
+                        let mut read_err: Option<anyhow::Error> = None;
+                        for ci in need_cis {
+                            let c = &chunks_ref[ci];
+                            let mut buf = vec![0u8; c.comp_span];
+                            let res = (|| -> std::io::Result<()> {
+                                if reader_pos != c.file_off {
+                                    src_reader.seek(SeekFrom::Start(c.file_off))?;
+                                    reader_pos = c.file_off;
+                                }
+                                src_reader.read_exact(&mut buf)?;
+                                reader_pos += c.comp_span as u64;
+                                Ok(())
+                            })();
+                            match res {
+                                Ok(()) => raw_chunks.push((ci, buf)),
+                                Err(e) => {
+                                    read_err = Some(anyhow::anyhow!(
+                                        "reading TTPF v2 source chunk[{ci}] off={:#x} len={}: {e}",
+                                        c.file_off,
+                                        c.comp_span
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(e) = read_err {
+                            let _ = job_tx.send(Err(e));
+                            break;
+                        }
+                        if job_tx
+                            .send(Ok(RawTexBatch {
+                                seq,
+                                tex_range: tr.clone(),
+                                raw_chunks,
+                                charge,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    drop(job_tx);
+                });
+
+                // Stage 2: Parallel worker pool (BCPack decode + Xbox detile + PC v2 pack + Zlib compress)
+                let texs_ref = &src_textures;
+                let mut workers = Vec::with_capacity(n_workers);
+                for _ in 0..n_workers {
+                    let rx = Arc::clone(&job_rx);
+                    let ro = Arc::clone(&reorder);
+                    workers.push(scope.spawn(move || {
+                        loop {
+                            let msg = {
+                                let g = rx.lock().unwrap();
+                                g.recv()
+                            };
+                            let Ok(item) = msg else { break };
+                            if ro.0.lock().unwrap().1 {
+                                break;
+                            }
+                            match item {
+                                Ok(batch) => {
+                                    let seq = batch.seq;
+                                    let charge = batch.charge;
+                                    let res = (|| -> Result<CookedV2Batch> {
+                                        // Decompress each unique source chunk in this batch ONCE
+                                        let mut dec_chunks: Vec<(usize, Vec<u8>)> =
+                                            Vec::with_capacity(batch.raw_chunks.len());
+                                        for (ci, raw) in &batch.raw_chunks {
+                                            let dec = decompress_raw_xbox_chunk_strict(
+                                                raw,
+                                                &chunks_ref[*ci],
+                                                bc_tables,
+                                            )?;
+                                            dec_chunks.push((*ci, dec));
+                                        }
+                                        let mut total_out_chunks = 0usize;
+                                        for ti in batch.tex_range.clone() {
+                                            total_out_chunks += plans_ref[ti].out_chunk_count;
+                                        }
+                                        let mut out_chunks = Vec::with_capacity(total_out_chunks);
+                                        for ti in batch.tex_range {
+                                            let etex = &texs_ref[ti];
+                                            let plan = &plans_ref[ti];
+                                            let u_start = etex.uncomp_off;
+                                            let u_len = plan.src_span_bytes;
+                                            let u_end = u_start + u_len as u64;
+                                            let mut xbox_disk = vec![0u8; u_len];
+                                            let mut covered = 0usize;
+                                            for ci in plan.src_chunk_range.clone() {
+                                                let c = &chunks_ref[ci];
+                                                let pos = dec_chunks
+                                                    .binary_search_by_key(&ci, |&(id, _)| id)
+                                                    .expect("source chunk missing from batch");
+                                                let dec = &dec_chunks[pos].1;
+                                                let seg_s = u_start.max(c.uncomp_off);
+                                                let seg_e =
+                                                    u_end.min(c.uncomp_off + c.uncomp_len as u64);
+                                                if seg_e > seg_s {
+                                                    let dst_off = (seg_s - u_start) as usize;
+                                                    let src_off = (seg_s - c.uncomp_off) as usize;
+                                                    let n = (seg_e - seg_s) as usize;
+                                                    xbox_disk[dst_off..dst_off + n]
+                                                        .copy_from_slice(&dec[src_off..src_off + n]);
+                                                    covered += n;
+                                                }
+                                            }
+                                            anyhow::ensure!(
+                                                covered == u_len,
+                                                "incomplete source RDS5 coverage for tex[{ti}]"
+                                            );
+                                            let cooked = cook_one_texture_to_v2(etex, &xbox_disk)?;
+                                            anyhow::ensure!(
+                                                cooked.payload.len() == plan.expected_payload_len,
+                                                "tex[{ti}] payload len {} != planned {}",
+                                                cooked.payload.len(),
+                                                plan.expected_payload_len
+                                            );
+                                            let mut out_ci = plan.out_chunk_start;
+                                            for &(rel_off, len) in &plan.level_chunk_spans {
+                                                let mut pos = 0usize;
+                                                while pos < len {
+                                                    let take = (len - pos).min(MAX_V2_CHUNK_UNCOMP);
+                                                    let seg = &cooked.payload
+                                                        [rel_off + pos..rel_off + pos + take];
+                                                    let (codec4, bytes) =
+                                                        pc_v2_layout::zlib_compress_v2_chunk(
+                                                            seg, zlib_level,
+                                                        )
+                                                        .map_err(|e| anyhow::anyhow!(e))?;
+                                                    out_chunks.push((
+                                                        out_ci,
+                                                        codec4,
+                                                        plan.out_u_off + (rel_off + pos) as u64,
+                                                        bytes,
+                                                    ));
+                                                    out_ci += 1;
+                                                    pos += take;
+                                                }
+                                            }
+                                            anyhow::ensure!(
+                                                out_ci == plan.out_chunk_start + plan.out_chunk_count,
+                                                "tex[{ti}] output chunk count mismatch"
+                                            );
+                                        }
+                                        Ok(CookedV2Batch { out_chunks, charge })
+                                    })();
+                                    let is_err = res.is_err();
+                                    let (lk, cv) = &*ro;
+                                    let mut g = lk.lock().unwrap();
+                                    g.0.insert(seq, res);
+                                    if is_err {
+                                        g.1 = true;
+                                    }
+                                    cv.notify_all();
+                                    if is_err {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let (lk, cv) = &*ro;
+                                    let mut g = lk.lock().unwrap();
+                                    g.0.insert(usize::MAX, Err(e));
+                                    g.1 = true;
+                                    cv.notify_all();
+                                    break;
+                                }
+                            }
+                        }
+                    }));
+                }
+
+                // Stage 3: Ordered writer on main thread
+                let mut write_res: Result<()> = Ok(());
+                let mut next_seq = 0usize;
+                let mut expected_ci = 0usize;
+                while next_seq < ranges_ref.len() {
+                    let ready = {
+                        let (lk, cv) = &*reorder;
+                        let mut g = lk.lock().unwrap();
+                        loop {
+                            if let Some(err_item) = g.0.remove(&usize::MAX) {
+                                break err_item;
+                            }
+                            if let Some(item) = g.0.remove(&next_seq) {
+                                break item;
+                            }
+                            if g.1 {
+                                let first_err = g
+                                    .0
+                                    .keys()
+                                    .copied()
+                                    .find(|k| g.0[k].is_err())
+                                    .and_then(|k| g.0.remove(&k));
+                                if let Some(e) = first_err {
+                                    break e;
+                                }
+                            }
+                            g = cv.wait(g).unwrap();
+                        }
+                    };
+                    match ready {
+                        Ok(cb) => {
+                            let release_charge = cb.charge;
+                            for (ci, codec4, u_off, bytes) in cb.out_chunks {
+                                anyhow::ensure!(
+                                    ci == expected_ci,
+                                    "out-of-order v2 chunk {ci} != expected {expected_ci}"
+                                );
+                                let aligned = (bytes.len() + 255) & !255;
+                                let pad = aligned - bytes.len();
+                                if let Err(e) = out_writer.write_all(&bytes) {
+                                    write_res = Err(e.into());
+                                    break;
+                                }
+                                if pad > 0
+                                    && let Err(e) = out_writer.write_all(&zeros_256[..pad])
+                                {
+                                    write_res = Err(e.into());
+                                    break;
+                                }
+                                new_idx[1 + ci] = ((cursor / 256) & 0x03FF_FFFF)
+                                    | (((codec4 as u64) & 0xF) << 26)
+                                    | (((u_off / 4096) & 0x3F_FFFF) << 30)
+                                    | (((pad as u64) & 0xFFF) << 52);
+                                cursor += aligned as u64;
+                                expected_ci += 1;
+                            }
+                            {
+                                let (lk, cv) = &*budget;
+                                let mut inflight = lk.lock().unwrap();
+                                *inflight = inflight.saturating_sub(release_charge);
+                                cv.notify_all();
+                            }
+                            if write_res.is_err() {
+                                reorder.0.lock().unwrap().1 = true;
+                                budget.1.notify_all();
+                                break;
+                            }
+                            next_seq += 1;
+                        }
+                        Err(e) => {
+                            write_res = Err(e);
+                            reorder.0.lock().unwrap().1 = true;
+                            budget.1.notify_all();
+                            break;
+                        }
+                    }
+                }
+                if write_res.is_ok() && expected_ci != total_data_chunks {
+                    write_res = Err(anyhow::anyhow!(
+                        "wrote {expected_ci} chunks != planned {total_data_chunks}"
+                    ));
+                }
+
+                let _ = reader_h.join();
+                for w in workers {
+                    let _ = w.join();
+                }
+                write_res
+            });
+            pipe_res?;
+        }
+
+        new_idx[cnt - 1] =
+            ((cursor / 256) & 0x03FF_FFFF) | (((uncomp_total / 4096) & 0x3F_FFFF) << 30);
+
+        let mut rds5_hdr = [0u8; 16];
+        rds5_hdr[0..4].copy_from_slice(RDS5_MAGIC);
+        rds5_hdr[4..8].copy_from_slice(&(cnt as u32).to_le_bytes());
+        rds5_hdr[8..16].copy_from_slice(&uncomp_total.to_le_bytes());
+        out_writer.flush()?;
+        let mut out_f = out_writer.into_inner().map_err(|e| e.into_error())?;
+        out_f.seek(SeekFrom::Start(0))?;
+        out_f.write_all(&rds5_hdr)?;
+        for &e in &new_idx {
+            out_f.write_all(&e.to_le_bytes())?;
+        }
+        out_f.write_all(&etpf_hdr[0..16])?;
+        out_f.flush()?;
+        out_f.sync_all()?;
+        drop(out_f);
+
+        // Mandatory pre-publish independent verification
+        if deep_orig_verify {
+            let _ = verify_ttpf_v2_file(&tmp_path, Some(src_path), bc_tables)?;
+        } else {
+            let parsed = pc_v2_layout::open_and_validate_pc_v2_ttpf(&tmp_path)
+                .map_err(|e| anyhow::anyhow!("pre-publish PC v2 validation failed: {e}"))?;
+            anyhow::ensure!(
+                parsed.etpf_descs.len() == tex_count && parsed.uncomp_total == uncomp_total,
+                "pre-publish PC v2 metadata mismatch"
+            );
+        }
         if let Some(hook) = extra_post_verify {
             hook(&tmp_path)?;
         }
 
-        let (bytes_out, sha256_out) = pc_v2_layout::compute_file_sha256_and_len(&tmp_path)
-            .map_err(|e| anyhow::anyhow!(e))?;
+        let (bytes_out, sha256_out) = if deep_orig_verify {
+            pc_v2_layout::compute_file_sha256_and_len(&tmp_path).map_err(|e| anyhow::anyhow!(e))?
+        } else {
+            (std::fs::metadata(&tmp_path)?.len(), String::new())
+        };
         Ok((bytes_out, sha256_out, cnt - 1))
     })();
 
@@ -1104,7 +1781,8 @@ pub fn verify_ttpf_v2_file(
     bc_tables: &bcpack::Tables,
 ) -> Result<VerifyTtpfV2Summary> {
     let orig_refs: Option<Vec<ReferenceTexture>> = if let Some(orig_p) = orig_xbox_path {
-        let (_in_len, _in_u, orig_chunks, orig_texs) = parse_raw_xbox_ttpf(orig_p, bc_tables)?;
+        let (_in_len, _in_u, orig_chunks, _orig_hdr, orig_texs) =
+            parse_raw_xbox_ttpf(orig_p, bc_tables)?;
         let mut orig_f = File::open(orig_p)?;
         let mut refs = Vec::with_capacity(orig_texs.len());
         for etex in &orig_texs {
@@ -1173,6 +1851,8 @@ pub fn verify_ttpf_v2_against_references(
         );
     }
 
+    let mut v2_file = File::open(v2_path)
+        .with_context(|| format!("opening {} for verification", v2_path.display()))?;
     let mut rows = Vec::with_capacity(parsed.etpf_descs.len());
     let mut total_levels = 0usize;
     let mut total_subs = 0usize;
@@ -1228,8 +1908,8 @@ pub fn verify_ttpf_v2_against_references(
                         "tex[{ti}] array entry[{}] not 64 KiB aligned",
                         ent.entry_idx
                     );
-                    let tr = pc_v2_layout::read_v2_range_traced(
-                        v2_path,
+                    let tr = pc_v2_layout::read_v2_range_from_handle(
+                        &mut v2_file,
                         &parsed.chunks,
                         lv_s,
                         ent.disk_total_bytes,
@@ -1299,8 +1979,8 @@ pub fn verify_ttpf_v2_against_references(
                         "tex[{ti}] slot[{}] not 64 KiB aligned",
                         slot.slot_idx
                     );
-                    let tr = pc_v2_layout::read_v2_range_traced(
-                        v2_path,
+                    let tr = pc_v2_layout::read_v2_range_from_handle(
+                        &mut v2_file,
                         &parsed.chunks,
                         lv_s,
                         slot.bytes_per_slice,
@@ -1391,8 +2071,8 @@ pub fn verify_ttpf_v2_against_references(
                         lv.level_idx
                     );
                 }
-                let tr = pc_v2_layout::read_v2_range_traced(
-                    v2_path,
+                let tr = pc_v2_layout::read_v2_range_from_handle(
+                    &mut v2_file,
                     &parsed.chunks,
                     lv_s,
                     lv.disk_len,
@@ -1445,72 +2125,175 @@ pub fn verify_ttpf_v2_against_references(
             }
             ("bit59_4kb_packed", format!("levels=[{}]", lut_summary.join(",")))
         } else {
-            let linear = pc_v2_layout::compute_pc_copyable_footprints(
-                desc.dimension,
-                desc.width,
-                desc.height,
-                desc.depth_or_array,
-                desc.mips,
-                desc.format,
-            )
-            .map_err(|e| anyhow::anyhow!("tex[{ti}] 4KB footprint failed: {e}"))?;
-            let exp_len = pc_v2_layout::align_pc_v2_4kb_span(linear.total_bytes);
+            let layout = pc_v2_layout::compute_pc_v2_4kb_coarsest_layout(&desc)
+                .map_err(|e| anyhow::anyhow!("tex[{ti}] 4KB coarsest layout failed: {e}"))?;
+            let exp_len = layout.total_bytes;
             anyhow::ensure!(
                 u_len == exp_len as u64,
                 "tex[{ti}] 4KB span {u_len:#x} != expected {exp_len:#x}"
             );
-            let tr = pc_v2_layout::read_v2_range_traced(v2_path, &parsed.chunks, u_off, exp_len)
-                .map_err(|e| anyhow::anyhow!("tex[{ti}] 4KB read failed: {e}"))?;
-            assert_level_chunks_strictly_contained(
-                ti,
-                "linear_4kb",
-                u_off,
-                u_off + exp_len as u64,
-                &tr.rds5_chunk_indices,
-                &tr.rds5_chunk_uncomp_ranges,
-            )?;
-            tex_levels += 1;
-            tex_chunks += tr.rds5_chunk_indices.len();
-
             let ref_subs = references.map(|r| &r[ti].levels[0]);
-            for (si, fp) in linear.subs.iter().enumerate() {
-                anyhow::ensure!(fp.offset % 512 == 0, "sub offset not 512B aligned");
-                anyhow::ensure!(fp.row_pitch % 256 == 0, "row_pitch not 256B aligned");
-                let exp_sub = ref_subs.map(|v| &v[si]);
-                let (vb, pb) = verify_subresource_in_buf(
+            if (hi & ETPF_HI_LUT_MASK) != 0 {
+                let levels = pc_v2_layout::compute_pc_v2_4kb_streaming_levels(
+                    &layout,
+                    lo,
+                    hi,
+                    &parsed.pc_lut32,
+                )
+                .map_err(|e| anyhow::anyhow!("tex[{ti}] Cat D 4KB streaming levels failed: {e}"))?;
+                let mut lut_summary = Vec::with_capacity(levels.len());
+                for lv in &levels {
+                    let lv_s = u_off + lv.rel_off as u64;
+                    let lv_e = lv_s + lv.disk_len as u64;
+                    anyhow::ensure!(
+                        lv.rel_off % 4096 == 0 && lv.disk_len % 4096 == 0,
+                        "tex[{ti}] Cat D level[{}] not 4 KiB aligned",
+                        lv.level_idx
+                    );
+                    let tr = pc_v2_layout::read_v2_range_from_handle(
+                        &mut v2_file,
+                        &parsed.chunks,
+                        lv_s,
+                        lv.disk_len,
+                    )
+                    .map_err(|e| anyhow::anyhow!("tex[{ti}] Cat D lv[{}] read failed: {e}", lv.level_idx))?;
+                    assert_level_chunks_strictly_contained(
+                        ti,
+                        &format!("cat_d_4kb_lv[{}]", lv.level_idx),
+                        lv_s,
+                        lv_e,
+                        &tr.rds5_chunk_indices,
+                        &tr.rds5_chunk_uncomp_ranges,
+                    )?;
+                    tex_levels += 1;
+                    tex_chunks += tr.rds5_chunk_indices.len();
+                    lut_summary.push(format!("lut[{}]={}", lv.lut_idx, lv.disk_len));
+
+                    // Verify every mip inside this level AND zero gaps/tails
+                    let mut mip_spans: Vec<(usize, usize)> = Vec::new();
+                    for m in lv.mip_start..lv.mip_end {
+                        let rel_m = layout.mip_off[m as usize]
+                            .checked_sub(lv.rel_off)
+                            .context("Cat D mip precedes level rel_off")?;
+                        let fp = &layout.linear.subs[m as usize];
+                        anyhow::ensure!(rel_m % 512 == 0, "Cat D sub offset not 512B aligned");
+                        anyhow::ensure!(fp.row_pitch % 256 == 0, "row_pitch not 256B aligned");
+                        let exp_sub = ref_subs.map(|v| &v[m as usize]);
+                        let (vb, pb) = verify_subresource_in_buf(
+                            ti,
+                            lv.level_idx,
+                            0,
+                            m,
+                            &tr.data,
+                            rel_m,
+                            fp.row_pitch as usize,
+                            fp.row_size_bytes as usize,
+                            fp.num_rows as usize,
+                            fp.fp_depth as usize,
+                            exp_sub,
+                        )?;
+                        tex_subs += 1;
+                        tex_valid += vb;
+                        tex_pad += pb;
+                        mip_spans.push((rel_m, rel_m + fp.sub_exact_bytes as usize));
+                    }
+                    mip_spans.sort_by_key(|&(s, _)| s);
+                    let mut pad_cur = 0usize;
+                    for (ms, me) in mip_spans {
+                        if ms > pad_cur {
+                            let gap = &tr.data[pad_cur..ms];
+                            if let Some(pos) = gap.iter().position(|&b| b != 0) {
+                                bail!("NON-ZERO CAT-D GAP PADDING tex[{ti}] lv[{}] off={}: {:#04x}", lv.level_idx, pad_cur + pos, gap[pos]);
+                            }
+                            tex_pad += gap.len();
+                        }
+                        pad_cur = me;
+                    }
+                    if pad_cur < tr.data.len() {
+                        let tail = &tr.data[pad_cur..];
+                        if let Some(pos) = tail.iter().position(|&b| b != 0) {
+                            bail!("NON-ZERO CAT-D TAIL PADDING tex[{ti}] lv[{}] off={}: {:#04x}", lv.level_idx, pad_cur + pos, tail[pos]);
+                        }
+                        tex_pad += tail.len();
+                    }
+                }
+                ("stream_4kb_2d", format!("levels=[{}]", lut_summary.join(",")))
+            } else {
+                let tr = pc_v2_layout::read_v2_range_from_handle(
+                    &mut v2_file,
+                    &parsed.chunks,
+                    u_off,
+                    exp_len,
+                )
+                .map_err(|e| anyhow::anyhow!("tex[{ti}] 4KB read failed: {e}"))?;
+                assert_level_chunks_strictly_contained(
                     ti,
-                    0,
-                    fp.slice,
-                    fp.mip,
-                    &tr.data,
-                    fp.offset as usize,
-                    fp.row_pitch as usize,
-                    fp.row_size_bytes as usize,
-                    fp.num_rows as usize,
-                    fp.fp_depth as usize,
-                    exp_sub,
+                    "linear_4kb",
+                    u_off,
+                    u_off + exp_len as u64,
+                    &tr.rds5_chunk_indices,
+                    &tr.rds5_chunk_uncomp_ranges,
                 )?;
-                tex_subs += 1;
-                tex_valid += vb;
-                tex_pad += pb;
+                tex_levels += 1;
+                tex_chunks += tr.rds5_chunk_indices.len();
+
+                let mut mip_spans: Vec<(usize, usize)> = Vec::with_capacity(desc.mips as usize);
+                for (m, fp) in layout.linear.subs.iter().enumerate() {
+                    let rel_m = layout.mip_off[m];
+                    anyhow::ensure!(rel_m % 512 == 0, "sub offset not 512B aligned");
+                    anyhow::ensure!(fp.row_pitch % 256 == 0, "row_pitch not 256B aligned");
+                    let exp_sub = ref_subs.map(|v| &v[m]);
+                    let (vb, pb) = verify_subresource_in_buf(
+                        ti,
+                        0,
+                        fp.slice,
+                        fp.mip,
+                        &tr.data,
+                        rel_m,
+                        fp.row_pitch as usize,
+                        fp.row_size_bytes as usize,
+                        fp.num_rows as usize,
+                        fp.fp_depth as usize,
+                        exp_sub,
+                    )?;
+                    tex_subs += 1;
+                    tex_valid += vb;
+                    tex_pad += pb;
+                    mip_spans.push((rel_m, rel_m + fp.sub_exact_bytes as usize));
+                }
+                mip_spans.sort_by_key(|&(s, _)| s);
+                let mut pad_cur = 0usize;
+                for (ms, me) in mip_spans {
+                    if ms > pad_cur {
+                        let gap = &tr.data[pad_cur..ms];
+                        if let Some(pos) = gap.iter().position(|&b| b != 0) {
+                            bail!("NON-ZERO 4KB GAP PADDING tex[{ti}] off={}: {:#04x}", pad_cur + pos, gap[pos]);
+                        }
+                        tex_pad += gap.len();
+                    }
+                    pad_cur = me;
+                }
+                if pad_cur < tr.data.len() {
+                    let tail_pad = &tr.data[pad_cur..];
+                    if let Some(pos) = tail_pad.iter().position(|&b| b != 0) {
+                        bail!(
+                            "NON-ZERO 4KB TAIL PADDING tex[{ti}] off={}: {:#04x}",
+                            pad_cur + pos,
+                            tail_pad[pos]
+                        );
+                    }
+                    tex_pad += tail_pad.len();
+                }
+                let narrow_cnt = layout.linear.subs.iter().filter(|s| s.row_size_bytes < 256).count();
+                (
+                    if desc.dimension == PcTexDim::Tex3d {
+                        "linear_4kb_3d"
+                    } else {
+                        "linear_4kb_2d"
+                    },
+                    format!("coarsest_span={}B narrow_subs={narrow_cnt}", exp_len),
+                )
             }
-            let tail_pad = &tr.data[linear.total_bytes as usize..];
-            if let Some(pos) = tail_pad.iter().position(|&b| b != 0) {
-                bail!(
-                    "NON-ZERO 4KB TAIL PADDING tex[{ti}] off={pos}: {:#04x}",
-                    tail_pad[pos]
-                );
-            }
-            tex_pad += tail_pad.len();
-            let narrow_cnt = linear.subs.iter().filter(|s| s.row_size_bytes < 256).count();
-            (
-                if desc.dimension == PcTexDim::Tex3d {
-                    "linear_4kb_3d"
-                } else {
-                    "linear_4kb_2d"
-                },
-                format!("copyable={}B span={}B narrow_subs={narrow_cnt}", linear.total_bytes, exp_len),
-            )
         };
 
         total_levels += tex_levels;
@@ -1550,6 +2333,356 @@ pub fn verify_ttpf_v2_against_references(
         compared_against_orig: references.is_some(),
         pc_lut32: parsed.pc_lut32,
         rows,
+    })
+}
+
+/// Fast multi-threaded full-pack verifier: validates RDS5/ETPF(0x52)/G6T2/pc_lut32/all descriptors/
+/// zero gaps & overlaps, then verifies EVERY texture level in parallel (decompressing every RDS5
+/// chunk, asserting zero cross-level straddling, 256B/512B/64KiB alignment, and zeroed row/tail padding).
+pub fn verify_ttpf_v2_file_parallel(v2_path: &Path, threads: usize) -> Result<VerifyTtpfV2Summary> {
+    let file_bytes = std::fs::metadata(v2_path)?.len();
+    let parsed = pc_v2_layout::open_and_validate_pc_v2_ttpf(v2_path)
+        .map_err(|e| anyhow::anyhow!("PC v2 validation rejected {}: {e}", v2_path.display()))?;
+    let tex_count = parsed.etpf_descs.len();
+    let n_workers = threads.max(1).min(tex_count.max(1));
+    let per_worker = tex_count.div_ceil(n_workers);
+
+    let worker_stats: Vec<Result<(usize, usize, usize, usize)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_workers);
+        for w in 0..n_workers {
+            let start = w * per_worker;
+            let end = ((w + 1) * per_worker).min(tex_count);
+            if start >= end {
+                continue;
+            }
+            let parsed_ref = &parsed;
+            handles.push(scope.spawn(move || -> Result<(usize, usize, usize, usize)> {
+                let mut f = File::open(v2_path)?;
+                let mut w_levels = 0usize;
+                let mut w_subs = 0usize;
+                let mut w_valid = 0usize;
+                let mut w_pad = 0usize;
+                for ti in start..end {
+                    let (lo, hi) = parsed_ref.etpf_descs[ti];
+                    let (desc, is_64kb_d, bit59, u_off) =
+                        pc_v2_layout::decode_etpf_desc_pure(lo, hi)
+                            .map_err(|e| anyhow::anyhow!("tex[{ti}] decode failed: {e}"))?;
+                    let (span_s, span_e) = parsed_ref.tex_uncomp_spans[ti];
+                    anyhow::ensure!(span_s == u_off && u_off % 4096 == 0);
+                    let u_len = span_e - span_s;
+
+                    if is_64kb_d {
+                        let disk = pc_v2_layout::compute_pc_v2_sparse_disk_layout(&desc, lo)
+                            .map_err(|e| anyhow::anyhow!("tex[{ti}] sparse layout: {e}"))?;
+                        anyhow::ensure!(u_len == disk.total_bytes as u64 && u_len % 65536 == 0);
+                        if disk.slices > 1 {
+                            for ent in &disk.disk_entries {
+                                let lv_s = u_off + ent.disk_rel_off as u64;
+                                let lv_e = lv_s + ent.disk_total_bytes as u64;
+                                let tr = pc_v2_layout::read_v2_range_from_handle(
+                                    &mut f,
+                                    &parsed_ref.chunks,
+                                    lv_s,
+                                    ent.disk_total_bytes,
+                                )
+                                .map_err(|e| anyhow::anyhow!("tex[{ti}] arr_ent[{}]: {e}", ent.entry_idx))?;
+                                assert_level_chunks_strictly_contained(
+                                    ti,
+                                    "array_entry",
+                                    lv_s,
+                                    lv_e,
+                                    &tr.rds5_chunk_indices,
+                                    &tr.rds5_chunk_uncomp_ranges,
+                                )?;
+                                w_levels += 1;
+                                for s in 0..disk.slices {
+                                    let s_base = (s as usize) * ent.part_bytes_per_slice;
+                                    for m in ent.mip_start..ent.mip_end {
+                                        let rel_m = disk.mip_off_in_slice[m as usize] - ent.off_in_slice;
+                                        let fp = disk.linear.slice0_sub(m);
+                                        let (vb, pb) = verify_subresource_in_buf(
+                                            ti,
+                                            ent.entry_idx,
+                                            s,
+                                            m,
+                                            &tr.data,
+                                            s_base + rel_m,
+                                            fp.row_pitch as usize,
+                                            fp.row_size_bytes as usize,
+                                            fp.num_rows as usize,
+                                            fp.fp_depth as usize,
+                                            None,
+                                        )?;
+                                        w_subs += 1;
+                                        w_valid += vb;
+                                        w_pad += pb;
+                                    }
+                                }
+                            }
+                        } else {
+                            for slot in &disk.canon_slots {
+                                let lv_s = u_off + slot.off_in_slice as u64;
+                                let lv_e = lv_s + slot.bytes_per_slice as u64;
+                                let tr = pc_v2_layout::read_v2_range_from_handle(
+                                    &mut f,
+                                    &parsed_ref.chunks,
+                                    lv_s,
+                                    slot.bytes_per_slice,
+                                )
+                                .map_err(|e| anyhow::anyhow!("tex[{ti}] slot[{}]: {e}", slot.slot_idx))?;
+                                assert_level_chunks_strictly_contained(
+                                    ti,
+                                    "sparse_slot",
+                                    lv_s,
+                                    lv_e,
+                                    &tr.rds5_chunk_indices,
+                                    &tr.rds5_chunk_uncomp_ranges,
+                                )?;
+                                w_levels += 1;
+                                for m in slot.mip_start..slot.mip_end {
+                                    let rel_m = disk.mip_off_in_slice[m as usize] - slot.off_in_slice;
+                                    let fp = disk.linear.slice0_sub(m);
+                                    let (vb, pb) = verify_subresource_in_buf(
+                                        ti,
+                                        slot.slot_idx,
+                                        0,
+                                        m,
+                                        &tr.data,
+                                        rel_m,
+                                        fp.row_pitch as usize,
+                                        fp.row_size_bytes as usize,
+                                        fp.num_rows as usize,
+                                        fp.fp_depth as usize,
+                                        None,
+                                    )?;
+                                    w_subs += 1;
+                                    w_valid += vb;
+                                    w_pad += pb;
+                                }
+                            }
+                        }
+                    } else if bit59 {
+                        let (levels, tot_len) = pc_v2_layout::compute_pc_v2_bit59_levels(
+                            &desc,
+                            lo,
+                            hi,
+                            &parsed_ref.pc_lut32,
+                        )
+                        .map_err(|e| anyhow::anyhow!("tex[{ti}] bit59 layout: {e}"))?;
+                        anyhow::ensure!(u_len == tot_len as u64);
+                        for lv in &levels {
+                            let lv_s = u_off + lv.rel_off as u64;
+                            let lv_e = lv_s + lv.disk_len as u64;
+                            let tr = pc_v2_layout::read_v2_range_from_handle(
+                                &mut f,
+                                &parsed_ref.chunks,
+                                lv_s,
+                                lv.disk_len,
+                            )
+                            .map_err(|e| anyhow::anyhow!("tex[{ti}] bit59 lv[{}]: {e}", lv.level_idx))?;
+                            assert_level_chunks_strictly_contained(
+                                ti,
+                                "bit59_lv",
+                                lv_s,
+                                lv_e,
+                                &tr.rds5_chunk_indices,
+                                &tr.rds5_chunk_uncomp_ranges,
+                            )?;
+                            w_levels += 1;
+                            for fp in &lv.linear.subs {
+                                let (vb, pb) = verify_subresource_in_buf(
+                                    ti,
+                                    lv.level_idx,
+                                    fp.slice,
+                                    fp.mip,
+                                    &tr.data,
+                                    fp.offset as usize,
+                                    fp.row_pitch as usize,
+                                    fp.row_size_bytes as usize,
+                                    fp.num_rows as usize,
+                                    fp.fp_depth as usize,
+                                    None,
+                                )?;
+                                w_subs += 1;
+                                w_valid += vb;
+                                w_pad += pb;
+                            }
+                            let tail_pad = &tr.data[lv.linear.total_bytes as usize..];
+                            anyhow::ensure!(
+                                tail_pad.iter().all(|&b| b == 0),
+                                "NON-ZERO BIT59 TAIL PADDING tex[{ti}]"
+                            );
+                            w_pad += tail_pad.len();
+                        }
+                    } else {
+                        let layout = pc_v2_layout::compute_pc_v2_4kb_coarsest_layout(&desc)
+                            .map_err(|e| anyhow::anyhow!("tex[{ti}] 4KB coarsest layout: {e}"))?;
+                        let exp_len = layout.total_bytes;
+                        anyhow::ensure!(u_len == exp_len as u64);
+                        if (hi & ETPF_HI_LUT_MASK) != 0 {
+                            let levels = pc_v2_layout::compute_pc_v2_4kb_streaming_levels(
+                                &layout,
+                                lo,
+                                hi,
+                                &parsed_ref.pc_lut32,
+                            )
+                            .map_err(|e| anyhow::anyhow!("tex[{ti}] Cat D levels: {e}"))?;
+                            for lv in &levels {
+                                let lv_s = u_off + lv.rel_off as u64;
+                                let lv_e = lv_s + lv.disk_len as u64;
+                                let tr = pc_v2_layout::read_v2_range_from_handle(
+                                    &mut f,
+                                    &parsed_ref.chunks,
+                                    lv_s,
+                                    lv.disk_len,
+                                )
+                                .map_err(|e| anyhow::anyhow!("tex[{ti}] Cat D lv[{}]: {e}", lv.level_idx))?;
+                                assert_level_chunks_strictly_contained(
+                                    ti,
+                                    "cat_d_4kb_lv",
+                                    lv_s,
+                                    lv_e,
+                                    &tr.rds5_chunk_indices,
+                                    &tr.rds5_chunk_uncomp_ranges,
+                                )?;
+                                w_levels += 1;
+                                let mut mip_spans: Vec<(usize, usize)> = Vec::new();
+                                for m in lv.mip_start..lv.mip_end {
+                                    let rel_m = layout.mip_off[m as usize] - lv.rel_off;
+                                    let fp = &layout.linear.subs[m as usize];
+                                    let (vb, pb) = verify_subresource_in_buf(
+                                        ti,
+                                        lv.level_idx,
+                                        0,
+                                        m,
+                                        &tr.data,
+                                        rel_m,
+                                        fp.row_pitch as usize,
+                                        fp.row_size_bytes as usize,
+                                        fp.num_rows as usize,
+                                        fp.fp_depth as usize,
+                                        None,
+                                    )?;
+                                    w_subs += 1;
+                                    w_valid += vb;
+                                    w_pad += pb;
+                                    mip_spans.push((rel_m, rel_m + fp.sub_exact_bytes as usize));
+                                }
+                                mip_spans.sort_by_key(|&(s, _)| s);
+                                let mut pad_cur = 0usize;
+                                for (ms, me) in mip_spans {
+                                    if ms > pad_cur {
+                                        let gap = &tr.data[pad_cur..ms];
+                                        anyhow::ensure!(
+                                            gap.iter().all(|&b| b == 0),
+                                            "NON-ZERO CAT-D GAP PADDING tex[{ti}]"
+                                        );
+                                        w_pad += gap.len();
+                                    }
+                                    pad_cur = me;
+                                }
+                                if pad_cur < tr.data.len() {
+                                    let tail = &tr.data[pad_cur..];
+                                    anyhow::ensure!(
+                                        tail.iter().all(|&b| b == 0),
+                                        "NON-ZERO CAT-D TAIL PADDING tex[{ti}]"
+                                    );
+                                    w_pad += tail.len();
+                                }
+                            }
+                        } else {
+                            let tr = pc_v2_layout::read_v2_range_from_handle(
+                                &mut f,
+                                &parsed_ref.chunks,
+                                u_off,
+                                exp_len,
+                            )
+                            .map_err(|e| anyhow::anyhow!("tex[{ti}] 4KB read: {e}"))?;
+                            assert_level_chunks_strictly_contained(
+                                ti,
+                                "linear_4kb",
+                                u_off,
+                                u_off + exp_len as u64,
+                                &tr.rds5_chunk_indices,
+                                &tr.rds5_chunk_uncomp_ranges,
+                            )?;
+                            w_levels += 1;
+                            let mut mip_spans: Vec<(usize, usize)> = Vec::with_capacity(desc.mips as usize);
+                            for (m, fp) in layout.linear.subs.iter().enumerate() {
+                                let rel_m = layout.mip_off[m];
+                                let (vb, pb) = verify_subresource_in_buf(
+                                    ti,
+                                    0,
+                                    fp.slice,
+                                    fp.mip,
+                                    &tr.data,
+                                    rel_m,
+                                    fp.row_pitch as usize,
+                                    fp.row_size_bytes as usize,
+                                    fp.num_rows as usize,
+                                    fp.fp_depth as usize,
+                                    None,
+                                )?;
+                                w_subs += 1;
+                                w_valid += vb;
+                                w_pad += pb;
+                                mip_spans.push((rel_m, rel_m + fp.sub_exact_bytes as usize));
+                            }
+                            mip_spans.sort_by_key(|&(s, _)| s);
+                            let mut pad_cur = 0usize;
+                            for (ms, me) in mip_spans {
+                                if ms > pad_cur {
+                                    let gap = &tr.data[pad_cur..ms];
+                                    anyhow::ensure!(
+                                        gap.iter().all(|&b| b == 0),
+                                        "NON-ZERO 4KB GAP PADDING tex[{ti}]"
+                                    );
+                                    w_pad += gap.len();
+                                }
+                                pad_cur = me;
+                            }
+                            if pad_cur < tr.data.len() {
+                                let tail_pad = &tr.data[pad_cur..];
+                                anyhow::ensure!(
+                                    tail_pad.iter().all(|&b| b == 0),
+                                    "NON-ZERO 4KB TAIL PADDING tex[{ti}]"
+                                );
+                                w_pad += tail_pad.len();
+                            }
+                        }
+                    }
+                }
+                Ok((w_levels, w_subs, w_valid, w_pad))
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut total_levels = 0usize;
+    let mut total_subs = 0usize;
+    let mut total_valid = 0usize;
+    let mut total_pad = 0usize;
+    for res in worker_stats {
+        let (l, s, v, p) = res?;
+        total_levels += l;
+        total_subs += s;
+        total_valid += v;
+        total_pad += p;
+    }
+
+    Ok(VerifyTtpfV2Summary {
+        file_bytes,
+        sha256: String::new(),
+        uncomp_total: parsed.uncomp_total,
+        rds5_chunks: parsed.chunks.len(),
+        textures_checked: tex_count,
+        levels_checked: total_levels,
+        subs_checked: total_subs,
+        valid_bytes_checked: total_valid,
+        padding_bytes_checked: total_pad,
+        compared_against_orig: false,
+        pc_lut32: parsed.pc_lut32,
+        rows: Vec::new(),
     })
 }
 
@@ -1733,14 +2866,15 @@ mod tests {
         Ok((tiled, refs))
     }
 
-    // 7 distinct non-empty textures covering EVERY R2-09 category:
-    //  0: 4KB ordinary non-sparse BC1 with narrow mips (<256B/row across all 7 mips)
-    //  1: 4KB uncompressed RGBA8 spanning >=256B wide rows AND <256B narrow rows
+    // 8 distinct non-empty textures covering EVERY R2-09 category:
+    //  0: 4KB Cat C ordinary non-sparse BC1 with narrow mips (<256B/row across all 7 mips)
+    //  1: 4KB Cat C uncompressed RGBA8 spanning >=256B wide rows AND <256B narrow rows
     //  2: 64KB single-slice sparse BC7 (standard slots + packed tail with narrow mips)
     //  3: 64KB single-slice non-square sparse BC1 (2048x512, standard/tail boundary & narrow tail)
     //  4: 64KB multi-slice array BC1 (512x512x3 m1=1 < canon_std=2, level-entry-major slice order)
-    //  5: 4KB bit59=1 3-level packed cubemap BC7 (128x128x6 m=8, remaps LUT [6,10,14] -> [8,29(57344),14])
-    //  6: 4KB 3D volume texture R16F (16x16x8 m=3, depth slices + narrow rows)
+    //  5: 4KB Cat B bit59=1 3-level packed cubemap BC7 (128x128x6 m=8 -> global LUT [8,11,14])
+    //  6: 4KB Cat C 3D volume texture R16F (16x16x8 m=3, depth slices + narrow rows)
+    //  7: 4KB Cat D bit59=0 has_lut=1 4-level streaming BC7 (512x512 m0=5 m1=3 n4k=2 -> [8K,16K,64K,256K])
     struct Spec {
         dim: Dimension,
         w: u32,
@@ -1751,15 +2885,17 @@ mod tests {
         fmt: u32,
         is_64kb: bool,
         bit59: bool,
+        cat_d_xbox_luts: &'static [usize],
     }
     let specs = [
-        Spec { dim: Dimension::Tex2d, w: 64, h: 64, d_or_arr: 1, m0: 7, m1: 0, fmt: 71, is_64kb: false, bit59: false },
-        Spec { dim: Dimension::Tex2d, w: 128, h: 64, d_or_arr: 1, m0: 8, m1: 0, fmt: 28, is_64kb: false, bit59: false },
-        Spec { dim: Dimension::Tex2d, w: 1024, h: 1024, d_or_arr: 1, m0: 8, m1: 3, fmt: 98, is_64kb: true, bit59: false },
-        Spec { dim: Dimension::Tex2d, w: 2048, h: 512, d_or_arr: 1, m0: 6, m1: 3, fmt: 71, is_64kb: true, bit59: false },
-        Spec { dim: Dimension::Tex2d, w: 512, h: 512, d_or_arr: 3, m0: 7, m1: 1, fmt: 71, is_64kb: true, bit59: false },
-        Spec { dim: Dimension::Tex2d, w: 128, h: 128, d_or_arr: 6, m0: 6, m1: 2, fmt: 98, is_64kb: false, bit59: true },
-        Spec { dim: Dimension::Tex3d, w: 16, h: 16, d_or_arr: 8, m0: 3, m1: 0, fmt: 54, is_64kb: false, bit59: false },
+        Spec { dim: Dimension::Tex2d, w: 64, h: 64, d_or_arr: 1, m0: 7, m1: 0, fmt: 71, is_64kb: false, bit59: false, cat_d_xbox_luts: &[] },
+        Spec { dim: Dimension::Tex2d, w: 128, h: 64, d_or_arr: 1, m0: 8, m1: 0, fmt: 28, is_64kb: false, bit59: false, cat_d_xbox_luts: &[] },
+        Spec { dim: Dimension::Tex2d, w: 1024, h: 1024, d_or_arr: 1, m0: 8, m1: 3, fmt: 98, is_64kb: true, bit59: false, cat_d_xbox_luts: &[] },
+        Spec { dim: Dimension::Tex2d, w: 2048, h: 512, d_or_arr: 1, m0: 6, m1: 3, fmt: 71, is_64kb: true, bit59: false, cat_d_xbox_luts: &[] },
+        Spec { dim: Dimension::Tex2d, w: 512, h: 512, d_or_arr: 3, m0: 7, m1: 1, fmt: 71, is_64kb: true, bit59: false, cat_d_xbox_luts: &[] },
+        Spec { dim: Dimension::Tex2d, w: 128, h: 128, d_or_arr: 6, m0: 6, m1: 2, fmt: 98, is_64kb: false, bit59: true, cat_d_xbox_luts: &[] },
+        Spec { dim: Dimension::Tex3d, w: 16, h: 16, d_or_arr: 8, m0: 3, m1: 0, fmt: 54, is_64kb: false, bit59: false, cat_d_xbox_luts: &[] },
+        Spec { dim: Dimension::Tex2d, w: 512, h: 512, d_or_arr: 1, m0: 5, m1: 3, fmt: 98, is_64kb: false, bit59: false, cat_d_xbox_luts: &[8192, 16384, 65536, 262144] },
     ];
 
     let tex_count = specs.len();
@@ -1770,7 +2906,7 @@ mod tests {
     let mut refs_out: Vec<ReferenceTexture> = Vec::with_capacity(tex_count);
 
     for (ti, sp) in specs.iter().enumerate() {
-        let lo = make_etpf_lo(
+        let mut lo = make_etpf_lo(
             sp.dim,
             sp.w,
             sp.h,
@@ -1781,7 +2917,23 @@ mod tests {
             sp.is_64kb,
             sp.bit59,
         );
+        if !sp.cat_d_xbox_luts.is_empty() {
+            // Set realistic n4k=2 on Cat D 512x512 BC7 (matches ttdb_peds_1_3[2015])
+            lo = (lo & !(7u64 << 56)) | (2u64 << 56);
+        }
         let mut hi = (cur_u / 4096) & ETPF_MAX_OFFSET_4K;
+        if !sp.cat_d_xbox_luts.is_empty() {
+            for (k, &lv_sz) in sp.cat_d_xbox_luts.iter().enumerate() {
+                let lut_idx = pc_v2_layout::TTPF_4KB_LEVEL_SIZE_LUT
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, v)| **v == lv_sz)
+                    .map(|(i, _)| i)
+                    .unwrap();
+                hi |= ((lut_idx as u64) & 0x1F) << (21 + 5 * k);
+            }
+        }
 
         if sp.bit59 {
             let entry_count = (sp.m1 + u32::from(sp.m0 > 0)) as usize;
@@ -1803,7 +2955,7 @@ mod tests {
                     .map_err(|e| anyhow::anyhow!("fixture bit59 addrlib failed: {e:?}"))?;
                 let xbox_sz = sh_tex.size as usize;
                 let aligned_xbox = pc_v2_layout::align_pc_v2_4kb_span(xbox_sz as u64);
-                let lut_idx = TTPF_4KB_LEVEL_SIZE_LUT
+                let lut_idx = pc_v2_layout::TTPF_4KB_LEVEL_SIZE_LUT
                     .iter()
                     .enumerate()
                     .skip(1)
@@ -1856,10 +3008,16 @@ mod tests {
     etpf_hdr[0..4].copy_from_slice(ETPF_MAGIC);
     etpf_hdr[4..8].copy_from_slice(&0x0000_027au32.to_le_bytes()); // raw Xbox marker 0x00!
     etpf_hdr[8..12].copy_from_slice(&(tex_count as u32).to_le_bytes());
+    // Populate realistic RAGE chunk-0 extra metadata (`etpf_hdr[12..16]` + hash/name table after desc_end)
+    etpf_hdr[12..16].copy_from_slice(&0x0000_0420u32.to_le_bytes());
     for (i, &(lo, hi)) in descs_out.iter().enumerate() {
         let o = 16 + i * 16;
         etpf_hdr[o..o + 8].copy_from_slice(&lo.to_le_bytes());
         etpf_hdr[o + 8..o + 16].copy_from_slice(&hi.to_le_bytes());
+    }
+    let desc_end = 16 + tex_count * 16;
+    for j in 0..256usize {
+        etpf_hdr[desc_end + j] = ((j * 37 + 0x5Au32 as usize) & 0xFF) as u8;
     }
 
     let cnt = 1 + raw_chunks_in.len() + 1;
@@ -1949,18 +3107,18 @@ mod tests {
         let v2_t4 = dir.join("out_v2_t4").join("fixture_pc_v2.ttpf");
 
         let pre_tiled_refs = build_synthetic_raw_xbox_fixture(&raw_path).unwrap();
-        assert_eq!(pre_tiled_refs.len(), 7);
+        assert_eq!(pre_tiled_refs.len(), 8);
 
         let tables = bcpack::Tables::builtin().unwrap();
         let s1 = cook_ttpf_v2_file(&raw_path, &v2_t1, &tables, 1, 1).unwrap();
         let s4 = cook_ttpf_v2_file(&raw_path, &v2_t4, &tables, 1, 4).unwrap();
 
-        assert_eq!(s1.textures_total, 7);
+        assert_eq!(s1.textures_total, 8);
         assert_eq!(s1.textures_sparse_single, 2);
         assert_eq!(s1.textures_sparse_array, 1);
         assert_eq!(s1.textures_4kb_bit59, 1);
-        assert_eq!(s1.textures_4kb_linear, 3);
-        assert_eq!(s1.pc_lut32[29], 57344);
+        assert_eq!(s1.textures_4kb_linear, 4);
+        assert_eq!(s1.pc_lut32, PC_V2_GLOBAL_LUT32);
         assert_eq!(s1.sha256_out, s4.sha256_out);
         assert_eq!(s1.bytes_out, s4.bytes_out);
         assert_eq!(std::fs::read(&v2_t1).unwrap(), std::fs::read(&v2_t4).unwrap());
@@ -1969,11 +3127,13 @@ mod tests {
 
         // Independent read-back directly against pre-tiled fixture ground truth (NOT writer self-check!)
         let ver_ref = verify_ttpf_v2_against_references(&v2_t1, Some(&pre_tiled_refs)).unwrap();
-        assert_eq!(ver_ref.textures_checked, 7);
+        assert_eq!(ver_ref.textures_checked, 8);
         assert!(ver_ref.valid_bytes_checked > 1_500_000);
         assert!(ver_ref.padding_bytes_checked > 0);
-        assert_eq!(ver_ref.pc_lut32[29], 57344);
+        assert_eq!(ver_ref.pc_lut32, PC_V2_GLOBAL_LUT32);
         assert_eq!(ver_ref.sha256, s1.sha256_out);
+        assert_eq!(ver_ref.rows[7].kind, "stream_4kb_2d");
+        assert_eq!(ver_ref.rows[7].levels_checked, 4);
 
         // Also verify against independent `--orig` raw Xbox decode
         let ver_orig = verify_ttpf_v2_file(&v2_t1, Some(&raw_path), &tables).unwrap();
@@ -2203,7 +3363,25 @@ mod tests {
         let cnt = parsed.chunks.len() + 1;
         let c0_off = parsed.chunks[0].file_off as usize;
         let tr_off = 16 + cnt * 8;
-        let g6_off = 16 + parsed.etpf_descs.len() * 16;
+        let g6_off = pc_v2_layout::g6t2_block_offset(
+            parsed.chunks[0].uncomp_len,
+            parsed.etpf_descs.len(),
+        )
+        .unwrap();
+        // Verify original ETPF[12..16] + RAGE hash/metadata tail survived bit-for-bit without G6T2 overlap
+        assert_eq!(
+            &valid_bytes[c0_off + 12..c0_off + 16],
+            &0x0000_0420u32.to_le_bytes()
+        );
+        let desc_end = 16 + parsed.etpf_descs.len() * 16;
+        assert!(g6_off >= desc_end + 256);
+        for j in 0..256usize {
+            assert_eq!(
+                valid_bytes[c0_off + desc_end + j],
+                ((j * 37 + 0x5A) & 0xFF) as u8,
+                "chunk-0 RAGE metadata byte {j} corrupted"
+            );
+        }
 
         let check_corrupt = |name: &str, mutate: &dyn Fn(&mut Vec<u8>), expected: V2RejectReason| {
             let mut b = valid_bytes.clone();

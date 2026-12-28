@@ -2134,6 +2134,15 @@ pub fn wait_queue_slot(slot_id: usize, target_fv: u64) {
     }
 }
 
+/// Pure gate for Thread 2 (`gta6-gpu-watchdog`): once an unhandled SEH crash,
+/// circuit breaker, or clean teardown sets `WATCHDOG_EXITING`, Thread 2 must stop
+/// polling/tripping `0xDEAD6900` on frozen queues (while continuing to refresh
+/// `GPU_WD_HEARTBEAT_MS` so Thread 1 does not fire a false `gpu_wd_thread_blocked`).
+#[inline]
+fn gpu_watchdog_should_poll_fences(watchdog_ms: u64, watchdog_exiting: bool) -> bool {
+    watchdog_ms > 0 && !watchdog_exiting
+}
+
 fn spawn_watchdog_thread() {
     let watchdog_ms = gpu_watchdog_ms();
     let present_wd_ms = present_watchdog_ms();
@@ -2557,6 +2566,14 @@ fn spawn_watchdog_thread() {
                 let now_ms = start.elapsed().as_millis() as u64;
                 GPU_WD_HEARTBEAT_MS.store(now_ms.max(1), Ordering::Release);
 
+                let exiting = WATCHDOG_EXITING.load(Ordering::Acquire);
+                if exiting {
+                    // Process is already exiting (unhandled SEH teardown, clean exit, or another
+                    // breaker has frozen submissions): keep heartbeat fresh and never overwrite
+                    // the real exit code with a secondary `0xDEAD6900` GPU fence breaker.
+                    continue;
+                }
+
                 // 1. DeviceRemoved fast poll (every 100 ms) + RetireRing fence drain
                 // Only run once `REGISTERED_DEVICE` is published by `init_native_gpu` so the
                 // watchdog thread NEVER initiates `D3D12CreateDevice` on early RPF9 mount logs!
@@ -2569,7 +2586,7 @@ fn spawn_watchdog_thread() {
 
                 // 2. Per-queue GPU Fence progress watchdog (includes deferred `dirty_unflushed` batches
                 //    so a hang on `Q_DIRECT_0` with no active waiter still trips within `watchdog_ms`).
-                if watchdog_ms > 0 {
+                if gpu_watchdog_should_poll_fences(watchdog_ms, exiting) {
                     let mut flush_candidates: Vec<(u32, ID3D12CommandQueue)> = Vec::new();
                     let slots = queue_registry().slots.lock();
                     for (idx, q) in slots.iter().enumerate() {
@@ -3443,5 +3460,17 @@ mod tests {
                 pso_calls: bg_after,
             }
         );
+    }
+
+    #[test]
+    fn gpu_watchdog_disarms_once_watchdog_exiting_is_set() {
+        use super::gpu_watchdog_should_poll_fences;
+        assert!(gpu_watchdog_should_poll_fences(3_000, false));
+        assert!(
+            !gpu_watchdog_should_poll_fences(3_000, true),
+            "Thread 2 must not fire secondary 0xDEAD6900 after unhandled SEH / clean exit sets WATCHDOG_EXITING"
+        );
+        assert!(!gpu_watchdog_should_poll_fences(0, false));
+        assert!(!gpu_watchdog_should_poll_fences(0, true));
     }
 }

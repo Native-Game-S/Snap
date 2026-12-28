@@ -9,6 +9,7 @@ Usage:
 
 Baseline lives in .git/arch_guard_baseline.json (not tracked). Enforced only on master/main.
 """
+import ast
 import json
 from collections import Counter
 import pathlib
@@ -175,8 +176,9 @@ def main():
               (" -> " + ", ".join(s['files']) if s['files'] else ""))
         xbox = m['xbox_exports']
         print(f"Xbox 风格导出项（.def 中含 Xbox/X/_x 后缀 API）: {len(xbox)}" + (" -> " + ", ".join(xbox[:20]) if xbox else ""))
+        file_parts = ", ".join(f"{name}={cnt}" for name, cnt in p["by_file"].items())
         print(
-            f"EXE 补丁（main.rs={p['main_rs']}, r2_03_patches.rs={p['r2_03_rs']}, r2_04_patches.rs={p['r2_04_rs']}, r2_08_patches.rs={p['r2_08_rs']}, r2_10_patches.rs={p['r2_10_rs']}, 合计={p['total']}）: "
+            f"EXE 补丁（{file_parts}, 合计={p['total']}）: "
             f"改调导出数={p['call_export']}, 返回常量数={p['return_const']}, RawBytes/EmitStub={p['raw_or_stub']}"
         )
         print(f"离线禁用（计入返回常量，不计原生）: {len(p['offline'])}"
@@ -267,6 +269,12 @@ WHOLE_WORD_MARKERS = {
     "resolve_asset_path",
 }
 WHOLE_WORD_RE = {k: re.compile(rf"\b{re.escape(k)}\b") for k in WHOLE_WORD_MARKERS}
+# Code-only markers: matched case-insensitively on comment- & string-literal-stripped Rust code
+# so graphics config JSON keys (e.g. `"directional_shadow_quality"` in `pc_settings.rs`) and
+# shader-name comments (e.g. `// rtdirectionalshadows:...`) do not cause false positives, while
+# any real UMA/bridge identifier (`shadow_buf`, `ShadowHeap`, etc.) is still caught.
+CODE_ONLY_MARKERS = {"shadow"}
+CODE_ONLY_RE = {k: re.compile(re.escape(k), re.IGNORECASE) for k in CODE_ONLY_MARKERS}
 XBOX_EXPORT_HINTS = ("Xbox", "XMem", "XGame", "XApu", "XUser", "XTask", "XAsync", "D3D12X", "Bink", "XG")
 
 CALL_EXPORT_ACTIONS = {
@@ -276,29 +284,199 @@ CALL_EXPORT_ACTIONS = {
 RETURN_CONST_ACTIONS = {"ReturnConstU32", "InlineRet"}
 
 
+def strip_rust_comments_and_strings(src: str) -> str:
+    """Strip Rust line/block comments and string/raw-string/char literals, preserving line count."""
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        # Line comment
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        # Nested block comment
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        # Char / byte-char literal (`'"'`, `'\''`, `b'"'`, etc.) without eating lifetimes (`'a`)
+        if ch == "'" or (
+            ch == "b"
+            and i + 1 < n
+            and src[i + 1] == "'"
+            and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))
+        ):
+            q = i + 1 if ch == "b" else i
+            if q + 2 < n and src[q + 1] == "\\":
+                # Escaped char literal: '\x', '\n', '\xHH', '\u{...}'
+                k = q + 2
+                while k < n and src[k] != "'" and src[k] != "\n":
+                    k += 1
+                if k < n and src[k] == "'":
+                    out.append(" ")
+                    i = k + 1
+                    continue
+            elif q + 2 < n and src[q + 1] not in ("'", "\n") and src[q + 2] == "'":
+                out.append(" ")
+                i = q + 3
+                continue
+        # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if ch in ("r", "b", "c") and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            j = i + 1 if ch in ("b", "c") and i + 1 < n and src[i + 1] == "r" else i
+            if src[j] == "r":
+                k = j + 1
+                while k < n and src[k] == "#":
+                    k += 1
+                hashes = k - (j + 1)
+                if k < n and src[k] == '"':
+                    i = k + 1
+                    closing = '"' + "#" * hashes
+                    pos = src.find(closing, i)
+                    if pos == -1:
+                        out.append("\n" * src[i:].count("\n"))
+                        i = n
+                    else:
+                        out.append("\n" * src[i:pos].count("\n"))
+                        i = pos + len(closing)
+                    out.append(" ")
+                    continue
+        # Normal / byte / c string literal: "...", b"...", c"..."
+        if ch == '"' or (
+            ch in ("b", "c")
+            and i + 1 < n
+            and src[i + 1] == '"'
+            and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))
+        ):
+            i = i + 2 if ch != '"' else i + 1
+            while i < n:
+                if src[i] == "\\":
+                    if i + 1 < n and src[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    if src[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _eval_rust_const_u32(expr: str, env: dict):
+    """Safely evaluate a Rust integer constant expression using file-local `const` bindings."""
+    cleaned = expr.strip()
+    # Strip trailing type suffixes like `u32` / `usize` on numeric literals
+    cleaned = re.sub(r"\b(0x[0-9a-fA-F_]+|[0-9][0-9_]*)(?:u32|u64|i32|i64|usize)\b", r"\1", cleaned)
+    tree = ast.parse(cleaned, mode="eval")
+
+    def _ev(node):
+        if isinstance(node, ast.Expression):
+            return _ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            return int(node.value)
+        if isinstance(node, ast.Name):
+            if node.id not in env:
+                raise KeyError(node.id)
+            return env[node.id]
+        if isinstance(node, ast.UnaryOp):
+            v = _ev(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return +v
+            if isinstance(node.op, ast.USub):
+                return -v
+            if isinstance(node.op, ast.Invert):
+                return ~v
+        if isinstance(node, ast.BinOp):
+            l, r = _ev(node.left), _ev(node.right)
+            if isinstance(node.op, ast.Add):
+                return l + r
+            if isinstance(node.op, ast.Sub):
+                return l - r
+            if isinstance(node.op, ast.Mult):
+                return l * r
+            if isinstance(node.op, ast.FloorDiv):
+                return l // r
+            if isinstance(node.op, ast.LShift):
+                return l << r
+            if isinstance(node.op, ast.RShift):
+                return l >> r
+            if isinstance(node.op, ast.BitOr):
+                return l | r
+            if isinstance(node.op, ast.BitAnd):
+                return l & r
+        raise ValueError(f"unsupported const expr: {expr!r}")
+
+    return _ev(tree)
+
+
+def _parse_file_u32_consts(text: str) -> dict:
+    """Collect file-local integer `const NAME: u32 = EXPR;` definitions in declaration order."""
+    env = {}
+    const_re = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z0-9_]+)\s*:\s*u(?:32|64|size)\s*=\s*([^;]+);")
+    for m in const_re.finditer(text):
+        name, expr = m.group(1), m.group(2)
+        try:
+            env[name] = _eval_rust_const_u32(expr, env)
+        except Exception:
+            continue
+    return env
+
+
 def relinker_metrics():
-    """Scan tools/pe_relinker/src/{main.rs, r2_03_patches.rs, r2_04_patches.rs, r2_08_patches.rs, r2_10_patches.rs} for FnPatchSpec counts."""
-    counts = {"main_rs": 0, "r2_03_rs": 0, "r2_04_rs": 0, "r2_08_rs": 0, "r2_10_rs": 0, "total": 0, "call_export": 0, "return_const": 0,
-              "raw_or_stub": 0, "offline": {}, "unreachable": 0, "null_handle": 0, "void": 0,
-              "patches": []}
+    """Scan ALL `tools/pe_relinker/src/*.rs` modules (main.rs first, then sorted) for FnPatchSpec counts."""
+    counts = {
+        "main_rs": 0, "r2_03_rs": 0, "r2_04_rs": 0, "r2_08_rs": 0, "r2_10_rs": 0,
+        "by_file": {}, "total": 0, "call_export": 0, "return_const": 0,
+        "raw_or_stub": 0, "offline": {}, "unreachable": 0, "null_handle": 0, "void": 0,
+        "patches": [],
+    }
+    legacy_keys = {
+        "main.rs": "main_rs",
+        "r2_03_patches.rs": "r2_03_rs",
+        "r2_04_patches.rs": "r2_04_rs",
+        "r2_08_patches.rs": "r2_08_rs",
+        "r2_10_patches.rs": "r2_10_rs",
+    }
+    src_dir = REPO / "tools/pe_relinker/src"
+    rs_files = sorted(src_dir.glob("*.rs"), key=lambda p: (0 if p.name == "main.rs" else 1, p.name))
     spec_re = re.compile(r"FnPatchSpec\s*\{")
     action_re = re.compile(r"action\s*:\s*PatchAction::([A-Za-z0-9_]+)")
-    for key, rel in (
-        ("main_rs", "tools/pe_relinker/src/main.rs"),
-        ("r2_03_rs", "tools/pe_relinker/src/r2_03_patches.rs"),
-        ("r2_04_rs", "tools/pe_relinker/src/r2_04_patches.rs"),
-        ("r2_08_rs", "tools/pe_relinker/src/r2_08_patches.rs"),
-        ("r2_10_rs", "tools/pe_relinker/src/r2_10_patches.rs"),
-    ):
-        p = REPO / rel
-        if not p.exists():
-            continue
-        text = p.read_text(encoding="utf-8", errors="replace")
+    for p in rs_files:
+        rel = p.relative_to(REPO).as_posix()
+        full_text = p.read_text(encoding="utf-8", errors="replace")
+        # Stop before `#[cfg(test)] mod ...` so synthetic test fixtures are never counted as EXE patches.
+        cfg_test = re.search(r"^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+", full_text, re.M)
+        text = full_text[:cfg_test.start()] if cfg_test else full_text
+        consts = _parse_file_u32_consts(text)
+        file_count = 0
         pos = 0
         while True:
             m = spec_re.search(text, pos)
             if not m:
                 break
+            # Skip `struct FnPatchSpec { ... }` definitions.
+            prefix = text[max(0, m.start() - 16):m.start()]
+            if re.search(r"\bstruct\s+$", prefix):
+                pos = m.end()
+                continue
             # Find balanced closing brace of FnPatchSpec { ... }
             depth = 0
             end = m.start()
@@ -318,31 +496,38 @@ def relinker_metrics():
                 continue
             act = am.group(1)
             label = re.search(r'label\s*:\s*"([^"]+)"', block)[1]
-            rva = re.search(r'rva\s*:\s*(0x[\da-fA-F_]+)', block)[1]
-            counts['patches'].append((label, int(rva, 0), rel, text.count('\n', 0, m.start()) + 1, act))
-            counts[key] += 1
+            rva_m = re.search(r"rva\s*:\s*([^,\n}]+)", block)
+            if not rva_m:
+                raise ValueError(f"{rel}:{text.count(chr(10), 0, m.start()) + 1} missing rva in {label}")
+            rva_val = _eval_rust_const_u32(rva_m.group(1), consts)
+            counts["patches"].append((label, rva_val, rel, text.count("\n", 0, m.start()) + 1, act))
+            file_count += 1
+            if p.name in legacy_keys:
+                counts[legacy_keys[p.name]] += 1
             counts["total"] += 1
             if act in CALL_EXPORT_ACTIONS:
                 counts["call_export"] += 1
             elif act in RETURN_CONST_ACTIONS:
                 counts["return_const"] += 1
-                label = re.search(r'label\s*:\s*"((?:hc_|xgr_net_p_s(?:10|14)_)[^"]+)"', block)
-                if label:
-                    name = label[1]
-                    if act == 'InlineRet':
-                        kind = 'void'
+                off_m = re.search(r'label\s*:\s*"((?:hc_|xgr_net_p_s(?:10|14)_)[^"]+)"', block)
+                if off_m:
+                    name = off_m[1]
+                    if act == "InlineRet":
+                        kind = "void"
                     else:
-                        value = int(re.search(r'ReturnConstU32\(\s*([\dxA-Fa-f_]+)', block)[1], 0)
+                        value = int(re.search(r"ReturnConstU32\(\s*([\dxA-Fa-f_]+)", block)[1], 0)
                         if value == 0x800704cf:
-                            kind = 'unreachable'
-                        elif value == 0 and name.startswith('hc_dup_handle_'):
-                            kind = 'null_handle'
+                            kind = "unreachable"
+                        elif value == 0 and name.startswith("hc_dup_handle_"):
+                            kind = "null_handle"
                         else:
-                            raise ValueError(f'{name}: review HTTP return value {value:#x}')
+                            raise ValueError(f"{name}: review HTTP return value {value:#x}")
                     counts[kind] += 1
-                    counts['offline'][name] = kind
+                    counts["offline"][name] = kind
             else:
                 counts["raw_or_stub"] += 1
+        if file_count > 0:
+            counts["by_file"][p.name] = file_count
     return counts
 
 
@@ -479,8 +664,13 @@ def runtime_metrics():
         crates[crate] = crates.get(crate, 0) + n
         if rs.name == "profile.rs":
             continue
+        code_only = None
         for k in MARKERS:
-            if k in WHOLE_WORD_RE:
+            if k in CODE_ONLY_RE:
+                if code_only is None:
+                    code_only = strip_rust_comments_and_strings(text)
+                markers[k] += len(CODE_ONLY_RE[k].findall(code_only))
+            elif k in WHOLE_WORD_RE:
                 markers[k] += len(WHOLE_WORD_RE[k].findall(text))
             else:
                 markers[k] += text.count(k)
