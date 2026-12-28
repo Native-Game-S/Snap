@@ -49,13 +49,14 @@ namespace GTA6Launcher {
         private static readonly Color ColErr = Color.FromRgb(248, 113, 113);
         private static readonly Color ColInfo = Color.FromRgb(125, 211, 252);
 
-        private static readonly FontFamily FontUi = new FontFamily("Microsoft YaHei UI, Segoe UI Variable, Segoe UI");
+        private static readonly FontFamily FontUiZh = new FontFamily("Microsoft YaHei UI, Segoe UI Variable, Segoe UI");
+        private static readonly FontFamily FontUiEn = new FontFamily("Segoe UI Variable, Segoe UI, Microsoft YaHei UI");
         private static readonly FontFamily FontDisp = new FontFamily("Bahnschrift, Segoe UI Variable, Microsoft YaHei UI");
         private static readonly FontFamily FontMono = new FontFamily("Consolas, Cascadia Mono, Courier New");
 
-        private static readonly string[] FilamentShortNames = new string[] {
-            "01 校验", "02 RPF9", "03 TTPF", "04 G6RG", "05 视频", "06 着色器", "07 重链接", "08 PSO"
-        };
+        private static string GetFilamentShortName(int step1Based) {
+            return LauncherStrings.T("fil." + step1Based.ToString(CultureInfo.InvariantCulture));
+        }
 
         // Native Win11 DWM rounded corner & window shadow interop
         [DllImport("dwmapi.dll")]
@@ -88,12 +89,19 @@ namespace GTA6Launcher {
 
         // Top bar & segmented nav
         private LauncherTab _currentTab = LauncherTab.Home;
+        private TextBlock _lblWinTitle;
+        private TextBlock _lblNavHome;
+        private TextBlock _lblNavConfig;
+        private TextBlock _lblNavLog;
         private Button _btnNavHome;
         private Button _btnNavConfig;
         private Button _btnNavLog;
         private Ellipse _navHomeDot;
         private Button _btnTopUpdatePill;
         private Button _btnHelpInfo;
+        private Button _btnLangToggle;
+        private Button _btnMin;
+        private Button _btnClose;
 
         // Views & overlays
         private Grid _viewHome;
@@ -125,6 +133,7 @@ namespace GTA6Launcher {
         private TextBlock _lblInlineLog3;
         private Border _pnlHomeError;
         private TextBlock _lblHomeError;
+        private Button _btnErrFix;
         private TextBlock _lblDockMeta;
 
         // 8-step hairline filaments & timing
@@ -141,6 +150,27 @@ namespace GTA6Launcher {
         private Button _btnToggleLog;
 
         // Config & Hardware page controls (100% parity with original Program.cs)
+        private TextBlock _lblKickerPaths;
+        private TextBlock _lblSourceTitle;
+        private TextBlock _lblSourceTag;
+        private TextBlock _lblOutputTitle;
+        private TextBlock _lblOutputFootHint;
+        private TextBlock _lblKickerCtrl;
+        private TextBlock _lblDisplayTitle;
+        private TextBlock _lblKbmTitle;
+        private TextBlock _lblKbmCoexist;
+        private TextBlock _lblMouseSensTitle;
+        private TextBlock _lblMouseSensUnit;
+        private TextBlock _lblInvertYTitle;
+        private TextBlock _lblLangTitle;
+        private ComboBox _cmbLanguage;
+        private TextBlock _lblAutoUpdateTitle;
+        private TextBlock _lblKickerHw;
+        private TextBlock _lblHwKeyGpu;
+        private TextBlock _lblHwKeyCpu;
+        private TextBlock _lblHwKeyRam;
+        private TextBlock _lblHwKeyDisk;
+        private TextBlock _lblConfigFootHint;
         private TextBox _txtSource;
         private Button _btnBrowse;
         private TextBlock _lblSourceStatus;
@@ -184,12 +214,28 @@ namespace GTA6Launcher {
         private TextBox _txtLog;
         private Button _btnLogFoldToggle;
         private Button _btnLogExport;
+        private Button _btnLogBack;
         private TextBlock _lblLogFooterStatus;
         private bool _logCompactTail;
 
-        // Semantic state cache for telemetry strip & tests
+        // Help modal localized elements
+        private Button _btnHelpClose;
+        private TextBlock _lblHelpTitle;
+        private TextBlock _lblHelpSubtitle;
+        private TextBlock _lblHelpFooter;
+        private TextBlock _lblHelpKickerReq;
+        private TextBlock _lblHelpKickerKbm;
+        private readonly TextBlock[] _helpReqKeys = new TextBlock[6];
+        private readonly TextBlock[] _helpReqVals = new TextBlock[6];
+        private readonly TextBlock[] _helpKbmDescs = new TextBlock[10];
+        private TextBlock _helpKeyCapLmb;
+        private TextBlock _helpKeyCapRmb;
+
+        // Semantic state cache for telemetry strip, live i18n refresh & tests
         private bool _hasActiveError;
         private string _activeErrorText = "";
+        private string _activeDemoMode;
+        private bool _isApplyingLanguage;
         private UiSemanticTone _gpuTone = UiSemanticTone.Neutral;
         private UiSemanticTone _cpuTone = UiSemanticTone.Neutral;
         private UiSemanticTone _ramTone = UiSemanticTone.Neutral;
@@ -198,6 +244,15 @@ namespace GTA6Launcher {
         private bool _isConvertingVisualMode;
         private bool _hasStagedUpdateVisual;
         private string _stagedVersionVisual = "";
+        private UpdateUiStateKind _lastUpdateUiKind = UpdateUiStateKind.Idle;
+        private UiSemanticTone _lastUpdateUiTone = UiSemanticTone.Neutral;
+        private bool _lastUpdateUiManual;
+        private string _lastUpdateUiTargetVer = "";
+        private int _lastUpdateUiPct;
+        private string _lastUpdateUiDetail = "";
+        private bool _lastRamProbed;
+        private ulong _lastRamTotalPhys;
+        private ulong _lastRamAvailPhys;
 
         // Internal inspection properties for unit tests
         internal LauncherTab CurrentTab { get { return _currentTab; } }
@@ -228,6 +283,9 @@ namespace GTA6Launcher {
         internal bool MouseInvertYValue { get { return _mouseInvertY; } }
         internal bool AutoUpdateValue { get { return _autoUpdateEnabled; } }
         internal double CurrentProgressPermille { get { return _currentProgressPermille; } }
+        internal LauncherLanguage EffectiveLanguage { get { return LauncherStrings.Current; } }
+        internal LauncherLanguagePref LanguagePrefValue { get { return _languagePref; } }
+        internal string LanguageToggleButtonText { get { return _btnLangToggle != null ? Convert.ToString(_btnLangToggle.Content) : ""; } }
 
         internal static bool ShouldRunAmbientAnimationStatic(bool isWindowActive, bool isMinimized, bool isGameRunning, bool uiAnimationsAllowed) {
             return isWindowActive && !isMinimized && !isGameRunning && uiAnimationsAllowed;
@@ -250,7 +308,7 @@ namespace GTA6Launcher {
         }
 
         private void InitializeUi() {
-            this.Title = string.Format("doomsday — 安装与启动器 ({0})", _version);
+            this.Title = LauncherStrings.F("win.title", _version);
             this.Width = WindowLogicalWidth;
             this.Height = WindowLogicalHeight;
             this.MinWidth = WindowLogicalWidth;
@@ -262,7 +320,7 @@ namespace GTA6Launcher {
             this.WindowStartupLocation = WindowStartupLocation.CenterScreen;
             this.Background = FreezeBrush(ColVoid);
             this.Foreground = FreezeBrush(ColPlat1);
-            this.FontFamily = FontUi;
+            this.FontFamily = LauncherStrings.IsEnglish ? FontUiEn : FontUiZh;
             this.FontSize = 12.5;
             this.SnapsToDevicePixels = true;
             this.UseLayoutRounding = true;
@@ -600,15 +658,15 @@ namespace GTA6Launcher {
                 VerticalAlignment = VerticalAlignment.Center
             };
 
-            var lblWinTitle = new TextBlock {
-                Text = string.Format("doomsday — 安装与启动器 ({0})", _version),
+            _lblWinTitle = new TextBlock {
+                Text = LauncherStrings.F("win.title", _version),
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = FreezeBrush(Color.FromArgb(220, 237, 243, 240)),
                 VerticalAlignment = VerticalAlignment.Center
             };
             leftStack.Children.Add(sealBorder);
-            leftStack.Children.Add(lblWinTitle);
+            leftStack.Children.Add(_lblWinTitle);
             bar.Children.Add(leftStack);
 
             // Center: Floating iOS Frosted 3-Segment Nav Capsule
@@ -633,16 +691,19 @@ namespace GTA6Launcher {
             };
             var homeContent = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             homeContent.Children.Add(_navHomeDot);
-            homeContent.Children.Add(new TextBlock { Text = "启动", VerticalAlignment = VerticalAlignment.Center });
+            _lblNavHome = new TextBlock { Text = LauncherStrings.T("nav.home"), VerticalAlignment = VerticalAlignment.Center };
+            homeContent.Children.Add(_lblNavHome);
 
             _btnNavHome = CreateSegButton(homeContent, true);
             _btnNavHome.Click += delegate { SwitchTab(LauncherTab.Home, true); };
 
-            _btnNavConfig = CreateSegButton(new TextBlock { Text = "配置与硬件", VerticalAlignment = VerticalAlignment.Center }, false);
+            _lblNavConfig = new TextBlock { Text = LauncherStrings.T("nav.config"), VerticalAlignment = VerticalAlignment.Center };
+            _btnNavConfig = CreateSegButton(_lblNavConfig, false);
             _btnNavConfig.Margin = new Thickness(2, 0, 0, 0);
             _btnNavConfig.Click += delegate { SwitchTab(LauncherTab.Config, true); };
 
-            _btnNavLog = CreateSegButton(new TextBlock { Text = "日志", VerticalAlignment = VerticalAlignment.Center }, false);
+            _lblNavLog = new TextBlock { Text = LauncherStrings.T("nav.log"), VerticalAlignment = VerticalAlignment.Center };
+            _btnNavLog = CreateSegButton(_lblNavLog, false);
             _btnNavLog.Margin = new Thickness(2, 0, 0, 0);
             _btnNavLog.Click += delegate { SwitchTab(LauncherTab.Log, true); };
 
@@ -652,7 +713,7 @@ namespace GTA6Launcher {
             segOuter.Child = segPanel;
             bar.Children.Add(segOuter);
 
-            // Right: Update Status Pill + Help Pill + Min/Close Circular Buttons
+            // Right: Update Status Pill + Help Pill + Language Switch Pill + Min/Close Circular Buttons
             var rightStack = new StackPanel {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -660,8 +721,9 @@ namespace GTA6Launcher {
                 Margin = new Thickness(0, 0, 18, 0)
             };
 
-            _btnTopUpdatePill = CreateGhostPillButton("已是最新", 28, 11);
-            _btnTopUpdatePill.Margin = new Thickness(0, 0, 7, 0);
+            _btnTopUpdatePill = CreateGhostPillButton(LauncherStrings.T("top.upd.uptodate"), 28, 11);
+            _btnTopUpdatePill.Padding = new Thickness(10, 0, 10, 0);
+            _btnTopUpdatePill.Margin = new Thickness(0, 0, 6, 0);
             _btnTopUpdatePill.Click += delegate {
                 if (_hasStagedUpdateVisual) {
                     ApplyStagedUpdateAndRestart(true);
@@ -670,23 +732,31 @@ namespace GTA6Launcher {
                 }
             };
 
-            _btnHelpInfo = CreateGhostPillButton("操作表", 28, 11);
-            _btnHelpInfo.Margin = new Thickness(0, 0, 8, 0);
+            _btnHelpInfo = CreateGhostPillButton(LauncherStrings.T("top.help"), 28, 11);
+            _btnHelpInfo.Padding = new Thickness(10, 0, 10, 0);
+            _btnHelpInfo.Margin = new Thickness(0, 0, 6, 0);
             _btnHelpInfo.Click += delegate { SetHelpModalVisible(true, true); };
 
-            var btnMin = CreateCircularWinButton("—", false);
-            btnMin.ToolTip = "最小化";
-            btnMin.Margin = new Thickness(0, 0, 6, 0);
-            btnMin.Click += delegate { this.WindowState = WindowState.Minimized; };
+            _btnLangToggle = CreateGhostPillButton(LauncherStrings.T("top.lang.btn"), 28, 11);
+            _btnLangToggle.Padding = new Thickness(9, 0, 9, 0);
+            _btnLangToggle.Margin = new Thickness(0, 0, 8, 0);
+            _btnLangToggle.ToolTip = LauncherStrings.T("top.lang.tooltip");
+            _btnLangToggle.Click += OnLanguageToggleClicked;
 
-            var btnClose = CreateCircularWinButton("✕", true);
-            btnClose.ToolTip = "关闭";
-            btnClose.Click += delegate { this.Close(); };
+            _btnMin = CreateCircularWinButton("—", false);
+            _btnMin.ToolTip = LauncherStrings.T("top.min.tooltip");
+            _btnMin.Margin = new Thickness(0, 0, 6, 0);
+            _btnMin.Click += delegate { this.WindowState = WindowState.Minimized; };
+
+            _btnClose = CreateCircularWinButton("✕", true);
+            _btnClose.ToolTip = LauncherStrings.T("top.close.tooltip");
+            _btnClose.Click += delegate { this.Close(); };
 
             rightStack.Children.Add(_btnTopUpdatePill);
             rightStack.Children.Add(_btnHelpInfo);
-            rightStack.Children.Add(btnMin);
-            rightStack.Children.Add(btnClose);
+            rightStack.Children.Add(_btnLangToggle);
+            rightStack.Children.Add(_btnMin);
+            rightStack.Children.Add(_btnClose);
             bar.Children.Add(rightStack);
 
             return bar;
@@ -739,7 +809,7 @@ namespace GTA6Launcher {
                 Effect = new DropShadowEffect { Color = ColEmeraldBright, BlurRadius = 26, ShadowDepth = 0, Opacity = 0.35 }
             };
             _lblStepStatus = new TextBlock {
-                Text = "就绪：请选择 1.0.2.1 游戏本体位置后点击“转译”",
+                Text = LauncherStrings.T("home.step.init"),
                 FontSize = 12,
                 Foreground = FreezeBrush(ColEmeraldPale),
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -752,10 +822,13 @@ namespace GTA6Launcher {
             _pnlConvertingReadout.Children.Add(_lblStepStatus);
 
             _lblHomeSubtitle = new TextBlock {
-                Text = "原生本地转译 · 免手柄键鼠与 Xbox 手柄无缝共存",
+                Text = LauncherStrings.T("home.subtitle.default"),
                 FontSize = 12.5,
                 Foreground = FreezeBrush(ColPlat2),
                 HorizontalAlignment = HorizontalAlignment.Center,
+                TextAlignment = TextAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxWidth = 820,
                 Margin = new Thickness(0, 10, 0, 0)
             };
 
@@ -784,11 +857,11 @@ namespace GTA6Launcher {
                 BorderThickness = new Thickness(1)
             };
             var errGrid = new DockPanel { LastChildFill = true };
-            var btnErrFix = CreateGhostPillButton("前往配置", 24, 10.5);
-            btnErrFix.Margin = new Thickness(10, 0, 0, 0);
-            btnErrFix.Click += delegate { SwitchTab(LauncherTab.Config, true); };
-            DockPanel.SetDock(btnErrFix, Dock.Right);
-            errGrid.Children.Add(btnErrFix);
+            _btnErrFix = CreateGhostPillButton(LauncherStrings.T("home.err.fix_btn"), 24, 10.5);
+            _btnErrFix.Margin = new Thickness(10, 0, 0, 0);
+            _btnErrFix.Click += delegate { SwitchTab(LauncherTab.Config, true); };
+            DockPanel.SetDock(_btnErrFix, Dock.Right);
+            errGrid.Children.Add(_btnErrFix);
 
             _lblHomeError = new TextBlock {
                 Foreground = FreezeBrush(Color.FromRgb(254, 215, 215)),
@@ -803,13 +876,14 @@ namespace GTA6Launcher {
             // Single-line Telemetry Summary Pill (clickable -> Config page)
             _telemetryStrip = new Border {
                 HorizontalAlignment = HorizontalAlignment.Center,
+                MaxWidth = 900,
                 CornerRadius = new CornerRadius(99),
-                Padding = new Thickness(16, 7, 16, 7),
+                Padding = new Thickness(14, 7, 14, 7),
                 Background = FreezeBrush(Color.FromArgb(156, 8, 13, 11)),
                 BorderBrush = FreezeBrush(Color.FromArgb(36, 210, 240, 228)),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
-                ToolTip = "点击进入“配置与硬件”查看与修改详情"
+                ToolTip = LauncherStrings.T("home.tel.tooltip")
             };
             _telemetryStrip.MouseLeftButtonUp += delegate { SwitchTab(LauncherTab.Config, true); };
             var telRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -820,12 +894,12 @@ namespace GTA6Launcher {
                 Margin = new Thickness(0, 0, 7, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            _lblTelGpu = CreateTelText("显卡检测中…");
-            _lblTelCpu = CreateTelText("CPU 检测中…");
-            _lblTelRam = CreateTelText("内存检测中…");
-            _lblTelDisk = CreateTelText("磁盘检测中…");
-            _lblTelRes = CreateTelText("自动全屏");
-            _lblTelKbm = CreateTelText("键鼠 0.07°");
+            _lblTelGpu = CreateTelText(LauncherStrings.T("home.tel.gpu_checking"));
+            _lblTelCpu = CreateTelText(LauncherStrings.T("home.tel.cpu_checking"));
+            _lblTelRam = CreateTelText(LauncherStrings.T("home.tel.ram_checking"));
+            _lblTelDisk = CreateTelText(LauncherStrings.T("home.tel.disk_checking"));
+            _lblTelRes = CreateTelText(LauncherStrings.T("home.tel.res_auto"));
+            _lblTelKbm = CreateTelText(LauncherStrings.F("home.tel.kbm_fmt", 0.07));
 
             telRow.Children.Add(_telemetryDot);
             telRow.Children.Add(_lblTelGpu);
@@ -871,7 +945,7 @@ namespace GTA6Launcher {
             // Top sub-row: 8-Segment Hairline Filaments + Right Clock
             var filDock = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 11) };
             _lblTiming = new TextBlock {
-                Text = "已用 --:-- · 剩余 --:--",
+                Text = LauncherStrings.T("home.timing.idle"),
                 FontFamily = FontMono,
                 FontSize = 11,
                 Foreground = FreezeBrush(ColPlat2),
@@ -918,7 +992,7 @@ namespace GTA6Launcher {
                 DockPanel.SetDock(tag, Dock.Right);
                 lblRow.Children.Add(tag);
                 var name = new TextBlock {
-                    Text = FilamentShortNames[s - 1],
+                    Text = GetFilamentShortName(s),
                     FontSize = 10,
                     Foreground = FreezeBrush(ColPlat3),
                     TextTrimming = TextTrimming.CharacterEllipsis
@@ -934,15 +1008,15 @@ namespace GTA6Launcher {
             filDock.Children.Add(filGrid);
             dockStack.Children.Add(filDock);
 
-            // Bottom sub-row: Utility pills left, Forged CTA pair right
+            // Bottom sub-row: Utility pills left, meta fills middle, Forged CTA pair right
             var actDock = new DockPanel { LastChildFill = true };
 
             var rightActs = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _btnConvert = CreatePrimaryCtaButton("开始转译", true);
+            _btnConvert = CreatePrimaryCtaButton(LauncherStrings.T("home.btn.convert"), true);
             _btnConvert.Margin = new Thickness(0, 0, 9, 0);
             _btnConvert.Click += OnConvertClicked;
 
-            _btnPlay = CreateSecondaryCtaButton("开始游戏");
+            _btnPlay = CreateSecondaryCtaButton(LauncherStrings.T("home.btn.play"));
             _btnPlay.IsEnabled = false;
             _btnPlay.Click += OnPlayClicked;
 
@@ -951,28 +1025,29 @@ namespace GTA6Launcher {
             DockPanel.SetDock(rightActs, Dock.Right);
             actDock.Children.Add(rightActs);
 
-            var leftActs = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _btnExportLogs = CreateGhostPillButton("导出日志", 32, 11.5);
+            var leftBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _btnExportLogs = CreateGhostPillButton(LauncherStrings.T("home.btn.export_logs"), 32, 11.5);
             _btnExportLogs.Margin = new Thickness(0, 0, 8, 0);
             _btnExportLogs.Click += OnExportLogsClicked;
 
-            _btnToggleLog = CreateGhostPillButton("展开日志 ▼", 32, 11.5);
+            _btnToggleLog = CreateGhostPillButton(LauncherStrings.T("home.btn.expand_log"), 32, 11.5);
             _btnToggleLog.Margin = new Thickness(0, 0, 12, 0);
             _btnToggleLog.Click += OnToggleLogClicked;
 
+            leftBtns.Children.Add(_btnExportLogs);
+            leftBtns.Children.Add(_btnToggleLog);
+            DockPanel.SetDock(leftBtns, Dock.Left);
+            actDock.Children.Add(leftBtns);
+
             _lblDockMeta = new TextBlock {
-                Text = "原件只读 · 绝不触碰 290 GB 转译目录",
+                Text = LauncherStrings.T("home.dock.meta.default"),
                 FontSize = 11.5,
                 Foreground = FreezeBrush(ColPlat2),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxWidth = 310
+                Margin = new Thickness(0, 0, 12, 0)
             };
-
-            leftActs.Children.Add(_btnExportLogs);
-            leftActs.Children.Add(_btnToggleLog);
-            leftActs.Children.Add(_lblDockMeta);
-            actDock.Children.Add(leftActs);
+            actDock.Children.Add(_lblDockMeta);
 
             dockStack.Children.Add(actDock);
             SetGlassCardContent(dock, dockStack);
@@ -998,64 +1073,71 @@ namespace GTA6Launcher {
 
             // 01 // Paths
             var secPaths = new StackPanel();
-            secPaths.Children.Add(CreateKickerText("01 // 目录配置与原件校验"));
+            _lblKickerPaths = CreateKickerText(LauncherStrings.T("cfg.kicker.paths"));
+            secPaths.Children.Add(_lblKickerPaths);
 
             // Source row
-            var srcHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            var srcHdr = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 5) };
+            _lblSourceTitle = new TextBlock { Text = LauncherStrings.T("cfg.source.title"), FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) };
+            DockPanel.SetDock(_lblSourceTitle, Dock.Left);
+            srcHdr.Children.Add(_lblSourceTitle);
             _lblSourceStatus = new TextBlock {
-                Text = "请选择原版 1.0.2.1 游戏目录",
+                Text = LauncherStrings.T("cfg.source.prompt"),
                 FontSize = 11,
                 Foreground = FreezeBrush(ColPlat2),
+                TextAlignment = TextAlignment.Right,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxWidth = 340
+                Margin = new Thickness(10, 0, 0, 0)
             };
-            DockPanel.SetDock(_lblSourceStatus, Dock.Right);
             srcHdr.Children.Add(_lblSourceStatus);
-            srcHdr.Children.Add(new TextBlock { Text = "游戏本体位置", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) });
             secPaths.Children.Add(srcHdr);
 
             var srcRow = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
-            _btnBrowse = CreateObsidianRectButton("浏览…", 33, 14);
+            _btnBrowse = CreateObsidianRectButton(LauncherStrings.T("cfg.browse"), 33, 14);
             _btnBrowse.Margin = new Thickness(8, 0, 0, 0);
             _btnBrowse.Click += OnBrowseClicked;
             DockPanel.SetDock(_btnBrowse, Dock.Right);
             srcRow.Children.Add(_btnBrowse);
-            var srcInputWrap = CreateObsidianInputContainer("只读原件", out _txtSource);
+            var srcInputWrap = CreateObsidianInputContainer(LauncherStrings.T("cfg.source.tag"), out _txtSource, out _lblSourceTag);
             _txtSource.TextChanged += delegate { OnSourcePathChanged(); };
             srcRow.Children.Add(srcInputWrap);
             secPaths.Children.Add(srcRow);
 
             // Output row
-            var outHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            var outHdr = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 5) };
+            _lblOutputTitle = new TextBlock { Text = LauncherStrings.T("cfg.output.title"), FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) };
+            DockPanel.SetDock(_lblOutputTitle, Dock.Left);
+            outHdr.Children.Add(_lblOutputTitle);
             _lblOutputStatus = new TextBlock {
-                Text = "请选择转译产物存放目录（需 ≥ 320 GB）",
+                Text = LauncherStrings.T("cfg.output.prompt"),
                 FontSize = 11,
                 Foreground = FreezeBrush(ColPlat2),
+                TextAlignment = TextAlignment.Right,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxWidth = 340
+                Margin = new Thickness(10, 0, 0, 0)
             };
-            DockPanel.SetDock(_lblOutputStatus, Dock.Right);
             outHdr.Children.Add(_lblOutputStatus);
-            outHdr.Children.Add(new TextBlock { Text = "游戏转译目录", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) });
             secPaths.Children.Add(outHdr);
 
             var outRow = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
-            _btnBrowseOutput = CreateObsidianRectButton("浏览…", 33, 14);
+            _btnBrowseOutput = CreateObsidianRectButton(LauncherStrings.T("cfg.browse"), 33, 14);
             _btnBrowseOutput.Margin = new Thickness(8, 0, 0, 0);
             _btnBrowseOutput.Click += OnBrowseOutputClicked;
             DockPanel.SetDock(_btnBrowseOutput, Dock.Right);
             outRow.Children.Add(_btnBrowseOutput);
-            var outInputWrap = CreateObsidianInputContainer("分离存放", out _txtOutput, out _lblOutputDriveBadge);
+            var outInputWrap = CreateObsidianInputContainer(LauncherStrings.T("cfg.output.tag"), out _txtOutput, out _lblOutputDriveBadge);
             _txtOutput.TextChanged += delegate { OnOutputPathChanged(); };
             outRow.Children.Add(outInputWrap);
             secPaths.Children.Add(outRow);
 
-            secPaths.Children.Add(new TextBlock {
-                Text = "产物约 290 GB（写入 assets\\ 与 build\\），切勿选在原件目录里",
+            _lblOutputFootHint = new TextBlock {
+                Text = LauncherStrings.T("cfg.output.foot_hint"),
                 FontSize = 10.5,
                 Foreground = FreezeBrush(ColPlat3),
+                TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 12)
-            });
+            };
+            secPaths.Children.Add(_lblOutputFootHint);
 
             DockPanel.SetDock(secPaths, Dock.Top);
             leftDock.Children.Add(secPaths);
@@ -1065,9 +1147,10 @@ namespace GTA6Launcher {
             DockPanel.SetDock(hr1, Dock.Top);
             leftDock.Children.Add(hr1);
 
-            // 02 // Display Resolution + Native KBM
+            // 02 // Display Resolution + Native KBM + Language
             var secCtrl = new StackPanel();
-            secCtrl.Children.Add(CreateKickerText("02 // 显示分辨率与原生键鼠"));
+            _lblKickerCtrl = CreateKickerText(LauncherStrings.T("cfg.kicker.ctrl"));
+            secCtrl.Children.Add(_lblKickerCtrl);
 
             var ctrlGrid = new Grid();
             ctrlGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.06, GridUnitType.Star) });
@@ -1076,27 +1159,28 @@ namespace GTA6Launcher {
             // Left sub-col: Display resolution
             var dispCol = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
             var dispHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-            _lblDisplayModeBadge = new TextBlock { Text = "无边框全屏", FontSize = 10.5, Foreground = FreezeBrush(ColEmeraldBright) };
+            _lblDisplayModeBadge = new TextBlock { Text = LauncherStrings.T("cfg.disp.badge.borderless"), FontSize = 10.5, Foreground = FreezeBrush(ColEmeraldBright) };
             DockPanel.SetDock(_lblDisplayModeBadge, Dock.Right);
             dispHdr.Children.Add(_lblDisplayModeBadge);
-            dispHdr.Children.Add(new TextBlock { Text = "游戏分辨率", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) });
+            _lblDisplayTitle = new TextBlock { Text = LauncherStrings.T("cfg.disp.title"), FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) };
+            dispHdr.Children.Add(_lblDisplayTitle);
             dispCol.Children.Add(dispHdr);
 
             _cmbDisplayMode = CreateObsidianComboBox();
-            _cmbDisplayMode.Items.Add("跟随桌面（自动）");
+            _cmbDisplayMode.Items.Add(LauncherStrings.T("cfg.disp.item.auto"));
             _cmbDisplayMode.Items.Add("1280×720 (720p)");
             _cmbDisplayMode.Items.Add("1600×900 (900p)");
             _cmbDisplayMode.Items.Add("1920×1080 (1080p)");
             _cmbDisplayMode.Items.Add("2560×1440 (1440p)");
             _cmbDisplayMode.Items.Add("3840×2160 (4K)");
-            _cmbDisplayMode.Items.Add("自定义…");
+            _cmbDisplayMode.Items.Add(LauncherStrings.T("cfg.disp.item.custom"));
             _cmbDisplayMode.SelectedIndex = 0;
             _cmbDisplayMode.SelectionChanged += OnDisplayModeComboChanged;
             dispCol.Children.Add(_cmbDisplayMode);
 
-            // Custom resolution inline input + apply button (shown when "自定义…" active)
+            // Custom resolution inline input + apply button (shown when "Custom..." active)
             var customRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
-            _btnApplyCustomRes = CreateObsidianRectButton("应用", 28, 12);
+            _btnApplyCustomRes = CreateObsidianRectButton(LauncherStrings.T("cfg.disp.apply"), 28, 12);
             _btnApplyCustomRes.Background = CreateLinearBrush(ColEmeraldMid, ColEmeraldDeep, 90);
             _btnApplyCustomRes.BorderBrush = FreezeBrush(Color.FromArgb(110, 130, 245, 198));
             _btnApplyCustomRes.Margin = new Thickness(6, 0, 0, 0);
@@ -1158,10 +1242,11 @@ namespace GTA6Launcher {
             };
             var kbmCol = new StackPanel();
             var kbmHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
-            var lblCoexist = new TextBlock { Text = "共存手柄", FontSize = 10, Foreground = FreezeBrush(ColPlat3), VerticalAlignment = VerticalAlignment.Center };
-            DockPanel.SetDock(lblCoexist, Dock.Right);
-            kbmHdr.Children.Add(lblCoexist);
-            kbmHdr.Children.Add(new TextBlock { Text = "原生键鼠（免手柄）", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) });
+            _lblKbmCoexist = new TextBlock { Text = LauncherStrings.T("cfg.kbm.coexist"), FontSize = 10, Foreground = FreezeBrush(ColPlat3), VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(_lblKbmCoexist, Dock.Right);
+            kbmHdr.Children.Add(_lblKbmCoexist);
+            _lblKbmTitle = new TextBlock { Text = LauncherStrings.T("cfg.kbm.title"), FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) };
+            kbmHdr.Children.Add(_lblKbmTitle);
             kbmCol.Children.Add(kbmHdr);
 
             // Mouse sensitivity numeric + slider
@@ -1196,31 +1281,51 @@ namespace GTA6Launcher {
             };
             sensBoxWrap.Child = _txtMouseSens;
             sensValWrap.Children.Add(sensBoxWrap);
-            sensValWrap.Children.Add(new TextBlock {
-                Text = " °/格",
+            _lblMouseSensUnit = new TextBlock {
+                Text = LauncherStrings.T("cfg.kbm.unit"),
                 FontSize = 10.5,
                 Foreground = FreezeBrush(ColPlat3),
                 VerticalAlignment = VerticalAlignment.Center
-            });
+            };
+            sensValWrap.Children.Add(_lblMouseSensUnit);
             DockPanel.SetDock(sensValWrap, Dock.Right);
             sensTop.Children.Add(sensValWrap);
-            sensTop.Children.Add(new TextBlock { Text = "鼠标灵敏度", FontSize = 11.5, Foreground = FreezeBrush(ColPlat2), VerticalAlignment = VerticalAlignment.Center });
+            _lblMouseSensTitle = new TextBlock { Text = LauncherStrings.T("cfg.kbm.sens"), FontSize = 11.5, Foreground = FreezeBrush(ColPlat2), VerticalAlignment = VerticalAlignment.Center };
+            sensTop.Children.Add(_lblMouseSensTitle);
             kbmCol.Children.Add(sensTop);
 
             _sldMouseSens = CreateEmeraldSlider(0.01, 1.00, 0.07);
-            _sldMouseSens.Margin = new Thickness(0, 0, 0, 10);
+            _sldMouseSens.Margin = new Thickness(0, 0, 0, 9);
             _sldMouseSens.ValueChanged += OnMouseSensSliderChanged;
             kbmCol.Children.Add(_sldMouseSens);
 
             // Invert Y iOS toggle
-            var invRow = new DockPanel();
+            var invRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
             _chkInvertY = CreateIosToggleSwitch(false);
             _chkInvertY.Checked += OnKbmPrefsUiChanged;
             _chkInvertY.Unchecked += OnKbmPrefsUiChanged;
             DockPanel.SetDock(_chkInvertY, Dock.Right);
             invRow.Children.Add(_chkInvertY);
-            invRow.Children.Add(new TextBlock { Text = "反转鼠标 Y 轴", FontSize = 11.5, Foreground = FreezeBrush(ColPlat2), VerticalAlignment = VerticalAlignment.Center });
+            _lblInvertYTitle = new TextBlock { Text = LauncherStrings.T("cfg.kbm.inverty"), FontSize = 11.5, Foreground = FreezeBrush(ColPlat2), VerticalAlignment = VerticalAlignment.Center };
+            invRow.Children.Add(_lblInvertYTitle);
             kbmCol.Children.Add(invRow);
+
+            // UI Language selector (System Auto / Chinese / English — instant switch, persisted)
+            var langRow = new DockPanel();
+            _cmbLanguage = CreateObsidianComboBox();
+            _cmbLanguage.Height = 26;
+            _cmbLanguage.Width = 118;
+            _cmbLanguage.FontSize = 11;
+            _cmbLanguage.Items.Add(LauncherStrings.T("cfg.lang.auto"));
+            _cmbLanguage.Items.Add(LauncherStrings.T("cfg.lang.zh"));
+            _cmbLanguage.Items.Add(LauncherStrings.T("cfg.lang.en"));
+            _cmbLanguage.SelectedIndex = (int)_languagePref;
+            _cmbLanguage.SelectionChanged += OnLanguageComboChanged;
+            DockPanel.SetDock(_cmbLanguage, Dock.Right);
+            langRow.Children.Add(_cmbLanguage);
+            _lblLangTitle = new TextBlock { Text = LauncherStrings.T("cfg.lang.title"), FontSize = 11.5, Foreground = FreezeBrush(ColPlat2), VerticalAlignment = VerticalAlignment.Center };
+            langRow.Children.Add(_lblLangTitle);
+            kbmCol.Children.Add(langRow);
 
             kbmWrap.Child = kbmCol;
             Grid.SetColumn(kbmWrap, 1);
@@ -1239,7 +1344,7 @@ namespace GTA6Launcher {
             var updRow = new DockPanel { LastChildFill = true };
 
             var updBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _btnApplyUpdate = CreateObsidianRectButton("↻ 重启更新", 28, 11);
+            _btnApplyUpdate = CreateObsidianRectButton(LauncherStrings.T("cfg.upd.apply"), 28, 11);
             _btnApplyUpdate.Background = CreateLinearBrush(ColEmeraldMid, ColEmeraldDeep, 90);
             _btnApplyUpdate.BorderBrush = FreezeBrush(Color.FromArgb(140, 130, 245, 198));
             _btnApplyUpdate.Foreground = FreezeBrush(Colors.White);
@@ -1247,7 +1352,7 @@ namespace GTA6Launcher {
             _btnApplyUpdate.Visibility = Visibility.Collapsed;
             _btnApplyUpdate.Click += OnApplyUpdateClicked;
 
-            _btnCheckUpdate = CreateObsidianRectButton("检查更新", 28, 12);
+            _btnCheckUpdate = CreateObsidianRectButton(LauncherStrings.T("cfg.upd.check"), 28, 11);
             _btnCheckUpdate.Click += OnCheckUpdateClicked;
 
             updBtns.Children.Add(_btnApplyUpdate);
@@ -1255,30 +1360,33 @@ namespace GTA6Launcher {
             DockPanel.SetDock(updBtns, Dock.Right);
             updRow.Children.Add(updBtns);
 
-            var updLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var updToggleWrap = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             _chkAutoUpdate = CreateIosToggleSwitch(true);
             _chkAutoUpdate.Margin = new Thickness(0, 0, 8, 0);
             _chkAutoUpdate.Checked += OnAutoUpdateCheckedChanged;
             _chkAutoUpdate.Unchecked += OnAutoUpdateCheckedChanged;
-            updLeft.Children.Add(_chkAutoUpdate);
-            updLeft.Children.Add(new TextBlock {
-                Text = "自动更新",
+            updToggleWrap.Children.Add(_chkAutoUpdate);
+            _lblAutoUpdateTitle = new TextBlock {
+                Text = LauncherStrings.T("cfg.upd.auto"),
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = FreezeBrush(ColPlat1),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 9, 0)
-            });
+            };
+            updToggleWrap.Children.Add(_lblAutoUpdateTitle);
+            DockPanel.SetDock(updToggleWrap, Dock.Left);
+            updRow.Children.Add(updToggleWrap);
+
             _lblUpdateStatus = new TextBlock {
-                Text = string.Format("当前版本：{0}", _version),
+                Text = LauncherStrings.F("cfg.upd.cur_ver", _version),
                 FontSize = 11.5,
                 Foreground = FreezeBrush(ColPlat2),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxWidth = 225
+                Margin = new Thickness(0, 0, 10, 0)
             };
-            updLeft.Children.Add(_lblUpdateStatus);
-            updRow.Children.Add(updLeft);
+            updRow.Children.Add(_lblUpdateStatus);
             updWrap.Child = updRow;
 
             DockPanel.SetDock(updWrap, Dock.Bottom);
@@ -1300,7 +1408,7 @@ namespace GTA6Launcher {
             var hwStack = new StackPanel();
             var hwHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
             _lblHwSummaryBadge = new TextBlock {
-                Text = "检测中…",
+                Text = LauncherStrings.T("cfg.hw.checking"),
                 FontFamily = FontMono,
                 FontSize = 10.5,
                 FontWeight = FontWeights.Bold,
@@ -1308,13 +1416,14 @@ namespace GTA6Launcher {
             };
             DockPanel.SetDock(_lblHwSummaryBadge, Dock.Right);
             hwHdr.Children.Add(_lblHwSummaryBadge);
-            hwHdr.Children.Add(CreateKickerText("03 // 环境与硬件检测", 0));
+            _lblKickerHw = CreateKickerText(LauncherStrings.T("cfg.kicker.hw"), 0);
+            hwHdr.Children.Add(_lblKickerHw);
             hwStack.Children.Add(hwHdr);
 
-            hwStack.Children.Add(CreateHardwareRow("显卡信息", "正在检测显卡与 D3D12 能力…", out _lblGpuTitle, out _lblGpuInfo, out _lblGpuBadge, true));
-            hwStack.Children.Add(CreateHardwareRow("处理器", "正在检测 CPU 型号与指令集…", out _lblCpuTitle, out _lblCpuInfo, out _lblCpuBadge, true));
-            hwStack.Children.Add(CreateHardwareRow("系统内存", "正在检测…", out _lblRamTitle, out _lblRamInfo, out _lblRamBadge, true));
-            hwStack.Children.Add(CreateHardwareRow("磁盘空间", "正在检测…", out _lblDiskTitle, out _lblDiskInfo, out _lblDiskBadge, false));
+            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.gpu_key"), LauncherStrings.T("cfg.hw.gpu_init"), out _lblHwKeyGpu, out _lblGpuTitle, out _lblGpuInfo, out _lblGpuBadge, true));
+            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.cpu_key"), LauncherStrings.T("cfg.hw.cpu_init"), out _lblHwKeyCpu, out _lblCpuTitle, out _lblCpuInfo, out _lblCpuBadge, true));
+            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.ram_key"), LauncherStrings.T("cfg.hw.ram_init"), out _lblHwKeyRam, out _lblRamTitle, out _lblRamInfo, out _lblRamBadge, true));
+            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.disk_key"), LauncherStrings.T("cfg.hw.disk_init"), out _lblHwKeyDisk, out _lblDiskTitle, out _lblDiskInfo, out _lblDiskBadge, false));
 
             // Error banner inside Config page (always readable when error present)
             _pnlConfigError = new Border {
@@ -1344,21 +1453,23 @@ namespace GTA6Launcher {
                 Padding = new Thickness(0, 11, 0, 0)
             };
             var rfRow = new DockPanel();
-            _btnConfigBack = CreatePrimaryCtaButton("返回启动舞台", false);
+            _btnConfigBack = CreatePrimaryCtaButton(LauncherStrings.T("cfg.foot.back"), false);
             _btnConfigBack.Height = 33;
-            _btnConfigBack.Padding = new Thickness(18, 0, 18, 0);
+            _btnConfigBack.Padding = new Thickness(15, 0, 15, 0);
             _btnConfigBack.FontSize = 12;
             _btnConfigBack.Click += delegate { SwitchTab(LauncherTab.Home, true); };
             DockPanel.SetDock(_btnConfigBack, Dock.Right);
             rfRow.Children.Add(_btnConfigBack);
 
-            rfRow.Children.Add(new TextBlock {
-                Text = "配置自动保存至 launcher_prefs.txt",
+            _lblConfigFootHint = new TextBlock {
+                Text = LauncherStrings.T("cfg.foot.saved"),
                 FontSize = 10.5,
                 Foreground = FreezeBrush(ColPlat3),
                 VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis
-            });
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            rfRow.Children.Add(_lblConfigFootHint);
             rFoot.Child = rfRow;
             DockPanel.SetDock(rFoot, Dock.Bottom);
             rightDock.Children.Add(rFoot);
@@ -1384,29 +1495,29 @@ namespace GTA6Launcher {
             var hdr = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
             var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
-            _btnLogFoldToggle = CreateGhostPillButton("折叠为精简日志", 28, 11);
+            _btnLogFoldToggle = CreateGhostPillButton(LauncherStrings.T("log.btn.compact"), 28, 11);
             _btnLogFoldToggle.Margin = new Thickness(0, 0, 7, 0);
             _btnLogFoldToggle.Click += delegate {
                 _logCompactTail = !_logCompactTail;
-                _btnLogFoldToggle.Content = _logCompactTail ? "展开完整日志" : "折叠为精简日志";
+                _btnLogFoldToggle.Content = LauncherStrings.T(_logCompactTail ? "log.btn.full" : "log.btn.compact");
                 RefreshLogTextBoxDisplay();
             };
 
-            _btnLogExport = CreateGhostPillButton("导出日志", 28, 11);
+            _btnLogExport = CreateGhostPillButton(LauncherStrings.T("home.btn.export_logs"), 28, 11);
             _btnLogExport.Margin = new Thickness(0, 0, 7, 0);
             _btnLogExport.Click += OnExportLogsClicked;
 
-            var btnBack = CreateGhostPillButton("返回启动舞台", 28, 11);
-            btnBack.Click += delegate { SwitchTab(LauncherTab.Home, true); };
+            _btnLogBack = CreateGhostPillButton(LauncherStrings.T("cfg.foot.back"), 28, 11);
+            _btnLogBack.Click += delegate { SwitchTab(LauncherTab.Home, true); };
 
             rightBtns.Children.Add(_btnLogFoldToggle);
             rightBtns.Children.Add(_btnLogExport);
-            rightBtns.Children.Add(btnBack);
+            rightBtns.Children.Add(_btnLogBack);
             DockPanel.SetDock(rightBtns, Dock.Right);
             hdr.Children.Add(rightBtns);
 
             _lblLogPathHeader = new TextBlock {
-                Text = "LIVE TELEMETRY // 转译目录\\build\\launcher.log",
+                Text = "LIVE TELEMETRY // " + LauncherStrings.T("log.default_path"),
                 FontFamily = FontMono,
                 FontSize = 11,
                 Foreground = FreezeBrush(ColEmeraldPale),
@@ -1420,10 +1531,11 @@ namespace GTA6Launcher {
             // Footer strip
             var foot = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
             _lblLogFooterStatus = new TextBlock {
-                Text = "就绪 · 实时日志自动落盘至 launcher.log",
+                Text = LauncherStrings.T("log.footer.ready"),
                 FontSize = 11,
                 Foreground = FreezeBrush(ColPlat2),
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
             };
             foot.Children.Add(_lblLogFooterStatus);
             DockPanel.SetDock(foot, Dock.Bottom);
@@ -1478,10 +1590,10 @@ namespace GTA6Launcher {
 
             _helpModalScale = new ScaleTransform(0.94, 0.94);
             _helpModalCard = new Border {
-                Width = 760,
-                Height = 472,
+                Width = 786,
+                Height = 492,
                 CornerRadius = new CornerRadius(20),
-                Padding = new Thickness(24, 20, 24, 18),
+                Padding = new Thickness(24, 18, 24, 16),
                 Background = CreateLinearBrush(Color.FromArgb(242, 16, 26, 22), Color.FromArgb(248, 6, 10, 8), 160),
                 BorderBrush = FreezeBrush(Color.FromArgb(60, 210, 240, 228)),
                 BorderThickness = new Thickness(1),
@@ -1493,25 +1605,28 @@ namespace GTA6Launcher {
             var dock = new DockPanel { LastChildFill = true };
 
             // Modal Header
-            var head = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
-            var btnClose = CreateGhostPillButton("关闭", 28, 14);
-            btnClose.Click += delegate { SetHelpModalVisible(false, true); };
-            DockPanel.SetDock(btnClose, Dock.Right);
-            head.Children.Add(btnClose);
+            var head = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+            _btnHelpClose = CreateGhostPillButton(LauncherStrings.T("help.close"), 28, 14);
+            _btnHelpClose.Click += delegate { SetHelpModalVisible(false, true); };
+            DockPanel.SetDock(_btnHelpClose, Dock.Right);
+            head.Children.Add(_btnHelpClose);
 
             var titleStack = new StackPanel();
-            titleStack.Children.Add(new TextBlock {
-                Text = string.Format("操作表与配置要求 ({0})", _version),
+            _lblHelpTitle = new TextBlock {
+                Text = LauncherStrings.F("help.title", _version),
                 FontSize = 15.5,
                 FontWeight = FontWeights.Bold,
                 Foreground = FreezeBrush(ColPlat1)
-            });
-            titleStack.Children.Add(new TextBlock {
-                Text = "doomsday · 全量原生键鼠（免手柄可玩，与 Xbox 手柄无缝共存）+ 当前版本实测硬件口径",
+            };
+            _lblHelpSubtitle = new TextBlock {
+                Text = LauncherStrings.T("help.subtitle"),
                 FontSize = 11,
                 Foreground = FreezeBrush(ColPlat2),
-                Margin = new Thickness(0, 2, 0, 0)
-            });
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 2, 10, 0)
+            };
+            titleStack.Children.Add(_lblHelpTitle);
+            titleStack.Children.Add(_lblHelpSubtitle);
             head.Children.Add(titleStack);
             DockPanel.SetDock(head, Dock.Top);
             dock.Children.Add(head);
@@ -1520,14 +1635,16 @@ namespace GTA6Launcher {
             var foot = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(26, 210, 240, 228)),
                 BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(0, 10, 0, 0),
-                Margin = new Thickness(0, 12, 0, 0)
+                Padding = new Thickness(0, 9, 0, 0),
+                Margin = new Thickness(0, 10, 0, 0)
             };
-            foot.Child = new TextBlock {
-                Text = "键鼠灵敏度、反转 Y 轴、提示图标与全部自定义改键均已并入游戏原生“设置 → 控制方案 → 键盘鼠标”；完整说明见根目录 使用教程.txt。",
-                FontSize = 11,
-                Foreground = FreezeBrush(ColPlat3)
+            _lblHelpFooter = new TextBlock {
+                Text = LauncherStrings.T("help.footer"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat3),
+                TextWrapping = TextWrapping.Wrap
             };
+            foot.Child = _lblHelpFooter;
             DockPanel.SetDock(foot, Dock.Bottom);
             dock.Children.Add(foot);
 
@@ -1536,34 +1653,39 @@ namespace GTA6Launcher {
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.04, GridUnitType.Star) });
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.96, GridUnitType.Star) });
 
-            var leftCol = new StackPanel { Margin = new Thickness(0, 0, 18, 0) };
-            leftCol.Children.Add(CreateKickerText("01 // 当前版本配置要求", 8));
-            leftCol.Children.Add(CreateReqRow("操作系统", "64 位 Windows 10 2004 (19041)+ / Windows 11（推荐 Win11 22H2+，随包附带 Agility SDK，需驱动支持增强屏障）"));
-            leftCol.Children.Add(CreateReqRow("处理器", "AVX2/FMA/F16C/BMI1/2/ADX/AES-NI（Intel 6 代+ / Ryzen 1000+，Zen 2+ 原生优化）"));
-            leftCol.Children.Add(CreateReqRow("显卡驱动", "AMD RX 6000/7000/9000（RX 9070 实测可玩）；N 卡当前仍无法正常进入游戏（可尝试但可能卡顿/花屏，修复进行中）"));
-            leftCol.Children.Add(CreateReqRow("显存容量", "最低 12 GB，推荐 16 GB+（1440p 实测约 8.6–9.9 GiB；8 GB 显存低于最低配置，1440p 可能被保护性终止，建议 1080p 或更高显存显卡）"));
-            leftCol.Children.Add(CreateReqRow("系统内存", "最低 16 GB（需 ≥16 GB 页面文件），强烈推荐 32 GB"));
-            leftCol.Children.Add(CreateReqRow("磁盘与依赖", "转译目标盘预留 ≥ 320 GB（推荐 SSD）；零额外运行库，自动更新不触碰转译目录"));
+            var leftCol = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
+            _lblHelpKickerReq = CreateKickerText(LauncherStrings.T("help.kicker.req"), 6);
+            leftCol.Children.Add(_lblHelpKickerReq);
+            leftCol.Children.Add(CreateReqRow(LauncherStrings.T("help.req.os.k"), LauncherStrings.T("help.req.os.v"), out _helpReqKeys[0], out _helpReqVals[0]));
+            leftCol.Children.Add(CreateReqRow(LauncherStrings.T("help.req.cpu.k"), LauncherStrings.T("help.req.cpu.v"), out _helpReqKeys[1], out _helpReqVals[1]));
+            leftCol.Children.Add(CreateReqRow(LauncherStrings.T("help.req.gpu.k"), LauncherStrings.T("help.req.gpu.v"), out _helpReqKeys[2], out _helpReqVals[2]));
+            leftCol.Children.Add(CreateReqRow(LauncherStrings.T("help.req.vram.k"), LauncherStrings.T("help.req.vram.v"), out _helpReqKeys[3], out _helpReqVals[3]));
+            leftCol.Children.Add(CreateReqRow(LauncherStrings.T("help.req.ram.k"), LauncherStrings.T("help.req.ram.v"), out _helpReqKeys[4], out _helpReqVals[4]));
+            leftCol.Children.Add(CreateReqRow(LauncherStrings.T("help.req.disk.k"), LauncherStrings.T("help.req.disk.v"), out _helpReqKeys[5], out _helpReqVals[5]));
             Grid.SetColumn(leftCol, 0);
             body.Children.Add(leftCol);
 
             var rightWrap = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(26, 210, 240, 228)),
                 BorderThickness = new Thickness(1, 0, 0, 0),
-                Padding = new Thickness(18, 0, 0, 0)
+                Padding = new Thickness(16, 0, 0, 0)
             };
             var rightCol = new StackPanel();
-            rightCol.Children.Add(CreateKickerText("02 // 全量原生键鼠操作表（游戏内可改键）", 8));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "W", "A", "S", "D" }, "步行移动 / 载具驾驶 / 菜单方向"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "Shift", "Space" }, "奔跑 / 跳跃 / 载具手刹 / 长按跳播过场"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "左键", "右键" }, "射击开火 / 瞄准（滚轮切武器、Tab 武器轮）"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "E", "F", "R" }, "交互 / 上下车 / 换弹（H 车灯/车顶）"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "Q", "C", "V" }, "掩体 / 蹲伏 / 切换视角（M 大地图拖拽缩放）"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "Esc", "P" }, "暂停菜单（设置 → 控制方案 → 键盘鼠标改键）"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "Alt", "Enter" }, "无边框全屏 ↔ 窗口切换"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "F9" }, "问题标记（15 秒回放 + 截屏 + 遥测）"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "F10" }, "性能监控 OSD 开关"));
-            rightCol.Children.Add(CreateKeycapRow(new[] { "Alt", "F4" }, "安全退出并归档日志"));
+            _lblHelpKickerKbm = CreateKickerText(LauncherStrings.T("help.kicker.kbm"), 6);
+            rightCol.Children.Add(_lblHelpKickerKbm);
+            TextBlock[] mouseCaps;
+            rightCol.Children.Add(CreateKeycapRow(new[] { "W", "A", "S", "D" }, LauncherStrings.T("help.kbm.wasd"), out _helpKbmDescs[0]));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "Shift", "Space" }, LauncherStrings.T("help.kbm.shift_space"), out _helpKbmDescs[1]));
+            rightCol.Children.Add(CreateKeycapRow(new[] { LauncherStrings.T("help.kbm.lmb_key"), LauncherStrings.T("help.kbm.rmb_key") }, LauncherStrings.T("help.kbm.mouse"), out _helpKbmDescs[2], out mouseCaps));
+            _helpKeyCapLmb = mouseCaps[0];
+            _helpKeyCapRmb = mouseCaps[1];
+            rightCol.Children.Add(CreateKeycapRow(new[] { "E", "F", "R" }, LauncherStrings.T("help.kbm.efr"), out _helpKbmDescs[3]));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "Q", "C", "V" }, LauncherStrings.T("help.kbm.qcv"), out _helpKbmDescs[4]));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "Esc", "P" }, LauncherStrings.T("help.kbm.escp"), out _helpKbmDescs[5]));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "Alt", "Enter" }, LauncherStrings.T("help.kbm.altenter"), out _helpKbmDescs[6]));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "F9" }, LauncherStrings.T("help.kbm.f9"), out _helpKbmDescs[7]));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "F10" }, LauncherStrings.T("help.kbm.f10"), out _helpKbmDescs[8]));
+            rightCol.Children.Add(CreateKeycapRow(new[] { "Alt", "F4" }, LauncherStrings.T("help.kbm.altf4"), out _helpKbmDescs[9]));
             rightWrap.Child = rightCol;
             Grid.SetColumn(rightWrap, 1);
             body.Children.Add(rightWrap);
@@ -1656,7 +1778,7 @@ namespace GTA6Launcher {
             _currentTab = tab;
             _logExpanded = (tab == LauncherTab.Log);
             if (_btnToggleLog != null) {
-                _btnToggleLog.Content = _logExpanded ? "收起日志 ▲" : "展开日志 ▼";
+                _btnToggleLog.Content = LauncherStrings.T(_logExpanded ? "home.btn.collapse_log" : "home.btn.expand_log");
             }
 
             StyleSegButton(_btnNavHome, tab == LauncherTab.Home);
@@ -1789,9 +1911,9 @@ namespace GTA6Launcher {
             if (_lblTelGpu == null) return;
             // GPU short summary
             if (_adapter == null) {
-                _lblTelGpu.Text = "显卡检测中…";
+                _lblTelGpu.Text = LauncherStrings.T("home.tel.gpu_checking");
             } else if (!string.IsNullOrEmpty(_adapter.ProbeError)) {
-                _lblTelGpu.Text = "显卡异常";
+                _lblTelGpu.Text = LauncherStrings.T("home.tel.gpu_err");
             } else {
                 string shortGpu = ShortenGpuName(_adapter.Name);
                 string vram = _adapter.VramMb > 0 ? string.Format(CultureInfo.InvariantCulture, " {0:F0}GB", _adapter.VramMb / 1024.0) : "";
@@ -1800,10 +1922,12 @@ namespace GTA6Launcher {
             }
             // CPU short summary
             if (_cpu == null || !_cpu.Parsed) {
-                _lblTelCpu.Text = "CPU 未检";
+                _lblTelCpu.Text = LauncherStrings.T("home.tel.cpu_unchecked");
             } else {
                 string shortCpu = ShortenCpuName(string.IsNullOrEmpty(_cpu.Brand) ? _cpu.Vendor : _cpu.Brand);
-                string prof = string.Equals(_cpu.Profile, "native-zen2", StringComparison.OrdinalIgnoreCase) ? " Zen 2+" : " 兼容版";
+                string prof = string.Equals(_cpu.Profile, "native-zen2", StringComparison.OrdinalIgnoreCase)
+                    ? LauncherStrings.T("home.tel.cpu_zen2")
+                    : LauncherStrings.T("home.tel.cpu_compat");
                 _lblTelCpu.Text = shortCpu + prof;
             }
             // RAM short summary
@@ -1811,11 +1935,11 @@ namespace GTA6Launcher {
             if (NativeWin32.ProbeSystemMemory(out tp, out ap, out tpf, out apf) && tp > 0) {
                 _lblTelRam.Text = string.Format(CultureInfo.InvariantCulture, "{0:F0} GB RAM", tp / (1024.0 * 1024.0 * 1024.0));
             } else {
-                _lblTelRam.Text = "内存未检";
+                _lblTelRam.Text = LauncherStrings.T("home.tel.ram_unchecked");
             }
             // Disk short summary
             if (!_outputValid || string.IsNullOrEmpty(_outputDir)) {
-                _lblTelDisk.Text = "待选转译目录";
+                _lblTelDisk.Text = LauncherStrings.T("home.tel.disk_unset");
             } else {
                 try {
                     string rootP = System.IO.Path.GetPathRoot(_outputDir);
@@ -1823,7 +1947,7 @@ namespace GTA6Launcher {
                     string k = (!string.IsNullOrEmpty(_targetDriveKind) && _targetDriveKind != "Unknown") ? (" " + _targetDriveKind) : "";
                     _lblTelDisk.Text = string.Format(CultureInfo.InvariantCulture, "{0}{1} {2:F1} GB", rootP, k, freeGb);
                 } catch {
-                    _lblTelDisk.Text = "磁盘未检";
+                    _lblTelDisk.Text = LauncherStrings.T("home.tel.disk_unchecked");
                 }
             }
             // Resolution & KBM short summary
@@ -1832,13 +1956,13 @@ namespace GTA6Launcher {
             string rerr;
             if (TryParseDisplayModeStatic(_displayMode, out canon, out rw, out rh, out rerr) && canon != DefaultDisplayMode) {
                 bool isWin = rw < _deskWidth || rh < _deskHeight;
-                _lblTelRes.Text = string.Format(CultureInfo.InvariantCulture, "{0}×{1} {2}", rw, rh, isWin ? "窗口" : "无边框");
-                if (_lblDisplayModeBadge != null) _lblDisplayModeBadge.Text = isWin ? "窗口模式" : "无边框全屏";
+                _lblTelRes.Text = LauncherStrings.F("home.tel.res_fmt", rw, rh, LauncherStrings.T(isWin ? "home.tel.res_windowed" : "home.tel.res_borderless"));
+                if (_lblDisplayModeBadge != null) _lblDisplayModeBadge.Text = LauncherStrings.T(isWin ? "cfg.disp.badge.windowed" : "cfg.disp.badge.borderless");
             } else {
-                _lblTelRes.Text = string.Format(CultureInfo.InvariantCulture, "{0}×{1} 无边框", _deskWidth, _deskHeight);
-                if (_lblDisplayModeBadge != null) _lblDisplayModeBadge.Text = "无边框全屏";
+                _lblTelRes.Text = LauncherStrings.F("home.tel.res_fmt", _deskWidth, _deskHeight, LauncherStrings.T("home.tel.res_borderless"));
+                if (_lblDisplayModeBadge != null) _lblDisplayModeBadge.Text = LauncherStrings.T("cfg.disp.badge.borderless");
             }
-            _lblTelKbm.Text = string.Format(CultureInfo.InvariantCulture, "键鼠 {0:F2}°", _mouseSensDegPerCount);
+            _lblTelKbm.Text = LauncherStrings.F("home.tel.kbm_fmt", _mouseSensDegPerCount);
 
             // Overall hardware dot & Config summary badge
             int errs = 0, warns = 0, oks = 0;
@@ -1853,26 +1977,26 @@ namespace GTA6Launcher {
             if (_navHomeDot != null) _navHomeDot.Fill = FreezeBrush(_hasActiveError ? ColErr : dotCol);
             if (_lblHwSummaryBadge != null) {
                 if (errs > 0) {
-                    _lblHwSummaryBadge.Text = string.Format("{0}/4 异常", errs);
+                    _lblHwSummaryBadge.Text = LauncherStrings.F("cfg.hw.summary.err", errs);
                     _lblHwSummaryBadge.Foreground = FreezeBrush(ColErr);
                 } else if (warns > 0) {
-                    _lblHwSummaryBadge.Text = string.Format("{0}/4 通过 · {1} 提醒", oks + warns, warns);
+                    _lblHwSummaryBadge.Text = LauncherStrings.F("cfg.hw.summary.warn", oks + warns, warns);
                     _lblHwSummaryBadge.Foreground = FreezeBrush(ColWarn);
                 } else {
-                    _lblHwSummaryBadge.Text = string.Format("{0}/4 PASS", oks);
+                    _lblHwSummaryBadge.Text = LauncherStrings.F("cfg.hw.summary.pass", oks);
                     _lblHwSummaryBadge.Foreground = FreezeBrush(ColEmeraldBright);
                 }
             }
         }
 
         private static string ShortenGpuName(string name) {
-            if (string.IsNullOrEmpty(name)) return "未知显卡";
+            if (string.IsNullOrEmpty(name)) return LauncherStrings.T("gpu.unknown");
             string s = name.Replace("AMD Radeon ", "").Replace("NVIDIA GeForce ", "").Replace("(TM)", "").Replace("(R)", "").Trim();
             return s.Length > 18 ? s.Substring(0, 18) : s;
         }
 
         private static string ShortenCpuName(string name) {
-            if (string.IsNullOrEmpty(name)) return "未知 CPU";
+            if (string.IsNullOrEmpty(name)) return LauncherStrings.T("cpu.unknown");
             string s = name.Replace("AMD Ryzen ", "Ryzen ").Replace("Intel(R) Core(TM) ", "").Replace(" Processor", "").Replace(" 8-Core", "").Replace(" 12-Core", "").Replace(" 16-Core", "").Trim();
             return s.Length > 16 ? s.Substring(0, 16) : s;
         }
@@ -1933,7 +2057,7 @@ namespace GTA6Launcher {
                 _txtLog.Text = string.Join(Environment.NewLine, arr);
             }
             if (_lblLogPathHeader != null) {
-                string p = !string.IsNullOrEmpty(_launcherLogPath) ? _launcherLogPath : "转译目录\\build\\launcher.log";
+                string p = !string.IsNullOrEmpty(_launcherLogPath) ? _launcherLogPath : LauncherStrings.T("log.default_path");
                 _lblLogPathHeader.Text = "LIVE TELEMETRY // " + p;
             }
             _txtLog.ScrollToEnd();
@@ -1989,7 +2113,7 @@ namespace GTA6Launcher {
             }
         }
 
-        private void UpdateTopUpdatePillVisual(string statusText, UiSemanticTone tone, bool showApplyBtn) {
+        private void UpdateTopUpdatePillVisual(UpdateUiStateKind kind, UiSemanticTone tone, bool showApplyBtn) {
             _hasStagedUpdateVisual = showApplyBtn;
             if (_btnTopUpdatePill == null) return;
             if (showApplyBtn) {
@@ -1998,24 +2122,267 @@ namespace GTA6Launcher {
                     if (_stagedManifest != null) ver = _stagedManifest.Version ?? "";
                 }
                 if (string.IsNullOrEmpty(ver)) ver = _stagedVersionVisual;
-                _btnTopUpdatePill.Content = string.IsNullOrEmpty(ver) ? "↻ 重启更新" : ("↻ 重启更新 " + ver);
+                _btnTopUpdatePill.Content = string.IsNullOrEmpty(ver)
+                    ? LauncherStrings.T("top.upd.restart")
+                    : LauncherStrings.F("top.upd.restart_ver", ver);
                 _btnTopUpdatePill.Background = FreezeBrush(Color.FromArgb(156, 14, 62, 44));
                 _btnTopUpdatePill.BorderBrush = FreezeBrush(Color.FromArgb(115, 44, 230, 155));
                 _btnTopUpdatePill.Foreground = FreezeBrush(ColEmeraldPale);
             } else {
-                string shortText = "已是最新";
-                if (!string.IsNullOrEmpty(statusText)) {
-                    if (statusText.Contains("检查更新中")) shortText = "检查更新中…";
-                    else if (statusText.Contains("下载中")) shortText = "下载更新中…";
-                    else if (statusText.Contains("校验")) shortText = "校验更新中…";
-                    else if (statusText.Contains("离线") || statusText.Contains("失败")) shortText = "离线/未更新";
-                    else if (statusText.Contains("已是最新")) shortText = "已是最新";
-                    else shortText = "版本 " + _version;
+                string shortText;
+                switch (kind) {
+                    case UpdateUiStateKind.Checking:
+                        shortText = LauncherStrings.T("top.upd.checking");
+                        break;
+                    case UpdateUiStateKind.Downloading:
+                        shortText = LauncherStrings.T("top.upd.downloading");
+                        break;
+                    case UpdateUiStateKind.Verifying:
+                        shortText = LauncherStrings.T("top.upd.verifying");
+                        break;
+                    case UpdateUiStateKind.OfflineOrFailed:
+                    case UpdateUiStateKind.ManifestInvalid:
+                    case UpdateUiStateKind.Error:
+                        shortText = LauncherStrings.T("top.upd.offline");
+                        break;
+                    case UpdateUiStateKind.DevOrOlder:
+                        shortText = LauncherStrings.F("top.upd.version", _version);
+                        break;
+                    case UpdateUiStateKind.Idle:
+                    case UpdateUiStateKind.UpToDate:
+                    case UpdateUiStateKind.RelaunchManual:
+                    default:
+                        shortText = LauncherStrings.T("top.upd.uptodate");
+                        break;
                 }
                 _btnTopUpdatePill.Content = shortText;
                 _btnTopUpdatePill.Background = FreezeBrush(Color.FromArgb(148, 14, 22, 18));
                 _btnTopUpdatePill.BorderBrush = FreezeBrush(Color.FromArgb(36, 210, 240, 228));
                 _btnTopUpdatePill.Foreground = FreezeBrush(tone == UiSemanticTone.Success ? ColEmeraldPale : ColPlat2);
+            }
+        }
+
+        private void RefreshUpdateStatusTextFromState() {
+            if (_lblUpdateStatus == null) return;
+            string msg;
+            switch (_lastUpdateUiKind) {
+                case UpdateUiStateKind.Checking:
+                    msg = LauncherStrings.T("upd.ui.checking");
+                    break;
+                case UpdateUiStateKind.UpToDate:
+                    msg = LauncherStrings.F("upd.ui.uptodate", _version);
+                    break;
+                case UpdateUiStateKind.DevOrOlder:
+                    msg = LauncherStrings.F("upd.ui.ver_reason", _version, _lastUpdateUiDetail);
+                    break;
+                case UpdateUiStateKind.Downloading:
+                    msg = LauncherStrings.F("upd.ui.downloading", _version, _lastUpdateUiTargetVer, _lastUpdateUiPct);
+                    break;
+                case UpdateUiStateKind.Verifying:
+                    msg = LauncherStrings.F("upd.ui.verifying", _lastUpdateUiTargetVer);
+                    break;
+                case UpdateUiStateKind.ReadyToApply:
+                    msg = LauncherStrings.F("upd.ui.ready", _version, _lastUpdateUiTargetVer);
+                    break;
+                case UpdateUiStateKind.OfflineOrFailed:
+                    msg = _lastUpdateUiManual
+                        ? LauncherStrings.F("upd.ui.check_fail_manual", _lastUpdateUiDetail)
+                        : LauncherStrings.F("upd.ui.check_fail_auto", _version);
+                    break;
+                case UpdateUiStateKind.ManifestInvalid:
+                    msg = _lastUpdateUiManual
+                        ? LauncherStrings.F("upd.ui.manifest_fail_manual", _lastUpdateUiDetail)
+                        : LauncherStrings.F("upd.ui.manifest_fail_auto", _version);
+                    break;
+                case UpdateUiStateKind.Error:
+                    msg = string.IsNullOrEmpty(_lastUpdateUiDetail)
+                        ? LauncherStrings.T("upd.ui.no_staged")
+                        : LauncherStrings.F("upd.ui.failed", _lastUpdateUiDetail);
+                    break;
+                case UpdateUiStateKind.RelaunchManual:
+                    msg = LauncherStrings.T("upd.ui.relaunch_manual");
+                    break;
+                case UpdateUiStateKind.Idle:
+                default:
+                    msg = LauncherStrings.F("cfg.upd.cur_ver", _version);
+                    break;
+            }
+            _lblUpdateStatus.Text = msg;
+            _lblUpdateStatus.Foreground = FreezeBrush(ToneToColor(_lastUpdateUiTone));
+            UpdateTopUpdatePillVisual(_lastUpdateUiKind, _lastUpdateUiTone, _hasStagedUpdateVisual);
+        }
+
+        // =========================================================================
+        // Live Language Switching (Zero Restart)
+        // =========================================================================
+        private void OnLanguageToggleClicked(object sender, EventArgs e) {
+            LauncherLanguagePref nextPref = LauncherStrings.IsEnglish
+                ? LauncherLanguagePref.ZhCn
+                : LauncherLanguagePref.EnUs;
+            SetLanguagePreference(nextPref, true);
+        }
+
+        private void OnLanguageComboChanged(object sender, EventArgs e) {
+            if (_loadingKbmPrefs || _isApplyingLanguage || _cmbLanguage == null) return;
+            int idx = _cmbLanguage.SelectedIndex;
+            if (idx < 0 || idx > 2) return;
+            SetLanguagePreference((LauncherLanguagePref)idx, true);
+        }
+
+        private void SetLanguagePreference(LauncherLanguagePref pref, bool persist) {
+            _languagePref = pref;
+            LauncherLanguage eff = LauncherStrings.ResolveEffectiveLanguage(pref, _systemUiCultureForResolve ?? CultureInfo.CurrentUICulture);
+            LauncherStrings.Current = eff;
+            if (persist) {
+                SaveLauncherPrefs();
+                AppendLog(LauncherStrings.F("log.lang.changed", LauncherStrings.FormatLanguagePref(pref), eff == LauncherLanguage.EnUs ? "en" : "zh"));
+            }
+            ApplyLanguageToUi();
+        }
+
+        internal void ApplyLanguageToUi() {
+            if (_rootGrid == null) return;
+            _isApplyingLanguage = true;
+            bool prevLoading = _loadingKbmPrefs;
+            _loadingKbmPrefs = true;
+            try {
+                // Window font & title
+                this.FontFamily = LauncherStrings.IsEnglish ? FontUiEn : FontUiZh;
+                this.Title = LauncherStrings.F("win.title", _version);
+                if (_lblWinTitle != null) _lblWinTitle.Text = LauncherStrings.F("win.title", _version);
+
+                // Top bar nav & pills
+                if (_lblNavHome != null) _lblNavHome.Text = LauncherStrings.T("nav.home");
+                if (_lblNavConfig != null) _lblNavConfig.Text = LauncherStrings.T("nav.config");
+                if (_lblNavLog != null) _lblNavLog.Text = LauncherStrings.T("nav.log");
+                if (_btnHelpInfo != null) _btnHelpInfo.Content = LauncherStrings.T("top.help");
+                if (_btnLangToggle != null) {
+                    _btnLangToggle.Content = LauncherStrings.T("top.lang.btn");
+                    _btnLangToggle.ToolTip = LauncherStrings.T("top.lang.tooltip");
+                }
+                if (_btnMin != null) _btnMin.ToolTip = LauncherStrings.T("top.min.tooltip");
+                if (_btnClose != null) _btnClose.ToolTip = LauncherStrings.T("top.close.tooltip");
+
+                // Home stage static elements & filaments
+                if (_btnErrFix != null) _btnErrFix.Content = LauncherStrings.T("home.err.fix_btn");
+                if (_telemetryStrip != null) _telemetryStrip.ToolTip = LauncherStrings.T("home.tel.tooltip");
+                for (int s = 1; s <= TotalSteps; s++) {
+                    if (_filNames[s] != null) _filNames[s].Text = GetFilamentShortName(s);
+                }
+                if (_btnExportLogs != null) _btnExportLogs.Content = LauncherStrings.T("home.btn.export_logs");
+                if (_btnToggleLog != null) _btnToggleLog.Content = LauncherStrings.T(_logExpanded ? "home.btn.collapse_log" : "home.btn.expand_log");
+
+                // Config page static elements & combo items
+                if (_lblKickerPaths != null) _lblKickerPaths.Text = LauncherStrings.T("cfg.kicker.paths");
+                if (_lblSourceTitle != null) _lblSourceTitle.Text = LauncherStrings.T("cfg.source.title");
+                if (_lblSourceTag != null) _lblSourceTag.Text = LauncherStrings.T("cfg.source.tag");
+                if (_btnBrowse != null) _btnBrowse.Content = LauncherStrings.T("cfg.browse");
+                if (_lblOutputTitle != null) _lblOutputTitle.Text = LauncherStrings.T("cfg.output.title");
+                if (_btnBrowseOutput != null) _btnBrowseOutput.Content = LauncherStrings.T("cfg.browse");
+                if (_lblOutputFootHint != null) _lblOutputFootHint.Text = LauncherStrings.T("cfg.output.foot_hint");
+
+                if (_lblKickerCtrl != null) _lblKickerCtrl.Text = LauncherStrings.T("cfg.kicker.ctrl");
+                if (_lblDisplayTitle != null) _lblDisplayTitle.Text = LauncherStrings.T("cfg.disp.title");
+                if (_cmbDisplayMode != null && _cmbDisplayMode.Items.Count >= 7) {
+                    int prevDispIdx = _cmbDisplayMode.SelectedIndex;
+                    _cmbDisplayMode.Items[0] = LauncherStrings.T("cfg.disp.item.auto");
+                    _cmbDisplayMode.Items[6] = LauncherStrings.T("cfg.disp.item.custom");
+                    _cmbDisplayMode.SelectedIndex = prevDispIdx;
+                }
+                if (_btnApplyCustomRes != null) _btnApplyCustomRes.Content = LauncherStrings.T("cfg.disp.apply");
+                if (_lblDisplayHint != null) {
+                    _lblDisplayHint.Foreground = FreezeBrush(ColPlat3);
+                    _lblDisplayHint.Text = FormatDisplayModeHintStatic(_displayMode, _deskWidth, _deskHeight);
+                }
+
+                if (_lblKbmTitle != null) _lblKbmTitle.Text = LauncherStrings.T("cfg.kbm.title");
+                if (_lblKbmCoexist != null) _lblKbmCoexist.Text = LauncherStrings.T("cfg.kbm.coexist");
+                if (_lblMouseSensTitle != null) _lblMouseSensTitle.Text = LauncherStrings.T("cfg.kbm.sens");
+                if (_lblMouseSensUnit != null) _lblMouseSensUnit.Text = LauncherStrings.T("cfg.kbm.unit");
+                if (_lblInvertYTitle != null) _lblInvertYTitle.Text = LauncherStrings.T("cfg.kbm.inverty");
+
+                if (_lblLangTitle != null) _lblLangTitle.Text = LauncherStrings.T("cfg.lang.title");
+                if (_cmbLanguage != null && _cmbLanguage.Items.Count >= 3) {
+                    _cmbLanguage.Items[0] = LauncherStrings.T("cfg.lang.auto");
+                    _cmbLanguage.Items[1] = LauncherStrings.T("cfg.lang.zh");
+                    _cmbLanguage.Items[2] = LauncherStrings.T("cfg.lang.en");
+                    _cmbLanguage.SelectedIndex = (int)_languagePref;
+                }
+
+                if (_lblAutoUpdateTitle != null) _lblAutoUpdateTitle.Text = LauncherStrings.T("cfg.upd.auto");
+                if (_btnCheckUpdate != null) _btnCheckUpdate.Content = LauncherStrings.T("cfg.upd.check");
+                if (_btnApplyUpdate != null) _btnApplyUpdate.Content = LauncherStrings.T("cfg.upd.apply");
+
+                if (_lblKickerHw != null) _lblKickerHw.Text = LauncherStrings.T("cfg.kicker.hw");
+                if (_lblHwKeyGpu != null) _lblHwKeyGpu.Text = LauncherStrings.T("cfg.hw.gpu_key");
+                if (_lblHwKeyCpu != null) _lblHwKeyCpu.Text = LauncherStrings.T("cfg.hw.cpu_key");
+                if (_lblHwKeyRam != null) _lblHwKeyRam.Text = LauncherStrings.T("cfg.hw.ram_key");
+                if (_lblHwKeyDisk != null) _lblHwKeyDisk.Text = LauncherStrings.T("cfg.hw.disk_key");
+                if (_lblConfigFootHint != null) _lblConfigFootHint.Text = LauncherStrings.T("cfg.foot.saved");
+                if (_btnConfigBack != null) _btnConfigBack.Content = LauncherStrings.T("cfg.foot.back");
+
+                // Log view static elements
+                if (_btnLogFoldToggle != null) _btnLogFoldToggle.Content = LauncherStrings.T(_logCompactTail ? "log.btn.full" : "log.btn.compact");
+                if (_btnLogExport != null) _btnLogExport.Content = LauncherStrings.T("home.btn.export_logs");
+                if (_btnLogBack != null) _btnLogBack.Content = LauncherStrings.T("cfg.foot.back");
+                if (_lblLogPathHeader != null) {
+                    string p = !string.IsNullOrEmpty(_launcherLogPath) ? _launcherLogPath : LauncherStrings.T("log.default_path");
+                    _lblLogPathHeader.Text = "LIVE TELEMETRY // " + p;
+                }
+                if (_lblLogFooterStatus != null && !_busy && string.IsNullOrEmpty(_activeDemoMode)) {
+                    _lblLogFooterStatus.Text = LauncherStrings.T("log.footer.ready");
+                }
+
+                // Help modal overlay
+                if (_btnHelpClose != null) _btnHelpClose.Content = LauncherStrings.T("help.close");
+                if (_lblHelpTitle != null) _lblHelpTitle.Text = LauncherStrings.F("help.title", _version);
+                if (_lblHelpSubtitle != null) _lblHelpSubtitle.Text = LauncherStrings.T("help.subtitle");
+                if (_lblHelpFooter != null) _lblHelpFooter.Text = LauncherStrings.T("help.footer");
+                if (_lblHelpKickerReq != null) _lblHelpKickerReq.Text = LauncherStrings.T("help.kicker.req");
+                if (_lblHelpKickerKbm != null) _lblHelpKickerKbm.Text = LauncherStrings.T("help.kicker.kbm");
+                string[] reqKeyIds = new string[] { "os", "cpu", "gpu", "vram", "ram", "disk" };
+                for (int i = 0; i < reqKeyIds.Length; i++) {
+                    if (_helpReqKeys[i] != null) _helpReqKeys[i].Text = LauncherStrings.T("help.req." + reqKeyIds[i] + ".k");
+                    if (_helpReqVals[i] != null) _helpReqVals[i].Text = LauncherStrings.T("help.req." + reqKeyIds[i] + ".v");
+                }
+                string[] kbmIds = new string[] { "wasd", "shift_space", "mouse", "efr", "qcv", "escp", "altenter", "f9", "f10", "altf4" };
+                for (int i = 0; i < kbmIds.Length; i++) {
+                    if (_helpKbmDescs[i] != null) _helpKbmDescs[i].Text = LauncherStrings.T("help.kbm." + kbmIds[i]);
+                }
+                if (_helpKeyCapLmb != null) _helpKeyCapLmb.Text = LauncherStrings.T("help.kbm.lmb_key");
+                if (_helpKeyCapRmb != null) _helpKeyCapRmb.Text = LauncherStrings.T("help.kbm.rmb_key");
+
+                // Re-render dynamic hardware / validation / update / demo state in the new language
+                if (!string.IsNullOrEmpty(_activeDemoMode)) {
+                    LauncherTab savedTab = _currentTab;
+                    bool savedHelp = IsHelpModalOpen;
+                    InjectDemoUiStateForVerification(_activeDemoMode);
+                    SwitchTab(savedTab, false);
+                    if (savedHelp) SetHelpModalVisible(true, false);
+                } else {
+                    if (_adapter != null) UpdateGpuLabel();
+                    else {
+                        if (_lblGpuTitle != null) _lblGpuTitle.Text = LauncherStrings.T("cfg.hw.checking");
+                        if (_lblGpuInfo != null) _lblGpuInfo.Text = LauncherStrings.T("cfg.hw.gpu_init");
+                    }
+                    if (_cpu != null) UpdateCpuLabel();
+                    else {
+                        if (_lblCpuTitle != null) _lblCpuTitle.Text = LauncherStrings.T("cfg.hw.checking");
+                        if (_lblCpuInfo != null) _lblCpuInfo.Text = LauncherStrings.T("cfg.hw.cpu_init");
+                    }
+                    RefreshRamDisplayFromCache();
+                    if (_txtOutput != null) ValidateOutputFolder();
+                    if (_txtSource != null) ValidateSourceFolder();
+                    RefreshUpdateStatusTextFromState();
+                    RefreshUiState();
+                    if (_busy && _isGameRunning) {
+                        if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = LauncherStrings.T("home.subtitle.game_running");
+                        if (_lblStepStatus != null) _lblStepStatus.Text = LauncherStrings.T("home.subtitle.game_running");
+                    }
+                }
+            } finally {
+                _loadingKbmPrefs = prevLoading;
+                _isApplyingLanguage = false;
             }
         }
 
@@ -2145,7 +2512,7 @@ namespace GTA6Launcher {
                 Width = 1,
                 Height = 11,
                 Background = FreezeBrush(Color.FromArgb(44, 210, 240, 228)),
-                Margin = new Thickness(11, 0, 11, 0),
+                Margin = new Thickness(9, 0, 9, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
         }
@@ -2201,7 +2568,7 @@ namespace GTA6Launcher {
             return wrap;
         }
 
-        private static Border CreateHardwareRow(string keyLabel, string initInfo, out TextBlock lblTitle, out TextBlock lblSub, out TextBlock lblBadge, bool bottomLine) {
+        private static Border CreateHardwareRow(string keyLabel, string initInfo, out TextBlock lblKey, out TextBlock lblTitle, out TextBlock lblSub, out TextBlock lblBadge, bool bottomLine) {
             var row = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(bottomLine ? (byte)24 : (byte)0, 210, 240, 228)),
                 BorderThickness = new Thickness(0, 0, 0, bottomLine ? 1 : 0),
@@ -2212,18 +2579,18 @@ namespace GTA6Launcher {
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var k = new TextBlock {
+            lblKey = new TextBlock {
                 Text = keyLabel,
                 FontSize = 11,
                 Foreground = FreezeBrush(ColPlat3),
                 Margin = new Thickness(0, 2, 0, 0)
             };
-            Grid.SetColumn(k, 0);
-            grid.Children.Add(k);
+            Grid.SetColumn(lblKey, 0);
+            grid.Children.Add(lblKey);
 
             var body = new StackPanel { Margin = new Thickness(4, 0, 8, 0) };
             lblTitle = new TextBlock {
-                Text = "检测中…",
+                Text = LauncherStrings.T("cfg.hw.checking"),
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = FreezeBrush(ColPlat1),
@@ -2255,17 +2622,17 @@ namespace GTA6Launcher {
             return row;
         }
 
-        private static Border CreateReqRow(string key, string val) {
+        private static Border CreateReqRow(string key, string val, out TextBlock tk, out TextBlock tv) {
             var b = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(20, 210, 240, 228)),
                 BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(0, 6, 0, 6)
+                Padding = new Thickness(0, 5, 0, 5)
             };
             var g = new Grid();
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            var tk = new TextBlock { Text = key, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) };
-            var tv = new TextBlock { Text = val, FontSize = 11.5, Foreground = FreezeBrush(ColPlat2), TextWrapping = TextWrapping.Wrap };
+            tk = new TextBlock { Text = key, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) };
+            tv = new TextBlock { Text = val, FontSize = 11, Foreground = FreezeBrush(ColPlat2), TextWrapping = TextWrapping.Wrap };
             Grid.SetColumn(tk, 0);
             Grid.SetColumn(tv, 1);
             g.Children.Add(tk);
@@ -2274,23 +2641,20 @@ namespace GTA6Launcher {
             return b;
         }
 
-        private static Border CreateKeycapRow(string[] keys, string desc) {
+        private static Border CreateKeycapRow(string[] keys, string desc, out TextBlock descBlock) {
+            TextBlock[] unusedCaps;
+            return CreateKeycapRow(keys, desc, out descBlock, out unusedCaps);
+        }
+
+        private static Border CreateKeycapRow(string[] keys, string desc, out TextBlock descBlock, out TextBlock[] capBlocks) {
             var b = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(20, 210, 240, 228)),
                 BorderThickness = new Thickness(0, 0, 0, 1),
                 Padding = new Thickness(0, 5, 0, 5)
             };
-            var dock = new DockPanel();
-            var d = new TextBlock {
-                Text = desc,
-                FontSize = 11.5,
-                Foreground = FreezeBrush(ColPlat2),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            DockPanel.SetDock(d, Dock.Right);
-            dock.Children.Add(d);
-
+            var dock = new DockPanel { LastChildFill = true };
             var kp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            capBlocks = new TextBlock[keys.Length];
             for (int i = 0; i < keys.Length; i++) {
                 var cap = new Border {
                     CornerRadius = new CornerRadius(5),
@@ -2300,16 +2664,30 @@ namespace GTA6Launcher {
                     BorderBrush = FreezeBrush(Color.FromArgb(52, 210, 240, 228)),
                     BorderThickness = new Thickness(1)
                 };
-                cap.Child = new TextBlock {
+                var capTb = new TextBlock {
                     Text = keys[i],
                     FontFamily = FontMono,
                     FontSize = 10.5,
                     FontWeight = FontWeights.Bold,
                     Foreground = FreezeBrush(ColPlat1)
                 };
+                capBlocks[i] = capTb;
+                cap.Child = capTb;
                 kp.Children.Add(cap);
             }
+            DockPanel.SetDock(kp, Dock.Left);
             dock.Children.Add(kp);
+
+            descBlock = new TextBlock {
+                Text = desc,
+                FontSize = 11,
+                Foreground = FreezeBrush(ColPlat2),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextAlignment = TextAlignment.Right,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(8, 0, 0, 0)
+            };
+            dock.Children.Add(descBlock);
             b.Child = dock;
             return b;
         }
@@ -2349,7 +2727,7 @@ namespace GTA6Launcher {
             var b = new Button {
                 Content = content,
                 Height = 24,
-                Padding = new Thickness(15, 0, 15, 0),
+                Padding = new Thickness(13, 0, 13, 0),
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 BorderThickness = new Thickness(1),
@@ -2714,6 +3092,7 @@ namespace GTA6Launcher {
         // Diagnostic Verification Capture & Demo State Injection (Default OFF)
         // =========================================================================
         internal void InjectDemoUiStateForVerification(string mode) {
+            _activeDemoMode = mode;
             if (string.Equals(mode, "ready", StringComparison.OrdinalIgnoreCase)) {
                 _hasActiveError = false;
                 _activeErrorText = "";
@@ -2723,39 +3102,44 @@ namespace GTA6Launcher {
                 _cpu = new CpuInfo { Parsed = true, Ok = true, Brand = "AMD Ryzen 7 7800X3D", Vendor = "AuthenticAMD", Profile = "native-zen2", Sig = "zen2" };
                 UpdateGpuLabel();
                 UpdateCpuLabel();
-                _lblRamTitle.Text = "32.0 GB（可用 21.4 GB）";
-                _lblRamInfo.Text = "满足推荐要求（≥ 32 GB）";
-                _lblRamBadge.Text = "推荐";
+                _lblRamTitle.Text = LauncherStrings.T("demo.ram.ok_title");
+                _lblRamInfo.Text = LauncherStrings.T("demo.ram.ok_info");
+                _lblRamBadge.Text = LauncherStrings.T("hw.badge.ram_rec");
                 _lblRamBadge.Foreground = FreezeBrush(ColEmeraldBright);
                 _ramTone = UiSemanticTone.Success;
-                _lblDiskTitle.Text = "目标盘 E:\\ [NVMe] · 642.8 GB";
-                _lblDiskInfo.Text = "需预留 ≥ 320.0 GB — 空间充足";
-                _lblDiskBadge.Text = "充足";
+                _lblDiskTitle.Text = LauncherStrings.T("demo.disk.ok_title");
+                _lblDiskInfo.Text = LauncherStrings.T("demo.disk.ok_info");
+                _lblDiskBadge.Text = LauncherStrings.T("hw.badge.disk_ok");
                 _lblDiskBadge.Foreground = FreezeBrush(ColEmeraldBright);
                 _diskTone = UiSemanticTone.Success;
                 _updatingPaths = true;
                 _txtSource.Text = @"D:\Games\Origin_1.0.2.1";
                 _txtOutput.Text = @"E:\doomsday";
                 _updatingPaths = false;
-                _lblSourceStatus.Text = "✓ 已通过 88/88 项 1.0.2.1 预检（只读）";
+                _lblSourceStatus.Text = LauncherStrings.T("demo.src.ok");
                 _lblSourceStatus.Foreground = FreezeBrush(ColEmeraldBright);
-                _lblOutputStatus.Text = "✓ 独立转译目录 [NVMe]";
+                _lblOutputStatus.Text = LauncherStrings.T("demo.out.ok");
                 _lblOutputStatus.Foreground = FreezeBrush(ColEmeraldBright);
                 _lblOutputDriveBadge.Text = "NVMe";
-                _lblUpdateStatus.Text = string.Format("已是最新（{0}）", _version);
+                _lastUpdateUiKind = UpdateUiStateKind.UpToDate;
+                _lastUpdateUiTone = UiSemanticTone.Success;
+                _hasStagedUpdateVisual = false;
+                _lblUpdateStatus.Text = LauncherStrings.F("upd.ui.uptodate", _version);
                 _lblUpdateStatus.Foreground = FreezeBrush(ColEmeraldBright);
-                UpdateTopUpdatePillVisual("已是最新", UiSemanticTone.Success, false);
+                UpdateTopUpdatePillVisual(UpdateUiStateKind.UpToDate, UiSemanticTone.Success, false);
                 _sourceValid = true;
                 _outputValid = true;
                 _diskOk = true;
                 _busy = false;
                 SetConvertingVisualMode(false);
                 _lblHomeEyebrow.Text = "LOCAL NATIVE BUILD · 88/88 VERIFIED · 4/4 HARDWARE READY";
-                _lblTiming.Text = "已用 --:-- · 剩余 --:--";
-                _lblDockMeta.Text = "原件只读 · 绝不触碰 290 GB 转译目录";
-                _btnConvert.Content = "开始转译";
+                _lblHomeSubtitle.Text = LauncherStrings.T("home.subtitle.default");
+                _lblStepStatus.Text = LauncherStrings.T("home.step.ready_convert");
+                _lblTiming.Text = LauncherStrings.T("home.timing.idle");
+                _lblDockMeta.Text = LauncherStrings.T("home.dock.meta.default");
+                _btnConvert.Content = LauncherStrings.T("home.btn.convert");
                 _btnConvert.IsEnabled = true;
-                _btnPlay.Content = "开始游戏";
+                _btnPlay.Content = LauncherStrings.T("home.btn.play");
                 _btnPlay.IsEnabled = false;
                 StylePrimaryActionButtons(true, false, false, false);
                 UpdateStepFilamentsUi(new double[TotalSteps + 1], null);
@@ -2766,14 +3150,15 @@ namespace GTA6Launcher {
                 SwitchTab(LauncherTab.Home, false);
             } else if (string.Equals(mode, "converting", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("ready");
+                _activeDemoMode = "converting";
                 _busy = true;
                 SetConvertingVisualMode(true);
                 _lblHomeEyebrow.Text = "DAG PARALLEL PIPELINE · 3/8 COMPLETE · CHECKPOINT PROTECTED";
                 _lblConvertingPct.Text = "62.4%";
-                _lblStepStatus.Text = "DAG 并行转译中 · 第2步 (levels.rpf 68.6%) + 第4步 (levels.g6rg 44.2%)";
-                _lblTiming.Text = "已用 08:42 · 剩余 约 05:18";
-                _lblDockMeta.Text = "支持中途退出后断点续做";
-                _btnConvert.Content = "正在转译 · 62.4%";
+                _lblStepStatus.Text = LauncherStrings.T("demo.conv.status");
+                _lblTiming.Text = LauncherStrings.T("demo.conv.timing");
+                _lblDockMeta.Text = LauncherStrings.T("home.dock.meta.resumable");
+                _btnConvert.Content = LauncherStrings.F("home.btn.converting_pct", "62.4%");
                 _btnConvert.IsEnabled = false;
                 _btnPlay.IsEnabled = false;
                 StylePrimaryActionButtons(false, false, false, true);
@@ -2783,18 +3168,21 @@ namespace GTA6Launcher {
                 UpdateStepFilamentsUi(prog, act);
                 UpdateEclipseProgressArc(624, true);
                 _recentLogs.Clear();
-                _recentLogs.Enqueue("[15:21:04] [STEP 1] 校验 88 项 1.0.2.1 原件 SHA-256 全部通过 (151.4 GB, 42.6s)");
-                _recentLogs.Enqueue("[15:24:11] [DAG] 并行管线激活：第 2 步 (RPF9 融合转换) + 第 4 步 (G6RG 光追几何)");
-                _recentLogs.Enqueue("[15:25:38] [RPF9] levels.rpf (5/7) — 31,420 / 45,800 MB (68.6%) · NVMe 1.65 GB/s");
+                _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log1"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log2"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log3"));
                 RefreshInlineLogPreview();
                 SwitchTab(LauncherTab.Home, false);
             } else if (string.Equals(mode, "complete", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("ready");
+                _activeDemoMode = "complete";
                 _lblHomeEyebrow.Text = "8/8 STAGES COMPLETE · PSO v6 WAVE64 READY";
-                _lblTiming.Text = "8/8 全部就绪 · 上次耗时 14:06";
-                _btnConvert.Content = "✓ 已完成转译";
+                _lblHomeSubtitle.Text = LauncherStrings.T("home.subtitle.all_done");
+                _lblTiming.Text = LauncherStrings.T("demo.done.timing");
+                _lblDockMeta.Text = LauncherStrings.T("home.dock.meta.all_done");
+                _btnConvert.Content = LauncherStrings.T("home.btn.converted");
                 _btnConvert.IsEnabled = false;
-                _btnPlay.Content = "▶ 开始游戏";
+                _btnPlay.Content = LauncherStrings.T("home.btn.play_ready");
                 _btnPlay.IsEnabled = true;
                 StylePrimaryActionButtons(false, true, true, false);
                 double[] done = new double[] { 0, 1, 1, 1, 1, 1, 1, 1, 1 };
@@ -2802,56 +3190,67 @@ namespace GTA6Launcher {
                 UpdateStepFilamentsUi(done, null);
                 UpdateEclipseProgressArc(1000, true);
                 _stagedVersionVisual = "c9d4a02";
-                _lblUpdateStatus.Text = string.Format("更新就绪（{0} → c9d4a02），点“重启更新”生效", _version);
+                _lastUpdateUiKind = UpdateUiStateKind.ReadyToApply;
+                _lastUpdateUiTone = UiSemanticTone.Success;
+                _lastUpdateUiTargetVer = "c9d4a02";
+                _lblUpdateStatus.Text = LauncherStrings.F("upd.ui.ready", _version, "c9d4a02");
                 _lblUpdateStatus.Foreground = FreezeBrush(ColEmeraldBright);
                 _btnApplyUpdate.Visibility = Visibility.Visible;
                 _btnApplyUpdate.IsEnabled = true;
-                UpdateTopUpdatePillVisual(_lblUpdateStatus.Text, UiSemanticTone.Success, true);
+                UpdateTopUpdatePillVisual(UpdateUiStateKind.ReadyToApply, UiSemanticTone.Success, true);
                 SwitchTab(LauncherTab.Home, false);
             } else if (string.Equals(mode, "config", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("ready");
+                _activeDemoMode = "config";
                 SwitchTab(LauncherTab.Config, false);
             } else if (string.Equals(mode, "log", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("converting");
+                _activeDemoMode = "log";
                 _recentLogs.Clear();
-                _recentLogs.Enqueue(string.Format("[15:20:21] === doomsday 安装与启动器启动 (版本 {0}) ===", _version));
-                _recentLogs.Enqueue("[15:20:22] [GPU] AMD Radeon RX 9070 | 驱动 26.12.1 | Wave64 | 16.0 GB | 增强屏障 OK");
-                _recentLogs.Enqueue("[15:20:22] [CPU] AMD Ryzen 7 7800X3D | 执行文件：AMD 专用版 (native-zen2)");
-                _recentLogs.Enqueue("[15:21:04] [STEP 1] SHA-256 校验 88/88 项 1.0.2.1 原件全部通过 (151.4 GB, 42.6s)");
-                _recentLogs.Enqueue("[15:23:18] [STEP 3] TTPF 贴图库 57/57 包转换并校验通过");
-                _recentLogs.Enqueue("[15:24:11] [DAG] 并行管线激活：第 2 步 (RPF9 融合转换) + 第 4 步 (G6RG 光追几何)");
-                _recentLogs.Enqueue("[15:25:38] [RPF9] levels.rpf (5/7) — 已写入 31,420 / 45,800 MB (68.6%) · NVMe 1.65 GB/s");
-                _recentLogs.Enqueue("[15:25:42] [G6RG] levels.g6rg (4/7) — BLAS 索引构建 44.2%");
-                _lblLogFooterStatus.Text = "DAG 并行转译中 · 总进度 62.4% · 已用 08:42 · 预计剩余 约 05:18";
+                _recentLogs.Enqueue("[15:20:21] " + LauncherStrings.F("log.startup.banner", _version));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.log.gpu"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.log.cpu"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.log.s1"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.log.s3"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log2"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.log.rpf9"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.log.g6rg"));
+                _lblLogFooterStatus.Text = LauncherStrings.T("demo.log.footer");
                 SwitchTab(LauncherTab.Log, false);
             } else if (string.Equals(mode, "alert", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("ready");
-                _adapter = new AdapterInfo { Ok = false, Name = "NVIDIA GeForce RTX 4080", VendorHex = "0x10de", DriverVersion = "555.85", Wave = 32, VramMb = 16384, Missing = "D3D12 增强屏障 (需显卡驱动支持)" };
+                _activeDemoMode = "alert";
+                _adapter = new AdapterInfo { Ok = false, Name = "NVIDIA GeForce RTX 4080", VendorHex = "0x10de", DriverVersion = "555.85", Wave = 32, VramMb = 16384, Missing = LauncherStrings.T("demo.alert.gpu_missing") };
                 UpdateGpuLabel();
-                _lblRamTitle.Text = "16.0 GB（可用 7.8 GB）";
-                _lblRamInfo.Text = "满足 16 GB 最低要求（推荐 32 GB；游玩前建议关闭高内存后台）";
-                _lblRamBadge.Text = "偏紧";
+                _lblRamTitle.Text = LauncherStrings.T("demo.alert.ram_title");
+                _lblRamInfo.Text = LauncherStrings.T("demo.alert.ram_info");
+                _lblRamBadge.Text = LauncherStrings.T("hw.badge.ram_tight");
                 _lblRamBadge.Foreground = FreezeBrush(ColWarn);
                 _ramTone = UiSemanticTone.Warning;
-                _lblDiskTitle.Text = "目标盘 D:\\ [SSD] · 仅 142.5 GB";
-                _lblDiskInfo.Text = "不足所需的约 320.0 GB（还差 177.5 GB），请改选空间充足的硬盘！";
-                _lblDiskBadge.Text = "不足";
+                _lblDiskTitle.Text = LauncherStrings.T("demo.alert.disk_title");
+                _lblDiskInfo.Text = LauncherStrings.T("demo.alert.disk_info");
+                _lblDiskBadge.Text = LauncherStrings.T("hw.badge.disk_low");
                 _lblDiskBadge.Foreground = FreezeBrush(ColErr);
                 _diskTone = UiSemanticTone.Error;
                 _updatingPaths = true;
                 _txtOutput.Text = @"D:\Games\Origin_1.0.2.1\out";
                 _updatingPaths = false;
-                _lblOutputStatus.Text = "错误：游戏转译目录与原件目录重叠！切勿选在原件目录里";
+                _lblOutputStatus.Text = LauncherStrings.T("demo.alert.out_status");
                 _lblOutputStatus.Foreground = FreezeBrush(ColErr);
-                _lblOutputDriveBadge.Text = "目录重叠";
-                _cmbDisplayMode.SelectedIndex = PresetDisplayModes.Length;
+                _lblOutputDriveBadge.Text = LauncherStrings.T("badge.overlap");
+                _loadingKbmPrefs = true;
+                try {
+                    _cmbDisplayMode.SelectedIndex = PresetDisplayModes.Length;
+                } finally {
+                    _loadingKbmPrefs = false;
+                }
                 SetCustomResVisible(true);
                 _txtCustomRes.Text = "1921x1080";
-                _lblDisplayHint.Text = "自定义分辨率无效（宽与高均须为偶数，例如 1920x1080），已保持为：auto";
+                _lblDisplayHint.Text = LauncherStrings.T("demo.alert.disp_hint");
                 _lblDisplayHint.Foreground = FreezeBrush(ColErr);
                 _btnConvert.IsEnabled = false;
                 StylePrimaryActionButtons(false, false, false, false);
-                ShowErrorImmediate("游戏转译目录与原件目录重叠！请选择独立目录；且当前显卡缺少 D3D12 增强屏障（请更新显卡驱动并确认系统为 Windows 10 2004+）。");
+                ShowErrorImmediate(LauncherStrings.T("demo.alert.error"));
                 RefreshHomeTelemetryStrip();
                 _lblTelRam.Text = "16 GB RAM";
                 _lblTelDisk.Text = @"D:\ SSD 142.5 GB";
@@ -2860,11 +3259,19 @@ namespace GTA6Launcher {
         }
 
         internal void CaptureCurrentVisualToPng(string outPath) {
+            CaptureCurrentVisualToPng(outPath, 1.0);
+        }
+
+        internal void CaptureCurrentVisualToPng(string outPath, double dpiScale) {
+            if (dpiScale <= 0.25 || dpiScale > 4.0) dpiScale = 1.0;
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(outPath)));
             _rootGrid.Measure(new Size(WindowLogicalWidth, WindowLogicalHeight));
             _rootGrid.Arrange(new Rect(0, 0, WindowLogicalWidth, WindowLogicalHeight));
             _rootGrid.UpdateLayout();
-            var rtb = new RenderTargetBitmap(WindowLogicalWidth, WindowLogicalHeight, 96, 96, PixelFormats.Pbgra32);
+            int pxW = (int)Math.Round(WindowLogicalWidth * dpiScale);
+            int pxH = (int)Math.Round(WindowLogicalHeight * dpiScale);
+            double dpi = 96.0 * dpiScale;
+            var rtb = new RenderTargetBitmap(pxW, pxH, dpi, dpi, PixelFormats.Pbgra32);
             rtb.Render(_rootGrid);
             var enc = new PngBitmapEncoder();
             enc.Frames.Add(BitmapFrame.Create(rtb));
@@ -2876,11 +3283,11 @@ namespace GTA6Launcher {
         private void ShowErrorImmediate(string msg) {
             _hasActiveError = true;
             _activeErrorText = msg ?? "";
-            string logHint = !string.IsNullOrEmpty(_launcherLogPath) ? _launcherLogPath : "转译目录\\build\\launcher.log";
-            string full = "出错了：" + _activeErrorText + "\n详细日志位置：" + logHint + "，可点击“导出日志”发回排查。";
+            string logHint = !string.IsNullOrEmpty(_launcherLogPath) ? _launcherLogPath : LauncherStrings.T("log.default_path");
+            string full = LauncherStrings.F("home.err.full", _activeErrorText, logHint);
             if (_lblError != null) _lblError.Text = full;
             if (_pnlConfigError != null) _pnlConfigError.Visibility = Visibility.Visible;
-            if (_lblHomeError != null) _lblHomeError.Text = "出错了：" + _activeErrorText;
+            if (_lblHomeError != null) _lblHomeError.Text = LauncherStrings.F("home.err.prefix", _activeErrorText);
             if (_pnlHomeError != null) _pnlHomeError.Visibility = Visibility.Visible;
             if (_navHomeDot != null) _navHomeDot.Fill = FreezeBrush(ColErr);
         }
@@ -2917,6 +3324,31 @@ namespace GTA6Launcher {
             if (_chkAutoUpdate != null) _chkAutoUpdate.IsChecked = enabled;
         }
 
+        internal int LanguageComboCount { get { return _cmbLanguage != null ? _cmbLanguage.Items.Count : 0; } }
+
+        internal void SelectLanguageComboIndexForTest(int idx) {
+            if (_cmbLanguage != null && idx >= 0 && idx < _cmbLanguage.Items.Count) {
+                _cmbLanguage.SelectedIndex = idx;
+            }
+        }
+
+        internal void SetLanguagePrefForTest(LauncherLanguagePref pref, bool persist) {
+            SetLanguagePreference(pref, persist);
+        }
+
+        internal void ClickLanguageToggleForTest() {
+            OnLanguageToggleClicked(this, EventArgs.Empty);
+        }
+
+        internal void SetDesktopSizeForTest(int width, int height) {
+            _deskWidth = width;
+            _deskHeight = height;
+            RefreshHomeTelemetryStrip();
+            if (_lblDisplayHint != null) {
+                _lblDisplayHint.Text = FormatDisplayModeHintStatic(_displayMode, _deskWidth, _deskHeight);
+            }
+        }
+
         internal string GetDisplayModeStateForTest() {
             return _displayMode ?? "";
         }
@@ -2924,14 +3356,31 @@ namespace GTA6Launcher {
         internal string CollectAllUiVisibleTextForAudit() {
             var sb = new StringBuilder();
             sb.AppendLine(this.Title ?? "");
-            CollectTextRecursive(_rootGrid, sb);
+            CollectTextRecursive(_rootGrid, sb, _pnlInlineLog);
             return sb.ToString();
         }
 
-        private static void CollectTextRecursive(DependencyObject node, StringBuilder sb) {
+        private static void CollectTextRecursive(DependencyObject node, StringBuilder sb, Border inlineLogPanel) {
             if (node == null) return;
+            // Skip collapsed inline log preview (which holds startup working-directory paths such as repo root).
+            if (inlineLogPanel != null && ReferenceEquals(node, inlineLogPanel) && inlineLogPanel.Visibility != Visibility.Visible) {
+                return;
+            }
+            var fe = node as FrameworkElement;
+            if (fe != null && fe.ToolTip is string && !string.IsNullOrEmpty((string)fe.ToolTip)) {
+                sb.AppendLine((string)fe.ToolTip);
+            }
             var tb = node as TextBlock;
-            if (tb != null && !string.IsNullOrEmpty(tb.Text)) sb.AppendLine(tb.Text);
+            if (tb != null) {
+                if (!string.IsNullOrEmpty(tb.Text)) {
+                    sb.AppendLine(tb.Text);
+                } else if (tb.Inlines != null && tb.Inlines.Count > 0) {
+                    foreach (var inl in tb.Inlines) {
+                        var run = inl as System.Windows.Documents.Run;
+                        if (run != null && !string.IsNullOrEmpty(run.Text)) sb.AppendLine(run.Text);
+                    }
+                }
+            }
             var btn = node as Button;
             if (btn != null && btn.Content is string) sb.AppendLine((string)btn.Content);
             var cmb = node as ComboBox;
@@ -2942,7 +3391,7 @@ namespace GTA6Launcher {
             }
             foreach (object child in LogicalTreeHelper.GetChildren(node)) {
                 var dep = child as DependencyObject;
-                if (dep != null) CollectTextRecursive(dep, sb);
+                if (dep != null) CollectTextRecursive(dep, sb, inlineLogPanel);
             }
         }
     }

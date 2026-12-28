@@ -289,7 +289,7 @@ namespace GTA6Launcher {
 
         public void MarkFailed(Exception ex) {
             lock (_lock) {
-                if (_error == null) _error = ex ?? new InvalidOperationException("文件校验失败");
+                if (_error == null) _error = ex ?? new InvalidOperationException(LauncherStrings.T("err.file_verify_failed"));
                 Monitor.PulseAll(_lock);
             }
         }
@@ -371,8 +371,8 @@ namespace GTA6Launcher {
         public string ProfileLabel {
             get {
                 return string.Equals(Profile, "native-zen2", StringComparison.OrdinalIgnoreCase)
-                    ? "AMD 专用版（Zen 2+ 原生指令）"
-                    : "兼容版（Intel/通用 CPU）";
+                    ? LauncherStrings.T("cpu.profile.zen2")
+                    : LauncherStrings.T("cpu.profile.compat");
             }
         }
     }
@@ -430,6 +430,8 @@ namespace GTA6Launcher {
                     postUpdateMarker = args[++i];
                 } else if (string.Equals(args[i], "--sim-bink-vendor", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) {
                     simBinkVendor = args[++i];
+                } else if (string.Equals(args[i], "--lang", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) {
+                    Environment.SetEnvironmentVariable("GTA6_LAUNCHER_LANG", args[++i]);
                 } else if (string.Equals(args[i], "--priority", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) {
                     string pStr = args[++i];
                     if (string.Equals(pStr, "Normal", StringComparison.OrdinalIgnoreCase)) {
@@ -585,7 +587,10 @@ namespace GTA6Launcher {
         private string _sourceDriveDetail = "";
         public int AutoExitCode { get; private set; }
 
-        // Display, KBM & auto-update state (UI controls are defined in LauncherDirectionH.cs)
+        // Display, KBM, language & auto-update state (UI controls are defined in LauncherDirectionH.cs)
+        internal static CultureInfo SystemUiCultureOverrideForTest { get; set; }
+        private LauncherLanguagePref _languagePref = LauncherLanguagePref.Auto;
+        private CultureInfo _systemUiCultureForResolve = CultureInfo.CurrentUICulture;
         private string _displayMode = DefaultDisplayMode;
         private int _deskWidth = 1920;
         private int _deskHeight = 1080;
@@ -627,9 +632,10 @@ namespace GTA6Launcher {
             _inputsHash = File.Exists(_inputsCsvPath) ? ComputeFileSha256(_inputsCsvPath, null) : "";
             LoadInputsCsv();
 
+            InitializeLanguageBeforeUi();
             InitializeUi();
-            AppendLog(string.Format("=== doomsday 安装与启动器启动 (版本 {0}) ===", _version));
-            AppendLog("启动器目录: " + _rootDir);
+            AppendLog(LauncherStrings.F("log.startup.banner", _version));
+            AppendLog(LauncherStrings.F("log.startup.root", _rootDir));
             AppendLog(string.Format("[ENV] LogicalCPUs={0} ToolPriority={1}",
                 Environment.ProcessorCount, _toolPriority));
             try {
@@ -739,29 +745,50 @@ namespace GTA6Launcher {
             if (string.IsNullOrWhiteSpace(captureDir)) return;
             try {
                 Directory.CreateDirectory(captureDir);
+                double dpiScale = 1.0;
+                string dpiEnv = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_CAPTURE_DPI");
+                double parsedDpi;
+                if (!string.IsNullOrWhiteSpace(dpiEnv) &&
+                    double.TryParse(dpiEnv.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsedDpi) &&
+                    parsedDpi >= 0.5 && parsedDpi <= 3.0) {
+                    dpiScale = parsedDpi;
+                }
+                string deskEnv = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_CAPTURE_DESK");
+                if (!string.IsNullOrWhiteSpace(deskEnv)) {
+                    string dc, derr;
+                    int dw, dh;
+                    if (TryParseDisplayModeStatic(deskEnv, out dc, out dw, out dh, out derr) && dw > 0 && dh > 0) {
+                        _deskWidth = dw;
+                        _deskHeight = dh;
+                        if (_lblDisplayHint != null) {
+                            _lblDisplayHint.Text = FormatDisplayModeHintStatic(_displayMode, _deskWidth, _deskHeight);
+                        }
+                    }
+                }
+                bool en = LauncherStrings.IsEnglish;
                 // Capture all 7 Direction H visual states cleanly on the hidden desktop
                 InjectDemoUiStateForVerification("ready");
-                CaptureCurrentVisualToPng(Path.Combine(captureDir, "01_就绪.png"));
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "01_ready.png" : "01_就绪.png"), dpiScale);
 
                 InjectDemoUiStateForVerification("converting");
-                CaptureCurrentVisualToPng(Path.Combine(captureDir, "02_转译中.png"));
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "02_converting.png" : "02_转译中.png"), dpiScale);
 
                 InjectDemoUiStateForVerification("config");
-                CaptureCurrentVisualToPng(Path.Combine(captureDir, "03_配置与硬件.png"));
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "03_config_hw.png" : "03_配置与硬件.png"), dpiScale);
 
                 InjectDemoUiStateForVerification("log");
-                CaptureCurrentVisualToPng(Path.Combine(captureDir, "04_日志.png"));
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "04_logs.png" : "04_日志.png"), dpiScale);
 
                 InjectDemoUiStateForVerification("alert");
-                CaptureCurrentVisualToPng(Path.Combine(captureDir, "05_告警.png"));
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "05_alert.png" : "05_告警.png"), dpiScale);
 
                 InjectDemoUiStateForVerification("complete");
-                CaptureCurrentVisualToPng(Path.Combine(captureDir, "06_完成可启动.png"));
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "06_complete.png" : "06_完成可启动.png"), dpiScale);
 
                 // Also capture Help modal overlay on Home stage
                 InjectDemoUiStateForVerification("ready");
                 SetHelpModalVisible(true, false);
-                CaptureCurrentVisualToPng(Path.Combine(captureDir, "07_操作表弹窗.png"));
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "07_guide_modal.png" : "07_操作表弹窗.png"), dpiScale);
                 SetHelpModalVisible(false, false);
 
                 AutoExitCode = 0;
@@ -772,12 +799,42 @@ namespace GTA6Launcher {
             this.Dispatcher.BeginInvoke(new Action(delegate { this.Close(); }));
         }
 
+        private void InitializeLanguageBeforeUi() {
+            _systemUiCultureForResolve = SystemUiCultureOverrideForTest ?? CultureInfo.CurrentUICulture;
+            LauncherLanguagePref pref = PeekSavedLanguagePrefStatic(_rootDir, GetLocalAppDataRootStatic());
+            string envLang = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_LANG");
+            if (!string.IsNullOrWhiteSpace(envLang)) {
+                pref = LauncherStrings.ParseLanguagePref(envLang);
+            }
+            _languagePref = pref;
+            LauncherStrings.Current = LauncherStrings.ResolveEffectiveLanguage(pref, _systemUiCultureForResolve);
+        }
+
+        internal static LauncherLanguagePref PeekSavedLanguagePrefStatic(string rootDir, string localAppRoot) {
+            try {
+                string text = null;
+                if (!string.IsNullOrEmpty(rootDir)) {
+                    string rootPrefs = Path.Combine(rootDir, "launcher_prefs.txt");
+                    if (File.Exists(rootPrefs)) text = File.ReadAllText(rootPrefs, Encoding.UTF8);
+                }
+                if (text == null && !string.IsNullOrEmpty(localAppRoot)) {
+                    string userPrefs = Path.Combine(localAppRoot, UserPrefsFolderName, "launcher_prefs.txt");
+                    if (File.Exists(userPrefs)) text = File.ReadAllText(userPrefs, Encoding.UTF8);
+                }
+                if (text != null) {
+                    var parsed = ParseLauncherPrefsStatic(text);
+                    return LauncherStrings.ParseLanguagePref(parsed.Language);
+                }
+            } catch { }
+            return LauncherLanguagePref.Auto;
+        }
+
         private void OnFormClosing(object sender, CancelEventArgs e) {
             if (_busy) {
                 var res = MessageBox.Show(
                     this,
-                    "正在执行转译或管线预编译，确定要停止并关闭窗口吗？\n已完成的步骤会保留断点，下次打开可继续。",
-                    "确认中断",
+                    LauncherStrings.T("msg.close_busy.body"),
+                    LauncherStrings.T("msg.close_busy.title"),
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Question);
                 if (res != MessageBoxResult.Yes) {
@@ -823,7 +880,7 @@ namespace GTA6Launcher {
                         try {
                             Directory.CreateDirectory(Path.GetDirectoryName(curPath));
                             File.WriteAllText(curPath, txt, new UTF8Encoding(false));
-                            if (logFn != null) logFn("[PREFS] 已从旧偏好目录迁移 " + fileName + " -> " + UserPrefsFolderName);
+                            if (logFn != null) logFn(LauncherStrings.F("log.prefs.migrated_file", fileName, UserPrefsFolderName));
                         } catch { }
                         return txt;
                     }
@@ -908,38 +965,38 @@ namespace GTA6Launcher {
             try {
                 string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
                 if (!string.IsNullOrEmpty(desk) && IsPathInsideOrEqual(full, desk)) {
-                    reason = "桌面目录";
+                    reason = LauncherStrings.T("risk.desktop");
                     return true;
                 }
                 string pubDesk = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
                 if (!string.IsNullOrEmpty(pubDesk) && IsPathInsideOrEqual(full, pubDesk)) {
-                    reason = "公共桌面目录";
+                    reason = LauncherStrings.T("risk.public_desktop");
                     return true;
                 }
                 string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
                 if (!string.IsNullOrEmpty(userProf)) {
                     string downloads = Path.Combine(userProf, "Downloads");
                     if (IsPathInsideOrEqual(full, downloads)) {
-                        reason = "下载目录";
+                        reason = LauncherStrings.T("risk.downloads");
                         return true;
                     }
                 }
                 foreach (string envName in new[] { "OneDrive", "OneDriveConsumer", "OneDriveCommercial" }) {
                     string od = Environment.GetEnvironmentVariable(envName);
                     if (!string.IsNullOrEmpty(od) && IsPathInsideOrEqual(full, od)) {
-                        reason = "OneDrive 同步目录";
+                        reason = LauncherStrings.T("risk.onedrive");
                         return true;
                     }
                 }
                 string tmp = Path.GetTempPath();
                 if (!string.IsNullOrEmpty(tmp) && IsPathInsideOrEqual(full, tmp)) {
-                    reason = "系统临时目录";
+                    reason = LauncherStrings.T("risk.temp");
                     return true;
                 }
                 string sysRoot = Path.GetPathRoot(Environment.SystemDirectory);
                 string dirRoot = Path.GetPathRoot(full);
                 if (!string.IsNullOrEmpty(sysRoot) && string.Equals(dirRoot, sysRoot, StringComparison.OrdinalIgnoreCase)) {
-                    reason = "系统盘 (" + sysRoot.TrimEnd('\\') + ")";
+                    reason = LauncherStrings.F("risk.sysdrive", sysRoot.TrimEnd('\\'));
                     return true;
                 }
             } catch { }
@@ -1008,7 +1065,7 @@ namespace GTA6Launcher {
                     if (!string.IsNullOrEmpty(saved)) {
                         string root = Path.GetPathRoot(saved);
                         if (!string.IsNullOrEmpty(root) && Directory.Exists(root)) {
-                            AppendLog("[UX] 已恢复本启动器上次使用的转译目录: " + saved);
+                            AppendLog(LauncherStrings.F("log.ux.restored_output", saved));
                             return saved;
                         }
                     }
@@ -1027,7 +1084,7 @@ namespace GTA6Launcher {
                         string root = Path.GetPathRoot(saved);
                         if (!string.IsNullOrEmpty(root) && Directory.Exists(root) &&
                             (HasExistingCookedData(saved) || Directory.Exists(saved))) {
-                            AppendLog("[UX] 已自动关联上次使用的游戏转译目录: " + saved);
+                            AppendLog(LauncherStrings.F("log.ux.linked_output", saved));
                             return saved;
                         }
                     }
@@ -1050,12 +1107,12 @@ namespace GTA6Launcher {
             string suggested = SuggestBestOutputDir(currentSourceDir);
             if (!string.IsNullOrEmpty(suggested)) {
                 _outputAutoRecommended = true;
-                AppendLog(string.Format("[UX] 检测到启动器位于 {0}，已自动推荐独立转译目录: {1}",
-                    pkgRisky ? riskReason : "空间或路径受限目录", suggested));
+                AppendLog(LauncherStrings.F("log.ux.recommended_output",
+                    pkgRisky ? riskReason : LauncherStrings.T("risk.fallback"), suggested));
                 return suggested;
             }
-            AppendLog(string.Format("[UX] 检测到启动器位于 {0} 且无其他 >=320 GB 非系统盘，等待用户手动选择转译目录",
-                pkgRisky ? riskReason : "空间或路径受限目录"));
+            AppendLog(LauncherStrings.F("log.ux.wait_output",
+                pkgRisky ? riskReason : LauncherStrings.T("risk.fallback")));
             return "";
         }
 
@@ -1144,7 +1201,7 @@ namespace GTA6Launcher {
                     string saved = rawSrc.Trim();
                     if (!string.IsNullOrEmpty(saved) && Directory.Exists(saved)) {
                         _txtSource.Text = saved;
-                        AppendLog("[UX] 已自动恢复上次使用的原件目录");
+                        AppendLog(LauncherStrings.T("log.ux.restored_source"));
                         return;
                     }
                 }
@@ -1153,7 +1210,7 @@ namespace GTA6Launcher {
                 string detected = TryAutoDetectSourceDir();
                 if (!string.IsNullOrEmpty(detected)) {
                     _txtSource.Text = detected;
-                    AppendLog("[UX] 已自动探测到本机 1.0.2.1 原件目录");
+                    AppendLog(LauncherStrings.T("log.ux.detected_source"));
                 }
             }
         }
@@ -1190,7 +1247,7 @@ namespace GTA6Launcher {
 
         private void EnsureOutputDirsReady() {
             if (!_outputValid || string.IsNullOrEmpty(_outputDir)) {
-                throw new InvalidOperationException("请先选择有效的游戏转译目录。");
+                throw new InvalidOperationException(LauncherStrings.T("err.select_valid_output"));
             }
             Directory.CreateDirectory(_outputDir);
             Directory.CreateDirectory(_assetsDir);
@@ -1212,19 +1269,19 @@ namespace GTA6Launcher {
                     } catch { }
                 }
             }
-            AppendLog("转译输出目录: " + _outputDir + string.Format(" (TargetDrive={0} {1})", _targetDriveKind, _targetDriveDetail));
+            AppendLog(LauncherStrings.F("log.output_dir", _outputDir, _targetDriveKind, _targetDriveDetail));
         }
 
         private void SyncRuntimeDllsToOutputAssets() {
             if (string.IsNullOrEmpty(_assetsDir)) {
-                throw new InvalidOperationException("未设置游戏转译目录。");
+                throw new InvalidOperationException(LauncherStrings.T("err.output_not_set"));
             }
             SyncRuntimeDllsStatic(_pkgAssetsDir, _assetsDir, AppendLog);
         }
 
         internal static void SyncRuntimeDllsStatic(string pkgAssetsDir, string dstAssetsDir, Action<string> logFn) {
             if (string.IsNullOrEmpty(dstAssetsDir)) {
-                throw new InvalidOperationException("未设置游戏转译目录。");
+                throw new InvalidOperationException(LauncherStrings.T("err.output_not_set"));
             }
             string srcAssets = NormalizeDirPath(pkgAssetsDir);
             string dstAssets = NormalizeDirPath(dstAssetsDir);
@@ -1239,21 +1296,21 @@ namespace GTA6Launcher {
             string pkgRoot = Path.GetDirectoryName(srcAssets);
             string agilitySrc = string.IsNullOrEmpty(pkgRoot) ? null : Path.Combine(pkgRoot, "d3d12", "D3D12Core.dll");
             if (string.IsNullOrEmpty(agilitySrc) || !File.Exists(agilitySrc)) {
-                throw new InvalidOperationException("缺少 D3D12 Agility SDK 运行库 d3d12\\D3D12Core.dll，请重新完整解压测试包。");
+                throw new InvalidOperationException(LauncherStrings.T("err.missing_agility"));
             }
 
             Directory.CreateDirectory(dstAssets);
             if (string.Equals(srcAssets, dstAssets, StringComparison.OrdinalIgnoreCase)) {
                 foreach (string dll in requiredDlls) {
                     if (!File.Exists(Path.Combine(dstAssets, dll))) {
-                        throw new InvalidOperationException("缺少核心运行库 assets\\" + dll + "，请重新完整解压测试包。");
+                        throw new InvalidOperationException(LauncherStrings.F("err.missing_core_dll", dll));
                     }
                 }
             } else {
                 foreach (string dll in requiredDlls) {
                     string src = Path.Combine(srcAssets, dll);
                     if (!File.Exists(src)) {
-                        throw new InvalidOperationException("缺少核心运行库 assets\\" + dll + "，请重新完整解压测试包。");
+                        throw new InvalidOperationException(LauncherStrings.F("err.missing_core_dll", dll));
                     }
                     SyncSingleFileByHashStatic(src, Path.Combine(dstAssets, dll), dll, logFn);
                 }
@@ -1288,7 +1345,7 @@ namespace GTA6Launcher {
             File.Copy(srcPath, tmp, true);
             if (File.Exists(dstPath)) File.Delete(dstPath);
             File.Move(tmp, dstPath);
-            if (logFn != null) logFn("[SYNC_DLL] 已同步运行库至转译目录: " + label + " -> " + dstPath);
+            if (logFn != null) logFn(LauncherStrings.F("log.sync_dll", label, dstPath));
         }
 
         private void LoadInputsCsv() {
@@ -1361,9 +1418,7 @@ namespace GTA6Launcher {
             int assetsUtf8 = Encoding.UTF8.GetByteCount(assetsDir.Replace('\\', '/') + "/");
             int tempUtf8 = Encoding.UTF8.GetByteCount(Path.Combine(buildDir, "temp") + "\\");
             if (assetsUtf8 >= 120 || tempUtf8 >= 240) {
-                error = string.Format(
-                    "当前游戏转译目录路径过长（assets 路径 {0} 字节，上限 119 字节），请点击“浏览…”改选更短的目录（例如 E:\\Game）。",
-                    assetsUtf8);
+                error = LauncherStrings.F("val.out.path_too_long", assetsUtf8);
                 return false;
             }
             return true;
@@ -1381,14 +1436,14 @@ namespace GTA6Launcher {
             string probeExe = Path.Combine(_toolsDir, "adapter_probe.exe");
             if (!File.Exists(probeExe)) {
                 _adapter.Ok = false;
-                _adapter.ProbeError = "未找到 tools\\adapter_probe.exe，压缩包可能解压不完整。";
+                _adapter.ProbeError = LauncherStrings.T("gpu.probe.missing_exe");
                 UpdateGpuLabel();
                 UpdateCpuLabel();
                 return;
             }
             string agilityDll = Path.Combine(_rootDir, "d3d12", "D3D12Core.dll");
             if (!File.Exists(agilityDll)) {
-                AppendLog("[GPU] 警告：缺少 d3d12\\D3D12Core.dll（D3D12 Agility SDK），请重新完整解压测试包。");
+                AppendLog(LauncherStrings.T("log.gpu.missing_agility"));
             }
             try {
                 var psi = new ProcessStartInfo();
@@ -1425,16 +1480,16 @@ namespace GTA6Launcher {
                     }
                     if (string.IsNullOrEmpty(_adapter.Name) && proc.ExitCode != 0) {
                         _adapter.Ok = false;
-                        _adapter.ProbeError = "显卡检测失败（退出码 " + proc.ExitCode + "），请查看日志。";
+                        _adapter.ProbeError = LauncherStrings.F("gpu.probe.exit_err", proc.ExitCode);
                     }
                 }
             } catch (Exception ex) {
                 _adapter.Ok = false;
-                _adapter.ProbeError = "无法启动硬件检测：" + ex.Message;
+                _adapter.ProbeError = LauncherStrings.F("gpu.probe.start_err", ex.Message);
                 AppendLog("ERROR ProbeGpu: " + ex);
             }
             if (_cpu.Parsed) {
-                AppendLog(string.Format("[CPU] 型号={0} | 版本选择={1} ({2}) | 签名={3}",
+                AppendLog(LauncherStrings.F("log.cpu.summary",
                     _cpu.Brand, _cpu.ProfileLabel, _cpu.Profile, _cpu.Sig));
             }
             UpdateGpuLabel();
@@ -1463,13 +1518,13 @@ namespace GTA6Launcher {
         private void UpdateCpuLabel() {
             if (_cpu == null || !_cpu.Parsed) {
                 _cpuTone = UiSemanticTone.Error;
-                if (_lblCpuTitle != null) _lblCpuTitle.Text = "CPU 未检出";
+                if (_lblCpuTitle != null) _lblCpuTitle.Text = LauncherStrings.T("cpu.title.not_found");
                 if (_lblCpuInfo != null) {
-                    _lblCpuInfo.Text = "未能检测 CPU 能力（请确认 tools\\adapter_probe.exe 完整）";
+                    _lblCpuInfo.Text = LauncherStrings.T("cpu.info.not_found");
                     _lblCpuInfo.Foreground = FreezeBrush(ColErr);
                 }
                 if (_lblCpuBadge != null) {
-                    _lblCpuBadge.Text = "异常";
+                    _lblCpuBadge.Text = LauncherStrings.T("hw.badge.err");
                     _lblCpuBadge.Foreground = FreezeBrush(ColErr);
                 }
                 RefreshHomeTelemetryStrip();
@@ -1480,22 +1535,26 @@ namespace GTA6Launcher {
             if (_cpu.Ok) {
                 _cpuTone = UiSemanticTone.Success;
                 if (_lblCpuInfo != null) {
-                    _lblCpuInfo.Text = string.Format("执行文件：{0} | 满足要求", _cpu.ProfileLabel);
+                    _lblCpuInfo.Text = LauncherStrings.F("cpu.info.ok", _cpu.ProfileLabel);
                     _lblCpuInfo.Foreground = FreezeBrush(ColPlat2);
                 }
                 if (_lblCpuBadge != null) {
-                    _lblCpuBadge.Text = string.Equals(_cpu.Profile, "native-zen2", StringComparison.OrdinalIgnoreCase) ? "Zen 2+" : "兼容版";
+                    _lblCpuBadge.Text = string.Equals(_cpu.Profile, "native-zen2", StringComparison.OrdinalIgnoreCase)
+                        ? LauncherStrings.T("hw.badge.zen2")
+                        : LauncherStrings.T("hw.badge.compat");
                     _lblCpuBadge.Foreground = FreezeBrush(ColEmeraldBright);
                 }
             } else {
                 _cpuTone = UiSemanticTone.Error;
-                string miss = string.IsNullOrEmpty(_cpu.Missing) ? "缺少必需 CPU 指令集" : _cpu.Missing;
+                string miss = string.IsNullOrEmpty(_cpu.Missing)
+                    ? LauncherStrings.T("cpu.info.missing_default")
+                    : LauncherStrings.LocalizeProbeMissing(_cpu.Missing);
                 if (_lblCpuInfo != null) {
-                    _lblCpuInfo.Text = string.Format("不满足要求（缺少：{0}）", miss);
+                    _lblCpuInfo.Text = LauncherStrings.F("cpu.info.fail", miss);
                     _lblCpuInfo.Foreground = FreezeBrush(ColErr);
                 }
                 if (_lblCpuBadge != null) {
-                    _lblCpuBadge.Text = "不满足";
+                    _lblCpuBadge.Text = LauncherStrings.T("hw.badge.fail");
                     _lblCpuBadge.Foreground = FreezeBrush(ColErr);
                 }
             }
@@ -1526,43 +1585,45 @@ namespace GTA6Launcher {
             if (_adapter == null) return;
             if (!string.IsNullOrEmpty(_adapter.ProbeError)) {
                 _gpuTone = UiSemanticTone.Error;
-                if (_lblGpuTitle != null) _lblGpuTitle.Text = "显卡检测异常";
+                if (_lblGpuTitle != null) _lblGpuTitle.Text = LauncherStrings.T("gpu.title.err");
                 if (_lblGpuInfo != null) {
                     _lblGpuInfo.Text = _adapter.ProbeError;
                     _lblGpuInfo.Foreground = FreezeBrush(ColErr);
                 }
                 if (_lblGpuBadge != null) {
-                    _lblGpuBadge.Text = "异常";
+                    _lblGpuBadge.Text = LauncherStrings.T("hw.badge.err");
                     _lblGpuBadge.Foreground = FreezeBrush(ColErr);
                 }
                 RefreshHomeTelemetryStrip();
                 return;
             }
-            string waveStr = _adapter.Wave > 0 ? ("Wave" + _adapter.Wave) : "未知Wave";
-            string vramStr = _adapter.VramMb > 0 ? string.Format(CultureInfo.InvariantCulture, "{0:F1} GB 显存", _adapter.VramMb / 1024.0) : "";
+            string waveStr = _adapter.Wave > 0 ? ("Wave" + _adapter.Wave) : LauncherStrings.T("gpu.wave.unknown");
+            string vramStr = _adapter.VramMb > 0 ? LauncherStrings.F("gpu.vram_fmt", _adapter.VramMb / 1024.0) : "";
             string drvStr = !string.IsNullOrEmpty(_adapter.DriverVersion) ? _adapter.DriverVersion : _adapter.DriverHex;
-            if (_lblGpuTitle != null) _lblGpuTitle.Text = string.IsNullOrEmpty(_adapter.Name) ? "未知显卡" : _adapter.Name;
+            if (_lblGpuTitle != null) _lblGpuTitle.Text = string.IsNullOrEmpty(_adapter.Name) ? LauncherStrings.T("gpu.unknown") : _adapter.Name;
             if (_adapter.Ok) {
                 bool warn;
                 string note = FormatGpuAdvisoryNoteStatic(_adapter.IsNvidia, _adapter.VramMb, out warn);
                 _gpuTone = warn ? UiSemanticTone.Warning : UiSemanticTone.Success;
                 if (_lblGpuInfo != null) {
-                    _lblGpuInfo.Text = string.Format("驱动 {0} · {1} · {2}{3}", drvStr, waveStr, vramStr, note);
+                    _lblGpuInfo.Text = LauncherStrings.F("gpu.info.ok", drvStr, waveStr, vramStr, note);
                     _lblGpuInfo.Foreground = FreezeBrush(warn ? ColWarn : ColPlat2);
                 }
                 if (_lblGpuBadge != null) {
-                    _lblGpuBadge.Text = warn ? "注意" : "通过";
+                    _lblGpuBadge.Text = LauncherStrings.T(warn ? "hw.badge.warn" : "hw.badge.ok");
                     _lblGpuBadge.Foreground = FreezeBrush(warn ? ColWarn : ColEmeraldBright);
                 }
             } else {
                 _gpuTone = UiSemanticTone.Error;
-                string miss = string.IsNullOrEmpty(_adapter.Missing) ? "不支持必需的 D3D12 特性" : _adapter.Missing;
+                string miss = string.IsNullOrEmpty(_adapter.Missing)
+                    ? LauncherStrings.T("gpu.info.missing_default")
+                    : LauncherStrings.LocalizeProbeMissing(_adapter.Missing);
                 if (_lblGpuInfo != null) {
-                    _lblGpuInfo.Text = string.Format("驱动 {0} · {1} | 缺少：{2}", drvStr, waveStr, miss);
+                    _lblGpuInfo.Text = LauncherStrings.F("gpu.info.fail", drvStr, waveStr, miss);
                     _lblGpuInfo.Foreground = FreezeBrush(ColErr);
                 }
                 if (_lblGpuBadge != null) {
-                    _lblGpuBadge.Text = "不满足";
+                    _lblGpuBadge.Text = LauncherStrings.T("hw.badge.fail");
                     _lblGpuBadge.Foreground = FreezeBrush(ColErr);
                 }
             }
@@ -1573,11 +1634,11 @@ namespace GTA6Launcher {
             string note = "";
             warn = false;
             if (isNvidia) {
-                note += " | 注意：N 卡 Wave32 死锁着色器修复已合入但当前仍无法正常进入游戏（实机待验证，可能卡顿/花屏，修复进行中）";
+                note += LauncherStrings.T("gpu.advisory.nv");
                 warn = true;
             }
             if (vramMb > 0 && vramMb < 11000) {
-                note += " | 警告：低于最低配置（12 GB 显存），1440p 默认画质可能因显存/内存不足被终止，建议改用 1080p 或更高显存显卡";
+                note += LauncherStrings.T("gpu.advisory.vram_low");
                 warn = true;
             }
             return note;
@@ -1588,36 +1649,29 @@ namespace GTA6Launcher {
             isTightWarn = false;
             if (totalPhysBytes == 0) {
                 isTightWarn = true;
-                return "系统内存：未能检测（最低 16 GB，推荐 32 GB）";
+                return LauncherStrings.T("ram.status.unchecked");
             }
             double totalGb = totalPhysBytes / (1024.0 * 1024.0 * 1024.0);
             double availGb = availPhysBytes / (1024.0 * 1024.0 * 1024.0);
             if (totalGb < 15.0) {
                 isBelowMin = true;
-                return string.Format(CultureInfo.InvariantCulture,
-                    "系统内存：{0:F1} GB（当前可用 {1:F1} GB）| 低于 16 GB 最低要求（建议 ≥ 32 GB，否则可能保护退出）",
-                    totalGb, availGb);
+                return LauncherStrings.F("ram.status.below_min", totalGb, availGb);
             }
             if (totalGb < 28.0) {
                 isTightWarn = true;
-                return string.Format(CultureInfo.InvariantCulture,
-                    "系统内存：{0:F1} GB（当前可用 {1:F1} GB）| 满足 16 GB 最低要求（推荐 32 GB；游玩前建议关闭高内存后台）",
-                    totalGb, availGb);
+                return LauncherStrings.F("ram.status.tight", totalGb, availGb);
             }
-            return string.Format(CultureInfo.InvariantCulture,
-                "系统内存：{0:F1} GB（当前可用 {1:F1} GB）| 满足推荐要求（≥ 32 GB）",
-                totalGb, availGb);
+            return LauncherStrings.F("ram.status.ok", totalGb, availGb);
         }
 
-        private void ProbeRamInfo() {
-            ulong totalPhys, availPhys, totalPf, availPf;
-            if (NativeWin32.ProbeSystemMemory(out totalPhys, out availPhys, out totalPf, out availPf)) {
+        private void RefreshRamDisplayFromCache() {
+            if (_lastRamProbed) {
                 bool belowMin, tightWarn;
-                string fullStatus = FormatRamStatusStatic(totalPhys, availPhys, out belowMin, out tightWarn);
-                double totalGb = totalPhys / (1024.0 * 1024.0 * 1024.0);
-                double availGb = availPhys / (1024.0 * 1024.0 * 1024.0);
+                string fullStatus = FormatRamStatusStatic(_lastRamTotalPhys, _lastRamAvailPhys, out belowMin, out tightWarn);
+                double totalGb = _lastRamTotalPhys / (1024.0 * 1024.0 * 1024.0);
+                double availGb = _lastRamAvailPhys / (1024.0 * 1024.0 * 1024.0);
                 if (_lblRamTitle != null) {
-                    _lblRamTitle.Text = string.Format(CultureInfo.InvariantCulture, "{0:F1} GB（可用 {1:F1} GB）", totalGb, availGb);
+                    _lblRamTitle.Text = LauncherStrings.F("ram.title.fmt", totalGb, availGb);
                 }
                 if (_lblRamInfo != null) {
                     _lblRamInfo.Text = fullStatus;
@@ -1625,9 +1679,33 @@ namespace GTA6Launcher {
                 }
                 _ramTone = belowMin ? UiSemanticTone.Error : (tightWarn ? UiSemanticTone.Warning : UiSemanticTone.Success);
                 if (_lblRamBadge != null) {
-                    _lblRamBadge.Text = belowMin ? "不足" : (tightWarn ? "偏紧" : "推荐");
+                    _lblRamBadge.Text = LauncherStrings.T(belowMin ? "hw.badge.ram_low" : (tightWarn ? "hw.badge.ram_tight" : "hw.badge.ram_rec"));
                     _lblRamBadge.Foreground = FreezeBrush(ToneToColor(_ramTone));
                 }
+            } else {
+                _ramTone = UiSemanticTone.Warning;
+                if (_lblRamTitle != null) _lblRamTitle.Text = LauncherStrings.T("ram.title.unchecked");
+                if (_lblRamInfo != null) {
+                    _lblRamInfo.Text = LauncherStrings.T("ram.status.unchecked");
+                    _lblRamInfo.Foreground = FreezeBrush(ColWarn);
+                }
+                if (_lblRamBadge != null) {
+                    _lblRamBadge.Text = LauncherStrings.T("hw.badge.unchecked");
+                    _lblRamBadge.Foreground = FreezeBrush(ColWarn);
+                }
+            }
+            RefreshHomeTelemetryStrip();
+        }
+
+        private void ProbeRamInfo() {
+            ulong totalPhys, availPhys, totalPf, availPf;
+            if (NativeWin32.ProbeSystemMemory(out totalPhys, out availPhys, out totalPf, out availPf)) {
+                _lastRamProbed = true;
+                _lastRamTotalPhys = totalPhys;
+                _lastRamAvailPhys = availPhys;
+                RefreshRamDisplayFromCache();
+                double totalGb = totalPhys / (1024.0 * 1024.0 * 1024.0);
+                double availGb = availPhys / (1024.0 * 1024.0 * 1024.0);
                 AppendLog(string.Format(CultureInfo.InvariantCulture,
                     "[RAM] total={0:F2} GiB avail={1:F2} GiB commit_total={2:F2} GiB commit_avail={3:F2} GiB",
                     totalGb,
@@ -1635,18 +1713,9 @@ namespace GTA6Launcher {
                     totalPf / (1024.0 * 1024.0 * 1024.0),
                     availPf / (1024.0 * 1024.0 * 1024.0)));
             } else {
-                _ramTone = UiSemanticTone.Warning;
-                if (_lblRamTitle != null) _lblRamTitle.Text = "未能检测";
-                if (_lblRamInfo != null) {
-                    _lblRamInfo.Text = "系统内存：未能检测（最低 16 GB，推荐 32 GB）";
-                    _lblRamInfo.Foreground = FreezeBrush(ColWarn);
-                }
-                if (_lblRamBadge != null) {
-                    _lblRamBadge.Text = "未检";
-                    _lblRamBadge.Foreground = FreezeBrush(ColWarn);
-                }
+                _lastRamProbed = false;
+                RefreshRamDisplayFromCache();
             }
-            RefreshHomeTelemetryStrip();
         }
 
         internal static void ParseKbmPrefsStatic(string content, out double sensDegPerCount, out bool invertY) {
@@ -1791,7 +1860,8 @@ namespace GTA6Launcher {
                 return true;
             }
             string s = raw.Trim().ToLowerInvariant();
-            if (s == "auto" || s == "desktop" || s == "跟随桌面（自动）" || s == "跟随桌面") {
+            if (s == "auto" || s == "desktop" || s == "跟随桌面（自动）" || s == "跟随桌面" ||
+                s == "follow desktop (auto)" || s == "follow desktop") {
                 return true;
             }
             if (s == "720p") { canonical = "1280x720"; width = 1280; height = 720; return true; }
@@ -1803,25 +1873,25 @@ namespace GTA6Launcher {
             string norm = s.Replace('\u00D7', 'x').Replace('*', 'x').Replace(" ", "");
             string[] parts = norm.Split('x');
             if (parts.Length != 2) {
-                error = "格式无效，请使用 宽x高（例如 1920x1080）";
+                error = LauncherStrings.T("cfg.disp.err.fmt");
                 return false;
             }
             int w, h;
             if (!int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out w) ||
                 !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out h)) {
-                error = "宽高必须为正整数（例如 1920x1080）";
+                error = LauncherStrings.T("cfg.disp.err.posint");
                 return false;
             }
             if (w < MinDisplayWidth || h < MinDisplayHeight) {
-                error = string.Format(CultureInfo.InvariantCulture, "分辨率不能低于 {0}×{1}", MinDisplayWidth, MinDisplayHeight);
+                error = LauncherStrings.F("cfg.disp.err.min", MinDisplayWidth, MinDisplayHeight);
                 return false;
             }
             if (w > MaxDisplayWidth || h > MaxDisplayHeight) {
-                error = string.Format(CultureInfo.InvariantCulture, "分辨率不能超过 {0}×{1}", MaxDisplayWidth, MaxDisplayHeight);
+                error = LauncherStrings.F("cfg.disp.err.max", MaxDisplayWidth, MaxDisplayHeight);
                 return false;
             }
             if ((w & 1) != 0 || (h & 1) != 0) {
-                error = "宽与高均须为偶数（例如 1920x1080）";
+                error = LauncherStrings.T("cfg.disp.err.even");
                 return false;
             }
             canonical = string.Format(CultureInfo.InvariantCulture, "{0}x{1}", w, h);
@@ -1853,23 +1923,15 @@ namespace GTA6Launcher {
             int w, h;
             string err;
             if (!TryParseDisplayModeStatic(canonicalMode, out canon, out w, out h, out err) || canon == DefaultDisplayMode) {
-                return string.Format(CultureInfo.InvariantCulture,
-                    "当前桌面 {0}×{1} | 自动跟随桌面 → 无边框全屏（3D 1:1 渲染，游戏内 Alt+Enter 可切换窗口/全屏）",
-                    deskW, deskH);
+                return LauncherStrings.F("cfg.disp.hint.auto", deskW, deskH);
             }
             if (w >= deskW && h >= deskH) {
                 if (w == deskW && h == deskH) {
-                    return string.Format(CultureInfo.InvariantCulture,
-                        "当前桌面 {0}×{1} | 所选 {2}×{3} = 桌面 → 无边框全屏（桌面大小，游戏内 Alt+Enter 可切换）",
-                        deskW, deskH, w, h);
+                    return LauncherStrings.F("cfg.disp.hint.eq", deskW, deskH, w, h);
                 }
-                return string.Format(CultureInfo.InvariantCulture,
-                    "当前桌面 {0}×{1} | 所选 {2}×{3} ≥ 桌面 → 无边框全屏（桌面大小窗口，3D 按 {2}×{3} 渲染，Alt+Enter 可切换）",
-                    deskW, deskH, w, h);
+                return LauncherStrings.F("cfg.disp.hint.ge", deskW, deskH, w, h);
             }
-            return string.Format(CultureInfo.InvariantCulture,
-                "当前桌面 {0}×{1} | 所选 {2}×{3} < 桌面 → 窗口模式（{2}×{3}，游戏内 Alt+Enter 可切换无边框全屏）",
-                deskW, deskH, w, h);
+            return LauncherStrings.F("cfg.disp.hint.lt", deskW, deskH, w, h);
         }
 
         internal static void ApplyDisplayLaunchEnvStatic(Action<string, string> setEnv, string displayMode) {
@@ -1884,6 +1946,7 @@ namespace GTA6Launcher {
             public string DisplayMode = DefaultDisplayMode;
             public bool AutoUpdate = true;
             public string UpdateFeed = "";
+            public string Language = "auto";
         }
 
         internal static LauncherPrefsData ParseLauncherPrefsStatic(string content) {
@@ -1918,6 +1981,8 @@ namespace GTA6Launcher {
                         v.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) {
                         p.UpdateFeed = v;
                     }
+                } else if (k == "language" || k == "lang") {
+                    p.Language = LauncherStrings.FormatLanguagePref(LauncherStrings.ParseLanguagePref(v));
                 }
             }
             return p;
@@ -1930,11 +1995,13 @@ namespace GTA6Launcher {
             if (clamped < 0.01) clamped = 0.01;
             if (clamped > 1.00) clamped = 1.00;
             string disp = NormalizeDisplayModeOrFallbackStatic(prefs.DisplayMode, DefaultDisplayMode);
+            string lang = LauncherStrings.FormatLanguagePref(LauncherStrings.ParseLanguagePref(prefs.Language));
             var sb = new StringBuilder();
             sb.AppendFormat(CultureInfo.InvariantCulture, "sens={0:F2}\n", clamped);
             sb.AppendFormat(CultureInfo.InvariantCulture, "invert_y={0}\n", prefs.InvertY ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "display_mode={0}\n", disp);
             sb.AppendFormat(CultureInfo.InvariantCulture, "auto_update={0}\n", prefs.AutoUpdate ? 1 : 0);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "language={0}\n", lang);
             if (!string.IsNullOrWhiteSpace(prefs.UpdateFeed)) {
                 sb.AppendFormat(CultureInfo.InvariantCulture, "update_feed={0}\n", prefs.UpdateFeed.Trim());
             }
@@ -2008,7 +2075,7 @@ namespace GTA6Launcher {
                     File.WriteAllText(Path.Combine(newDir, "launcher_prefs.txt"), FormatLauncherPrefsStatic(p), new UTF8Encoding(false));
                     File.WriteAllText(Path.Combine(newDir, "kbm_prefs.txt"), FormatKbmPrefsStatic(p.MouseSens, p.InvertY), new UTF8Encoding(false));
                     if (logFn != null) {
-                        logFn("[PREFS] 已从旧偏好目录一次性迁移配置到 " + newDir + " (来源=" + Path.GetFileName(legacySrc ?? "") + ")");
+                        logFn(LauncherStrings.F("log.prefs.migrated_dir", newDir, Path.GetFileName(legacySrc ?? "")));
                     }
                 } catch { }
             }
@@ -2024,16 +2091,30 @@ namespace GTA6Launcher {
             _autoUpdateEnabled = p.AutoUpdate;
             _customUpdateFeed = p.UpdateFeed ?? "";
 
+            string envLang = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_LANG");
+            LauncherLanguagePref loadedLangPref = !string.IsNullOrWhiteSpace(envLang)
+                ? LauncherStrings.ParseLanguagePref(envLang)
+                : LauncherStrings.ParseLanguagePref(p.Language);
+            bool langChanged = (loadedLangPref != _languagePref) ||
+                (LauncherStrings.ResolveEffectiveLanguage(loadedLangPref, _systemUiCultureForResolve ?? CultureInfo.CurrentUICulture) != LauncherStrings.Current);
+            _languagePref = loadedLangPref;
+            LauncherStrings.Current = LauncherStrings.ResolveEffectiveLanguage(_languagePref, _systemUiCultureForResolve ?? CultureInfo.CurrentUICulture);
+
             _loadingKbmPrefs = true;
             try {
                 SyncMouseSensUiFromState();
                 if (_chkInvertY != null) _chkInvertY.IsChecked = _mouseInvertY;
                 if (_chkAutoUpdate != null) _chkAutoUpdate.IsChecked = _autoUpdateEnabled;
+                if (_cmbLanguage != null) _cmbLanguage.SelectedIndex = (int)_languagePref;
                 SyncDisplayModeUiFromState();
             } finally {
                 _loadingKbmPrefs = false;
             }
-            RefreshHomeTelemetryStrip();
+            if (langChanged) {
+                ApplyLanguageToUi();
+            } else {
+                RefreshHomeTelemetryStrip();
+            }
         }
 
         private void SyncDisplayModeUiFromState() {
@@ -2080,7 +2161,8 @@ namespace GTA6Launcher {
                 InvertY = _mouseInvertY,
                 DisplayMode = _displayMode,
                 AutoUpdate = _autoUpdateEnabled,
-                UpdateFeed = _customUpdateFeed
+                UpdateFeed = _customUpdateFeed,
+                Language = LauncherStrings.FormatLanguagePref(_languagePref)
             };
             string body = FormatLauncherPrefsStatic(p);
             try {
@@ -2120,7 +2202,7 @@ namespace GTA6Launcher {
                 }
                 if (_lblDisplayHint != null) {
                     _lblDisplayHint.Foreground = FreezeBrush(ColPlat3);
-                    _lblDisplayHint.Text = "请输入 宽x高（偶数，640×360 ~ 7680×4320）后点击“应用”；当前生效：" + _displayMode;
+                    _lblDisplayHint.Text = LauncherStrings.F("cfg.disp.custom_prompt", _displayMode);
                 }
             }
         }
@@ -2134,7 +2216,7 @@ namespace GTA6Launcher {
             if (!TryParseDisplayModeStatic(raw, out canon, out w, out h, out err)) {
                 if (_lblDisplayHint != null) {
                     _lblDisplayHint.Foreground = FreezeBrush(ColErr);
-                    _lblDisplayHint.Text = string.Format("自定义分辨率无效（{0}），已保持为：{1}", err, _displayMode);
+                    _lblDisplayHint.Text = LauncherStrings.F("cfg.disp.custom_invalid", err, _displayMode);
                 }
                 _txtCustomRes.Text = string.Equals(_displayMode, DefaultDisplayMode, StringComparison.OrdinalIgnoreCase)
                     ? (_deskWidth + "x" + _deskHeight) : _displayMode;
@@ -2155,7 +2237,7 @@ namespace GTA6Launcher {
             if (_loadingKbmPrefs || _chkAutoUpdate == null) return;
             _autoUpdateEnabled = (_chkAutoUpdate.IsChecked == true);
             SaveLauncherPrefs();
-            AppendLog("[UPDATE] 自动更新开关变更: auto_update=" + (_autoUpdateEnabled ? "1" : "0"));
+            AppendLog(LauncherStrings.F("log.upd.toggle", _autoUpdateEnabled ? "1" : "0"));
         }
 
         internal enum UpdateCompareResult {
@@ -2202,13 +2284,13 @@ namespace GTA6Launcher {
                 error = null;
                 SkipWs();
                 if (_i >= _s.Length || _s[_i] != '{') {
-                    error = "清单 JSON 必须以对象 '{' 开头";
+                    error = LauncherStrings.T("json.root_brace");
                     return false;
                 }
                 if (!TryParseObject(out obj, out error)) return false;
                 SkipWs();
                 if (_i != _s.Length) {
-                    error = "清单 JSON 末尾存在多余内容";
+                    error = LauncherStrings.T("json.trailing");
                     return false;
                 }
                 return true;
@@ -2225,17 +2307,17 @@ namespace GTA6Launcher {
                     string key;
                     if (!TryParseString(out key, out error)) return false;
                     SkipWs();
-                    if (_i >= _s.Length || _s[_i] != ':') { error = "JSON 缺少冒号"; return false; }
+                    if (_i >= _s.Length || _s[_i] != ':') { error = LauncherStrings.T("json.colon"); return false; }
                     _i++;
                     SkipWs();
                     object val;
                     if (!TryParseValue(out val, out error)) return false;
                     dict[key] = val;
                     SkipWs();
-                    if (_i >= _s.Length) { error = "JSON 对象未闭合"; return false; }
+                    if (_i >= _s.Length) { error = LauncherStrings.T("json.obj_unclosed"); return false; }
                     if (_s[_i] == ',') { _i++; continue; }
                     if (_s[_i] == '}') { _i++; return true; }
-                    error = "JSON 对象分隔符非法";
+                    error = LauncherStrings.T("json.obj_sep");
                     return false;
                 }
             }
@@ -2252,10 +2334,10 @@ namespace GTA6Launcher {
                     if (!TryParseValue(out val, out error)) return false;
                     arr.Add(val);
                     SkipWs();
-                    if (_i >= _s.Length) { error = "JSON 数组未闭合"; return false; }
+                    if (_i >= _s.Length) { error = LauncherStrings.T("json.arr_unclosed"); return false; }
                     if (_s[_i] == ',') { _i++; continue; }
                     if (_s[_i] == ']') { _i++; return true; }
-                    error = "JSON 数组分隔符非法";
+                    error = LauncherStrings.T("json.arr_sep");
                     return false;
                 }
             }
@@ -2264,7 +2346,7 @@ namespace GTA6Launcher {
                 val = null;
                 error = null;
                 SkipWs();
-                if (_i >= _s.Length) { error = "JSON 意外结束"; return false; }
+                if (_i >= _s.Length) { error = LauncherStrings.T("json.eof"); return false; }
                 char c = _s[_i];
                 if (c == '"') {
                     string str;
@@ -2292,14 +2374,14 @@ namespace GTA6Launcher {
                     if (_s[_i] == '-') _i++;
                     int digits = 0;
                     while (_i < _s.Length && _s[_i] >= '0' && _s[_i] <= '9') { _i++; digits++; }
-                    if (digits == 0) { error = "JSON 数字格式无效"; return false; }
+                    if (digits == 0) { error = LauncherStrings.T("json.num"); return false; }
                     bool isFloat = false;
                     if (_i < _s.Length && _s[_i] == '.') {
                         isFloat = true;
                         _i++;
                         int frac = 0;
                         while (_i < _s.Length && _s[_i] >= '0' && _s[_i] <= '9') { _i++; frac++; }
-                        if (frac == 0) { error = "JSON 小数格式无效"; return false; }
+                        if (frac == 0) { error = LauncherStrings.T("json.frac"); return false; }
                     }
                     if (_i < _s.Length && (_s[_i] == 'e' || _s[_i] == 'E')) {
                         isFloat = true;
@@ -2307,7 +2389,7 @@ namespace GTA6Launcher {
                         if (_i < _s.Length && (_s[_i] == '+' || _s[_i] == '-')) _i++;
                         int exp = 0;
                         while (_i < _s.Length && _s[_i] >= '0' && _s[_i] <= '9') { _i++; exp++; }
-                        if (exp == 0) { error = "JSON 指数格式无效"; return false; }
+                        if (exp == 0) { error = LauncherStrings.T("json.exp"); return false; }
                     }
                     string numStr = _s.Substring(start, _i - start);
                     if (!isFloat) {
@@ -2322,25 +2404,25 @@ namespace GTA6Launcher {
                         val = dv;
                         return true;
                     }
-                    error = "JSON 数值溢出或无效";
+                    error = LauncherStrings.T("json.num_overflow");
                     return false;
                 }
-                error = "JSON 遇到意外字符 '" + c + "'";
+                error = LauncherStrings.F("json.unexpected_char", c);
                 return false;
             }
 
             private bool TryParseString(out string str, out string error) {
                 str = null;
                 error = null;
-                if (_i >= _s.Length || _s[_i] != '"') { error = "JSON 期望字符串"; return false; }
+                if (_i >= _s.Length || _s[_i] != '"') { error = LauncherStrings.T("json.expect_str"); return false; }
                 _i++;
                 var sb = new StringBuilder();
                 while (_i < _s.Length) {
                     char c = _s[_i++];
                     if (c == '"') { str = sb.ToString(); return true; }
-                    if (c < 0x20) { error = "JSON 字符串含未转义控制字符"; return false; }
+                    if (c < 0x20) { error = LauncherStrings.T("json.ctrl_char"); return false; }
                     if (c == '\\') {
-                        if (_i >= _s.Length) { error = "JSON 转义未闭合"; return false; }
+                        if (_i >= _s.Length) { error = LauncherStrings.T("json.esc_unclosed"); return false; }
                         char esc = _s[_i++];
                         switch (esc) {
                             case '"': sb.Append('"'); break;
@@ -2352,24 +2434,24 @@ namespace GTA6Launcher {
                             case 'r': sb.Append('\r'); break;
                             case 't': sb.Append('\t'); break;
                             case 'u':
-                                if (_s.Length - _i < 4) { error = "JSON \\u 转义长度不足"; return false; }
+                                if (_s.Length - _i < 4) { error = LauncherStrings.T("json.u_short"); return false; }
                                 ushort code;
                                 if (!ushort.TryParse(_s.Substring(_i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code)) {
-                                    error = "JSON \\u 转义非十六进制";
+                                    error = LauncherStrings.T("json.u_hex");
                                     return false;
                                 }
                                 _i += 4;
                                 sb.Append((char)code);
                                 break;
                             default:
-                                error = "JSON 未知转义字符";
+                                error = LauncherStrings.T("json.esc_unknown");
                                 return false;
                         }
                     } else {
                         sb.Append(c);
                     }
                 }
-                error = "JSON 字符串未闭合";
+                error = LauncherStrings.T("json.str_unclosed");
                 return false;
             }
         }
@@ -2388,7 +2470,7 @@ namespace GTA6Launcher {
             manifest = null;
             error = null;
             if (string.IsNullOrWhiteSpace(json)) {
-                error = "清单内容为空";
+                error = LauncherStrings.T("upd.manifest.empty");
                 return false;
             }
             string clean = json;
@@ -2402,29 +2484,29 @@ namespace GTA6Launcher {
 
             object oVer, oSeq, oUrl, oSha, oSize;
             if (!root.TryGetValue("version", out oVer) || !(oVer is string) || string.IsNullOrWhiteSpace((string)oVer)) {
-                error = "清单缺少有效 version 字段";
+                error = LauncherStrings.T("upd.manifest.no_version");
                 return false;
             }
             if (!root.TryGetValue("seq", out oSeq) || !(oSeq is long) || (long)oSeq <= 0 || (long)oSeq > int.MaxValue) {
-                error = "清单缺少有效正整数 seq 字段";
+                error = LauncherStrings.T("upd.manifest.no_seq");
                 return false;
             }
             if (!root.TryGetValue("url", out oUrl) || !(oUrl is string)) {
-                error = "清单缺少有效 url 字段";
+                error = LauncherStrings.T("upd.manifest.no_url");
                 return false;
             }
             string urlStr = ((string)oUrl).Trim();
             if (!urlStr.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
                 !urlStr.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) {
-                error = "清单 url 必须以 https:// 或 http:// 开头";
+                error = LauncherStrings.T("upd.manifest.url_scheme");
                 return false;
             }
             if (!root.TryGetValue("sha256", out oSha) || !(oSha is string) || !IsValidHexSha256Static(((string)oSha).Trim())) {
-                error = "清单缺少有效 64 位 SHA-256 字段";
+                error = LauncherStrings.T("upd.manifest.no_sha");
                 return false;
             }
             if (!root.TryGetValue("size", out oSize) || !(oSize is long) || (long)oSize <= 0 || (long)oSize > 512L * 1024L * 1024L) {
-                error = "清单缺少有效 size 字段（须在 1B..512MB 内）";
+                error = LauncherStrings.T("upd.manifest.no_size");
                 return false;
             }
 
@@ -2446,7 +2528,7 @@ namespace GTA6Launcher {
             if (!string.IsNullOrEmpty(m.Published)) {
                 DateTimeOffset dto;
                 if (!DateTimeOffset.TryParse(m.Published, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out dto)) {
-                    error = "清单 published 字段不是有效 ISO 时间";
+                    error = LauncherStrings.T("upd.manifest.bad_published");
                     return false;
                 }
             }
@@ -2507,12 +2589,12 @@ namespace GTA6Launcher {
         internal static UpdateCompareResult CompareUpdateVersionStatic(string localVersion, int localSeq, UpdateManifest remote, out string reason) {
             reason = "";
             if (remote == null || string.IsNullOrWhiteSpace(remote.Version) || remote.Seq <= 0) {
-                reason = "远端清单版本信息无效";
+                reason = LauncherStrings.T("upd.cmp.invalid");
                 return UpdateCompareResult.Invalid;
             }
             string loc = string.IsNullOrWhiteSpace(localVersion) ? "dev" : localVersion.Trim();
             if (string.Equals(loc, remote.Version, StringComparison.OrdinalIgnoreCase)) {
-                reason = "版本号一致";
+                reason = LauncherStrings.T("upd.cmp.same_ver");
                 return UpdateCompareResult.UpToDate;
             }
             if (localSeq > 0) {
@@ -2521,14 +2603,14 @@ namespace GTA6Launcher {
                     return UpdateCompareResult.UpdateAvailable;
                 }
                 if (remote.Seq == localSeq) {
-                    reason = string.Format(CultureInfo.InvariantCulture, "seq 相同 ({0})", localSeq);
+                    reason = LauncherStrings.F("upd.cmp.same_seq", localSeq);
                     return UpdateCompareResult.UpToDate;
                 }
-                reason = string.Format(CultureInfo.InvariantCulture, "远端 seq ({0}) 低于本地 ({1})，不回退", remote.Seq, localSeq);
+                reason = LauncherStrings.F("upd.cmp.older_seq", remote.Seq, localSeq);
                 return UpdateCompareResult.OlderThanLocal;
             }
             if (string.Equals(loc, "dev", StringComparison.OrdinalIgnoreCase)) {
-                reason = "开发版本无 build_meta，跳过自动更新";
+                reason = LauncherStrings.T("upd.cmp.dev_skip");
                 return UpdateCompareResult.DevSkip;
             }
             int lmaj, lmin, lpat, rmaj, rmin, rpat;
@@ -2537,17 +2619,17 @@ namespace GTA6Launcher {
                 int cmp = lmaj != rmaj ? lmaj.CompareTo(rmaj)
                     : (lmin != rmin ? lmin.CompareTo(rmin) : lpat.CompareTo(rpat));
                 if (cmp < 0) {
-                    reason = string.Format(CultureInfo.InvariantCulture, "语义版本 {0} -> {1}", loc, remote.Version);
+                    reason = LauncherStrings.F("upd.cmp.semver", loc, remote.Version);
                     return UpdateCompareResult.UpdateAvailable;
                 }
                 if (cmp == 0) {
-                    reason = "版本号一致";
+                    reason = LauncherStrings.T("upd.cmp.same_ver");
                     return UpdateCompareResult.UpToDate;
                 }
-                reason = string.Format(CultureInfo.InvariantCulture, "远端版本 ({0}) 低于本地 ({1})，不回退", remote.Version, loc);
+                reason = LauncherStrings.F("upd.cmp.older_ver", remote.Version, loc);
                 return UpdateCompareResult.OlderThanLocal;
             }
-            reason = string.Format(CultureInfo.InvariantCulture, "旧版无 seq（{0} -> {1}, seq={2}）", loc, remote.Version, remote.Seq);
+            reason = LauncherStrings.F("upd.cmp.legacy_no_seq", loc, remote.Version, remote.Seq);
             return UpdateCompareResult.UpdateAvailable;
         }
 
@@ -2562,7 +2644,7 @@ namespace GTA6Launcher {
             body = null;
             error = null;
             if (string.IsNullOrWhiteSpace(feedUrl)) {
-                error = "更新源 URL 为空";
+                error = LauncherStrings.T("upd.fetch.empty_url");
                 return false;
             }
             EnsureTlsConfigured();
@@ -2603,7 +2685,7 @@ namespace GTA6Launcher {
                         while (st != null && (n = st.Read(buf, 0, buf.Length)) > 0) {
                             total += n;
                             if (total > 1024 * 1024) {
-                                error = "清单文件超过 1 MB 上限";
+                                error = LauncherStrings.T("upd.fetch.too_large");
                                 return false;
                             }
                             ms.Write(buf, 0, n);
@@ -2614,7 +2696,7 @@ namespace GTA6Launcher {
                 }
             } catch (WebException wex) {
                 if (timedOut || wex.Status == WebExceptionStatus.Timeout) {
-                    error = "连接或请求超时";
+                    error = LauncherStrings.T("upd.fetch.timeout");
                 } else if (wex.Response is HttpWebResponse) {
                     var hresp = (HttpWebResponse)wex.Response;
                     error = "HTTP " + ((int)hresp.StatusCode).ToString(CultureInfo.InvariantCulture);
@@ -2623,7 +2705,7 @@ namespace GTA6Launcher {
                 }
                 return false;
             } catch (Exception ex) {
-                error = timedOut ? "请求超时" : ex.Message;
+                error = timedOut ? LauncherStrings.T("upd.fetch.req_timeout") : ex.Message;
                 return false;
             } finally {
                 if (deadlineTimer != null) {
@@ -2659,12 +2741,12 @@ namespace GTA6Launcher {
 
                 using (var resp = (HttpWebResponse)req.GetResponse()) {
                     if (resp.StatusCode != HttpStatusCode.OK) {
-                        error = "下载返回 HTTP " + ((int)resp.StatusCode).ToString(CultureInfo.InvariantCulture);
+                        error = LauncherStrings.F("upd.dl.http_err", (int)resp.StatusCode);
                         return false;
                     }
                     long totalBytes = resp.ContentLength > 0 ? resp.ContentLength : expectedSize;
                     if (expectedSize > 0 && resp.ContentLength > 0 && resp.ContentLength != expectedSize) {
-                        error = string.Format(CultureInfo.InvariantCulture, "下载文件大小不符（服务器={0}, 清单={1}）", resp.ContentLength, expectedSize);
+                        error = LauncherStrings.F("upd.dl.size_mismatch", resp.ContentLength, expectedSize);
                         return false;
                     }
                     long got = 0;
@@ -2676,12 +2758,12 @@ namespace GTA6Launcher {
                         int n;
                         while (src != null && (n = src.Read(buf, 0, buf.Length)) > 0) {
                             if (isCancelled != null && isCancelled()) {
-                                error = "用户取消下载";
+                                error = LauncherStrings.T("upd.dl.canceled");
                                 return false;
                             }
                             got += n;
                             if (expectedSize > 0 && got > expectedSize) {
-                                error = "下载字节数超过清单声明大小";
+                                error = LauncherStrings.T("upd.dl.size_exceeded");
                                 return false;
                             }
                             dst.Write(buf, 0, n);
@@ -2697,11 +2779,11 @@ namespace GTA6Launcher {
                         sha.TransformFinalBlock(new byte[0], 0, 0);
                         string actualSha = BitConverter.ToString(sha.Hash).Replace("-", "").ToUpperInvariant();
                         if (expectedSize > 0 && got != expectedSize) {
-                            error = string.Format(CultureInfo.InvariantCulture, "校验失败：文件不完整（{0}/{1} B）", got, expectedSize);
+                            error = LauncherStrings.F("upd.dl.incomplete", got, expectedSize);
                             return false;
                         }
                         if (!string.Equals(actualSha, (expectedSha256 ?? "").Trim(), StringComparison.OrdinalIgnoreCase)) {
-                            error = string.Format(CultureInfo.InvariantCulture, "校验失败：SHA-256 不匹配（实际 {0}）", actualSha.Substring(0, Math.Min(12, actualSha.Length)));
+                            error = LauncherStrings.F("upd.dl.sha_mismatch", actualSha.Substring(0, Math.Min(12, actualSha.Length)));
                             return false;
                         }
                         if (logFn != null) {
@@ -2711,7 +2793,7 @@ namespace GTA6Launcher {
                     }
                 }
             } catch (Exception ex) {
-                error = "下载失败：" + ex.Message;
+                error = LauncherStrings.F("upd.dl.failed", ex.Message);
                 return false;
             } finally {
                 if (error != null) {
@@ -2747,13 +2829,13 @@ namespace GTA6Launcher {
             normalizedRel = null;
             error = null;
             if (string.IsNullOrWhiteSpace(rawEntryName)) {
-                error = "ZIP 条目路径为空";
+                error = LauncherStrings.T("upd.zip.empty_path");
                 return false;
             }
             if (rawEntryName.StartsWith("/", StringComparison.Ordinal) ||
                 rawEntryName.StartsWith("\\", StringComparison.Ordinal) ||
                 rawEntryName.IndexOf(':') >= 0) {
-                error = "ZIP 条目包含绝对路径或盘符: " + rawEntryName;
+                error = LauncherStrings.F("upd.zip.abs_path", rawEntryName);
                 return false;
             }
             string[] segs = rawEntryName.Split(new[] { '/', '\\' }, StringSplitOptions.None);
@@ -2762,17 +2844,17 @@ namespace GTA6Launcher {
                 string seg = segs[i];
                 if (seg.Length == 0) {
                     if (i == segs.Length - 1) continue; // trailing slash = directory entry
-                    error = "ZIP 条目含非法空路径段: " + rawEntryName;
+                    error = LauncherStrings.F("upd.zip.empty_seg", rawEntryName);
                     return false;
                 }
                 if (seg == "." || seg == "..") {
-                    error = "ZIP 条目存在路径穿越（zip-slip）: " + rawEntryName;
+                    error = LauncherStrings.F("upd.zip.traversal", rawEntryName);
                     return false;
                 }
                 clean.Add(seg);
             }
             if (clean.Count == 0) {
-                error = "ZIP 条目路径无效: " + rawEntryName;
+                error = LauncherStrings.F("upd.zip.invalid_path", rawEntryName);
                 return false;
             }
             normalizedRel = string.Join("/", clean.ToArray());
@@ -2801,20 +2883,20 @@ namespace GTA6Launcher {
         internal static bool ValidateStagedPackageShapeStatic(string stagingDir, string expectedVersion, out string error) {
             error = null;
             if (string.IsNullOrEmpty(stagingDir) || !Directory.Exists(stagingDir)) {
-                error = "暂存目录不存在";
+                error = LauncherStrings.T("upd.stage.missing_dir");
                 return false;
             }
             for (int i = 0; i < RequiredPackageFiles.Length; i++) {
                 string full = Path.Combine(stagingDir, RequiredPackageFiles[i].Replace('/', Path.DirectorySeparatorChar));
                 if (!File.Exists(full) || new FileInfo(full).Length <= 0) {
-                    error = "包结构不完整，缺少必要文件: " + RequiredPackageFiles[i];
+                    error = LauncherStrings.F("upd.stage.missing_file", RequiredPackageFiles[i]);
                     return false;
                 }
             }
             if (!string.IsNullOrWhiteSpace(expectedVersion)) {
                 string stagedVer = File.ReadAllText(Path.Combine(stagingDir, "version.txt"), Encoding.UTF8).Trim();
                 if (!string.Equals(stagedVer, expectedVersion.Trim(), StringComparison.OrdinalIgnoreCase)) {
-                    error = string.Format(CultureInfo.InvariantCulture, "包内 version.txt ({0}) 与清单 ({1}) 不一致", stagedVer, expectedVersion);
+                    error = LauncherStrings.F("upd.stage.ver_mismatch", stagedVer, expectedVersion);
                     return false;
                 }
             }
@@ -2838,12 +2920,12 @@ namespace GTA6Launcher {
                         bool isDir = entry.FullName.EndsWith("/", StringComparison.Ordinal) || entry.FullName.EndsWith("\\", StringComparison.Ordinal);
                         if (isDir) continue;
                         if (!IsAllowedPackageMemberStatic(normRel)) {
-                            error = "包内包含不允许的条目或路径: " + normRel;
+                            error = LauncherStrings.F("upd.stage.disallowed", normRel);
                             return false;
                         }
                         string dest = Path.GetFullPath(Path.Combine(stagingDir, normRel.Replace('/', Path.DirectorySeparatorChar)));
                         if (!dest.StartsWith(stagingFull, StringComparison.OrdinalIgnoreCase)) {
-                            error = "ZIP 条目目标越界（zip-slip）: " + entry.FullName;
+                            error = LauncherStrings.F("upd.stage.zipslip_dest", entry.FullName);
                             return false;
                         }
                     }
@@ -2864,7 +2946,7 @@ namespace GTA6Launcher {
                 }
                 return true;
             } catch (Exception ex) {
-                error = "解包或校验失败：" + ex.Message;
+                error = LauncherStrings.F("upd.stage.extract_err", ex.Message);
                 return false;
             } finally {
                 if (error != null) {
@@ -2898,7 +2980,7 @@ namespace GTA6Launcher {
             backupDir = null;
             error = null;
             if (isBusy) {
-                error = "转译进行中或游戏运行中，暂不应用更新（待空闲或下次启动后再应用）";
+                error = LauncherStrings.T("upd.apply.busy");
                 if (logFn != null) logFn("[UPDATE] APPLY_BLOCKED_BUSY");
                 return false;
             }
@@ -2914,7 +2996,7 @@ namespace GTA6Launcher {
             foreach (string f in Directory.GetFiles(stageFull, "*", SearchOption.AllDirectories)) {
                 string rel = f.Substring(stageFull.Length + 1).Replace('\\', '/');
                 if (!IsAllowedPackageMemberStatic(rel)) {
-                    error = "暂存目录包含不允许替换的文件: " + rel;
+                    error = LauncherStrings.F("upd.apply.disallowed", rel);
                     return false;
                 }
                 relFiles.Add(rel);
@@ -2970,7 +3052,7 @@ namespace GTA6Launcher {
                 try { Directory.Delete(stageFull, true); } catch { }
                 return true;
             } catch (Exception ex) {
-                error = "替换失败并已回滚：" + ex.Message;
+                error = LauncherStrings.F("upd.apply.rollback", ex.Message);
                 if (logFn != null) logFn("[UPDATE] APPLY_ERROR -> rolling back: " + ex.Message);
                 for (int i = newlyCreated.Count - 1; i >= 0; i--) {
                     try {
@@ -3020,9 +3102,24 @@ namespace GTA6Launcher {
             } catch { }
         }
 
-        private void SetUpdateUiStatus(string text, UiSemanticTone tone, bool showApplyBtn) {
+        private void SetUpdateUiStatus(
+            UpdateUiStateKind kind,
+            string text,
+            UiSemanticTone tone,
+            bool showApplyBtn,
+            bool isManual = false,
+            string targetVer = "",
+            int pct = 0,
+            string detail = "")
+        {
             RunOnUi(delegate {
                 if (_isClosingOrClosed) return;
+                _lastUpdateUiKind = kind;
+                _lastUpdateUiTone = tone;
+                _lastUpdateUiManual = isManual;
+                _lastUpdateUiTargetVer = targetVer ?? "";
+                _lastUpdateUiPct = pct;
+                _lastUpdateUiDetail = detail ?? "";
                 if (_lblUpdateStatus != null) {
                     _lblUpdateStatus.Text = text;
                     _lblUpdateStatus.Foreground = FreezeBrush(ToneToColor(tone));
@@ -3034,7 +3131,7 @@ namespace GTA6Launcher {
                 if (_btnCheckUpdate != null) {
                     _btnCheckUpdate.IsEnabled = !_updateInProgress;
                 }
-                UpdateTopUpdatePillVisual(text, tone, showApplyBtn);
+                UpdateTopUpdatePillVisual(kind, tone, showApplyBtn);
             });
         }
 
@@ -3054,7 +3151,7 @@ namespace GTA6Launcher {
             string envFeed = Environment.GetEnvironmentVariable("GTA6_UPDATE_FEED");
             string feedUrl = ResolveUpdateFeedUrlStatic(_cliUpdateFeed, envFeed, _customUpdateFeed);
 
-            SetUpdateUiStatus("检查更新中…", UiSemanticTone.Info, false);
+            SetUpdateUiStatus(UpdateUiStateKind.Checking, LauncherStrings.T("upd.ui.checking"), UiSemanticTone.Info, false, isManual);
             AppendLog(string.Format(CultureInfo.InvariantCulture,
                 "[UPDATE] CHECK_START manual={0} auto_apply={1} local_ver={2} local_seq={3} feed={4}",
                 isManual ? 1 : 0, autoApplyAndRestart ? 1 : 0, _version, _localBuildSeq, feedUrl));
@@ -3068,9 +3165,9 @@ namespace GTA6Launcher {
                     if (!FetchManifestJsonStatic(feedUrl, 5000, 15000, out json, out fetchErr)) {
                         AppendLog("[UPDATE] CHECK_FAILED: " + fetchErr);
                         string uiMsg = isManual
-                            ? ("检查失败：" + fetchErr)
-                            : string.Format("当前版本：{0}（离线/检查失败）", _version);
-                        SetUpdateUiStatus(uiMsg, UiSemanticTone.Neutral, false);
+                            ? LauncherStrings.F("upd.ui.check_fail_manual", fetchErr)
+                            : LauncherStrings.F("upd.ui.check_fail_auto", _version);
+                        SetUpdateUiStatus(UpdateUiStateKind.OfflineOrFailed, uiMsg, UiSemanticTone.Neutral, false, isManual, "", 0, fetchErr);
                         exitCode = 1;
                         return;
                     }
@@ -3080,9 +3177,9 @@ namespace GTA6Launcher {
                     if (!TryParseUpdateManifestJsonStatic(json, out manifest, out parseErr)) {
                         AppendLog("[UPDATE] MANIFEST_INVALID: " + parseErr);
                         string uiMsg = isManual
-                            ? ("清单无效：" + parseErr)
-                            : string.Format("当前版本：{0}（清单解析失败）", _version);
-                        SetUpdateUiStatus(uiMsg, UiSemanticTone.Error, false);
+                            ? LauncherStrings.F("upd.ui.manifest_fail_manual", parseErr)
+                            : LauncherStrings.F("upd.ui.manifest_fail_auto", _version);
+                        SetUpdateUiStatus(UpdateUiStateKind.ManifestInvalid, uiMsg, UiSemanticTone.Error, false, isManual, "", 0, parseErr);
                         exitCode = 1;
                         return;
                     }
@@ -3094,18 +3191,18 @@ namespace GTA6Launcher {
                         cmp, _version, _localBuildSeq, manifest.Version, manifest.Seq, cmpReason));
 
                     if (cmp == UpdateCompareResult.UpToDate || cmp == UpdateCompareResult.OlderThanLocal) {
-                        SetUpdateUiStatus(string.Format("已是最新（{0}）", _version), UiSemanticTone.Success, false);
+                        SetUpdateUiStatus(UpdateUiStateKind.UpToDate, LauncherStrings.F("upd.ui.uptodate", _version), UiSemanticTone.Success, false, isManual);
                         exitCode = 0;
                         return;
                     }
                     if (cmp == UpdateCompareResult.DevSkip || cmp == UpdateCompareResult.Invalid) {
-                        SetUpdateUiStatus(string.Format("当前版本：{0}（{1}）", _version, cmpReason), UiSemanticTone.Neutral, false);
+                        SetUpdateUiStatus(UpdateUiStateKind.DevOrOlder, LauncherStrings.F("upd.ui.ver_reason", _version, cmpReason), UiSemanticTone.Neutral, false, isManual, "", 0, cmpReason);
                         exitCode = 0;
                         return;
                     }
 
                     // Update available -> download, verify SHA-256, and stage into update/staging_<ver>
-                    SetUpdateUiStatus(string.Format("发现新版本 {0} → {1}，下载中 0%…", _version, manifest.Version), UiSemanticTone.Info, false);
+                    SetUpdateUiStatus(UpdateUiStateKind.Downloading, LauncherStrings.F("upd.ui.downloading", _version, manifest.Version, 0), UiSemanticTone.Info, false, isManual, manifest.Version, 0);
                     string updDir = Path.Combine(_rootDir, "update");
                     Directory.CreateDirectory(updDir);
                     string partPath = Path.Combine(updDir, "download_" + SanitizeTagStatic(manifest.Version) + ".zip.part");
@@ -3119,28 +3216,32 @@ namespace GTA6Launcher {
                         30000,
                         delegate(int pct, long got, long tot) {
                             SetUpdateUiStatus(
-                                string.Format(CultureInfo.InvariantCulture, "发现新版本 {0} → {1}，下载中 {2}%…", _version, manifest.Version, pct),
+                                UpdateUiStateKind.Downloading,
+                                LauncherStrings.F("upd.ui.downloading", _version, manifest.Version, pct),
                                 UiSemanticTone.Info,
-                                false);
+                                false,
+                                isManual,
+                                manifest.Version,
+                                pct);
                         },
                         delegate { return _updateCancelRequested; },
                         AppendLog,
                         out dlErr);
                     if (!dlOk) {
                         AppendLog("[UPDATE] DOWNLOAD_FAILED: " + dlErr);
-                        SetUpdateUiStatus("更新失败：" + dlErr, UiSemanticTone.Error, false);
+                        SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.F("upd.ui.failed", dlErr), UiSemanticTone.Error, false, isManual, manifest.Version, 0, dlErr);
                         exitCode = 1;
                         return;
                     }
 
-                    SetUpdateUiStatus(string.Format("正在校验并解包 {0}…", manifest.Version), UiSemanticTone.Info, false);
+                    SetUpdateUiStatus(UpdateUiStateKind.Verifying, LauncherStrings.F("upd.ui.verifying", manifest.Version), UiSemanticTone.Info, false, isManual, manifest.Version);
                     string stagingDir = Path.Combine(updDir, "staging_" + SanitizeTagStatic(manifest.Version));
                     string extErr;
                     bool extOk = ExtractAndValidatePackageStatic(partPath, stagingDir, manifest.Version, out extErr);
                     try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
                     if (!extOk) {
                         AppendLog("[UPDATE] STAGE_FAILED: " + extErr);
-                        SetUpdateUiStatus("更新失败：" + extErr, UiSemanticTone.Error, false);
+                        SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.F("upd.ui.failed", extErr), UiSemanticTone.Error, false, isManual, manifest.Version, 0, extErr);
                         exitCode = 1;
                         return;
                     }
@@ -3158,18 +3259,17 @@ namespace GTA6Launcher {
                         return;
                     }
 
-                    string readyMsg = string.Format("更新就绪（{0} → {1}），点“重启更新”生效", _version, manifest.Version);
-                    SetUpdateUiStatus(readyMsg, UiSemanticTone.Success, true);
+                    string readyMsg = LauncherStrings.F("upd.ui.ready", _version, manifest.Version);
+                    SetUpdateUiStatus(UpdateUiStateKind.ReadyToApply, readyMsg, UiSemanticTone.Success, true, isManual, manifest.Version);
 
                     if (isManual && !_busy) {
                         RunOnUi(delegate {
                             if (_busy) return;
-                            string noteLine = string.IsNullOrWhiteSpace(manifest.Notes) ? "" : ("\n更新内容：" + manifest.Notes);
+                            string noteLine = string.IsNullOrWhiteSpace(manifest.Notes) ? "" : LauncherStrings.F("msg.upd_apply.notes", manifest.Notes);
                             var ans = MessageBox.Show(
                                 this,
-                                string.Format("已下载并校验通过新版本：{0} → {1}{2}\n\n仅替换启动器目录小文件，绝不触碰您的游戏转译目录。\n是否立即应用更新并重启启动器？",
-                                    _version, manifest.Version, noteLine),
-                                "应用更新",
+                                LauncherStrings.F("msg.upd_apply.body", _version, manifest.Version, noteLine),
+                                LauncherStrings.T("msg.upd_apply.title"),
                                 MessageBoxButton.YesNo,
                                 MessageBoxImage.Information);
                             if (ans == MessageBoxResult.Yes) {
@@ -3203,7 +3303,7 @@ namespace GTA6Launcher {
             if (_busy) {
                 AppendLog("[UPDATE] APPLY_DEFERRED: launcher is busy (conversion or game running)");
                 if (interactive) {
-                    MessageBox.Show(this, "当前正在转译或运行游戏，暂不可应用更新。\n请等待结束后再点击“重启更新”。", "暂不可更新", MessageBoxButton.OK, MessageBoxImage.Information);
+                    MessageBox.Show(this, LauncherStrings.T("msg.upd_busy.body"), LauncherStrings.T("msg.upd_busy.title"), MessageBoxButton.OK, MessageBoxImage.Information);
                 } else if (_autoUpdateApply) {
                     AutoExitCode = 1;
                     this.Close();
@@ -3217,7 +3317,7 @@ namespace GTA6Launcher {
                 stagingDir = _stagedDir;
             }
             if (manifest == null || string.IsNullOrEmpty(stagingDir) || !Directory.Exists(stagingDir)) {
-                SetUpdateUiStatus("未找到已就绪的更新包，请重新检查更新", UiSemanticTone.Error, false);
+                SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.T("upd.ui.no_staged"), UiSemanticTone.Error, false);
                 if (!interactive && _autoUpdateApply) { AutoExitCode = 1; this.Close(); }
                 return;
             }
@@ -3226,9 +3326,9 @@ namespace GTA6Launcher {
             string applyErr;
             bool ok = ApplyStagedUpdateStatic(_rootDir, stagingDir, _version, manifest.Version, _busy, AppendLog, out backupDir, out applyErr, null);
             if (!ok) {
-                SetUpdateUiStatus("更新失败：" + applyErr, UiSemanticTone.Error, false);
+                SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.F("upd.ui.failed", applyErr), UiSemanticTone.Error, false, true, manifest.Version, 0, applyErr);
                 if (interactive) {
-                    MessageBox.Show(this, "应用更新失败（已自动回滚保留原版本）：\n" + applyErr, "更新失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                    MessageBox.Show(this, LauncherStrings.F("msg.upd_fail.body", applyErr), LauncherStrings.T("msg.upd_fail.title"), MessageBoxButton.OK, MessageBoxImage.Error);
                 } else if (_autoUpdateApply) {
                     AutoExitCode = 1;
                     this.Close();
@@ -3257,7 +3357,7 @@ namespace GTA6Launcher {
                 this.Close();
             } catch (Exception ex) {
                 AppendLog("[UPDATE] RELAUNCH_FAILED: " + ex.Message);
-                SetUpdateUiStatus("更新已替换完成，请手动重新打开启动器", UiSemanticTone.Success, false);
+                SetUpdateUiStatus(UpdateUiStateKind.RelaunchManual, LauncherStrings.T("upd.ui.relaunch_manual"), UiSemanticTone.Success, false);
                 if (!interactive && _autoUpdateApply) { AutoExitCode = 1; this.Close(); }
             }
         }
@@ -3266,13 +3366,13 @@ namespace GTA6Launcher {
             if (!_outputValid || string.IsNullOrEmpty(_outputDir)) {
                 _diskOk = false;
                 _diskTone = UiSemanticTone.Warning;
-                if (_lblDiskTitle != null) _lblDiskTitle.Text = "未选择转译目录";
+                if (_lblDiskTitle != null) _lblDiskTitle.Text = LauncherStrings.T("disk.title.unset");
                 if (_lblDiskInfo != null) {
-                    _lblDiskInfo.Text = "请先选择游戏转译目录（需预留 ≥ 320 GB，建议非系统盘 SSD）";
+                    _lblDiskInfo.Text = LauncherStrings.T("disk.info.unset");
                     _lblDiskInfo.Foreground = FreezeBrush(ColWarn);
                 }
                 if (_lblDiskBadge != null) {
-                    _lblDiskBadge.Text = "待选";
+                    _lblDiskBadge.Text = LauncherStrings.T("hw.badge.disk_unset");
                     _lblDiskBadge.Foreground = FreezeBrush(ColWarn);
                 }
                 RefreshHomeTelemetryStrip();
@@ -3289,51 +3389,49 @@ namespace GTA6Launcher {
                 double needGb = neededRemaining / (1024.0 * 1024.0 * 1024.0);
                 string kindTag = !string.IsNullOrEmpty(_targetDriveKind) && _targetDriveKind != "Unknown" ? ("[" + _targetDriveKind + "] ") : "";
                 if (_lblDiskTitle != null) {
-                    _lblDiskTitle.Text = string.Format(CultureInfo.InvariantCulture, "目标盘 {0} {1}· {2:F1} GB", rootPath, kindTag, freeGb);
+                    _lblDiskTitle.Text = LauncherStrings.F("disk.title.fmt", rootPath, kindTag, freeGb);
                 }
                 if (IsConversionDone()) {
                     _diskTone = UiSemanticTone.Success;
                     if (_lblDiskInfo != null) {
-                        _lblDiskInfo.Text = "已完成转译，剩余空间充足";
+                        _lblDiskInfo.Text = LauncherStrings.T("disk.info.done");
                         _lblDiskInfo.Foreground = FreezeBrush(ColPlat2);
                     }
                     if (_lblDiskBadge != null) {
-                        _lblDiskBadge.Text = "就绪";
+                        _lblDiskBadge.Text = LauncherStrings.T("hw.badge.disk_ready");
                         _lblDiskBadge.Foreground = FreezeBrush(ColEmeraldBright);
                     }
                 } else if (_diskOk) {
                     _diskTone = UiSemanticTone.Success;
                     if (_lblDiskInfo != null) {
-                        _lblDiskInfo.Text = string.Format(CultureInfo.InvariantCulture, "需预留约 {0:F1} GB — 空间充足", needGb);
+                        _lblDiskInfo.Text = LauncherStrings.F("disk.info.ok", needGb);
                         _lblDiskInfo.Foreground = FreezeBrush(ColPlat2);
                     }
                     if (_lblDiskBadge != null) {
-                        _lblDiskBadge.Text = "充足";
+                        _lblDiskBadge.Text = LauncherStrings.T("hw.badge.disk_ok");
                         _lblDiskBadge.Foreground = FreezeBrush(ColEmeraldBright);
                     }
                 } else {
                     _diskTone = UiSemanticTone.Error;
                     if (_lblDiskInfo != null) {
-                        _lblDiskInfo.Text = string.Format(CultureInfo.InvariantCulture,
-                            "不足所需的约 {0:F1} GB（还差 {1:F1} GB），请改选空间充足的硬盘！",
-                            needGb, needGb - freeGb);
+                        _lblDiskInfo.Text = LauncherStrings.F("disk.info.low", needGb, needGb - freeGb);
                         _lblDiskInfo.Foreground = FreezeBrush(ColErr);
                     }
                     if (_lblDiskBadge != null) {
-                        _lblDiskBadge.Text = "不足";
+                        _lblDiskBadge.Text = LauncherStrings.T("hw.badge.disk_low");
                         _lblDiskBadge.Foreground = FreezeBrush(ColErr);
                     }
                 }
             } catch (Exception ex) {
                 _diskOk = false;
                 _diskTone = UiSemanticTone.Error;
-                if (_lblDiskTitle != null) _lblDiskTitle.Text = "磁盘检测失败";
+                if (_lblDiskTitle != null) _lblDiskTitle.Text = LauncherStrings.T("disk.title.err");
                 if (_lblDiskInfo != null) {
-                    _lblDiskInfo.Text = "检测失败（" + ex.Message + "）";
+                    _lblDiskInfo.Text = LauncherStrings.F("disk.info.err", ex.Message);
                     _lblDiskInfo.Foreground = FreezeBrush(ColErr);
                 }
                 if (_lblDiskBadge != null) {
-                    _lblDiskBadge.Text = "异常";
+                    _lblDiskBadge.Text = LauncherStrings.T("hw.badge.err");
                     _lblDiskBadge.Foreground = FreezeBrush(ColErr);
                 }
             }
@@ -3353,7 +3451,7 @@ namespace GTA6Launcher {
 
         private void OnBrowseClicked(object sender, EventArgs e) {
             using (var dlg = new WinForms.FolderBrowserDialog()) {
-                dlg.Description = "请选择 1.0.2.1 原始游戏目录（包含 shaders.rpf 与 levels.rpf）";
+                dlg.Description = LauncherStrings.T("dlg.browse_source");
                 dlg.ShowNewFolderButton = false;
                 if (!string.IsNullOrEmpty(_txtSource.Text) && Directory.Exists(_txtSource.Text)) {
                     dlg.SelectedPath = _txtSource.Text;
@@ -3366,7 +3464,7 @@ namespace GTA6Launcher {
 
         private void OnBrowseOutputClicked(object sender, EventArgs e) {
             using (var dlg = new WinForms.FolderBrowserDialog()) {
-                dlg.Description = "请选择游戏转译输出目录（将在此目录创建 assets\\ 与 build\\，建议选非系统盘 SSD 且剩余空间 ≥ 320 GB）";
+                dlg.Description = LauncherStrings.T("dlg.browse_output");
                 dlg.ShowNewFolderButton = true;
                 if (!string.IsNullOrEmpty(_txtOutput.Text) && Directory.Exists(_txtOutput.Text)) {
                     dlg.SelectedPath = _txtOutput.Text;
@@ -3438,13 +3536,13 @@ namespace GTA6Launcher {
             string raw = (_txtOutput.Text ?? "").Trim();
             if (raw.Length == 0) {
                 ResetOutputPaths();
-                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = "未选择";
+                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = LauncherStrings.T("badge.unset");
                 string pkgRisk;
                 if (IsRiskyOutputLocation(_rootDir, out pkgRisk)) {
-                    _lblOutputStatus.Text = string.Format("提示：启动器位于{0}，请点“浏览…”选独立转译目录", pkgRisk);
+                    _lblOutputStatus.Text = LauncherStrings.F("val.out.hint_risky_launcher", pkgRisk);
                     _lblOutputStatus.Foreground = FreezeBrush(ColWarn);
                 } else {
-                    _lblOutputStatus.Text = "请选择转译产物存放目录（需预留 ≥ 320 GB）";
+                    _lblOutputStatus.Text = LauncherStrings.T("cfg.output.prompt_reserve");
                     _lblOutputStatus.Foreground = FreezeBrush(ColPlat2);
                 }
                 RefreshDiskSpace();
@@ -3461,9 +3559,9 @@ namespace GTA6Launcher {
 
             if (outFull.Length == 0 || string.IsNullOrEmpty(driveRoot)) {
                 ResetOutputPaths();
-                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = "路径无效";
-                _outputError = "转译目录格式无效，请选择本地磁盘上的完整目录路径（例如 E:\\doomsday）。";
-                _lblOutputStatus.Text = "错误：" + _outputError;
+                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = LauncherStrings.T("badge.bad_path");
+                _outputError = LauncherStrings.T("val.out.invalid_fmt");
+                _lblOutputStatus.Text = LauncherStrings.F("val.err_prefix", _outputError);
                 _lblOutputStatus.Foreground = FreezeBrush(ColErr);
                 RefreshDiskSpace();
                 return;
@@ -3471,9 +3569,9 @@ namespace GTA6Launcher {
 
             if (string.Equals(outFull.TrimEnd('\\'), driveRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) {
                 ResetOutputPaths();
-                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = "禁选根目录";
-                _outputError = "请不要直接选择磁盘根目录（例如 " + driveRoot + "），请新建或选择一个子文件夹（例如 " + Path.Combine(driveRoot, "doomsday") + "）。";
-                _lblOutputStatus.Text = "错误：" + _outputError;
+                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = LauncherStrings.T("badge.no_root");
+                _outputError = LauncherStrings.F("val.out.no_drive_root", driveRoot, Path.Combine(driveRoot, "doomsday"));
+                _lblOutputStatus.Text = LauncherStrings.F("val.err_prefix", _outputError);
                 _lblOutputStatus.Foreground = FreezeBrush(ColErr);
                 RefreshDiskSpace();
                 return;
@@ -3483,18 +3581,18 @@ namespace GTA6Launcher {
                 var di = new DriveInfo(driveRoot);
                 if (!di.IsReady) {
                     ResetOutputPaths();
-                    if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = "盘符未就绪";
-                    _outputError = "磁盘 " + driveRoot + " 尚未就绪或不存在，请选择可用的本地硬盘。";
-                    _lblOutputStatus.Text = "错误：" + _outputError;
+                    if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = LauncherStrings.T("badge.drive_not_ready");
+                    _outputError = LauncherStrings.F("val.out.drive_not_ready", driveRoot);
+                    _lblOutputStatus.Text = LauncherStrings.F("val.err_prefix", _outputError);
                     _lblOutputStatus.Foreground = FreezeBrush(ColErr);
                     RefreshDiskSpace();
                     return;
                 }
             } catch {
                 ResetOutputPaths();
-                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = "盘符无效";
-                _outputError = "磁盘 " + driveRoot + " 不存在或不可访问，请重新选择游戏转译目录。";
-                _lblOutputStatus.Text = "错误：" + _outputError;
+                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = LauncherStrings.T("badge.bad_drive");
+                _outputError = LauncherStrings.F("val.out.drive_invalid", driveRoot);
+                _lblOutputStatus.Text = LauncherStrings.F("val.err_prefix", _outputError);
                 _lblOutputStatus.Foreground = FreezeBrush(ColErr);
                 RefreshDiskSpace();
                 return;
@@ -3508,9 +3606,9 @@ namespace GTA6Launcher {
                     IsPathInsideOrEqual(outFull, _pkgAssetsDir) ||
                     IsPathInsideOrEqual(outFull, Path.Combine(_rootDir, "build"))) {
                     ResetOutputPaths();
-                    if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = "禁止嵌套";
-                    _outputError = "转译目录不能放在启动器内部子目录（tools/scripts/assets/build）中，请另选独立文件夹。";
-                    _lblOutputStatus.Text = "错误：" + _outputError;
+                    if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = LauncherStrings.T("badge.no_nest");
+                    _outputError = LauncherStrings.T("val.out.no_nested");
+                    _lblOutputStatus.Text = LauncherStrings.F("val.err_prefix", _outputError);
                     _lblOutputStatus.Foreground = FreezeBrush(ColErr);
                     RefreshDiskSpace();
                     return;
@@ -3520,9 +3618,9 @@ namespace GTA6Launcher {
             string srcRaw = (_txtSource.Text ?? "").Trim();
             if (srcRaw.Length > 0 && IsPathOverlapping(outFull, srcRaw)) {
                 ResetOutputPaths();
-                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = "目录重叠";
-                _outputError = "游戏转译目录与原件目录重叠！请选择独立目录，避免污染 1.0.2.1 游戏原件。";
-                _lblOutputStatus.Text = "错误：" + _outputError;
+                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = LauncherStrings.T("badge.overlap");
+                _outputError = LauncherStrings.T("val.out.overlap");
+                _lblOutputStatus.Text = LauncherStrings.F("val.err_prefix", _outputError);
                 _lblOutputStatus.Foreground = FreezeBrush(ColErr);
                 RefreshDiskSpace();
                 return;
@@ -3548,9 +3646,9 @@ namespace GTA6Launcher {
 
             CheckInstallPathLength();
             if (!_pathLenOk) {
-                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = "路径过长";
+                if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = LauncherStrings.T("badge.too_long");
                 _outputError = _pathLenError;
-                _lblOutputStatus.Text = "错误：" + _pathLenError;
+                _lblOutputStatus.Text = LauncherStrings.F("val.err_prefix", _pathLenError);
                 _lblOutputStatus.Foreground = FreezeBrush(ColErr);
                 RefreshDiskSpace();
                 return;
@@ -3560,25 +3658,28 @@ namespace GTA6Launcher {
             _outputIsRisky = IsRiskyOutputLocation(_outputDir, out _outputRiskReason);
             _outputValid = true;
             if (_lblOutputDriveBadge != null) {
-                _lblOutputDriveBadge.Text = (!string.IsNullOrEmpty(_targetDriveKind) && _targetDriveKind != "Unknown") ? _targetDriveKind : "分离存放";
+                _lblOutputDriveBadge.Text = (!string.IsNullOrEmpty(_targetDriveKind) && _targetDriveKind != "Unknown")
+                    ? _targetDriveKind
+                    : LauncherStrings.T("cfg.output.tag");
             }
             RefreshDiskSpace();
 
             bool hasExisting = HasExistingCookedData(_outputDir);
             if (hasExisting) {
                 int doneSteps = CountCompletedSteps();
-                _lblOutputStatus.Text = string.Format("✓ 已有转译目录（{0}，{1}/{2} 步就绪）",
-                    _targetDriveKind, doneSteps, TotalSteps);
+                _lblOutputStatus.Text = LauncherStrings.F("val.out.existing", _targetDriveKind, doneSteps, TotalSteps);
                 _lblOutputStatus.Foreground = FreezeBrush(ColEmeraldBright);
             } else if (_outputIsRisky) {
-                _lblOutputStatus.Text = string.Format("注意：位于{0}，建议改到其他空间充足的硬盘", _outputRiskReason);
+                _lblOutputStatus.Text = LauncherStrings.F("val.out.risky_warn", _outputRiskReason);
                 _lblOutputStatus.Foreground = FreezeBrush(ColWarn);
             } else if (_outputAutoRecommended) {
-                _lblOutputStatus.Text = string.Format("✓ 已推荐 {0} 独立转译目录", _targetDriveKind);
+                _lblOutputStatus.Text = LauncherStrings.F("val.out.recommended", _targetDriveKind);
                 _lblOutputStatus.Foreground = FreezeBrush(ColEmeraldBright);
             } else {
-                string sameNote = string.Equals(outFull, rootNorm, StringComparison.OrdinalIgnoreCase) ? "与启动器同目录" : "独立转译目录";
-                _lblOutputStatus.Text = string.Format("✓ {0} [{1}]", sameNote, _targetDriveKind);
+                string sameNote = LauncherStrings.T(string.Equals(outFull, rootNorm, StringComparison.OrdinalIgnoreCase)
+                    ? "val.out.same_dir"
+                    : "val.out.separate_dir");
+                _lblOutputStatus.Text = LauncherStrings.F("val.out.ok_fmt", sameNote, _targetDriveKind);
                 _lblOutputStatus.Foreground = FreezeBrush(ColEmeraldBright);
             }
         }
@@ -3590,36 +3691,36 @@ namespace GTA6Launcher {
 
             string raw = (_txtSource.Text ?? "").Trim();
             if (raw.Length == 0) {
-                _lblSourceStatus.Text = "请选择原版 1.0.2.1 游戏目录（含 shaders.rpf 与 levels.rpf）";
+                _lblSourceStatus.Text = LauncherStrings.T("cfg.source.prompt_files");
                 _lblSourceStatus.Foreground = FreezeBrush(ColPlat2);
                 return;
             }
             if (!Directory.Exists(raw)) {
-                _sourceError = "目录不存在，请重新选择 1.0.2.1 原版游戏目录。";
-                _lblSourceStatus.Text = "错误：" + _sourceError;
+                _sourceError = LauncherStrings.T("val.src.not_exist");
+                _lblSourceStatus.Text = LauncherStrings.F("val.err_prefix", _sourceError);
                 _lblSourceStatus.Foreground = FreezeBrush(ColErr);
                 ShowError(_sourceError);
                 return;
             }
             string srcFull = Path.GetFullPath(raw).TrimEnd('\\', '/');
             if (IsPathOverlapping(srcFull, _rootDir)) {
-                _sourceError = "原件目录与启动器所在目录重叠！请将本测试包解压到独立目录，不要放在原件目录里面。";
-                _lblSourceStatus.Text = "错误：" + _sourceError;
+                _sourceError = LauncherStrings.T("val.src.overlap_launcher");
+                _lblSourceStatus.Text = LauncherStrings.F("val.err_prefix", _sourceError);
                 _lblSourceStatus.Foreground = FreezeBrush(ColErr);
                 ShowError(_sourceError);
                 return;
             }
             string outRaw = (_txtOutput != null ? (_txtOutput.Text ?? "").Trim() : "");
             if (outRaw.Length > 0 && IsPathOverlapping(srcFull, outRaw)) {
-                _sourceError = "原件目录与游戏转译目录重叠！请将游戏转译目录选为独立文件夹，避免污染原件目录。";
-                _lblSourceStatus.Text = "错误：" + _sourceError;
+                _sourceError = LauncherStrings.T("val.src.overlap_output");
+                _lblSourceStatus.Text = LauncherStrings.F("val.err_prefix", _sourceError);
                 _lblSourceStatus.Foreground = FreezeBrush(ColErr);
                 ShowError(_sourceError);
                 return;
             }
             if (_inputs.Count == 0) {
-                _sourceError = "缺少 scripts\\inputs.csv 清单文件，请重新完整解压测试包。";
-                _lblSourceStatus.Text = "错误：" + _sourceError;
+                _sourceError = LauncherStrings.T("val.src.missing_inputs");
+                _lblSourceStatus.Text = LauncherStrings.F("val.err_prefix", _sourceError);
                 _lblSourceStatus.Foreground = FreezeBrush(ColErr);
                 ShowError(_sourceError);
                 return;
@@ -3629,8 +3730,8 @@ namespace GTA6Launcher {
             string exeOrig = Path.Combine(srcFull, "game_scarlett_master.exe");
             string exePath = File.Exists(exeBak) ? exeBak : (File.Exists(exeOrig) ? exeOrig : null);
             if (exePath == null || !File.Exists(Path.Combine(srcFull, "shaders.rpf")) || !File.Exists(Path.Combine(srcFull, "levels.rpf"))) {
-                _sourceError = "该目录不是有效的 1.0.2.1 原件目录（缺少 game_scarlett_master.exe / shaders.rpf / levels.rpf）。";
-                _lblSourceStatus.Text = "错误：" + _sourceError;
+                _sourceError = LauncherStrings.T("val.src.not_valid_1021");
+                _lblSourceStatus.Text = LauncherStrings.F("val.err_prefix", _sourceError);
                 _lblSourceStatus.Foreground = FreezeBrush(ColErr);
                 ShowError(_sourceError);
                 return;
@@ -3652,22 +3753,22 @@ namespace GTA6Launcher {
                     if (actualLen != item.Bytes) {
                         sizeMismatchCount++;
                         if (firstMismatch == null) {
-                            firstMismatch = string.Format("{0}（期望 {1:N0} 字节，实际 {2:N0} 字节）", item.RelPath, item.Bytes, actualLen);
+                            firstMismatch = LauncherStrings.F("val.src.mismatch_item", item.RelPath, item.Bytes, actualLen);
                         }
                     }
                 }
             }
 
             if (missingCount > 0) {
-                _sourceError = string.Format("原件目录缺少 {0} 个文件（例如：{1}），请确认 1.0.2.1 原版文件完整。", missingCount, firstMissing);
-                _lblSourceStatus.Text = "错误：" + _sourceError;
+                _sourceError = LauncherStrings.F("val.src.missing_files", missingCount, firstMissing);
+                _lblSourceStatus.Text = LauncherStrings.F("val.err_prefix", _sourceError);
                 _lblSourceStatus.Foreground = FreezeBrush(ColErr);
                 ShowError(_sourceError);
                 return;
             }
             if (sizeMismatchCount > 0) {
-                _sourceError = string.Format("有 {0} 个文件大小与 1.0.2.1 原版不符，可能不是 1.0.2.1 版本：{1}", sizeMismatchCount, firstMismatch);
-                _lblSourceStatus.Text = "错误：" + _sourceError;
+                _sourceError = LauncherStrings.F("val.src.size_mismatch", sizeMismatchCount, firstMismatch);
+                _lblSourceStatus.Text = LauncherStrings.F("val.err_prefix", _sourceError);
                 _lblSourceStatus.Foreground = FreezeBrush(ColErr);
                 ShowError(_sourceError);
                 return;
@@ -3677,7 +3778,7 @@ namespace GTA6Launcher {
             _sourceValid = true;
             HideError();
             SaveSourceConfig(srcFull);
-            _lblSourceStatus.Text = string.Format("✓ 已通过 {0}/{0} 项 1.0.2.1 预检（只读）", _inputs.Count);
+            _lblSourceStatus.Text = LauncherStrings.F("val.src.ok", _inputs.Count);
             _lblSourceStatus.Foreground = FreezeBrush(ColEmeraldBright);
         }
 
@@ -3763,47 +3864,47 @@ namespace GTA6Launcher {
         internal static bool IsValidCookedTtpfFile(string path, out string reason) {
             reason = null;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) {
-                reason = "文件缺失";
+                reason = LauncherStrings.T("ttpf.missing");
                 return false;
             }
             try {
                 var fi = new FileInfo(path);
                 long fileLen = fi.Length;
                 if (fileLen < 256) {
-                    reason = "空文件或明显截断";
+                    reason = LauncherStrings.T("ttpf.empty");
                     return false;
                 }
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
                     byte[] hdr = new byte[16];
                     if (ReadExact(fs, hdr, 0, 16) != 16) {
-                        reason = "读取 RDS5 头失败";
+                        reason = LauncherStrings.T("ttpf.rds5_read");
                         return false;
                     }
                     if (hdr[0] != (byte)'R' || hdr[1] != (byte)'D' || hdr[2] != (byte)'S' || hdr[3] != (byte)'5') {
-                        reason = "非 RDS5 贴图包头";
+                        reason = LauncherStrings.T("ttpf.rds5_magic");
                         return false;
                     }
                     ulong cnt = BitConverter.ToUInt32(hdr, 4);
                     if (cnt < 2UL || cnt > 16777216UL) {
-                        reason = "RDS5 索引计数无效";
+                        reason = LauncherStrings.T("ttpf.rds5_cnt");
                         return false;
                     }
                     ulong hdrQ1 = BitConverter.ToUInt64(hdr, 8);
                     ulong uncompTotal = hdrQ1 & ((1UL << 40) - 1UL);
                     if (uncompTotal == 0UL || (uncompTotal % 4096UL) != 0UL) {
-                        reason = "RDS5 未压缩总长无效";
+                        reason = LauncherStrings.T("ttpf.rds5_uncomp");
                         return false;
                     }
                     ulong idxAreaEnd = 16UL + cnt * 8UL + 16UL;
                     ulong expectedC0Off = (idxAreaEnd + 255UL) & ~255UL;
                     if ((ulong)fileLen <= expectedC0Off) {
-                        reason = "文件在块 0 之前截断";
+                        reason = LauncherStrings.T("ttpf.trunc_c0");
                         return false;
                     }
 
                     byte[] idx01Raw = new byte[16];
                     if (ReadExact(fs, idx01Raw, 0, 16) != 16) {
-                        reason = "读取块 0/1 索引失败";
+                        reason = LauncherStrings.T("ttpf.idx01_read");
                         return false;
                     }
                     ulong idx0 = BitConverter.ToUInt64(idx01Raw, 0);
@@ -3812,7 +3913,7 @@ namespace GTA6Launcher {
                     ulong c0Codec4 = (idx0 >> 26) & 0xFUL;
                     ulong c0UncompLen = (cnt == 2UL) ? uncompTotal : (((idx1 >> 30) & 0x3FFFFFUL) * 4096UL);
                     if (c0Off != expectedC0Off || c0Codec4 != 0UL || c0UncompLen < 160UL) {
-                        reason = "块 0 偏移、长度或编码标记无效";
+                        reason = LauncherStrings.T("ttpf.c0_meta");
                         return false;
                     }
 
@@ -3820,70 +3921,70 @@ namespace GTA6Launcher {
                     fs.Seek(sentinelOff, SeekOrigin.Begin);
                     byte[] tail24 = new byte[24];
                     if (ReadExact(fs, tail24, 0, 24) != 24) {
-                        reason = "读取索引哨兵与 ETPF 摘要失败";
+                        reason = LauncherStrings.T("ttpf.sentinel_read");
                         return false;
                     }
                     ulong sentinel = BitConverter.ToUInt64(tail24, 0);
                     ulong sentinelEnd = (sentinel & 0x03FFFFFFUL) * 256UL;
                     ulong sentinelU = ((sentinel >> 30) & 0x3FFFFFUL) * 4096UL;
                     if (sentinelEnd <= c0Off || (ulong)fileLen != sentinelEnd || sentinelU != uncompTotal) {
-                        reason = "文件明显截断或长度与索引哨兵不符";
+                        reason = LauncherStrings.T("ttpf.sentinel_mismatch");
                         return false;
                     }
                     // trailer16 starts at tail24[8..24]
                     if (tail24[8] != (byte)'E' || tail24[9] != (byte)'T' || tail24[10] != (byte)'P' || tail24[11] != (byte)'F') {
-                        reason = "缺少 ETPF 贴图库标记";
+                        reason = LauncherStrings.T("ttpf.no_etpf");
                         return false;
                     }
                     if (tail24[15] == 0x50) {
-                        reason = "旧版 0x50 贴图库需升级为 PC Native v2 (0x52)";
+                        reason = LauncherStrings.T("ttpf.legacy_0x50");
                         return false;
                     }
                     if (tail24[15] != 0x52) {
-                        reason = "缺少 PC Native v2 ETPF(0x52) 标记";
+                        reason = LauncherStrings.T("ttpf.no_etpf52");
                         return false;
                     }
 
                     fs.Seek((long)c0Off, SeekOrigin.Begin);
                     byte[] c0Head16 = new byte[16];
                     if (ReadExact(fs, c0Head16, 0, 16) != 16) {
-                        reason = "读取块 0 ETPF 头失败";
+                        reason = LauncherStrings.T("ttpf.c0_etpf_read");
                         return false;
                     }
                     for (int i = 0; i < 16; i++) {
                         if (c0Head16[i] != tail24[8 + i]) {
-                            reason = "块 0 ETPF 头与索引尾摘要不一致";
+                            reason = LauncherStrings.T("ttpf.c0_etpf_mismatch");
                             return false;
                         }
                     }
                     ulong texCount = BitConverter.ToUInt32(c0Head16, 8);
                     ulong descEnd = 16UL + texCount * 16UL;
                     if (c0UncompLen < 144UL || c0UncompLen - 144UL < descEnd) {
-                        reason = "块 0 空间不足以容纳 G6T2 v2 元数据";
+                        reason = LauncherStrings.T("ttpf.c0_g6t2_space");
                         return false;
                     }
                     ulong g6Rel = c0UncompLen - 144UL;
                     fs.Seek((long)(c0Off + g6Rel), SeekOrigin.Begin);
                     byte[] g6Hdr = new byte[16];
                     if (ReadExact(fs, g6Hdr, 0, 16) != 16) {
-                        reason = "读取 G6T2 v2 元数据头失败";
+                        reason = LauncherStrings.T("ttpf.g6t2_read");
                         return false;
                     }
                     if (g6Hdr[0] != (byte)'G' || g6Hdr[1] != (byte)'6' || g6Hdr[2] != (byte)'T' || g6Hdr[3] != (byte)'2') {
-                        reason = "缺少 G6T2 v2 元数据魔数";
+                        reason = LauncherStrings.T("ttpf.g6t2_magic");
                         return false;
                     }
                     uint g6Ver = BitConverter.ToUInt32(g6Hdr, 4);
                     uint g6TexCnt = BitConverter.ToUInt32(g6Hdr, 8);
                     uint g6Flags = BitConverter.ToUInt32(g6Hdr, 12);
                     if (g6Ver != 2u || (ulong)g6TexCnt != texCount || g6Flags != 1u) {
-                        reason = "G6T2 版本、贴图计数或标志位无效";
+                        reason = LauncherStrings.T("ttpf.g6t2_invalid");
                         return false;
                     }
                     return true;
                 }
             } catch (Exception ex) {
-                reason = "读取失败(" + ex.GetType().Name + ")";
+                reason = LauncherStrings.F("ttpf.read_ex", ex.GetType().Name);
                 return false;
             }
         }
@@ -3907,32 +4008,32 @@ namespace GTA6Launcher {
         {
             failDetail = null;
             if (expectedTtpfRelPaths == null || expectedTtpfRelPaths.Count == 0) {
-                failDetail = "inputs.csv 未列出任何 .ttpf 贴图包";
+                failDetail = LauncherStrings.T("ttpf.no_inputs");
                 return false;
             }
             if (string.IsNullOrEmpty(assetsDir) || string.IsNullOrEmpty(checkpointDir)) {
-                failDetail = "转译输出或断点目录未初始化";
+                failDetail = LauncherStrings.T("ttpf.dirs_uninit");
                 return false;
             }
             if (string.IsNullOrEmpty(expectedStep3Token) || expectedStep3Token.Trim().Length == 0) {
-                failDetail = "第 3 步断点令牌无效";
+                failDetail = LauncherStrings.T("ttpf.bad_token");
                 return false;
             }
             for (int i = 0; i < expectedTtpfRelPaths.Count; i++) {
                 string rel = (expectedTtpfRelPaths[i] ?? "").Replace('\\', '/').Trim();
                 if (rel.Length == 0) {
-                    failDetail = "inputs.csv 含空 .ttpf 路径";
+                    failDetail = LauncherStrings.T("ttpf.empty_rel");
                     return false;
                 }
                 string dstPath = Path.Combine(assetsDir, rel.Replace('/', '\\'));
                 string badReason;
                 if (!IsValidCookedTtpfFile(dstPath, out badReason)) {
-                    failDetail = rel + "（" + badReason + "）";
+                    failDetail = LauncherStrings.F("ttpf.pack_bad", rel, badReason);
                     return false;
                 }
                 string packMarker = GetTtpfPackMarkerPath(checkpointDir, rel);
                 if (!IsMarkerTokenMatch(packMarker, expectedStep3Token)) {
-                    failDetail = rel + "（逐包断点缺失或令牌不匹配）";
+                    failDetail = LauncherStrings.F("ttpf.pack_marker_bad", rel);
                     return false;
                 }
             }
@@ -3948,12 +4049,12 @@ namespace GTA6Launcher {
         {
             failDetail = null;
             if (string.IsNullOrEmpty(checkpointDir)) {
-                failDetail = "断点目录未初始化";
+                failDetail = LauncherStrings.T("ttpf.ck_uninit");
                 return false;
             }
             string step3Marker = Path.Combine(checkpointDir, "step3.done");
             if (!IsMarkerTokenMatch(step3Marker, expectedStep3Token)) {
-                failDetail = File.Exists(step3Marker) ? "step3.done 令牌不匹配" : "step3.done 缺失";
+                failDetail = LauncherStrings.T(File.Exists(step3Marker) ? "ttpf.s3_token_mismatch" : "ttpf.s3_missing");
                 return false;
             }
             return CheckStep3OutputsCompleteStatic(expectedTtpfRelPaths, assetsDir, checkpointDir, expectedStep3Token, out failDetail);
@@ -4277,9 +4378,9 @@ namespace GTA6Launcher {
         }
 
         private string DescribeStepPendingReason(int step) {
-            if (string.IsNullOrEmpty(_checkpointDir)) return "未设置转译目录";
+            if (string.IsNullOrEmpty(_checkpointDir)) return LauncherStrings.T("ck.no_output");
             string p = CheckpointPath(step);
-            if (!File.Exists(p)) return "无断点文件(step" + step + ".done缺失)";
+            if (!File.Exists(p)) return LauncherStrings.F("ck.no_file", step);
             try {
                 string actual = File.ReadAllText(p, Encoding.UTF8).TrimStart('\uFEFF').Trim();
                 if (step == 3) {
@@ -4290,20 +4391,20 @@ namespace GTA6Launcher {
                         _checkpointDir,
                         ExpectedStepToken(3),
                         out step3Detail)) {
-                        return "贴图库缺失/截断或逐包断点不匹配：" + step3Detail;
+                        return LauncherStrings.F("ck.s3_bad", step3Detail);
                     }
                 } else if (!CheckStepOutputsExist(step)) {
-                    return step == 8 ? "PSO v6 缓存文件缺失" : "产物文件/G6PR 尾或签名清单缺失";
+                    return LauncherStrings.T(step == 8 ? "ck.pso_missing" : "ck.outputs_missing");
                 }
                 if (step == 8) {
-                    return "PSO v6 指纹变更(G6PR shaders.rpf/清单/工具/驱动更新)";
+                    return LauncherStrings.T("ck.pso_changed");
                 }
                 string expected = ExpectedStepToken(step);
-                return string.Format("工具或输入指纹更新(old={0}, new={1})",
+                return LauncherStrings.F("ck.token_changed",
                     actual.Length > 48 ? actual.Substring(0, 48) + "..." : actual,
                     expected.Length > 48 ? expected.Substring(0, 48) + "..." : expected);
             } catch {
-                return "断点文件读取失败";
+                return LauncherStrings.T("ck.read_fail");
             }
         }
 
@@ -4319,7 +4420,7 @@ namespace GTA6Launcher {
                         _checkpointDir,
                         token,
                         out step3Err)) {
-                        throw new InvalidOperationException("第 3 步预期 .ttpf 贴图包不齐全或校验未通过，拒绝写入 step3.done：" + step3Err);
+                        throw new InvalidOperationException(LauncherStrings.F("ttpf.s3_refuse_mark", step3Err));
                     }
                 }
                 string p = CheckpointPath(step);
@@ -4389,10 +4490,14 @@ namespace GTA6Launcher {
             } else if (!_pathLenOk) {
                 ShowErrorImmediate(_pathLenError);
             } else if (!gpuOk && _adapter != null) {
-                string miss = !string.IsNullOrEmpty(_adapter.ProbeError) ? _adapter.ProbeError : ("当前显卡不满足运行要求，缺少：" + _adapter.Missing + "。请升级显卡驱动或更换支持的显卡。");
+                string miss = !string.IsNullOrEmpty(_adapter.ProbeError)
+                    ? _adapter.ProbeError
+                    : LauncherStrings.F("err.gpu_not_supported", LauncherStrings.LocalizeProbeMissing(_adapter.Missing));
                 ShowErrorImmediate(miss);
             } else if (!cpuOk && _cpu != null) {
-                string miss = string.IsNullOrEmpty(_cpu.Missing) ? "未能确认 CPU 指令集支持" : ("当前处理器不满足最低指令集要求，缺少：" + _cpu.Missing + "（需要支持 AVX2/FMA/BMI1/BMI2/ADX 的处理器）。");
+                string miss = string.IsNullOrEmpty(_cpu.Missing)
+                    ? LauncherStrings.T("err.cpu_unverified")
+                    : LauncherStrings.F("err.cpu_not_supported", LauncherStrings.LocalizeProbeMissing(_cpu.Missing));
                 ShowErrorImmediate(miss);
             } else if (!_sourceValid && !string.IsNullOrEmpty(_sourceError) && !IsCoreStepsDone()) {
                 ShowErrorImmediate(_sourceError);
@@ -4423,7 +4528,7 @@ namespace GTA6Launcher {
                     _lblHomeEyebrow.Text = "DAG PARALLEL PIPELINE · CHECKPOINT PROTECTED";
                 }
                 if (!_isGameRunning && _lblDockMeta != null) {
-                    _lblDockMeta.Text = "支持中途退出后断点续做";
+                    _lblDockMeta.Text = LauncherStrings.T("home.dock.meta.resumable");
                 }
                 StylePrimaryActionButtons(false, false, false, true);
                 RefreshHomeTelemetryStrip();
@@ -4442,56 +4547,56 @@ namespace GTA6Launcher {
                 _currentProgressPermille = 1000;
                 int wave = (_adapter != null && _adapter.Wave > 0) ? _adapter.Wave : 64;
                 if (_lblHomeEyebrow != null) _lblHomeEyebrow.Text = string.Format(CultureInfo.InvariantCulture, "8/8 STAGES COMPLETE · PSO v6 WAVE{0} READY", wave);
-                if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = "8/8 阶段全部就绪 · 原生本地执行 · 免手柄键鼠与 Xbox 手柄无缝共存";
-                _lblStepStatus.Text = "转译已完成（8/8 步全部就绪），可以直接点击“开始游戏”";
-                if (_lblTiming != null) _lblTiming.Text = "8/8 全部就绪";
-                if (_lblDockMeta != null) _lblDockMeta.Text = "自动更新仅更新启动器 · 绝不触碰转译目录";
-                _btnConvert.Content = "✓ 已完成转译";
+                if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = LauncherStrings.T("home.subtitle.all_done");
+                _lblStepStatus.Text = LauncherStrings.T("home.step.all_done");
+                if (_lblTiming != null) _lblTiming.Text = LauncherStrings.T("home.timing.all_done");
+                if (_lblDockMeta != null) _lblDockMeta.Text = LauncherStrings.T("home.dock.meta.all_done");
+                _btnConvert.Content = LauncherStrings.T("home.btn.converted");
                 _btnConvert.IsEnabled = false;
-                _btnPlay.Content = "▶ 开始游戏";
+                _btnPlay.Content = LauncherStrings.T("home.btn.play_ready");
                 UpdateEclipseProgressArc(1000, true);
             } else if (playReady) {
                 _currentProgressPermille = ComputeBasePermille(8);
                 if (_lblHomeEyebrow != null) _lblHomeEyebrow.Text = "7/8 CORE READY · PSO v6 AUTO-REFRESH ON LAUNCH";
-                if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = "检测到显卡或驱动变更 · 点击“开始游戏”将自动预编译 PSO 后进游戏";
-                _lblStepStatus.Text = "检测到显卡或驱动变更：点击“开始游戏”将先自动预编译 PSO 缓存，编完自动进游戏";
-                if (_lblTiming != null) _lblTiming.Text = "7/8 已就绪 · 待刷新 PSO";
-                if (_lblDockMeta != null) _lblDockMeta.Text = "原件只读 · 支持增量续编 PSO";
-                _btnConvert.Content = "更新 PSO";
+                if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = LauncherStrings.T("home.subtitle.pso_refresh");
+                _lblStepStatus.Text = LauncherStrings.T("home.step.pso_refresh");
+                if (_lblTiming != null) _lblTiming.Text = LauncherStrings.T("home.timing.pso_pending");
+                if (_lblDockMeta != null) _lblDockMeta.Text = LauncherStrings.T("home.dock.meta.pso");
+                _btnConvert.Content = LauncherStrings.T("home.btn.update_pso");
                 _btnConvert.IsEnabled = hwOk && _outputValid && _pathLenOk && _diskOk;
-                _btnPlay.Content = "▶ 开始游戏";
+                _btnPlay.Content = LauncherStrings.T("home.btn.play_ready");
                 UpdateEclipseProgressArc(_currentProgressPermille, true);
             } else {
                 int nextStep = 1;
                 while (nextStep <= TotalSteps && IsStepDone(nextStep)) nextStep++;
                 _currentProgressPermille = ComputeBasePermille(nextStep);
                 if (doneCount > 0) {
-                    _btnConvert.Content = "继续转译";
+                    _btnConvert.Content = LauncherStrings.T("home.btn.resume");
                     if (_lblHomeEyebrow != null) _lblHomeEyebrow.Text = string.Format(CultureInfo.InvariantCulture, "CHECKPOINT DETECTED · {0}/8 COMPLETE", doneCount);
-                    if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = string.Format("已检测到上次断点（已完成 {0}/8 步），点击“继续转译”将从第 {1}/8 步接着做", doneCount, nextStep);
-                    _lblStepStatus.Text = string.Format("已检测到上次断点（已完成 {0}/8 步），点击“继续转译”将从第 {1}/8 步接着做", doneCount, nextStep);
-                    if (_lblTiming != null) _lblTiming.Text = string.Format("断点续做 · {0}/8 已完成", doneCount);
+                    if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = LauncherStrings.F("home.subtitle.resume", doneCount, nextStep);
+                    _lblStepStatus.Text = LauncherStrings.F("home.subtitle.resume", doneCount, nextStep);
+                    if (_lblTiming != null) _lblTiming.Text = LauncherStrings.F("home.timing.resume", doneCount);
                     UpdateEclipseProgressArc(_currentProgressPermille, true);
                 } else {
-                    _btnConvert.Content = "开始转译";
+                    _btnConvert.Content = LauncherStrings.T("home.btn.convert");
                     if (_lblHomeEyebrow != null) {
                         _lblHomeEyebrow.Text = (_sourceValid && _outputValid && hwOk)
                             ? string.Format(CultureInfo.InvariantCulture, "LOCAL NATIVE BUILD · {0}/{0} VERIFIED · HARDWARE READY", _inputs.Count)
                             : "LOCAL NATIVE BUILD · CHECKING ENVIRONMENT";
                     }
-                    if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = "原生本地转译 · 免手柄键鼠与 Xbox 手柄无缝共存";
+                    if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = LauncherStrings.T("home.subtitle.default");
                     if (!_outputValid) {
-                        _lblStepStatus.Text = "就绪：请先选择游戏转译目录（建议非系统盘 SSD，需 ≥ 320 GB 空间）";
+                        _lblStepStatus.Text = LauncherStrings.T("home.step.need_output");
                     } else if (!_sourceValid) {
-                        _lblStepStatus.Text = "就绪：请先选择 1.0.2.1 游戏本体位置";
+                        _lblStepStatus.Text = LauncherStrings.T("home.step.need_source");
                     } else {
-                        _lblStepStatus.Text = "就绪：点击“开始转译”开始本地转换（原件只读，支持断点续做）";
+                        _lblStepStatus.Text = LauncherStrings.T("home.step.ready_convert");
                     }
-                    if (_lblTiming != null) _lblTiming.Text = "已用 --:-- · 剩余 --:--";
+                    if (_lblTiming != null) _lblTiming.Text = LauncherStrings.T("home.timing.idle");
                     UpdateEclipseProgressArc(0, false);
                 }
-                if (_lblDockMeta != null) _lblDockMeta.Text = "原件只读 · 绝不触碰 290 GB 转译目录";
-                _btnPlay.Content = "开始游戏";
+                if (_lblDockMeta != null) _lblDockMeta.Text = LauncherStrings.T("home.dock.meta.default");
+                _btnPlay.Content = LauncherStrings.T("home.btn.play");
                 _btnConvert.IsEnabled = hwOk && _outputValid && _pathLenOk && _diskOk && (_sourceValid || IsCoreStepsDone());
             }
 
@@ -4612,7 +4717,7 @@ namespace GTA6Launcher {
                     if (_stepProgress[s] >= 0.999) doneStages++;
                     acc += StepWeights[s - 1] * _stepProgress[s];
                     if (!string.IsNullOrEmpty(_stepActiveLabel[s])) {
-                        activeLabels.Add(string.Format("第{0}步({1})", s, _stepActiveLabel[s]));
+                        activeLabels.Add(LauncherStrings.F("prog.active_step", s, _stepActiveLabel[s]));
                     }
                 }
                 totalPermille = Math.Min(1000, (int)Math.Round(acc));
@@ -4620,33 +4725,33 @@ namespace GTA6Launcher {
                 _lastTotalPermille = totalPermille;
 
                 if (activeLabels.Count > 1) {
-                    statusText = "并行转译中：" + string.Join(" + ", activeLabels.ToArray());
+                    statusText = LauncherStrings.F("prog.parallel", string.Join(" + ", activeLabels.ToArray()));
                 } else if (!string.IsNullOrEmpty(triggerTitle)) {
                     double frac = (triggerStep >= 1 && triggerStep <= TotalSteps) ? _stepProgress[triggerStep] : 0.0;
                     if (subTotal > 0) {
-                        statusText = string.Format("第 {0}/{1} 步：{2} {3:N0} / {4:N0} ({5:F1}%)",
+                        statusText = LauncherStrings.F("prog.step_counts",
                             triggerStep, TotalSteps, triggerTitle, subDone, subTotal, frac * 100.0);
                     } else {
-                        statusText = string.Format("第 {0}/{1} 步：{2}", triggerStep, TotalSteps, triggerTitle);
+                        statusText = LauncherStrings.F("prog.step_only", triggerStep, TotalSteps, triggerTitle);
                     }
                 } else if (activeLabels.Count == 1) {
-                    statusText = "正在执行：" + activeLabels[0];
+                    statusText = LauncherStrings.F("prog.running_one", activeLabels[0]);
                 } else {
-                    statusText = string.Format("已完成进度：{0:F1}%", totalPermille / 10.0);
+                    statusText = LauncherStrings.F("prog.done_pct", totalPermille / 10.0);
                 }
             }
 
             TimeSpan elapsed = DateTime.UtcNow - _runStartUtc;
-            string etaStr = "计算中…";
+            string etaStr = LauncherStrings.T("home.timing.eta_calc");
             double runFrac = ComputeRunFraction(totalPermille);
             if (runFrac >= 0.005 && elapsed.TotalSeconds >= 2.0) {
                 double remSec = elapsed.TotalSeconds * (1.0 - runFrac) / runFrac;
                 if (remSec < 0) remSec = 0;
-                etaStr = "约 " + FormatDuration(TimeSpan.FromSeconds(remSec));
+                etaStr = LauncherStrings.F("home.timing.eta_approx", FormatDuration(TimeSpan.FromSeconds(remSec)));
             }
-            string compactTiming = string.Format(CultureInfo.InvariantCulture, "已用 {0} · 剩余 {1}",
+            string compactTiming = LauncherStrings.F("home.timing.active",
                 FormatDuration(elapsed), etaStr);
-            string fullFooter = string.Format(CultureInfo.InvariantCulture, "{0} · 总进度 {1:F1}% · {2}",
+            string fullFooter = LauncherStrings.F("prog.footer_full",
                 statusText, totalPermille / 10.0, compactTiming);
             string pctText = string.Format(CultureInfo.InvariantCulture, "{0:F1}%", totalPermille / 10.0);
             string eyebrowText = string.Format(CultureInfo.InvariantCulture,
@@ -4660,7 +4765,7 @@ namespace GTA6Launcher {
                 if (_lblStepStatus != null) _lblStepStatus.Text = statusText;
                 if (_lblTiming != null) _lblTiming.Text = compactTiming;
                 if (_lblLogFooterStatus != null) _lblLogFooterStatus.Text = fullFooter;
-                if (_btnConvert != null) _btnConvert.Content = "正在转译 · " + pctText;
+                if (_btnConvert != null) _btnConvert.Content = LauncherStrings.F("home.btn.converting_pct", pctText);
                 UpdateStepFilamentsUi(stepSnap, labelSnap);
                 UpdateEclipseProgressArc(totalPermille, true);
             });
@@ -4684,7 +4789,7 @@ namespace GTA6Launcher {
             origExePath = null;
             error = null;
             if (string.IsNullOrWhiteSpace(srcDir) || !Directory.Exists(srcDir)) {
-                error = "更新 PSO v6 缓存需要只读访问 1.0.2.1 原件目录中的 shaders.rpf 与 game_scarlett_master.exe，请先选择有效的游戏本体位置。";
+                error = LauncherStrings.T("err.pso_need_source");
                 return false;
             }
             string sRpf = Path.Combine(srcDir, "shaders.rpf");
@@ -4694,7 +4799,7 @@ namespace GTA6Launcher {
                 ? _resolvedExePath
                 : (File.Exists(exeBak) ? exeBak : (File.Exists(exeOrig) ? exeOrig : null));
             if (!File.Exists(sRpf) || string.IsNullOrEmpty(resolvedExe)) {
-                error = "原件目录缺少 shaders.rpf 或 game_scarlett_master.exe(.bak)，无法执行 PSO v6 预编译，请重新选择 1.0.2.1 游戏本体位置。";
+                error = LauncherStrings.T("err.pso_missing_source_files");
                 return false;
             }
             origShadersRpf = sRpf;
@@ -4725,9 +4830,8 @@ namespace GTA6Launcher {
             if (!_autoConvert && CountCompletedSteps() == 0 && _outputIsRisky) {
                 var confirm = MessageBox.Show(
                     this,
-                    string.Format("当前游戏转译目录位于{0}：\n{1}\n\n完整转译将写入约 290 GB 文件，强烈建议先点“浏览…”换到其他空间充足的固态硬盘（例如 E:\\doomsday）。\n\n确定仍要转译到当前目录吗？",
-                        _outputRiskReason ?? "系统盘/桌面", _outputDir),
-                    "确认转译目录",
+                    LauncherStrings.F("msg.risky_out.body", _outputRiskReason ?? LauncherStrings.T("risk.sysdrive_or_desktop"), _outputDir),
+                    LauncherStrings.T("msg.risky_out.title"),
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Warning,
                     MessageBoxResult.No);
@@ -4752,7 +4856,7 @@ namespace GTA6Launcher {
                 return;
             }
             if (!IsCoreStepsDone()) {
-                ShowError("核心转译步骤尚未完成（或检测到 CPU 变更需重新生成执行文件），请先点击“转译”/“继续转译”。");
+                ShowError(LauncherStrings.T("err.core_steps_incomplete"));
                 RefreshUiState();
                 return;
             }
@@ -4773,7 +4877,7 @@ namespace GTA6Launcher {
                 EnsureOutputDirsReady();
                 SaveOutputConfig(_outputDir);
             } catch (Exception ex) {
-                ShowError("无法创建或访问游戏转译目录：" + ex.Message);
+                ShowError(LauncherStrings.F("err.cannot_access_output", ex.Message));
                 return;
             }
 
@@ -4804,7 +4908,7 @@ namespace GTA6Launcher {
                     }
                 } catch (OperationCanceledException) {
                     failed = true;
-                    AppendLog("用户中断了当前操作，已完成步骤的断点已保留。");
+                    AppendLog(LauncherStrings.T("log.user_canceled"));
                 } catch (Exception ex) {
                     failed = true;
                     AppendLog("ERROR: " + ex.ToString());
@@ -5185,15 +5289,15 @@ namespace GTA6Launcher {
         internal static void PublishSwStartFlagOrFail(string swStartFlagPath) {
             if (string.IsNullOrEmpty(swStartFlagPath)) return;
             if (Directory.Exists(swStartFlagPath)) {
-                throw new IOException("无法创建视频软件协同唤醒信号文件（路径被同名目录占用）：" + swStartFlagPath);
+                throw new IOException(LauncherStrings.F("err.sw_flag_dir_collision", swStartFlagPath));
             }
             try {
                 File.WriteAllText(swStartFlagPath, "go", new UTF8Encoding(false));
             } catch (Exception ex) {
-                throw new IOException("无法创建视频软件协同唤醒信号文件（" + swStartFlagPath + "）：" + ex.Message, ex);
+                throw new IOException(LauncherStrings.F("err.sw_flag_write", swStartFlagPath, ex.Message), ex);
             }
             if (!File.Exists(swStartFlagPath)) {
-                throw new IOException("视频软件协同唤醒信号文件写入后不存在：" + swStartFlagPath);
+                throw new IOException(LauncherStrings.F("err.sw_flag_missing", swStartFlagPath));
             }
         }
 
@@ -5231,19 +5335,19 @@ namespace GTA6Launcher {
                     outcome = st.TryPublishWakeSignalIfNeeded(effectiveSwFlag, isCanceled, getFirstErr, publishAction, out flagEx);
                     if (outcome == Step5WakeOutcome.Published) {
                         if (log != null) {
-                            log("[DAG] CPU/磁盘主转换阶段已结束，已唤醒视频编码 SW 协同线程（HW+SW 全速收尾）");
+                            log(LauncherStrings.T("log.dag.sw_woke"));
                         }
                     } else if (outcome == Step5WakeOutcome.SkippedToolAlreadySucceeded || outcome == Step5WakeOutcome.SkippedProcessExitedZero) {
                         if (log != null) {
-                            log("[DAG] 第 5 步视频编码子进程已以退出码 0 结束，无需再发布 SW 唤醒信号");
+                            log(LauncherStrings.T("log.dag.s5_exited_0"));
                         }
                     } else if (outcome == Step5WakeOutcome.SkippedProcessExitedNonZero) {
                         if (log != null) {
-                            log("[DAG] 第 5 步视频编码子进程已非零退出，跳过唤醒信号以保留工具真实退出错误");
+                            log(LauncherStrings.T("log.dag.s5_exited_nz"));
                         }
                     } else if (outcome == Step5WakeOutcome.PublishFailed) {
                         if (log != null) {
-                            log("ERROR [DAG] 视频软件协同唤醒信号发布失败：" + (flagEx != null ? flagEx.Message : ""));
+                            log(LauncherStrings.F("log.dag.sw_flag_fail", flagEx != null ? flagEx.Message : ""));
                         }
                         if (recordError != null && flagEx != null) recordError(flagEx);
                         if (cancelAndKillChildren != null) cancelAndKillChildren();
@@ -5309,9 +5413,11 @@ namespace GTA6Launcher {
             if (!psoOnlyMode) {
                 var planParts = new List<string>();
                 for (int s = 1; s <= TotalSteps; s++) {
-                    planParts.Add(IsStepDone(s) ? ("S" + s + "=跳过") : ("S" + s + "=执行[" + DescribeStepPendingReason(s) + "]"));
+                    planParts.Add(IsStepDone(s)
+                        ? LauncherStrings.F("log.ck.plan_skip", s)
+                        : LauncherStrings.F("log.ck.plan_run", s, DescribeStepPendingReason(s)));
                 }
-                AppendLog("[断点诊断] " + string.Join(" | ", planParts.ToArray()));
+                AppendLog(LauncherStrings.F("log.ck.diag", string.Join(" | ", planParts.ToArray())));
             }
 
             if (psoOnlyMode) {
@@ -5322,14 +5428,14 @@ namespace GTA6Launcher {
                         throw new InvalidOperationException(psoSrcErr);
                     }
                     var sw8 = Stopwatch.StartNew();
-                    AppendLog(string.Format("=== [第 8/8 步] 开始预编译 Wave{0} PSO v6 管线缓存 ===", wave));
+                    AppendLog(LauncherStrings.F("log.s8.start", wave));
                     RunStep8PrewarmPso(origShadersRpf, resolvedExe, wave, psoThreads);
                     MarkStepDone(8);
                     MarkStepProgressDone(8);
                     RecordProfileMetric(new ProfileMetric { Step = 8, Kind = "step_total", Name = "step8_pso", WallSec = sw8.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                    AppendLog(string.Format("=== [第 8/8 步] 完成，耗时 {0:F1}s ===", sw8.Elapsed.TotalSeconds));
+                    AppendLog(LauncherStrings.F("log.step.done_sec", 8, sw8.Elapsed.TotalSeconds));
                 } else {
-                    AppendLog("[第 8/8 步] PSO v6 缓存已就绪，跳过");
+                    AppendLog(LauncherStrings.T("log.s8.skip"));
                 }
                 LogPipelineProfileSummary(pipeSw.Elapsed.TotalSeconds);
                 return;
@@ -5348,7 +5454,7 @@ namespace GTA6Launcher {
             _activeGate = gate;
             if (step1Done) {
                 gate.MarkAllDone();
-                AppendLog("[第 1/8 步] 已完成，跳过（断点续做）");
+                AppendLog(LauncherStrings.F("log.step.skipped", 1));
             }
 
             string swStartFlag = Path.Combine(_buildDir, "tools_tmp", "bink_sw_go.flag");
@@ -5388,13 +5494,13 @@ namespace GTA6Launcher {
                 var th1 = new Thread(delegate() {
                     try {
                         var sw1 = Stopwatch.StartNew();
-                        AppendLog(string.Format("=== [第 1/8 步] 开始并行核对 88 项原版文件 SHA-256（SHA-NI，{0} 线程） ===", verifyThreads));
+                        AppendLog(LauncherStrings.F("log.s1.start", verifyThreads));
                         RunStep1VerifySha256Fast(srcDir, exePath, verifyThreads, gate);
                         MarkStepDone(1);
                         gate.MarkAllDone();
                         MarkStepProgressDone(1);
                         RecordProfileMetric(new ProfileMetric { Step = 1, Kind = "step_total", Name = "step1_sha256", WallSec = sw1.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                        AppendLog(string.Format("=== [第 1/8 步] 完成，耗时 {0:F1}s ===", sw1.Elapsed.TotalSeconds));
+                        AppendLog(LauncherStrings.F("log.step.done_sec", 1, sw1.Elapsed.TotalSeconds));
                     } catch (Exception ex) {
                         recordError(ex);
                     }
@@ -5413,7 +5519,7 @@ namespace GTA6Launcher {
                         gate.WaitFor("game_scarlett_master.exe.bak", isCanceled);
                         gate.WaitFor("shaders.rpf", isCanceled);
                         var sw6 = Stopwatch.StartNew();
-                        AppendLog(string.Format("=== [第 6/8 步] 开始编译 Wave{0} 着色器并烘焙 G6PR shaders.rpf + 内嵌 Sh#1/Sh#2（{1} 线程） ===", wave, shaderThreads));
+                        AppendLog(LauncherStrings.F("log.s6.start", wave, shaderThreads));
                         RunStep6CompileAndCookShaders(srcDir, exePath, wave, shaderThreads);
                         // If Step 2 was previously cached (so Step 2 won't run build-signature-manifest), refresh signatures now for updated shaders.rpf
                         if (step2Done) {
@@ -5423,10 +5529,10 @@ namespace GTA6Launcher {
                         }
                         step6ShadersCooked.Set();
                         RecordProfileMetric(new ProfileMetric { Step = 6, Kind = "step_total", Name = "step6_shaders", WallSec = sw6.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                        AppendLog(string.Format("=== [第 6/8 步] 执行完成，耗时 {0:F1}s ===", sw6.Elapsed.TotalSeconds));
+                        AppendLog(LauncherStrings.F("log.step.exec_done_sec", 6, sw6.Elapsed.TotalSeconds));
                     } else {
                         step6ShadersCooked.Set();
-                        AppendLog("[第 6/8 步] 已完成，跳过（断点续做）");
+                        AppendLog(LauncherStrings.F("log.step.skipped", 6));
                     }
 
                     // Re-check Step 7 after Step 6 completes because Step 7 token binds embedded_sh0/1 hashes
@@ -5434,24 +5540,24 @@ namespace GTA6Launcher {
                     if (needStep7) {
                         gate.WaitFor("game_scarlett_master.exe.bak", isCanceled);
                         var sw7 = Stopwatch.StartNew();
-                        AppendLog("=== [第 7/8 步] 开始生成 PC 原生执行文件（嵌入 Sh#1/Sh#2）、同步运行库与驱动配置 ===");
+                        AppendLog(LauncherStrings.T("log.s7.start"));
                         RunStep7RelinkAndDrs(exePath);
                         RecordProfileMetric(new ProfileMetric { Step = 7, Kind = "step_total", Name = "step7_relink", WallSec = sw7.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                        AppendLog(string.Format("=== [第 7/8 步] 执行完成，耗时 {0:F1}s ===", sw7.Elapsed.TotalSeconds));
+                        AppendLog(LauncherStrings.F("log.step.exec_done_sec", 7, sw7.Elapsed.TotalSeconds));
                     } else {
-                        AppendLog("[第 7/8 步] 已完成，跳过（断点续做）");
+                        AppendLog(LauncherStrings.F("log.step.skipped", 7));
                     }
 
                     if (_targetDriveIsHdd) {
                         bool needStep8Hdd = !step8Done || !IsStepDone(8);
                         if (needStep8Hdd) {
                             var sw8 = Stopwatch.StartNew();
-                            AppendLog(string.Format("=== [第 8/8 步] 开始预编译 Wave{0} PSO v6 管线缓存（{1} 线程，与 HDD 写盘重叠） ===", wave, psoThreads));
+                            AppendLog(LauncherStrings.F("log.s8.start_hdd", wave, psoThreads));
                             RunStep8PrewarmPso(Path.Combine(srcDir, "shaders.rpf"), exePath, wave, psoThreads);
                             RecordProfileMetric(new ProfileMetric { Step = 8, Kind = "step_total", Name = "step8_pso", WallSec = sw8.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                            AppendLog(string.Format("=== [第 8/8 步] 执行完成，耗时 {0:F1}s ===", sw8.Elapsed.TotalSeconds));
+                            AppendLog(LauncherStrings.F("log.step.exec_done_sec", 8, sw8.Elapsed.TotalSeconds));
                         } else {
-                            AppendLog("[第 8/8 步] PSO v6 缓存已就绪，跳过");
+                            AppendLog(LauncherStrings.T("log.s8.skip"));
                         }
                         step8OnHddDone.Set();
                     }
@@ -5502,9 +5608,9 @@ namespace GTA6Launcher {
                         CheckCanceled();
                         var sw5 = Stopwatch.StartNew();
                         if (binkHwWorkers > 0) {
-                            AppendLog(string.Format("=== [第 5/8 步] 开始全盘扫描并转换游戏视频（--scan-dir，D3D12 硬件编码混合模式 [自动回退 MF HW/SW]：{0} HW + {1} SW，待 CPU/磁盘阶段完成后唤醒低优先级 SW） ===", binkHwWorkers, binkSwWorkers));
+                            AppendLog(LauncherStrings.F("log.s5.start_hwsw", binkHwWorkers, binkSwWorkers));
                         } else {
-                            AppendLog(string.Format("=== [第 5/8 步] 开始全盘扫描并转换游戏视频（--scan-dir，MF H.264 纯软件模式：{0} SW，qvs=65，无需磁盘唤醒信号） ===", binkSwWorkers));
+                            AppendLog(LauncherStrings.F("log.s5.start_sw", binkSwWorkers));
                         }
                         RunStep5CookMoviesHybrid(srcDir, exePath, binkTotalWorkers, binkHwWorkers, effectiveSwFlag, step5SignalState);
                         // Immediately record that bink_cooker exited 0 so Coordinator skips unnecessary wake-signal
@@ -5520,7 +5626,7 @@ namespace GTA6Launcher {
                         }
                         MarkStepProgressDone(5);
                         RecordProfileMetric(new ProfileMetric { Step = 5, Kind = "step_total", Name = "step5_movies", WallSec = sw5.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                        AppendLog(string.Format("=== [第 5/8 步] 完成，耗时 {0:F1}s ===", sw5.Elapsed.TotalSeconds));
+                        AppendLog(LauncherStrings.F("log.step.done_sec", 5, sw5.Elapsed.TotalSeconds));
                     } catch (Exception ex) {
                         step5SignalState.MarkFailedOrCanceled();
                         recordError(ex);
@@ -5531,7 +5637,7 @@ namespace GTA6Launcher {
                 threads.Add(th5);
                 th5.Start();
             } else {
-                AppendLog("[第 5/8 步] 已完成，跳过（断点续做）");
+                AppendLog(LauncherStrings.F("log.step.skipped", 5));
             }
 
             // Lane 4 (+ optional Lane 4b parallel copy on NVMe): Step 2 (RPF9 + Copies + Sig) + Step 4 (G6RG Fused/Sep + Sig) + Step 3 (cook-all-ttpf)
@@ -5549,9 +5655,9 @@ namespace GTA6Launcher {
                 cpuHeavyThreads.Add(thAssets);
                 thAssets.Start();
             } else {
-                AppendLog("[第 2/8 步] 已完成，跳过（断点续做）");
-                AppendLog("[第 3/8 步] 已完成，跳过（断点续做）");
-                AppendLog("[第 4/8 步] 已完成，跳过（断点续做）");
+                AppendLog(LauncherStrings.F("log.step.skipped", 2));
+                AppendLog(LauncherStrings.F("log.step.skipped", 3));
+                AppendLog(LauncherStrings.F("log.step.skipped", 4));
             }
 
             try {
@@ -5581,14 +5687,14 @@ namespace GTA6Launcher {
                 if (!_targetDriveIsHdd) {
                     if (!step8Done || !IsStepDone(8)) {
                         var sw8 = Stopwatch.StartNew();
-                        AppendLog(string.Format("=== [第 8/8 步] 开始预编译 Wave{0} PSO v6 管线缓存（{1} 线程） ===", wave, psoThreads));
+                        AppendLog(LauncherStrings.F("log.s8.start_threads", wave, psoThreads));
                         RunStep8PrewarmPso(Path.Combine(srcDir, "shaders.rpf"), exePath, wave, psoThreads);
                         MarkStepDone(8);
                         MarkStepProgressDone(8);
                         RecordProfileMetric(new ProfileMetric { Step = 8, Kind = "step_total", Name = "step8_pso", WallSec = sw8.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                        AppendLog(string.Format("=== [第 8/8 步] 完成，耗时 {0:F1}s ===", sw8.Elapsed.TotalSeconds));
+                        AppendLog(LauncherStrings.F("log.step.done_sec", 8, sw8.Elapsed.TotalSeconds));
                     } else {
-                        AppendLog("[第 8/8 步] PSO v6 缓存已就绪，跳过");
+                        AppendLog(LauncherStrings.T("log.s8.skip"));
                     }
                 }
             } finally {
@@ -5606,13 +5712,13 @@ namespace GTA6Launcher {
             string partialPath = Path.Combine(_checkpointDir, "step1_verified.tsv");
             long totalMb = 0;
             foreach (var it in _inputs) totalMb += it.Bytes / (1024L * 1024L);
-            SetProgress(1, "校验原版文件 SHA-256", 0, Math.Max(1, totalMb), 0.0);
+            SetProgress(1, LauncherStrings.T("step.1.verify"), 0, Math.Max(1, totalMb), 0.0);
 
             string args = string.Format("verify-inputs {0} {1} --exe-path {2} --checkpoint-tsv {3} --threads {4}",
                 Quote(_inputsCsvPath), Quote(srcDir), Quote(exePath), Quote(partialPath), threads);
             RunToolEx(1, "verify-inputs", "rpf9_cooker.exe", args, delegate(string step, long d, long t) {
                 if (step == "verify" && t > 0) {
-                    SetProgress(1, "校验原版文件 SHA-256", d / (1024L * 1024L), t / (1024L * 1024L), (double)d / t);
+                    SetProgress(1, LauncherStrings.T("step.1.verify"), d / (1024L * 1024L), t / (1024L * 1024L), (double)d / t);
                 }
             }, delegate(string line) {
                 if (line != null && line.StartsWith("@@VERIFIED ", StringComparison.Ordinal)) {
@@ -5620,7 +5726,7 @@ namespace GTA6Launcher {
                     gate.MarkVerified(rel);
                 }
             });
-            SetProgress(1, "校验原版文件 SHA-256", Math.Max(1, totalMb), Math.Max(1, totalMb), 1.0);
+            SetProgress(1, LauncherStrings.T("step.1.verify"), Math.Max(1, totalMb), Math.Max(1, totalMb), 1.0);
         }
 
         private void RunHeavyAssetLane(
@@ -5692,10 +5798,10 @@ namespace GTA6Launcher {
             bool needStep2 = !step2Done;
             bool needStep4 = !step4Done;
 
-            if (needStep2) AppendLog("=== [第 2/8 步] 开始转换 RPF9 归档与复制基础文件（与 Step 4 几何侧车单遍融合） ===");
-            else AppendLog("[第 2/8 步] 已完成，跳过（断点续做）");
-            if (needStep4) AppendLog("=== [第 4/8 步] 开始生成光追几何侧车（G6RG，共享 RPF 单遍融合） ===");
-            else AppendLog("[第 4/8 步] 已完成，跳过（断点续做）");
+            if (needStep2) AppendLog(LauncherStrings.T("log.s2.start"));
+            else AppendLog(LauncherStrings.F("log.step.skipped", 2));
+            if (needStep4) AppendLog(LauncherStrings.T("log.s4.start"));
+            else AppendLog(LauncherStrings.F("log.step.skipped", 4));
 
             // On NVMe/SSD, overlap the 20 static copies (59.5 GB) with RPF9 cooking using 2 concurrent copy workers
             var copyThreads = new List<Thread>();
@@ -5715,7 +5821,7 @@ namespace GTA6Launcher {
                         if (File.Exists(dst) && new FileInfo(dst).Length == it.Bytes) {
                             long nw;
                             lock (wLock) { step2DoneW += itemW; nw = step2DoneW; }
-                            SetProgress(2, "复制基础文件", ci + 1, copyTasks.Count, (double)nw / step2TotalW);
+                            SetProgress(2, LauncherStrings.T("step.2.copy"), ci + 1, copyTasks.Count, (double)nw / step2TotalW);
                             continue;
                         }
                         string tmp = dst + ".copy_tmp";
@@ -5731,7 +5837,7 @@ namespace GTA6Launcher {
                                 lastReported = copied;
                                 long nw;
                                 lock (wLock) { step2DoneW += delta; nw = step2DoneW; }
-                                SetProgress(2, "复制基础文件（" + Path.GetFileName(it.RelPath) + "）", ci + 1, copyTasks.Count, (double)nw / step2TotalW);
+                                SetProgress(2, LauncherStrings.F("step.2.copy_file", Path.GetFileName(it.RelPath)), ci + 1, copyTasks.Count, (double)nw / step2TotalW);
                             }
                         });
                         NativeWin32.GetThreadTimes(curTh, out tC1, out tE1, out tK1, out tU1);
@@ -5741,7 +5847,7 @@ namespace GTA6Launcher {
                         if (rem > 0) {
                             long nw;
                             lock (wLock) { step2DoneW += rem; nw = step2DoneW; }
-                            SetProgress(2, "复制基础文件", ci + 1, copyTasks.Count, (double)nw / step2TotalW);
+                            SetProgress(2, LauncherStrings.T("step.2.copy"), ci + 1, copyTasks.Count, (double)nw / step2TotalW);
                         }
                         ulong cBytes = (ulong)Math.Max(0L, it.Bytes);
                         ulong cOps = (ulong)((Math.Max(1L, it.Bytes) + (8 * 1024 * 1024 - 1)) / (8 * 1024 * 1024));
@@ -5800,12 +5906,12 @@ namespace GTA6Launcher {
                         if (needStep2) {
                             long nw;
                             lock (wLock) { step2DoneW += rpfW; nw = step2DoneW; }
-                            SetProgress(2, "转换游戏主包（RPF9）", i + 1, rpfOrder.Length, (double)nw / step2TotalW);
+                            SetProgress(2, LauncherStrings.T("step.2.rpf9"), i + 1, rpfOrder.Length, (double)nw / step2TotalW);
                         }
                         if (hasGeom && needStep4) {
                             long ng;
                             lock (wLock) { step4DoneW += sz; ng = step4DoneW; }
-                            SetProgress(4, "生成光追几何数据（G6RG）", i + 1, GeomRpfs.Length, (double)ng / step4TotalW);
+                            SetProgress(4, LauncherStrings.T("step.4.g6rg"), i + 1, GeomRpfs.Length, (double)ng / step4TotalW);
                         }
                         continue;
                     }
@@ -5836,8 +5942,8 @@ namespace GTA6Launcher {
                                     cur2 = base2 + (long)(rpfW * sub);
                                     cur4 = base4 + (long)(sz * sub);
                                 }
-                                SetProgress(2, "融合转换（" + Path.GetFileName(rel) + "）", idxCopy + 1, rpfOrder.Length, (double)cur2 / step2TotalW);
-                                SetProgress(4, "融合几何（" + outGeomName + "）", idxCopy + 1, GeomRpfs.Length, (double)cur4 / step4TotalW);
+                                SetProgress(2, LauncherStrings.F("step.2.fused", Path.GetFileName(rel)), idxCopy + 1, rpfOrder.Length, (double)cur2 / step2TotalW);
+                                SetProgress(4, LauncherStrings.F("step.4.fused", outGeomName), idxCopy + 1, GeomRpfs.Length, (double)cur4 / step4TotalW);
                             }
                         });
                         if (File.Exists(dstRpf)) File.Delete(dstRpf);
@@ -5859,7 +5965,7 @@ namespace GTA6Launcher {
                             RunTool(2, "cook-file:" + rel, "rpf9_cooker.exe", args, delegate(string step, long d, long t) {
                                 if (step == "rpf" && t > 0) {
                                     double sub = (double)d / t;
-                                    SetProgress(2, "转换游戏主包（" + Path.GetFileName(rel) + "）", idxCopy + 1, rpfOrder.Length, (base2 + rpfW * sub) / step2TotalW);
+                                    SetProgress(2, LauncherStrings.F("step.2.rpf9_file", Path.GetFileName(rel)), idxCopy + 1, rpfOrder.Length, (base2 + rpfW * sub) / step2TotalW);
                                 }
                             });
                             if (File.Exists(dstRpf)) File.Delete(dstRpf);
@@ -5880,7 +5986,7 @@ namespace GTA6Launcher {
                             RunTool(4, "cook-geom:" + rel, "rpf9_cooker.exe", args, delegate(string step, long d, long t) {
                                 if (step == "geom" && t > 0) {
                                     double sub = (double)d / t;
-                                    SetProgress(4, "生成光追几何数据（" + outGeomName + "）", idxCopy + 1, GeomRpfs.Length, (base4 + sz * sub) / step4TotalW);
+                                    SetProgress(4, LauncherStrings.F("step.4.g6rg_file", outGeomName), idxCopy + 1, GeomRpfs.Length, (base4 + sz * sub) / step4TotalW);
                                 }
                             });
                             if (File.Exists(dstGeom)) File.Delete(dstGeom);
@@ -5913,7 +6019,7 @@ namespace GTA6Launcher {
                         RunTool(4, "cook-geom:" + relP, "rpf9_cooker.exe", args, delegate(string step, long d, long t) {
                             if (step == "geom" && t > 0) {
                                 double sub = (double)d / t;
-                                SetProgress(4, "生成光追几何数据（packs.g6rg）", GeomRpfs.Length, GeomRpfs.Length, (base4 + szP * sub) / step4TotalW);
+                                SetProgress(4, LauncherStrings.F("step.4.g6rg_file", "packs.g6rg"), GeomRpfs.Length, GeomRpfs.Length, (base4 + szP * sub) / step4TotalW);
                             }
                         });
                         if (File.Exists(dstP)) File.Delete(dstP);
@@ -5940,7 +6046,7 @@ namespace GTA6Launcher {
                     CheckCanceled();
 
                     // Step 2 signature manifest
-                    SetProgress(2, "生成 RPF9 签名校验清单", 1, 1, 0.99);
+                    SetProgress(2, LauncherStrings.T("step.2.sigs"), 1, 1, 0.99);
                     string sigArgs = string.Format("--exe {0} build-signature-manifest {1} {2}",
                         Quote(exePath), Quote(_assetsDir), Quote(Path.Combine(_assetsDir, "pc_rpf9_signatures.tsv")));
                     RunTool(2, "build-signature-manifest", "rpf9_cooker.exe", sigArgs, null);
@@ -5949,12 +6055,12 @@ namespace GTA6Launcher {
                     MarkStepDone(2);
                     MarkStepProgressDone(2);
                     RecordProfileMetric(new ProfileMetric { Step = 2, Kind = "step_total", Name = "step2_rpf9", WallSec = sw2.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                    AppendLog(string.Format("=== [第 2/8 步] 完成，耗时 {0:F1}s ===", sw2.Elapsed.TotalSeconds));
+                    AppendLog(LauncherStrings.F("log.step.done_sec", 2, sw2.Elapsed.TotalSeconds));
                 }
 
                 // Step 4 geometry SHA-NI signature manifest (on NVMe run now; on HDD run right after Step 3 or here — both pure sequential!)
                 if (needStep4) {
-                    SetProgress(4, "生成光追几何签名清单（SHA-NI）", GeomRpfs.Length, GeomRpfs.Length, 0.96);
+                    SetProgress(4, LauncherStrings.T("step.4.sigs"), GeomRpfs.Length, GeomRpfs.Length, 0.96);
                     string gSigArgs = string.Format("--exe {0} build-geom-signature-manifest {1} {2}",
                         Quote(exePath), Quote(geomDir), Quote(Path.Combine(_assetsDir, "pc_rt_geom_signatures.tsv")));
                     RunTool(4, "build-geom-signature-manifest", "rpf9_cooker.exe", gSigArgs, null);
@@ -5963,7 +6069,7 @@ namespace GTA6Launcher {
                     MarkStepDone(4);
                     MarkStepProgressDone(4);
                     RecordProfileMetric(new ProfileMetric { Step = 4, Kind = "step_total", Name = "step4_geom", WallSec = sw4.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                    AppendLog(string.Format("=== [第 4/8 步] 完成，耗时 {0:F1}s ===", sw4.Elapsed.TotalSeconds));
+                    AppendLog(LauncherStrings.F("log.step.done_sec", 4, sw4.Elapsed.TotalSeconds));
                 }
             }
 
@@ -5973,7 +6079,7 @@ namespace GTA6Launcher {
                     gate.WaitFor(it.RelPath, isCanceled);
                 }
                 var sw3 = Stopwatch.StartNew();
-                AppendLog(string.Format("=== [第 3/8 步] 开始单进程流式转换 57 个 PC Native v2 TTPF 贴图库（{0} 线程） ===", ttpfThreads));
+                AppendLog(LauncherStrings.F("log.s3.start", ttpfThreads));
                 RunStep3CookTtpfsFast(srcDir, exePath, ttpfThreads);
                 gate.WaitForAll(isCanceled);
                 string step3VerifyErr;
@@ -5983,14 +6089,14 @@ namespace GTA6Launcher {
                     _checkpointDir,
                     GetStepToken(3),
                     out step3VerifyErr)) {
-                    throw new InvalidOperationException("第 3 步 PC Native v2 贴图库转换后校验未通过，拒绝写入 step3.done：" + step3VerifyErr);
+                    throw new InvalidOperationException(LauncherStrings.F("log.s3.verify_fail", step3VerifyErr));
                 }
                 MarkStepDone(3);
                 MarkStepProgressDone(3);
                 RecordProfileMetric(new ProfileMetric { Step = 3, Kind = "step_total", Name = "step3_ttpf", WallSec = sw3.Elapsed.TotalSeconds, Priority = _toolPriority.ToString() });
-                AppendLog(string.Format("=== [第 3/8 步] 完成，耗时 {0:F1}s ===", sw3.Elapsed.TotalSeconds));
+                AppendLog(LauncherStrings.F("log.step.done_sec", 3, sw3.Elapsed.TotalSeconds));
             } else {
-                AppendLog("[第 3/8 步] 已完成，跳过（断点续做）");
+                AppendLog(LauncherStrings.F("log.step.skipped", 3));
             }
         }
 
@@ -6001,15 +6107,15 @@ namespace GTA6Launcher {
                     totalMb += it.Bytes / (1024L * 1024L);
                 }
             }
-            SetProgress(3, "转换贴图库（PC Native v2 TTPF）", 0, Math.Max(1, totalMb), 0.0);
+            SetProgress(3, LauncherStrings.T("step.3.ttpf"), 0, Math.Max(1, totalMb), 0.0);
             string args = string.Format("--exe {0} cook-all-ttpf-v2 {1} {2} --level 1 --threads {3} --checkpoint-dir {4} --checkpoint-token {5}",
                 Quote(exePath), Quote(srcDir), Quote(_assetsDir), threads, Quote(_checkpointDir), Quote(GetStepToken(3)));
             RunTool(3, "cook-all-ttpf-v2", "rpf9_cooker.exe", args, delegate(string step, long d, long t) {
                 if (step == "ttpf" && t > 0) {
-                    SetProgress(3, "转换贴图库（PC Native v2 TTPF）", d / (1024L * 1024L), t / (1024L * 1024L), (double)d / t);
+                    SetProgress(3, LauncherStrings.T("step.3.ttpf"), d / (1024L * 1024L), t / (1024L * 1024L), (double)d / t);
                 }
             });
-            SetProgress(3, "转换贴图库（PC Native v2 TTPF）", Math.Max(1, totalMb), Math.Max(1, totalMb), 1.0);
+            SetProgress(3, LauncherStrings.T("step.3.ttpf"), Math.Max(1, totalMb), Math.Max(1, totalMb), 1.0);
         }
 
         internal static string BuildStep5BinkArgs(
@@ -6054,7 +6160,7 @@ namespace GTA6Launcher {
             string moviesOut = Path.Combine(_assetsDir, "movies_pc");
             Directory.CreateDirectory(moviesOut);
             long lastTotal = 789;
-            string statusTitle = hwWorkers > 0 ? "转换游戏视频（D3D12 硬件编码 HW+SW）" : "转换游戏视频（MF H.264 软件编码）";
+            string statusTitle = LauncherStrings.T(hwWorkers > 0 ? "step.5.hwsw" : "step.5.sw");
             SetProgress(5, statusTitle, 0, lastTotal, 0.0);
             string args = BuildStep5BinkArgs(exePath, srcDir, moviesOut, Path.Combine(_buildDir, "tools_tmp"), totalWorkers, hwWorkers, swStartFlag);
             RunToolEx(5, "bink_cooker:cook", "bink_cooker.exe", args, null, null, null, signalState, delegate(string step, long d, long t, long wd, long wt) {
@@ -6156,7 +6262,7 @@ namespace GTA6Launcher {
         private void RunStep6CompileAndCookShaders(string srcDir, string exePath, int wave, int threads) {
             string manGz = GetPsoManifestArchivePath();
             if (!File.Exists(manGz)) {
-                throw new InvalidOperationException("缺少 PSO 清单文件 scripts\\gfx_pso_manifest.tsv.gz，请重新解压测试包。");
+                throw new InvalidOperationException(LauncherStrings.T("err.missing_pso_manifest"));
             }
             string origShadersRpf = Path.Combine(srcDir, "shaders.rpf");
             string toolsTmp = Path.Combine(_buildDir, "tools_tmp");
@@ -6167,14 +6273,14 @@ namespace GTA6Launcher {
             if (File.Exists(tmpPak)) File.Delete(tmpPak);
             string dxilDll = Path.Combine(_toolsDir, "dxil.dll");
             long lastTotal = 25899;
-            SetProgress(6, string.Format("着色器编译（Wave{0}）", wave), 0, lastTotal, 0.0);
+            SetProgress(6, LauncherStrings.F("step.6.compile", wave), 0, lastTotal, 0.0);
 
             string failReport = Path.Combine(_buildDir, "shader_failures.tsv");
             string compileArgs = BuildStep6ShaderCompilerArgs(origShadersRpf, exePath, wave, dxilDll, threads, failReport, tmpPak);
             RunTool(6, "shader_compiler", "shader_compiler.exe", compileArgs, delegate(string step, long d, long t) {
                 if (step == "shaders" && t > 0) {
                     lastTotal = t;
-                    SetProgress(6, string.Format("着色器编译（Wave{0}）", wave), d, t, 0.78 * d / t);
+                    SetProgress(6, LauncherStrings.F("step.6.compile", wave), d, t, 0.78 * d / t);
                 }
             });
 
@@ -6197,16 +6303,16 @@ namespace GTA6Launcher {
                 if (File.Exists(tmpSrcPak)) File.Delete(tmpSrcPak);
                 string srcCacheDir = Path.Combine(toolsTmp, string.Format("shader_src_cache_w{0}", wave));
                 Directory.CreateDirectory(srcCacheDir);
-                SetProgress(6, string.Format("编译源码化 HLSL 着色器（Wave{0}）", wave), lastTotal, lastTotal, 0.80);
+                SetProgress(6, LauncherStrings.F("step.6.hlsl", wave), lastTotal, lastTotal, 0.80);
                 string srcArgs = BuildStep6ShaderSrcCompilerArgs(srcManifestPath, tmpPak, wave, _toolsDir, srcCacheDir, tmpSrcPak);
                 RunTool(6, "shader_src_compiler", "shader_src_compiler.exe", srcArgs, null);
             }
 
-            SetProgress(6, "烘焙 G6PR shaders.rpf 与内嵌 Sh#1/Sh#2", lastTotal, lastTotal, 0.82);
+            SetProgress(6, LauncherStrings.T("step.6.cook"), lastTotal, lastTotal, 0.82);
             string cookArgs = BuildStep6CookShadersArgs(exePath, origShadersRpf, tmpPak, tmpSrcPak, manGz, tmpShadersRpf, tmpSh0, tmpSh1);
             RunTool(6, "rpf9_cooker:cook-shaders", "rpf9_cooker.exe", cookArgs, null);
 
-            SetProgress(6, "校验已烘焙 G6PR shaders.rpf", lastTotal, lastTotal, 0.94);
+            SetProgress(6, LauncherStrings.T("step.6.verify"), lastTotal, lastTotal, 0.94);
             VerifyAndPublishCookedShadersStatic(
                 exePath,
                 tmpShadersRpf,
@@ -6222,7 +6328,7 @@ namespace GTA6Launcher {
             try { if (!string.IsNullOrEmpty(tmpSrcPak) && File.Exists(tmpSrcPak)) File.Delete(tmpSrcPak); } catch { }
 
             lock (_tokenLock) { _fileHashCache.Clear(); }
-            SetProgress(6, string.Format("着色器编译与 G6PR 烘焙（Wave{0}）", wave), lastTotal, lastTotal, 1.0);
+            SetProgress(6, LauncherStrings.F("step.6.done", wave), lastTotal, lastTotal, 1.0);
         }
 
         internal static string BuildStep7RelinkArgs(string exePath, string outExe, string cpuProfile) {
@@ -6234,13 +6340,12 @@ namespace GTA6Launcher {
             string sh0 = Path.Combine(_embShDir, "embedded_sh0_w64.bin");
             string sh1 = Path.Combine(_embShDir, "embedded_sh1_w64.bin");
             if (!File.Exists(sh0) || !File.Exists(sh1)) {
-                throw new InvalidOperationException("缺少第 6 步生成的内嵌着色器 embedded_sh0_w64.bin / embedded_sh1_w64.bin，请重新执行第 6 步。");
+                throw new InvalidOperationException(LauncherStrings.T("err.missing_emb_sh"));
             }
             string cpuProf = GetCpuProfile();
             string profLabel = (_cpu != null && _cpu.Parsed) ? _cpu.ProfileLabel : cpuProf;
-            AppendLog(string.Format("第 7/8 步：按本机 CPUID 功能位生成执行文件 -> {0} (--cpu-profile {1}, sig={2}, emb_dir={3})",
-                profLabel, cpuProf, GetCpuSig(), _embShDir));
-            SetProgress(7, "生成 PC 原生执行文件（" + profLabel + "）", 0, 2, 0.0);
+            AppendLog(LauncherStrings.F("log.s7.cpuid", profLabel, cpuProf, GetCpuSig(), _embShDir));
+            SetProgress(7, LauncherStrings.F("step.7.relink", profLabel), 0, 2, 0.0);
             string dstExe = Path.Combine(_assetsDir, "doomsday.exe");
             string tmpExe = dstExe + ".pc_tmp";
             if (File.Exists(tmpExe)) File.Delete(tmpExe);
@@ -6252,10 +6357,10 @@ namespace GTA6Launcher {
             SyncRuntimeDllsToOutputAssets();
             EnsurePcUiPrefabsCooked(exePath);
             EnsureInputIconsV2Cooked(exePath);
-            SetProgress(7, "配置显卡驱动参数", 1, 2, 0.5);
+            SetProgress(7, LauncherStrings.T("step.7.driver"), 1, 2, 0.5);
 
             ApplyNvidiaDrsIfNeeded();
-            SetProgress(7, "生成 PC 原生执行文件与驱动配置", 2, 2, 1.0);
+            SetProgress(7, LauncherStrings.T("step.7.done"), 2, 2, 1.0);
         }
 
         private int RunToolReturnCode(string toolPath, string arguments) {
@@ -6283,10 +6388,10 @@ namespace GTA6Launcher {
             string verifyArgs = string.Format(CultureInfo.InvariantCulture,
                 "--exe {0} verify-pc-ui-prefabs {1}", Quote(exePath), Quote(dataRpf));
             if (RunToolReturnCode(cookerPath, verifyArgs) == 0) {
-                AppendLog("[PC_UI_PREFABS] assets\\data.rpf 已包含 PC 原生设置页布局模板，跳过秒级增量烘焙");
+                AppendLog(LauncherStrings.T("log.s7.ui_skip"));
                 return;
             }
-            AppendLog("[PC_UI_PREFABS] 检测到旧版 assets\\data.rpf，正在秒级原位烘焙 PC 设置页 RBF0 布局模板（~1.3s，不重跑大文件）...");
+            AppendLog(LauncherStrings.T("log.s7.ui_cook"));
             string tmpRpf = dataRpf + ".pc_ui_tmp";
             if (File.Exists(tmpRpf)) File.Delete(tmpRpf);
             string cookArgs = string.Format(CultureInfo.InvariantCulture,
@@ -6302,7 +6407,7 @@ namespace GTA6Launcher {
                 "--exe {0} build-signature-manifest {1} {2}",
                 Quote(exePath), Quote(_assetsDir), Quote(Path.Combine(_assetsDir, "pc_rpf9_signatures.tsv")));
             RunTool(7, "build-signature-manifest:pc-ui-prefabs", "rpf9_cooker.exe", sigArgs, null);
-            AppendLog("[PC_UI_PREFABS] assets\\data.rpf 与 pc_rpf9_signatures.tsv 秒级增量更新完成");
+            AppendLog(LauncherStrings.T("log.s7.ui_done"));
         }
 
         internal static bool EnsureInputIconsV2CookedStatic(
@@ -6317,10 +6422,10 @@ namespace GTA6Launcher {
             string verifyArgs = string.Format(CultureInfo.InvariantCulture,
                 "--exe {0} verify-input-icons {1}", Quote(exePath), Quote(dataRpf));
             if (runVerifyReturnCode(verifyArgs) == 0) {
-                if (logFn != null) logFn("[INPUT_ICONS_V2] assets\\data.rpf 已包含键帽图标 v2（含独立 LALT/RALT），跳过秒级增量烘焙");
+                if (logFn != null) logFn(LauncherStrings.T("log.s7.icons_skip"));
                 return false;
             }
-            if (logFn != null) logFn("[INPUT_ICONS_V2] 检测到旧版 assets\\data.rpf（v1 键帽），正在秒级原位升级键帽图标 v2（~0.8s，不重跑 250 GB 大文件）...");
+            if (logFn != null) logFn(LauncherStrings.T("log.s7.icons_cook"));
             string tmpRpf = dataRpf + ".input_icons_v2_tmp";
             if (File.Exists(tmpRpf)) File.Delete(tmpRpf);
             string cookArgs = string.Format(CultureInfo.InvariantCulture,
@@ -6336,7 +6441,7 @@ namespace GTA6Launcher {
                 "--exe {0} build-signature-manifest {1} {2}",
                 Quote(exePath), Quote(assetsDir), Quote(Path.Combine(assetsDir, "pc_rpf9_signatures.tsv")));
             runToolChecked("build-signature-manifest:input-icons-v2", sigArgs);
-            if (logFn != null) logFn("[INPUT_ICONS_V2] assets\\data.rpf 与 pc_rpf9_signatures.tsv 键帽图标 v2 秒级增量更新完成");
+            if (logFn != null) logFn(LauncherStrings.T("log.s7.icons_done"));
             return true;
         }
 
@@ -6360,14 +6465,14 @@ namespace GTA6Launcher {
                 AppendLog("NVAPI unavailable or non-NVIDIA GPU: profile not applicable");
                 return;
             }
-            AppendLog("检测到 NVIDIA 显卡与 nvapi64.dll，正在写入并读回 doomsday.exe 专属 DRS 配置 (0x001ABC0F = 0x80000000)...");
+            AppendLog(LauncherStrings.T("log.s7.nv_start"));
             try {
                 NvProfile.Apply(delegate(string s) { AppendLog(s); });
                 return;
             } catch (Exception ex) {
-                AppendLog("非管理员模式写入 NVAPI DRS 失败 (" + ex.Message + ")，尝试仅对此步骤请求管理员权限…");
+                AppendLog(LauncherStrings.F("log.s7.nv_elev", ex.Message));
                 if (IsAdministrator()) {
-                    throw new InvalidOperationException("NVIDIA 驱动配置 (0x001ABC0F) 写入失败：" + ex.Message);
+                    throw new InvalidOperationException(LauncherStrings.F("err.nv_drs_write", ex.Message));
                 }
             }
 
@@ -6392,14 +6497,15 @@ namespace GTA6Launcher {
                         }
                     }
                     if (!ok || p.ExitCode != 0) {
-                        throw new InvalidOperationException("NVIDIA 驱动配置 (0x001ABC0F) 提权写入失败：" + (errMsg ?? ("退出码 " + p.ExitCode)));
+                        throw new InvalidOperationException(LauncherStrings.F("err.nv_drs_elev_fail",
+                            errMsg ?? LauncherStrings.F("err.nv_drs_exit_code", p.ExitCode)));
                     }
                 }
             } catch (Win32Exception wex) {
                 if (wex.NativeErrorCode == 1223) {
-                    throw new InvalidOperationException("已取消管理员权限授权，无法写入 NVIDIA 驱动配置 (0x001ABC0F)。请重新点击并允许提权。");
+                    throw new InvalidOperationException(LauncherStrings.T("err.nv_drs_uac_cancel"));
                 }
-                throw new InvalidOperationException("启动提权进程失败：" + wex.Message);
+                throw new InvalidOperationException(LauncherStrings.F("err.nv_drs_start_elev", wex.Message));
             }
         }
 
@@ -6596,13 +6702,9 @@ namespace GTA6Launcher {
             } catch { }
 
             if (runRes.ExitCode != 0) {
-                AppendLog(string.Format(CultureInfo.InvariantCulture,
-                    "WARN: 独立进程 PSO 跨进程自检返回非零退出码 0x{0:X8}（详情见 {1}；不阻断已完成缓存）",
-                    unchecked((uint)runRes.ExitCode), selfcheckLogPath));
+                AppendLog(LauncherStrings.F("log.s8.selfcheck_warn", unchecked((uint)runRes.ExitCode), selfcheckLogPath));
             } else {
-                AppendLog(string.Format(CultureInfo.InvariantCulture,
-                    "独立进程 PSO 跨进程自检完成，耗时 {0:F1}s（详情已写入 pso_prewarm.log 与 pso_selfcheck_standalone.log）",
-                    runRes.WallSec));
+                AppendLog(LauncherStrings.F("log.s8.selfcheck_ok", runRes.WallSec));
             }
         }
 
@@ -6680,9 +6782,8 @@ namespace GTA6Launcher {
             CheckCanceled();
             if (runRes.ExitCode != 0) {
                 string reason = !string.IsNullOrEmpty(firstErrorLine) ? firstErrorLine : lastErrorLine;
-                string extra = string.IsNullOrEmpty(reason) ? "" : ("\n原因：" + reason);
-                throw new InvalidOperationException(string.Format(
-                    "游戏进程内 PSO v6 预编译失败（退出码 0x{0:X8}）。{1}", unchecked((uint)runRes.ExitCode), extra));
+                string extra = string.IsNullOrEmpty(reason) ? "" : LauncherStrings.F("err.reason_line", reason);
+                throw new InvalidOperationException(LauncherStrings.F("err.pso_prewarm_failed", unchecked((uint)runRes.ExitCode), extra));
             }
         }
 
@@ -6690,18 +6791,18 @@ namespace GTA6Launcher {
             SyncRuntimeDllsToOutputAssets();
             string gameExe = Path.Combine(_assetsDir, "doomsday.exe");
             if (!File.Exists(gameExe)) {
-                throw new InvalidOperationException("未找到 assets\\doomsday.exe，请先完成第 7 步生成原生执行文件。");
+                throw new InvalidOperationException(LauncherStrings.T("err.missing_doomsday_exe_s7"));
             }
             string manGz = GetPsoManifestArchivePath();
             if (!File.Exists(manGz)) {
-                throw new InvalidOperationException("缺少 PSO 清单文件 scripts\\gfx_pso_manifest.tsv.gz，请重新解压测试包。");
+                throw new InvalidOperationException(LauncherStrings.T("err.missing_pso_manifest"));
             }
             string cookedShadersRpf = Path.Combine(_assetsDir, "shaders.rpf");
             if (!HasG6prFooter(cookedShadersRpf)) {
-                throw new InvalidOperationException("缺少已烘焙的 G6PR assets\\shaders.rpf，请先完成第 6 步。");
+                throw new InvalidOperationException(LauncherStrings.T("err.missing_cooked_shaders_s6"));
             }
             if (!File.Exists(origShadersRpf) || !File.Exists(exePath)) {
-                throw new InvalidOperationException("更新 PSO v6 缓存需要只读访问 1.0.2.1 原件中的 shaders.rpf 与 game_scarlett_master.exe(.bak)。");
+                throw new InvalidOperationException(LauncherStrings.T("err.pso_readonly_src"));
             }
 
             // Clean up any leftover legacy fake-host directory from pre-migration builds.
@@ -6718,7 +6819,7 @@ namespace GTA6Launcher {
                 string prevBase = File.ReadAllText(cacheBaseFile, Encoding.UTF8).Trim();
                 if (string.Equals(prevBase, psoToken, StringComparison.Ordinal)) {
                     needFresh = false;
-                    AppendLog("检测到同显卡/同驱动中断的 PSO v6 缓存，将从断点增量续编（不重编已缓存项）");
+                    AppendLog(LauncherStrings.T("log.s8.resume_cache"));
                 }
             }
             File.WriteAllText(cacheBaseFile, psoToken, new UTF8Encoding(false));
@@ -6729,11 +6830,11 @@ namespace GTA6Launcher {
                 wave, manGz, cachePath, psoLog, threads, needFresh);
 
             long lastTotal = 106564;
-            SetProgress(8, "PSO v6 预编译（真 exe）", 0, lastTotal, 0.0);
+            SetProgress(8, LauncherStrings.T("step.8.prewarm"), 0, lastTotal, 0.0);
             RunInGamePrewarm(gameExe, args, delegate(string step, long d, long t) {
                 if (step == "pso" && t > 0) {
                     lastTotal = t;
-                    SetProgress(8, "PSO v6 预编译（真 exe）", d, t, (double)d / t * 0.96);
+                    SetProgress(8, LauncherStrings.T("step.8.prewarm"), d, t, (double)d / t * 0.96);
                 }
             });
             // P0-1: Launch a true independent child process (`--prewarm-selfcheck`, minimal device)
@@ -6742,16 +6843,16 @@ namespace GTA6Launcher {
             string selfcheckArgs = BuildStep8SelfcheckArgs(
                 _assetsDir, cookedShadersRpf, origShadersRpf, exePath, _embShDir,
                 wave, manGz, cachePath, selfcheckLog, 40);
-            SetProgress(8, "校验 PSO 跨进程缓存（独立进程）", lastTotal, lastTotal, 0.98);
+            SetProgress(8, LauncherStrings.T("step.8.selfcheck"), lastTotal, lastTotal, 0.98);
             RunInGamePrewarmSelfcheck(gameExe, selfcheckArgs, psoLog, selfcheckLog);
-            SetProgress(8, "PSO v6 预编译（真 exe）", lastTotal, lastTotal, 1.0);
+            SetProgress(8, LauncherStrings.T("step.8.prewarm"), lastTotal, lastTotal, 1.0);
         }
 
         private void LaunchGameAndWait() {
             SyncRuntimeDllsToOutputAssets();
             string gameExe = Path.Combine(_assetsDir, "doomsday.exe");
             if (!File.Exists(gameExe)) {
-                throw new InvalidOperationException("未找到 assets\\doomsday.exe，请先完成转译。");
+                throw new InvalidOperationException(LauncherStrings.T("err.missing_doomsday_exe"));
             }
             Directory.CreateDirectory(Path.Combine(_buildDir, "temp"));
             Directory.CreateDirectory(Path.Combine(_buildDir, "saves", "xgamesave"));
@@ -6770,8 +6871,7 @@ namespace GTA6Launcher {
             string deskMode = DetectDesktopMode();
             string launchDisplayMode = NormalizeDisplayModeOrFallbackStatic(_displayMode, DefaultDisplayMode);
             SaveLauncherPrefs();
-            AppendLog(string.Format(CultureInfo.InvariantCulture,
-                "=== 启动游戏: {0} | 分辨率={1} (桌面={2}) | 鼠标灵敏度={3:F2}°/格 | 反转Y={4} | 会话目录={5} ===",
+            AppendLog(LauncherStrings.F("log.game.launch",
                 gameExe, launchDisplayMode, deskMode, _mouseSensDegPerCount, _mouseInvertY ? 1 : 0, sessionDir));
 
             RunOnUi(delegate {
@@ -6779,8 +6879,8 @@ namespace GTA6Launcher {
                 _currentProgressPermille = 1000;
                 SetConvertingVisualMode(false);
                 if (_lblHomeEyebrow != null) _lblHomeEyebrow.Text = "GAME SESSION ACTIVE · AMBIENT FX PAUSED";
-                if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = "游戏运行中…（原生键鼠 / 手柄均可用；按 F9 标记异常、Alt+Enter 切窗；退出后恢复）";
-                if (_lblStepStatus != null) _lblStepStatus.Text = "游戏运行中…（原生键鼠 / 手柄均可用；按 F9 标记异常、Alt+Enter 切窗；退出后恢复）";
+                if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = LauncherStrings.T("home.subtitle.game_running");
+                if (_lblStepStatus != null) _lblStepStatus.Text = LauncherStrings.T("home.subtitle.game_running");
                 UpdateEclipseProgressArc(1000, true);
             });
 
@@ -6847,8 +6947,7 @@ namespace GTA6Launcher {
             } catch { }
 
             string hexCode = string.Format("0x{0:X8}", unchecked((uint)exitCode));
-            AppendLog(string.Format("=== 游戏已退出，退出码={0} ({1}) | CPU版本={2} | 本次崩溃转储={3} ===",
-                hexCode, exitCode, GetCpuProfile(), newDumps));
+            AppendLog(LauncherStrings.F("log.game.exit", hexCode, exitCode, GetCpuProfile(), newDumps));
             if (exitCode != 0) {
                 ShowError(FormatGameExitErrorStatic(exitCode));
             }
@@ -6858,9 +6957,9 @@ namespace GTA6Launcher {
             uint ucode = unchecked((uint)exitCode);
             string hexCode = string.Format("0x{0:X8}", ucode);
             if (ucode == 0xDEAD0001u) {
-                return "游戏因系统可用内存或虚拟内存（页面文件）持续严重不足触发安全保护退出（退出码 0xDEAD0001）。\n\n建议排查：\n1. 关闭浏览器、录像软件等高内存后台程序后重试；\n2. 打开 Windows「系统属性 → 高级 → 性能设置 → 高级 → 虚拟内存」，勾选“自动管理所有驱动器的分页文件大小”（或将页面文件设为 ≥ 24 GB），并确保系统盘留足剩余空间；\n3. 若仍复现，请点击“导出日志”并将生成的压缩包发回排查。";
+                return LauncherStrings.T("err.game_exit_oom");
             }
-            return string.Format("游戏异常退出（退出码 {0}）。请先不要重启，直接点击“导出日志”并将生成的压缩包发回排查。", hexCode);
+            return LauncherStrings.F("err.game_exit_other", hexCode);
         }
 
         private static void DetectDesktopSize(out int width, out int height) {
@@ -7164,9 +7263,9 @@ namespace GTA6Launcher {
 
             try {
                 File.WriteAllText(outPath, sb.ToString(), new UTF8Encoding(false));
-                if (logFn != null) logFn("已收集 Windows TDR / WER LiveKernelEvent 记录: " + outPath);
+                if (logFn != null) logFn(LauncherStrings.F("log.wer.ok", outPath));
             } catch (Exception ex) {
-                if (logFn != null) logFn("WARN: 写入 wer_events.txt 失败: " + ex.Message);
+                if (logFn != null) logFn(LauncherStrings.F("log.wer.fail", ex.Message));
             }
         }
 
@@ -7182,19 +7281,19 @@ namespace GTA6Launcher {
                 string zipPath = Path.Combine(_rootDir, zipName);
                 int packed = ExportFeedbackZipFiles(_buildDir, zipPath, true, AppendLog, fallbackLogText);
                 if (packed == 0) {
-                    MessageBox.Show(this, "当前还没有可导出的运行日志。", "导出日志", MessageBoxButton.OK, MessageBoxImage.Information);
+                    MessageBox.Show(this, LauncherStrings.T("msg.export.empty"), LauncherStrings.T("msg.export.title"), MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
-                AppendLog("已导出反馈日志压缩包: " + zipPath);
+                AppendLog(LauncherStrings.F("log.export.ok", zipPath));
                 try {
                     Process.Start("explorer.exe", "/select," + Quote(zipPath));
                 } catch { }
                 MessageBox.Show(this,
-                    "反馈日志已导出到：\n" + zipPath + "\n\n请私下发送此压缩包，并附显卡型号、驱动版本和复现步骤。\n（日志可能含本机路径，请勿公开发布；切勿发送游戏文件或存档。）",
-                    "导出日志成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                    LauncherStrings.F("msg.export.ok_body", zipPath),
+                    LauncherStrings.T("msg.export.ok_title"), MessageBoxButton.OK, MessageBoxImage.Information);
             } catch (Exception ex) {
                 AppendLog("ERROR ExportLogs: " + ex);
-                ShowError("导出日志失败：" + ex.Message);
+                ShowError(LauncherStrings.F("msg.export.fail", ex.Message));
             }
         }
 
@@ -7368,7 +7467,7 @@ namespace GTA6Launcher {
             CheckCanceled();
             string exePath = Path.Combine(_toolsDir, exeName);
             if (!File.Exists(exePath)) {
-                throw new InvalidOperationException("缺少工具文件：tools\\" + exeName + "，请重新解压测试包。");
+                throw new InvalidOperationException(LauncherStrings.F("err.missing_tool", exeName));
             }
             AppendLog(">> " + exeName + " " + arguments);
 
@@ -7435,9 +7534,8 @@ namespace GTA6Launcher {
             CheckCanceled();
             if (runRes.ExitCode != 0) {
                 string reason = !string.IsNullOrEmpty(firstErrorLine) ? firstErrorLine : lastErrorLine;
-                string extra = string.IsNullOrEmpty(reason) ? "" : ("\n原因：" + reason);
-                throw new InvalidOperationException(string.Format(
-                    "工具 {0} 执行失败（退出码 {1}）。{2}", exeName, runRes.ExitCode, extra));
+                string extra = string.IsNullOrEmpty(reason) ? "" : LauncherStrings.F("err.reason_line", reason);
+                throw new InvalidOperationException(LauncherStrings.F("err.tool_failed", exeName, runRes.ExitCode, extra));
             }
         }
 

@@ -998,6 +998,39 @@ pub fn category_zh_label(cat: BindCategory) -> &'static str {
     }
 }
 
+/// English display name for a bind category (pure ASCII, safe in all Scaleform font libraries).
+pub fn category_en_label(cat: BindCategory) -> &'static str {
+    match cat {
+        BindCategory::OnFoot => "Key Bindings: On-Foot & Movement",
+        BindCategory::Combat => "Key Bindings: Combat & Weapons",
+        BindCategory::Vehicle => "Key Bindings: Ground Vehicles",
+        BindCategory::AircraftBoat => "Key Bindings: Aircraft & Boats",
+        BindCategory::UiMapSkip => "Key Bindings: UI, Map & Cutscenes",
+    }
+}
+
+/// Language-aware bind category display name.
+pub fn category_label(lang: crate::pc_i18n::UiLang, cat: BindCategory) -> &'static str {
+    if lang.is_zh() {
+        category_zh_label(cat)
+    } else {
+        category_en_label(cat)
+    }
+}
+
+/// Language-aware action display label (uses English `fallback_en` in `En` mode).
+pub fn action_label(
+    lang: crate::pc_i18n::UiLang,
+    action_id: u32,
+    fallback_en: &'static str,
+) -> &'static str {
+    if lang.is_zh() {
+        action_zh_label(action_id, fallback_en)
+    } else {
+        fallback_en
+    }
+}
+
 /// Localized Chinese display label for user-visible KBM actions (falls back to English `label`).
 pub fn action_zh_label(action_id: u32, fallback_en: &'static str) -> &'static str {
     match action_id {
@@ -1095,17 +1128,37 @@ pub fn action_zh_label(action_id: u32, fallback_en: &'static str) -> &'static st
 }
 
 /// Human-friendly short keycap text for Settings rows (e.g. `Space`, `LMB`, `Unbound`).
+#[allow(dead_code)]
 pub fn format_cond_pretty(c: InputCond) -> String {
-    match c {
-        InputCond::None => "未绑定".to_string(),
-        InputCond::MouseBtn(MOUSE_BTN_LEFT) => "鼠标左键".to_string(),
-        InputCond::MouseBtn(MOUSE_BTN_RIGHT) => "鼠标右键".to_string(),
-        InputCond::MouseBtn(MOUSE_BTN_MIDDLE) => "鼠标中键".to_string(),
-        InputCond::MouseBtn(MOUSE_BTN_X1) => "鼠标侧键 4".to_string(),
-        InputCond::MouseBtn(MOUSE_BTN_X2) => "鼠标侧键 5".to_string(),
-        InputCond::WheelUp => "滚轮上".to_string(),
-        InputCond::WheelDown => "滚轮下".to_string(),
-        _ => input_cond_to_token(c),
+    format_cond_pretty_lang(crate::pc_i18n::UiLang::ZhHans, c)
+}
+
+/// Language-aware human-friendly keycap text for Settings rows.
+pub fn format_cond_pretty_lang(lang: crate::pc_i18n::UiLang, c: InputCond) -> String {
+    if lang.is_zh() {
+        match c {
+            InputCond::None => "未绑定".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_LEFT) => "鼠标左键".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_RIGHT) => "鼠标右键".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_MIDDLE) => "鼠标中键".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_X1) => "鼠标侧键 4".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_X2) => "鼠标侧键 5".to_string(),
+            InputCond::WheelUp => "滚轮上".to_string(),
+            InputCond::WheelDown => "滚轮下".to_string(),
+            _ => input_cond_to_token(c),
+        }
+    } else {
+        match c {
+            InputCond::None => "Unbound".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_LEFT) => "Left Mouse".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_RIGHT) => "Right Mouse".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_MIDDLE) => "Middle Mouse".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_X1) => "Mouse 4".to_string(),
+            InputCond::MouseBtn(MOUSE_BTN_X2) => "Mouse 5".to_string(),
+            InputCond::WheelUp => "Wheel Up".to_string(),
+            InputCond::WheelDown => "Wheel Down".to_string(),
+            _ => input_cond_to_token(c),
+        }
     }
 }
 

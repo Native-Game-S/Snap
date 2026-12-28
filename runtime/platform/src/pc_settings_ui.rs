@@ -29,11 +29,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
+use crate::pc_i18n::{UiLang, active_ui_lang, tr, tr_lang};
 use crate::pc_kbm::{InputCond, KEY_DELETE, KEY_ESCAPE, kbm_diag_enabled, query_qpc, qpc_freq_hz};
 use crate::pc_kbm_config::{
     BindCategory, DEFAULT_SENS_AIM, DEFAULT_SENS_DRIVE, DEFAULT_SENS_WALK, KbmConfig, MAX_SENS,
-    MIN_SENS, PromptIconMode, action_zh_label, bump_config_generation, category_zh_label,
-    format_cond_pretty, input_cond_to_token, live_config, save_config_to_disk,
+    MIN_SENS, PromptIconMode, action_label, bump_config_generation, category_label,
+    format_cond_pretty_lang, input_cond_to_token, live_config, save_config_to_disk,
 };
 use crate::pc_log;
 use crate::pc_mods::{
@@ -726,7 +727,7 @@ fn resolve_button_right_text_hash(transition: u32) -> u32 {
     }
 }
 
-fn format_cond_keycap_rich(cond: InputCond) -> Option<String> {
+fn format_cond_keycap_rich(cond: InputCond, lang: UiLang) -> Option<String> {
     if cond == InputCond::None {
         return None;
     }
@@ -734,11 +735,11 @@ fn format_cond_keycap_rich(cond: InputCond) -> Option<String> {
     if icon_id > crate::pc_input_icons_def::PC_ICON_UNBOUND {
         Some(format!("~INPUT_PCKEY_{icon_id}~"))
     } else {
-        Some(format!("[{}]", format_cond_pretty(cond)))
+        Some(format!("[{}]", format_cond_pretty_lang(lang, cond)))
     }
 }
 
-fn format_bind_right_rich(primary: InputCond, secondary: InputCond) -> String {
+fn format_bind_right_rich(primary: InputCond, secondary: InputCond, lang: UiLang) -> String {
     let p_id = if primary != InputCond::None {
         crate::pc_kbm_icons::pc_icon_for_input_cond(primary)
     } else {
@@ -749,8 +750,11 @@ fn format_bind_right_rich(primary: InputCond, secondary: InputCond) -> String {
     } else {
         0
     };
-    match (format_cond_keycap_rich(primary), format_cond_keycap_rich(secondary)) {
-        (None, None) => "未绑定".to_string(),
+    match (
+        format_cond_keycap_rich(primary, lang),
+        format_cond_keycap_rich(secondary, lang),
+    ) {
+        (None, None) => tr_lang(lang, "未绑定", "Unbound").to_string(),
         (Some(p), None) => p,
         (None, Some(s)) => s,
         (Some(p), Some(s)) => {
@@ -1157,50 +1161,85 @@ impl ModUiState {
     }
 }
 
-fn mod_status_short_zh(item: &ModUiSnapshotItem) -> &'static str {
-    match item.status {
-        ModUiStatus::LoadedActive => "已装载/已开启",
-        ModUiStatus::EnabledPendingRestart => "已开启/需重启",
-        ModUiStatus::Disabled => "已关闭",
-        ModUiStatus::DisabledPendingRestart => "已关闭/需重启",
-        ModUiStatus::NotLoaded => "未装载",
-        ModUiStatus::PendingDelete => "待卸载/需重启",
-        ModUiStatus::Quarantined => "已隔离",
-        ModUiStatus::Incompatible => "版本不兼容",
-        ModUiStatus::LoadFailed => "加载失败",
+fn mod_status_short(item: &ModUiSnapshotItem, lang: UiLang) -> &'static str {
+    if lang.is_zh() {
+        match item.status {
+            ModUiStatus::LoadedActive => "已装载/已开启",
+            ModUiStatus::EnabledPendingRestart => "已开启/需重启",
+            ModUiStatus::Disabled => "已关闭",
+            ModUiStatus::DisabledPendingRestart => "已关闭/需重启",
+            ModUiStatus::NotLoaded => "未装载",
+            ModUiStatus::PendingDelete => "待卸载/需重启",
+            ModUiStatus::Quarantined => "已隔离",
+            ModUiStatus::Incompatible => "版本不兼容",
+            ModUiStatus::LoadFailed => "加载失败",
+        }
+    } else {
+        match item.status {
+            ModUiStatus::LoadedActive => "Active",
+            ModUiStatus::EnabledPendingRestart => "Enabled / Restart",
+            ModUiStatus::Disabled => "Disabled",
+            ModUiStatus::DisabledPendingRestart => "Disabled / Restart",
+            ModUiStatus::NotLoaded => "Not Loaded",
+            ModUiStatus::PendingDelete => "Pending Delete",
+            ModUiStatus::Quarantined => "Quarantined",
+            ModUiStatus::Incompatible => "Incompatible",
+            ModUiStatus::LoadFailed => "Load Failed",
+        }
     }
 }
 
-fn mod_status_detail_zh(item: &ModUiSnapshotItem) -> String {
-    match item.status {
-        ModUiStatus::LoadedActive => {
-            format!("已装载 - 已开启（启动耗时 {} ms）", item.last_load_ms)
+fn mod_status_detail(item: &ModUiSnapshotItem, lang: UiLang) -> String {
+    if lang.is_zh() {
+        match item.status {
+            ModUiStatus::LoadedActive => {
+                format!("已装载 - 已开启（启动耗时 {} ms）", item.last_load_ms)
+            }
+            ModUiStatus::EnabledPendingRestart => "已开启 - 需重启游戏后生效".to_owned(),
+            ModUiStatus::Disabled => "已关闭".to_owned(),
+            ModUiStatus::DisabledPendingRestart => {
+                "已关闭 - 需重启游戏后彻底停用（本 Mod 不支持热停用）".to_owned()
+            }
+            ModUiStatus::NotLoaded => "未装载（新发现目录，可立即装载）".to_owned(),
+            ModUiStatus::PendingDelete => "待卸载 - 已停用，下次启动游戏前自动删除目录".to_owned(),
+            ModUiStatus::Quarantined => {
+                format!("已隔离（连续崩溃保护，累计崩溃 {} 次）", item.crash_count)
+            }
+            ModUiStatus::Incompatible => "版本不兼容（与当前游戏构建 1.0.2.1 或 ABI v1 不匹配）".to_owned(),
+            ModUiStatus::LoadFailed => "加载失败".to_owned(),
         }
-        ModUiStatus::EnabledPendingRestart => "已开启 - 需重启游戏后生效".to_owned(),
-        ModUiStatus::Disabled => "已关闭".to_owned(),
-        ModUiStatus::DisabledPendingRestart => {
-            "已关闭 - 需重启游戏后彻底停用（本 Mod 不支持热停用）".to_owned()
+    } else {
+        match item.status {
+            ModUiStatus::LoadedActive => {
+                format!("Loaded & Active (startup {} ms)", item.last_load_ms)
+            }
+            ModUiStatus::EnabledPendingRestart => "Enabled - Restart game to take effect".to_owned(),
+            ModUiStatus::Disabled => "Disabled".to_owned(),
+            ModUiStatus::DisabledPendingRestart => {
+                "Disabled - Restart game to unload (hot-stop not supported)".to_owned()
+            }
+            ModUiStatus::NotLoaded => "Not Loaded (newly discovered folder, ready to load)".to_owned(),
+            ModUiStatus::PendingDelete => "Pending Uninstall - Disabled; folder will be deleted before next launch".to_owned(),
+            ModUiStatus::Quarantined => {
+                format!("Quarantined (crash protection, {} crashes)", item.crash_count)
+            }
+            ModUiStatus::Incompatible => "Incompatible (mismatch with game build 1.0.2.1 or ABI v1)".to_owned(),
+            ModUiStatus::LoadFailed => "Load Failed".to_owned(),
         }
-        ModUiStatus::NotLoaded => "未装载（新发现目录，可立即装载）".to_owned(),
-        ModUiStatus::PendingDelete => "待卸载 - 已停用，下次启动游戏前自动删除目录".to_owned(),
-        ModUiStatus::Quarantined => {
-            format!("已隔离（连续崩溃保护，累计崩溃 {} 次）", item.crash_count)
-        }
-        ModUiStatus::Incompatible => "版本不兼容（与当前游戏构建 1.0.2.1 或 ABI v1 不匹配）".to_owned(),
-        ModUiStatus::LoadFailed => "加载失败".to_owned(),
     }
 }
 
-fn format_mod_text_for_hash(mods: &ModUiState, hash: u32) -> Option<String> {
+fn format_mod_text_for_hash(mods: &ModUiState, hash: u32, lang: UiLang) -> Option<String> {
+    let zh = lang.is_zh();
     let static_s: Option<&'static str> = match hash {
-        H_MODS_TAB_TITLE => Some("Mod 管理"),
+        H_MODS_TAB_TITLE => Some(tr_lang(lang, "Mod 管理", "Mods")),
         H_PHONE_MOD_APP_LABEL => Some("Mod"),
-        H_MOD_GRP_QUICK => Some("快捷操作"),
-        H_MOD_GRP_LIST => Some("已发现的 Mod"),
-        H_MOD_GRP_ACTIONS => Some("当前选中项操作"),
-        H_MOD_QUICK_REFRESH_NAME => Some("刷新扫描 Mods 目录"),
-        H_MOD_QUICK_LOAD_NEW_NAME => Some("装载新发现的 Mod"),
-        H_MOD_EMPTY_NAME => Some("当前未发现任何 Mod"),
+        H_MOD_GRP_QUICK => Some(tr_lang(lang, "快捷操作", "Quick Actions")),
+        H_MOD_GRP_LIST => Some(tr_lang(lang, "已发现的 Mod", "Discovered Mods")),
+        H_MOD_GRP_ACTIONS => Some(tr_lang(lang, "当前选中项操作", "Selected Mod Actions")),
+        H_MOD_QUICK_REFRESH_NAME => Some(tr_lang(lang, "刷新扫描 Mods 目录", "Refresh Mods Folder")),
+        H_MOD_QUICK_LOAD_NEW_NAME => Some(tr_lang(lang, "装载新发现的 Mod", "Load New Mods")),
+        H_MOD_EMPTY_NAME => Some(tr_lang(lang, "当前未发现任何 Mod", "No Mods Found")),
         _ => None,
     };
     if let Some(s) = static_s {
@@ -1224,29 +1263,67 @@ fn format_mod_text_for_hash(mods: &ModUiState, hash: u32) -> Option<String> {
             .filter(|i| i.status == ModUiStatus::Quarantined)
             .count();
         let mut text = match idx {
-            0 => format!(
-                "重新扫描 {} 目录，识别新放入或已修复的 Mod（不会自动加载未启用项）。当前共发现 {} 项，已开启 {} 项，已隔离 {} 项，需重启 {} 项。",
-                snap.mods_dir,
-                snap.items.len(),
-                loaded_cnt,
-                quar_cnt,
-                snap.pending_restart_count
-            ),
-            1 => format!(
-                "刷新扫描 {} 并立即装载所有新放入的有效非早期 Mod（当前待装载新项：{}）。支持混合即时生效；ZIP 压缩包导入将在后续阶段提供。",
-                snap.mods_dir, snap.unloaded_new_count
-            ),
-            2 => format!(
-                "请将包含 mod.json 与 x64 DLL 的 Mod 文件夹放入 {} 后，点击上方“刷新扫描 Mods 目录”或“装载新发现的 Mod”。",
-                snap.mods_dir
-            ),
+            0 => {
+                if zh {
+                    format!(
+                        "重新扫描 {} 目录，识别新放入或已修复的 Mod（不会自动加载未启用项）。当前共发现 {} 项，已开启 {} 项，已隔离 {} 项，需重启 {} 项。",
+                        snap.mods_dir,
+                        snap.items.len(),
+                        loaded_cnt,
+                        quar_cnt,
+                        snap.pending_restart_count
+                    )
+                } else {
+                    format!(
+                        "Rescan {} for newly added or repaired mods (disabled items are not auto-loaded). Found {}, active {}, quarantined {}, pending restart {}.",
+                        snap.mods_dir,
+                        snap.items.len(),
+                        loaded_cnt,
+                        quar_cnt,
+                        snap.pending_restart_count
+                    )
+                }
+            }
+            1 => {
+                if zh {
+                    format!(
+                        "刷新扫描 {} 并立即装载所有新放入的有效非早期 Mod（当前待装载新项：{}）。支持混合即时生效；ZIP 压缩包导入将在后续阶段提供。",
+                        snap.mods_dir, snap.unloaded_new_count
+                    )
+                } else {
+                    format!(
+                        "Rescan {} and immediately load all valid newly added non-early mods (pending new: {}).",
+                        snap.mods_dir, snap.unloaded_new_count
+                    )
+                }
+            }
+            2 => {
+                if zh {
+                    format!(
+                        "请将包含 mod.json 与 x64 DLL 的 Mod 文件夹放入 {} 后，点击上方“刷新扫描 Mods 目录”或“装载新发现的 Mod”。",
+                        snap.mods_dir
+                    )
+                } else {
+                    format!(
+                        "Place mod folders containing mod.json and an x64 DLL into {}, then select \"Refresh Mods Folder\" or \"Load New Mods\" above.",
+                        snap.mods_dir
+                    )
+                }
+            }
             _ => return None,
         };
         if snap.bypassed {
-            text.push_str(&format!(
-                "\n[安全模式：{}] 本会话不加载任何 Mod，但可在此关闭、解除隔离或卸载故障 Mod 进行救援。",
-                snap.bypass_reason
-            ));
+            if zh {
+                text.push_str(&format!(
+                    "\n[安全模式：{}] 本会话不加载任何 Mod，但可在此关闭、解除隔离或卸载故障 Mod 进行救援。",
+                    snap.bypass_reason
+                ));
+            } else {
+                text.push_str(&format!(
+                    "\n[Safe Mode: {}] No mods are loaded this session, but you can disable, unquarantine, or uninstall faulty mods here.",
+                    snap.bypass_reason
+                ));
+            }
         }
         if !mods.status_note.is_empty() {
             text.push('\n');
@@ -1261,7 +1338,7 @@ fn format_mod_text_for_hash(mods: &ModUiState, hash: u32) -> Option<String> {
     {
         let row_idx = (hash & 0x0FFF) as usize;
         let item = mods.snapshot.items.get(row_idx)?;
-        let badge = mod_status_short_zh(item);
+        let badge = mod_status_short(item, lang);
         return Some(format!(
             "{} v{} ({})  [{}]",
             item.name, item.version, item.author, badge
@@ -1274,33 +1351,63 @@ fn format_mod_text_for_hash(mods: &ModUiState, hash: u32) -> Option<String> {
     {
         let row_idx = (hash & 0x0FFF) as usize;
         let item = mods.snapshot.items.get(row_idx)?;
-        let hot_str = if item.supports_hot_stop {
-            "支持热停用"
+        let mut text = if zh {
+            let hot_str = if item.supports_hot_stop {
+                "支持热停用"
+            } else {
+                "关闭需重启"
+            };
+            format!(
+                "{} ({})\n版本：{}  作者：{}  许可：{}\n状态：{}\n加载阶段：{}  热停用：{}",
+                item.name,
+                item.id,
+                item.version,
+                item.author,
+                item.license,
+                mod_status_detail(item, lang),
+                item.load_stage,
+                hot_str
+            )
         } else {
-            "关闭需重启"
+            let hot_str = if item.supports_hot_stop {
+                "Supported"
+            } else {
+                "Restart Required"
+            };
+            format!(
+                "{} ({})\nVersion: {}  Author: {}  License: {}\nStatus: {}\nLoad Stage: {}  Hot-Stop: {}",
+                item.name,
+                item.id,
+                item.version,
+                item.author,
+                item.license,
+                mod_status_detail(item, lang),
+                item.load_stage,
+                hot_str
+            )
         };
-        let mut text = format!(
-            "{} ({})\n版本：{}  作者：{}  许可：{}\n状态：{}\n加载阶段：{}  热停用：{}",
-            item.name,
-            item.id,
-            item.version,
-            item.author,
-            item.license,
-            mod_status_detail_zh(item),
-            item.load_stage,
-            hot_str
-        );
         if !item.last_error_code.is_empty() || !item.last_error_msg.is_empty() {
-            text.push_str(&format!(
-                "\n失败/隔离原因：{} - {}",
-                item.last_error_code, item.last_error_msg
-            ));
+            if zh {
+                text.push_str(&format!(
+                    "\n失败/隔离原因：{} - {}",
+                    item.last_error_code, item.last_error_msg
+                ));
+            } else {
+                text.push_str(&format!(
+                    "\nError / Quarantine Reason: {} - {}",
+                    item.last_error_code, item.last_error_msg
+                ));
+            }
         }
         if !item.description.is_empty() {
-            text.push_str("\n简介：");
+            text.push_str(if zh { "\n简介：" } else { "\nDescription: " });
             text.push_str(&item.description);
         }
-        text.push_str("\n提示：按 Enter/A 选中并在下方操作，按 X 快捷切换开启/关闭。");
+        text.push_str(if zh {
+            "\n提示：按 Enter/A 选中并在下方操作，按 X 快捷切换开启/关闭。"
+        } else {
+            "\nTip: Press Enter/A to select and manage below, or X to quickly toggle On/Off."
+        });
         if !mods.status_note.is_empty() {
             text.push('\n');
             text.push_str(&mods.status_note);
@@ -1314,41 +1421,80 @@ fn format_mod_text_for_hash(mods: &ModUiState, hash: u32) -> Option<String> {
     {
         let idx = hash & 0x0FFF;
         let item = mods.selected_item()?;
-        let label = match idx {
-            0 => match item.status {
-                ModUiStatus::NotLoaded => format!("装载并开启：{}", item.name),
-                ModUiStatus::Quarantined => format!("解除隔离并开启：{}", item.name),
-                ModUiStatus::PendingDelete => format!("取消待卸载：{}", item.name),
-                ModUiStatus::LoadFailed => format!("重试装载：{}", item.name),
-                ModUiStatus::Incompatible => format!("无法开启（版本不兼容）：{}", item.name),
-                ModUiStatus::LoadedActive | ModUiStatus::EnabledPendingRestart => {
-                    format!("开启：{} (当前已开启)", item.name)
+        let label = if zh {
+            match idx {
+                0 => match item.status {
+                    ModUiStatus::NotLoaded => format!("装载并开启：{}", item.name),
+                    ModUiStatus::Quarantined => format!("解除隔离并开启：{}", item.name),
+                    ModUiStatus::PendingDelete => format!("取消待卸载：{}", item.name),
+                    ModUiStatus::LoadFailed => format!("重试装载：{}", item.name),
+                    ModUiStatus::Incompatible => format!("无法开启（版本不兼容）：{}", item.name),
+                    ModUiStatus::LoadedActive | ModUiStatus::EnabledPendingRestart => {
+                        format!("开启：{} (当前已开启)", item.name)
+                    }
+                    ModUiStatus::Disabled | ModUiStatus::DisabledPendingRestart => {
+                        format!("开启：{}", item.name)
+                    }
+                },
+                1 => match item.status {
+                    ModUiStatus::Quarantined => {
+                        format!("仅解除隔离（保持关闭）：{}", item.name)
+                    }
+                    ModUiStatus::LoadedActive if item.supports_hot_stop => {
+                        format!("关闭（立即停用）：{}", item.name)
+                    }
+                    ModUiStatus::LoadedActive => format!("关闭（需重启生效）：{}", item.name),
+                    ModUiStatus::EnabledPendingRestart => format!("关闭：{}", item.name),
+                    _ => format!("关闭：{} (当前未开启)", item.name),
+                },
+                2 => {
+                    if item.pending_delete {
+                        format!("卸载：{} (已标记重启清理)", item.name)
+                    } else if mods.confirm_uninstall_id.as_deref() == Some(item.id.as_str()) {
+                        format!("[!] 再次按 Enter/A 确认卸载：{}", item.name)
+                    } else {
+                        format!("卸载此 Mod：{}", item.name)
+                    }
                 }
-                ModUiStatus::Disabled | ModUiStatus::DisabledPendingRestart => {
-                    format!("开启：{}", item.name)
-                }
-            },
-            1 => match item.status {
-                ModUiStatus::Quarantined => {
-                    format!("仅解除隔离（保持关闭）：{}", item.name)
-                }
-                ModUiStatus::LoadedActive if item.supports_hot_stop => {
-                    format!("关闭（立即停用）：{}", item.name)
-                }
-                ModUiStatus::LoadedActive => format!("关闭（需重启生效）：{}", item.name),
-                ModUiStatus::EnabledPendingRestart => format!("关闭：{}", item.name),
-                _ => format!("关闭：{} (当前未开启)", item.name),
-            },
-            2 => {
-                if item.pending_delete {
-                    format!("卸载：{} (已标记重启清理)", item.name)
-                } else if mods.confirm_uninstall_id.as_deref() == Some(item.id.as_str()) {
-                    format!("[!] 再次按 Enter/A 确认卸载：{}", item.name)
-                } else {
-                    format!("卸载此 Mod：{}", item.name)
-                }
+                _ => return None,
             }
-            _ => return None,
+        } else {
+            match idx {
+                0 => match item.status {
+                    ModUiStatus::NotLoaded => format!("Load & Enable: {}", item.name),
+                    ModUiStatus::Quarantined => format!("Unquarantine & Enable: {}", item.name),
+                    ModUiStatus::PendingDelete => format!("Cancel Pending Uninstall: {}", item.name),
+                    ModUiStatus::LoadFailed => format!("Retry Load: {}", item.name),
+                    ModUiStatus::Incompatible => format!("Incompatible (Cannot Enable): {}", item.name),
+                    ModUiStatus::LoadedActive | ModUiStatus::EnabledPendingRestart => {
+                        format!("Enable: {} (Already Enabled)", item.name)
+                    }
+                    ModUiStatus::Disabled | ModUiStatus::DisabledPendingRestart => {
+                        format!("Enable: {}", item.name)
+                    }
+                },
+                1 => match item.status {
+                    ModUiStatus::Quarantined => {
+                        format!("Unquarantine Only (Keep Disabled): {}", item.name)
+                    }
+                    ModUiStatus::LoadedActive if item.supports_hot_stop => {
+                        format!("Disable (Stop Now): {}", item.name)
+                    }
+                    ModUiStatus::LoadedActive => format!("Disable (Restart Required): {}", item.name),
+                    ModUiStatus::EnabledPendingRestart => format!("Disable: {}", item.name),
+                    _ => format!("Disable: {} (Already Disabled)", item.name),
+                },
+                2 => {
+                    if item.pending_delete {
+                        format!("Uninstall: {} (Scheduled on Restart)", item.name)
+                    } else if mods.confirm_uninstall_id.as_deref() == Some(item.id.as_str()) {
+                        format!("[!] Press Enter/A Again to Uninstall: {}", item.name)
+                    } else {
+                        format!("Uninstall Mod: {}", item.name)
+                    }
+                }
+                _ => return None,
+            }
         };
         return Some(label);
     }
@@ -1359,74 +1505,146 @@ fn format_mod_text_for_hash(mods: &ModUiState, hash: u32) -> Option<String> {
     {
         let idx = hash & 0x0FFF;
         let item = mods.selected_item()?;
-        let mut text = match idx {
-            0 => match item.status {
-                ModUiStatus::Quarantined => format!(
-                    "解除 “{}” 的自动隔离（清零崩溃计数）并尝试重新装载。原隔离原因：{} - {}",
-                    item.name, item.last_error_code, item.last_error_msg
-                ),
-                ModUiStatus::PendingDelete => format!(
-                    "取消 “{}” 的待卸载标记，避免下次启动游戏时删除其目录。",
-                    item.name
-                ),
-                ModUiStatus::Incompatible => format!(
-                    "“{}” 与当前版本不兼容（{} - {}），请更新 Mod 后刷新。",
-                    item.name, item.last_error_code, item.last_error_msg
-                ),
-                _ => format!(
-                    "开启并立即装载 “{}”（若 load_stage=early 或需重入重启则标记重启后生效）。",
-                    item.name
-                ),
-            },
-            1 => {
-                if item.status == ModUiStatus::Quarantined {
-                    format!(
-                        "仅解除 “{}” 的崩溃隔离并清零崩溃计数，保持已关闭状态（不会立即重新装载 DLL）。",
+        let mut text = if zh {
+            match idx {
+                0 => match item.status {
+                    ModUiStatus::Quarantined => format!(
+                        "解除 “{}” 的自动隔离（清零崩溃计数）并尝试重新装载。原隔离原因：{} - {}",
+                        item.name, item.last_error_code, item.last_error_msg
+                    ),
+                    ModUiStatus::PendingDelete => format!(
+                        "取消 “{}” 的待卸载标记，避免下次启动游戏时删除其目录。",
                         item.name
-                    )
-                } else if item.supports_hot_stop {
-                    format!(
-                        "关闭 “{}”：立即调用 Gta6ModStop 停用功能并注销回调（安全起见不调用 FreeLibrary，DLL 于退出时释放）。",
+                    ),
+                    ModUiStatus::Incompatible => format!(
+                        "“{}” 与当前版本不兼容（{} - {}），请更新 Mod 后刷新。",
+                        item.name, item.last_error_code, item.last_error_msg
+                    ),
+                    _ => format!(
+                        "开启并立即装载 “{}”（若 load_stage=early 或需重入重启则标记重启后生效）。",
                         item.name
-                    )
-                } else {
-                    format!(
-                        "关闭 “{}”：持久化为已关闭状态；因该 Mod 未声明热停用，本次运行期间保持稳定，下次启动不再加载。",
-                        item.name
-                    )
-                }
-            }
-            2 => {
-                if mods.confirm_uninstall_id.as_deref() == Some(item.id.as_str()) {
-                    if item.mapped_in_session {
+                    ),
+                },
+                1 => {
+                    if item.status == ModUiStatus::Quarantined {
                         format!(
-                            "二次确认：即将卸载运行/已映射的 “{}”（{}）。确认后将停用并写入 pending_delete，下次启动前自动删除 Mods\\{} 目录。按 Enter/A 确认，按 X 或选择其他项取消。",
-                            item.name, item.id, item.id
+                            "仅解除 “{}” 的崩溃隔离并清零崩溃计数，保持已关闭状态（不会立即重新装载 DLL）。",
+                            item.name
+                        )
+                    } else if item.supports_hot_stop {
+                        format!(
+                            "关闭 “{}”：立即调用 Gta6ModStop 停用功能并注销回调（安全起见不调用 FreeLibrary，DLL 于退出时释放）。",
+                            item.name
                         )
                     } else {
                         format!(
-                            "二次确认：即将立即永久删除未加载的 “{}”（Mods\\{} 目录）。按 Enter/A 确认删除，按 X 或选择其他项取消。",
+                            "关闭 “{}”：持久化为已关闭状态；因该 Mod 未声明热停用，本次运行期间保持稳定，下次启动不再加载。",
+                            item.name
+                        )
+                    }
+                }
+                2 => {
+                    if mods.confirm_uninstall_id.as_deref() == Some(item.id.as_str()) {
+                        if item.mapped_in_session {
+                            format!(
+                                "二次确认：即将卸载运行/已映射的 “{}”（{}）。确认后将停用并写入 pending_delete，下次启动前自动删除 Mods\\{} 目录。按 Enter/A 确认，按 X 或选择其他项取消。",
+                                item.name, item.id, item.id
+                            )
+                        } else {
+                            format!(
+                                "二次确认：即将立即永久删除未加载的 “{}”（Mods\\{} 目录）。按 Enter/A 确认删除，按 X 或选择其他项取消。",
+                                item.name, item.id
+                            )
+                        }
+                    } else if item.pending_delete {
+                        format!(
+                            "“{}” 已排入待卸载队列，将在下次启动游戏前自动删除目录；如需撤销请点击上方“取消待卸载”。",
+                            item.name
+                        )
+                    } else if item.mapped_in_session {
+                        format!(
+                            "卸载 “{}” 需要二次确认：因 DLL 本会话已映射，确认后将先停用并标记待卸载，在下次启动前自动安全删盘。",
+                            item.name
+                        )
+                    } else {
+                        format!(
+                            "卸载 “{}” 需要二次确认：因本会话未映射该 DLL，确认后将立即安全删除 Mods\\{} 目录。",
                             item.name, item.id
                         )
                     }
-                } else if item.pending_delete {
-                    format!(
-                        "“{}” 已排入待卸载队列，将在下次启动游戏前自动删除目录；如需撤销请点击上方“取消待卸载”。",
-                        item.name
-                    )
-                } else if item.mapped_in_session {
-                    format!(
-                        "卸载 “{}” 需要二次确认：因 DLL 本会话已映射，确认后将先停用并标记待卸载，在下次启动前自动安全删盘。",
-                        item.name
-                    )
-                } else {
-                    format!(
-                        "卸载 “{}” 需要二次确认：因本会话未映射该 DLL，确认后将立即安全删除 Mods\\{} 目录。",
-                        item.name, item.id
-                    )
                 }
+                _ => return None,
             }
-            _ => return None,
+        } else {
+            match idx {
+                0 => match item.status {
+                    ModUiStatus::Quarantined => format!(
+                        "Clear auto-quarantine for \"{}\" (resets crash count) and retry loading. Previous reason: {} - {}",
+                        item.name, item.last_error_code, item.last_error_msg
+                    ),
+                    ModUiStatus::PendingDelete => format!(
+                        "Cancel pending uninstall for \"{}\" so its folder is kept on next launch.",
+                        item.name
+                    ),
+                    ModUiStatus::Incompatible => format!(
+                        "\"{}\" is incompatible with the current build ({} - {}). Update the mod and refresh.",
+                        item.name, item.last_error_code, item.last_error_msg
+                    ),
+                    _ => format!(
+                        "Enable and load \"{}\" now (early-load mods take effect after restarting the game).",
+                        item.name
+                    ),
+                },
+                1 => {
+                    if item.status == ModUiStatus::Quarantined {
+                        format!(
+                            "Clear crash quarantine for \"{}\" and reset its crash counter while keeping it disabled.",
+                            item.name
+                        )
+                    } else if item.supports_hot_stop {
+                        format!(
+                            "Disable \"{}\": calls Gta6ModStop immediately and unregisters callbacks (DLL stays mapped safely until exit).",
+                            item.name
+                        )
+                    } else {
+                        format!(
+                            "Disable \"{}\": saves disabled state. This mod does not support hot-stop and will stop loading on next launch.",
+                            item.name
+                        )
+                    }
+                }
+                2 => {
+                    if mods.confirm_uninstall_id.as_deref() == Some(item.id.as_str()) {
+                        if item.mapped_in_session {
+                            format!(
+                                "Confirm uninstall of loaded mod \"{}\" ({}). It will be stopped and Mods\\{} will be deleted before next launch. Press Enter/A to confirm, or X / another item to cancel.",
+                                item.name, item.id, item.id
+                            )
+                        } else {
+                            format!(
+                                "Confirm permanent deletion of unloaded mod \"{}\" (Mods\\{}). Press Enter/A to delete now, or X / another item to cancel.",
+                                item.name, item.id
+                            )
+                        }
+                    } else if item.pending_delete {
+                        format!(
+                            "\"{}\" is scheduled for deletion before next launch. Select \"Cancel Pending Uninstall\" above to undo.",
+                            item.name
+                        )
+                    } else if item.mapped_in_session {
+                        format!(
+                            "Uninstalling \"{}\" requires confirmation. Because its DLL is mapped this session, it will be stopped and deleted safely before next launch.",
+                            item.name
+                        )
+                    } else {
+                        format!(
+                            "Uninstalling \"{}\" requires confirmation. Because its DLL is not loaded, Mods\\{} will be deleted immediately.",
+                            item.name, item.id
+                        )
+                    }
+                }
+                _ => return None,
+            }
         };
         if !mods.status_note.is_empty() {
             text.push('\n');
@@ -1454,9 +1672,9 @@ struct NativeSettingsState {
     toggle_ptrs: [usize; 2],
     action_btn_ptrs: [usize; 2],
     mods: ModUiState,
-    /// Persistent UTF-8 CString cache keyed by CText hash so returned pointers stay valid
-    /// across alternating text phases without dangling.
-    text_cache: HashMap<u32, CString>,
+    /// Persistent UTF-8 CString cache keyed by `(UiLang, CText hash)` so returned pointers stay
+    /// valid across alternating text phases and mid-session language changes without dangling.
+    text_cache: HashMap<u64, CString>,
 }
 
 impl NativeSettingsState {
@@ -1550,44 +1768,53 @@ impl NativeSettingsState {
     }
 
     fn format_text_for_hash(&self, hash: u32) -> Option<String> {
+        self.format_text_for_hash_lang(hash, active_ui_lang())
+    }
+
+    fn format_text_for_hash_lang(&self, hash: u32, lang: UiLang) -> Option<String> {
+        let zh = lang.is_zh();
         if (MOD_HASH_NS_MIN..=MOD_HASH_NS_MAX).contains(&hash) {
-            return format_mod_text_for_hash(&self.mods, hash);
+            return format_mod_text_for_hash(&self.mods, hash, lang);
         }
-        // 1. Static headers & item names (matching GTA VI's crisp Simplified Chinese Settings style)
+        // 1. Static headers & item names (bilingual ZH-Hans / pure-ASCII EN)
         let static_str: Option<&'static str> = match hash {
-            H_GRP_INPUT_DEVICE => Some("输入设备"),
-            H_GRP_MOUSE => Some("鼠标与提示"),
-            H_GRP_ICONS => Some("按键提示图标"),
-            H_GRP_ACTIONS => Some("键鼠配置操作"),
-            H_DEV_GAMEPAD_NAME => Some("手柄"),
-            H_DEV_GAMEPAD_DESC => Some(
+            H_GRP_INPUT_DEVICE => Some(tr_lang(lang, "输入设备", "Input Device")),
+            H_GRP_MOUSE => Some(tr_lang(lang, "鼠标与提示", "Mouse & Prompts")),
+            H_GRP_ICONS => Some(tr_lang(lang, "按键提示图标", "Prompt Icons")),
+            H_GRP_ACTIONS => Some(tr_lang(lang, "键鼠配置操作", "Controls Actions")),
+            H_DEV_GAMEPAD_NAME => Some(tr_lang(lang, "手柄", "Gamepad")),
+            H_DEV_GAMEPAD_DESC => Some(tr_lang(
+                lang,
                 "当前查看：手柄。按左右方向键或点击左右箭头可在“键盘鼠标”与“手柄”之间互斥切换；选择“手柄”可查看原版 Xbox 控制方案，切换至“键盘鼠标”可配置鼠标灵敏度、反转 Y 轴、提示图标与全部改键。",
-            ),
-            H_DEV_KBM_NAME => Some("键盘鼠标"),
-            H_DEV_KBM_DESC => Some(
+                "Viewing: Gamepad. Use Left/Right or click arrows to switch between Keyboard & Mouse and Gamepad. Select Gamepad for native Xbox presets, or Keyboard & Mouse to configure mouse sensitivity, Invert Y, prompt icons, and key bindings.",
+            )),
+            H_DEV_KBM_NAME => Some(tr_lang(lang, "键盘鼠标", "Keyboard & Mouse")),
+            H_DEV_KBM_DESC => Some(tr_lang(
+                lang,
                 "当前查看：键盘鼠标。按左右方向键或点击左右箭头可在“键盘鼠标”与“手柄”之间互斥切换；选择“键盘鼠标”可配置鼠标灵敏度、反转 Y 轴、提示图标与各类玩法按键绑定。",
-            ),
-            H_DEV_STEPPER_KBM_NAME => Some("输入设备：键盘鼠标"),
-            H_DEV_STEPPER_GAMEPAD_NAME => Some("输入设备：手柄"),
-            H_SENS_WALK_NAME => Some("步行鼠标灵敏度"),
-            H_SENS_AIM_NAME => Some("瞄准鼠标灵敏度"),
-            H_SENS_DRIVE_NAME => Some("驾驶鼠标灵敏度"),
-            H_INVERT_Y_NAME => Some("反转鼠标 Y 轴"),
-            H_KEYBIND_HUD_NAME => Some("屏幕按键提示 HUD"),
-            H_ICON_AUTO_NAME => Some("自动切换（按最近输入设备）"),
-            H_ICON_PC_NAME => Some("始终显示 PC 键鼠图标"),
-            H_ICON_XBOX_NAME => Some("始终显示 Xbox 手柄图标"),
-            H_ICON_STEPPER_NAME => Some("按键提示图标"),
-            H_ICON_VAL_AUTO => Some("自动切换"),
-            H_ICON_VAL_PC => Some("PC 键鼠"),
-            H_ICON_VAL_XBOX => Some("Xbox 手柄"),
-            H_ACT_APPLY_NAME => Some("应用并保存"),
-            H_ACT_RESET_NAME => Some("恢复默认设置"),
-            H_HINT_REBIND => Some("修改按键"),
-            H_HINT_APPLY => Some("应用并保存"),
-            H_HINT_RESET => Some("恢复默认"),
-            H_HINT_SELECT => Some("选择"),
-            H_HINT_CONFIRM => Some("确认"),
+                "Viewing: Keyboard & Mouse. Use Left/Right or click arrows to switch between Keyboard & Mouse and Gamepad. Configure mouse sensitivity, Invert Y, prompt icons, and custom key bindings below.",
+            )),
+            H_DEV_STEPPER_KBM_NAME => Some(tr_lang(lang, "输入设备：键盘鼠标", "Input Device: Keyboard & Mouse")),
+            H_DEV_STEPPER_GAMEPAD_NAME => Some(tr_lang(lang, "输入设备：手柄", "Input Device: Gamepad")),
+            H_SENS_WALK_NAME => Some(tr_lang(lang, "步行鼠标灵敏度", "On-Foot Mouse Sensitivity")),
+            H_SENS_AIM_NAME => Some(tr_lang(lang, "瞄准鼠标灵敏度", "Aim Mouse Sensitivity")),
+            H_SENS_DRIVE_NAME => Some(tr_lang(lang, "驾驶鼠标灵敏度", "Driving Mouse Sensitivity")),
+            H_INVERT_Y_NAME => Some(tr_lang(lang, "反转鼠标 Y 轴", "Invert Mouse Y-Axis")),
+            H_KEYBIND_HUD_NAME => Some(tr_lang(lang, "屏幕按键提示 HUD", "On-Screen Keybind HUD")),
+            H_ICON_AUTO_NAME => Some(tr_lang(lang, "自动切换（按最近输入设备）", "Auto (Last Input Device)")),
+            H_ICON_PC_NAME => Some(tr_lang(lang, "始终显示 PC 键鼠图标", "Always Show PC Icons")),
+            H_ICON_XBOX_NAME => Some(tr_lang(lang, "始终显示 Xbox 手柄图标", "Always Show Xbox Icons")),
+            H_ICON_STEPPER_NAME => Some(tr_lang(lang, "按键提示图标", "Prompt Icon Style")),
+            H_ICON_VAL_AUTO => Some(tr_lang(lang, "自动切换", "Auto")),
+            H_ICON_VAL_PC => Some(tr_lang(lang, "PC 键鼠", "PC KBM")),
+            H_ICON_VAL_XBOX => Some(tr_lang(lang, "Xbox 手柄", "Xbox Gamepad")),
+            H_ACT_APPLY_NAME => Some(tr_lang(lang, "应用并保存", "Apply & Save")),
+            H_ACT_RESET_NAME => Some(tr_lang(lang, "恢复默认设置", "Restore Defaults")),
+            H_HINT_REBIND => Some(tr_lang(lang, "修改按键", "Rebind Key")),
+            H_HINT_APPLY => Some(tr_lang(lang, "应用并保存", "Apply & Save")),
+            H_HINT_RESET => Some(tr_lang(lang, "恢复默认", "Restore Defaults")),
+            H_HINT_SELECT => Some(tr_lang(lang, "选择", "Select")),
+            H_HINT_CONFIRM => Some(tr_lang(lang, "确认", "Confirm")),
             H_EMPTY_STR => Some(""),
             _ => None,
         };
@@ -1600,7 +1827,7 @@ impl NativeSettingsState {
             let idx = (hash - H_GRP_CAT_BASE) as usize;
             return BindCategory::ALL
                 .get(idx)
-                .map(|&cat| category_zh_label(cat).to_string());
+                .map(|&cat| category_label(lang, cat).to_string());
         }
 
         // 3a. Dynamic Keybind row LEFT label (`0x7F03_xxxx` / `0x7F04_xxxx`): pure action name only!
@@ -1609,7 +1836,7 @@ impl NativeSettingsState {
         {
             let row_idx = hash & 0x0FFF;
             let meta = self.key_rows.iter().find(|m| m.row_idx == row_idx)?;
-            return Some(action_zh_label(meta.action_id, meta.en_label).to_string());
+            return Some(action_label(lang, meta.action_id, meta.en_label).to_string());
         }
 
         // 3b. Dynamic Keybind row RIGHT keycap icon / capture prompt (`0x7F02_xxxx` / `0x7F09_xxxx`)
@@ -1618,13 +1845,13 @@ impl NativeSettingsState {
         {
             let action_id = hash & 0xFFFF;
             if self.capture.active && self.capture.action_id == action_id {
-                return Some("请按任意键...".to_string());
+                return Some(tr_lang(lang, "请按任意键...", "Press any key...").to_string());
             }
             if let Some(&idx) = self.staged.action_index.get(&action_id) {
                 let b = &self.staged.digital[idx];
-                return Some(format_bind_right_rich(b.primary, b.secondary));
+                return Some(format_bind_right_rich(b.primary, b.secondary, lang));
             }
-            return Some("未绑定".to_string());
+            return Some(tr_lang(lang, "未绑定", "Unbound").to_string());
         }
 
         // 4. Dynamic Keybind row InfoPanel Description (`0x7F05_xxxx` / `0x7F06_xxxx`)
@@ -1633,30 +1860,41 @@ impl NativeSettingsState {
         {
             let row_idx = hash & 0x0FFF;
             let meta = self.key_rows.iter().find(|m| m.row_idx == row_idx)?;
-            let zh = action_zh_label(meta.action_id, meta.en_label);
+            let name = action_label(lang, meta.action_id, meta.en_label);
+            let unbound = tr_lang(lang, "未绑定", "Unbound");
             let (pri_s, sec_s, def_s) =
                 if let Some(&idx) = self.staged.action_index.get(&meta.action_id) {
                     let b = &self.staged.digital[idx];
                     (
-                        format_cond_pretty(b.primary),
-                        format_cond_pretty(b.secondary),
-                        format_cond_pretty(b.default_primary),
+                        format_cond_pretty_lang(lang, b.primary),
+                        format_cond_pretty_lang(lang, b.secondary),
+                        format_cond_pretty_lang(lang, b.default_primary),
                     )
                 } else {
-                    ("未绑定".into(), "未绑定".into(), "未绑定".into())
+                    (unbound.into(), unbound.into(), unbound.into())
                 };
             let mut text = if self.capture.active && self.capture.action_id == meta.action_id {
+                if zh {
+                    format!(
+                        "正在为“{name}”捕获新按键：请按任意键盘键、鼠标按键或滚轮进行绑定；按 ESC 取消捕获，按 DEL 清除绑定。"
+                    )
+                } else {
+                    format!(
+                        "Capturing new binding for \"{name}\": press any key, mouse button, or scroll wheel. Press ESC to cancel or DEL to clear."
+                    )
+                }
+            } else if zh {
                 format!(
-                    "正在为“{zh}”捕获新按键：请按任意键盘键、鼠标按键或滚轮进行绑定；按 ESC 取消捕获，按 DEL 清除绑定。"
+                    "{name} ({})。当前主按键：{pri_s}，副按键：{sec_s}，默认：{def_s}。按 Enter 或鼠标点击重新绑定（同类别冲突自动交换）；捕获时按 ESC 取消，按 DEL 清除。",
+                    meta.en_label
                 )
             } else {
                 format!(
-                    "{zh} ({})。当前主按键：{pri_s}，副按键：{sec_s}，默认：{def_s}。按 Enter 或鼠标点击重新绑定（同类别冲突自动交换）；捕获时按 ESC 取消，按 DEL 清除。",
-                    meta.en_label
+                    "{name}. Primary: {pri_s}, Secondary: {sec_s}, Default: {def_s}. Press Enter or click to rebind (auto-swaps conflicts in the same category); press ESC to cancel or DEL to clear."
                 )
             };
             if !self.status_note.is_empty() {
-                text.push_str("\n");
+                text.push('\n');
                 text.push_str(&self.status_note);
             }
             return Some(text);
@@ -1668,66 +1906,148 @@ impl NativeSettingsState {
         {
             let kind = hash & 0x0FFF;
             let mut text = match kind {
-                DYN_DESC_SENS_WALK => format!(
-                    "调整步行视角旋转的鼠标灵敏度。当前：{}% ({:.3})，默认：{}%。左右方向键或鼠标拖动滑条调整，按 X 恢复默认。",
-                    sens_to_slider(self.staged.sens_walk) as i32,
-                    self.staged.sens_walk,
-                    sens_to_slider(DEFAULT_SENS_WALK) as i32
-                ),
-                DYN_DESC_SENS_AIM => format!(
-                    "调整持枪瞄准时的鼠标灵敏度。当前：{}% ({:.3})，默认：{}%。左右方向键或鼠标拖动滑条调整，按 X 恢复默认。",
-                    sens_to_slider(self.staged.sens_aim) as i32,
-                    self.staged.sens_aim,
-                    sens_to_slider(DEFAULT_SENS_AIM) as i32
-                ),
-                DYN_DESC_SENS_DRIVE => format!(
-                    "调整驾驶载具时环顾镜头的鼠标灵敏度。当前：{}% ({:.3})，默认：{}%。左右方向键或鼠标拖动滑条调整，按 X 恢复默认。",
-                    sens_to_slider(self.staged.sens_drive) as i32,
-                    self.staged.sens_drive,
-                    sens_to_slider(DEFAULT_SENS_DRIVE) as i32
-                ),
-                DYN_DESC_INVERT_Y => format!(
-                    "开启后鼠标向上移动将使镜头向下看。当前：{}，默认：关闭。按 Enter/左右键切换，按 X 恢复默认。",
-                    if self.staged.invert_y { "开启" } else { "关闭" }
-                ),
-                DYN_DESC_KEYBIND_HUD => format!(
-                    "在 3D 游玩画面右侧显示实时场景按键提示（随步行、瞄准、载具、游泳等状态自动切换并同步自定义改键）。游戏中按 F1 可随时快速显隐。当前：{}，默认：开启。按 Enter/左右键切换，按 X 恢复默认。",
-                    if self.staged.keybind_hud_enabled { "开启" } else { "关闭" }
-                ),
-                DYN_DESC_ICON_AUTO => {
-                    "自动根据最近使用的真实输入设备实时切换 HUD 与菜单按键提示图标（键鼠/手柄无缝热切）。".to_string()
+                DYN_DESC_SENS_WALK => {
+                    if zh {
+                        format!(
+                            "调整步行视角旋转的鼠标灵敏度。当前：{}% ({:.3})，默认：{}%。左右方向键或鼠标拖动滑条调整，按 X 恢复默认。",
+                            sens_to_slider(self.staged.sens_walk) as i32,
+                            self.staged.sens_walk,
+                            sens_to_slider(DEFAULT_SENS_WALK) as i32
+                        )
+                    } else {
+                        format!(
+                            "Adjust on-foot camera mouse sensitivity. Current: {}% ({:.3}), Default: {}%. Use Left/Right or drag slider; press X to reset.",
+                            sens_to_slider(self.staged.sens_walk) as i32,
+                            self.staged.sens_walk,
+                            sens_to_slider(DEFAULT_SENS_WALK) as i32
+                        )
+                    }
                 }
-                DYN_DESC_ICON_PC => {
-                    "始终在界面与玩法提示中显示 PC 键盘与鼠标图标（实时同步自定义改键结果）。".to_string()
+                DYN_DESC_SENS_AIM => {
+                    if zh {
+                        format!(
+                            "调整持枪瞄准时的鼠标灵敏度。当前：{}% ({:.3})，默认：{}%。左右方向键或鼠标拖动滑条调整，按 X 恢复默认。",
+                            sens_to_slider(self.staged.sens_aim) as i32,
+                            self.staged.sens_aim,
+                            sens_to_slider(DEFAULT_SENS_AIM) as i32
+                        )
+                    } else {
+                        format!(
+                            "Adjust aiming mouse sensitivity. Current: {}% ({:.3}), Default: {}%. Use Left/Right or drag slider; press X to reset.",
+                            sens_to_slider(self.staged.sens_aim) as i32,
+                            self.staged.sens_aim,
+                            sens_to_slider(DEFAULT_SENS_AIM) as i32
+                        )
+                    }
                 }
-                DYN_DESC_ICON_XBOX => {
-                    "始终在界面与玩法提示中显示 Xbox 手柄图标。".to_string()
+                DYN_DESC_SENS_DRIVE => {
+                    if zh {
+                        format!(
+                            "调整驾驶载具时环顾镜头的鼠标灵敏度。当前：{}% ({:.3})，默认：{}%。左右方向键或鼠标拖动滑条调整，按 X 恢复默认。",
+                            sens_to_slider(self.staged.sens_drive) as i32,
+                            self.staged.sens_drive,
+                            sens_to_slider(DEFAULT_SENS_DRIVE) as i32
+                        )
+                    } else {
+                        format!(
+                            "Adjust driving camera mouse sensitivity. Current: {}% ({:.3}), Default: {}%. Use Left/Right or drag slider; press X to reset.",
+                            sens_to_slider(self.staged.sens_drive) as i32,
+                            self.staged.sens_drive,
+                            sens_to_slider(DEFAULT_SENS_DRIVE) as i32
+                        )
+                    }
                 }
+                DYN_DESC_INVERT_Y => {
+                    if zh {
+                        format!(
+                            "开启后鼠标向上移动将使镜头向下看。当前：{}，默认：关闭。按 Enter/左右键切换，按 X 恢复默认。",
+                            if self.staged.invert_y { "开启" } else { "关闭" }
+                        )
+                    } else {
+                        format!(
+                            "Invert vertical mouse look direction. Current: {}, Default: Off. Press Enter or Left/Right to toggle; press X to reset.",
+                            if self.staged.invert_y { "On" } else { "Off" }
+                        )
+                    }
+                }
+                DYN_DESC_KEYBIND_HUD => {
+                    if zh {
+                        format!(
+                            "在 3D 游玩画面右侧显示实时场景按键提示（随步行、瞄准、载具、游泳等状态自动切换并同步自定义改键）。游戏中按 F1 可随时快速显隐。当前：{}，默认：开启。按 Enter/左右键切换，按 X 恢复默认。",
+                            if self.staged.keybind_hud_enabled { "开启" } else { "关闭" }
+                        )
+                    } else {
+                        format!(
+                            "Show contextual keybind hints on the right side during gameplay (adapts automatically to On-Foot, Aiming, Vehicles, Swimming, and reflects custom bindings). Press F1 in-game to toggle anytime. Current: {}, Default: On.",
+                            if self.staged.keybind_hud_enabled { "On" } else { "Off" }
+                        )
+                    }
+                }
+                DYN_DESC_ICON_AUTO => tr_lang(
+                    lang,
+                    "自动根据最近使用的真实输入设备实时切换 HUD 与菜单按键提示图标（键鼠/手柄无缝热切）。",
+                    "Automatically switch HUD and menu prompt icons based on the last used input device (seamless KBM/Gamepad hot-swap).",
+                )
+                .to_string(),
+                DYN_DESC_ICON_PC => tr_lang(
+                    lang,
+                    "始终在界面与玩法提示中显示 PC 键盘与鼠标图标（实时同步自定义改键结果）。",
+                    "Always show PC keyboard and mouse icons in menus and gameplay prompts (reflects custom keybindings).",
+                )
+                .to_string(),
+                DYN_DESC_ICON_XBOX => tr_lang(
+                    lang,
+                    "始终在界面与玩法提示中显示 Xbox 手柄图标。",
+                    "Always show Xbox gamepad icons in menus and gameplay prompts.",
+                )
+                .to_string(),
                 DYN_DESC_PROMPT_MODE => match self.staged.prompt_mode {
-                    PromptIconMode::Auto => {
-                        "控制 HUD 与菜单按键提示样式。当前：自动切换（按最近使用的真实输入设备无缝热切键鼠/手柄图标）。左右方向键切换，按 X 恢复默认。".to_string()
-                    }
-                    PromptIconMode::Pc => {
-                        "控制 HUD 与菜单按键提示样式。当前：PC 键鼠（始终显示 PC 键盘与鼠标图标，实时同步自定义改键）。左右方向键切换，按 X 恢复默认。".to_string()
-                    }
-                    PromptIconMode::Xbox => {
-                        "控制 HUD 与菜单按键提示样式。当前：Xbox 手柄（始终显示 Xbox 手柄按键图标）。左右方向键切换，按 X 恢复默认。".to_string()
-                    }
+                    PromptIconMode::Auto => tr_lang(
+                        lang,
+                        "控制 HUD 与菜单按键提示样式。当前：自动切换（按最近使用的真实输入设备无缝热切键鼠/手柄图标）。左右方向键切换，按 X 恢复默认。",
+                        "Choose HUD and menu button prompt style. Current: Auto (switches seamlessly based on active device). Use Left/Right to change; press X to reset.",
+                    )
+                    .to_string(),
+                    PromptIconMode::Pc => tr_lang(
+                        lang,
+                        "控制 HUD 与菜单按键提示样式。当前：PC 键鼠（始终显示 PC 键盘与鼠标图标，实时同步自定义改键）。左右方向键切换，按 X 恢复默认。",
+                        "Choose HUD and menu button prompt style. Current: PC KBM (always displays PC keyboard/mouse icons). Use Left/Right to change; press X to reset.",
+                    )
+                    .to_string(),
+                    PromptIconMode::Xbox => tr_lang(
+                        lang,
+                        "控制 HUD 与菜单按键提示样式。当前：Xbox 手柄（始终显示 Xbox 手柄按键图标）。左右方向键切换，按 X 恢复默认。",
+                        "Choose HUD and menu button prompt style. Current: Xbox Gamepad (always displays Xbox controller icons). Use Left/Right to change; press X to reset.",
+                    )
+                    .to_string(),
                 },
                 DYN_DESC_ACT_APPLY => {
                     if self.has_unapplied() {
-                        "当前有未保存的键鼠修改。按 Enter 立即生效并原子保存到 %LocalAppData%\\doomsday\\kbm_config.json（退出设置页也会弹出原生应用确认框）。".to_string()
+                        tr_lang(
+                            lang,
+                            "当前有未保存的键鼠修改。按 Enter 立即生效并原子保存到 %LocalAppData%\\doomsday\\kbm_config.json（退出设置页也会弹出原生应用确认框）。",
+                            "You have unsaved KBM changes. Press Enter to apply now and save atomically to %LocalAppData%\\doomsday\\kbm_config.json (exiting Settings also prompts to apply).",
+                        )
+                        .to_string()
                     } else {
-                        "所有键鼠设置已应用并同步至 %LocalAppData%\\doomsday\\kbm_config.json。".to_string()
+                        tr_lang(
+                            lang,
+                            "所有键鼠设置已应用并同步至 %LocalAppData%\\doomsday\\kbm_config.json。",
+                            "All KBM settings are applied and saved to %LocalAppData%\\doomsday\\kbm_config.json.",
+                        )
+                        .to_string()
                     }
                 }
-                DYN_DESC_ACT_RESET => {
-                    "将所有鼠标灵敏度、反转 Y 轴、提示图标模式与按键绑定恢复为 PC 默认配置（按“应用并保存”或退出确认后落盘）。".to_string()
-                }
+                DYN_DESC_ACT_RESET => tr_lang(
+                    lang,
+                    "将所有鼠标灵敏度、反转 Y 轴、提示图标模式与按键绑定恢复为 PC 默认配置（按“应用并保存”或退出确认后落盘）。",
+                    "Restore all mouse sensitivities, Invert Y, prompt icon mode, and key bindings to PC defaults (select \"Apply & Save\" or confirm on exit to save).",
+                )
+                .to_string(),
                 _ => return None,
             };
             if !self.status_note.is_empty() {
-                text.push_str("\n");
+                text.push('\n');
                 text.push_str(&self.status_note);
             }
             return Some(text);
@@ -1737,16 +2057,18 @@ impl NativeSettingsState {
     }
 
     fn resolve_cstr_ptr(&mut self, hash: u32) -> *const c_char {
-        let text = match self.format_text_for_hash(hash) {
+        let lang = active_ui_lang();
+        let text = match self.format_text_for_hash_lang(hash, lang) {
             Some(s) => s,
             None => return std::ptr::null(),
         };
-        // Sanitize interior NULs if any, then store in text_cache keyed by hash.
-        // Because dynamic hashes alternate between phase 0 and phase 1, writing a new phase
-        // never frees/moves a previously returned phase pointer.
+        // Sanitize interior NULs if any, then store in text_cache keyed by (lang, hash).
+        // Dynamic hashes alternate between phase 0 and phase 1, and language flips use a disjoint
+        // upper key bit so previously returned pointers never dangle.
         let clean = text.replace('\0', " ");
         let cstr = CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap());
-        let entry = self.text_cache.entry(hash).or_insert_with(|| cstr.clone());
+        let cache_key = ((lang.as_u8() as u64) << 32) | (hash as u64);
+        let entry = self.text_cache.entry(cache_key).or_insert_with(|| cstr.clone());
         if entry.as_bytes() != cstr.as_bytes() {
             *entry = cstr;
         }
@@ -1796,14 +2118,19 @@ pub fn try_consume_rebind_input(cond: InputCond, is_escape: bool) -> bool {
         .iter()
         .find(|m| m.action_id == action_id)
         .map_or("Action", |m| m.en_label);
-    let zh = action_zh_label(action_id, en_label);
+    let lang = active_ui_lang();
+    let label = action_label(lang, action_id, en_label);
 
     st.capture.active = false;
     st.capture.ended_qpc = query_qpc();
     CAPTURE_ACTIVE_FAST.store(false, Ordering::Release);
 
     if is_escape || cond == InputCond::Key(KEY_ESCAPE) {
-        st.status_note = format!("已取消“{zh}”的按键捕获。");
+        st.status_note = if lang.is_zh() {
+            format!("已取消“{label}”的按键捕获。")
+        } else {
+            format!("Cancelled key capture for \"{label}\".")
+        };
         st.text_phase ^= 1;
         PENDING_UI_REFRESH.store(true, Ordering::Release);
         pc_log!("[KBM_SET] rebind cancelled action_id={action_id}");
@@ -1819,22 +2146,33 @@ pub fn try_consume_rebind_input(cond: InputCond, is_escape: bool) -> bool {
     st.text_phase ^= 1;
 
     if target_cond == InputCond::None {
-        st.status_note = format!("已清除“{zh}”的主按键绑定。");
+        st.status_note = if lang.is_zh() {
+            format!("已清除“{label}”的主按键绑定。")
+        } else {
+            format!("Cleared primary binding for \"{label}\".")
+        };
         pc_log!("[KBM_SET] rebind cleared action_id={action_id}");
     } else {
         let tok = input_cond_to_token(target_cond);
-        let pretty = format_cond_pretty(target_cond);
+        let pretty = format_cond_pretty_lang(lang, target_cond);
         if let Some(other_id) = swapped {
             let other_en = st
                 .staged
                 .action_index
                 .get(&other_id)
                 .map_or("Other", |&i| st.staged.digital[i].label);
-            let other_zh = action_zh_label(other_id, other_en);
-            st.status_note =
-                format!("已将“{zh}”绑定为 [{pretty}]，并与冲突项“{other_zh}”自动交换。");
+            let other_lbl = action_label(lang, other_id, other_en);
+            st.status_note = if lang.is_zh() {
+                format!("已将“{label}”绑定为 [{pretty}]，并与冲突项“{other_lbl}”自动交换。")
+            } else {
+                format!("Bound \"{label}\" to [{pretty}] and swapped conflict with \"{other_lbl}\".")
+            };
         } else {
-            st.status_note = format!("已将“{zh}”绑定为 [{pretty}]。");
+            st.status_note = if lang.is_zh() {
+                format!("已将“{label}”绑定为 [{pretty}]。")
+            } else {
+                format!("Bound \"{label}\" to [{pretty}].")
+            };
         }
         pc_log!(
             "[KBM_SET] rebind action_id={action_id} -> {tok} (swapped={swapped:?})"
@@ -1855,13 +2193,21 @@ fn commit_staged_and_save(st: &mut NativeSettingsState, reason: &str) -> bool {
     st.snapshot = to_save.clone();
     match save_config_to_disk(&to_save) {
         Ok(path) => {
-            st.status_note = format!("已应用并保存至 {}", path.display());
+            st.status_note = if active_ui_lang().is_zh() {
+                format!("已应用并保存至 {}", path.display())
+            } else {
+                format!("Applied and saved to {}", path.display())
+            };
             st.text_phase ^= 1;
             pc_log!("[KBM_SET] apply_and_save ok ({reason}) path={}", path.display());
             true
         }
         Err(e) => {
-            st.status_note = format!("已应用到内存，但写入配置失败：{e}");
+            st.status_note = if active_ui_lang().is_zh() {
+                format!("已应用到内存，但写入配置失败：{e}")
+            } else {
+                format!("Applied in memory, but failed to save config: {e}")
+            };
             st.text_phase ^= 1;
             pc_log!("[KBM_SET] apply_and_save WARN ({reason}): {e}");
             false
@@ -2144,14 +2490,26 @@ unsafe extern "C" fn kbm_int_stepper_on_changed(obs_ptr: *mut u8) {
         {
             let mut st = state().lock();
             st.staged.prompt_mode = mode;
-            st.status_note = format!(
-                "提示图标模式已切换为：{}",
-                match mode {
-                    PromptIconMode::Auto => "自动切换",
-                    PromptIconMode::Pc => "PC 键鼠",
-                    PromptIconMode::Xbox => "Xbox 手柄",
-                }
-            );
+            let lang = active_ui_lang();
+            st.status_note = if lang.is_zh() {
+                format!(
+                    "提示图标模式已切换为：{}",
+                    match mode {
+                        PromptIconMode::Auto => "自动切换",
+                        PromptIconMode::Pc => "PC 键鼠",
+                        PromptIconMode::Xbox => "Xbox 手柄",
+                    }
+                )
+            } else {
+                format!(
+                    "Prompt icon style changed to: {}",
+                    match mode {
+                        PromptIconMode::Auto => "Auto",
+                        PromptIconMode::Pc => "PC KBM",
+                        PromptIconMode::Xbox => "Xbox Gamepad",
+                    }
+                )
+            };
             st.text_phase ^= 1;
         }
         pc_log!("[KBM_SET] prompt_icon_stepper -> {}", mode.as_str());
@@ -3617,8 +3975,11 @@ unsafe fn dispatch_kbm_action(base: usize, dp: *mut u8, item_id: u32) {
             }
             st.cancel_capture_inner("");
             st.staged.reset_all();
-            st.status_note =
-                "已将键鼠设置恢复为默认值（选择“应用并保存”或退出确认后生效）。".to_string();
+            st.status_note = tr(
+                "已将键鼠设置恢复为默认值（选择“应用并保存”或退出确认后生效）。",
+                "Restored KBM settings to defaults (select \"Apply & Save\" or confirm on exit).",
+            )
+            .to_string();
             st.text_phase ^= 1;
         }
         pc_log!("[KBM_SET] restore_defaults via explicit action button");
@@ -3689,13 +4050,24 @@ unsafe fn dispatch_mod_action(base: usize, dp: *mut u8, item_id: u32) {
             if !dp.is_null() {
                 st.current_dp = dp as usize;
             }
+            let zh = active_ui_lang().is_zh();
             if is_pending {
-                st.mods.status_note = format!("“{name}” 已处于待卸载状态，下次启动将自动删除。");
+                st.mods.status_note = if zh {
+                    format!("“{name}” 已处于待卸载状态，下次启动将自动删除。")
+                } else {
+                    format!("\"{name}\" is already scheduled for uninstall on next launch.")
+                };
             } else {
                 st.mods.confirm_uninstall_id = Some(sel_id.clone());
-                st.mods.status_note = format!(
-                    "二次确认：再次按 Enter/A 确认卸载 “{name}”；按 X 或选择其他项取消。"
-                );
+                st.mods.status_note = if zh {
+                    format!(
+                        "二次确认：再次按 Enter/A 确认卸载 “{name}”；按 X 或选择其他项取消。"
+                    )
+                } else {
+                    format!(
+                        "Confirm uninstall: press Enter/A again to uninstall \"{name}\", or press X / select another item to cancel."
+                    )
+                };
             }
             st.mods.text_phase ^= 1;
         }
@@ -3838,8 +4210,11 @@ pub unsafe extern "system" fn gta6_pc_settings_on_radio_pressed(dp: *mut u8) {
                         .unwrap_or_else(|| id.clone());
                     st.mods.selected_mod_id = Some(id.clone());
                     st.mods.confirm_uninstall_id = None;
-                    st.mods.status_note =
-                        format!("已选中 “{display_name}”，可在下方执行装载/开启/关闭/卸载。");
+                    st.mods.status_note = if active_ui_lang().is_zh() {
+                        format!("已选中 “{display_name}”，可在下方执行装载/开启/关闭/卸载。")
+                    } else {
+                        format!("Selected \"{display_name}\". Manage Enable / Disable / Uninstall below.")
+                    };
                     st.mods.text_phase ^= 1;
                     Some(id)
                 } else {
@@ -3886,7 +4261,7 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_single(dp: *mut u8) {
             let mut st = state().lock();
             st.current_dp = dp as usize;
             if st.mods.confirm_uninstall_id.take().is_some() {
-                st.mods.status_note = "已取消卸载确认。".to_owned();
+                st.mods.status_note = tr("已取消卸载确认。", "Uninstall confirmation cancelled.").to_owned();
                 st.mods.text_phase ^= 1;
                 true
             } else {
@@ -3977,20 +4352,36 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_single(dp: *mut u8) {
                 let mut st = state().lock();
                 st.current_dp = dp as usize;
                 st.cancel_capture_inner("");
+                let lang = active_ui_lang();
                 let ptr_u = out_item as usize;
                 if let Some(i) = st.slider_ptrs.iter().position(|&p| p == ptr_u) {
                     match i {
                         0 => {
                             st.staged.sens_walk = DEFAULT_SENS_WALK;
-                            st.status_note = "已恢复“步行鼠标灵敏度”为默认值。".into();
+                            st.status_note = tr_lang(
+                                lang,
+                                "已恢复“步行鼠标灵敏度”为默认值。",
+                                "Restored \"On-Foot Mouse Sensitivity\" to default.",
+                            )
+                            .into();
                         }
                         1 => {
                             st.staged.sens_aim = DEFAULT_SENS_AIM;
-                            st.status_note = "已恢复“瞄准鼠标灵敏度”为默认值。".into();
+                            st.status_note = tr_lang(
+                                lang,
+                                "已恢复“瞄准鼠标灵敏度”为默认值。",
+                                "Restored \"Aim Mouse Sensitivity\" to default.",
+                            )
+                            .into();
                         }
                         _ => {
                             st.staged.sens_drive = DEFAULT_SENS_DRIVE;
-                            st.status_note = "已恢复“驾驶鼠标灵敏度”为默认值。".into();
+                            st.status_note = tr_lang(
+                                lang,
+                                "已恢复“驾驶鼠标灵敏度”为默认值。",
+                                "Restored \"Driving Mouse Sensitivity\" to default.",
+                            )
+                            .into();
                         }
                     }
                     st.text_phase ^= 1;
@@ -3998,27 +4389,46 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_single(dp: *mut u8) {
                     true
                 } else if st.toggle_ptrs[0] == ptr_u {
                     st.staged.invert_y = false;
-                    st.status_note = "已恢复“反转鼠标 Y 轴”为默认（关闭）。".into();
+                    st.status_note = tr_lang(
+                        lang,
+                        "已恢复“反转鼠标 Y 轴”为默认（关闭）。",
+                        "Restored \"Invert Mouse Y-Axis\" to default (Off).",
+                    )
+                    .into();
                     st.text_phase ^= 1;
                     pc_log!("[KBM_SET] restore_single invert_y");
                     true
                 } else if st.toggle_ptrs[1] == ptr_u {
                     st.staged.keybind_hud_enabled = true;
-                    st.status_note = "已恢复“屏幕按键提示 HUD”为默认（开启）。".into();
+                    st.status_note = tr_lang(
+                        lang,
+                        "已恢复“屏幕按键提示 HUD”为默认（开启）。",
+                        "Restored \"On-Screen Keybind HUD\" to default (On).",
+                    )
+                    .into();
                     st.text_phase ^= 1;
                     pc_log!("[KBM_SET] restore_single keybind_hud_enabled");
                     true
                 } else if st.icon_stepper_ptr == ptr_u {
                     st.staged.prompt_mode = PromptIconMode::Auto;
-                    st.status_note = "已恢复“按键提示图标”为默认（自动切换）。".into();
+                    st.status_note = tr_lang(
+                        lang,
+                        "已恢复“按键提示图标”为默认（自动切换）。",
+                        "Restored \"Prompt Icon Style\" to default (Auto).",
+                    )
+                    .into();
                     st.text_phase ^= 1;
                     pc_log!("[KBM_SET] restore_single prompt_mode");
                     true
                 } else if let Some(meta) = st.key_rows.iter().find(|m| m.item_ptr == ptr_u).cloned()
                 {
                     let _ = st.staged.reset_single_action(meta.action_id);
-                    let zh = action_zh_label(meta.action_id, meta.en_label);
-                    st.status_note = format!("已将“{zh}”恢复为默认按键。");
+                    let lbl = action_label(lang, meta.action_id, meta.en_label);
+                    st.status_note = if lang.is_zh() {
+                        format!("已将“{lbl}”恢复为默认按键。")
+                    } else {
+                        format!("Restored \"{lbl}\" to default key binding.")
+                    };
                     st.text_phase ^= 1;
                     pc_log!("[KBM_SET] restore_single action_id={}", meta.action_id);
                     true
@@ -4066,7 +4476,11 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_all(dp: *mut u8) {
             st.current_dp = dp as usize;
             st.cancel_capture_inner("");
             st.staged.reset_all();
-            st.status_note = "已将全部键鼠设置恢复为默认配置。".to_string();
+            st.status_note = tr(
+                "已将全部键鼠设置恢复为默认配置。",
+                "Restored all KBM settings to defaults.",
+            )
+            .to_string();
             st.text_phase ^= 1;
         }
         pc_log!("[KBM_SET] restore_all_defaults (Controls/KBM)");
@@ -4141,7 +4555,11 @@ pub unsafe extern "system" fn gta6_pc_settings_apply_ctrl_scheme(dp: *mut u8) {
         st.cancel_capture_inner("");
         if st.has_unapplied() {
             st.staged = st.snapshot.clone();
-            st.status_note = "已放弃未保存的键鼠修改。".to_string();
+            st.status_note = tr(
+                "已放弃未保存的键鼠修改。",
+                "Discarded unsaved KBM changes.",
+            )
+            .to_string();
             st.text_phase ^= 1;
             pc_log!("[KBM_SET] revert_ctrl_scheme (discarded staged changes)");
             true
@@ -4184,7 +4602,11 @@ pub unsafe extern "system" fn gta6_pc_settings_restore_prev2(dp: *mut u8) {
         st.cancel_capture_inner("");
         if st.has_unapplied() {
             st.staged = st.snapshot.clone();
-            st.status_note = "已放弃未保存的键鼠修改。".to_string();
+            st.status_note = tr(
+                "已放弃未保存的键鼠修改。",
+                "Discarded unsaved KBM changes.",
+            )
+            .to_string();
             st.text_phase ^= 1;
             pc_log!("[KBM_SET] restore_previous_settings (discarded staged changes)");
             true
@@ -4277,9 +4699,9 @@ mod tests {
 
         // Left column shows clean action name ONLY (no `[SPACE]` clutter); right column renders vector keycap!
         let h_norm = st.bind_name_hash(0);
-        let t_norm = st.format_text_for_hash(h_norm).unwrap();
+        let t_norm = st.format_text_for_hash_lang(h_norm, UiLang::ZhHans).unwrap();
         assert!(t_norm.contains("跳跃") && !t_norm.contains('['), "got {t_norm}");
-        let k_norm = st.format_text_for_hash(st.bind_key_hash(49)).unwrap();
+        let k_norm = st.format_text_for_hash_lang(st.bind_key_hash(49), UiLang::ZhHans).unwrap();
         assert_eq!(k_norm, "~INPUT_PCKEY_162~", "expected SPACE keycap icon, got {k_norm}");
         assert_eq!(
             resolve_button_right_text_hash(st.bind_transition_hash(49)),
@@ -4300,26 +4722,38 @@ mod tests {
         assert_ne!(tr_before, tr_cap);
         let h_cap = st.bind_name_hash(0);
         assert_ne!(h_norm, h_cap);
-        let t_cap = st.format_text_for_hash(st.bind_key_hash(49)).unwrap();
+        let t_cap = st.format_text_for_hash_lang(st.bind_key_hash(49), UiLang::ZhHans).unwrap();
         assert!(t_cap.contains("请按任意键"), "got {t_cap}");
+        let t_cap_en = st.format_text_for_hash_lang(st.bind_key_hash(49), UiLang::En).unwrap();
+        assert!(t_cap_en.contains("Press any key") && t_cap_en.is_ascii(), "got {t_cap_en}");
 
         // Rebinding to mouse X1 updates right column to PC mouse side-button icon (`104`)
         st.capture.active = false;
         let _ = st.staged.rebind_action(49, false, InputCond::MouseBtn(MOUSE_BTN_X1));
         st.text_phase ^= 1;
-        let t_x1 = st.format_text_for_hash(st.bind_key_hash(49)).unwrap();
+        let t_x1 = st.format_text_for_hash_lang(st.bind_key_hash(49), UiLang::ZhHans).unwrap();
         assert_eq!(t_x1, "~INPUT_PCKEY_104~", "got {t_x1}");
 
-        // Clearing via None shows 未绑定 on right column
+        // Clearing via None shows 未绑定 (ZH) / Unbound (EN) on right column
         let _ = st.staged.rebind_action(49, false, InputCond::None);
-        let t_none = st.format_text_for_hash(st.bind_key_hash(49)).unwrap();
+        let t_none = st.format_text_for_hash_lang(st.bind_key_hash(49), UiLang::ZhHans).unwrap();
         assert_eq!(t_none, "未绑定", "got {t_none}");
+        let t_none_en = st.format_text_for_hash_lang(st.bind_key_hash(49), UiLang::En).unwrap();
+        assert_eq!(t_none_en, "Unbound", "got {t_none_en}");
 
-        // CString pointer resolution returns valid NUL-terminated UTF-8
-        let p = st.resolve_cstr_ptr(H_GRP_MOUSE);
-        assert!(!p.is_null());
-        let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap();
-        assert!(s.contains("鼠标"));
+        // CString pointer resolution returns valid NUL-terminated UTF-8 in both languages
+        let p_zh = crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            st.resolve_cstr_ptr(H_GRP_MOUSE)
+        });
+        assert!(!p_zh.is_null());
+        let s_zh = unsafe { std::ffi::CStr::from_ptr(p_zh) }.to_str().unwrap();
+        assert!(s_zh.contains("鼠标"));
+        let p_en = crate::pc_i18n::with_test_lang(UiLang::En, || {
+            st.resolve_cstr_ptr(H_GRP_MOUSE)
+        });
+        assert!(!p_en.is_null() && p_en != p_zh);
+        let s_en = unsafe { std::ffi::CStr::from_ptr(p_en) }.to_str().unwrap();
+        assert_eq!(s_en, "Mouse & Prompts");
     }
 
     #[test]
@@ -4411,11 +4845,69 @@ mod tests {
             (H_HINT_REBIND, "修改按键"),
             (st.dyn_desc_hash(DYN_DESC_PROMPT_MODE), "自动切换"),
         ] {
-            let s = st.format_text_for_hash(h).unwrap();
+            let s = st.format_text_for_hash_lang(h, UiLang::ZhHans).unwrap();
             assert!(s.contains(expected_sub), "hash {h:#x} got {s}");
             assert!(
                 !s.contains('「') && !s.contains('」') && !s.contains('<') && !s.contains('>'),
                 "forbidden glyph/html char in {h:#x}: {s}"
+            );
+        }
+        // Exhaustive English Controls + Mods Scaleform pure-ASCII verification (zero tofu in efigs!)
+        for h in [
+            H_GRP_INPUT_DEVICE,
+            H_GRP_MOUSE,
+            H_GRP_ICONS,
+            H_GRP_ACTIONS,
+            H_DEV_GAMEPAD_NAME,
+            H_DEV_GAMEPAD_DESC,
+            H_DEV_KBM_NAME,
+            H_DEV_KBM_DESC,
+            H_DEV_STEPPER_KBM_NAME,
+            H_DEV_STEPPER_GAMEPAD_NAME,
+            H_SENS_WALK_NAME,
+            H_SENS_AIM_NAME,
+            H_SENS_DRIVE_NAME,
+            H_INVERT_Y_NAME,
+            H_KEYBIND_HUD_NAME,
+            H_ICON_AUTO_NAME,
+            H_ICON_PC_NAME,
+            H_ICON_XBOX_NAME,
+            H_ICON_STEPPER_NAME,
+            H_ICON_VAL_AUTO,
+            H_ICON_VAL_PC,
+            H_ICON_VAL_XBOX,
+            H_ACT_APPLY_NAME,
+            H_ACT_RESET_NAME,
+            H_HINT_REBIND,
+            H_HINT_APPLY,
+            H_HINT_RESET,
+            H_HINT_SELECT,
+            H_HINT_CONFIRM,
+            H_GRP_CAT_BASE,
+            H_GRP_CAT_BASE + 1,
+            H_GRP_CAT_BASE + 2,
+            H_GRP_CAT_BASE + 3,
+            H_GRP_CAT_BASE + 4,
+            st.dyn_desc_hash(DYN_DESC_SENS_WALK),
+            st.dyn_desc_hash(DYN_DESC_SENS_AIM),
+            st.dyn_desc_hash(DYN_DESC_SENS_DRIVE),
+            st.dyn_desc_hash(DYN_DESC_INVERT_Y),
+            st.dyn_desc_hash(DYN_DESC_KEYBIND_HUD),
+            st.dyn_desc_hash(DYN_DESC_ICON_AUTO),
+            st.dyn_desc_hash(DYN_DESC_ICON_PC),
+            st.dyn_desc_hash(DYN_DESC_ICON_XBOX),
+            st.dyn_desc_hash(DYN_DESC_PROMPT_MODE),
+            st.dyn_desc_hash(DYN_DESC_ACT_APPLY),
+            st.dyn_desc_hash(DYN_DESC_ACT_RESET),
+        ] {
+            let s = st.format_text_for_hash_lang(h, UiLang::En).unwrap();
+            assert!(!s.is_empty(), "empty EN string for {h:#x}");
+            assert!(
+                s.chars().all(|c| c == '\n' || (c.is_ascii() && (c as u32) >= 0x20 && (c as u32) <= 0x7E))
+                    && !s.contains('<')
+                    && !s.contains('>')
+                    && !s.contains('`'),
+                "EN hash {h:#x} has non-efigs-ASCII char: {s:?}"
             );
         }
     }
@@ -4459,7 +4951,7 @@ mod tests {
         st.mods.snapshot = ModManagerSnapshot {
             bypassed: false,
             bypass_reason: String::new(),
-            mods_dir: r"E:\doomsday\Mods".to_owned(),
+            mods_dir: r"C:\Games\doomsday\Mods".to_owned(),
             pending_restart_count: 1,
             unloaded_new_count: 1,
             items: vec![
@@ -4517,28 +5009,68 @@ mod tests {
         };
         st.mods.sync_selection();
 
-        // Check static tab & headers in disjoint 0x7F20_xxxx namespace
-        assert_eq!(st.format_text_for_hash(H_MODS_TAB_TITLE).as_deref(), Some("Mod 管理"));
-        assert_eq!(st.format_text_for_hash(H_PHONE_MOD_APP_LABEL).as_deref(), Some("Mod"));
-        assert_eq!(st.format_text_for_hash(H_MOD_GRP_QUICK).as_deref(), Some("快捷操作"));
-        assert_eq!(st.format_text_for_hash(H_MOD_GRP_LIST).as_deref(), Some("已发现的 Mod"));
-        assert_eq!(st.format_text_for_hash(H_MOD_GRP_ACTIONS).as_deref(), Some("当前选中项操作"));
+        // Check static tab & headers in disjoint 0x7F20_xxxx namespace (both ZH and EN)
+        assert_eq!(st.format_text_for_hash_lang(H_MODS_TAB_TITLE, UiLang::ZhHans).as_deref(), Some("Mod 管理"));
+        assert_eq!(st.format_text_for_hash_lang(H_MODS_TAB_TITLE, UiLang::En).as_deref(), Some("Mods"));
+        assert_eq!(st.format_text_for_hash_lang(H_PHONE_MOD_APP_LABEL, UiLang::ZhHans).as_deref(), Some("Mod"));
+        assert_eq!(st.format_text_for_hash_lang(H_MOD_GRP_QUICK, UiLang::ZhHans).as_deref(), Some("快捷操作"));
+        assert_eq!(st.format_text_for_hash_lang(H_MOD_GRP_LIST, UiLang::ZhHans).as_deref(), Some("已发现的 Mod"));
+        assert_eq!(st.format_text_for_hash_lang(H_MOD_GRP_ACTIONS, UiLang::ZhHans).as_deref(), Some("当前选中项操作"));
 
         // Verify item formatting includes name, version, author, status, and ZERO missing glyphs 「」
-        let row0 = st.format_text_for_hash(st.mods.item_name_hash(0)).unwrap();
+        let row0 = st.format_text_for_hash_lang(st.mods.item_name_hash(0), UiLang::ZhHans).unwrap();
         assert!(row0.contains("doomsday 示例 Mod") && row0.contains("1.0.0") && row0.contains("已装载/已开启"), "got {row0}");
-        let row1 = st.format_text_for_hash(st.mods.item_name_hash(1)).unwrap();
+        let row1 = st.format_text_for_hash_lang(st.mods.item_name_hash(1), UiLang::ZhHans).unwrap();
         assert!(row1.contains("SEH 故障测试") && row1.contains("已隔离"), "got {row1}");
-        let desc1 = st.format_text_for_hash(st.mods.item_desc_hash(1)).unwrap();
+        let desc1 = st.format_text_for_hash_lang(st.mods.item_desc_hash(1), UiLang::ZhHans).unwrap();
         assert!(desc1.contains("ERR_MOD_FAULTED_START") && desc1.contains("0xc0000005"), "got {desc1}");
 
         // Verify dual-phase alternation + 2-step uninstall confirmation text
-        let uninst_before = st.format_text_for_hash(st.mods.act_name_hash(2)).unwrap();
+        let uninst_before = st.format_text_for_hash_lang(st.mods.act_name_hash(2), UiLang::ZhHans).unwrap();
         assert!(uninst_before.contains("卸载此 Mod"), "got {uninst_before}");
         st.mods.confirm_uninstall_id = Some("mod_hello".to_owned());
         st.mods.text_phase ^= 1;
-        let uninst_armed = st.format_text_for_hash(st.mods.act_name_hash(2)).unwrap();
+        let uninst_armed = st.format_text_for_hash_lang(st.mods.act_name_hash(2), UiLang::ZhHans).unwrap();
         assert!(uninst_armed.contains("再次按 Enter/A 确认卸载"), "got {uninst_armed}");
+        let uninst_armed_en = st.format_text_for_hash_lang(st.mods.act_name_hash(2), UiLang::En).unwrap();
+        assert!(uninst_armed_en.contains("Press Enter/A Again to Uninstall"), "got {uninst_armed_en}");
+
+        // Verify all generated Mod Management strings in English (with ASCII mod metadata) have ZERO CJK!
+        st.mods.snapshot.items[0].name = "Sample Mod".to_owned();
+        st.mods.snapshot.items[0].description = "Sample description".to_owned();
+        st.mods.snapshot.items[1].name = "Fault Test".to_owned();
+        st.mods.snapshot.items[1].description = "Crash test".to_owned();
+        for h in [
+            H_MODS_TAB_TITLE,
+            H_PHONE_MOD_APP_LABEL,
+            H_MOD_GRP_QUICK,
+            H_MOD_GRP_LIST,
+            H_MOD_GRP_ACTIONS,
+            H_MOD_QUICK_REFRESH_NAME,
+            H_MOD_QUICK_LOAD_NEW_NAME,
+            H_MOD_EMPTY_NAME,
+            st.mods.quick_desc_hash(0),
+            st.mods.quick_desc_hash(1),
+            st.mods.quick_desc_hash(2),
+            st.mods.item_name_hash(0),
+            st.mods.item_name_hash(1),
+            st.mods.item_desc_hash(0),
+            st.mods.item_desc_hash(1),
+            st.mods.act_name_hash(0),
+            st.mods.act_name_hash(1),
+            st.mods.act_name_hash(2),
+            st.mods.act_desc_hash(0),
+            st.mods.act_desc_hash(1),
+            st.mods.act_desc_hash(2),
+        ] {
+            let s = st.format_text_for_hash_lang(h, UiLang::En).unwrap();
+            assert!(
+                s.chars().all(|c| c == '\n' || (c.is_ascii() && (c as u32) >= 0x20 && (c as u32) <= 0x7E))
+                    && !s.contains('<')
+                    && !s.contains('>'),
+                "EN mod hash {h:#x} has non-ASCII/HTML char: {s:?}"
+            );
+        }
 
         // Verify all generated strings contain ZERO forbidden missing CJK glyphs 「」
         let check_hashes = [

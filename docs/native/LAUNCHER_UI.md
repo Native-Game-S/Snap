@@ -14,7 +14,7 @@
 
 ### 编译与可复现性
 - 编译器：`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`（C# 5.0 语法，`/warnaserror+ /target:winexe /platform:x64 /optimize+ /debug- /utf8output`）。
-- 源文件：`tools/installer/Program.cs` + `tools/installer/LauncherDirectionH.cs`（`partial class LauncherForm : System.Windows.Window`）+ `scripts/portable/NvProfile.cs`。
+- 源文件：`tools/installer/Program.cs` + `tools/installer/LauncherDirectionH.cs`（`partial class LauncherForm : System.Windows.Window`）+ `tools/installer/LauncherStrings.cs`（中英双语资源表与语言切换）+ `scripts/portable/NvProfile.cs`。
 - 文件夹选择器仅在点击「浏览…」时按需调用 `System.Windows.Forms.FolderBrowserDialog`（经 `WindowInteropHelper` 绑定 WPF 所有者句柄），窗口本体零 WinForms 界面元素。
 - 确定性构建：经 `scripts/package_playtest.ps1` 的 `Normalize-ManagedPe` 归一化 PE `TimeDateStamp` 与 CLR MVID 后，间隔双遍独立编译产物 **246,784 字节逐字节完全一致**（实测双遍 SHA-256 均为 `8B7F2B4870696530074944B4A090C96AE926C6D70B43AC191F064A4C34F74E17`，`BYTE_IDENTICAL=True`），零本机路径/用户名泄漏。
 
@@ -41,6 +41,7 @@
 | 错误横幅 | `启动` 顶部告警条 + `配置与硬件` 右下告警框 | 双视图同步显示，不撑大窗口；主舞台告警条提供一键「前往配置」按钮 |
 | 转译 / 继续转译 / 更新 PSO / 开始游戏 | `启动` 底部操作坞右侧 | 未完成时「开始转译」为锻造翡翠主 CTA；8/8 完成后「▶ 开始游戏」翻转为冷白铂金主 CTA |
 | 操作表与配置要求 | 顶部 `操作表` 按钮 → 居中磨砂模态弹窗 | 双列展示硬件要求 + 视觉键帽操作表（含 `F9` 问题标记、`F10` 性能 OSD、`Alt+Enter` 切窗等） |
+| 中英文界面与语言切换 | 顶部 `EN`/`ZH` 按钮 + `配置与硬件` 左列 `02` 语言下拉框 | 默认跟随 `CultureInfo.CurrentUICulture`（`zh-*` → 简体中文，其余 → English）；切换即时生效无需重启，持久化至 `launcher_prefs.txt`（`language=auto\|zh\|en`），英文模式零中文残留 |
 
 ## 3. 动效设计与节能暂停规则
 

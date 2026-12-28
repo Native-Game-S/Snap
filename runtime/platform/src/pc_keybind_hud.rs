@@ -90,6 +90,29 @@ impl HudMode {
             Self::Parachute => "跳伞操控",
         }
     }
+
+    pub fn header_en(self) -> &'static str {
+        match self {
+            Self::Hidden => "",
+            Self::OnFoot => "On Foot",
+            Self::Aiming => "Combat & Aim",
+            Self::VehicleCar => "Driving",
+            Self::VehicleBike => "Cycling",
+            Self::VehicleAircraft => "Aircraft",
+            Self::VehicleBoat => "Boat",
+            Self::VehicleSub => "Submarine",
+            Self::Swimming => "Swimming / Diving",
+            Self::Parachute => "Parachute",
+        }
+    }
+
+    pub fn header_for_lang(self, lang: crate::pc_i18n::UiLang) -> &'static str {
+        if lang.is_zh() {
+            self.header_zh()
+        } else {
+            self.header_en()
+        }
+    }
 }
 
 #[repr(C)]
@@ -215,6 +238,11 @@ pub fn update_gameplay_context(inp: HudContextInputs) {
     }
 }
 
+/// Called when overlay font availability or language changes so the next HUD poll redraws.
+pub fn bump_hud_language_generation() {
+    LIVE_HUD_LOCAL_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
 fn copy_utf8_cstr<const N: usize>(dst: &mut [u8; N], s: &str) {
     dst.fill(0);
     let b = s.as_bytes();
@@ -226,7 +254,7 @@ fn copy_utf8_cstr<const N: usize>(dst: &mut [u8; N], s: &str) {
 }
 
 /// Converts a live `InputCond` into `(key_kind, short_badge_text)` for crisp HUD rendering.
-fn cond_to_badge(c: InputCond) -> (u8, String) {
+fn cond_to_badge(c: InputCond, lang: crate::pc_i18n::UiLang) -> (u8, String) {
     match c {
         InputCond::None => (KEY_KIND_NONE, String::new()),
         InputCond::MouseBtn(MOUSE_BTN_LEFT) => (KEY_KIND_MOUSE_LMB, "LMB".to_string()),
@@ -235,7 +263,10 @@ fn cond_to_badge(c: InputCond) -> (u8, String) {
         InputCond::MouseBtn(MOUSE_BTN_X1) => (KEY_KIND_MOUSE_X1, "M4".to_string()),
         InputCond::MouseBtn(MOUSE_BTN_X2) => (KEY_KIND_MOUSE_X2, "M5".to_string()),
         InputCond::MouseBtn(_) => (KEY_KIND_MOUSE_LMB, "LMB".to_string()),
-        InputCond::WheelUp | InputCond::WheelDown => (KEY_KIND_MOUSE_WHEEL, "滚轮".to_string()),
+        InputCond::WheelUp | InputCond::WheelDown => (
+            KEY_KIND_MOUSE_WHEEL,
+            if lang.is_zh() { "滚轮" } else { "WHEEL" }.to_string(),
+        ),
         InputCond::ShiftPlus(k) => {
             let (_, s) = key_code_to_badge(k);
             (KEY_KIND_KEY, format!("SHIFT+{s}"))
@@ -282,7 +313,11 @@ fn key_code_to_badge(k: u16) -> (u8, String) {
     }
 }
 
-fn action_primary_badge(cfg: &KbmConfig, action_id: u32) -> (u8, String) {
+fn action_primary_badge(
+    cfg: &KbmConfig,
+    action_id: u32,
+    lang: crate::pc_i18n::UiLang,
+) -> (u8, String) {
     if let Some(&idx) = cfg.action_index.get(&action_id) {
         let b = &cfg.digital[idx];
         let cond = if b.primary != InputCond::None {
@@ -291,7 +326,7 @@ fn action_primary_badge(cfg: &KbmConfig, action_id: u32) -> (u8, String) {
             b.secondary
         };
         if cond != InputCond::None {
-            return cond_to_badge(cond);
+            return cond_to_badge(cond, lang);
         }
     }
     (KEY_KIND_NONE, String::new())
@@ -339,10 +374,20 @@ fn is_default_wasd(cfg: &KbmConfig) -> bool {
     check(67, b'W') && check(68, b'S') && check(69, b'A') && check(70, b'D')
 }
 
+#[allow(dead_code)]
 pub fn build_hud_snapshot_for_mode(
     cfg: &KbmConfig,
     mode: HudMode,
     generation: u64,
+) -> PcKeybindHudSnapshotC {
+    build_hud_snapshot_for_mode_lang(cfg, mode, generation, crate::pc_i18n::active_overlay_lang())
+}
+
+pub fn build_hud_snapshot_for_mode_lang(
+    cfg: &KbmConfig,
+    mode: HudMode,
+    generation: u64,
+    lang: crate::pc_i18n::UiLang,
 ) -> PcKeybindHudSnapshotC {
     let mut snap = PcKeybindHudSnapshotC {
         abi_version: KEYBIND_HUD_ABI_VER,
@@ -357,112 +402,114 @@ pub fn build_hud_snapshot_for_mode(
     if mode == HudMode::Hidden {
         return snap;
     }
-    copy_utf8_cstr(&mut snap.header_utf8, mode.header_zh());
+    copy_utf8_cstr(&mut snap.header_utf8, mode.header_for_lang(lang));
 
     let none = || (KEY_KIND_NONE, String::new());
     let key = |s: &str| (KEY_KIND_KEY, s.to_string());
-    let act = |aid: u32| action_primary_badge(cfg, aid);
+    let act = |aid: u32| action_primary_badge(cfg, aid, lang);
+    let lbl = |zh: &'static str, en: &'static str| crate::pc_i18n::tr_lang(lang, zh, en);
+    let wheel_lbl = if lang.is_zh() { "滚轮" } else { "WHEEL" };
     let mut n = 0usize;
 
     match mode {
         HudMode::Hidden => {}
         HudMode::OnFoot => {
             if is_default_wasd(cfg) {
-                push_row(&mut snap.rows, &mut n, "移动", key("WASD"), none());
+                push_row(&mut snap.rows, &mut n, lbl("移动", "Move"), key("WASD"), none());
             } else {
-                push_row(&mut snap.rows, &mut n, "前 / 后移动", act(67), act(68));
+                push_row(&mut snap.rows, &mut n, lbl("前 / 后移动", "Move Fwd / Back"), act(67), act(68));
             }
-            push_row(&mut snap.rows, &mut n, "冲刺", act(48), none());
-            push_row(&mut snap.rows, &mut n, "跳跃 / 攀爬", act(49), none());
-            push_row(&mut snap.rows, &mut n, "蹲伏 / 潜行", act(71), none());
-            push_row(&mut snap.rows, &mut n, "寻找掩体", act(86), none());
-            push_row(&mut snap.rows, &mut n, "互动 / 拾取", act(77), none());
-            push_row(&mut snap.rows, &mut n, "进入载具", act(50), none());
-            push_row(&mut snap.rows, &mut n, "武器轮盘", act(74), none());
-            push_row(&mut snap.rows, &mut n, "瞄准 / 开火", act(52), act(51));
-            push_row(&mut snap.rows, &mut n, "打开手机", act(56), none());
-            push_row(&mut snap.rows, &mut n, "大地图 / 视角", act(362), act(1));
+            push_row(&mut snap.rows, &mut n, lbl("冲刺", "Sprint"), act(48), none());
+            push_row(&mut snap.rows, &mut n, lbl("跳跃 / 攀爬", "Jump / Climb"), act(49), none());
+            push_row(&mut snap.rows, &mut n, lbl("蹲伏 / 潜行", "Crouch / Stealth"), act(71), none());
+            push_row(&mut snap.rows, &mut n, lbl("寻找掩体", "Take Cover"), act(86), none());
+            push_row(&mut snap.rows, &mut n, lbl("互动 / 拾取", "Interact / Pick Up"), act(77), none());
+            push_row(&mut snap.rows, &mut n, lbl("进入载具", "Enter Vehicle"), act(50), none());
+            push_row(&mut snap.rows, &mut n, lbl("武器轮盘", "Weapon Wheel"), act(74), none());
+            push_row(&mut snap.rows, &mut n, lbl("瞄准 / 开火", "Aim / Fire"), act(52), act(51));
+            push_row(&mut snap.rows, &mut n, lbl("打开手机", "Phone"), act(56), none());
+            push_row(&mut snap.rows, &mut n, lbl("大地图 / 视角", "Map / Camera"), act(362), act(1));
         }
         HudMode::Aiming => {
-            push_row(&mut snap.rows, &mut n, "开火", act(51), none());
-            push_row(&mut snap.rows, &mut n, "瞄准", act(52), none());
-            push_row(&mut snap.rows, &mut n, "精准瞄准", act(95), none());
-            push_row(&mut snap.rows, &mut n, "换弹", act(89), none());
+            push_row(&mut snap.rows, &mut n, lbl("开火", "Fire"), act(51), none());
+            push_row(&mut snap.rows, &mut n, lbl("瞄准", "Aim"), act(52), none());
+            push_row(&mut snap.rows, &mut n, lbl("精准瞄准", "Fine Aim / Zoom"), act(95), none());
+            push_row(&mut snap.rows, &mut n, lbl("换弹", "Reload"), act(89), none());
             push_row(
                 &mut snap.rows,
                 &mut n,
-                "切换武器",
-                (KEY_KIND_MOUSE_WHEEL, "滚轮".to_string()),
+                lbl("切换武器", "Switch Weapon"),
+                (KEY_KIND_MOUSE_WHEEL, wheel_lbl.to_string()),
                 none(),
             );
-            push_row(&mut snap.rows, &mut n, "武器轮盘", act(74), none());
-            push_row(&mut snap.rows, &mut n, "快速投掷", act(109), none());
-            push_row(&mut snap.rows, &mut n, "掩体 / 蹲伏", act(86), act(71));
-            push_row(&mut snap.rows, &mut n, "切换视角", act(1), none());
+            push_row(&mut snap.rows, &mut n, lbl("武器轮盘", "Weapon Wheel"), act(74), none());
+            push_row(&mut snap.rows, &mut n, lbl("快速投掷", "Quick Throw"), act(109), none());
+            push_row(&mut snap.rows, &mut n, lbl("掩体 / 蹲伏", "Cover / Crouch"), act(86), act(71));
+            push_row(&mut snap.rows, &mut n, lbl("切换视角", "Switch Camera"), act(1), none());
         }
         HudMode::VehicleCar => {
-            push_row(&mut snap.rows, &mut n, "油门 / 刹车", act(165), act(166));
-            push_row(&mut snap.rows, &mut n, "左转 / 右转", act(158), act(159));
-            push_row(&mut snap.rows, &mut n, "手刹", act(170), none());
-            push_row(&mut snap.rows, &mut n, "喇叭 / 警笛", act(177), none());
-            push_row(&mut snap.rows, &mut n, "车灯 / 车顶", act(168), none());
-            push_row(&mut snap.rows, &mut n, "切换电台", act(174), act(173));
-            push_row(&mut snap.rows, &mut n, "车内瞄准 / 射击", act(162), act(163));
-            push_row(&mut snap.rows, &mut n, "俯身躲避", act(167), none());
-            push_row(&mut snap.rows, &mut n, "离开载具", act(50), none());
-            push_row(&mut snap.rows, &mut n, "视角 / 大地图", act(1), act(362));
+            push_row(&mut snap.rows, &mut n, lbl("油门 / 刹车", "Gas / Brake"), act(165), act(166));
+            push_row(&mut snap.rows, &mut n, lbl("左转 / 右转", "Steer Left / Right"), act(158), act(159));
+            push_row(&mut snap.rows, &mut n, lbl("手刹", "Handbrake"), act(170), none());
+            push_row(&mut snap.rows, &mut n, lbl("喇叭 / 警笛", "Horn / Siren"), act(177), none());
+            push_row(&mut snap.rows, &mut n, lbl("车灯 / 车顶", "Lights / Roof"), act(168), none());
+            push_row(&mut snap.rows, &mut n, lbl("切换电台", "Switch Radio"), act(174), act(173));
+            push_row(&mut snap.rows, &mut n, lbl("车内瞄准 / 射击", "Drive-By Aim / Fire"), act(162), act(163));
+            push_row(&mut snap.rows, &mut n, lbl("俯身躲避", "Duck in Vehicle"), act(167), none());
+            push_row(&mut snap.rows, &mut n, lbl("离开载具", "Exit Vehicle"), act(50), none());
+            push_row(&mut snap.rows, &mut n, lbl("视角 / 大地图", "Camera / Map"), act(1), act(362));
         }
         HudMode::VehicleBike => {
-            push_row(&mut snap.rows, &mut n, "蹬踏 / 冲刺", act(255), act(257));
-            push_row(&mut snap.rows, &mut n, "前刹 / 后刹", act(259), act(260));
-            push_row(&mut snap.rows, &mut n, "转向", act(158), act(159));
-            push_row(&mut snap.rows, &mut n, "车铃", act(261), none());
-            push_row(&mut snap.rows, &mut n, "兔跳", act(192), none());
-            push_row(&mut snap.rows, &mut n, "离开自行车", act(50), none());
-            push_row(&mut snap.rows, &mut n, "视角 / 大地图", act(1), act(362));
+            push_row(&mut snap.rows, &mut n, lbl("蹬踏 / 冲刺", "Pedal / Sprint"), act(255), act(257));
+            push_row(&mut snap.rows, &mut n, lbl("前刹 / 后刹", "Front / Rear Brake"), act(259), act(260));
+            push_row(&mut snap.rows, &mut n, lbl("转向", "Steer"), act(158), act(159));
+            push_row(&mut snap.rows, &mut n, lbl("车铃", "Bell"), act(261), none());
+            push_row(&mut snap.rows, &mut n, lbl("兔跳", "Bunny Hop"), act(192), none());
+            push_row(&mut snap.rows, &mut n, lbl("离开自行车", "Exit Bike"), act(50), none());
+            push_row(&mut snap.rows, &mut n, lbl("视角 / 大地图", "Camera / Map"), act(1), act(362));
         }
         HudMode::VehicleAircraft => {
-            push_row(&mut snap.rows, &mut n, "油门升 / 降", key("W"), key("S"));
-            push_row(&mut snap.rows, &mut n, "偏航左 / 右", key("A"), key("D"));
-            push_row(&mut snap.rows, &mut n, "俯仰", act(226), act(225));
-            push_row(&mut snap.rows, &mut n, "滚转", act(219), act(220));
-            push_row(&mut snap.rows, &mut n, "机载武器", act(230), none());
-            push_row(&mut snap.rows, &mut n, "垂直起降", act(237), none());
-            push_row(&mut snap.rows, &mut n, "离开载具", act(50), none());
-            push_row(&mut snap.rows, &mut n, "大地图", act(362), none());
+            push_row(&mut snap.rows, &mut n, lbl("油门升 / 降", "Throttle Up / Down"), key("W"), key("S"));
+            push_row(&mut snap.rows, &mut n, lbl("偏航左 / 右", "Yaw Left / Right"), key("A"), key("D"));
+            push_row(&mut snap.rows, &mut n, lbl("俯仰", "Pitch"), act(226), act(225));
+            push_row(&mut snap.rows, &mut n, lbl("滚转", "Roll"), act(219), act(220));
+            push_row(&mut snap.rows, &mut n, lbl("机载武器", "Aircraft Weapon"), act(230), none());
+            push_row(&mut snap.rows, &mut n, lbl("垂直起降", "VTOL Mode"), act(237), none());
+            push_row(&mut snap.rows, &mut n, lbl("离开载具", "Exit Vehicle"), act(50), none());
+            push_row(&mut snap.rows, &mut n, lbl("大地图", "Map"), act(362), none());
         }
         HudMode::VehicleBoat => {
-            push_row(&mut snap.rows, &mut n, "加速 / 倒退", act(165), act(166));
-            push_row(&mut snap.rows, &mut n, "转向", act(158), act(159));
-            push_row(&mut snap.rows, &mut n, "瞄准 / 射击", act(162), act(163));
-            push_row(&mut snap.rows, &mut n, "离开船只", act(50), none());
-            push_row(&mut snap.rows, &mut n, "视角 / 大地图", act(1), act(362));
+            push_row(&mut snap.rows, &mut n, lbl("加速 / 倒退", "Throttle / Reverse"), act(165), act(166));
+            push_row(&mut snap.rows, &mut n, lbl("转向", "Steer"), act(158), act(159));
+            push_row(&mut snap.rows, &mut n, lbl("瞄准 / 射击", "Aim / Fire"), act(162), act(163));
+            push_row(&mut snap.rows, &mut n, lbl("离开船只", "Exit Boat"), act(50), none());
+            push_row(&mut snap.rows, &mut n, lbl("视角 / 大地图", "Camera / Map"), act(1), act(362));
         }
         HudMode::VehicleSub => {
-            push_row(&mut snap.rows, &mut n, "前进 / 后退", act(249), act(250));
-            push_row(&mut snap.rows, &mut n, "转向", act(244), act(245));
-            push_row(&mut snap.rows, &mut n, "上浮 / 下潜", act(251), act(252));
-            push_row(&mut snap.rows, &mut n, "俯仰", act(248), act(247));
-            push_row(&mut snap.rows, &mut n, "离开潜艇", act(50), none());
-            push_row(&mut snap.rows, &mut n, "切换视角", act(1), none());
+            push_row(&mut snap.rows, &mut n, lbl("前进 / 后退", "Forward / Reverse"), act(249), act(250));
+            push_row(&mut snap.rows, &mut n, lbl("转向", "Steer"), act(244), act(245));
+            push_row(&mut snap.rows, &mut n, lbl("上浮 / 下潜", "Surface / Dive"), act(251), act(252));
+            push_row(&mut snap.rows, &mut n, lbl("俯仰", "Pitch"), act(248), act(247));
+            push_row(&mut snap.rows, &mut n, lbl("离开潜艇", "Exit Sub"), act(50), none());
+            push_row(&mut snap.rows, &mut n, lbl("切换视角", "Switch Camera"), act(1), none());
         }
         HudMode::Swimming => {
             if is_default_wasd(cfg) {
-                push_row(&mut snap.rows, &mut n, "游动", key("WASD"), none());
+                push_row(&mut snap.rows, &mut n, lbl("游动", "Swim"), key("WASD"), none());
             } else {
-                push_row(&mut snap.rows, &mut n, "游动", act(67), act(68));
+                push_row(&mut snap.rows, &mut n, lbl("游动", "Swim"), act(67), act(68));
             }
-            push_row(&mut snap.rows, &mut n, "加速游动", act(724), none());
-            push_row(&mut snap.rows, &mut n, "潜水 / 下潜", act(105), act(71));
-            push_row(&mut snap.rows, &mut n, "切换视角", act(1), none());
-            push_row(&mut snap.rows, &mut n, "大地图", act(362), none());
+            push_row(&mut snap.rows, &mut n, lbl("加速游动", "Swim Fast"), act(724), none());
+            push_row(&mut snap.rows, &mut n, lbl("潜水 / 下潜", "Dive"), act(105), act(71));
+            push_row(&mut snap.rows, &mut n, lbl("切换视角", "Switch Camera"), act(1), none());
+            push_row(&mut snap.rows, &mut n, lbl("大地图", "Map"), act(362), none());
         }
         HudMode::Parachute => {
-            push_row(&mut snap.rows, &mut n, "转向", act(338), act(339));
-            push_row(&mut snap.rows, &mut n, "滑翔俯仰", act(342), act(341));
-            push_row(&mut snap.rows, &mut n, "左 / 右减速", act(343), act(344));
-            push_row(&mut snap.rows, &mut n, "精准着陆", act(346), none());
-            push_row(&mut snap.rows, &mut n, "彩烟", act(345), none());
+            push_row(&mut snap.rows, &mut n, lbl("转向", "Steer"), act(338), act(339));
+            push_row(&mut snap.rows, &mut n, lbl("滑翔俯仰", "Glide Pitch"), act(342), act(341));
+            push_row(&mut snap.rows, &mut n, lbl("左 / 右减速", "Brake Left / Right"), act(343), act(344));
+            push_row(&mut snap.rows, &mut n, lbl("精准着陆", "Precision Land"), act(346), none());
+            push_row(&mut snap.rows, &mut n, lbl("彩烟", "Smoke Trail"), act(345), none());
         }
     }
 
@@ -496,14 +543,18 @@ pub unsafe extern "system" fn gta6_pc_kbm_get_hud_snapshot(
     }
     let cfg_gen = config_generation();
     let local_gen = LIVE_HUD_LOCAL_GEN.load(Ordering::Acquire);
-    let combined_gen = (cfg_gen << 32) ^ (local_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (raw_mode as u64);
+    let lang = crate::pc_i18n::active_overlay_lang();
+    let combined_gen = (cfg_gen << 32)
+        ^ (local_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ ((lang.as_u8() as u64) << 8)
+        ^ (raw_mode as u64);
     let combined_gen = if combined_gen == 0 { 1 } else { combined_gen };
     if combined_gen == last_gen {
         return 1;
     }
     if !out.is_null() {
         let cfg = live_config().read();
-        let snap = build_hud_snapshot_for_mode(&cfg, raw_mode, combined_gen);
+        let snap = build_hud_snapshot_for_mode_lang(&cfg, raw_mode, combined_gen, lang);
         unsafe { *out = snap };
     }
     2
@@ -589,7 +640,7 @@ mod tests {
     #[test]
     fn test_hud_snapshot_reflects_live_custom_keybinds() {
         let mut cfg = KbmConfig::defaults();
-        let snap = build_hud_snapshot_for_mode(&cfg, HudMode::OnFoot, 42);
+        let snap = build_hud_snapshot_for_mode_lang(&cfg, HudMode::OnFoot, 42, crate::pc_i18n::UiLang::ZhHans);
         assert_eq!(snap.visible, 1);
         assert_eq!(snap.mode, HudMode::OnFoot as u8);
         assert!(snap.row_count >= 10);
@@ -612,7 +663,7 @@ mod tests {
         );
         // Rebind Jump (49) -> B and confirm HUD updates immediately
         let _ = cfg.rebind_action(49, false, InputCond::Key(b'B' as u16));
-        let snap2 = build_hud_snapshot_for_mode(&cfg, HudMode::OnFoot, 43);
+        let snap2 = build_hud_snapshot_for_mode_lang(&cfg, HudMode::OnFoot, 43, crate::pc_i18n::UiLang::ZhHans);
         let jump_row2 = snap2.rows[..snap2.row_count as usize]
             .iter()
             .find(|r| {
@@ -629,6 +680,49 @@ mod tests {
                 .unwrap(),
             "B"
         );
+    }
+
+    #[test]
+    fn test_hud_all_modes_english_pure_ascii_and_fits_cabi_buffer() {
+        let cfg = KbmConfig::defaults();
+        let modes = [
+            HudMode::OnFoot,
+            HudMode::Aiming,
+            HudMode::VehicleCar,
+            HudMode::VehicleBike,
+            HudMode::VehicleAircraft,
+            HudMode::VehicleBoat,
+            HudMode::VehicleSub,
+            HudMode::Swimming,
+            HudMode::Parachute,
+        ];
+        for mode in modes {
+            let snap = build_hud_snapshot_for_mode_lang(&cfg, mode, 100, crate::pc_i18n::UiLang::En);
+            assert_eq!(snap.visible, 1);
+            assert!(snap.row_count > 0, "mode={mode:?} has 0 rows");
+            let hdr = std::ffi::CStr::from_bytes_until_nul(&snap.header_utf8)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(!hdr.is_empty() && hdr.is_ascii(), "non-ASCII EN header: {hdr:?}");
+            for r in &snap.rows[..snap.row_count as usize] {
+                let lbl = std::ffi::CStr::from_bytes_until_nul(&r.label_utf8)
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                let k1 = std::ffi::CStr::from_bytes_until_nul(&r.key1_utf8)
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                let k2 = std::ffi::CStr::from_bytes_until_nul(&r.key2_utf8)
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert!(!lbl.is_empty() && lbl.is_ascii(), "mode={mode:?} non-ASCII label: {lbl:?}");
+                assert!(k1.is_ascii() && k2.is_ascii(), "mode={mode:?} non-ASCII badge: {k1:?} / {k2:?}");
+                assert!(lbl.len() < 40, "mode={mode:?} label too long for HUD panel: {lbl:?}");
+            }
+        }
     }
 
     #[test]

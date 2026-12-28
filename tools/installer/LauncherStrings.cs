@@ -1,0 +1,1044 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text.RegularExpressions;
+
+namespace GTA6Launcher {
+    internal enum LauncherLanguage {
+        ZhCn = 0,
+        EnUs = 1
+    }
+
+    internal enum LauncherLanguagePref {
+        Auto = 0,
+        ZhCn = 1,
+        EnUs = 2
+    }
+
+    internal enum UpdateUiStateKind {
+        Idle = 0,
+        Checking = 1,
+        UpToDate = 2,
+        DevOrOlder = 3,
+        Downloading = 4,
+        Verifying = 5,
+        ReadyToApply = 6,
+        OfflineOrFailed = 7,
+        ManifestInvalid = 8,
+        Error = 9,
+        RelaunchManual = 10
+    }
+
+    /// <summary>
+    /// Centralized bilingual (Simplified Chinese / English) resource table for doomsday launcher.
+    /// Single-EXE self-contained (zero external satellite DLLs), C# 5.0 / .NET Framework 4.8 compatible.
+    /// </summary>
+    internal static class LauncherStrings {
+        private static readonly Dictionary<string, string> Zh = new Dictionary<string, string>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, string> En = new Dictionary<string, string>(StringComparer.Ordinal);
+        private static volatile int _currentLang;
+
+        static LauncherStrings() {
+            RegisterAll();
+            _currentLang = (int)ResolveDefaultLanguageFromCulture(CultureInfo.CurrentUICulture);
+        }
+
+        internal static LauncherLanguage Current {
+            get { return (LauncherLanguage)_currentLang; }
+            set { _currentLang = (int)value; }
+        }
+
+        internal static bool IsEnglish {
+            get { return Current == LauncherLanguage.EnUs; }
+        }
+
+        internal static LauncherLanguage ResolveDefaultLanguageFromCulture(CultureInfo culture) {
+            if (culture != null) {
+                string name = culture.Name ?? "";
+                if (name.Equals("zh", StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith("zh-", StringComparison.OrdinalIgnoreCase)) {
+                    return LauncherLanguage.ZhCn;
+                }
+                string two = culture.TwoLetterISOLanguageName ?? "";
+                if (two.Equals("zh", StringComparison.OrdinalIgnoreCase)) {
+                    return LauncherLanguage.ZhCn;
+                }
+            }
+            return LauncherLanguage.EnUs;
+        }
+
+        internal static LauncherLanguagePref ParseLanguagePref(string raw) {
+            if (string.IsNullOrWhiteSpace(raw)) return LauncherLanguagePref.Auto;
+            string s = raw.Trim().ToLowerInvariant();
+            if (s == "auto" || s == "system" || s == "default") return LauncherLanguagePref.Auto;
+            if (s == "zh" || s == "zh-cn" || s == "zh-tw" || s == "zh-hk" || s == "zh-sg" ||
+                s == "zh-hans" || s == "zh-hant" || s == "cn" || s == "chinese") {
+                return LauncherLanguagePref.ZhCn;
+            }
+            if (s == "en" || s == "en-us" || s == "en-gb" || s == "english") {
+                return LauncherLanguagePref.EnUs;
+            }
+            return LauncherLanguagePref.Auto;
+        }
+
+        internal static string FormatLanguagePref(LauncherLanguagePref pref) {
+            switch (pref) {
+                case LauncherLanguagePref.ZhCn: return "zh";
+                case LauncherLanguagePref.EnUs: return "en";
+                default: return "auto";
+            }
+        }
+
+        internal static LauncherLanguage ResolveEffectiveLanguage(LauncherLanguagePref pref, CultureInfo systemUiCulture) {
+            if (pref == LauncherLanguagePref.ZhCn) return LauncherLanguage.ZhCn;
+            if (pref == LauncherLanguagePref.EnUs) return LauncherLanguage.EnUs;
+            return ResolveDefaultLanguageFromCulture(systemUiCulture);
+        }
+
+        internal static string T(string key) {
+            return T(Current, key);
+        }
+
+        internal static string T(LauncherLanguage lang, string key) {
+            if (string.IsNullOrEmpty(key)) return "";
+            Dictionary<string, string> table = (lang == LauncherLanguage.EnUs) ? En : Zh;
+            string val;
+            if (table.TryGetValue(key, out val)) return val;
+            if (Zh.TryGetValue(key, out val)) return val;
+            return key;
+        }
+
+        internal static string F(string key, params object[] args) {
+            return F(Current, key, args);
+        }
+
+        internal static string F(LauncherLanguage lang, string key, params object[] args) {
+            string fmt = T(lang, key);
+            if (args == null || args.Length == 0) return fmt;
+            return string.Format(CultureInfo.InvariantCulture, fmt, args);
+        }
+
+        /// <summary>
+        /// Localizes missing-capability strings emitted by tools\adapter_probe.exe (which uses Chinese
+        /// labels and ideographic comma separator) when running in English UI mode, without altering
+        /// the Rust runtime probe binary.
+        /// </summary>
+        internal static string LocalizeProbeMissing(string raw) {
+            return LocalizeProbeMissing(Current, raw);
+        }
+
+        internal static string LocalizeProbeMissing(LauncherLanguage lang, string raw) {
+            if (string.IsNullOrEmpty(raw) || lang != LauncherLanguage.EnUs) return raw ?? "";
+            string s = raw;
+            s = s.Replace("100万级着色器可见视图堆(1M ViewHeap)", "1M Shader-Visible View Heap");
+            s = s.Replace("网格着色器(Mesh Shader)", "Mesh Shaders");
+            s = s.Replace("DXR 1.1 光线追踪", "DXR 1.1 Raytracing");
+            s = s.Replace("增强屏障(Enhanced Barriers，需显卡驱动支持)", "Enhanced Barriers (GPU driver support required)");
+            s = s.Replace("D3D12 增强屏障 (需显卡驱动支持)", "D3D12 Enhanced Barriers (GPU driver support required)");
+            s = s.Replace("Wave32/Wave64 着色器波操作", "Wave32/Wave64 Wave Intrinsics");
+            s = s.Replace("、", ", ");
+            s = s.Replace("，", ", ");
+            s = s.Replace("（", " (");
+            s = s.Replace("）", ")");
+            return s;
+        }
+
+        internal static bool ContainsCjk(string text) {
+            if (string.IsNullOrEmpty(text)) return false;
+            for (int i = 0; i < text.Length; i++) {
+                char c = text[i];
+                if ((c >= '\u4E00' && c <= '\u9FFF') ||
+                    (c >= '\u3400' && c <= '\u4DBF') ||
+                    (c >= '\u3001' && c <= '\u303F') ||
+                    (c >= '\uFF01' && c <= '\uFF5E')) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal static ICollection<string> AllKeys {
+            get { return Zh.Keys; }
+        }
+
+        internal static void AuditStringTable(out List<string> issues) {
+            issues = new List<string>();
+            if (Zh.Count != En.Count) {
+                issues.Add(string.Format(CultureInfo.InvariantCulture, "Key count mismatch: Zh={0}, En={1}", Zh.Count, En.Count));
+            }
+            var placeholderRx = new Regex(@"\{(\d+)(?:[^}]*)\}", RegexOptions.Compiled);
+            string[] forbidden = new string[] { "GTA VI", "GTA6", "Rockstar", "doomsdy" };
+
+            foreach (var kv in Zh) {
+                string key = kv.Key;
+                string zv = kv.Value;
+                string ev;
+                if (!En.TryGetValue(key, out ev)) {
+                    issues.Add("Missing EN key: " + key);
+                    continue;
+                }
+                if (string.IsNullOrEmpty(zv)) issues.Add("Empty ZH value: " + key);
+                if (string.IsNullOrEmpty(ev)) issues.Add("Empty EN value: " + key);
+                if (ContainsCjk(ev)) {
+                    issues.Add("CJK character found in EN value for key '" + key + "': " + ev);
+                }
+                var zMax = GetMaxPlaceholderIndex(placeholderRx, zv);
+                var eMax = GetMaxPlaceholderIndex(placeholderRx, ev);
+                if (zMax != eMax) {
+                    issues.Add(string.Format(CultureInfo.InvariantCulture,
+                        "Placeholder mismatch on key '{0}': ZhMax={1}, EnMax={2}", key, zMax, eMax));
+                }
+                for (int i = 0; i < forbidden.Length; i++) {
+                    if (zv != null && zv.IndexOf(forbidden[i], StringComparison.OrdinalIgnoreCase) >= 0) {
+                        issues.Add("Forbidden brand '" + forbidden[i] + "' in ZH key: " + key);
+                    }
+                    if (ev != null && ev.IndexOf(forbidden[i], StringComparison.OrdinalIgnoreCase) >= 0) {
+                        issues.Add("Forbidden brand '" + forbidden[i] + "' in EN key: " + key);
+                    }
+                }
+            }
+            foreach (var kv in En) {
+                if (!Zh.ContainsKey(kv.Key)) {
+                    issues.Add("Missing ZH key: " + kv.Key);
+                }
+            }
+        }
+
+        private static int GetMaxPlaceholderIndex(Regex rx, string s) {
+            if (string.IsNullOrEmpty(s)) return -1;
+            int max = -1;
+            foreach (Match m in rx.Matches(s)) {
+                int idx;
+                if (int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out idx)) {
+                    if (idx > max) max = idx;
+                }
+            }
+            return max;
+        }
+
+        private static void Add(string key, string zh, string en) {
+            if (Zh.ContainsKey(key) || En.ContainsKey(key)) {
+                throw new InvalidOperationException("Duplicate i18n key: " + key);
+            }
+            Zh[key] = zh;
+            En[key] = en;
+        }
+
+        private static void RegisterAll() {
+            // =========================================================================
+            // Window Title & Top Navigation Bar
+            // =========================================================================
+            Add("win.title", "doomsday — 安装与启动器 ({0})", "doomsday — Installer & Launcher ({0})");
+            Add("nav.home", "启动", "Launch");
+            Add("nav.config", "配置与硬件", "Config & HW");
+            Add("nav.log", "日志", "Logs");
+            Add("top.help", "操作表", "Guide");
+            Add("top.min.tooltip", "最小化", "Minimize");
+            Add("top.close.tooltip", "关闭", "Close");
+            Add("top.lang.btn", "EN", "ZH");
+            Add("top.lang.tooltip", "切换为英文界面 (English)", "Switch language to Chinese (Simplified)");
+
+            Add("top.upd.uptodate", "已是最新", "Up to date");
+            Add("top.upd.checking", "检查更新中…", "Checking…");
+            Add("top.upd.downloading", "下载更新中…", "Downloading…");
+            Add("top.upd.verifying", "校验更新中…", "Verifying…");
+            Add("top.upd.offline", "离线/未更新", "Offline");
+            Add("top.upd.version", "版本 {0}", "v{0}");
+            Add("top.upd.restart", "↻ 重启更新", "↻ Update");
+            Add("top.upd.restart_ver", "↻ 重启更新 {0}", "↻ Update {0}");
+
+            // =========================================================================
+            // 8-Step Filament Labels
+            // =========================================================================
+            Add("fil.1", "01 校验", "01 Verify");
+            Add("fil.2", "02 RPF9", "02 RPF9");
+            Add("fil.3", "03 TTPF", "03 TTPF");
+            Add("fil.4", "04 G6RG", "04 G6RG");
+            Add("fil.5", "05 视频", "05 Video");
+            Add("fil.6", "06 着色器", "06 Shader");
+            Add("fil.7", "07 重链接", "07 Relink");
+            Add("fil.8", "08 PSO", "08 PSO");
+
+            // =========================================================================
+            // Home Stage
+            // =========================================================================
+            Add("home.subtitle.default",
+                "原生本地转译 · 免手柄键鼠与 Xbox 手柄无缝共存",
+                "Native local conversion · Controller-free KBM & Xbox gamepad coexist");
+            Add("home.subtitle.all_done",
+                "8/8 阶段全部就绪 · 原生本地执行 · 免手柄键鼠与 Xbox 手柄无缝共存",
+                "8/8 stages ready · Native execution · KBM & Xbox gamepad coexist");
+            Add("home.subtitle.pso_refresh",
+                "检测到显卡或驱动变更 · 点击“开始游戏”将自动预编译 PSO 后进游戏",
+                "GPU/driver change detected · Click Launch Game to auto-refresh PSO");
+            Add("home.subtitle.resume",
+                "已检测到上次断点（已完成 {0}/8 步），点击“继续转译”将从第 {1}/8 步接着做",
+                "Checkpoint found ({0}/8 done) · Click Resume to continue from step {1}/8");
+            Add("home.subtitle.game_running",
+                "游戏运行中…（原生键鼠 / 手柄均可用；按 F9 标记异常、Alt+Enter 切窗；退出后恢复）",
+                "Game running… (KBM & gamepad active; F9 mark issue, Alt+Enter window mode)");
+
+            Add("home.step.init",
+                "就绪：请选择 1.0.2.1 游戏本体位置后点击“转译”",
+                "Ready: select your 1.0.2.1 source folder, then click Start Convert");
+            Add("home.step.all_done",
+                "转译已完成（8/8 步全部就绪），可以直接点击“开始游戏”",
+                "Conversion complete (8/8 ready). Click Launch Game to play.");
+            Add("home.step.pso_refresh",
+                "检测到显卡或驱动变更：点击“开始游戏”将先自动预编译 PSO 缓存，编完自动进游戏",
+                "GPU or driver changed: clicking Launch Game will auto-refresh PSO cache first");
+            Add("home.step.need_output",
+                "就绪：请先选择游戏转译目录（建议非系统盘 SSD，需 ≥ 320 GB 空间）",
+                "Ready: select an output directory (non-system SSD with ≥ 320 GB free recommended)");
+            Add("home.step.need_source",
+                "就绪：请先选择 1.0.2.1 游戏本体位置",
+                "Ready: select your 1.0.2.1 source game folder");
+            Add("home.step.ready_convert",
+                "就绪：点击“开始转译”开始本地转换（原件只读，支持断点续做）",
+                "Ready: click Start Convert to begin local build (read-only source, resumable)");
+
+            Add("home.err.fix_btn", "前往配置", "Open Config");
+            Add("home.err.prefix", "出错了：{0}", "Error: {0}");
+            Add("home.err.full",
+                "出错了：{0}\n详细日志位置：{1}，可点击“导出日志”发回排查。",
+                "Error: {0}\nDetailed log: {1} — click Export Logs to package diagnostics.");
+
+            Add("home.tel.tooltip", "点击进入“配置与硬件”查看与修改详情", "Click to open Config & Hardware details");
+            Add("home.tel.gpu_checking", "显卡检测中…", "Probing GPU…");
+            Add("home.tel.gpu_err", "显卡异常", "GPU Error");
+            Add("home.tel.cpu_checking", "CPU 检测中…", "Probing CPU…");
+            Add("home.tel.cpu_unchecked", "CPU 未检", "CPU N/A");
+            Add("home.tel.ram_checking", "内存检测中…", "Probing RAM…");
+            Add("home.tel.ram_unchecked", "内存未检", "RAM N/A");
+            Add("home.tel.disk_checking", "磁盘检测中…", "Probing Disk…");
+            Add("home.tel.disk_unset", "待选转译目录", "Select Output");
+            Add("home.tel.disk_unchecked", "磁盘未检", "Disk N/A");
+            Add("home.tel.res_auto", "自动全屏", "Auto Borderless");
+            Add("home.tel.res_fmt", "{0}×{1} {2}", "{0}×{1} {2}");
+            Add("home.tel.res_windowed", "窗口", "Windowed");
+            Add("home.tel.res_borderless", "无边框", "Borderless");
+            Add("home.tel.kbm_fmt", "键鼠 {0:F2}°", "KBM {0:F2}°");
+            Add("home.tel.cpu_zen2", " Zen 2+", " Zen 2+");
+            Add("home.tel.cpu_compat", " 兼容版", " Compat");
+
+            Add("home.timing.idle", "已用 --:-- · 剩余 --:--", "Elapsed --:-- · ETA --:--");
+            Add("home.timing.all_done", "8/8 全部就绪", "8/8 All Ready");
+            Add("home.timing.pso_pending", "7/8 已就绪 · 待刷新 PSO", "7/8 Ready · PSO Refresh");
+            Add("home.timing.resume", "断点续做 · {0}/8 已完成", "Resumable · {0}/8 Done");
+            Add("home.timing.eta_calc", "计算中…", "Estimating…");
+            Add("home.timing.eta_approx", "约 {0}", "~{0}");
+            Add("home.timing.active", "已用 {0} · 剩余 {1}", "Elapsed {0} · ETA {1}");
+
+            Add("home.dock.meta.default", "原件只读 · 绝不触碰 290 GB 转译目录", "Read-only source · Never touches 290 GB output");
+            Add("home.dock.meta.all_done", "自动更新仅更新启动器 · 绝不触碰转译目录", "Auto-update only updates launcher · Output untouched");
+            Add("home.dock.meta.pso", "原件只读 · 支持增量续编 PSO", "Read-only source · Incremental PSO resume supported");
+            Add("home.dock.meta.resumable", "支持中途退出后断点续做", "Safe to close anytime · Checkpoint resumable");
+
+            Add("home.btn.convert", "开始转译", "Start Convert");
+            Add("home.btn.resume", "继续转译", "Resume Convert");
+            Add("home.btn.update_pso", "更新 PSO", "Update PSO");
+            Add("home.btn.converted", "✓ 已完成转译", "✓ Converted");
+            Add("home.btn.converting_pct", "正在转译 · {0}", "Converting · {0}");
+            Add("home.btn.play", "开始游戏", "Launch Game");
+            Add("home.btn.play_ready", "▶ 开始游戏", "▶ Launch Game");
+            Add("home.btn.export_logs", "导出日志", "Export Logs");
+            Add("home.btn.expand_log", "展开日志 ▼", "Show Logs ▼");
+            Add("home.btn.collapse_log", "收起日志 ▲", "Hide Logs ▲");
+
+            // =========================================================================
+            // Config & Hardware View
+            // =========================================================================
+            Add("cfg.kicker.paths", "01 // 目录配置与原件校验", "01 // DIRECTORIES & SOURCE VERIFICATION");
+            Add("cfg.source.title", "游戏本体位置", "Source Game Folder");
+            Add("cfg.source.prompt", "请选择原版 1.0.2.1 游戏目录", "Select original 1.0.2.1 game folder");
+            Add("cfg.source.prompt_files",
+                "请选择原版 1.0.2.1 游戏目录（含 shaders.rpf 与 levels.rpf）",
+                "Select original 1.0.2.1 folder (with shaders.rpf & levels.rpf)");
+            Add("cfg.source.tag", "只读原件", "Read-only");
+            Add("cfg.browse", "浏览…", "Browse…");
+
+            Add("cfg.output.title", "游戏转译目录", "Output Directory");
+            Add("cfg.output.prompt", "请选择转译产物存放目录（需 ≥ 320 GB）", "Select output folder (≥ 320 GB free required)");
+            Add("cfg.output.prompt_reserve", "请选择转译产物存放目录（需预留 ≥ 320 GB）", "Select output directory (≥ 320 GB free required)");
+            Add("cfg.output.tag", "分离存放", "Separate");
+            Add("cfg.output.foot_hint",
+                "产物约 290 GB（写入 assets\\ 与 build\\），切勿选在原件目录里",
+                "Output is ~290 GB (writes assets\\ & build\\). Never place inside source folder.");
+
+            Add("cfg.kicker.ctrl", "02 // 显示分辨率与原生键鼠", "02 // DISPLAY RESOLUTION & NATIVE KBM");
+            Add("cfg.disp.title", "游戏分辨率", "Resolution");
+            Add("cfg.disp.badge.borderless", "无边框全屏", "Borderless");
+            Add("cfg.disp.badge.windowed", "窗口模式", "Windowed");
+            Add("cfg.disp.item.auto", "跟随桌面（自动）", "Follow Desktop (Auto)");
+            Add("cfg.disp.item.custom", "自定义…", "Custom…");
+            Add("cfg.disp.apply", "应用", "Apply");
+            Add("cfg.disp.custom_prompt",
+                "请输入 宽x高（偶数，640×360 ~ 7680×4320）后点击“应用”；当前生效：{0}",
+                "Enter WxH (even numbers, 640×360 – 7680×4320) and click Apply; active: {0}");
+            Add("cfg.disp.custom_invalid",
+                "自定义分辨率无效（{0}），已保持为：{1}",
+                "Invalid custom resolution ({0}); kept: {1}");
+            Add("cfg.disp.err.fmt", "格式无效，请使用 宽x高（例如 1920x1080）", "Invalid format; use WxH (e.g. 1920x1080)");
+            Add("cfg.disp.err.posint", "宽高必须为正整数（例如 1920x1080）", "Width & height must be positive integers (e.g. 1920x1080)");
+            Add("cfg.disp.err.min", "分辨率不能低于 {0}×{1}", "Resolution must be at least {0}×{1}");
+            Add("cfg.disp.err.max", "分辨率不能超过 {0}×{1}", "Resolution cannot exceed {0}×{1}");
+            Add("cfg.disp.err.even", "宽与高均须为偶数（例如 1920x1080）", "Width and height must both be even (e.g. 1920x1080)");
+
+            Add("cfg.disp.hint.auto",
+                "当前桌面 {0}×{1} | 自动跟随桌面 → 无边框全屏（3D 1:1 渲染，游戏内 Alt+Enter 可切换窗口/全屏）",
+                "Desktop {0}×{1} | Auto → Borderless Fullscreen (1:1 3D render; Alt+Enter toggles mode in-game)");
+            Add("cfg.disp.hint.eq",
+                "当前桌面 {0}×{1} | 所选 {2}×{3} = 桌面 → 无边框全屏（桌面大小，游戏内 Alt+Enter 可切换）",
+                "Desktop {0}×{1} | Selected {2}×{3} = Desktop → Borderless Fullscreen (Alt+Enter toggles)");
+            Add("cfg.disp.hint.ge",
+                "当前桌面 {0}×{1} | 所选 {2}×{3} ≥ 桌面 → 无边框全屏（桌面大小窗口，3D 按 {2}×{3} 渲染，Alt+Enter 可切换）",
+                "Desktop {0}×{1} | Selected {2}×{3} ≥ Desktop → Borderless Fullscreen (3D renders at {2}×{3})");
+            Add("cfg.disp.hint.lt",
+                "当前桌面 {0}×{1} | 所选 {2}×{3} < 桌面 → 窗口模式（{2}×{3}，游戏内 Alt+Enter 可切换无边框全屏）",
+                "Desktop {0}×{1} | Selected {2}×{3} < Desktop → Windowed ({2}×{3}; Alt+Enter toggles borderless)");
+
+            Add("cfg.kbm.title", "原生键鼠（免手柄）", "Native KBM");
+            Add("cfg.kbm.coexist", "共存手柄", "Gamepad OK");
+            Add("cfg.kbm.sens", "鼠标灵敏度", "Sensitivity");
+            Add("cfg.kbm.unit", " °/格", " °/ct");
+            Add("cfg.kbm.inverty", "反转鼠标 Y 轴", "Invert Y-Axis");
+            Add("cfg.lang.title", "界面语言", "Language");
+            Add("cfg.lang.auto", "跟随系统", "System Auto");
+            Add("cfg.lang.zh", "简体中文", "Chinese (ZH)");
+            Add("cfg.lang.en", "English", "English");
+
+            Add("cfg.upd.auto", "自动更新", "Auto-Update");
+            Add("cfg.upd.check", "检查更新", "Check Updates");
+            Add("cfg.upd.apply", "↻ 重启更新", "↻ Restart");
+            Add("cfg.upd.cur_ver", "当前版本：{0}", "Version: {0}");
+
+            Add("cfg.kicker.hw", "03 // 环境与硬件检测", "03 // ENVIRONMENT & HARDWARE");
+            Add("cfg.hw.checking", "检测中…", "Checking…");
+            Add("cfg.hw.gpu_key", "显卡信息", "GPU");
+            Add("cfg.hw.gpu_init", "正在检测显卡与 D3D12 能力…", "Probing GPU & D3D12 capabilities…");
+            Add("cfg.hw.cpu_key", "处理器", "CPU");
+            Add("cfg.hw.cpu_init", "正在检测 CPU 型号与指令集…", "Probing CPU model & instruction sets…");
+            Add("cfg.hw.ram_key", "系统内存", "RAM");
+            Add("cfg.hw.ram_init", "正在检测…", "Checking…");
+            Add("cfg.hw.disk_key", "磁盘空间", "Disk");
+            Add("cfg.hw.disk_init", "正在检测…", "Checking…");
+            Add("cfg.hw.summary.err", "{0}/4 异常", "{0}/4 ISSUE");
+            Add("cfg.hw.summary.warn", "{0}/4 通过 · {1} 提醒", "{0}/4 OK · {1} WARN");
+            Add("cfg.hw.summary.pass", "{0}/4 PASS", "{0}/4 PASS");
+
+            Add("cfg.foot.saved", "配置自动保存至 launcher_prefs.txt", "Auto-saved to launcher_prefs.txt");
+            Add("cfg.foot.back", "返回启动舞台", "Back to Launch");
+
+            // =========================================================================
+            // Hardware Status & Badges
+            // =========================================================================
+            Add("hw.badge.ok", "通过", "OK");
+            Add("hw.badge.warn", "注意", "WARN");
+            Add("hw.badge.fail", "不满足", "FAIL");
+            Add("hw.badge.err", "异常", "ERR");
+            Add("hw.badge.zen2", "Zen 2+", "Zen 2+");
+            Add("hw.badge.compat", "兼容版", "Compat");
+            Add("hw.badge.ram_rec", "推荐", "Rec.");
+            Add("hw.badge.ram_tight", "偏紧", "Tight");
+            Add("hw.badge.ram_low", "不足", "Low");
+            Add("hw.badge.unchecked", "未检", "N/A");
+            Add("hw.badge.disk_unset", "待选", "Unset");
+            Add("hw.badge.disk_ready", "就绪", "Ready");
+            Add("hw.badge.disk_ok", "充足", "OK");
+            Add("hw.badge.disk_low", "不足", "Low");
+
+            Add("cpu.profile.zen2", "AMD 专用版（Zen 2+ 原生指令）", "AMD Native (Zen 2+ instructions)");
+            Add("cpu.profile.compat", "兼容版（Intel/通用 CPU）", "Compat (Intel / Generic x64)");
+            Add("cpu.title.not_found", "CPU 未检出", "CPU Not Detected");
+            Add("cpu.info.not_found",
+                "未能检测 CPU 能力（请确认 tools\\adapter_probe.exe 完整）",
+                "Failed to probe CPU (verify tools\\adapter_probe.exe is intact)");
+            Add("cpu.info.ok", "执行文件：{0} | 满足要求", "Build: {0} | Requirements met");
+            Add("cpu.info.missing_default", "缺少必需 CPU 指令集", "Missing required CPU instruction sets");
+            Add("cpu.info.fail", "不满足要求（缺少：{0}）", "Unsupported (Missing: {0})");
+            Add("cpu.unknown", "未知 CPU", "Unknown CPU");
+
+            Add("gpu.title.err", "显卡检测异常", "GPU Probe Error");
+            Add("gpu.unknown", "未知显卡", "Unknown GPU");
+            Add("gpu.wave.unknown", "未知Wave", "Unknown Wave");
+            Add("gpu.vram_fmt", "{0:F1} GB 显存", "{0:F1} GB VRAM");
+            Add("gpu.info.ok", "驱动 {0} · {1} · {2}{3}", "Driver {0} · {1} · {2}{3}");
+            Add("gpu.info.missing_default", "不支持必需的 D3D12 特性", "Missing required D3D12 features");
+            Add("gpu.info.fail", "驱动 {0} · {1} | 缺少：{2}", "Driver {0} · {1} | Missing: {2}");
+            Add("gpu.probe.missing_exe",
+                "未找到 tools\\adapter_probe.exe，压缩包可能解压不完整。",
+                "Missing tools\\adapter_probe.exe. Please re-extract the package completely.");
+            Add("gpu.probe.exit_err",
+                "显卡检测失败（退出码 {0}），请查看日志。",
+                "GPU probe failed (exit code {0}). Check logs for details.");
+            Add("gpu.probe.start_err", "无法启动硬件检测：{0}", "Unable to start hardware probe: {0}");
+            Add("gpu.advisory.nv",
+                " | 注意：N 卡 Wave32 死锁着色器修复已合入但当前仍无法正常进入游戏（实机待验证，可能卡顿/花屏，修复进行中）",
+                " | Note: NVIDIA Wave32 deadlock fix merged; full hardware verification & perf fixes still in progress");
+            Add("gpu.advisory.vram_low",
+                " | 警告：低于最低配置（12 GB 显存），1440p 默认画质可能因显存/内存不足被终止，建议改用 1080p 或更高显存显卡",
+                " | Warning: below 12 GB VRAM minimum; 1440p max may hit OOM guard — use 1080p or ≥ 12 GB GPU");
+
+            Add("ram.title.fmt", "{0:F1} GB（可用 {1:F1} GB）", "{0:F1} GB ({1:F1} GB free)");
+            Add("ram.title.unchecked", "未能检测", "Unavailable");
+            Add("ram.status.unchecked",
+                "系统内存：未能检测（最低 16 GB，推荐 32 GB）",
+                "System RAM: Unavailable (Min 16 GB, Rec. 32 GB)");
+            Add("ram.status.below_min",
+                "系统内存：{0:F1} GB（当前可用 {1:F1} GB）| 低于 16 GB 最低要求（建议 ≥ 32 GB，否则可能保护退出）",
+                "RAM: {0:F1} GB ({1:F1} GB free) | Below 16 GB min (32 GB+ recommended; may trigger OOM guard)");
+            Add("ram.status.tight",
+                "系统内存：{0:F1} GB（当前可用 {1:F1} GB）| 满足 16 GB 最低要求（推荐 32 GB；游玩前建议关闭高内存后台）",
+                "RAM: {0:F1} GB ({1:F1} GB free) | Meets 16 GB min (32 GB rec.; close heavy background apps)");
+            Add("ram.status.ok",
+                "系统内存：{0:F1} GB（当前可用 {1:F1} GB）| 满足推荐要求（≥ 32 GB）",
+                "RAM: {0:F1} GB ({1:F1} GB free) | Meets recommended spec (≥ 32 GB)");
+
+            Add("disk.title.unset", "未选择转译目录", "Output Directory Not Set");
+            Add("disk.info.unset",
+                "请先选择游戏转译目录（需预留 ≥ 320 GB，建议非系统盘 SSD）",
+                "Select an output folder (≥ 320 GB free; non-system SSD recommended)");
+            Add("disk.title.fmt", "目标盘 {0} {1}· {2:F1} GB", "Drive {0} {1}· {2:F1} GB");
+            Add("disk.info.done", "已完成转译，剩余空间充足", "Conversion complete; sufficient free space");
+            Add("disk.info.ok", "需预留约 {0:F1} GB — 空间充足", "Requires ~{0:F1} GB — sufficient space");
+            Add("disk.info.low",
+                "不足所需的约 {0:F1} GB（还差 {1:F1} GB），请改选空间充足的硬盘！",
+                "Needs ~{0:F1} GB ({1:F1} GB short) — choose a drive with more free space!");
+            Add("disk.title.err", "磁盘检测失败", "Disk Check Failed");
+            Add("disk.info.err", "检测失败（{0}）", "Check failed ({0})");
+
+            // =========================================================================
+            // Log View
+            // =========================================================================
+            Add("log.btn.compact", "折叠为精简日志", "Compact View");
+            Add("log.btn.full", "展开完整日志", "Full Logs");
+            Add("log.default_path", "转译目录\\build\\launcher.log", "<output>\\build\\launcher.log");
+            Add("log.footer.ready", "就绪 · 实时日志自动落盘至 launcher.log", "Ready · Live logs auto-saved to launcher.log");
+
+            // =========================================================================
+            // Help Modal Overlay (Guide & Requirements)
+            // =========================================================================
+            Add("help.close", "关闭", "Close");
+            Add("help.title", "操作表与配置要求 ({0})", "Controls & System Requirements ({0})");
+            Add("help.subtitle",
+                "doomsday · 全量原生键鼠（免手柄可玩，与 Xbox 手柄无缝共存）+ 当前版本实测硬件口径",
+                "doomsday · Full native KBM (controller-free, coexists with Xbox gamepad) & hardware requirements");
+            Add("help.footer",
+                "键鼠灵敏度、反转 Y 轴、提示图标与全部自定义改键均已并入游戏原生“设置 → 控制方案 → 键盘鼠标”；完整说明见根目录 使用教程.txt（英文见 README.en.md）。",
+                "Mouse sensitivity, Y-invert, button prompts & keybinds are in Settings → Controls → Keyboard & Mouse. Full guide: README.en.md");
+
+            Add("help.kicker.req", "01 // 当前版本配置要求", "01 // SYSTEM REQUIREMENTS");
+            Add("help.req.os.k", "操作系统", "OS");
+            Add("help.req.os.v",
+                "64 位 Windows 10 2004 (19041)+ / Windows 11（推荐 Win11 22H2+，随包附带 Agility SDK，需驱动支持增强屏障）",
+                "64-bit Win 10 2004 (19041)+ / Win 11 (22H2+ rec.; Agility SDK bundled; driver must support Enhanced Barriers)");
+            Add("help.req.cpu.k", "处理器", "CPU");
+            Add("help.req.cpu.v",
+                "AVX2/FMA/F16C/BMI1/2/ADX/AES-NI（Intel 6 代+ / Ryzen 1000+，Zen 2+ 原生优化）",
+                "AVX2/FMA/F16C/BMI1/2/ADX/AES-NI (Intel 6th Gen+ / Ryzen 1000+; Zen 2+ native path)");
+            Add("help.req.gpu.k", "显卡驱动", "GPU");
+            Add("help.req.gpu.v",
+                "AMD RX 6000/7000/9000（RX 9070 实测可玩）；N 卡当前仍无法正常进入游戏（可尝试但可能卡顿/花屏，修复进行中）",
+                "AMD RX 6000/7000/9000 (verified playable on RX 9070); NVIDIA GPUs cannot reliably enter gameplay yet (stutter/artifacts possible; fix in progress)");
+            Add("help.req.vram.k", "显存容量", "VRAM");
+            Add("help.req.vram.v",
+                "最低 12 GB，推荐 16 GB+（1440p 实测约 8.6–9.9 GiB；8 GB 显存低于最低配置，1440p 可能被保护性终止，建议 1080p 或更高显存显卡）",
+                "Min 12 GB, Rec. 16 GB+ (~8.6–9.9 GiB at 1440p; 8 GB is below min & may OOM — use 1080p or ≥ 12 GB GPU)");
+            Add("help.req.ram.k", "系统内存", "RAM");
+            Add("help.req.ram.v",
+                "最低 16 GB（需 ≥16 GB 页面文件），强烈推荐 32 GB",
+                "Min 16 GB (with ≥ 16 GB pagefile); 32 GB strongly recommended");
+            Add("help.req.disk.k", "磁盘与依赖", "Storage");
+            Add("help.req.disk.v",
+                "转译目标盘预留 ≥ 320 GB（推荐 SSD）；零额外运行库，自动更新不触碰转译目录",
+                "≥ 320 GB free on target drive (SSD rec.); zero extra runtimes; auto-update never touches output");
+
+            Add("help.kicker.kbm", "02 // 全量原生键鼠操作表（游戏内可改键）", "02 // NATIVE KBM CONTROLS (REBINDABLE)");
+            Add("help.kbm.wasd", "步行移动 / 载具驾驶 / 菜单方向", "Move / Drive / Menu Nav");
+            Add("help.kbm.shift_space", "奔跑 / 跳跃 / 载具手刹 / 长按跳播过场", "Sprint / Jump / Handbrake / Hold Skip");
+            Add("help.kbm.lmb_key", "左键", "LMB");
+            Add("help.kbm.rmb_key", "右键", "RMB");
+            Add("help.kbm.mouse", "射击开火 / 瞄准（滚轮切武器、Tab 武器轮）", "Fire / Aim (Wheel Swap, Tab Wheel)");
+            Add("help.kbm.efr", "交互 / 上下车 / 换弹（H 车灯/车顶）", "Interact / Vehicle / Reload (H Lights)");
+            Add("help.kbm.qcv", "掩体 / 蹲伏 / 切换视角（M 大地图拖拽缩放）", "Cover / Crouch / Camera (M Map)");
+            Add("help.kbm.escp", "暂停菜单（设置 → 控制方案 → 键盘鼠标改键）", "Pause Menu (Settings → Controls)");
+            Add("help.kbm.altenter", "无边框全屏 ↔ 窗口切换", "Toggle Borderless ↔ Windowed");
+            Add("help.kbm.f9", "问题标记（15 秒回放 + 截屏 + 遥测）", "Issue Marker (15s Clip + PNG + Stats)");
+            Add("help.kbm.f10", "性能监控 OSD 开关", "Toggle Performance OSD");
+            Add("help.kbm.altf4", "安全退出并归档日志", "Safe Exit & Archive Logs");
+
+            // =========================================================================
+            // Path Validation, Risky Locations & Folder Browser Dialogs
+            // =========================================================================
+            Add("risk.desktop", "桌面目录", "Desktop folder");
+            Add("risk.public_desktop", "公共桌面目录", "Public Desktop folder");
+            Add("risk.downloads", "下载目录", "Downloads folder");
+            Add("risk.onedrive", "OneDrive 同步目录", "OneDrive sync folder");
+            Add("risk.temp", "系统临时目录", "System Temp folder");
+            Add("risk.sysdrive", "系统盘 ({0})", "System drive ({0})");
+            Add("risk.fallback", "空间或路径受限目录", "space- or path-restricted folder");
+            Add("risk.sysdrive_or_desktop", "系统盘/桌面", "system drive/Desktop");
+
+            Add("dlg.browse_source",
+                "请选择 1.0.2.1 原始游戏目录（包含 shaders.rpf 与 levels.rpf）",
+                "Select the original 1.0.2.1 game directory (containing shaders.rpf & levels.rpf)");
+            Add("dlg.browse_output",
+                "请选择游戏转译输出目录（将在此目录创建 assets\\ 与 build\\，建议选非系统盘 SSD 且剩余空间 ≥ 320 GB）",
+                "Select the conversion output directory (creates assets\\ & build\\; non-system SSD with ≥ 320 GB free recommended)");
+
+            Add("badge.unset", "未选择", "Unset");
+            Add("badge.bad_path", "路径无效", "Invalid");
+            Add("badge.no_root", "禁选根目录", "No Root");
+            Add("badge.drive_not_ready", "盘符未就绪", "Not Ready");
+            Add("badge.bad_drive", "盘符无效", "Bad Drive");
+            Add("badge.no_nest", "禁止嵌套", "No Nesting");
+            Add("badge.overlap", "目录重叠", "Overlap");
+            Add("badge.too_long", "路径过长", "Too Long");
+
+            Add("val.err_prefix", "错误：{0}", "Error: {0}");
+            Add("val.out.hint_risky_launcher",
+                "提示：启动器位于{0}，请点“浏览…”选独立转译目录",
+                "Tip: Launcher is in {0}; click Browse… to pick a separate output folder");
+            Add("val.out.invalid_fmt",
+                "转译目录格式无效，请选择本地磁盘上的完整目录路径（例如 E:\\doomsday）。",
+                "Invalid output path. Select a full local folder path (e.g. E:\\doomsday).");
+            Add("val.out.no_drive_root",
+                "请不要直接选择磁盘根目录（例如 {0}），请新建或选择一个子文件夹（例如 {1}）。",
+                "Do not select a bare drive root (e.g. {0}). Choose a subfolder instead (e.g. {1}).");
+            Add("val.out.drive_not_ready",
+                "磁盘 {0} 尚未就绪或不存在，请选择可用的本地硬盘。",
+                "Drive {0} is not ready or missing. Select an available local drive.");
+            Add("val.out.drive_invalid",
+                "磁盘 {0} 不存在或不可访问，请重新选择游戏转译目录。",
+                "Drive {0} does not exist or is inaccessible. Choose another output directory.");
+            Add("val.out.no_nested",
+                "转译目录不能放在启动器内部子目录（tools/scripts/assets/build）中，请另选独立文件夹。",
+                "Output directory cannot be inside launcher subfolders (tools/scripts/assets/build). Choose a separate folder.");
+            Add("val.out.overlap",
+                "游戏转译目录与原件目录重叠！请选择独立目录，避免污染 1.0.2.1 游戏原件。",
+                "Output directory overlaps source folder! Choose a separate directory to keep 1.0.2.1 source files untouched.");
+            Add("val.out.path_too_long",
+                "当前游戏转译目录路径过长（assets 路径 {0} 字节，上限 119 字节），请点击“浏览…”改选更短的目录（例如 E:\\Game）。",
+                "Output path is too long (assets path is {0} bytes, limit 119 bytes). Click Browse… to pick a shorter folder (e.g. E:\\Game).");
+            Add("val.out.existing",
+                "✓ 已有转译目录（{0}，{1}/{2} 步就绪）",
+                "✓ Existing output ({0}, {1}/{2} steps ready)");
+            Add("val.out.risky_warn",
+                "注意：位于{0}，建议改到其他空间充足的硬盘",
+                "Note: located on {0}; a spacious secondary drive is recommended");
+            Add("val.out.recommended",
+                "✓ 已推荐 {0} 独立转译目录",
+                "✓ Recommended {0} separate output directory");
+            Add("val.out.same_dir", "与启动器同目录", "Same folder as launcher");
+            Add("val.out.separate_dir", "独立转译目录", "Separate output directory");
+            Add("val.out.ok_fmt", "✓ {0} [{1}]", "✓ {0} [{1}]");
+
+            Add("val.src.not_exist",
+                "目录不存在，请重新选择 1.0.2.1 原版游戏目录。",
+                "Directory does not exist. Please select a valid 1.0.2.1 source folder.");
+            Add("val.src.overlap_launcher",
+                "原件目录与启动器所在目录重叠！请将本测试包解压到独立目录，不要放在原件目录里面。",
+                "Source folder overlaps launcher folder! Extract the launcher into its own separate directory.");
+            Add("val.src.overlap_output",
+                "原件目录与游戏转译目录重叠！请将游戏转译目录选为独立文件夹，避免污染原件目录。",
+                "Source folder overlaps output directory! Choose a separate output folder so source files stay clean.");
+            Add("val.src.missing_inputs",
+                "缺少 scripts\\inputs.csv 清单文件，请重新完整解压测试包。",
+                "Missing scripts\\inputs.csv manifest. Please re-extract the launcher archive.");
+            Add("val.src.not_valid_1021",
+                "该目录不是有效的 1.0.2.1 原件目录（缺少 game_scarlett_master.exe / shaders.rpf / levels.rpf）。",
+                "Not a valid 1.0.2.1 source folder (missing game_scarlett_master.exe / shaders.rpf / levels.rpf).");
+            Add("val.src.mismatch_item",
+                "{0}（期望 {1:N0} 字节，实际 {2:N0} 字节）",
+                "{0} (expected {1:N0} bytes, actual {2:N0} bytes)");
+            Add("val.src.missing_files",
+                "原件目录缺少 {0} 个文件（例如：{1}），请确认 1.0.2.1 原版文件完整。",
+                "Source folder is missing {0} file(s) (e.g. {1}). Verify your 1.0.2.1 files are complete.");
+            Add("val.src.size_mismatch",
+                "有 {0} 个文件大小与 1.0.2.1 原版不符，可能不是 1.0.2.1 版本：{1}",
+                "{0} file(s) do not match 1.0.2.1 expected sizes (may be wrong version): {1}");
+            Add("val.src.ok",
+                "✓ 已通过 {0}/{0} 项 1.0.2.1 预检（只读）",
+                "✓ Passed {0}/{0} 1.0.2.1 pre-check (read-only)");
+
+            // =========================================================================
+            // Auto-Update & JSON Manifest Messages
+            // =========================================================================
+            Add("json.root_brace", "清单 JSON 必须以对象 '{' 开头", "Manifest JSON must start with object '{'");
+            Add("json.trailing", "清单 JSON 末尾存在多余内容", "Unexpected trailing content after manifest JSON");
+            Add("json.colon", "JSON 缺少冒号", "JSON missing ':'");
+            Add("json.obj_unclosed", "JSON 对象未闭合", "Unterminated JSON object");
+            Add("json.obj_sep", "JSON 对象分隔符非法", "Invalid JSON object separator");
+            Add("json.arr_unclosed", "JSON 数组未闭合", "Unterminated JSON array");
+            Add("json.arr_sep", "JSON 数组分隔符非法", "Invalid JSON array separator");
+            Add("json.eof", "JSON 意外结束", "Unexpected end of JSON");
+            Add("json.num", "JSON 数字格式无效", "Invalid JSON number");
+            Add("json.frac", "JSON 小数格式无效", "Invalid JSON fraction");
+            Add("json.exp", "JSON 指数格式无效", "Invalid JSON exponent");
+            Add("json.num_overflow", "JSON 数值溢出或无效", "JSON number overflow or invalid");
+            Add("json.unexpected_char", "JSON 遇到意外字符 '{0}'", "Unexpected JSON character '{0}'");
+            Add("json.expect_str", "JSON 期望字符串", "JSON expected string");
+            Add("json.ctrl_char", "JSON 字符串含未转义控制字符", "Unescaped control character in JSON string");
+            Add("json.esc_unclosed", "JSON 转义未闭合", "Unterminated JSON escape");
+            Add("json.u_short", "JSON \\u 转义长度不足", "Short JSON \\u escape");
+            Add("json.u_hex", "JSON \\u 转义非十六进制", "Non-hex JSON \\u escape");
+            Add("json.esc_unknown", "JSON 未知转义字符", "Unknown JSON escape sequence");
+            Add("json.str_unclosed", "JSON 字符串未闭合", "Unterminated JSON string");
+
+            Add("upd.manifest.empty", "清单内容为空", "Update manifest is empty");
+            Add("upd.manifest.no_version", "清单缺少有效 version 字段", "Manifest missing valid 'version' field");
+            Add("upd.manifest.no_seq", "清单缺少有效正整数 seq 字段", "Manifest missing positive integer 'seq' field");
+            Add("upd.manifest.no_url", "清单缺少有效 url 字段", "Manifest missing valid 'url' field");
+            Add("upd.manifest.url_scheme", "清单 url 必须以 https:// 或 http:// 开头", "Manifest 'url' must start with https:// or http://");
+            Add("upd.manifest.no_sha", "清单缺少有效 64 位 SHA-256 字段", "Manifest missing valid 64-char 'sha256' field");
+            Add("upd.manifest.no_size", "清单缺少有效 size 字段（须在 1B..512MB 内）", "Manifest missing valid 'size' field (1B..512MB)");
+            Add("upd.manifest.bad_published", "清单 published 字段不是有效 ISO 时间", "Manifest 'published' is not a valid ISO timestamp");
+
+            Add("upd.cmp.invalid", "远端清单版本信息无效", "Invalid remote manifest version info");
+            Add("upd.cmp.same_ver", "版本号一致", "Same version");
+            Add("upd.cmp.same_seq", "seq 相同 ({0})", "Same seq ({0})");
+            Add("upd.cmp.older_seq", "远端 seq ({0}) 低于本地 ({1})，不回退", "Remote seq ({0}) < local ({1}); skipping downgrade");
+            Add("upd.cmp.dev_skip", "开发版本无 build_meta，跳过自动更新", "Dev build without build_meta; auto-update skipped");
+            Add("upd.cmp.semver", "语义版本 {0} -> {1}", "SemVer {0} -> {1}");
+            Add("upd.cmp.older_ver", "远端版本 ({0}) 低于本地 ({1})，不回退", "Remote version ({0}) < local ({1}); skipping downgrade");
+            Add("upd.cmp.legacy_no_seq", "旧版无 seq（{0} -> {1}, seq={2}）", "Legacy build without seq ({0} -> {1}, seq={2})");
+
+            Add("upd.fetch.empty_url", "更新源 URL 为空", "Update feed URL is empty");
+            Add("upd.fetch.too_large", "清单文件超过 1 MB 上限", "Manifest exceeds 1 MB limit");
+            Add("upd.fetch.timeout", "连接或请求超时", "Connection or request timed out");
+            Add("upd.fetch.req_timeout", "请求超时", "Request timed out");
+
+            Add("upd.dl.http_err", "下载返回 HTTP {0}", "Download returned HTTP {0}");
+            Add("upd.dl.size_mismatch", "下载文件大小不符（服务器={0}, 清单={1}）", "Download size mismatch (server={0}, manifest={1})");
+            Add("upd.dl.canceled", "用户取消下载", "Download canceled by user");
+            Add("upd.dl.size_exceeded", "下载字节数超过清单声明大小", "Downloaded bytes exceeded manifest size");
+            Add("upd.dl.incomplete", "校验失败：文件不完整（{0}/{1} B）", "Verification failed: incomplete file ({0}/{1} B)");
+            Add("upd.dl.sha_mismatch", "校验失败：SHA-256 不匹配（实际 {0}）", "Verification failed: SHA-256 mismatch (got {0})");
+            Add("upd.dl.failed", "下载失败：{0}", "Download failed: {0}");
+
+            Add("upd.zip.empty_path", "ZIP 条目路径为空", "Empty ZIP entry path");
+            Add("upd.zip.abs_path", "ZIP 条目包含绝对路径或盘符: {0}", "ZIP entry has absolute path or drive letter: {0}");
+            Add("upd.zip.empty_seg", "ZIP 条目含非法空路径段: {0}", "ZIP entry has empty path segment: {0}");
+            Add("upd.zip.traversal", "ZIP 条目存在路径穿越（zip-slip）: {0}", "ZIP entry path traversal (zip-slip): {0}");
+            Add("upd.zip.invalid_path", "ZIP 条目路径无效: {0}", "Invalid ZIP entry path: {0}");
+            Add("upd.stage.missing_dir", "暂存目录不存在", "Staging directory does not exist");
+            Add("upd.stage.missing_file", "包结构不完整，缺少必要文件: {0}", "Incomplete package; missing required file: {0}");
+            Add("upd.stage.ver_mismatch", "包内 version.txt ({0}) 与清单 ({1}) 不一致", "Package version.txt ({0}) mismatches manifest ({1})");
+            Add("upd.stage.disallowed", "包内包含不允许的条目或路径: {0}", "Package contains disallowed entry: {0}");
+            Add("upd.stage.zipslip_dest", "ZIP 条目目标越界（zip-slip）: {0}", "ZIP entry escapes target dir (zip-slip): {0}");
+            Add("upd.stage.extract_err", "解包或校验失败：{0}", "Extract or validation failed: {0}");
+            Add("upd.apply.busy", "转译进行中或游戏运行中，暂不应用更新（待空闲或下次启动后再应用）", "Conversion or game is running; update deferred until idle");
+            Add("upd.apply.disallowed", "暂存目录包含不允许替换的文件: {0}", "Staging contains disallowed file: {0}");
+            Add("upd.apply.rollback", "替换失败并已回滚：{0}", "Replace failed and rolled back: {0}");
+
+            Add("upd.ui.checking", "检查更新中…", "Checking for updates…");
+            Add("upd.ui.check_fail_manual", "检查失败：{0}", "Check failed: {0}");
+            Add("upd.ui.check_fail_auto", "当前版本：{0}（离线/检查失败）", "Version: {0} (Offline / check failed)");
+            Add("upd.ui.manifest_fail_manual", "清单无效：{0}", "Invalid manifest: {0}");
+            Add("upd.ui.manifest_fail_auto", "当前版本：{0}（清单解析失败）", "Version: {0} (Manifest parse error)");
+            Add("upd.ui.uptodate", "已是最新（{0}）", "Up to date ({0})");
+            Add("upd.ui.ver_reason", "当前版本：{0}（{1}）", "Version: {0} ({1})");
+            Add("upd.ui.downloading", "发现新版本 {0} → {1}，下载中 {2}%…", "Update {0} → {1}, downloading {2}%…");
+            Add("upd.ui.failed", "更新失败：{0}", "Update failed: {0}");
+            Add("upd.ui.verifying", "正在校验并解包 {0}…", "Verifying & unpacking {0}…");
+            Add("upd.ui.ready", "更新就绪（{0} → {1}），点“重启更新”生效", "Update ready ({0} → {1}) — click Restart");
+            Add("upd.ui.no_staged", "未找到已就绪的更新包，请重新检查更新", "No staged update found; please check again");
+            Add("upd.ui.relaunch_manual", "更新已替换完成，请手动重新打开启动器", "Update installed; please reopen the launcher");
+
+            // =========================================================================
+            // Modal MessageBoxes
+            // =========================================================================
+            Add("msg.close_busy.title", "确认中断", "Confirm Exit");
+            Add("msg.close_busy.body",
+                "正在执行转译或管线预编译，确定要停止并关闭窗口吗？\n已完成的步骤会保留断点，下次打开可继续。",
+                "Conversion or pipeline prewarm is in progress. Stop and close now?\nCompleted steps are checkpointed and can be resumed later.");
+
+            Add("msg.upd_apply.title", "应用更新", "Apply Update");
+            Add("msg.upd_apply.notes", "\n更新内容：{0}", "\nRelease notes: {0}");
+            Add("msg.upd_apply.body",
+                "已下载并校验通过新版本：{0} → {1}{2}\n\n仅替换启动器目录小文件，绝不触碰您的游戏转译目录。\n是否立即应用更新并重启启动器？",
+                "New version downloaded & verified: {0} → {1}{2}\n\nOnly small launcher files will be replaced; your game output folder is never touched.\nApply update and restart launcher now?");
+
+            Add("msg.upd_busy.title", "暂不可更新", "Update Deferred");
+            Add("msg.upd_busy.body",
+                "当前正在转译或运行游戏，暂不可应用更新。\n请等待结束后再点击“重启更新”。",
+                "Cannot apply update while converting or running the game.\nPlease wait until finished, then click Restart.");
+
+            Add("msg.upd_fail.title", "更新失败", "Update Failed");
+            Add("msg.upd_fail.body",
+                "应用更新失败（已自动回滚保留原版本）：\n{0}",
+                "Failed to apply update (automatically rolled back to previous version):\n{0}");
+
+            Add("msg.risky_out.title", "确认转译目录", "Confirm Output Directory");
+            Add("msg.risky_out.body",
+                "当前游戏转译目录位于{0}：\n{1}\n\n完整转译将写入约 290 GB 文件，强烈建议先点“浏览…”换到其他空间充足的固态硬盘（例如 E:\\doomsday）。\n\n确定仍要转译到当前目录吗？",
+                "Output directory is on {0}:\n{1}\n\nFull conversion writes ~290 GB. A secondary SSD with plenty of free space (e.g. E:\\doomsday) is strongly recommended.\n\nContinue converting to this folder anyway?");
+
+            Add("msg.export.title", "导出日志", "Export Logs");
+            Add("msg.export.empty", "当前还没有可导出的运行日志。", "There are no logs available to export yet.");
+            Add("msg.export.ok_title", "导出日志成功", "Logs Exported");
+            Add("msg.export.ok_body",
+                "反馈日志已导出到：\n{0}\n\n请私下发送此压缩包，并附显卡型号、驱动版本和复现步骤。\n（日志可能含本机路径，请勿公开发布；切勿发送游戏文件或存档。）",
+                "Feedback logs exported to:\n{0}\n\nPlease share this ZIP privately with your GPU model, driver version, and repro steps.\n(Logs may contain local paths; do not post publicly and never share game files or saves.)");
+            Add("msg.export.fail", "导出日志失败：{0}", "Failed to export logs: {0}");
+
+            // =========================================================================
+            // Pipeline, Checkpoints, Errors & Progress
+            // =========================================================================
+            Add("err.file_verify_failed", "文件校验失败", "File verification failed");
+            Add("err.select_valid_output", "请先选择有效的游戏转译目录。", "Please select a valid output directory first.");
+            Add("err.output_not_set", "未设置游戏转译目录。", "Output directory is not set.");
+            Add("err.missing_agility",
+                "缺少 D3D12 Agility SDK 运行库 d3d12\\D3D12Core.dll，请重新完整解压测试包。",
+                "Missing D3D12 Agility SDK runtime d3d12\\D3D12Core.dll. Please re-extract the package completely.");
+            Add("err.missing_core_dll",
+                "缺少核心运行库 assets\\{0}，请重新完整解压测试包。",
+                "Missing core runtime assets\\{0}. Please re-extract the package completely.");
+            Add("err.gpu_not_supported",
+                "当前显卡不满足运行要求，缺少：{0}。请升级显卡驱动或更换支持的显卡。",
+                "GPU does not meet requirements (Missing: {0}). Please update your GPU driver or use a supported GPU.");
+            Add("err.cpu_not_supported",
+                "当前处理器不满足最低指令集要求，缺少：{0}（需要支持 AVX2/FMA/BMI1/BMI2/ADX 的处理器）。",
+                "CPU does not meet minimum instruction set requirements (Missing: {0}; AVX2/FMA/BMI1/BMI2/ADX required).");
+            Add("err.cpu_unverified", "未能确认 CPU 指令集支持", "Unable to verify CPU instruction set support");
+            Add("err.pso_need_source",
+                "更新 PSO v6 缓存需要只读访问 1.0.2.1 原件目录中的 shaders.rpf 与 game_scarlett_master.exe，请先选择有效的游戏本体位置。",
+                "Refreshing PSO v6 cache requires read-only access to shaders.rpf and game_scarlett_master.exe in your 1.0.2.1 source folder.");
+            Add("err.pso_missing_source_files",
+                "原件目录缺少 shaders.rpf 或 game_scarlett_master.exe(.bak)，无法执行 PSO v6 预编译，请重新选择 1.0.2.1 游戏本体位置。",
+                "Source folder is missing shaders.rpf or game_scarlett_master.exe(.bak). Please select a valid 1.0.2.1 source folder.");
+            Add("err.core_steps_incomplete",
+                "核心转译步骤尚未完成（或检测到 CPU 变更需重新生成执行文件），请先点击“转译”/“继续转译”。",
+                "Core conversion steps are not complete (or CPU changed and relink is required). Click Start/Resume Convert first.");
+            Add("err.cannot_access_output", "无法创建或访问游戏转译目录：{0}", "Cannot create or access output directory: {0}");
+            Add("err.missing_pso_manifest",
+                "缺少 PSO 清单文件 scripts\\gfx_pso_manifest.tsv.gz，请重新解压测试包。",
+                "Missing PSO manifest scripts\\gfx_pso_manifest.tsv.gz. Please re-extract the package.");
+            Add("err.missing_emb_sh",
+                "缺少第 6 步生成的内嵌着色器 embedded_sh0_w64.bin / embedded_sh1_w64.bin，请重新执行第 6 步。",
+                "Missing Step 6 embedded shaders embedded_sh0_w64.bin / embedded_sh1_w64.bin. Please re-run Step 6.");
+            Add("err.nv_drs_write", "NVIDIA 驱动配置 (0x001ABC0F) 写入失败：{0}", "NVIDIA DRS profile (0x001ABC0F) write failed: {0}");
+            Add("err.nv_drs_elev_fail", "NVIDIA 驱动配置 (0x001ABC0F) 提权写入失败：{0}", "Elevated NVIDIA DRS profile (0x001ABC0F) write failed: {0}");
+            Add("err.nv_drs_exit_code", "退出码 {0}", "exit code {0}");
+            Add("err.nv_drs_uac_cancel",
+                "已取消管理员权限授权，无法写入 NVIDIA 驱动配置 (0x001ABC0F)。请重新点击并允许提权。",
+                "Administrator UAC prompt canceled; cannot write NVIDIA DRS profile (0x001ABC0F). Click again and allow elevation.");
+            Add("err.nv_drs_start_elev", "启动提权进程失败：{0}", "Failed to start elevated helper: {0}");
+            Add("err.pso_prewarm_failed",
+                "游戏进程内 PSO v6 预编译失败（退出码 0x{0:X8}）。{1}",
+                "In-process PSO v6 prewarm failed (exit code 0x{0:X8}).{1}");
+            Add("err.reason_line", "\n原因：{0}", "\nReason: {0}");
+            Add("err.missing_doomsday_exe_s7",
+                "未找到 assets\\doomsday.exe，请先完成第 7 步生成原生执行文件。",
+                "Missing assets\\doomsday.exe. Please complete Step 7 first.");
+            Add("err.missing_cooked_shaders_s6",
+                "缺少已烘焙的 G6PR assets\\shaders.rpf，请先完成第 6 步。",
+                "Missing cooked G6PR assets\\shaders.rpf. Please complete Step 6 first.");
+            Add("err.pso_readonly_src",
+                "更新 PSO v6 缓存需要只读访问 1.0.2.1 原件中的 shaders.rpf 与 game_scarlett_master.exe(.bak)。",
+                "Updating PSO v6 cache requires read-only access to shaders.rpf and game_scarlett_master.exe(.bak) in your 1.0.2.1 source folder.");
+            Add("err.missing_doomsday_exe",
+                "未找到 assets\\doomsday.exe，请先完成转译。",
+                "Missing assets\\doomsday.exe. Please complete conversion first.");
+            Add("err.missing_tool",
+                "缺少工具文件：tools\\{0}，请重新解压测试包。",
+                "Missing tool: tools\\{0}. Please re-extract the package.");
+            Add("err.tool_failed",
+                "工具 {0} 执行失败（退出码 {1}）。{2}",
+                "Tool {0} failed (exit code {1}).{2}");
+
+            Add("err.game_exit_oom",
+                "游戏因系统可用内存或虚拟内存（页面文件）持续严重不足触发安全保护退出（退出码 0xDEAD0001）。\n\n建议排查：\n1. 关闭浏览器、录像软件等高内存后台程序后重试；\n2. 打开 Windows「系统属性 → 高级 → 性能设置 → 高级 → 虚拟内存」，勾选“自动管理所有驱动器的分页文件大小”（或将页面文件设为 ≥ 24 GB），并确保系统盘留足剩余空间；\n3. 若仍复现，请点击“导出日志”并将生成的压缩包发回排查。",
+                "The game exited via the memory safety guard due to sustained low RAM / virtual memory (exit code 0xDEAD0001).\n\nSuggested steps:\n1. Close memory-heavy apps (browsers, recorders) and retry;\n2. Open Windows System Properties -> Advanced -> Performance Settings -> Advanced -> Virtual Memory, enable \"Automatically manage paging file size\" (or set ≥ 24 GB) with free space on the system drive;\n3. If this persists, click Export Logs and send the ZIP for diagnostics.");
+            Add("err.game_exit_other",
+                "游戏异常退出（退出码 {0}）。请先不要重启，直接点击“导出日志”并将生成的压缩包发回排查。",
+                "Game exited unexpectedly (exit code {0}). Do not relaunch yet — click Export Logs and share the ZIP for diagnostics.");
+
+            Add("err.sw_flag_dir_collision",
+                "无法创建视频软件协同唤醒信号文件（路径被同名目录占用）：{0}",
+                "Cannot create video SW wake-signal file (path occupied by directory): {0}");
+            Add("err.sw_flag_write",
+                "无法创建视频软件协同唤醒信号文件（{0}）：{1}",
+                "Cannot create video SW wake-signal file ({0}): {1}");
+            Add("err.sw_flag_missing",
+                "视频软件协同唤醒信号文件写入后不存在：{0}",
+                "Video SW wake-signal file missing after write: {0}");
+
+            // =========================================================================
+            // Step 3 TTPF Validation & Checkpoint Reasons
+            // =========================================================================
+            Add("ttpf.missing", "文件缺失", "file missing");
+            Add("ttpf.empty", "空文件或明显截断", "empty or truncated file");
+            Add("ttpf.rds5_read", "读取 RDS5 头失败", "failed to read RDS5 header");
+            Add("ttpf.rds5_magic", "非 RDS5 贴图包头", "invalid RDS5 header magic");
+            Add("ttpf.rds5_cnt", "RDS5 索引计数无效", "invalid RDS5 index count");
+            Add("ttpf.rds5_uncomp", "RDS5 未压缩总长无效", "invalid RDS5 uncompressed total length");
+            Add("ttpf.trunc_c0", "文件在块 0 之前截断", "truncated before chunk 0");
+            Add("ttpf.idx01_read", "读取块 0/1 索引失败", "failed to read chunk 0/1 index");
+            Add("ttpf.c0_meta", "块 0 偏移、长度或编码标记无效", "invalid chunk 0 offset, length, or codec");
+            Add("ttpf.sentinel_read", "读取索引哨兵与 ETPF 摘要失败", "failed to read sentinel and ETPF digest");
+            Add("ttpf.sentinel_mismatch", "文件明显截断或长度与索引哨兵不符", "truncated or length mismatches sentinel");
+            Add("ttpf.no_etpf", "缺少 ETPF 贴图库标记", "missing ETPF marker");
+            Add("ttpf.legacy_0x50", "旧版 0x50 贴图库需升级为 PC Native v2 (0x52)", "legacy 0x50 pack needs upgrade to PC Native v2 (0x52)");
+            Add("ttpf.no_etpf52", "缺少 PC Native v2 ETPF(0x52) 标记", "missing PC Native v2 ETPF(0x52) marker");
+            Add("ttpf.c0_etpf_read", "读取块 0 ETPF 头失败", "failed to read chunk 0 ETPF header");
+            Add("ttpf.c0_etpf_mismatch", "块 0 ETPF 头与索引尾摘要不一致", "chunk 0 ETPF header mismatches trailer digest");
+            Add("ttpf.c0_g6t2_space", "块 0 空间不足以容纳 G6T2 v2 元数据", "chunk 0 too small for G6T2 v2 metadata");
+            Add("ttpf.g6t2_read", "读取 G6T2 v2 元数据头失败", "failed to read G6T2 v2 metadata header");
+            Add("ttpf.g6t2_magic", "缺少 G6T2 v2 元数据魔数", "missing G6T2 v2 magic");
+            Add("ttpf.g6t2_invalid", "G6T2 版本、贴图计数或标志位无效", "invalid G6T2 version, texture count, or flags");
+            Add("ttpf.read_ex", "读取失败({0})", "read error ({0})");
+            Add("ttpf.no_inputs", "inputs.csv 未列出任何 .ttpf 贴图包", "inputs.csv lists no .ttpf texture packs");
+            Add("ttpf.dirs_uninit", "转译输出或断点目录未初始化", "output or checkpoint directory uninitialized");
+            Add("ttpf.bad_token", "第 3 步断点令牌无效", "invalid Step 3 checkpoint token");
+            Add("ttpf.empty_rel", "inputs.csv 含空 .ttpf 路径", "inputs.csv contains empty .ttpf path");
+            Add("ttpf.pack_bad", "{0}（{1}）", "{0} ({1})");
+            Add("ttpf.pack_marker_bad", "{0}（逐包断点缺失或令牌不匹配）", "{0} (per-pack marker missing or token mismatch)");
+            Add("ttpf.ck_uninit", "断点目录未初始化", "checkpoint directory uninitialized");
+            Add("ttpf.s3_token_mismatch", "step3.done 令牌不匹配", "step3.done token mismatch");
+            Add("ttpf.s3_missing", "step3.done 缺失", "step3.done missing");
+            Add("ttpf.s3_refuse_mark",
+                "第 3 步预期 .ttpf 贴图包不齐全或校验未通过，拒绝写入 step3.done：{0}",
+                "Step 3 .ttpf packs incomplete or invalid; refusing to write step3.done: {0}");
+
+            Add("ck.no_output", "未设置转译目录", "output dir not set");
+            Add("ck.no_file", "无断点文件(step{0}.done缺失)", "no checkpoint (step{0}.done missing)");
+            Add("ck.s3_bad", "贴图库缺失/截断或逐包断点不匹配：{0}", "TTPF missing/truncated or marker mismatch: {0}");
+            Add("ck.pso_missing", "PSO v6 缓存文件缺失", "PSO v6 cache file missing");
+            Add("ck.outputs_missing", "产物文件/G6PR 尾或签名清单缺失", "output files, G6PR footer, or signature manifest missing");
+            Add("ck.pso_changed", "PSO v6 指纹变更(G6PR shaders.rpf/清单/工具/驱动更新)", "PSO v6 fingerprint changed (shaders/manifest/tool/driver updated)");
+            Add("ck.token_changed", "工具或输入指纹更新(old={0}, new={1})", "tool or input fingerprint updated (old={0}, new={1})");
+            Add("ck.read_fail", "断点文件读取失败", "failed to read checkpoint file");
+
+            // =========================================================================
+            // Step Progress Labels & Runtime Logs
+            // =========================================================================
+            Add("prog.active_step", "第{0}步({1})", "Step {0} ({1})");
+            Add("prog.parallel", "并行转译中：{0}", "Parallel converting: {0}");
+            Add("prog.step_counts", "第 {0}/{1} 步：{2} {3:N0} / {4:N0} ({5:F1}%)", "Step {0}/{1}: {2} {3:N0} / {4:N0} ({5:F1}%)");
+            Add("prog.step_only", "第 {0}/{1} 步：{2}", "Step {0}/{1}: {2}");
+            Add("prog.running_one", "正在执行：{0}", "Running: {0}");
+            Add("prog.done_pct", "已完成进度：{0:F1}%", "Progress: {0:F1}%");
+            Add("prog.footer_full", "{0} · 总进度 {1:F1}% · {2}", "{0} · Total {1:F1}% · {2}");
+
+            Add("step.1.verify", "校验原版文件 SHA-256", "Verifying source SHA-256");
+            Add("step.2.copy", "复制基础文件", "Copying base files");
+            Add("step.2.copy_file", "复制基础文件（{0}）", "Copying base file ({0})");
+            Add("step.2.rpf9", "转换游戏主包（RPF9）", "Cooking RPF9 archives");
+            Add("step.2.rpf9_file", "转换游戏主包（{0}）", "Cooking RPF9 ({0})");
+            Add("step.2.fused", "融合转换（{0}）", "Fused cook ({0})");
+            Add("step.2.sigs", "生成 RPF9 签名校验清单", "Building RPF9 signature manifest");
+            Add("step.3.ttpf", "转换贴图库（PC Native v2 TTPF）", "Cooking textures (PC Native v2 TTPF)");
+            Add("step.4.g6rg", "生成光追几何数据（G6RG）", "Building RT geometry (G6RG)");
+            Add("step.4.g6rg_file", "生成光追几何数据（{0}）", "Building RT geometry ({0})");
+            Add("step.4.fused", "融合几何（{0}）", "Fused geometry ({0})");
+            Add("step.4.sigs", "生成光追几何签名清单（SHA-NI）", "Building RT geometry signatures (SHA-NI)");
+            Add("step.5.hwsw", "转换游戏视频（D3D12 硬件编码 HW+SW）", "Converting videos (D3D12 HW+SW)");
+            Add("step.5.sw", "转换游戏视频（MF H.264 软件编码）", "Converting videos (MF H.264 SW)");
+            Add("step.6.compile", "着色器编译（Wave{0}）", "Compiling shaders (Wave{0})");
+            Add("step.6.hlsl", "编译源码化 HLSL 着色器（Wave{0}）", "Compiling HLSL source shaders (Wave{0})");
+            Add("step.6.cook", "烘焙 G6PR shaders.rpf 与内嵌 Sh#1/Sh#2", "Cooking G6PR shaders.rpf & embedded Sh#1/Sh#2");
+            Add("step.6.verify", "校验已烘焙 G6PR shaders.rpf", "Verifying cooked G6PR shaders.rpf");
+            Add("step.6.done", "着色器编译与 G6PR 烘焙（Wave{0}）", "Shaders & G6PR cook (Wave{0})");
+            Add("step.7.relink", "生成 PC 原生执行文件（{0}）", "Relinking native PC executable ({0})");
+            Add("step.7.driver", "配置显卡驱动参数", "Configuring GPU driver profile");
+            Add("step.7.done", "生成 PC 原生执行文件与驱动配置", "Native PC executable & driver profile");
+            Add("step.8.prewarm", "PSO v6 预编译（真 exe）", "Prewarming PSO v6 (doomsday.exe)");
+            Add("step.8.selfcheck", "校验 PSO 跨进程缓存（独立进程）", "Verifying PSO cross-process cache");
+
+            // Runtime log messages
+            Add("log.startup.banner", "=== doomsday 安装与启动器启动 (版本 {0}) ===", "=== doomsday Installer & Launcher started (version {0}) ===");
+            Add("log.startup.root", "启动器目录: {0}", "Launcher dir: {0}");
+            Add("log.prefs.migrated_file", "[PREFS] 已从旧偏好目录迁移 {0} -> {1}", "[PREFS] Migrated {0} from legacy prefs folder -> {1}");
+            Add("log.prefs.migrated_dir", "[PREFS] 已从旧偏好目录一次性迁移配置到 {0} (来源={1})", "[PREFS] Migrated legacy preferences to {0} (source={1})");
+            Add("log.ux.restored_output", "[UX] 已恢复本启动器上次使用的转译目录: {0}", "[UX] Restored last output directory for this launcher: {0}");
+            Add("log.ux.linked_output", "[UX] 已自动关联上次使用的游戏转译目录: {0}", "[UX] Auto-linked previously used output directory: {0}");
+            Add("log.ux.recommended_output", "[UX] 检测到启动器位于 {0}，已自动推荐独立转译目录: {1}", "[UX] Launcher in {0}; auto-recommended separate output dir: {1}");
+            Add("log.ux.wait_output", "[UX] 检测到启动器位于 {0} 且无其他 >=320 GB 非系统盘，等待用户手动选择转译目录", "[UX] Launcher in {0} with no other >=320 GB non-system drive; waiting for user selection");
+            Add("log.ux.restored_source", "[UX] 已自动恢复上次使用的原件目录", "[UX] Restored last used source directory");
+            Add("log.ux.detected_source", "[UX] 已自动探测到本机 1.0.2.1 原件目录", "[UX] Auto-detected local 1.0.2.1 source directory");
+            Add("log.output_dir", "转译输出目录: {0} (TargetDrive={1} {2})", "Output dir: {0} (TargetDrive={1} {2})");
+            Add("log.sync_dll", "[SYNC_DLL] 已同步运行库至转译目录: {0} -> {1}", "[SYNC_DLL] Synced runtime DLL to output: {0} -> {1}");
+            Add("log.gpu.missing_agility", "[GPU] 警告：缺少 d3d12\\D3D12Core.dll（D3D12 Agility SDK），请重新完整解压测试包。", "[GPU] WARN: missing d3d12\\D3D12Core.dll (D3D12 Agility SDK); re-extract package completely.");
+            Add("log.cpu.summary", "[CPU] 型号={0} | 版本选择={1} ({2}) | 签名={3}", "[CPU] Model={0} | Profile={1} ({2}) | Sig={3}");
+            Add("log.upd.toggle", "[UPDATE] 自动更新开关变更: auto_update={0}", "[UPDATE] Auto-update toggled: auto_update={0}");
+            Add("log.lang.changed", "[UI] 界面语言切换: pref={0} effective={1}", "[UI] UI language changed: pref={0} effective={1}");
+            Add("log.user_canceled", "用户中断了当前操作，已完成步骤的断点已保留。", "Operation canceled by user; completed step checkpoints are preserved.");
+
+            Add("log.dag.sw_woke", "[DAG] CPU/磁盘主转换阶段已结束，已唤醒视频编码 SW 协同线程（HW+SW 全速收尾）", "[DAG] CPU/disk stages finished; woke video SW worker threads (HW+SW full speed)");
+            Add("log.dag.s5_exited_0", "[DAG] 第 5 步视频编码子进程已以退出码 0 结束，无需再发布 SW 唤醒信号", "[DAG] Step 5 video worker already exited with code 0; skipping SW wake signal");
+            Add("log.dag.s5_exited_nz", "[DAG] 第 5 步视频编码子进程已非零退出，跳过唤醒信号以保留工具真实退出错误", "[DAG] Step 5 video worker exited non-zero; skipping wake signal to preserve real exit error");
+            Add("log.dag.sw_flag_fail", "ERROR [DAG] 视频软件协同唤醒信号发布失败：{0}", "ERROR [DAG] Failed to publish video SW wake signal: {0}");
+
+            Add("log.ck.plan_skip", "S{0}=跳过", "S{0}=skip");
+            Add("log.ck.plan_run", "S{0}=执行[{1}]", "S{0}=run[{1}]");
+            Add("log.ck.diag", "[断点诊断] {0}", "[CHECKPOINT] {0}");
+            Add("log.step.skipped", "[第 {0}/8 步] 已完成，跳过（断点续做）", "[Step {0}/8] Already done, skipping (checkpoint)");
+            Add("log.step.done_sec", "=== [第 {0}/8 步] 完成，耗时 {1:F1}s ===", "=== [Step {0}/8] Complete in {1:F1}s ===");
+            Add("log.step.exec_done_sec", "=== [第 {0}/8 步] 执行完成，耗时 {1:F1}s ===", "=== [Step {0}/8] Completed in {1:F1}s ===");
+            Add("log.s1.start", "=== [第 1/8 步] 开始并行核对 88 项原版文件 SHA-256（SHA-NI，{0} 线程） ===", "=== [Step 1/8] Verifying 88 source files SHA-256 in parallel (SHA-NI, {0} threads) ===");
+            Add("log.s2.start", "=== [第 2/8 步] 开始转换 RPF9 归档与复制基础文件（与 Step 4 几何侧车单遍融合） ===", "=== [Step 2/8] Cooking RPF9 archives & copying base files (single-pass fused with Step 4) ===");
+            Add("log.s3.start", "=== [第 3/8 步] 开始单进程流式转换 57 个 PC Native v2 TTPF 贴图库（{0} 线程） ===", "=== [Step 3/8] Streaming conversion of 57 PC Native v2 TTPF packs ({0} threads) ===");
+            Add("log.s3.verify_fail", "第 3 步 PC Native v2 贴图库转换后校验未通过，拒绝写入 step3.done：{0}", "Step 3 PC Native v2 TTPF post-check failed; refusing to write step3.done: {0}");
+            Add("log.s4.start", "=== [第 4/8 步] 开始生成光追几何侧车（G6RG，共享 RPF 单遍融合） ===", "=== [Step 4/8] Generating RT geometry sidecars (G6RG, single-pass fused) ===");
+            Add("log.s5.start_hwsw", "=== [第 5/8 步] 开始全盘扫描并转换游戏视频（--scan-dir，D3D12 硬件编码混合模式 [自动回退 MF HW/SW]：{0} HW + {1} SW，待 CPU/磁盘阶段完成后唤醒低优先级 SW） ===", "=== [Step 5/8] Scanning & converting videos (--scan-dir, D3D12 HW+SW [MF fallback]: {0} HW + {1} SW) ===");
+            Add("log.s5.start_sw", "=== [第 5/8 步] 开始全盘扫描并转换游戏视频（--scan-dir，MF H.264 纯软件模式：{0} SW，qvs=65，无需磁盘唤醒信号） ===", "=== [Step 5/8] Scanning & converting videos (--scan-dir, MF H.264 SW-only: {0} SW, qvs=65) ===");
+            Add("log.s6.start", "=== [第 6/8 步] 开始编译 Wave{0} 着色器并烘焙 G6PR shaders.rpf + 内嵌 Sh#1/Sh#2（{1} 线程） ===", "=== [Step 6/8] Compiling Wave{0} shaders & cooking G6PR shaders.rpf + embedded Sh#1/Sh#2 ({1} threads) ===");
+            Add("log.s7.start", "=== [第 7/8 步] 开始生成 PC 原生执行文件（嵌入 Sh#1/Sh#2）、同步运行库与驱动配置 ===", "=== [Step 7/8] Relinking native PC executable (embedding Sh#1/Sh#2), syncing DLLs & driver profile ===");
+            Add("log.s7.cpuid", "第 7/8 步：按本机 CPUID 功能位生成执行文件 -> {0} (--cpu-profile {1}, sig={2}, emb_dir={3})", "Step 7/8: Relinking native executable by CPUID -> {0} (--cpu-profile {1}, sig={2}, emb_dir={3})");
+            Add("log.s7.ui_skip", "[PC_UI_PREFABS] assets\\data.rpf 已包含 PC 原生设置页布局模板，跳过秒级增量烘焙", "[PC_UI_PREFABS] assets\\data.rpf already has PC UI layout prefabs; skipping fast cook");
+            Add("log.s7.ui_cook", "[PC_UI_PREFABS] 检测到旧版 assets\\data.rpf，正在秒级原位烘焙 PC 设置页 RBF0 布局模板（~1.3s，不重跑大文件）...", "[PC_UI_PREFABS] Legacy assets\\data.rpf detected; fast in-place cooking PC UI RBF0 prefabs (~1.3s)...");
+            Add("log.s7.ui_done", "[PC_UI_PREFABS] assets\\data.rpf 与 pc_rpf9_signatures.tsv 秒级增量更新完成", "[PC_UI_PREFABS] assets\\data.rpf & pc_rpf9_signatures.tsv updated");
+            Add("log.s7.icons_skip", "[INPUT_ICONS_V2] assets\\data.rpf 已包含键帽图标 v2（含独立 LALT/RALT），跳过秒级增量烘焙", "[INPUT_ICONS_V2] assets\\data.rpf already has v2 keycap icons (LALT/RALT); skipping fast cook");
+            Add("log.s7.icons_cook", "[INPUT_ICONS_V2] 检测到旧版 assets\\data.rpf（v1 键帽），正在秒级原位升级键帽图标 v2（~0.8s，不重跑 250 GB 大文件）...", "[INPUT_ICONS_V2] Legacy assets\\data.rpf (v1 icons) detected; fast in-place upgrading to v2 icons (~0.8s)...");
+            Add("log.s7.icons_done", "[INPUT_ICONS_V2] assets\\data.rpf 与 pc_rpf9_signatures.tsv 键帽图标 v2 秒级增量更新完成", "[INPUT_ICONS_V2] assets\\data.rpf & pc_rpf9_signatures.tsv upgraded to v2 keycap icons");
+            Add("log.s7.nv_start", "检测到 NVIDIA 显卡与 nvapi64.dll，正在写入并读回 doomsday.exe 专属 DRS 配置 (0x001ABC0F = 0x80000000)...", "NVIDIA GPU & nvapi64.dll detected; writing & verifying per-app DRS profile for doomsday.exe (0x001ABC0F = 0x80000000)...");
+            Add("log.s7.nv_elev", "非管理员模式写入 NVAPI DRS 失败 ({0})，尝试仅对此步骤请求管理员权限…", "Non-admin NVAPI DRS write failed ({0}); requesting elevation for this step only…");
+            Add("log.s8.start", "=== [第 8/8 步] 开始预编译 Wave{0} PSO v6 管线缓存 ===", "=== [Step 8/8] Prewarming Wave{0} PSO v6 pipeline cache ===");
+            Add("log.s8.start_threads", "=== [第 8/8 步] 开始预编译 Wave{0} PSO v6 管线缓存（{1} 线程） ===", "=== [Step 8/8] Prewarming Wave{0} PSO v6 pipeline cache ({1} threads) ===");
+            Add("log.s8.start_hdd", "=== [第 8/8 步] 开始预编译 Wave{0} PSO v6 管线缓存（{1} 线程，与 HDD 写盘重叠） ===", "=== [Step 8/8] Prewarming Wave{0} PSO v6 pipeline cache ({1} threads, overlapped with HDD) ===");
+            Add("log.s8.skip", "[第 8/8 步] PSO v6 缓存已就绪，跳过", "[Step 8/8] PSO v6 cache already ready, skipping");
+            Add("log.s8.resume_cache", "检测到同显卡/同驱动中断的 PSO v6 缓存，将从断点增量续编（不重编已缓存项）", "Resuming interrupted PSO v6 cache for same GPU/driver (incremental; cached entries preserved)");
+            Add("log.s8.selfcheck_warn", "WARN: 独立进程 PSO 跨进程自检返回非零退出码 0x{0:X8}（详情见 {1}；不阻断已完成缓存）", "WARN: Standalone PSO cross-process self-check exited 0x{0:X8} (see {1}; non-blocking)");
+            Add("log.s8.selfcheck_ok", "独立进程 PSO 跨进程自检完成，耗时 {0:F1}s（详情已写入 pso_prewarm.log 与 pso_selfcheck_standalone.log）", "Standalone PSO cross-process self-check finished in {0:F1}s (details in pso_prewarm.log & pso_selfcheck_standalone.log)");
+            Add("log.game.launch", "=== 启动游戏: {0} | 分辨率={1} (桌面={2}) | 鼠标灵敏度={3:F2}°/格 | 反转Y={4} | 会话目录={5} ===", "=== Launching game: {0} | Res={1} (Desktop={2}) | MouseSens={3:F2}°/ct | InvertY={4} | Session={5} ===");
+            Add("log.game.exit", "=== 游戏已退出，退出码={0} ({1}) | CPU版本={2} | 本次崩溃转储={3} ===", "=== Game exited, code={0} ({1}) | CPU={2} | NewDumps={3} ===");
+            Add("log.wer.ok", "已收集 Windows TDR / WER LiveKernelEvent 记录: {0}", "Collected Windows TDR / WER LiveKernelEvent records: {0}");
+            Add("log.wer.fail", "WARN: 写入 wer_events.txt 失败: {0}", "WARN: failed to write wer_events.txt: {0}");
+            Add("log.export.ok", "已导出反馈日志压缩包: {0}", "Exported feedback log archive: {0}");
+
+            // =========================================================================
+            // Demo Verification States (Default OFF; used by GTA6_LAUNCHER_CAPTURE_DIR & tests)
+            // =========================================================================
+            Add("demo.ram.ok_title", "32.0 GB（可用 21.4 GB）", "32.0 GB (21.4 GB free)");
+            Add("demo.ram.ok_info", "满足推荐要求（≥ 32 GB）", "Meets recommended spec (≥ 32 GB)");
+            Add("demo.disk.ok_title", "目标盘 E:\\ [NVMe] · 642.8 GB", "Drive E:\\ [NVMe] · 642.8 GB");
+            Add("demo.disk.ok_info", "需预留 ≥ 320.0 GB — 空间充足", "Requires ≥ 320.0 GB — sufficient space");
+            Add("demo.src.ok", "✓ 已通过 88/88 项 1.0.2.1 预检（只读）", "✓ Passed 88/88 1.0.2.1 pre-check (read-only)");
+            Add("demo.out.ok", "✓ 独立转译目录 [NVMe]", "✓ Separate output directory [NVMe]");
+            Add("demo.conv.status", "DAG 并行转译中 · 第2步 (levels.rpf 68.6%) + 第4步 (levels.g6rg 44.2%)", "DAG parallel converting · Step 2 (levels.rpf 68.6%) + Step 4 (levels.g6rg 44.2%)");
+            Add("demo.conv.timing", "已用 08:42 · 剩余 约 05:18", "Elapsed 08:42 · ETA ~05:18");
+            Add("demo.conv.log1", "[15:21:04] [STEP 1] 校验 88 项 1.0.2.1 原件 SHA-256 全部通过 (151.4 GB, 42.6s)", "[15:21:04] [STEP 1] Verified 88/88 1.0.2.1 source files SHA-256 PASS (151.4 GB, 42.6s)");
+            Add("demo.conv.log2", "[15:24:11] [DAG] 并行管线激活：第 2 步 (RPF9 融合转换) + 第 4 步 (G6RG 光追几何)", "[15:24:11] [DAG] Parallel pipeline active: Step 2 (RPF9 fused cook) + Step 4 (G6RG RT geometry)");
+            Add("demo.conv.log3", "[15:25:38] [RPF9] levels.rpf (5/7) — 31,420 / 45,800 MB (68.6%) · NVMe 1.65 GB/s", "[15:25:38] [RPF9] levels.rpf (5/7) — 31,420 / 45,800 MB (68.6%) · NVMe 1.65 GB/s");
+            Add("demo.done.timing", "8/8 全部就绪 · 上次耗时 14:06", "8/8 All Ready · Last 14:06");
+            Add("demo.log.gpu", "[15:20:22] [GPU] AMD Radeon RX 9070 | 驱动 26.12.1 | Wave64 | 16.0 GB | 增强屏障 OK", "[15:20:22] [GPU] AMD Radeon RX 9070 | Driver 26.12.1 | Wave64 | 16.0 GB | Enhanced Barriers OK");
+            Add("demo.log.cpu", "[15:20:22] [CPU] AMD Ryzen 7 7800X3D | 执行文件：AMD 专用版 (native-zen2)", "[15:20:22] [CPU] AMD Ryzen 7 7800X3D | Build: AMD Native (native-zen2)");
+            Add("demo.log.s1", "[15:21:04] [STEP 1] SHA-256 校验 88/88 项 1.0.2.1 原件全部通过 (151.4 GB, 42.6s)", "[15:21:04] [STEP 1] SHA-256 verified 88/88 1.0.2.1 source files PASS (151.4 GB, 42.6s)");
+            Add("demo.log.s3", "[15:23:18] [STEP 3] TTPF 贴图库 57/57 包转换并校验通过", "[15:23:18] [STEP 3] TTPF texture packs 57/57 cooked & verified PASS");
+            Add("demo.log.rpf9", "[15:25:38] [RPF9] levels.rpf (5/7) — 已写入 31,420 / 45,800 MB (68.6%) · NVMe 1.65 GB/s", "[15:25:38] [RPF9] levels.rpf (5/7) — wrote 31,420 / 45,800 MB (68.6%) · NVMe 1.65 GB/s");
+            Add("demo.log.g6rg", "[15:25:42] [G6RG] levels.g6rg (4/7) — BLAS 索引构建 44.2%", "[15:25:42] [G6RG] levels.g6rg (4/7) — BLAS index build 44.2%");
+            Add("demo.log.footer", "DAG 并行转译中 · 总进度 62.4% · 已用 08:42 · 预计剩余 约 05:18", "DAG parallel converting · Total 62.4% · Elapsed 08:42 · ETA ~05:18");
+            Add("demo.alert.gpu_missing", "D3D12 增强屏障 (需显卡驱动支持)", "D3D12 Enhanced Barriers (GPU driver support required)");
+            Add("demo.alert.ram_title", "16.0 GB（可用 7.8 GB）", "16.0 GB (7.8 GB free)");
+            Add("demo.alert.ram_info", "满足 16 GB 最低要求（推荐 32 GB；游玩前建议关闭高内存后台）", "Meets 16 GB min (32 GB rec.; close heavy background apps)");
+            Add("demo.alert.disk_title", "目标盘 D:\\ [SSD] · 仅 142.5 GB", "Drive D:\\ [SSD] · Only 142.5 GB");
+            Add("demo.alert.disk_info", "不足所需的约 320.0 GB（还差 177.5 GB），请改选空间充足的硬盘！", "Needs ~320.0 GB (177.5 GB short) — choose a drive with more free space!");
+            Add("demo.alert.out_status", "错误：游戏转译目录与原件目录重叠！切勿选在原件目录里", "Error: Output directory overlaps source folder! Never place inside source.");
+            Add("demo.alert.disp_hint", "自定义分辨率无效（宽与高均须为偶数，例如 1920x1080），已保持为：auto", "Invalid custom resolution (width & height must both be even, e.g. 1920x1080); kept: auto");
+            Add("demo.alert.error",
+                "游戏转译目录与原件目录重叠！请选择独立目录；且当前显卡缺少 D3D12 增强屏障（请更新显卡驱动并确认系统为 Windows 10 2004+）。",
+                "Output directory overlaps source folder! Choose a separate folder; GPU is also missing D3D12 Enhanced Barriers (update driver & ensure Win 10 2004+).");
+        }
+    }
+}

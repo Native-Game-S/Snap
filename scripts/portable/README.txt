@@ -1,4 +1,5 @@
 doomsday 原生 Windows 测试版 | AMD / NVIDIA（Wave32 修复已合入，N 卡实机待验证）
+English README: https://github.com/Native-Game-S/doomsday/blob/main/README.en.md
 
 准备
 需要自己的 1.0.2.1 原始文件、64 位 Windows 10 2004 (19041)+ / Windows 11（推荐 Win11 22H2+）、支持增强屏障（Enhanced Barriers）、网格着色器和 DXR 1.1 的显卡及当前显卡驱动。最低要求 12 GB 显存与 16 GB 内存（推荐 16 GB 显存 / 32 GB 内存）；8 GB 显存低于最低配置，1440p 默认画质可能因显存溢出系统内存而触发保护性终止（0xDEAD0001），建议改选 1080p 或更高显存显卡。已随包附带微软 D3D12 Agility SDK（d3d12\D3D12Core.dll，1.621.0）与 dxil.dll，无需安装 Windows SDK。建议在 SSD 上预留至少 320 GB 可用空间。

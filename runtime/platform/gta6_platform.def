@@ -206,3 +206,8 @@ EXPORTS
     ; PUBG-style right-side contextual PC Keybind Guide HUD snapshot & F1 toggle
     gta6_pc_kbm_get_hud_snapshot
     gta6_pc_kbm_toggle_keybind_hud
+
+    ; Native in-game UI language & Scaleform/HUD font-safety query exports
+    gta6_pc_ui_active_lang
+    gta6_pc_ui_overlay_lang
+    gta6_pc_ui_set_hud_cjk_font_ok

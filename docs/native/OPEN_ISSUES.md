@@ -1481,3 +1481,17 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 2. **[诚实未覆盖边界（继续保留）]**：
    - **场景 6 伴侣遇险紧急切人（`emergency_switch_703`）**：核查用户上传第 2 章存档包（`SARC0000..SARC0009` + `SARC0015` 共 10 槽，均处于任务后自由漫游或安全屋落地态）确认无交战中伴侣遇险点位；`detect_emergency_switch_703` 与 `SwitchConfirmTarget::Emergency703` 状态机及松手脉冲路径保持 `test_partner_menu_contexts_306_8_vs_314_and_scene6_emergency_switch` 单元测试覆盖，真实交战遇险场景留待含遇险瞬间的实景存档或可见桌面手测复核；
    - **第 15 轮特定任务点位、物理 Xbox 手柄与全 7 路线性能矩阵**：同前条按原样留待合入 `master` 发版前或原任务存档复测；本轮初跑 `r16_city_1209_highlight_verify` 退场后 1 ms 再次偶现既有非 KBM 竞态 `pc_bink.rs:297`（后续终态 4 趟 `v3/v4/v5`、`city_1209_final_verify`、`city_center_phone_and_steady` 均 `ExitCode=0`）。
+
+---
+
+## 2026-12-28 主窗口第 18 轮：`doomsday 0.1.1` 三通道正式发布（`b6336af`, `v0.1.1`, `seq=1084`, 公开 `main=544be6a` / `source=43e5b0d` / GPL tag `shader-compiler-afe7ad9`）诚实未证实项与遗留边界
+
+1. **[本次正式合入关闭的 0.1.0 遗留项]**：
+   - `fix/fg-crash-30-32`（BUG `#30` FSR3/4+FG 头发/边缘 `8×8` 暗灰块、BUG `#32②` `TAA2 75%+FG` 凝神荧光绿与接缝、`P0 #33` FG `PrepareV2` 空指针闪退）已正式随 `0.1.1` 发布并通过 RX 9070（`FSR4 4.0.2`）与 RTX 4060 Ti（`FSR3 3.1.6`）双卡实机验证；
+   - 键鼠第 16 轮伴侣/切角色菜单原生头像高亮（`_jasonHighlighted`/`_luciaHighlighted`）、第 2 章双主角双向切镜与手持 3D 手机道具误拦修复已随 `0.1.1` 发布；
+   - BUG `#34` 长跑 1440p 显存压力 `HIGH` 误触发掉帧 T0 热修（`9e12083`）与 `R2-09` PC Native v2 `.ttpf`（`fe27986`）已随 `0.1.1` 发布（`0.1.0` 老用户升级自动跳过 Steps 2/4/5）。
+2. **[诚实保留的已知边界与排期项]**：
+   - **1% low 倍率与全 7 路线矩阵**：RX 9070 1440p 1:1 `city_1209` 闲置稳态达 **`15.57 ms / 64.22 fps`**（`1% low 24.33 ms [1.563×]`, **`>33.3 ms = 0`**），较 `fe27986` `1% low` 改善 `-0.79 ms`，但倍率仍高于 `AGENTS.md §4` `≤1.25×` 终态目标线；本版小步快发门禁未重跑全 7 路线（`drive_real`/`veg_walk`/`coast_walk`/`suburb_walk` 等）矩阵；
+   - **F9 完整复现反馈包排期**：现有 F9 保留 15 s 视频 + 当帧 PNG + 30 s 遥测；带存档快照与 15 s 原始输入记录/重放的 F9 升级排入 `0.1.3` / `0.1.4`；
+   - **Clean S1 极少数非清单动态图形 PSO**：RX 9070 Clean S1 `03b_city_1209_idle` 全程 `fg_fresh_pso=0 / load_miss(fg)=0 / fg_disk_hit=0 / >33.3=0 / >50=0`，仅在后台记录 1 条已登记的 Xbox 离线清单外动态 gfx PSO `4e7f5e03...`（`rage_hash=0xe093a5357d25abb8`, `2 ms` 后台编译零卡顿）；`newgame`（`04`）与 RTX 4060 Ti（`01`/`02`）均 `cold_compile=0`；
+   - **长跑显存堆碎片与硬件/任务点位**：`CookedTex Placed16M`（~45%）/`RtasSlab16M`（~62%）长跑堆碎片中期治理、8 GB 显存低于 12 GB 最低配置、其它 NVIDIA SKU、第 15 轮任务中期点位（#23/#24/#27/#29/#32F）与场景 6 遇险切人（`703`）及既有偶发 `pc_bink.rs:297` 退出竞态均保持登记跟进。

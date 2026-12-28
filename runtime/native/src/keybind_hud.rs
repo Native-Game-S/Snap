@@ -433,7 +433,127 @@ fn sd_triangle(p: (f32, f32), p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) ->
     -d_sq.sqrt() * d_side.signum()
 }
 
-/// Offscreen Win32 GDI grayscale text engine (RAII cleanup, zero GDI handle leaks).
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn GetGlyphIndicesW(
+        hdc: HDC,
+        lpstr: *const u16,
+        c: i32,
+        pgi: *mut u16,
+        fl: u32,
+    ) -> u32;
+    fn AddFontResourceExW(name: *const u16, fl: u32, res: *mut c_void) -> i32;
+}
+
+const GGI_MARK_NONEXISTING_GLYPHS: u32 = 0x0001;
+const FR_PRIVATE: u32 = 0x0010;
+const GDI_ERROR_U32: u32 = 0xFFFF_FFFF;
+
+/// Latin font preference chain (pre-installed on 100% of Windows 10/11 SKUs globally).
+const LATIN_FONT_CHAIN: &[&str] = &["Segoe UI", "Arial", "Tahoma", "MS Shell Dlg 2"];
+
+/// CJK font preference chain: process-private bundled SIL OFL font first (if dropped in
+/// `assets/fonts/NotoSansSC-UI.ttf` or `GTA6_HUD_FONT_PATH`), then installed Windows CJK faces.
+const CJK_FONT_CHAIN: &[&str] = &[
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "DengXian",
+    "SimHei",
+    "SimSun",
+    "Yu Gothic UI",
+    "Malgun Gothic",
+];
+
+const LATIN_GLYPH_PROBE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/+-";
+const CJK_GLYPH_PROBE: &str = "步行操作移动瞄准开火切换武器滚轮隐藏提示";
+
+/// Attempts once to privately register an optional redistributable SIL OFL font (`FR_PRIVATE`,
+/// zero OS modification, zero registry writes, auto-unloaded on process exit).
+fn try_load_private_hud_font_once() -> Option<String> {
+    static LOADED: OnceLock<Option<String>> = OnceLock::new();
+    LOADED
+        .get_or_init(|| {
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(p) = std::env::var("GTA6_HUD_FONT_PATH") {
+                let t = p.trim();
+                if !t.is_empty() {
+                    candidates.push(std::path::PathBuf::from(t));
+                }
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                for rel in [
+                    "fonts\\NotoSansSC-UI.ttf",
+                    "fonts\\NotoSansSC-Regular.ttf",
+                    "fonts\\NotoSansSC-Medium.ttf",
+                    "assets\\fonts\\NotoSansSC-UI.ttf",
+                    "NotoSansSC-UI.ttf",
+                ] {
+                    candidates.push(dir.join(rel));
+                }
+            }
+            for path in candidates {
+                if !path.is_file() {
+                    continue;
+                }
+                let mut w: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+                w.push(0);
+                let added = unsafe { AddFontResourceExW(w.as_ptr(), FR_PRIVATE, std::ptr::null_mut()) };
+                if added > 0 {
+                    safety::log_line(&format!(
+                        "KEYBIND_HUD: privately loaded bundled font '{}' (faces={added}, FR_PRIVATE)",
+                        path.display()
+                    ));
+                    return Some(path.display().to_string());
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+/// Checks via Win32 `GetGlyphIndicesW(..., GGI_MARK_NONEXISTING_GLYPHS)` whether `font`
+/// genuinely contains glyphs for EVERY non-whitespace character in `probe` (zero `0xFFFF` tofu).
+unsafe fn font_covers_all_glyphs(hdc: HDC, font: HFONT, probe: &str) -> bool {
+    if font.is_null() {
+        return false;
+    }
+    let wide: Vec<u16> = probe
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| {
+            let mut b = [0u16; 2];
+            c.encode_utf16(&mut b).to_vec()
+        })
+        .collect();
+    if wide.is_empty() {
+        return true;
+    }
+    let mut indices = vec![0xFFFFu16; wide.len()];
+    unsafe {
+        let prev = SelectObject(hdc, font);
+        let rc = GetGlyphIndicesW(
+            hdc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            indices.as_mut_ptr(),
+            GGI_MARK_NONEXISTING_GLYPHS,
+        );
+        if !prev.is_null() {
+            SelectObject(hdc, prev);
+        }
+        if rc == GDI_ERROR_U32 || rc as usize != wide.len() {
+            return false;
+        }
+    }
+    indices.iter().all(|&gi| gi != 0xFFFF)
+}
+
+/// Offscreen Win32 GDI grayscale text engine with explicit Latin/CJK fallback chains and
+/// `GetGlyphIndicesW` glyph-coverage verification (RAII cleanup, zero GDI handle leaks).
 struct GdiTextEngine {
     hdc: HDC,
     dib: HBITMAP,
@@ -441,16 +561,25 @@ struct GdiTextEngine {
     bits: *mut u8,
     dib_w: u32,
     dib_h: u32,
-    font_label: HFONT,
-    font_hint: HFONT,
+    font_label_en: HFONT,
+    font_hint_en: HFONT,
+    font_label_cjk: HFONT,
+    font_hint_cjk: HFONT,
     font_key_ascii: HFONT,
     font_key_ascii_sm: HFONT,
     font_key_cjk: HFONT,
+    cjk_font_verified: bool,
+    #[allow(dead_code)]
+    latin_face: &'static str,
+    #[allow(dead_code)]
+    cjk_face: Option<&'static str>,
     old_font: *mut c_void,
 }
 
 impl GdiTextEngine {
     fn new(scale: f32) -> Option<Self> {
+        let _ = try_load_private_hud_font_once();
+
         const FW_MEDIUM: i32 = 500;
         const FW_SEMIBOLD: i32 = 600;
         const FW_BOLD: i32 = 700;
@@ -460,7 +589,7 @@ impl GdiTextEngine {
         const ANTIALIASED_QUALITY_U32: u32 = 4;
         const FF_SWISS_U32: u32 = 32;
 
-        let dib_w = ((360.0 * scale).ceil() as u32).clamp(256, 768);
+        let dib_w = ((400.0 * scale).ceil() as u32).clamp(256, 896);
         let dib_h = ((64.0 * scale).ceil() as u32).clamp(40, 128);
 
         let make_font = |face: &str, px: f32, weight: i32| -> HFONT {
@@ -524,13 +653,47 @@ impl GdiTextEngine {
             SetBkMode(hdc, TRANSPARENT as i32);
             SetTextColor(hdc, 0x00FF_FFFF);
 
-            let font_label = make_font("Microsoft YaHei UI", 15.0 * scale, FW_MEDIUM);
-            let font_hint = make_font("Microsoft YaHei UI", 13.5 * scale, FW_MEDIUM);
-            let font_key_ascii = make_font("Segoe UI", 13.0 * scale, FW_BOLD);
-            let font_key_ascii_sm = make_font("Segoe UI", 10.5 * scale, FW_BOLD);
-            let font_key_cjk = make_font("Microsoft YaHei UI", 11.5 * scale, FW_SEMIBOLD);
+            let pick_verified_face = |chain: &[&'static str], probe: &str| -> Option<&'static str> {
+                for &face in chain {
+                    let hf = make_font(face, 14.0 * scale, FW_MEDIUM);
+                    if !hf.is_null() {
+                        let ok = font_covers_all_glyphs(hdc, hf, probe);
+                        DeleteObject(hf);
+                        if ok {
+                            return Some(face);
+                        }
+                    }
+                }
+                None
+            };
 
-            let old_font = SelectObject(hdc, font_label);
+            let latin_face = pick_verified_face(LATIN_FONT_CHAIN, LATIN_GLYPH_PROBE)
+                .unwrap_or("Segoe UI");
+            let cjk_face = pick_verified_face(CJK_FONT_CHAIN, CJK_GLYPH_PROBE);
+            let cjk_font_verified = cjk_face.is_some();
+            crate::notify_platform_hud_cjk_font_ok(cjk_font_verified);
+            {
+                static LOGGED_FACES: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_FACES.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    safety::log_line(&format!(
+                        "KEYBIND_HUD: verified GDI faces latin='{}' cjk={:?} cjk_verified={}",
+                        latin_face, cjk_face, cjk_font_verified
+                    ));
+                }
+            }
+
+            let effective_cjk_face = cjk_face.unwrap_or(latin_face);
+
+            let font_label_en = make_font(latin_face, 15.0 * scale, FW_SEMIBOLD);
+            let font_hint_en = make_font(latin_face, 13.5 * scale, FW_MEDIUM);
+            let font_label_cjk = make_font(effective_cjk_face, 15.0 * scale, FW_MEDIUM);
+            let font_hint_cjk = make_font(effective_cjk_face, 13.5 * scale, FW_MEDIUM);
+            let font_key_ascii = make_font(latin_face, 13.0 * scale, FW_BOLD);
+            let font_key_ascii_sm = make_font(latin_face, 10.5 * scale, FW_BOLD);
+            let font_key_cjk = make_font(effective_cjk_face, 11.5 * scale, FW_SEMIBOLD);
+
+            let old_font = SelectObject(hdc, font_label_en);
             Some(Self {
                 hdc,
                 dib,
@@ -538,13 +701,36 @@ impl GdiTextEngine {
                 bits: bits_void.cast::<u8>(),
                 dib_w,
                 dib_h,
-                font_label,
-                font_hint,
+                font_label_en,
+                font_hint_en,
+                font_label_cjk,
+                font_hint_cjk,
                 font_key_ascii,
                 font_key_ascii_sm,
                 font_key_cjk,
+                cjk_font_verified,
+                latin_face,
+                cjk_face,
                 old_font,
             })
+        }
+    }
+
+    #[inline]
+    fn font_for_label(&self, text: &str) -> HFONT {
+        if text.is_ascii() {
+            self.font_label_en
+        } else {
+            self.font_label_cjk
+        }
+    }
+
+    #[inline]
+    fn font_for_hint(&self, text: &str) -> HFONT {
+        if text.is_ascii() {
+            self.font_hint_en
+        } else {
+            self.font_hint_cjk
         }
     }
 
@@ -648,8 +834,10 @@ impl Drop for GdiTextEngine {
                 }
             }
             for f in [
-                self.font_label,
-                self.font_hint,
+                self.font_label_en,
+                self.font_hint_en,
+                self.font_label_cjk,
+                self.font_hint_cjk,
                 self.font_key_ascii,
                 self.font_key_ascii_sm,
                 self.font_key_cjk,
@@ -675,7 +863,7 @@ impl Drop for GdiTextEngine {
 fn compute_canvas_layout(screen_w: u32, screen_h: u32) -> (f32, u32, u32, i32, i32) {
     let sh = (screen_h as f32 / 1440.0).clamp(0.68, 1.80);
     let s = sh * 1.34;
-    let tex_w = ((286.0 * s).round() as u32).max(240);
+    let tex_w = ((316.0 * s).round() as u32).max(260);
     let tex_h = ((500.0 * s).round() as u32).max(420);
     let margin_r = (24.0 * sh).round() as i32;
     let panel_x = (screen_w as i32 - tex_w as i32 - margin_r).max(0);
@@ -1094,15 +1282,16 @@ fn rasterize_keybind_hud(
         }
 
         if let Some(ref g) = gdi {
-            let (_, lh) = g.measure(g.font_label, label);
+            let font = g.font_for_label(label);
+            let (_, lh) = g.measure(font, label);
             let tx = (cur_x + text_gap).round() as i32;
             let ty = (rcy - lh as f32 * 0.5 - 0.5 * s).round() as i32;
             let max_w = (tex_w as i32 - tx - 4).max(20);
-            g.draw_text_halo(&mut canvas, g.font_label, label, tx, ty, max_w, label_col, 0.92);
+            g.draw_text_halo(&mut canvas, font, label, tx, ty, max_w, label_col, 0.92);
         }
     }
 
-    // Subtle muted bottom toggle hint row (`[F1] 隐藏提示`) — zero header chrome!
+    // Subtle muted bottom toggle hint row (`[F1] Hide Hints` / `[F1] 隐藏提示`) — zero header chrome!
     let fy0 = start_y + (row_cnt as f32) * row_step + footer_extra_gap;
     let fcy = fy0 + badge_h * 0.5;
     let fw = draw_pubg_badge(
@@ -1117,14 +1306,21 @@ fn rasterize_keybind_hud(
         0.72,
     );
     if let Some(ref g) = gdi {
-        let hint = "隐藏提示";
-        let (_, hh) = g.measure(g.font_hint, hint);
+        let snap_is_cjk = !cstr_utf8(&snap.header_utf8).is_ascii()
+            || (0..row_cnt).any(|i| !cstr_utf8(&snap.rows[i].label_utf8).is_ascii());
+        let hint = if snap_is_cjk && g.cjk_font_verified {
+            "隐藏提示"
+        } else {
+            "Hide Hints"
+        };
+        let hfont = g.font_for_hint(hint);
+        let (_, hh) = g.measure(hfont, hint);
         let tx = (left_x + fw + text_gap).round() as i32;
         let ty = (fcy - hh as f32 * 0.5 - 0.5 * s).round() as i32;
         let max_w = (tex_w as i32 - tx - 4).max(20);
         g.draw_text_halo(
             &mut canvas,
-            g.font_hint,
+            hfont,
             hint,
             tx,
             ty,
@@ -1684,6 +1880,69 @@ mod tests {
                 opaque_ish * 2 < total_px,
                 "expected frameless sparse HUD, got {opaque_ish}/{total_px} non-transparent pixels"
             );
+        }
+    }
+
+    #[test]
+    fn keybind_hud_gdi_glyph_coverage_verifier_and_english_rasterization() {
+        let gdi = GdiTextEngine::new(1.0).expect("GdiTextEngine init");
+        // Latin font (Segoe UI / Arial) MUST cover 100% of ASCII probe glyphs
+        assert!(LATIN_FONT_CHAIN.contains(&gdi.latin_face), "latin_face={}", gdi.latin_face);
+        assert!(
+            unsafe { font_covers_all_glyphs(gdi.hdc, gdi.font_label_en, LATIN_GLYPH_PROBE) },
+            "Latin font {} failed ASCII glyph probe",
+            gdi.latin_face
+        );
+        // Critical negative verification: Latin font (Segoe UI) MUST return false on CJK probe,
+        // proving GetGlyphIndicesW genuinely detects missing CJK glyphs instead of silent tofu!
+        assert!(
+            !unsafe { font_covers_all_glyphs(gdi.hdc, gdi.font_label_en, CJK_GLYPH_PROBE) },
+            "Latin font {} falsely claimed CJK glyph coverage!",
+            gdi.latin_face
+        );
+        // If Windows has a CJK font installed, cjk_face MUST cover 100% of CJK probe
+        if let Some(cjk_face) = gdi.cjk_face {
+            assert!(gdi.cjk_font_verified);
+            assert!(
+                unsafe { font_covers_all_glyphs(gdi.hdc, gdi.font_label_cjk, CJK_GLYPH_PROBE) },
+                "CJK font {cjk_face} failed CJK glyph probe"
+            );
+        }
+
+        // Rasterize English HUD snapshot across 1080p / 1440p / 4K and confirm zero overflow/clipping
+        let mut snap = PcKeybindHudSnapshotC {
+            abi_version: KEYBIND_HUD_ABI_VER,
+            visible: 1,
+            mode: 3,
+            row_count: 6,
+            _pad: 0,
+            generation: 2,
+            header_utf8: [0; 48],
+            rows: [PcKeybindHudRowC::default(); KEYBIND_HUD_MAX_ROWS],
+        };
+        put_str(&mut snap.header_utf8, "Driving");
+        let spec: [(&str, u8, &str, u8, &str); 6] = [
+            ("Move", KEY_KIND_KEY, "WASD", KEY_KIND_NONE, ""),
+            ("Drive-By Aim / Fire", KEY_KIND_MOUSE_RMB, "RMB", KEY_KIND_MOUSE_LMB, "LMB"),
+            ("Switch Weapon", KEY_KIND_MOUSE_WHEEL, "WHEEL", KEY_KIND_NONE, ""),
+            ("Throttle Up / Down", KEY_KIND_KEY, "W", KEY_KIND_KEY, "S"),
+            ("Interact / Pick Up", KEY_KIND_KEY, "E", KEY_KIND_NONE, ""),
+            ("Jump / Climb", KEY_KIND_KEY, "SHIFT", KEY_KIND_KEY, "SPACE"),
+        ];
+        for (i, (lbl, k1, s1, k2, s2)) in spec.into_iter().enumerate() {
+            put_str(&mut snap.rows[i].label_utf8, lbl);
+            snap.rows[i].key1_kind = k1;
+            put_str(&mut snap.rows[i].key1_utf8, s1);
+            snap.rows[i].key2_kind = k2;
+            put_str(&mut snap.rows[i].key2_utf8, s2);
+        }
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            let (canvas, px, py) = rasterize_keybind_hud(&snap, w, h);
+            assert!(px >= 0 && px + canvas.w as i32 <= w as i32);
+            assert!(py >= 0 && py + canvas.h as i32 <= h as i32);
+            assert_eq!(canvas.px[3], 0, "top-left corner must be transparent");
+            let opaque_ish = canvas.px.chunks_exact(4).filter(|p| p[3] > 20).count();
+            assert!(opaque_ish > 2500, "expected rendered English HUD at {w}x{h}, got {opaque_ish}");
         }
     }
 }

@@ -1667,8 +1667,12 @@ fn discover_standalone_ws_mod(
                 id: dir_name.to_owned(),
                 name: dir_name.to_owned(),
                 version: "1.0.0".to_owned(),
-                author: "第三方原生修改器".to_owned(),
-                description: format!("原生 ws_start/ws_stop 生命周期模块（入口：{rel}，支持热停用）"),
+                author: crate::pc_i18n::tr("第三方原生修改器", "Third-Party Native Mod").to_owned(),
+                description: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!("原生 ws_start/ws_stop 生命周期模块（入口：{rel}，支持热停用）")
+                } else {
+                    format!("Native ws_start/ws_stop module (entry: {rel}, hot-stop supported)")
+                },
                 entry: rel,
                 api_version: MOD_ABI_VERSION,
                 game_build: CURRENT_GAME_BUILD.to_owned(),
@@ -1677,7 +1681,10 @@ fn discover_standalone_ws_mod(
                 dependencies: Vec::new(),
                 conflicts: Vec::new(),
                 icon: None,
-                license: Some("第三方许可（详见模块目录）".to_owned()),
+                license: Some(
+                    crate::pc_i18n::tr("第三方许可（详见模块目录）", "Third-party (see mod folder)")
+                        .to_owned(),
+                ),
                 supports_hot_stop: true,
                 supports_hot_unload: false,
             };
@@ -4454,6 +4461,7 @@ impl ModManager {
             let crash_count = st_opt.map_or(0, |s| s.crash_count);
             let last_load_ms = st_opt.map_or(0, |s| s.last_load_ms);
 
+            let zh = crate::pc_i18n::active_ui_lang().is_zh();
             let (name, version, author, description, license, load_stage, supports_hot_stop) =
                 if let Some(m) = &cat.manifest {
                     (
@@ -4461,7 +4469,12 @@ impl ModManager {
                         sanitize_ui_text(&m.version, 24),
                         sanitize_ui_text(&m.author, 32),
                         sanitize_ui_text(&m.description, 220),
-                        sanitize_ui_text(m.license.as_deref().unwrap_or("未声明"), 32),
+                        sanitize_ui_text(
+                            m.license
+                                .as_deref()
+                                .unwrap_or(if zh { "未声明" } else { "Unspecified" }),
+                            32,
+                        ),
                         m.load_stage.as_str().to_owned(),
                         m.supports_hot_stop,
                     )
@@ -4474,19 +4487,23 @@ impl ModManager {
                         cat.partial_meta
                             .version
                             .clone()
-                            .unwrap_or_else(|| "未知".to_owned()),
+                            .unwrap_or_else(|| (if zh { "未知" } else { "Unknown" }).to_owned()),
                         cat.partial_meta
                             .author
                             .clone()
-                            .unwrap_or_else(|| "未知".to_owned()),
-                        cat.partial_meta
-                            .description
-                            .clone()
-                            .unwrap_or_else(|| "无简介或清单校验未通过。".to_owned()),
+                            .unwrap_or_else(|| (if zh { "未知" } else { "Unknown" }).to_owned()),
+                        cat.partial_meta.description.clone().unwrap_or_else(|| {
+                            (if zh {
+                                "无简介或清单校验未通过。"
+                            } else {
+                                "No description or manifest validation failed."
+                            })
+                            .to_owned()
+                        }),
                         cat.partial_meta
                             .license
                             .clone()
-                            .unwrap_or_else(|| "未声明".to_owned()),
+                            .unwrap_or_else(|| (if zh { "未声明" } else { "Unspecified" }).to_owned()),
                         cat.partial_meta
                             .load_stage
                             .clone()
@@ -4573,10 +4590,17 @@ impl ModManager {
                 ok: true,
                 list_changed: prev_ids != new_ids,
                 needs_restart: false,
-                message_zh: format!(
-                    "刷新完成：未找到 Mods 目录（{}），移除 {removed_count} 项。",
-                    self.mods_dir.display()
-                ),
+                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!(
+                        "刷新完成：未找到 Mods 目录（{}），移除 {removed_count} 项。",
+                        self.mods_dir.display()
+                    )
+                } else {
+                    format!(
+                        "Refresh complete: Mods folder not found ({}), removed {removed_count}.",
+                        self.mods_dir.display()
+                    )
+                },
             };
         }
 
@@ -4657,9 +4681,15 @@ impl ModManager {
             ok: true,
             list_changed: prev_ids != new_ids,
             needs_restart: false,
-            message_zh: format!(
-                "已刷新 Mods 目录：共 {total} 项（新发现 {new_count} 项，移除 {removed_count} 项，异常 {errs} 项）。"
-            ),
+            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                format!(
+                    "已刷新 Mods 目录：共 {total} 项（新发现 {new_count} 项，移除 {removed_count} 项，异常 {errs} 项）。"
+                )
+            } else {
+                format!(
+                    "Refreshed Mods folder: {total} total ({new_count} new, {removed_count} removed, {errs} errors)."
+                )
+            },
         }
     }
 
@@ -4745,7 +4775,7 @@ pub fn refresh_mods_for_ui() -> ModActionReport {
             ok: false,
             list_changed: false,
             needs_restart: false,
-            message_zh: "Mod 管理器尚未初始化。".to_owned(),
+            message_zh: crate::pc_i18n::tr("Mod 管理器尚未初始化。", "Mod Manager is not initialized.").to_owned(),
         };
     };
     mgr_lock.lock().refresh_scan_inner()
@@ -4759,7 +4789,7 @@ pub fn load_new_mods_for_ui() -> ModActionReport {
             ok: false,
             list_changed: false,
             needs_restart: false,
-            message_zh: "Mod 管理器尚未初始化。".to_owned(),
+            message_zh: crate::pc_i18n::tr("Mod 管理器尚未初始化。", "Mod Manager is not initialized.").to_owned(),
         };
     };
     let refresh_rep = mgr_lock.lock().refresh_scan_inner();
@@ -4807,7 +4837,11 @@ pub fn load_new_mods_for_ui() -> ModActionReport {
             ok: true,
             list_changed: refresh_rep.list_changed,
             needs_restart: false,
-            message_zh: "已刷新扫描，当前没有待装载的新 Mod。".to_owned(),
+            message_zh: crate::pc_i18n::tr(
+                "已刷新扫描，当前没有待装载的新 Mod。",
+                "Scan complete. No new mods waiting to load.",
+            )
+            .to_owned(),
         };
     }
 
@@ -4826,13 +4860,24 @@ pub fn load_new_mods_for_ui() -> ModActionReport {
             failed += 1;
         }
     }
+    let zh = crate::pc_i18n::active_ui_lang().is_zh();
     let msg = if bypassed {
+        if zh {
+            format!(
+                "安全模式已记录 {need_restart} 项新 Mod 为开启（重启后非安全模式生效）。"
+            )
+        } else {
+            format!(
+                "Safe Mode: marked {need_restart} new mod(s) enabled (will load on next normal launch)."
+            )
+        }
+    } else if zh {
         format!(
-            "安全模式已记录 {need_restart} 项新 Mod 为开启（重启后非安全模式生效）。"
+            "装载完成：立即生效 {loaded_now} 项，需重启生效 {need_restart} 项，失败 {failed} 项。"
         )
     } else {
         format!(
-            "装载完成：立即生效 {loaded_now} 项，需重启生效 {need_restart} 项，失败 {failed} 项。"
+            "Load complete: {loaded_now} active now, {need_restart} pending restart, {failed} failed."
         )
     };
     ModActionReport {
@@ -4850,7 +4895,7 @@ pub fn enable_or_load_mod_for_ui(mod_id: &str) -> ModActionReport {
             ok: false,
             list_changed: false,
             needs_restart: false,
-            message_zh: "Mod 管理器尚未初始化。".to_owned(),
+            message_zh: crate::pc_i18n::tr("Mod 管理器尚未初始化。", "Mod Manager is not initialized.").to_owned(),
         };
     };
     enable_or_load_mod_on(mgr_lock, mod_id)
@@ -4882,7 +4927,11 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                 ok: false,
                 list_changed: false,
                 needs_restart: false,
-                message_zh: format!("未找到 Mod “{mod_id}”。"),
+                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!("未找到 Mod “{mod_id}”。")
+                } else {
+                    format!("Mod \"{mod_id}\" not found.")
+                },
             };
         };
 
@@ -4908,11 +4957,19 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                                 ok: false,
                                 list_changed: false,
                                 needs_restart: false,
-                                message_zh: format!(
-                                    "无法装载 “{mod_id}”：{} ({})",
-                                    e.code,
-                                    sanitize_ui_text(&e.message, 100)
-                                ),
+                                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                                    format!(
+                                        "无法装载 “{mod_id}”：{} ({})",
+                                        e.code,
+                                        sanitize_ui_text(&e.message, 100)
+                                    )
+                                } else {
+                                    format!(
+                                        "Cannot load \"{mod_id}\": {} ({})",
+                                        e.code,
+                                        sanitize_ui_text(&e.message, 100)
+                                    )
+                                },
                             };
                         }
                     },
@@ -4923,11 +4980,19 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                             ok: false,
                             list_changed: false,
                             needs_restart: false,
-                            message_zh: format!(
-                                "无法装载 “{mod_id}”：{} ({})",
-                                e.code,
-                                sanitize_ui_text(&e.message, 100)
-                            ),
+                            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                                format!(
+                                    "无法装载 “{mod_id}”：{} ({})",
+                                    e.code,
+                                    sanitize_ui_text(&e.message, 100)
+                                )
+                            } else {
+                                format!(
+                                    "Cannot load \"{mod_id}\": {} ({})",
+                                    e.code,
+                                    sanitize_ui_text(&e.message, 100)
+                                )
+                            },
                         };
                     }
                 }
@@ -4944,7 +5009,11 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                     ok: false,
                     list_changed: false,
                     needs_restart: false,
-                    message_zh: format!("无法读取 “{mod_id}” 的 mod.json。"),
+                    message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                        format!("无法读取 “{mod_id}” 的 mod.json。")
+                    } else {
+                        format!("Failed to read mod.json for \"{mod_id}\".")
+                    },
                 };
             }
         }
@@ -4954,7 +5023,11 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                 ok: false,
                 list_changed: false,
                 needs_restart: false,
-                message_zh: format!("“{mod_id}” 清单无效，无法开启。"),
+                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!("“{mod_id}” 清单无效，无法开启。")
+                } else {
+                    format!("\"{mod_id}\" has an invalid manifest and cannot be enabled.")
+                },
             };
         };
 
@@ -4980,11 +5053,19 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                 ok: false,
                 list_changed: false,
                 needs_restart: false,
-                message_zh: format!(
-                    "依赖/冲突校验未通过：{} ({})",
-                    dep_err.code,
-                    sanitize_ui_text(&dep_err.message, 100)
-                ),
+                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!(
+                        "依赖/冲突校验未通过：{} ({})",
+                        dep_err.code,
+                        sanitize_ui_text(&dep_err.message, 100)
+                    )
+                } else {
+                    format!(
+                        "Dependency/conflict check failed: {} ({})",
+                        dep_err.code,
+                        sanitize_ui_text(&dep_err.message, 100)
+                    )
+                },
             };
         }
 
@@ -5042,10 +5123,17 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                 ok: true,
                 list_changed: false,
                 needs_restart: true,
-                message_zh: format!(
-                    "安全模式下已将 “{}” 标为开启，将在下次正常启动时加载。",
-                    sanitize_ui_text(&manifest.name, 32)
-                ),
+                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!(
+                        "安全模式下已将 “{}” 标为开启，将在下次正常启动时加载。",
+                        sanitize_ui_text(&manifest.name, 32)
+                    )
+                } else {
+                    format!(
+                        "Safe Mode: marked \"{}\" enabled (will load on next normal launch).",
+                        sanitize_ui_text(&manifest.name, 32)
+                    )
+                },
             })
         } else if let Some(loaded) = mgr.loaded.get(mod_id) {
             if loaded.active && !loaded.faulted {
@@ -5059,16 +5147,18 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                     .or_default();
                 st.last_status = "loaded_active".to_owned();
                 mgr.persist_state();
+                let zh = crate::pc_i18n::active_ui_lang().is_zh();
+                let mname = sanitize_ui_text(&manifest.name, 32);
                 let msg = if was_pending_delete {
-                    format!(
-                        "已取消 “{}” 的待卸载标记并恢复开启。",
-                        sanitize_ui_text(&manifest.name, 32)
-                    )
+                    if zh {
+                        format!("已取消 “{mname}” 的待卸载标记并恢复开启。")
+                    } else {
+                        format!("Cancelled pending uninstall for \"{mname}\" and restored enabled state.")
+                    }
+                } else if zh {
+                    format!("“{mname}” 已处于开启运行状态。")
                 } else {
-                    format!(
-                        "“{}” 已处于开启运行状态。",
-                        sanitize_ui_text(&manifest.name, 32)
-                    )
+                    format!("\"{mname}\" is already active.")
                 };
                 EnablePlan::Done(ModActionReport {
                     ok: true,
@@ -5105,10 +5195,17 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                     ok: true,
                     list_changed: false,
                     needs_restart: true,
-                    message_zh: format!(
-                        "已开启 “{}”（需重启游戏生效）。",
-                        sanitize_ui_text(&manifest.name, 32)
-                    ),
+                    message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                        format!(
+                            "已开启 “{}”（需重启游戏生效）。",
+                            sanitize_ui_text(&manifest.name, 32)
+                        )
+                    } else {
+                        format!(
+                            "Enabled \"{}\" (restart required).",
+                            sanitize_ui_text(&manifest.name, 32)
+                        )
+                    },
                 })
             }
         } else if manifest.load_stage == ModLoadStage::Early {
@@ -5126,10 +5223,17 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                 ok: true,
                 list_changed: false,
                 needs_restart: true,
-                message_zh: format!(
-                    "已开启早期加载 Mod “{}”（load_stage=early，需重启游戏生效）。",
-                    sanitize_ui_text(&manifest.name, 32)
-                ),
+                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!(
+                        "已开启早期加载 Mod “{}”（load_stage=early，需重启游戏生效）。",
+                        sanitize_ui_text(&manifest.name, 32)
+                    )
+                } else {
+                    format!(
+                        "Enabled early-load mod \"{}\" (load_stage=early, restart required).",
+                        sanitize_ui_text(&manifest.name, 32)
+                    )
+                },
             })
         } else if manifest.load_stage == ModLoadStage::OnWorldReady
             && !WORLD_ACTIVE_SIGNALED.load(Ordering::Acquire)
@@ -5160,10 +5264,17 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                 ok: true,
                 list_changed: false,
                 needs_restart: false,
-                message_zh: format!(
-                    "已开启 “{}”，将在进入 3D 世界时自动装载。",
-                    sanitize_ui_text(&manifest.name, 32)
-                ),
+                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!(
+                        "已开启 “{}”，将在进入 3D 世界时自动装载。",
+                        sanitize_ui_text(&manifest.name, 32)
+                    )
+                } else {
+                    format!(
+                        "Enabled \"{}\"; will load automatically upon entering the 3D world.",
+                        sanitize_ui_text(&manifest.name, 32)
+                    )
+                },
             })
         } else {
             let (Some(dll_path), Some(entry_sha256)) = (cat.dll_path, cat.entry_sha256) else {
@@ -5171,7 +5282,11 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                     ok: false,
                     list_changed: false,
                     needs_restart: false,
-                    message_zh: format!("“{mod_id}” 入口 DLL 校验未就绪，请先刷新扫描。"),
+                    message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                        format!("“{mod_id}” 入口 DLL 校验未就绪，请先刷新扫描。")
+                    } else {
+                        format!("Entry DLL validation for \"{mod_id}\" is not ready; please refresh scan first.")
+                    },
                 };
             };
             let st_copy = mgr
@@ -5256,9 +5371,15 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                             ok: false,
                             list_changed: false,
                             needs_restart: false,
-                            message_zh: format!(
-                                "“{mod_name}” 在 Gta6ModOnWorldReady 触发异常并已被隔离。"
-                            ),
+                            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                                format!(
+                                    "“{mod_name}” 在 Gta6ModOnWorldReady 触发异常并已被隔离。"
+                                )
+                            } else {
+                                format!(
+                                    "\"{mod_name}\" faulted in Gta6ModOnWorldReady and was quarantined."
+                                )
+                            },
                         };
                     }
                     pc_log!("[MODS] hot-restarted '{mod_id}' cleanly");
@@ -5266,7 +5387,11 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                         ok: true,
                         list_changed: false,
                         needs_restart: false,
-                        message_zh: format!("已立即重新开启 “{mod_name}”。"),
+                        message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                            format!("已立即重新开启 “{mod_name}”。")
+                        } else {
+                            format!("Re-enabled \"{mod_name}\" immediately.")
+                        },
                     }
                 }
                 Ok(rc) => {
@@ -5289,7 +5414,11 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                         ok: false,
                         list_changed: false,
                         needs_restart: false,
-                        message_zh: format!("重启 “{mod_id}” 失败（Gta6ModStart 返回 {rc}）。"),
+                        message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                            format!("重启 “{mod_id}” 失败（Gta6ModStart 返回 {rc}）。")
+                        } else {
+                            format!("Failed to restart \"{mod_id}\" (Gta6ModStart returned {rc}).")
+                        },
                     }
                 }
                 Err(seh) => {
@@ -5298,10 +5427,17 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                         ok: false,
                         list_changed: false,
                         needs_restart: false,
-                        message_zh: format!(
-                            "“{mod_id}” 启动触发异常 0x{:08x}，已安全隔离。",
-                            seh.exception_code
-                        ),
+                        message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                            format!(
+                                "“{mod_id}” 启动触发异常 0x{:08x}，已安全隔离。",
+                                seh.exception_code
+                            )
+                        } else {
+                            format!(
+                                "\"{mod_id}\" faulted on start (0x{:08x}) and was safely quarantined.",
+                                seh.exception_code
+                            )
+                        },
                     }
                 }
             }
@@ -5340,17 +5476,28 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                             ok: false,
                             list_changed: false,
                             needs_restart: false,
-                            message_zh: format!(
-                                "“{mod_name}” 在 3D 就绪回调触发异常 0x{:08x}，已隔离。",
-                                seh.exception_code
-                            ),
+                            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                                format!(
+                                    "“{mod_name}” 在 3D 就绪回调触发异常 0x{:08x}，已隔离。",
+                                    seh.exception_code
+                                )
+                            } else {
+                                format!(
+                                    "\"{mod_name}\" faulted in world-ready callback (0x{:08x}) and was quarantined.",
+                                    seh.exception_code
+                                )
+                            },
                         };
                     }
                     ModActionReport {
                         ok: true,
                         list_changed: false,
                         needs_restart: false,
-                        message_zh: format!("已立即装载并开启 “{mod_name}”。"),
+                        message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                            format!("已立即装载并开启 “{mod_name}”。")
+                        } else {
+                            format!("Loaded and enabled \"{mod_name}\" immediately.")
+                        },
                     }
                 }
                 Err(err) => {
@@ -5380,15 +5527,29 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                             .insert(mod_id.to_owned(), st_copy);
                         mgr.persist_state();
                     }
+                    let zh = crate::pc_i18n::active_ui_lang().is_zh();
                     let msg = if quarantined {
                         pc_log!("[MODS] AUTO-QUARANTINE '{mod_id}': consecutive faults={crashes}");
+                        if zh {
+                            format!(
+                                "“{mod_id}” 连续崩溃 {crashes} 次（{}），已自动隔离保护！",
+                                err.code
+                            )
+                        } else {
+                            format!(
+                                "\"{mod_id}\" crashed {crashes} times in a row ({}) and was auto-quarantined!",
+                                err.code
+                            )
+                        }
+                    } else if zh {
                         format!(
-                            "“{mod_id}” 连续崩溃 {crashes} 次（{}），已自动隔离保护！",
-                            err.code
+                            "装载 “{mod_id}” 失败：{} ({})",
+                            err.code,
+                            sanitize_ui_text(&err.message, 90)
                         )
                     } else {
                         format!(
-                            "装载 “{mod_id}” 失败：{} ({})",
+                            "Failed to load \"{mod_id}\": {} ({})",
                             err.code,
                             sanitize_ui_text(&err.message, 90)
                         )
@@ -5416,7 +5577,7 @@ pub fn disable_mod_for_ui(mod_id: &str) -> ModActionReport {
             ok: false,
             list_changed: false,
             needs_restart: false,
-            message_zh: "Mod 管理器尚未初始化。".to_owned(),
+            message_zh: crate::pc_i18n::tr("Mod 管理器尚未初始化。", "Mod Manager is not initialized.").to_owned(),
         };
     };
     disable_mod_on(mgr_lock, mod_id)
@@ -5486,10 +5647,17 @@ fn disable_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionReport
                 ok: false,
                 list_changed: false,
                 needs_restart: true,
-                message_zh: format!(
-                    "关闭 “{mod_name}” 时 Gta6ModStop 触发异常 0x{:08x}，已禁用并记录故障。",
-                    seh.exception_code
-                ),
+                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!(
+                        "关闭 “{mod_name}” 时 Gta6ModStop 触发异常 0x{:08x}，已禁用并记录故障。",
+                        seh.exception_code
+                    )
+                } else {
+                    format!(
+                        "Gta6ModStop faulted (0x{:08x}) while disabling \"{mod_name}\"; disabled and logged.",
+                        seh.exception_code
+                    )
+                },
             };
         }
         pc_log!("[MODS] disabled '{mod_id}' via immediate hot-stop (no FreeLibrary)");
@@ -5497,9 +5665,15 @@ fn disable_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionReport
             ok: true,
             list_changed: false,
             needs_restart: false,
-            message_zh: format!(
-                "已立即关闭并停用 “{mod_name}”（DLL 映像保持安全驻留至退出）。"
-            ),
+            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                format!(
+                    "已立即关闭并停用 “{mod_name}”（DLL 映像保持安全驻留至退出）。"
+                )
+            } else {
+                format!(
+                    "Disabled and stopped \"{mod_name}\" immediately (DLL stays mapped safely until exit)."
+                )
+            },
         };
     }
 
@@ -5509,9 +5683,15 @@ fn disable_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionReport
             ok: true,
             list_changed: false,
             needs_restart: true,
-            message_zh: format!(
-                "已关闭 “{mod_name}”（不支持热停用，下次重启游戏后生效）。"
-            ),
+            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                format!(
+                    "已关闭 “{mod_name}”（不支持热停用，下次重启游戏后生效）。"
+                )
+            } else {
+                format!(
+                    "Disabled \"{mod_name}\" (hot-stop unsupported; takes effect after restart)."
+                )
+            },
         }
     } else {
         pc_log!("[MODS] disabled '{mod_id}' (not active in session)");
@@ -5519,7 +5699,11 @@ fn disable_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionReport
             ok: true,
             list_changed: false,
             needs_restart: false,
-            message_zh: format!("已关闭 “{mod_name}”。"),
+            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                format!("已关闭 “{mod_name}”。")
+            } else {
+                format!("Disabled \"{mod_name}\".")
+            },
         }
     }
 }
@@ -5534,7 +5718,7 @@ pub fn uninstall_mod_for_ui(mod_id: &str) -> ModActionReport {
             ok: false,
             list_changed: false,
             needs_restart: false,
-            message_zh: "Mod 管理器尚未初始化。".to_owned(),
+            message_zh: crate::pc_i18n::tr("Mod 管理器尚未初始化。", "Mod Manager is not initialized.").to_owned(),
         };
     };
     uninstall_mod_on(mgr_lock, mod_id)
@@ -5546,7 +5730,11 @@ fn uninstall_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionRepo
             ok: false,
             list_changed: false,
             needs_restart: false,
-            message_zh: format!("拒绝卸载非法 Mod ID “{mod_id}”。"),
+            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                format!("拒绝卸载非法 Mod ID “{mod_id}”。")
+            } else {
+                format!("Refused to uninstall invalid Mod ID \"{mod_id}\".")
+            },
         };
     }
 
@@ -5611,9 +5799,15 @@ fn uninstall_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionRepo
             ok: true,
             list_changed: false,
             needs_restart: true,
-            message_zh: format!(
-                "已停用 “{mod_name}” 并标记待卸载，将在下次启动游戏前自动删除目录。"
-            ),
+            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                format!(
+                    "已停用 “{mod_name}” 并标记待卸载，将在下次启动游戏前自动删除目录。"
+                )
+            } else {
+                format!(
+                    "Stopped \"{mod_name}\" and scheduled folder deletion before next launch."
+                )
+            },
         };
     }
 
@@ -5624,7 +5818,11 @@ fn uninstall_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionRepo
             ok: false,
             list_changed: false,
             needs_restart: false,
-            message_zh: format!("路径安全校验失败，拒绝删除 “{mod_name}”。"),
+            message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                format!("路径安全校验失败，拒绝删除 “{mod_name}”。")
+            } else {
+                format!("Path safety check failed; refused to delete \"{mod_name}\".")
+            },
         };
     }
     if mod_dir.exists() {
@@ -5651,9 +5849,15 @@ fn uninstall_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionRepo
                 ok: true,
                 list_changed: false,
                 needs_restart: true,
-                message_zh: format!(
-                    "“{mod_name}” 目录正被占用，已改为下次启动前自动删除。"
-                ),
+                message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!(
+                        "“{mod_name}” 目录正被占用，已改为下次启动前自动删除。"
+                    )
+                } else {
+                    format!(
+                        "\"{mod_name}\" folder is in use; scheduled automatic deletion before next launch."
+                    )
+                },
             };
         }
     }
@@ -5667,7 +5871,11 @@ fn uninstall_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionRepo
         ok: true,
         list_changed: true,
         needs_restart: false,
-        message_zh: format!("已立即卸载并删除 “{mod_name}”。"),
+        message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+            format!("已立即卸载并删除 “{mod_name}”。")
+        } else {
+            format!("Uninstalled and deleted \"{mod_name}\" immediately.")
+        },
     }
 }
 
@@ -5677,7 +5885,7 @@ pub fn cancel_pending_delete_for_ui(mod_id: &str) -> ModActionReport {
             ok: false,
             list_changed: false,
             needs_restart: false,
-            message_zh: "Mod 管理器尚未初始化。".to_owned(),
+            message_zh: crate::pc_i18n::tr("Mod 管理器尚未初始化。", "Mod Manager is not initialized.").to_owned(),
         };
     };
     cancel_pending_delete_on(mgr_lock, mod_id)
@@ -5713,7 +5921,11 @@ fn cancel_pending_delete_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModAc
         ok: true,
         list_changed: false,
         needs_restart: false,
-        message_zh: format!("已取消 “{mod_name}” 的待卸载标记。"),
+        message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+            format!("已取消 “{mod_name}” 的待卸载标记。")
+        } else {
+            format!("Cancelled pending uninstall for \"{mod_name}\".")
+        },
     }
 }
 
@@ -5723,7 +5935,7 @@ pub fn unquarantine_mod_for_ui(mod_id: &str, also_enable: bool) -> ModActionRepo
             ok: false,
             list_changed: false,
             needs_restart: false,
-            message_zh: "Mod 管理器尚未初始化。".to_owned(),
+            message_zh: crate::pc_i18n::tr("Mod 管理器尚未初始化。", "Mod Manager is not initialized.").to_owned(),
         };
     };
     unquarantine_mod_on(mgr_lock, mod_id, also_enable)
@@ -5760,7 +5972,11 @@ fn unquarantine_mod_on(
         ok: true,
         list_changed: false,
         needs_restart: false,
-        message_zh: format!("已解除 “{mod_id}” 的崩溃隔离（当前为已关闭状态）。"),
+        message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
+            format!("已解除 “{mod_id}” 的崩溃隔离（当前为已关闭状态）。")
+        } else {
+            format!("Cleared crash quarantine for \"{mod_id}\" (currently disabled).")
+        },
     }
 }
 

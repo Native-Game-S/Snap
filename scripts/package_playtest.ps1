@@ -116,7 +116,7 @@ foreach ($ffxDll in 'amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx
     Copy-Item -LiteralPath "redist/ffx/$ffxDll" -Destination "$stage/assets/$ffxDll"
 }
 
-# Build single-EXE Chinese High-DPI GUI installer & launcher (.NET Framework 4.8 WPF Direction H, no console window)
+# Build single-EXE bilingual (ZH/EN) High-DPI GUI installer & launcher (.NET Framework 4.8 WPF Direction H, no console window)
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $wpfDir = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
 if (!(Test-Path -LiteralPath $csc)) { throw "Missing .NET Framework 4.8 compiler: $csc" }
@@ -133,6 +133,7 @@ $guiExe = Join-Path $stage 'doomsday启动器.exe'
     "/out:$guiExe" `
     (Join-Path $root 'tools\installer\Program.cs') `
     (Join-Path $root 'tools\installer\LauncherDirectionH.cs') `
+    (Join-Path $root 'tools\installer\LauncherStrings.cs') `
     (Join-Path $root 'scripts\portable\NvProfile.cs')
 if ($LASTEXITCODE) { throw 'GUI installer C# build failed' }
 

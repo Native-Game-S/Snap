@@ -1131,6 +1131,113 @@ pub unsafe extern "C" fn gta6_native_fsr_get_render_res(
 mod pc_settings;
 mod framegen;
 
+// =============================================================================
+// Shared UI Language Query Helpers (`doomsday_platform.dll` single source of truth)
+// =============================================================================
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+}
+
+fn fallback_is_zh_hans_locale() -> bool {
+    if let Ok(raw) = std::env::var("GTA6_UI_LANG") {
+        let t = raw.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "" | "auto" | "system" => {}
+            "zh" | "zh-cn" | "zh-sg" | "zh-hans" | "zh-hans-cn" | "sc" | "chs" | "chinese" => {
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 1 {
+        return false;
+    }
+    let norm = String::from_utf16_lossy(&buf[..(len as usize - 1)])
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    norm == "zh"
+        || norm == "zh-cn"
+        || norm == "zh-sg"
+        || norm == "zh-hans"
+        || norm.starts_with("zh-hans-")
+        || norm.starts_with("zh-cn-")
+        || norm.starts_with("zh-sg-")
+}
+
+/// Queries `doomsday_platform.dll!gta6_pc_ui_active_lang` (Scaleform-safe UI language:
+/// `true` ONLY when RAGE loaded `gfxfontlib_chinese_simplified`, `false` for English).
+pub(crate) fn ui_is_zh_hans() -> bool {
+    type FnQueryLang = unsafe extern "system" fn() -> u8;
+    static FN: std::sync::OnceLock<Option<FnQueryLang>> = std::sync::OnceLock::new();
+    let f = *FN.get_or_init(|| unsafe {
+        let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            b"doomsday_platform.dll\0".as_ptr(),
+        );
+        if h.is_null() {
+            return None;
+        }
+        windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            h,
+            b"gta6_pc_ui_active_lang\0".as_ptr(),
+        )
+        .map(|p| std::mem::transmute::<_, FnQueryLang>(p))
+    });
+    match f {
+        Some(func) => unsafe { func() != 0 },
+        None => fallback_is_zh_hans_locale(),
+    }
+}
+
+/// Queries `doomsday_platform.dll!gta6_pc_ui_overlay_lang` (Keybind HUD / window title language).
+pub(crate) fn overlay_is_zh_hans() -> bool {
+    type FnQueryLang = unsafe extern "system" fn() -> u8;
+    static FN: std::sync::OnceLock<Option<FnQueryLang>> = std::sync::OnceLock::new();
+    let f = *FN.get_or_init(|| unsafe {
+        let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            b"doomsday_platform.dll\0".as_ptr(),
+        );
+        if h.is_null() {
+            return None;
+        }
+        windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            h,
+            b"gta6_pc_ui_overlay_lang\0".as_ptr(),
+        )
+        .map(|p| std::mem::transmute::<_, FnQueryLang>(p))
+    });
+    match f {
+        Some(func) => unsafe { func() != 0 },
+        None => fallback_is_zh_hans_locale(),
+    }
+}
+
+/// Reports whether `keybind_hud`'s GDI/private-font engine verified CJK glyph coverage on this PC.
+pub(crate) fn notify_platform_hud_cjk_font_ok(ok: bool) {
+    type FnSetOk = unsafe extern "system" fn(u8);
+    static FN: std::sync::OnceLock<Option<FnSetOk>> = std::sync::OnceLock::new();
+    let f = *FN.get_or_init(|| unsafe {
+        let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            b"doomsday_platform.dll\0".as_ptr(),
+        );
+        if h.is_null() {
+            return None;
+        }
+        windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            h,
+            b"gta6_pc_ui_set_hud_cjk_font_ok\0".as_ptr(),
+        )
+        .map(|p| std::mem::transmute::<_, FnSetOk>(p))
+    });
+    if let Some(func) = f {
+        unsafe { func(u8::from(ok)) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta6_native_upscaler_dispatch_hook(
     out_result: *mut c_void,

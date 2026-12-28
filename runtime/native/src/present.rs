@@ -1114,11 +1114,12 @@ pub fn enumerate_dxgi_outputs_and_modes() -> Vec<DxgiOutputInfo> {
         let end = dd.DeviceName.iter().position(|&c| c == 0).unwrap_or(dd.DeviceName.len());
         let raw = String::from_utf16_lossy(&dd.DeviceName[..end]);
         let out_idx = out.len() as u32;
-        let name = format!(
-            "显示器 {} ({mon_w}x{mon_h}) {}",
-            out_idx + 1,
-            raw.trim_start_matches(r"\\.\")
-        );
+        let dev_short = raw.trim_start_matches(r"\\.\");
+        let name = if crate::ui_is_zh_hans() {
+            format!("显示器 {} ({mon_w}x{mon_h}) {dev_short}", out_idx + 1)
+        } else {
+            format!("Display {} ({mon_w}x{mon_h}) {dev_short}", out_idx + 1)
+        };
 
         let mut modes: Vec<(u32, u32)> = Vec::new();
         let mut mode_idx = 0u32;
@@ -1169,7 +1170,11 @@ pub fn enumerate_dxgi_outputs_and_modes() -> Vec<DxgiOutputInfo> {
         modes.dedup();
         out.push(DxgiOutputInfo {
             index: 0,
-            name: format!("主显示器 ({dw}x{dh})"),
+            name: if crate::ui_is_zh_hans() {
+                format!("主显示器 ({dw}x{dh})")
+            } else {
+                format!("Primary Display ({dw}x{dh})")
+            },
             left: 0,
             top: 0,
             right: dw as i32,

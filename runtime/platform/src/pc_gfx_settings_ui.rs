@@ -25,6 +25,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
+use crate::pc_i18n::{UiLang, active_ui_lang, localize_monitor_name, tr, tr_lang};
 use crate::pc_kbm::{qpc_freq_hz, query_qpc};
 use crate::pc_log;
 
@@ -838,12 +839,26 @@ pub enum ApplyClass {
 }
 
 impl ApplyClass {
+    #[allow(dead_code)]
     pub fn badge(self) -> &'static str {
-        match self {
-            Self::Immediate => "即时生效",
-            Self::FrameReset => "帧边界重建",
-            Self::Restart => "需重启游戏",
-            Self::ReadOnly => "只读/安全锁定",
+        self.badge_for_lang(active_ui_lang())
+    }
+
+    pub fn badge_for_lang(self, lang: UiLang) -> &'static str {
+        if lang.is_zh() {
+            match self {
+                Self::Immediate => "即时生效",
+                Self::FrameReset => "帧边界重建",
+                Self::Restart => "需重启游戏",
+                Self::ReadOnly => "只读/安全锁定",
+            }
+        } else {
+            match self {
+                Self::Immediate => "Immediate",
+                Self::FrameReset => "Live Frame Rebuild",
+                Self::Restart => "Restart Required",
+                Self::ReadOnly => "Read-Only / Safety Locked",
+            }
         }
     }
 }
@@ -1082,6 +1097,119 @@ impl GfxField {
         (25..=87).contains(&id) || (89..=102).contains(&id)
     }
 
+    pub fn name_for_lang(self, lang: UiLang) -> &'static str {
+        if lang.is_zh() {
+            self.zh_name()
+        } else {
+            self.en_name()
+        }
+    }
+
+    pub fn en_name(self) -> &'static str {
+        match self {
+            Self::SubpageDisplay => "Display Settings",
+            Self::SubpageGraphics => "Graphics Settings",
+            Self::OutputMonitor => "Output Monitor",
+            Self::WindowMode => "Screen Type",
+            Self::Resolution => "Resolution",
+            Self::RefreshRate => "Refresh Rate",
+            Self::FpsCap => "Frame Rate Limit",
+            Self::Vsync => "VSync",
+            Self::HdrStatus => "HDR Output",
+            Self::OsdEnabled => "Performance Overlay (OSD)",
+            Self::OsdMode => "Overlay View",
+            Self::QuickPreset => "Graphics Preset",
+            Self::UpscaleMode => "Upscaling",
+            Self::UpscaleQuality => "Upscaling Quality",
+            Self::RenderScalePct => "Render Scale (%)",
+            Self::FsrSharpnessPct => "FSR Sharpness (%)",
+            Self::FrameGenMode => "Frame Generation",
+            Self::TaaQuality => "Anti-Aliasing Quality",
+            Self::SharpenEnabled => "Image Sharpening",
+            Self::TaaSharpenIntensity => "TAA Sharpen Intensity",
+            Self::GlobalIllumination => "Global Illumination",
+            Self::AmbientLighting => "Ambient Lighting",
+            Self::LightingQuality => "Lighting Quality",
+            Self::TimecycleQuality => "Weather & Timecycle Lighting",
+            Self::CsmQuality => "Sun Shadows",
+            Self::LocShadQuality => "Local Shadows",
+            Self::SoftShad => "Soft Shadows",
+            Self::SsShadQuality => "Screen Space Contact Shadows",
+            Self::WorldHeightShadQuality => "Long Heightmap Shadows",
+            Self::GrassShad => "Grass Shadows",
+            Self::AlphaShadQuality => "Alpha Shadows",
+            Self::AlphaTintedShad => "Tinted Alpha Shadows",
+            Self::PtfxShad => "Particle Shadows",
+            Self::RtDynShad => "Ray Traced Dynamic Shadows",
+            Self::RtDirShad => "Ray Traced Sun Shadows",
+            Self::RtLocShad => "Ray Traced Local Shadows",
+            Self::BvhQuality => "Ray Tracing Geometry Detail",
+            Self::ReflectionQuality => "Reflection Quality",
+            Self::MirrorQuality => "Mirror Reflections",
+            Self::WaterLighting => "Water Quality",
+            Self::WaterReflResX => "Water Reflection Width",
+            Self::WaterReflResY => "Water Reflection Height",
+            Self::WaterSimQuality => "Water Physics Simulation",
+            Self::WaterWaveSimLocked => "Water Wave Simulation",
+            Self::WaterTessellation => "Water Tessellation",
+            Self::VolLighting => "Volumetric Fog & Clouds",
+            Self::VolRaymarch => "Volumetric Raymarch Quality",
+            Self::VolUnclamped => "Unclamped Volumetric Resolution",
+            Self::ParticleQuality => "Particle Effects",
+            Self::ParticleLighting => "Particle Lighting",
+            Self::TexStreamingQuality => "Texture Quality",
+            Self::AnisotropicFiltering => "Anisotropic Filtering",
+            Self::PedPropMaxTex => "Ped Prop Textures",
+            Self::VehicleMaxTex => "Vehicle Textures",
+            Self::VehicleHdCount => "HD Vehicle Limit",
+            Self::WeaponMaxTex => "Weapon Textures",
+            Self::ManualMipBias => "Mipmap Bias",
+            Self::TexLodScaleGlobal => "Global Texture Distance (%)",
+            Self::LodScale => "World Geometry Detail (%)",
+            Self::VehicleLodBias => "Vehicle LOD Bias (%)",
+            Self::Tessellation => "Tessellation",
+            Self::TerrainQuality => "Terrain Mesh",
+            Self::DeepsurfaceQuality => "Deformable Terrain Detail",
+            Self::TreeQuality => "Trees & Vegetation",
+            Self::TreeTessellation => "Tree Tessellation",
+            Self::ImposterQuality => "Distant Tree Imposters",
+            Self::AlphaTransmission => "Foliage Translucency",
+            Self::DecorResShift => "Decoration Buffer Scale",
+            Self::DecalQuality => "Decal Quality",
+            Self::DamageModels => "Vehicle & World Deformation",
+            Self::HairQuality => "Hair Quality",
+            Self::HairGpuMemBudget => "Hair VRAM Budget",
+            Self::HairSimQuality => "Hair Physics Simulation",
+            Self::FurDisplayQuality => "Fur Quality",
+            Self::SssQuality => "Subsurface Scattering",
+            Self::DofQuality => "Depth of Field",
+            Self::MotionBlur => "Motion Blur",
+            Self::MotionBlurScale => "Motion Blur Strength (%)",
+            Self::MotionBlurLimit => "Motion Blur Sample Limit",
+            Self::LensFlaresDivExp => "Lens Flare Resolution",
+            Self::ShowAdvancedGfxToggle => "Advanced Graphics Tuning",
+            Self::ShowExpertTexToggle => "Expert Texture Streaming",
+            Self::ExpMatHigh => "High Priority Material Scale",
+            Self::ExpMatMed => "Medium Priority Material Scale",
+            Self::ExpMatLow => "Low Priority Material Scale",
+            Self::ExpBuildings => "Building Texture Scale",
+            Self::ExpObjects => "Object Texture Scale",
+            Self::ExpHd => "HD Model Texture Scale",
+            Self::ExpOrphanHd => "Orphan HD Texture Scale",
+            Self::ExpLod => "Standard LOD Texture Scale",
+            Self::ExpSlod1 => "Distant SLOD1 Scale",
+            Self::ExpSlod2 => "Distant SLOD2 Scale",
+            Self::ExpSlod3 => "Distant SLOD3 Scale",
+            Self::ExpSlod4 => "Distant SLOD4 Scale",
+            Self::ExpSmallCull => "Small Object Cull Threshold",
+            Self::ExpMaxUpgrades => "Max Mip Upgrades per Frame",
+            Self::ActionApply => "Apply & Save",
+            Self::ActionResetPage => "Restore Defaults",
+            Self::ActionConfirmDisplay => "Keep Display Settings",
+            Self::ActionRevertDisplay => "Revert Display Settings",
+        }
+    }
+
     pub fn zh_name(self) -> &'static str {
         match self {
             Self::SubpageDisplay => "显示设置",
@@ -1233,6 +1361,119 @@ impl GfxField {
         }
     }
 
+    pub fn summary_for_lang(self, lang: UiLang) -> &'static str {
+        if lang.is_zh() {
+            self.zh_summary()
+        } else {
+            self.en_summary()
+        }
+    }
+
+    pub fn en_summary(self) -> &'static str {
+        match self {
+            Self::SubpageDisplay => "Configure output monitor, window mode, resolution, frame rate limit, VSync, performance OSD, and native Brightness/Safezone calibration.",
+            Self::SubpageGraphics => "Individually tune upscaling and all 66 active graphics controls, plus 14 collapsible expert texture streaming parameters. Defaults match Xbox Series X 1:1.",
+            Self::OutputMonitor => "Select the physical monitor for the game window (enumerated via Windows/DXGI). Switching triggers a 15-second auto-revert confirmation.",
+            Self::WindowMode => "Switch between Borderless Fullscreen (recommended, low-latency Flip-Model) and resizable Windowed mode. Switching triggers a 15-second auto-revert.",
+            Self::Resolution => "Adjust primary output resolution. Borderless Fullscreen fills the monitor; Windowed resizes the window. Automatically reverts after 15 seconds if unconfirmed.",
+            Self::RefreshRate => "Current Windows desktop refresh rate (read-only). Borderless and Windowed modes sync to the desktop refresh rate when VSync is enabled.",
+            Self::FpsCap => "Cap frame rate precisely using a native high-resolution WaitableTimer to reduce power draw or stabilize frame pacing.",
+            Self::Vsync => "Control vertical sync interval: Off (lowest latency, allows tearing), On (matches refresh rate), or Half (1/2 refresh rate).",
+            Self::HdrStatus => "The PC swapchain currently runs in SDR (RGBA8_UNORM); 10-bit/FP16 HDR output is not enabled yet and remains read-only.",
+            Self::OsdEnabled => "Toggle the top-right native D3D12 performance overlay (synced live with F10). Off by default with zero overhead.",
+            Self::OsdMode => "Choose overlay detail: Compact shows FPS, frame time, and 1% low; Detailed adds GPU/VRAM/CPU usage, upscaler, and resolution.",
+            Self::QuickPreset => "Quickly fills all graphics settings below. Editing any individual setting switches back to Custom. Ultra stays within verified safe limits.",
+            Self::UpscaleMode => "Select native temporal anti-aliasing (TAA2) or official PC AMD FidelityFX FSR upscaling (auto-detects FSR 4 or FSR 3.1 on supported GPUs; falls back to TAA2 if DLLs are missing).",
+            Self::UpscaleQuality => "Select a render scale preset (100% Native AA / 75% Ultra Quality / 67% Quality / 59% Balanced / 50% Performance) or adjust Render Scale manually.",
+            Self::RenderScalePct => "Fine-tune internal 3D render resolution scale (50% to 100%). UI always composites at full native output resolution.",
+            Self::FsrSharpnessPct => "Adjust AMD FSR RCAS sharpening strength (0% Off to 100% Max). Active only when Upscaling is set to AMD FSR.",
+            Self::FrameGenMode => "Official PC AMD FidelityFX explicit Frame Generation (auto-detects FSR 4 ML or FSR 3 FG, zero proxy swapchain, Off by default). Generated frames improve display smoothness and are tracked separately from native FPS in the OSD.",
+            Self::TaaQuality => "Adjust native TAA sampling quality. Minimum is Normal (1) to preserve temporal GI and reflection stability.",
+            Self::SharpenEnabled => "Toggle native TAA post-sharpening pass (CSettings +0x5b0). Disables TAA Sharpen Intensity when Off.",
+            Self::TaaSharpenIntensity => "Adjust native TAA post-sharpening strength (CSettings +0x2c8, default 1.00, max 4.00).",
+            Self::GlobalIllumination => "Adjust Ray Traced Global Illumination and reflections (0 Low / 1 Medium [Default] / 2 High / 3 Ultra: Full-Res RT Reflections). Switching to/from Ultra (3) requires a restart and uses ~420 MB extra VRAM at 1440p.",
+            Self::AmbientLighting => "Adjust ambient lighting and indirect ambient occlusion quality. Lower settings reduce GPU pixel cost.",
+            Self::LightingQuality => "Adjust primary and local lighting calculation quality. Lowering saves significant GPU time in dense city scenes.",
+            Self::TimecycleQuality => "Adjust weather and time-of-day lighting sampling precision.",
+            Self::CsmQuality => "Adjust Cascaded Shadow Map (CSM) sun shadow resolution (0: 1536 / 1: 1280 Low / 2: 2048 Default / 3: 4096 Ultra).",
+            Self::LocShadQuality => "Adjust shadow map quality and VRAM pool size for streetlamps, headlights, and local lights.",
+            Self::SoftShad => "Adjust shadow edge softening filter taps (Lower is faster; High/Ultra produces smoother edges).",
+            Self::SsShadQuality => "Adjust screen-space contact shadow precision (0% Off to 100% Max) for small-object grounding.",
+            Self::WorldHeightShadQuality => "Adjust distant terrain heightmap shadow precision (0% Off to 100% Max).",
+            Self::GrassShad => "Control whether grass and ground foliage cast and receive shadows.",
+            Self::AlphaShadQuality => "Control shadow sampling quality for foliage, fences, and alpha-tested surfaces.",
+            Self::AlphaTintedShad => "Allow colored translucent materials (such as stained glass) to cast color-tinted shadows.",
+            Self::PtfxShad => "Allow smoke, dust, and particle effects to cast and receive shadows.",
+            Self::RtDynShad => "Include moving dynamic objects in ray-traced shadow acceleration structures.",
+            Self::RtDirShad => "Enable native RAGE Ray Traced directional sun shadows (contact hardening and temporal denoising). Improves sharpness at higher RT cost.",
+            Self::RtLocShad => "Enable native RAGE Ray Traced local light shadows for indoor and nighttime scenes (increases RTAS and ray tracing cost).",
+            Self::BvhQuality => "Control ray-tracing BVH pool size and geometry detail (Low saves ~150 MB VRAM and reduces RTAS build time; restart required).",
+            Self::ReflectionQuality => "Adjust ray-traced reflection sampling quality and range on water, vehicles, and glass.",
+            Self::MirrorQuality => "Adjust interior mirror and glossy reflection resolution (lowering saves ~150-240 MB VRAM).",
+            Self::WaterLighting => "Adjust ocean and water surface lighting, scattering, and caustics quality.",
+            Self::WaterReflResX => "Adjust horizontal pixel width of planar water reflections (128 to 2048).",
+            Self::WaterReflResY => "Adjust vertical pixel height of planar water reflections (64 to 1024).",
+            Self::WaterSimQuality => "Adjust interactive water ripple and fluid simulation quality.",
+            Self::WaterWaveSimLocked => "Permanently locked to Series X High (2) for stability: lowering to 1 triggers an engine null-pointer crash when entering 3D.",
+            Self::WaterTessellation => "Adjust ocean mesh tessellation density (Normal 512 / Medium 768 / High 1024).",
+            Self::VolLighting => "Adjust volumetric fog, clouds, and god-ray scattering quality.",
+            Self::VolRaymarch => "Adjust volumetric fog raymarching sample density (lowering saves ~120-250 MB VRAM and shader cost).",
+            Self::VolUnclamped => "Remove internal volumetric resolution cap for sharper fog at high resolutions at higher VRAM/GPU cost.",
+            Self::ParticleQuality => "Adjust resolution and density of explosions, sparks, splashes, and smoke.",
+            Self::ParticleLighting => "Adjust ambient and local light shading accuracy on particles.",
+            Self::TexStreamingQuality => "Adjust texture streaming sharpness budget (lowering helps 8-12 GB GPUs reduce VRAM usage).",
+            Self::AnisotropicFiltering => "Native PC Anisotropic Filtering via D3D12 samplers (preserves point and shadow PCF samplers; 16x recommended for crisp oblique roads).",
+            Self::PedPropMaxTex => "Maximum texture resolution tier for pedestrian props (startup pool setting, restart required).",
+            Self::VehicleMaxTex => "Maximum texture resolution tier for vehicle exteriors and interiors (startup pool setting, restart required).",
+            Self::VehicleHdCount => "Maximum nearby vehicles kept in HD texture streaming simultaneously (0 to 10, restart required).",
+            Self::WeaponMaxTex => "Maximum texture resolution tier for weapon models (startup pool setting, restart required).",
+            Self::ManualMipBias => "Global sampler mipmap LOD bias (negative is sharper with possible shimmer, positive is softer; 0.00 is default).",
+            Self::TexLodScaleGlobal => "Global texture streaming distance multiplier (10% to 100%).",
+            Self::LodScale => "Geometry LOD transition distance for buildings, roads, and props (50% to 100%).",
+            Self::VehicleLodBias => "Distant vehicle LOD transition bias (higher switches to simpler meshes earlier, reducing Mesh Shader cost).",
+            Self::Tessellation => "Adjust general geometry tessellation quality.",
+            Self::TerrainQuality => "Adjust ground and beach terrain mesh tessellation and heightmap detail (lowering saves ~100-200 MB VRAM).",
+            Self::DeepsurfaceQuality => "Adjust displacement detail on deformable mud, sand, and soft terrain.",
+            Self::TreeQuality => "Adjust tree trunk and foliage geometric detail and LOD distance.",
+            Self::TreeTessellation => "Toggle close-range tree trunk tessellation.",
+            Self::ImposterQuality => "Adjust distant tree billboard imposter quality (lowering saves ~175-350 MB VRAM).",
+            Self::AlphaTransmission => "Adjust foliage light transmission and scattering quality; lowering boosts FPS in dense vegetation.",
+            Self::DecorResShift => "Downscale shift for grass and debris decoration buffers (0 Full Res, higher values lower resolution).",
+            Self::DecalQuality => "Adjust draw distance and count of bullet holes, skid marks, and surface decals.",
+            Self::DamageModels => "Toggle vehicle collision deformation and world destruction meshes (disabling saves Mesh Shader cost).",
+            Self::HairQuality => "Adjust character hair shading and strand detail.",
+            Self::HairGpuMemBudget => "Adjust dedicated VRAM budget for hair rendering (45 / 64 / 90 / 128 MB).",
+            Self::HairSimQuality => "Adjust real-time hair physics simulation count and precision.",
+            Self::FurDisplayQuality => "Adjust animal and clothing fur rendering quality.",
+            Self::SssQuality => "Adjust character skin Subsurface Scattering (SSS) lighting quality.",
+            Self::DofQuality => "Native PC Depth of Field control (writes directly to DoFManager; can disable cutscene and aim blur completely).",
+            Self::MotionBlur => "Toggle global camera and per-object motion blur.",
+            Self::MotionBlurScale => "Adjust motion blur trail intensity (0% to 400%).",
+            Self::MotionBlurLimit => "Adjust maximum motion blur sample count (8 to 32).",
+            Self::LensFlaresDivExp => "Adjust sun and headlight lens flare buffer downscale exponent (0 Full Res, 2 = 1/4 Default).",
+            Self::ShowAdvancedGfxToggle => "Expand or collapse 45 advanced engine graphics controls (RT tuning, water reflection resolution, terrain, hair budget). Collapsing preserves staged edits.",
+            Self::ShowExpertTexToggle => "Expand or collapse 14 expert texture streaming distance multipliers. Collapsing preserves staged edits.",
+            Self::ExpMatHigh => "Expert: High-priority material texture streaming distance scale (default 1.00).",
+            Self::ExpMatMed => "Expert: Medium-priority material texture streaming distance scale (default 1.00).",
+            Self::ExpMatLow => "Expert: Low-priority material texture streaming distance scale (default 1.00).",
+            Self::ExpBuildings => "Expert: Building texture streaming distance scale (default 1.00).",
+            Self::ExpObjects => "Expert: World object texture streaming distance scale (default 1.00).",
+            Self::ExpHd => "Expert: Near HD asset texture streaming distance scale (default 1.00).",
+            Self::ExpOrphanHd => "Expert: Orphan HD asset texture streaming distance scale (default 1.00).",
+            Self::ExpLod => "Expert: Standard LOD texture streaming distance scale (default 1.00).",
+            Self::ExpSlod1 => "Expert: Mid-range SLOD1 texture streaming distance scale (default 1.00).",
+            Self::ExpSlod2 => "Expert: Distant SLOD2 texture streaming distance scale (default 1.00).",
+            Self::ExpSlod3 => "Expert: Very distant SLOD3 texture streaming distance scale (default 1.00).",
+            Self::ExpSlod4 => "Expert: Far horizon SLOD4 texture streaming distance scale (default 1.00).",
+            Self::ExpSmallCull => "Expert: Small object texture culling threshold (default 1.00).",
+            Self::ExpMaxUpgrades => "Expert: Maximum mipmap upgrades allowed per frame (5 to 10, default 5).",
+            Self::ActionApply => "Apply all modified Display & Graphics settings and save atomically to %LocalAppData%\\doomsday\\settings.json (Immediate, Frame Rebuild, and Restart items handled automatically).",
+            Self::ActionResetPage => "Restore all settings on this tab to Xbox Series X factory defaults (select \"Apply & Save\" or confirm on exit to save).",
+            Self::ActionConfirmDisplay => "Confirm keeping the newly applied resolution and window mode, cancelling the 15-second auto-revert timer.",
+            Self::ActionRevertDisplay => "Immediately revert to the previous monitor, window mode, and resolution.",
+        }
+    }
+
     pub fn zh_summary(self) -> &'static str {
         match self {
             Self::SubpageDisplay => "配置输出显示器、窗口模式、分辨率、帧率上限、垂直同步、性能监视器 (OSD) 及原版亮度/安全区校准。",
@@ -1375,7 +1616,7 @@ fn nearest_idx_f32(slice: &[f32], val: f32) -> u32 {
         .map_or(0, |(i, _)| i as u32)
 }
 
-const SUBHDR_NAMES: &[&str] = &[
+const SUBHDR_NAMES_ZH: &[&str] = &[
     "屏幕与输出",               // 0
     "屏幕与输出",               // 1
     "性能监视器",               // 2
@@ -1394,6 +1635,35 @@ const SUBHDR_NAMES: &[&str] = &[
     "操作",                     // 15
     "分辨率更改确认（15 秒倒计时）", // 16
 ];
+
+const SUBHDR_NAMES_EN: &[&str] = &[
+    "Screen & Output",                    // 0
+    "Screen & Output",                    // 1
+    "Performance Overlay",                // 2
+    "Actions",                            // 3
+    "Quality Preset",                     // 4
+    "Upscaling & Frame Generation",       // 5
+    "Core Graphics",                      // 6
+    "Advanced Tuning",                    // 7
+    "Anti-Aliasing & Lighting",           // 8
+    "Shadows & Ray Tracing",              // 9
+    "Reflections & Water",                // 10
+    "Volumetrics & Particles",            // 11
+    "Textures & Geometry",                // 12
+    "Hair & Post-Processing",             // 13
+    "Expert Texture Streaming",           // 14
+    "Actions",                            // 15
+    "Confirm Display Changes (15s Timer)", // 16
+];
+
+#[inline]
+fn subhdr_names(lang: UiLang) -> &'static [&'static str] {
+    if lang.is_zh() {
+        SUBHDR_NAMES_ZH
+    } else {
+        SUBHDR_NAMES_EN
+    }
+}
 
 // ============================================================================
 // Quick-Apply Presets (Draft-fill shortcut ONLY; never overrides individual edits)
@@ -1648,7 +1918,7 @@ struct GfxSettingsUiState {
     displays: Vec<DisplayMonitorEntry>,
     owned_items: Vec<OwnedGfxItem>,
     tracked_items: Vec<TrackedItem>,
-    text_cache: HashMap<u32, CString>,
+    text_cache: HashMap<u64, CString>,
 }
 
 static GFX_UI_OPEN_FAST: AtomicBool = AtomicBool::new(false);
@@ -1770,28 +2040,29 @@ impl GfxSettingsUiState {
         }
     }
 
-    fn format_fg_label(&self) -> String {
+    fn format_fg_label(&self, lang: UiLang) -> String {
         let ver = decode_cstr_fixed(&self.rt_status.fg_ver_str);
+        let fg_word = tr_lang(lang, "帧生成", "Frame Gen");
         match self.rt_status.fg_ver_major {
             4..=9 => {
                 if ver.is_empty() {
-                    "AMD FSR 4 帧生成".into()
+                    format!("AMD FSR 4 {fg_word}")
                 } else {
-                    format!("AMD FSR 4 帧生成 ({ver})")
+                    format!("AMD FSR 4 {fg_word} ({ver})")
                 }
             }
             3 => {
                 if ver.is_empty() {
-                    "AMD FSR 3 帧生成".into()
+                    format!("AMD FSR 3 {fg_word}")
                 } else {
-                    format!("AMD FSR 3 帧生成 ({ver})")
+                    format!("AMD FSR 3 {fg_word} ({ver})")
                 }
             }
             _ => {
                 if ver.is_empty() {
-                    "AMD FSR 帧生成".into()
+                    format!("AMD FSR {fg_word}")
                 } else {
-                    format!("AMD FSR 帧生成 ({ver})")
+                    format!("AMD FSR {fg_word} ({ver})")
                 }
             }
         }
@@ -2041,42 +2312,67 @@ impl GfxSettingsUiState {
 
     fn format_stepper_value(&self, field: GfxField) -> String {
         let (v, _, _) = self.stepper_range_and_val(field);
-        self.format_stepper_value_for(field, v)
+        self.format_stepper_value_for_lang(field, v, active_ui_lang())
     }
 
     fn format_stepper_value_for(&self, field: GfxField, opt_val: i32) -> String {
+        self.format_stepper_value_for_lang(field, opt_val, active_ui_lang())
+    }
+
+    fn format_stepper_value_for_lang(&self, field: GfxField, opt_val: i32, lang: UiLang) -> String {
+        let zh = lang.is_zh();
         let idx = opt_val.max(0) as u32;
-        let q4 = |v: i32| match v {
-            0 => "低",
-            1 => "中",
-            2 => "高",
-            _ => "极高",
+        let q4 = |v: i32| {
+            if zh {
+                match v {
+                    0 => "低",
+                    1 => "中",
+                    2 => "高",
+                    _ => "极高",
+                }
+            } else {
+                match v {
+                    0 => "Low",
+                    1 => "Medium",
+                    2 => "High",
+                    _ => "Ultra",
+                }
+            }
         };
-        let q3_off = |v: i32| match v {
-            0 => "关闭",
-            1 => "中",
-            _ => "高",
+        let q3_off = |v: i32| {
+            if zh {
+                match v {
+                    0 => "关闭",
+                    1 => "中",
+                    _ => "高",
+                }
+            } else {
+                match v {
+                    0 => "Off",
+                    1 => "Medium",
+                    _ => "High",
+                }
+            }
         };
         match field {
             GfxField::OutputMonitor => {
                 let mi = (idx as usize).min(self.displays.len().saturating_sub(1));
                 self.displays
                     .get(mi)
-                    .map(|d| {
-                        d.name
-                            .split(" DISPLAY")
-                            .next()
-                            .unwrap_or(&d.name)
-                            .trim()
-                            .to_string()
+                    .map(|d| localize_monitor_name(&d.name, idx, lang))
+                    .unwrap_or_else(|| {
+                        if zh {
+                            format!("显示器 {}", idx + 1)
+                        } else {
+                            format!("Display {}", idx + 1)
+                        }
                     })
-                    .unwrap_or_else(|| format!("显示器 {}", idx + 1))
             }
             GfxField::WindowMode => {
                 if idx == 1 {
-                    "窗口化".into()
+                    tr_lang(lang, "窗口化", "Windowed").into()
                 } else {
-                    "无边框全屏".into()
+                    tr_lang(lang, "无边框全屏", "Borderless Fullscreen").into()
                 }
             }
             GfxField::Resolution => {
@@ -2098,75 +2394,75 @@ impl GfxSettingsUiState {
             GfxField::FpsCap => {
                 let cap = FPS_CAPS.get(idx as usize).copied().unwrap_or(self.staged.fps_cap);
                 if cap == 0 {
-                    "无限制".into()
+                    tr_lang(lang, "无限制", "Unlimited").into()
                 } else {
                     format!("{cap} FPS")
                 }
             }
             GfxField::Vsync => match idx {
-                0 => "关闭".into(),
-                1 => "开启".into(),
-                _ => "半速".into(),
+                0 => tr_lang(lang, "关闭", "Off").into(),
+                1 => tr_lang(lang, "开启", "On").into(),
+                _ => tr_lang(lang, "半速", "Half").into(),
             },
-            GfxField::HdrStatus => "关闭 (SDR)".into(),
+            GfxField::HdrStatus => tr_lang(lang, "关闭 (SDR)", "Off (SDR)").into(),
             GfxField::OsdMode => {
                 if idx == 0 {
-                    "精简".into()
+                    tr_lang(lang, "精简", "Compact").into()
                 } else {
-                    "详细".into()
+                    tr_lang(lang, "详细", "Detailed").into()
                 }
             }
             GfxField::QuickPreset => match idx {
-                1 => "低".into(),
-                2 => "中".into(),
-                3 => "高 (XSX 原厂)".into(),
-                4 => "极高".into(),
-                _ => "自定义".into(),
+                1 => tr_lang(lang, "低", "Low").into(),
+                2 => tr_lang(lang, "中", "Medium").into(),
+                3 => tr_lang(lang, "高 (XSX 原厂)", "High (XSX Default)").into(),
+                4 => tr_lang(lang, "极高", "Ultra").into(),
+                _ => tr_lang(lang, "自定义", "Custom").into(),
             },
             GfxField::UpscaleMode => {
                 if idx == 1 && self.rt_status.fsr_available != 0 {
                     self.format_fsr_label()
                 } else if self.rt_status.fsr_available == 0 {
-                    "原生 TAA2 (无 FSR)".into()
+                    tr_lang(lang, "原生 TAA2 (无 FSR)", "Native TAA2 (No FSR)").into()
                 } else {
-                    "原生 TAA2".into()
+                    tr_lang(lang, "原生 TAA2", "Native TAA2").into()
                 }
             }
             GfxField::UpscaleQuality => match idx {
-                0 => "原生抗锯齿 (100%)".into(),
-                1 => "超高质量 (75%)".into(),
-                2 => "质量 (67%)".into(),
-                3 => "平衡 (59%)".into(),
-                4 => "性能 (50%)".into(),
-                _ => "自定义".into(),
+                0 => tr_lang(lang, "原生抗锯齿 (100%)", "Native AA (100%)").into(),
+                1 => tr_lang(lang, "超高质量 (75%)", "Ultra Quality (75%)").into(),
+                2 => tr_lang(lang, "质量 (67%)", "Quality (67%)").into(),
+                3 => tr_lang(lang, "平衡 (59%)", "Balanced (59%)").into(),
+                4 => tr_lang(lang, "性能 (50%)", "Performance (50%)").into(),
+                _ => tr_lang(lang, "自定义", "Custom").into(),
             },
             GfxField::FrameGenMode => {
                 if self.rt_status.fg_available == 0 {
                     match self.rt_status.fg_unavail_reason {
-                        1 => "不可用 (缺少组件)".into(),
-                        2 => "不可用 (软渲染)".into(),
-                        3 => "不可用 (4K)".into(),
-                        4 => "不可用 (初始化失败)".into(),
-                        _ => "不可用".into(),
+                        1 => tr_lang(lang, "不可用 (缺少组件)", "Unavailable (Missing DLL)").into(),
+                        2 => tr_lang(lang, "不可用 (软渲染)", "Unavailable (WARP)").into(),
+                        3 => tr_lang(lang, "不可用 (4K)", "Unavailable (4K)").into(),
+                        4 => tr_lang(lang, "不可用 (初始化失败)", "Unavailable (Init Failed)").into(),
+                        _ => tr_lang(lang, "不可用", "Unavailable").into(),
                     }
                 } else if idx == 1 {
-                    self.format_fg_label()
+                    self.format_fg_label(lang)
                 } else {
-                    "关闭".into()
+                    tr_lang(lang, "关闭", "Off").into()
                 }
             }
             GfxField::TaaQuality => {
                 if idx == 0 {
-                    "标准".into()
+                    tr_lang(lang, "标准", "Normal").into()
                 } else {
-                    "高".into()
+                    tr_lang(lang, "高", "High").into()
                 }
             }
             GfxField::GlobalIllumination => match opt_val {
-                0 => "低".into(),
-                1 => "中".into(),
-                2 => "高".into(),
-                _ => "极高 (全分辨率 RT)".into(),
+                0 => tr_lang(lang, "低", "Low").into(),
+                1 => tr_lang(lang, "中", "Medium").into(),
+                2 => tr_lang(lang, "高", "High").into(),
+                _ => tr_lang(lang, "极高 (全分辨率 RT)", "Ultra (Full-Res RT)").into(),
             },
             GfxField::AmbientLighting
             | GfxField::LightingQuality
@@ -2196,25 +2492,25 @@ impl GfxSettingsUiState {
             | GfxField::HairQuality
             | GfxField::HairSimQuality => q4(opt_val).into(),
             GfxField::CsmQuality => match opt_val {
-                0 => "标准 (1536)".into(),
-                1 => "低 (1280)".into(),
-                2 => "高 (2048)".into(),
-                _ => "极高 (4096)".into(),
+                0 => tr_lang(lang, "标准 (1536)", "Normal (1536)").into(),
+                1 => tr_lang(lang, "低 (1280)", "Low (1280)").into(),
+                2 => tr_lang(lang, "高 (2048)", "High (2048)").into(),
+                _ => tr_lang(lang, "极高 (4096)", "Ultra (4096)").into(),
             },
             GfxField::GrassShad | GfxField::AlphaShadQuality | GfxField::SssQuality => {
                 q3_off(opt_val).into()
             }
             GfxField::RtDirShad => match opt_val {
-                0 => "关闭".into(),
-                1 => "低 (2 RPP)".into(),
-                2 => "中 (4 RPP)".into(),
-                _ => "高 (8 RPP)".into(),
+                0 => tr_lang(lang, "关闭", "Off").into(),
+                1 => tr_lang(lang, "低 (2 RPP)", "Low (2 RPP)").into(),
+                2 => tr_lang(lang, "中 (4 RPP)", "Medium (4 RPP)").into(),
+                _ => tr_lang(lang, "高 (8 RPP)", "High (8 RPP)").into(),
             },
             GfxField::RtLocShad => match opt_val {
-                0 => "关闭".into(),
-                1 => "低".into(),
-                2 => "中".into(),
-                _ => "高".into(),
+                0 => tr_lang(lang, "关闭", "Off").into(),
+                1 => tr_lang(lang, "低", "Low").into(),
+                2 => tr_lang(lang, "中", "Medium").into(),
+                _ => tr_lang(lang, "高", "High").into(),
             },
             GfxField::WaterReflResX => {
                 let px = WATER_RES_X.get(idx as usize).copied().unwrap_or(self.staged.water_reflection_res_x);
@@ -2224,30 +2520,30 @@ impl GfxSettingsUiState {
                 let px = WATER_RES_Y.get(idx as usize).copied().unwrap_or(self.staged.water_reflection_res_y);
                 format!("{px} px")
             }
-            GfxField::WaterWaveSimLocked => "高 (安全锁定)".into(),
+            GfxField::WaterWaveSimLocked => tr_lang(lang, "高 (安全锁定)", "High (Safety Locked)").into(),
             GfxField::WaterTessellation => match opt_val {
-                0 => "标准 (512)".into(),
-                1 => "中 (768)".into(),
-                _ => "高 (1024)".into(),
+                0 => tr_lang(lang, "标准 (512)", "Normal (512)").into(),
+                1 => tr_lang(lang, "中 (768)", "Medium (768)").into(),
+                _ => tr_lang(lang, "高 (1024)", "High (1024)").into(),
             },
             GfxField::AnisotropicFiltering => match idx {
-                1 => "关闭 (1x)".into(),
+                1 => tr_lang(lang, "关闭 (1x)", "Off (1x)").into(),
                 2 => "2x".into(),
                 3 => "4x".into(),
                 4 => "8x".into(),
                 5 => "16x".into(),
-                _ => "游戏默认".into(),
+                _ => tr_lang(lang, "游戏默认", "Game Default").into(),
             },
             GfxField::ManualMipBias => {
                 let bias = MIP_BIASES.get(idx as usize).copied().unwrap_or(self.staged.manual_mip_bias);
                 if bias.abs() < 0.01 {
-                    "0.00 (默认)".into()
+                    tr_lang(lang, "0.00 (默认)", "0.00 (Default)").into()
                 } else {
                     format!("{bias:+.2}")
                 }
             }
             GfxField::DecorResShift => match opt_val {
-                0 => "全分辨率".into(),
+                0 => tr_lang(lang, "全分辨率", "Full Res").into(),
                 1 => "1/2".into(),
                 2 => "1/4".into(),
                 _ => "1/8".into(),
@@ -2260,18 +2556,18 @@ impl GfxSettingsUiState {
             },
             GfxField::FurDisplayQuality => {
                 if idx == 0 {
-                    "标准".into()
+                    tr_lang(lang, "标准", "Normal").into()
                 } else {
-                    "高".into()
+                    tr_lang(lang, "高", "High").into()
                 }
             }
             GfxField::DofQuality => match opt_val {
-                0 => "关闭".into(),
-                1 => "标准".into(),
-                _ => "高".into(),
+                0 => tr_lang(lang, "关闭", "Off").into(),
+                1 => tr_lang(lang, "标准", "Normal").into(),
+                _ => tr_lang(lang, "高", "High").into(),
             },
             GfxField::LensFlaresDivExp => match opt_val {
-                0 => "全分辨率".into(),
+                0 => tr_lang(lang, "全分辨率", "Full Res").into(),
                 1 => "1/2".into(),
                 2 => "1/4".into(),
                 3 => "1/8".into(),
@@ -2320,10 +2616,17 @@ impl GfxSettingsUiState {
                 } else {
                     let defs = self.defaults;
                     apply_quick_preset(&mut self.staged, &defs, pid);
-                    self.status_note = format!(
-                        "已按“{}”填充画质草稿，您仍可继续逐项微调。",
-                        self.format_stepper_value(GfxField::QuickPreset)
+                    let lang = active_ui_lang();
+                    let preset_name = self.format_stepper_value_for_lang(
+                        GfxField::QuickPreset,
+                        pid as i32,
+                        lang,
                     );
+                    self.status_note = if lang.is_zh() {
+                        format!("已按“{preset_name}”填充画质草稿，您仍可继续逐项微调。")
+                    } else {
+                        format!("Applied \"{preset_name}\" preset to draft; you can still customize individual items.")
+                    };
                 }
             }
             GfxField::UpscaleMode => {
@@ -2694,7 +2997,11 @@ impl GfxSettingsUiState {
             self.staged.vsync = d.vsync;
             self.staged.osd_enabled = d.osd_enabled;
             self.staged.osd_mode = d.osd_mode;
-            self.status_note = "已将显示与 OSD 设置恢复为默认值（选择“应用并保存设置”后生效）。".into();
+            self.status_note = tr(
+                "已将显示与 OSD 设置恢复为默认值（选择“应用并保存设置”后生效）。",
+                "Restored Display & OSD settings to defaults (select \"Apply & Save\" to apply).",
+            )
+            .into();
         } else {
             apply_quick_preset(&mut self.staged, &d, 3);
             self.staged.upscale_mode = d.upscale_mode;
@@ -2702,52 +3009,80 @@ impl GfxSettingsUiState {
             self.staged.render_scale_pct = d.render_scale_pct;
             self.staged.fsr_sharpness_pct = d.fsr_sharpness_pct;
             self.staged.frame_gen_mode = d.frame_gen_mode;
-            self.status_note = "已将全部超分、帧生成与画质设置恢复为 Series X 原厂默认（选择“应用并保存设置”后生效）。".into();
+            self.status_note = tr(
+                "已将全部超分、帧生成与画质设置恢复为 Series X 原厂默认（选择“应用并保存设置”后生效）。",
+                "Restored all Upscaling, Frame Generation, and Graphics settings to Series X defaults (select \"Apply & Save\" to apply).",
+            )
+            .into();
         }
         self.text_phase ^= 1;
     }
 
-    fn format_vram_bar(&self) -> String {
+    fn format_vram_bar(&self, lang: UiLang) -> String {
+        let zh = lang.is_zh();
         let used = self.rt_status.vram_used_mb;
         let budget = self.rt_status.vram_budget_mb;
         let delta = self.rt_status.vram_est_delta_mb;
         if budget == 0 {
-            return format!("显存占用：等待显卡上报（预计变化 {:+} MB）", delta);
+            return if zh {
+                format!("显存占用：等待显卡上报（预计变化 {:+} MB）", delta)
+            } else {
+                format!("VRAM Usage: waiting for GPU telemetry (est. {:+} MB)", delta)
+            };
         }
         let est_mb = (used as i64 + delta as i64).max(0) as u64;
         let pct = ((est_mb * 100) / (budget as u64).max(1)).min(199);
         let est_gb = (est_mb as f64) / 1024.0;
         let bud_gb = (budget as f64) / 1024.0;
-        let delta_str = if delta == 0 {
-            String::new()
+        if zh {
+            let delta_str = if delta == 0 {
+                String::new()
+            } else {
+                format!("，预计 {:+} MB", delta)
+            };
+            let warn = if pct > 95 {
+                " · 警告：接近显存上限"
+            } else {
+                ""
+            };
+            format!("显存占用：{est_gb:.1} / {bud_gb:.1} GB ({pct}%{delta_str}){warn}")
         } else {
-            format!("，预计 {:+} MB", delta)
-        };
-        let warn = if pct > 95 {
-            " · 警告：接近显存上限"
-        } else {
-            ""
-        };
-        format!("显存占用：{est_gb:.1} / {bud_gb:.1} GB ({pct}%{delta_str}){warn}")
+            let delta_str = if delta == 0 {
+                String::new()
+            } else {
+                format!(", est. {:+} MB", delta)
+            };
+            let warn = if pct > 95 {
+                " | Warning: near VRAM budget"
+            } else {
+                ""
+            };
+            format!("VRAM Usage: {est_gb:.1} / {bud_gb:.1} GB ({pct}%{delta_str}){warn}")
+        }
     }
 
     fn format_text_for_hash(&self, hash: u32) -> Option<String> {
+        self.format_text_for_hash_lang(hash, active_ui_lang())
+    }
+
+    fn format_text_for_hash_lang(&self, hash: u32, lang: UiLang) -> Option<String> {
+        let zh = lang.is_zh();
         if hash == H_GFX_TAB_TITLE {
-            return Some("画质".to_string());
+            return Some(tr_lang(lang, "画质", "Graphics").to_string());
         }
         if hash == H_FOLD_COLLAPSED {
-            return Some("已折叠".to_string());
+            return Some(tr_lang(lang, "已折叠", "Collapsed").to_string());
         }
         if hash == H_FOLD_EXPANDED {
-            return Some("已展开".to_string());
+            return Some(tr_lang(lang, "已展开", "Expanded").to_string());
         }
         if (H_SUBHDR_BASE..H_SUBHDR_BASE + 64).contains(&hash) {
             let idx = (hash - H_SUBHDR_BASE) as usize;
-            return SUBHDR_NAMES.get(idx).map(|s| (*s).to_string());
+            return subhdr_names(lang).get(idx).map(|s| (*s).to_string());
         }
         if (H_NAME_BASE..H_NAME_BASE + 256).contains(&hash) {
             let fid = hash - H_NAME_BASE;
-            return GfxField::from_u32(fid).map(|f| f.zh_name().to_string());
+            return GfxField::from_u32(fid).map(|f| f.name_for_lang(lang).to_string());
         }
         if (H_ACT_NAME_P0..H_ACT_NAME_P0 + 256).contains(&hash)
             || (H_ACT_NAME_P1..H_ACT_NAME_P1 + 256).contains(&hash)
@@ -2757,30 +3092,40 @@ impl GfxSettingsUiState {
             return Some(match f {
                 GfxField::ActionConfirmDisplay => {
                     if self.rt_status.rollback_active != 0 {
-                        format!(
-                            "保留当前显示设置（剩余 {} 秒）",
-                            self.rt_status.rollback_remaining_sec
-                        )
+                        if zh {
+                            format!(
+                                "保留当前显示设置（剩余 {} 秒）",
+                                self.rt_status.rollback_remaining_sec
+                            )
+                        } else {
+                            format!(
+                                "Keep Display Settings ({}s left)",
+                                self.rt_status.rollback_remaining_sec
+                            )
+                        }
                     } else {
-                        "当前显示设置已确认".into()
+                        tr_lang(lang, "当前显示设置已确认", "Display Settings Confirmed").into()
                     }
                 }
-                GfxField::ActionRevertDisplay => "还原之前显示设置".into(),
+                GfxField::ActionRevertDisplay => {
+                    tr_lang(lang, "还原之前显示设置", "Revert Display Settings").into()
+                }
                 GfxField::ActionApply => {
                     if self.has_unapplied() {
-                        "应用并保存（有未保存修改）".into()
+                        tr_lang(lang, "应用并保存（有未保存修改）", "Apply & Save (Unsaved Changes)")
+                            .into()
                     } else {
-                        "应用并保存".into()
+                        tr_lang(lang, "应用并保存", "Apply & Save").into()
                     }
                 }
                 GfxField::ActionResetPage => {
                     if self.selected_subpage == 0 {
-                        "恢复显示默认设置".into()
+                        tr_lang(lang, "恢复显示默认设置", "Restore Display Defaults").into()
                     } else {
-                        "恢复画质为默认".into()
+                        tr_lang(lang, "恢复画质为默认", "Restore Graphics Defaults").into()
                     }
                 }
-                _ => f.zh_name().to_string(),
+                _ => f.name_for_lang(lang).to_string(),
             });
         }
         if (H_VAL_OPT_P0..=H_VAL_OPT_P0 + 0xFFFF).contains(&hash)
@@ -2789,7 +3134,7 @@ impl GfxSettingsUiState {
             let fid = (hash >> 8) & 0x00FF;
             let opt_val = (hash & 0x00FF) as i32;
             let f = GfxField::from_u32(fid)?;
-            return Some(self.format_stepper_value_for(f, opt_val));
+            return Some(self.format_stepper_value_for_lang(f, opt_val, lang));
         }
         if (H_DESC_P0..H_DESC_P0 + 256).contains(&hash)
             || (H_DESC_P1..H_DESC_P1 + 256).contains(&hash)
@@ -2797,37 +3142,71 @@ impl GfxSettingsUiState {
             let fid = hash & 0x00FF;
             let f = GfxField::from_u32(fid)?;
             let mut out = String::with_capacity(320);
-            out.push_str(f.zh_summary());
+            out.push_str(f.summary_for_lang(lang));
             out.push('\n');
             let badge = if f == GfxField::GlobalIllumination
                 && (self.staged.global_illumination_quality == 3
                     || self.boot.global_illumination_quality == 3)
             {
-                "需重启游戏（低/中/高可帧边界重建）"
+                tr_lang(
+                    lang,
+                    "需重启游戏（低/中/高可帧边界重建）",
+                    "Restart Required (Low/Med/High rebuild live)",
+                )
             } else {
-                f.apply_class().badge()
+                f.apply_class().badge_for_lang(lang)
             };
-            out.push_str(&format!("生效方式：{badge}"));
+            if zh {
+                out.push_str(&format!("生效方式：{badge}"));
+            } else {
+                out.push_str(&format!("Apply Mode: {badge}"));
+            }
             if f == GfxField::RenderScalePct {
                 let rw = (((self.staged.width as f32) * (self.staged.render_scale_pct as f32) / 100.0).round() as u32) & !1;
                 let rh = (((self.staged.height as f32) * (self.staged.render_scale_pct as f32) / 100.0).round() as u32) & !1;
-                out.push_str(&format!("  |  内部渲染：{rw}x{rh} → 输出：{}x{}", self.staged.width, self.staged.height));
+                if zh {
+                    out.push_str(&format!("  |  内部渲染：{rw}x{rh} → 输出：{}x{}", self.staged.width, self.staged.height));
+                } else {
+                    out.push_str(&format!("  |  Internal: {rw}x{rh} to Output: {}x{}", self.staged.width, self.staged.height));
+                }
             }
             if f == GfxField::UpscaleMode && self.rt_status.fsr_available != 0 {
-                out.push_str(&format!("\n当前显卡已识别：{}", self.format_fsr_label()));
+                if zh {
+                    out.push_str(&format!("\n当前显卡已识别：{}", self.format_fsr_label()));
+                } else {
+                    out.push_str(&format!("\nDetected on GPU: {}", self.format_fsr_label()));
+                }
             }
             if f == GfxField::FrameGenMode && self.rt_status.fg_available != 0 {
-                out.push_str(&format!("\n当前显卡已识别：{}", self.format_fg_label()));
+                if zh {
+                    out.push_str(&format!("\n当前显卡已识别：{}", self.format_fg_label(lang)));
+                } else {
+                    out.push_str(&format!("\nDetected on GPU: {}", self.format_fg_label(lang)));
+                }
             }
             if f == GfxField::FrameGenMode && self.rt_status.fg_available == 0 {
-                let why = match self.rt_status.fg_unavail_reason {
-                    1 => "未检测到官方组件 amd_fidelityfx_framegeneration_dx12.dll 或 amd_fidelityfx_loader_dx12.dll，已保持关闭且不产生伪造帧。",
-                    2 => "当前运行在 WARP 软件渲染器上，已诚实禁用帧生成。",
-                    3 => "当前 4K 输出未启用独立 UI 分离通道，为避免界面与小地图重影已禁用帧生成。",
-                    4 => "AMD FidelityFX 帧生成上下文初始化失败，已自动安全回退关闭。",
-                    _ => "当前环境暂不可用，已保持关闭。",
+                let why = if zh {
+                    match self.rt_status.fg_unavail_reason {
+                        1 => "未检测到官方组件 amd_fidelityfx_framegeneration_dx12.dll 或 amd_fidelityfx_loader_dx12.dll，已保持关闭且不产生伪造帧。",
+                        2 => "当前运行在 WARP 软件渲染器上，已诚实禁用帧生成。",
+                        3 => "当前 4K 输出未启用独立 UI 分离通道，为避免界面与小地图重影已禁用帧生成。",
+                        4 => "AMD FidelityFX 帧生成上下文初始化失败，已自动安全回退关闭。",
+                        _ => "当前环境暂不可用，已保持关闭。",
+                    }
+                } else {
+                    match self.rt_status.fg_unavail_reason {
+                        1 => "Official amd_fidelityfx_framegeneration_dx12.dll or amd_fidelityfx_loader_dx12.dll not found; kept Off.",
+                        2 => "Running on WARP software renderer; Frame Generation is disabled.",
+                        3 => "4K output without dedicated UI separation buffer; Frame Generation disabled to prevent HUD ghosting.",
+                        4 => "AMD FidelityFX Frame Generation context init failed; safely reverted to Off.",
+                        _ => "Unavailable in the current environment; kept Off.",
+                    }
                 };
-                out.push_str(&format!("\n不可用原因：{why}"));
+                if zh {
+                    out.push_str(&format!("\n不可用原因：{why}"));
+                } else {
+                    out.push_str(&format!("\nReason: {why}"));
+                }
             }
             if f.is_graphics_item()
                 || matches!(
@@ -2846,16 +3225,27 @@ impl GfxSettingsUiState {
                 )
             {
                 out.push('\n');
-                out.push_str(&self.format_vram_bar());
+                out.push_str(&self.format_vram_bar(lang));
             }
             if self.rt_status.rollback_active != 0 {
-                out.push_str(&format!(
-                    "\n分辨率确认倒计时：剩余 {} 秒，请在上方选择“确认保留当前分辨率”，超时将自动回退。",
-                    self.rt_status.rollback_remaining_sec
-                ));
+                if zh {
+                    out.push_str(&format!(
+                        "\n分辨率确认倒计时：剩余 {} 秒，请在上方选择“确认保留当前分辨率”，超时将自动回退。",
+                        self.rt_status.rollback_remaining_sec
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "\nDisplay confirmation timer: {}s remaining. Select \"Keep Display Settings\" above or changes will auto-revert.",
+                        self.rt_status.rollback_remaining_sec
+                    ));
+                }
             }
             if self.rt_status.restart_required != 0 {
-                out.push_str("\n提示：已保存包含“需重启游戏”项的修改，重启游戏后完全生效。");
+                out.push_str(tr_lang(
+                    lang,
+                    "\n提示：已保存包含“需重启游戏”项的修改，重启游戏后完全生效。",
+                    "\nNote: Saved changes include \"Restart Required\" settings; restart the game for full effect.",
+                ));
             }
             if !self.status_note.is_empty() {
                 out.push('\n');
@@ -2867,12 +3257,14 @@ impl GfxSettingsUiState {
     }
 
     fn resolve_cstr_ptr(&mut self, hash: u32) -> *const c_char {
-        let Some(text) = self.format_text_for_hash(hash) else {
+        let lang = active_ui_lang();
+        let Some(text) = self.format_text_for_hash_lang(hash, lang) else {
             return std::ptr::null();
         };
         let clean = text.replace('\0', " ");
         let cstr = CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap());
-        let entry = self.text_cache.entry(hash).or_insert_with(|| cstr.clone());
+        let cache_key = ((lang.as_u8() as u64) << 32) | (hash as u64);
+        let entry = self.text_cache.entry(cache_key).or_insert_with(|| cstr.clone());
         if entry.as_bytes() != cstr.as_bytes() {
             *entry = cstr;
         }
@@ -3587,21 +3979,26 @@ fn commit_and_apply_staged(st: &mut GfxSettingsUiState, reason: &str) -> bool {
     };
     st.snapshot = st.staged;
     st.refresh_rt_status_from_native();
+    let lang = active_ui_lang();
     let mut parts = Vec::new();
     if (res & APPLY_RES_SAVED) != 0 {
-        parts.push("已保存至 settings.json");
+        parts.push(tr_lang(lang, "已保存至 settings.json", "Saved to settings.json"));
     }
     if (res & APPLY_RES_ROLLBACK_STARTED) != 0 {
-        parts.push("新分辨率已应用，请在 15 秒内确认");
+        parts.push(tr_lang(
+            lang,
+            "新分辨率已应用，请在 15 秒内确认",
+            "New display mode applied; confirm within 15s",
+        ));
     } else if (res & APPLY_RES_FRAME_RESET) != 0 {
-        parts.push("已触发安全帧边界重建");
+        parts.push(tr_lang(lang, "已触发安全帧边界重建", "Live frame rebuild triggered"));
     } else {
-        parts.push("即时项已生效");
+        parts.push(tr_lang(lang, "即时项已生效", "Immediate settings applied"));
     }
     if (res & APPLY_RES_RESTART_REQ) != 0 {
-        parts.push("含需重启游戏项");
+        parts.push(tr_lang(lang, "含需重启游戏项", "Some changes require a restart"));
     }
-    st.status_note = parts.join("；");
+    st.status_note = parts.join(if lang.is_zh() { "；" } else { "; " });
     st.text_phase ^= 1;
     pc_log!(
         "[GFX_SET] commit_and_apply ({reason}) res={res:#x} preset={} up={} scale={}% res={}x{}",
@@ -3672,7 +4069,11 @@ pub fn on_discard_unapplied(base: usize) {
         let mut st = gfx_state().lock();
         if st.has_unapplied() {
             st.staged = st.snapshot;
-            st.status_note = "已放弃未保存的显示/画质修改。".into();
+            st.status_note = tr(
+                "已放弃未保存的显示/画质修改。",
+                "Discarded unsaved Display/Graphics changes.",
+            )
+            .into();
             st.text_phase ^= 1;
             st.refresh_rt_status_from_native();
             pc_log!("[GFX_SET] discarded unapplied staged changes");
@@ -4051,7 +4452,11 @@ fn execute_gfx_action(action_id: u32, dp_opt: Option<usize>) -> bool {
                 let _ = unsafe { (api.rollback_cmd)(1) };
             }
             st.refresh_rt_status_from_native();
-            st.status_note = "已确认保留当前分辨率与显示设置。".into();
+            st.status_note = tr(
+                "已确认保留当前分辨率与显示设置。",
+                "Confirmed current resolution and display settings.",
+            )
+            .into();
             st.text_phase ^= 1;
             true
         }
@@ -4060,7 +4465,11 @@ fn execute_gfx_action(action_id: u32, dp_opt: Option<usize>) -> bool {
                 let _ = unsafe { (api.rollback_cmd)(2) };
             }
             st.sync_from_native(true);
-            st.status_note = "已立即恢复修改前的分辨率与窗口模式。".into();
+            st.status_note = tr(
+                "已立即恢复修改前的分辨率与窗口模式。",
+                "Reverted to previous resolution and window mode.",
+            )
+            .into();
             st.text_phase ^= 1;
             true
         }
@@ -4142,7 +4551,12 @@ pub unsafe fn try_restore_single(base: usize, dp: *mut u8) -> bool {
         let mut st = gfx_state().lock();
         if let Some(t) = st.tracked_items.iter().find(|t| t.ptr == ptr_u).copied() {
             if st.reset_single_field(t.field) {
-                st.status_note = format!("已将“{}”恢复为 Series X 默认值。", t.field.zh_name());
+                let lang = active_ui_lang();
+                st.status_note = if lang.is_zh() {
+                    format!("已将“{}”恢复为 Series X 默认值。", t.field.zh_name())
+                } else {
+                    format!("Restored \"{}\" to Series X default.", t.field.en_name())
+                };
                 st.text_phase ^= 1;
                 st.refresh_rt_status_from_native();
                 pc_log!("[GFX_SET] restore_single {:?}", t.field);
@@ -4208,7 +4622,11 @@ pub unsafe fn poll_periodic_refresh(base: usize) {
             if st.rt_status.rollback_reverted_seq != st.last_rollback_seq {
                 st.last_rollback_seq = st.rt_status.rollback_reverted_seq;
                 st.sync_from_native(true);
-                st.status_note = "15 秒未确认，已自动回退至原分辨率与窗口模式。".into();
+                st.status_note = tr(
+                    "15 秒未确认，已自动回退至原分辨率与窗口模式。",
+                    "15s timer expired; automatically reverted to previous display mode.",
+                )
+                .into();
                 st.text_phase ^= 1;
                 repop = true;
             } else if prev_rb != st.rt_status.rollback_active {
@@ -4311,7 +4729,8 @@ mod tests {
         assert_eq!(gi_max, 3);
         st.set_stepper_index(GfxField::GlobalIllumination, 3);
         assert_eq!(st.staged.global_illumination_quality, 3);
-        assert!(st.format_stepper_value(GfxField::GlobalIllumination).contains("全分辨率"));
+        assert!(st.format_stepper_value_for_lang(GfxField::GlobalIllumination, 3, UiLang::ZhHans).contains("全分辨率"));
+        assert!(st.format_stepper_value_for_lang(GfxField::GlobalIllumination, 3, UiLang::En).contains("Full-Res RT"));
         st.set_stepper_index(GfxField::GlobalIllumination, 99);
         assert_eq!(st.staged.global_illumination_quality, 3);
 
@@ -4344,71 +4763,171 @@ mod tests {
 
     #[test]
     fn test_zero_missing_cjk_brackets_across_all_labels_options_and_descriptions() {
-        let mut st = GfxSettingsUiState::new();
-        st.session_open = true;
-        st.rt_status.fsr_available = 1;
-        st.rt_status.vram_used_mb = 9800;
-        st.rt_status.vram_budget_mb = 16000;
-        st.rt_status.rollback_active = 1;
-        st.rt_status.rollback_remaining_sec = 12;
-        st.rt_status.restart_required = 1;
+        crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            let mut st = GfxSettingsUiState::new();
+            st.session_open = true;
+            st.rt_status.fsr_available = 1;
+            st.rt_status.vram_used_mb = 9800;
+            st.rt_status.vram_budget_mb = 16000;
+            st.rt_status.rollback_active = 1;
+            st.rt_status.rollback_remaining_sec = 12;
+            st.rt_status.restart_required = 1;
 
-        for (i, &hdr) in SUBHDR_NAMES.iter().enumerate() {
-            assert!(
-                !hdr.contains('「') && !hdr.contains('」') && !hdr.contains('<') && !hdr.contains('>'),
-                "hdr[{i}] has forbidden chars: {hdr}"
+            for (i, &hdr) in SUBHDR_NAMES_ZH.iter().enumerate() {
+                assert!(
+                    !hdr.contains('「') && !hdr.contains('」') && !hdr.contains('<') && !hdr.contains('>'),
+                    "hdr[{i}] has forbidden chars: {hdr}"
+                );
+                assert!(st.format_text_for_hash(H_SUBHDR_BASE + i as u32).is_some());
+            }
+            assert_eq!(st.format_text_for_hash(H_GFX_TAB_TITLE).as_deref(), Some("画质"));
+            assert_eq!(st.format_text_for_hash(H_FOLD_COLLAPSED).as_deref(), Some("已折叠"));
+            assert_eq!(st.format_text_for_hash(H_FOLD_EXPANDED).as_deref(), Some("已展开"));
+            for &f in ALL_FIELDS {
+                let name = st.format_text_for_hash(H_NAME_BASE + f as u32).unwrap();
+                assert!(
+                    !name.contains('「') && !name.contains('」') && !name.contains('<') && !name.contains('>'),
+                    "name {:?}: {name}",
+                    f
+                );
+                let desc = st.format_text_for_hash(st.desc_hash(f)).unwrap();
+                assert!(
+                    !desc.contains('「') && !desc.contains('」') && !desc.contains('<') && !desc.contains('>'),
+                    "desc {:?}: {desc}",
+                    f
+                );
+                let lbl = st.format_stepper_value(f);
+                assert!(
+                    !lbl.contains('「') && !lbl.contains('」') && !lbl.contains('<') && !lbl.contains('>'),
+                    "lbl {:?}: {lbl}",
+                    f
+                );
+            }
+            // Verify NativeValueConverter hash resolution for steppers & fold toggles
+            let conv_preset = gfx_conv_id(GfxField::QuickPreset, 0);
+            let h_preset_3 = resolve_converter_hash(conv_preset, 3);
+            assert_eq!(
+                st.format_text_for_hash(h_preset_3).as_deref(),
+                Some("高 (XSX 原厂)")
             );
-            assert!(st.format_text_for_hash(H_SUBHDR_BASE + i as u32).is_some());
-        }
-        assert_eq!(st.format_text_for_hash(H_GFX_TAB_TITLE).as_deref(), Some("画质"));
-        assert_eq!(st.format_text_for_hash(H_FOLD_COLLAPSED).as_deref(), Some("已折叠"));
-        assert_eq!(st.format_text_for_hash(H_FOLD_EXPANDED).as_deref(), Some("已展开"));
-        for &f in ALL_FIELDS {
-            let name = st.format_text_for_hash(H_NAME_BASE + f as u32).unwrap();
+            let conv_fold = gfx_conv_id(GfxField::ShowAdvancedGfxToggle, 0);
+            assert_eq!(resolve_converter_hash(conv_fold, 0), H_FOLD_COLLAPSED);
+            assert_eq!(resolve_converter_hash(conv_fold, 1), H_FOLD_EXPANDED);
+            let (ch, repop) = st.set_toggle_val(GfxField::ShowAdvancedGfxToggle, true);
+            assert!(ch && repop && st.show_advanced_gfx);
+            // Verify exact count of independent Graphics controls (66 active + 1 locked + 14 expert = 81)
+            let active_gfx_main = ALL_FIELDS
+                .iter()
+                .filter(|&&f| {
+                    let id = f as u32;
+                    (21..=87).contains(&id) && f != GfxField::WaterWaveSimLocked
+                })
+                .count();
+            let expert_cnt = ALL_FIELDS
+                .iter()
+                .filter(|&&f| (89..=102).contains(&(f as u32)))
+                .count();
+            assert_eq!(active_gfx_main, 66);
+            assert_eq!(expert_cnt, 14);
+        });
+    }
+
+    #[test]
+    fn test_english_gfx_settings_pure_ascii_zero_cjk_for_efigs_scaleform() {
+        let assert_pure_efigs_ascii = |ctx: &str, s: &str| {
+            assert!(!s.is_empty(), "{ctx}: empty string");
             assert!(
-                !name.contains('「') && !name.contains('」') && !name.contains('<') && !name.contains('>'),
-                "name {:?}: {name}",
-                f
+                !s.contains('<') && !s.contains('>') && !s.contains('`'),
+                "{ctx}: forbidden Scaleform HTML/backtick char in {s:?}"
             );
-            let desc = st.format_text_for_hash(st.desc_hash(f)).unwrap();
-            assert!(
-                !desc.contains('「') && !desc.contains('」') && !desc.contains('<') && !desc.contains('>'),
-                "desc {:?}: {desc}",
-                f
+            for ch in s.chars() {
+                assert!(
+                    ch == '\n' || (ch.is_ascii() && (ch as u32) >= 0x20 && (ch as u32) <= 0x7E),
+                    "{ctx}: non-ASCII/control char {ch:?} (U+{:04X}) in {s:?} — would render as tofu in gfxfontlib_efigs!",
+                    ch as u32
+                );
+            }
+        };
+
+        crate::pc_i18n::with_test_lang(UiLang::En, || {
+            let mut st = GfxSettingsUiState::new();
+            st.session_open = true;
+            st.rt_status.fsr_available = 1;
+            st.rt_status.fg_available = 1;
+            st.rt_status.fsr_ver_major = 3;
+            st.rt_status.fsr_ver_str[..5].copy_from_slice(b"3.1.0");
+            st.rt_status.fg_ver_major = 3;
+            st.rt_status.fg_ver_str[..5].copy_from_slice(b"3.1.0");
+            st.rt_status.vram_used_mb = 15500;
+            st.rt_status.vram_budget_mb = 16000;
+            st.rt_status.vram_est_delta_mb = 200;
+            st.rt_status.rollback_active = 1;
+            st.rt_status.rollback_remaining_sec = 12;
+            st.rt_status.restart_required = 1;
+            st.displays = parse_displays_text(
+                "0|显示器 1 (2560x1440) DISPLAY1|1920x1080,2560x1440\n1|主显示器 (1920x1080)|1920x1080\n",
             );
-            let lbl = st.format_stepper_value(f);
-            assert!(
-                !lbl.contains('「') && !lbl.contains('」') && !lbl.contains('<') && !lbl.contains('>'),
-                "lbl {:?}: {lbl}",
-                f
-            );
-        }
-        // Verify NativeValueConverter hash resolution for steppers & fold toggles
-        let conv_preset = gfx_conv_id(GfxField::QuickPreset, 0);
-        let h_preset_3 = resolve_converter_hash(conv_preset, 3);
-        assert_eq!(
-            st.format_text_for_hash(h_preset_3).as_deref(),
-            Some("高 (XSX 原厂)")
-        );
-        let conv_fold = gfx_conv_id(GfxField::ShowAdvancedGfxToggle, 0);
-        assert_eq!(resolve_converter_hash(conv_fold, 0), H_FOLD_COLLAPSED);
-        assert_eq!(resolve_converter_hash(conv_fold, 1), H_FOLD_EXPANDED);
-        let (ch, repop) = st.set_toggle_val(GfxField::ShowAdvancedGfxToggle, true);
-        assert!(ch && repop && st.show_advanced_gfx);
-        // Verify exact count of independent Graphics controls (66 active + 1 locked + 14 expert = 81)
-        let active_gfx_main = ALL_FIELDS
-            .iter()
-            .filter(|&&f| {
-                let id = f as u32;
-                (21..=87).contains(&id) && f != GfxField::WaterWaveSimLocked
-            })
-            .count();
-        let expert_cnt = ALL_FIELDS
-            .iter()
-            .filter(|&&f| (89..=102).contains(&(f as u32)))
-            .count();
-        assert_eq!(active_gfx_main, 66);
-        assert_eq!(expert_cnt, 14);
+
+            assert_eq!(st.format_text_for_hash(H_GFX_TAB_TITLE).as_deref(), Some("Graphics"));
+            assert_eq!(st.format_text_for_hash(H_FOLD_COLLAPSED).as_deref(), Some("Collapsed"));
+            assert_eq!(st.format_text_for_hash(H_FOLD_EXPANDED).as_deref(), Some("Expanded"));
+            assert_eq!(SUBHDR_NAMES_EN.len(), SUBHDR_NAMES_ZH.len());
+            for (i, &hdr) in SUBHDR_NAMES_EN.iter().enumerate() {
+                assert_pure_efigs_ascii(&format!("subhdr[{i}]"), hdr);
+                let got = st.format_text_for_hash(H_SUBHDR_BASE + i as u32).unwrap();
+                assert_pure_efigs_ascii(&format!("subhdr_hash[{i}]"), &got);
+            }
+            for &f in ALL_FIELDS {
+                let name = st.format_text_for_hash(H_NAME_BASE + f as u32).unwrap();
+                assert_pure_efigs_ascii(&format!("name({f:?})"), &name);
+                let desc = st.format_text_for_hash(st.desc_hash(f)).unwrap();
+                assert_pure_efigs_ascii(&format!("desc({f:?})"), &desc);
+                let (_, max_v) = st.stepper_spec(f);
+                for v in 0..=max_v {
+                    let opt = st.format_stepper_value_for(f, v as i32);
+                    if !opt.is_empty() {
+                        assert_pure_efigs_ascii(&format!("opt({f:?}={v})"), &opt);
+                    }
+                }
+            }
+            // Check Action button labels (both subpages, dirty & clean, rollback on & off)
+            for sp in [0u8, 1u8] {
+                st.selected_subpage = sp;
+                for &af in &[
+                    GfxField::ActionApply,
+                    GfxField::ActionResetPage,
+                    GfxField::ActionConfirmDisplay,
+                    GfxField::ActionRevertDisplay,
+                ] {
+                    let s = st.format_text_for_hash(st.act_name_hash(af)).unwrap();
+                    assert_pure_efigs_ascii(&format!("action({af:?}, sp={sp})"), &s);
+                }
+            }
+            // Check unavailable FG reasons 1..=5 in English
+            st.rt_status.fg_available = 0;
+            for reason in 1u8..=5u8 {
+                st.rt_status.fg_unavail_reason = reason;
+                let lbl = st.format_stepper_value(GfxField::FrameGenMode);
+                assert_pure_efigs_ascii(&format!("fg_unavail_lbl({reason})"), &lbl);
+                let desc = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
+                assert_pure_efigs_ascii(&format!("fg_unavail_desc({reason})"), &desc);
+            }
+            // Monitor label re-localized cleanly from Chinese DXGI string -> pure ASCII English
+            assert_eq!(st.format_stepper_value_for(GfxField::OutputMonitor, 0), "Display 1 (2560x1440)");
+            assert_eq!(st.format_stepper_value_for(GfxField::OutputMonitor, 1), "Primary Display (1920x1080)");
+        });
+
+        // Verify text_cache keeps distinct non-dangling CString pointers across language switches
+        let mut st = GfxSettingsUiState::new();
+        let ptr_zh = crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            st.resolve_cstr_ptr(H_GFX_TAB_TITLE)
+        });
+        let ptr_en = crate::pc_i18n::with_test_lang(UiLang::En, || {
+            st.resolve_cstr_ptr(H_GFX_TAB_TITLE)
+        });
+        assert_ne!(ptr_zh, ptr_en);
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(ptr_zh) }.to_str().unwrap(), "画质");
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(ptr_en) }.to_str().unwrap(), "Graphics");
     }
 
     #[test]
@@ -4424,82 +4943,88 @@ mod tests {
         st.rt_status.vram_used_mb = 15500;
         st.rt_status.vram_budget_mb = 16000;
         st.rt_status.vram_est_delta_mb = 200;
-        let bar = st.format_vram_bar();
+        let bar = st.format_vram_bar(UiLang::ZhHans);
         assert!(bar.contains("警告"), "expected >95% VRAM warning, got: {bar}");
+        let bar_en = st.format_vram_bar(UiLang::En);
+        assert!(bar_en.contains("Warning") && bar_en.is_ascii(), "got: {bar_en}");
     }
 
     #[test]
     fn test_phase4_frame_gen_default_off_honest_unavailable_and_preset_isolation() {
-        let mut st = GfxSettingsUiState::new();
-        st.session_open = true;
-        // Default OFF
-        assert_eq!(st.staged.frame_gen_mode, 0);
-        // Unavailable -> greyed out, honest Chinese reason, zero 「」, cannot enable
-        for reason in 1u8..=4u8 {
-            st.rt_status.fg_available = 0;
-            st.rt_status.fg_unavail_reason = reason;
-            assert!(!st.is_field_enabled(GfxField::FrameGenMode));
-            assert_eq!(st.stepper_spec(GfxField::FrameGenMode), (0, 0));
-            let val_lbl = st.format_stepper_value(GfxField::FrameGenMode);
-            assert!(val_lbl.contains("不可用"), "reason={reason} lbl={val_lbl}");
-            assert!(!val_lbl.contains('「') && !val_lbl.contains('」'));
-            let desc = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
-            assert!(desc.contains("不可用原因："), "reason={reason} desc={desc}");
-            assert!(!desc.contains('「') && !desc.contains('」'));
-            st.set_stepper_index(GfxField::FrameGenMode, 1);
+        crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            let mut st = GfxSettingsUiState::new();
+            st.session_open = true;
+            // Default OFF
             assert_eq!(st.staged.frame_gen_mode, 0);
-        }
-        // QuickPreset MUST NEVER silently turn FG on
-        st.rt_status.fg_available = 1;
-        st.rt_status.fg_unavail_reason = 0;
-        assert!(st.is_field_enabled(GfxField::FrameGenMode));
-        assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "关闭");
-        for pid in 1u32..=4u32 {
-            st.set_stepper_index(GfxField::QuickPreset, pid);
-            assert_eq!(st.staged.frame_gen_mode, 0, "preset {pid} must not enable FG");
-        }
-        // Explicit toggle ON -> "AMD FSR 帧生成", and graphics reset restores default OFF
-        assert!(st.set_stepper_index(GfxField::FrameGenMode, 1));
-        assert_eq!(st.staged.frame_gen_mode, 1);
-        assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 帧生成");
-        st.selected_subpage = 1;
-        st.reset_current_subpage();
-        assert_eq!(st.staged.frame_gen_mode, 0);
+            // Unavailable -> greyed out, honest Chinese reason, zero 「」, cannot enable
+            for reason in 1u8..=4u8 {
+                st.rt_status.fg_available = 0;
+                st.rt_status.fg_unavail_reason = reason;
+                assert!(!st.is_field_enabled(GfxField::FrameGenMode));
+                assert_eq!(st.stepper_spec(GfxField::FrameGenMode), (0, 0));
+                let val_lbl = st.format_stepper_value(GfxField::FrameGenMode);
+                assert!(val_lbl.contains("不可用"), "reason={reason} lbl={val_lbl}");
+                assert!(!val_lbl.contains('「') && !val_lbl.contains('」'));
+                let desc = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
+                assert!(desc.contains("不可用原因："), "reason={reason} desc={desc}");
+                assert!(!desc.contains('「') && !desc.contains('」'));
+                st.set_stepper_index(GfxField::FrameGenMode, 1);
+                assert_eq!(st.staged.frame_gen_mode, 0);
+            }
+            // QuickPreset MUST NEVER silently turn FG on
+            st.rt_status.fg_available = 1;
+            st.rt_status.fg_unavail_reason = 0;
+            assert!(st.is_field_enabled(GfxField::FrameGenMode));
+            assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "关闭");
+            for pid in 1u32..=4u32 {
+                st.set_stepper_index(GfxField::QuickPreset, pid);
+                assert_eq!(st.staged.frame_gen_mode, 0, "preset {pid} must not enable FG");
+            }
+            // Explicit toggle ON -> "AMD FSR 帧生成", and graphics reset restores default OFF
+            assert!(st.set_stepper_index(GfxField::FrameGenMode, 1));
+            assert_eq!(st.staged.frame_gen_mode, 1);
+            assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 帧生成");
+            st.selected_subpage = 1;
+            st.reset_current_subpage();
+            assert_eq!(st.staged.frame_gen_mode, 0);
+        });
     }
 
     #[test]
     fn test_auto_detected_fsr4_and_fsr3_labels_and_cabi_size() {
-        assert_eq!(PC_SETTINGS_CABI_VER, 3);
-        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 84);
+        crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            assert_eq!(PC_SETTINGS_CABI_VER, 3);
+            assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 84);
 
-        let mut st = GfxSettingsUiState::new();
-        st.session_open = true;
-        st.rt_status.fsr_available = 1;
-        st.rt_status.fg_available = 1;
-        st.staged.upscale_mode = 1;
-        st.staged.frame_gen_mode = 1;
+            let mut st = GfxSettingsUiState::new();
+            st.session_open = true;
+            st.rt_status.fsr_available = 1;
+            st.rt_status.fg_available = 1;
+            st.staged.upscale_mode = 1;
+            st.staged.frame_gen_mode = 1;
 
-        // RDNA4 (RX 9070): FSR 4 (4.1.2) + ML FrameGen (4.0.2)
-        st.rt_status.fsr_ver_major = 4;
-        st.rt_status.fsr_ver_str[..5].copy_from_slice(b"4.1.2");
-        st.rt_status.fg_ver_major = 4;
-        st.rt_status.fg_ver_str[..5].copy_from_slice(b"4.0.2");
-        assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "AMD FSR 4 (4.1.2)");
-        assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 4 帧生成 (4.0.2)");
-        let up_desc = st.format_text_for_hash(st.desc_hash(GfxField::UpscaleMode)).unwrap();
-        assert!(up_desc.contains("当前显卡已识别：AMD FSR 4 (4.1.2)"), "desc={up_desc}");
-        assert!(!up_desc.contains('「') && !up_desc.contains('」'));
-        let fg_desc = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
-        assert!(fg_desc.contains("当前显卡已识别：AMD FSR 4 帧生成 (4.0.2)"), "desc={fg_desc}");
+            // RDNA4 (RX 9070): FSR 4 (4.1.2) + ML FrameGen (4.0.2)
+            st.rt_status.fsr_ver_major = 4;
+            st.rt_status.fsr_ver_str[..5].copy_from_slice(b"4.1.2");
+            st.rt_status.fg_ver_major = 4;
+            st.rt_status.fg_ver_str[..5].copy_from_slice(b"4.0.2");
+            assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "AMD FSR 4 (4.1.2)");
+            assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 4 帧生成 (4.0.2)");
+            let up_desc = st.format_text_for_hash(st.desc_hash(GfxField::UpscaleMode)).unwrap();
+            assert!(up_desc.contains("当前显卡已识别：AMD FSR 4 (4.1.2)"), "desc={up_desc}");
+            assert!(!up_desc.contains('「') && !up_desc.contains('」'));
+            let fg_desc = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
+            assert!(fg_desc.contains("当前显卡已识别：AMD FSR 4 帧生成 (4.0.2)"), "desc={fg_desc}");
 
-        // RX 6000/7000 / NVIDIA RTX fallback: FSR 3.1 (3.1.6) + FSR 3 FG (3.1.6)
-        st.rt_status.fsr_ver_major = 3;
-        st.rt_status.fsr_ver_str = [0; 16];
-        st.rt_status.fsr_ver_str[..5].copy_from_slice(b"3.1.6");
-        st.rt_status.fg_ver_major = 3;
-        st.rt_status.fg_ver_str = [0; 16];
-        st.rt_status.fg_ver_str[..5].copy_from_slice(b"3.1.6");
-        assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "AMD FSR 3.1 (3.1.6)");
-        assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 3 帧生成 (3.1.6)");
+            // RX 6000/7000 / NVIDIA RTX fallback: FSR 3.1 (3.1.6) + FSR 3 FG (3.1.6)
+            st.rt_status.fsr_ver_major = 3;
+            st.rt_status.fsr_ver_str = [0; 16];
+            st.rt_status.fsr_ver_str[..5].copy_from_slice(b"3.1.6");
+            st.rt_status.fg_ver_major = 3;
+            st.rt_status.fg_ver_str = [0; 16];
+            st.rt_status.fg_ver_str[..5].copy_from_slice(b"3.1.6");
+            assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "AMD FSR 3.1 (3.1.6)");
+            assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 3 帧生成 (3.1.6)");
+        });
     }
 }

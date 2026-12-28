@@ -2314,9 +2314,12 @@ fn spawn_watchdog_thread() {
                                     };
                                     if is_pso_compiling_notice {
                                         let shown_n = pso_progress_n_now.saturating_add(hot_done);
-                                        crate::present::set_loading_title(Some(&format!(
-                                            "doomsday — 正在编译着色器 ({shown_n} 条)"
-                                        )));
+                                        let title = if crate::overlay_is_zh_hans() {
+                                            format!("doomsday — 正在编译着色器 ({shown_n} 条)")
+                                        } else {
+                                            format!("doomsday - Compiling shaders ({shown_n})")
+                                        };
+                                        crate::present::set_loading_title(Some(&title));
                                         let since_last_pso = if last_pso_ms_now > 0 {
                                             now_ms.saturating_sub(last_pso_ms_now)
                                         } else {

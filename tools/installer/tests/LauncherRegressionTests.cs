@@ -2673,6 +2673,261 @@ namespace GTA6Launcher
             Assert(staErr == null, "ui_h_sta_suite_completed_without_exception", staErr == null ? "" : staErr.ToString());
         }
 
+        private static void TestLauncherI18n(string workDir) {
+            Console.WriteLine("=== [I18N] Bilingual String Table, System Culture Default, Live Switching, Persistence & Zero-CJK Audit ===");
+
+            LauncherLanguage prevLang = LauncherStrings.Current;
+            CultureInfo prevCultureOv = LauncherForm.SystemUiCultureOverrideForTest;
+            string prevEnvLang = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_LANG");
+            string prevLocalApp = Environment.GetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA");
+
+            try {
+                // 1. Exhaustive string table structural & zero-CJK EN audit
+                List<string> tableIssues;
+                LauncherStrings.AuditStringTable(out tableIssues);
+                Assert(LauncherStrings.AllKeys.Count >= 200 && tableIssues.Count == 0,
+                    "i18n_string_table_parity_placeholders_zero_cjk_zero_brand_leak",
+                    tableIssues.Count == 0 ? ("keys=" + LauncherStrings.AllKeys.Count) : string.Join("; ", tableIssues.ToArray()));
+
+                // 2. Default language resolution from CultureInfo (zh-* -> ZhCn, all others -> EnUs)
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.GetCultureInfo("zh-CN")) == LauncherLanguage.ZhCn, "i18n_culture_zh_cn");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.GetCultureInfo("zh-TW")) == LauncherLanguage.ZhCn, "i18n_culture_zh_tw");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.GetCultureInfo("zh-HK")) == LauncherLanguage.ZhCn, "i18n_culture_zh_hk");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.GetCultureInfo("zh-Hans")) == LauncherLanguage.ZhCn, "i18n_culture_zh_hans");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.GetCultureInfo("zh")) == LauncherLanguage.ZhCn, "i18n_culture_zh_bare");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.GetCultureInfo("en-US")) == LauncherLanguage.EnUs, "i18n_culture_en_us");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.GetCultureInfo("en-GB")) == LauncherLanguage.EnUs, "i18n_culture_en_gb");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.GetCultureInfo("ja-JP")) == LauncherLanguage.EnUs, "i18n_culture_ja_jp_fallback_en");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.GetCultureInfo("de-DE")) == LauncherLanguage.EnUs, "i18n_culture_de_de_fallback_en");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(CultureInfo.InvariantCulture) == LauncherLanguage.EnUs, "i18n_culture_invariant_fallback_en");
+                Assert(LauncherStrings.ResolveDefaultLanguageFromCulture(null) == LauncherLanguage.EnUs, "i18n_culture_null_fallback_en");
+
+                // 3. Language preference parsing, formatting & resolution
+                Assert(LauncherStrings.ParseLanguagePref(null) == LauncherLanguagePref.Auto
+                    && LauncherStrings.ParseLanguagePref("") == LauncherLanguagePref.Auto
+                    && LauncherStrings.ParseLanguagePref("auto") == LauncherLanguagePref.Auto
+                    && LauncherStrings.ParseLanguagePref("system") == LauncherLanguagePref.Auto
+                    && LauncherStrings.ParseLanguagePref("invalid_xyz") == LauncherLanguagePref.Auto,
+                    "i18n_pref_parse_auto_and_fallback");
+                Assert(LauncherStrings.ParseLanguagePref("zh") == LauncherLanguagePref.ZhCn
+                    && LauncherStrings.ParseLanguagePref("zh-CN") == LauncherLanguagePref.ZhCn
+                    && LauncherStrings.ParseLanguagePref("chinese") == LauncherLanguagePref.ZhCn,
+                    "i18n_pref_parse_zh");
+                Assert(LauncherStrings.ParseLanguagePref("en") == LauncherLanguagePref.EnUs
+                    && LauncherStrings.ParseLanguagePref("en-US") == LauncherLanguagePref.EnUs
+                    && LauncherStrings.ParseLanguagePref("English") == LauncherLanguagePref.EnUs,
+                    "i18n_pref_parse_en");
+                Assert(LauncherStrings.ResolveEffectiveLanguage(LauncherLanguagePref.Auto, CultureInfo.GetCultureInfo("zh-CN")) == LauncherLanguage.ZhCn
+                    && LauncherStrings.ResolveEffectiveLanguage(LauncherLanguagePref.Auto, CultureInfo.GetCultureInfo("en-US")) == LauncherLanguage.EnUs
+                    && LauncherStrings.ResolveEffectiveLanguage(LauncherLanguagePref.EnUs, CultureInfo.GetCultureInfo("zh-CN")) == LauncherLanguage.EnUs
+                    && LauncherStrings.ResolveEffectiveLanguage(LauncherLanguagePref.ZhCn, CultureInfo.GetCultureInfo("en-US")) == LauncherLanguage.ZhCn,
+                    "i18n_effective_override_matrix");
+
+                // 4. launcher_prefs.txt roundtrip & legacy backward compatibility
+                var pLegacy = LauncherForm.ParseLauncherPrefsStatic("sens=0.09\ninvert_y=0\ndisplay_mode=auto\nauto_update=1\n");
+                Assert(pLegacy.Language == "auto", "i18n_prefs_legacy_missing_language_defaults_auto");
+                var pEn = new LauncherForm.LauncherPrefsData { Language = "en", DisplayMode = "1920x1080", MouseSens = 0.12 };
+                string txtEn = LauncherForm.FormatLauncherPrefsStatic(pEn);
+                Assert(txtEn.Contains("language=en") && LauncherForm.ParseLauncherPrefsStatic(txtEn).Language == "en",
+                    "i18n_prefs_roundtrip_en");
+                var pZh = new LauncherForm.LauncherPrefsData { Language = "zh" };
+                string txtZh = LauncherForm.FormatLauncherPrefsStatic(pZh);
+                Assert(txtZh.Contains("language=zh") && LauncherForm.ParseLauncherPrefsStatic(txtZh).Language == "zh",
+                    "i18n_prefs_roundtrip_zh");
+
+                // 5. English-mode backend formatters & adapter_probe missing-capability translation
+                LauncherStrings.Current = LauncherLanguage.EnUs;
+                string rawMissing = "100万级着色器可见视图堆(1M ViewHeap)、网格着色器(Mesh Shader)、DXR 1.1 光线追踪、增强屏障(Enhanced Barriers，需显卡驱动支持)、Wave32/Wave64 着色器波操作";
+                string locMissingEn = LauncherStrings.LocalizeProbeMissing(LauncherLanguage.EnUs, rawMissing);
+                string locMissingZh = LauncherStrings.LocalizeProbeMissing(LauncherLanguage.ZhCn, rawMissing);
+                Assert(!LauncherStrings.ContainsCjk(locMissingEn)
+                    && locMissingEn.Contains("Mesh Shaders")
+                    && locMissingEn.Contains("DXR 1.1 Raytracing")
+                    && locMissingEn.Contains("Enhanced Barriers")
+                    && locMissingZh == rawMissing,
+                    "i18n_adapter_probe_missing_localized_en_zero_cjk", locMissingEn);
+
+                bool bm, tw, gw;
+                string ram8En = LauncherForm.FormatRamStatusStatic(8UL * 1024 * 1024 * 1024, 4UL * 1024 * 1024 * 1024, out bm, out tw);
+                string ram16En = LauncherForm.FormatRamStatusStatic(16UL * 1024 * 1024 * 1024, 10UL * 1024 * 1024 * 1024, out bm, out tw);
+                string ram32En = LauncherForm.FormatRamStatusStatic(32UL * 1024 * 1024 * 1024, 22UL * 1024 * 1024 * 1024, out bm, out tw);
+                string gpuNv8En = LauncherForm.FormatGpuAdvisoryNoteStatic(true, 8192, out gw);
+                string exitOomEn = LauncherForm.FormatGameExitErrorStatic(unchecked((int)0xDEAD0001u));
+                string exitOtherEn = LauncherForm.FormatGameExitErrorStatic(unchecked((int)0xC0000005u));
+                string dispHintAutoEn = LauncherForm.FormatDisplayModeHintStatic("auto", 2560, 1440);
+                string dispHintWinEn = LauncherForm.FormatDisplayModeHintStatic("1920x1080", 2560, 1440);
+                string canonDisp, dispErrEn;
+                int dw, dh;
+                bool okAutoEn = LauncherForm.TryParseDisplayModeStatic("Follow Desktop (Auto)", out canonDisp, out dw, out dh, out dispErrEn);
+                bool okBadEn = LauncherForm.TryParseDisplayModeStatic("1921x1080", out canonDisp, out dw, out dh, out dispErrEn);
+                Assert(okAutoEn && canonDisp == "auto" && !okBadEn && !string.IsNullOrEmpty(dispErrEn)
+                    && !LauncherStrings.ContainsCjk(ram8En)
+                    && !LauncherStrings.ContainsCjk(ram16En)
+                    && !LauncherStrings.ContainsCjk(ram32En)
+                    && !LauncherStrings.ContainsCjk(gpuNv8En)
+                    && !LauncherStrings.ContainsCjk(exitOomEn) && exitOomEn.Contains("0xDEAD0001")
+                    && !LauncherStrings.ContainsCjk(exitOtherEn) && exitOtherEn.Contains("0xC0000005")
+                    && !LauncherStrings.ContainsCjk(dispHintAutoEn)
+                    && !LauncherStrings.ContainsCjk(dispHintWinEn)
+                    && !LauncherStrings.ContainsCjk(dispErrEn),
+                    "i18n_en_backend_formatters_zero_cjk");
+
+                // 6. Live WPF LauncherForm STA tests: default OS culture, live toggle, persistence, reload & 7-state zero-CJK audit
+                string i18nDir = Path.Combine(workDir, "i18n_sta");
+                if (Directory.Exists(i18nDir)) Directory.Delete(i18nDir, true);
+                Directory.CreateDirectory(i18nDir);
+                Exception staErr = null;
+
+                var sta = new Thread(delegate() {
+                    try {
+                        Environment.SetEnvironmentVariable("GTA6_LAUNCHER_LANG", null);
+                        string rootPrefsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/'), "launcher_prefs.txt");
+
+                        // 6a. Clean en-US OS -> defaults to English
+                        if (File.Exists(rootPrefsPath)) File.Delete(rootPrefsPath);
+                        string laEn = Path.Combine(i18nDir, "la_en");
+                        Directory.CreateDirectory(laEn);
+                        Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", laEn);
+                        LauncherForm.SystemUiCultureOverrideForTest = CultureInfo.GetCultureInfo("en-US");
+                        var fEn = new LauncherForm(null, null, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                        try {
+                            Assert(fEn.EffectiveLanguage == LauncherLanguage.EnUs
+                                && fEn.LanguagePrefValue == LauncherLanguagePref.Auto
+                                && fEn.Title.StartsWith("doomsday — Installer & Launcher (", StringComparison.Ordinal)
+                                && fEn.LanguageToggleButtonText == "ZH"
+                                && fEn.ConvertButtonText == "Start Convert"
+                                && fEn.PlayButtonText == "Launch Game",
+                                "i18n_sta_default_en_us_os", fEn.Title + "|" + fEn.ConvertButtonText);
+                        } finally {
+                            fEn.Close();
+                        }
+
+                        // 6b. Clean ja-JP OS -> defaults to English
+                        if (File.Exists(rootPrefsPath)) File.Delete(rootPrefsPath);
+                        string laJa = Path.Combine(i18nDir, "la_ja");
+                        Directory.CreateDirectory(laJa);
+                        Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", laJa);
+                        LauncherForm.SystemUiCultureOverrideForTest = CultureInfo.GetCultureInfo("ja-JP");
+                        var fJa = new LauncherForm(null, null, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                        try {
+                            Assert(fJa.EffectiveLanguage == LauncherLanguage.EnUs && fJa.LanguageToggleButtonText == "ZH",
+                                "i18n_sta_default_ja_jp_os_falls_back_en");
+                        } finally {
+                            fJa.Close();
+                        }
+
+                        // 6c. Clean zh-TW OS -> defaults to Chinese, live toggle -> English -> persists -> reload remembers English -> toggle back to Chinese
+                        if (File.Exists(rootPrefsPath)) File.Delete(rootPrefsPath);
+                        string laZh = Path.Combine(i18nDir, "la_zh");
+                        Directory.CreateDirectory(laZh);
+                        Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", laZh);
+                        LauncherForm.SystemUiCultureOverrideForTest = CultureInfo.GetCultureInfo("zh-TW");
+                        var fZh = new LauncherForm(null, null, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                        try {
+                            Assert(fZh.EffectiveLanguage == LauncherLanguage.ZhCn
+                                && fZh.LanguageToggleButtonText == "EN"
+                                && fZh.ConvertButtonText == "开始转译",
+                                "i18n_sta_default_zh_tw_os");
+
+                            // Click top-bar toggle: ZH -> EN (instant, no restart)
+                            fZh.InjectDemoUiStateForVerification("ready");
+                            fZh.ClickLanguageToggleForTest();
+                            Assert(fZh.EffectiveLanguage == LauncherLanguage.EnUs
+                                && fZh.LanguagePrefValue == LauncherLanguagePref.EnUs
+                                && fZh.Title.StartsWith("doomsday — Installer & Launcher (", StringComparison.Ordinal)
+                                && fZh.LanguageToggleButtonText == "ZH"
+                                && fZh.ConvertButtonText == "Start Convert"
+                                && fZh.PlayButtonText == "Launch Game",
+                                "i18n_sta_live_toggle_zh_to_en_instant", fZh.ConvertButtonText + "|" + fZh.PlayButtonText);
+
+                            string prefsFile = Path.Combine(laZh, "doomsday", "launcher_prefs.txt");
+                            Assert(File.Exists(prefsFile) && File.ReadAllText(prefsFile, Encoding.UTF8).Contains("language=en"),
+                                "i18n_sta_live_toggle_persisted_en");
+
+                            // Exhaustive zero-CJK + zero-forbidden-brand audit across all 7 UI states in English mode
+                            string[] demoStates = new string[] { "ready", "converting", "config", "log", "alert", "complete" };
+                            for (int si = 0; si < demoStates.Length; si++) {
+                                fZh.InjectDemoUiStateForVerification(demoStates[si]);
+                                string vis = fZh.CollectAllUiVisibleTextForAudit();
+                                bool hasCjk = LauncherStrings.ContainsCjk(vis);
+                                if (demoStates[si] == "log" && LauncherStrings.ContainsCjk(fZh.LogText)) hasCjk = true;
+                                bool hasForbidden = vis.IndexOf("GTA VI", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || vis.IndexOf("GTA6", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || vis.IndexOf("Rockstar", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || vis.IndexOf("doomsdy", StringComparison.OrdinalIgnoreCase) >= 0;
+                                Assert(!hasCjk && !hasForbidden && Math.Abs(fZh.Width - 960.0) < 0.1 && Math.Abs(fZh.Height - 580.0) < 0.1,
+                                    "i18n_sta_en_zero_cjk_state_" + demoStates[si],
+                                    hasCjk ? FindFirstCjkLineForTest(vis + "\n" + fZh.LogText) : "");
+                            }
+
+                            // Config language ComboBox switching (Auto / ZhCn / EnUs)
+                            Assert(fZh.LanguageComboCount == 3, "i18n_sta_config_language_combo_has_3_items");
+                            fZh.SelectLanguageComboIndexForTest(0); // Auto -> zh-TW OS -> Chinese
+                            Assert(fZh.LanguagePrefValue == LauncherLanguagePref.Auto && fZh.EffectiveLanguage == LauncherLanguage.ZhCn,
+                                "i18n_sta_combo_select_auto_follows_zh_os");
+                            fZh.SelectLanguageComboIndexForTest(2); // Explicit English
+                            Assert(fZh.LanguagePrefValue == LauncherLanguagePref.EnUs && fZh.EffectiveLanguage == LauncherLanguage.EnUs,
+                                "i18n_sta_combo_select_explicit_en");
+
+                            // Help modal zero-CJK audit in English mode
+                            fZh.InjectDemoUiStateForVerification("ready");
+                            fZh.SetHelpModalVisible(true, false);
+                            string visHelp = fZh.CollectAllUiVisibleTextForAudit();
+                            Assert(!LauncherStrings.ContainsCjk(visHelp) && fZh.IsHelpModalOpen,
+                                "i18n_sta_en_zero_cjk_help_modal",
+                                LauncherStrings.ContainsCjk(visHelp) ? FindFirstCjkLineForTest(visHelp) : "");
+                            fZh.SetHelpModalVisible(false, false);
+                        } finally {
+                            fZh.Close();
+                        }
+
+                        // 6d. Reload new LauncherForm on zh-CN OS (with only LocalAppData prefs, root prefs deleted) -> persisted language=en wins over OS culture
+                        if (File.Exists(rootPrefsPath)) File.Delete(rootPrefsPath);
+                        var fReload = new LauncherForm(null, null, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                        try {
+                            Assert(fReload.EffectiveLanguage == LauncherLanguage.EnUs
+                                && fReload.LanguagePrefValue == LauncherLanguagePref.EnUs
+                                && fReload.ConvertButtonText == "Start Convert",
+                                "i18n_sta_reload_persisted_en_overrides_zh_os");
+
+                            // Live switch EN -> ZH persists language=zh
+                            fReload.ClickLanguageToggleForTest();
+                            Assert(fReload.EffectiveLanguage == LauncherLanguage.ZhCn
+                                && fReload.LanguagePrefValue == LauncherLanguagePref.ZhCn
+                                && fReload.ConvertButtonText == "开始转译"
+                                && fReload.LanguageToggleButtonText == "EN",
+                                "i18n_sta_live_toggle_en_to_zh_instant");
+                            string prefsFile = Path.Combine(laZh, "doomsday", "launcher_prefs.txt");
+                            Assert(File.ReadAllText(prefsFile, Encoding.UTF8).Contains("language=zh"),
+                                "i18n_sta_live_toggle_persisted_zh");
+                        } finally {
+                            fReload.Close();
+                            if (File.Exists(rootPrefsPath)) File.Delete(rootPrefsPath);
+                        }
+                    } catch (Exception ex) {
+                        staErr = ex;
+                    }
+                });
+                sta.SetApartmentState(ApartmentState.STA);
+                sta.Start();
+                sta.Join();
+                Assert(staErr == null, "i18n_sta_suite_completed_without_exception", staErr == null ? "" : staErr.ToString());
+            } finally {
+                Environment.SetEnvironmentVariable("GTA6_LAUNCHER_LANG", prevEnvLang);
+                Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", prevLocalApp);
+                LauncherForm.SystemUiCultureOverrideForTest = prevCultureOv;
+                LauncherStrings.Current = prevLang;
+            }
+        }
+
+        private static string FindFirstCjkLineForTest(string text) {
+            if (string.IsNullOrEmpty(text)) return "";
+            foreach (string line in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)) {
+                if (LauncherStrings.ContainsCjk(line)) return line;
+            }
+            return "";
+        }
+
         public static int Main(string[] args) {
             Console.OutputEncoding = Encoding.UTF8;
             if (args != null && args.Length > 0 && args[0] == "--step5-worker-double") {
@@ -2688,6 +2943,10 @@ namespace GTA6Launcher
             }
             Directory.CreateDirectory(workDir);
 
+            // Pin legacy 227 Chinese assertions deterministically regardless of host OS UI culture
+            LauncherForm.SystemUiCultureOverrideForTest = CultureInfo.GetCultureInfo("zh-CN");
+            LauncherStrings.Current = LauncherLanguage.ZhCn;
+
             TestIssue2Step5Coordination(workDir);
             TestR50Step5EarlySuccessAndInterleaving(workDir);
             TestCoreLauncherGuardrails(workDir);
@@ -2695,6 +2954,7 @@ namespace GTA6Launcher
             TestDisplayModeAndUnifiedPrefs();
             TestAutoUpdateCoreAndSecurity(workDir);
             TestDirectionHUiAndAnimations(workDir);
+            TestLauncherI18n(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "LAUNCHER_REGRESSION_SUMMARY passed={0} failed={1}", _passed, _failed));
