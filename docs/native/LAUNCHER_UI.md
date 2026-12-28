@@ -90,3 +90,10 @@
 | 偏好配置与迁移（`launcher_prefs.txt` / `%LocalAppData%\doomsday`） | **无变更** | 字段格式与旧目录（`doomsdy`、`GTA6NativePC`）一次性迁移逻辑原样保留 |
 | 自更新与重链接/转译后端（Step 1–8 / DAG / PSO / NVAPI / 日志导出） | **无变更** | `Program.cs` 仅替换 UI 层绑定，后端管线零改动 |
 | `tools/installer/tests/run_launcher_tests.ps1` | **已更新** | 同步 WPF 编译引用与 `LauncherDirectionH.cs`，并跑全 205 项测试 |
+
+## 界面语言（中文 / English）
+
+- `启动` 主舞台右上角的按钮切换中英文，按钮上写的是点击后切换到的语言。切换时重建控件树（`SwitchLanguage` → `BuildUiTree`），不需要重启；转译或游戏运行期间按钮禁用。
+- 选择保存为 `launcher_prefs.txt` 的 `language=zh|en`。用户没有选过时跟随 Windows 显示语言：中文系统为中文，其他为英文。
+- 文本表在 `tools/installer/LauncherLocalization.cs`，以中文原文为键。新增界面、错误或日志文本时写 `Loc.T("中文")` 并在表中补英文；缺少英文条目时显示中文。不要把 `Loc.T` 的结果缓存到静态字段，否则切换后不会更新。
+- 文件名（`doomsday启动器.exe`、`使用教程.txt`）不翻译；切换前已写入的日志行保持原语言；子工具自身的输出不翻译。
