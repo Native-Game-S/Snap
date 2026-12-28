@@ -37,6 +37,8 @@ pub const CSETTINGS_SIZE: usize = 0x6F8;
 
 const RVA_APPLY_GRAPHICS_SETTINGS: usize = 0x0224_34a0;
 const RVA_NEEDS_RESET: usize = 0x0224_48c0;
+/// Settings page object while one is open, null otherwise (`0x023a59f9` clears it).
+const RVA_OPEN_SETTINGS_PAGE_PTR: usize = 0x078a_ef40;
 const RVA_REBUILD_ALL_SAMPLERS: usize = 0x0247_5f80;
 const RVA_DOF_MANAGER_PTR: usize = 0x09e2_4e70;
 const RVA_DOF_IMPL_PTR: usize = 0x07b9_43c8;
@@ -48,8 +50,11 @@ const RVA_DOF_IMPL_PTR: usize = 0x07b9_43c8;
 ///   -> `CSettingsManager::ApplyPendingSettings 0x022429d0`, ..., `cb#11` = `0x03292f80`
 ///   -> `0x00cc38a0` CSM/alpha-tinted/ptfx RT rebuild).
 const RVA_DEVICE_RESET_MGR: usize = 0x075d_e450;
+const RVA_DEVICE_RESET_PENDING: usize = 0x075d_e420;
 const RVA_DEVICE_RESET_IN_PROGRESS: usize = 0x075d_e421;
 const RVA_REQUEST_DEVICE_RESET: usize = 0x0247_3670;
+/// RAGE's render-thread flush: runs four empty frames, each waited for by the main thread.
+const RVA_FLUSH_RENDER_THREAD: usize = 0x023c_a960;
 
 unsafe extern "system" {
     fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
@@ -1960,7 +1965,7 @@ pub unsafe fn capture_and_dump_csettings_orig_117(settings: *const u8) {
 /// - At **boot** (`present::current_frame() == 0` and `!IN_LIVE_RUNTIME_APPLY`), ALL active
 ///   overrides (including the 25 Restart-Only boot-pool / RT-init / unverified-NeedsReset fields)
 ///   are applied cleanly before engine pools are initialized.
-/// - During **live runtime** (`IN_LIVE_RUNTIME_APPLY == true`), `tick_live_runtime` has already
+/// - During **live runtime** (`IN_LIVE_RUNTIME_APPLY == true`), `apply_pending_live` has already
 ///   populated `pending_cs` via `write_flat_non_restart_to_csettings`, so we return 0 without
 ///   clobbering boot-only fields or re-overwriting cleared defaults.
 /// - If RAGE itself re-invokes `apply_settings_rage` after frame 0 (`current_frame() > 0`),
@@ -2186,13 +2191,13 @@ fn live_switch_plan() -> Option<&'static LiveSwitchPlan> {
         .as_ref()
 }
 
-/// Default-OFF runtime verification probe called once per 3D Present frame after world anchor.
+/// Default-OFF runtime verification probe called once per main-thread sync after world anchor.
 /// Zero cost (single `OnceLock` load) when `GTA6_DIAG_LIVE_SWITCH` is unset.
 pub fn diag_tick_live_switch(exe_base: usize, wf_cur: u64, anchor_sec: f64) {
     let Some(plan) = live_switch_plan() else {
         return;
     };
-    if exe_base == 0 || anchor_sec < 3.0 {
+    if exe_base == 0 || anchor_sec < 3.0 || unsafe { device_reset_busy(exe_base) } {
         return;
     }
     let step = LIVE_SWITCH_STEP.load(Ordering::Relaxed);
@@ -2304,12 +2309,14 @@ pub fn diag_tick_live_switch(exe_base: usize, wf_cur: u64, anchor_sec: f64) {
         } else {
             // Synchronized Frame Reset via RAGE's native `g_DeviceResetMgr->RequestDeviceReset`
             // (`0x02473670`), identical to `CSettingsManager::RequestApplySettings (0x02244bf0)`.
-            *mgr_ptr.add(0x248b) = 1;
-            *mgr_ptr.add(0x2489) = 1;
-            PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
-            request_native_device_reset(exe_base);
+            reset_with_render_thread_drained(exe_base, || {
+                *mgr_ptr.add(0x248b) = 1;
+                *mgr_ptr.add(0x2489) = 1;
+                PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
+                request_native_device_reset(exe_base);
+            });
             safety::log_line(&format!(
-                "[DIAG_LIVE_SWITCH] step={}/{} {}={val_str} needs_reset={needs_reset} csm_rt={} queued native RequestDeviceReset(0x02473670)",
+                "[DIAG_LIVE_SWITCH] step={}/{} {}={val_str} needs_reset={needs_reset} csm_rt={} ran native RequestDeviceReset(0x02473670)",
                 step + 1,
                 plan.cycles,
                 plan.field,
@@ -3502,6 +3509,66 @@ unsafe fn write_flat_non_restart_to_csettings(settings: *mut u8, f: &PcSettingsF
     // all 25 Restart-Only fields (BVH, RT-shad, static pools, unverified NeedsReset) are skipped here.
 }
 
+/// `CSettings` fields `(offset, size)` a live apply writes: the set in
+/// `write_flat_non_restart_to_csettings` plus scaling mode and output size.
+#[rustfmt::skip]
+const LIVE_APPLY_FIELDS: [(usize, usize); 53] = [
+    (0x2c8, 4), (0x4a0, 4), (0x4a8, 4), (0x4b4, 4), (0x4c0, 4), (0x4d0, 4),
+    (0x4f4, 4), (0x4fc, 1), (0x500, 4), (0x50c, 4), (0x514, 4), (0x520, 4),
+    (0x524, 4), (0x528, 4), (0x52c, 4), (0x530, 4), (0x534, 4), (0x538, 4),
+    (0x53c, 4), (0x540, 4), (0x544, 4), (0x548, 4), (0x54c, 4), (0x550, 4),
+    (0x554, 4), (0x558, 4), (0x55c, 4), (0x560, 4), (0x564, 4), (0x568, 4),
+    (0x56c, 1), (0x570, 4), (0x574, 4), (0x591, 1), (0x594, 4), (0x59c, 4),
+    (0x5a0, 1), (0x5a4, 4), (0x5a9, 1), (0x5ac, 4), (0x5b0, 1), (0x5c8, 4),
+    (0x5d0, 4), (0x5d4, 4), (0x5e0, 4), (0x5f0, 4), (0x5f4, 4), (0x608, 4),
+    (0x614, 4), (0x61c, 4), (0x620, 4), (0x654, 4), (0x658, 4),
+];
+
+/// Copies the live-apply fields from `src` to `dst` and returns how many differed.
+unsafe fn copy_live_apply_fields(dst: *mut u8, src: *const u8) -> usize {
+    let mut changed = 0;
+    for (off, len) in LIVE_APPLY_FIELDS {
+        unsafe {
+            let from = std::slice::from_raw_parts(src.add(off), len);
+            let to = std::slice::from_raw_parts_mut(dst.add(off), len);
+            if from != to {
+                to.copy_from_slice(from);
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
+/// Brings the open settings page up to date with what a live apply just made active.
+///
+/// The page takes two `CSettings` copies when it opens: `+0x10` is the edited one and `+0x708`
+/// the one "discard" restores (`0x023a7180`). On close `0x023a59c0` compares `+0x10` with the
+/// active settings and, if they differ, `0x023a5b40` keeps five active fields and submits the
+/// rest of the page's copy. With a stale copy that puts the previous preset back.
+unsafe fn sync_open_settings_page(exe_base: usize, active_cs: *const u8) {
+    let page = unsafe { *((exe_base + RVA_OPEN_SETTINGS_PAGE_PTR) as *const *mut u8) };
+    if page.is_null() {
+        return;
+    }
+    unsafe {
+        let (edited, original) = (page.add(0x10), page.add(0x708));
+        // First option group's vtable: same class, so all three must agree.
+        let group_vt = |cs: *const u8| *(cs.add(0x10) as *const usize);
+        if group_vt(edited) != group_vt(active_cs) || group_vt(original) != group_vt(active_cs) {
+            safety::log_line(
+                "[PcSettings][Live] WARN: settings page layout not recognised, not synced",
+            );
+            return;
+        }
+        let edited_n = copy_live_apply_fields(edited, active_cs);
+        let original_n = copy_live_apply_fields(original, active_cs);
+        safety::log_line(&format!(
+            "[PcSettings][Live] settings page copies synced (edited={edited_n} original={original_n} fields)"
+        ));
+    }
+}
+
 fn execute_display_revert(prev: DisplayPrevState, reason: &str) {
     let defs = series_x_defaults_flat();
     let mut cur_flat = settings_v2_to_flat(&active_settings(), &defs);
@@ -3539,9 +3606,8 @@ fn execute_display_revert(prev: DisplayPrevState, reason: &str) {
 }
 
 /// Runs once per Present frame (both Main Menu and 3D Pause Menu) outside `SWAP_CHAIN.lock()`
-/// to tick the 15s display rollback timer and apply any queued live graphics/display updates.
-pub fn tick_live_runtime(exe_base: usize) {
-    // 1. Check 15s resolution rollback expiration
+/// to tick the 15s display rollback timer. Queued updates are applied by `on_main_sync`.
+pub fn tick_display_rollback() {
     let expired = {
         let mut rb = ROLLBACK_STATE.lock();
         rb.poll_timeout(monotonic_ms())
@@ -3549,12 +3615,56 @@ pub fn tick_live_runtime(exe_base: usize) {
     if let Some(prev) = expired {
         execute_display_revert(prev, "15s_timeout");
     }
+}
 
-    // 2. Drain pending live apply (defer by 1 frame if ExecuteDeviceReset is already in flight)
-    if exe_base == 0 {
+/// RAGE main thread, right after its per-frame sync with the render thread (`0x023cf6a0`):
+/// the last frame is handed over and the next one is not being recorded yet.
+///
+/// The render thread tests the reset request twice per frame: at `0x023cf537`, before it
+/// releases the main thread, and at `0x023cf562`, after Present. A request that first shows up
+/// at the second test runs the reset while the main thread records the next frame, which is then
+/// drawn with objects the reset destroyed. DLSS-G and Reflex lengthen the Present in between.
+/// See `reset_with_render_thread_drained`.
+pub fn on_main_sync() {
+    let exe_base = crate::big0::exe_base();
+    apply_pending_live(exe_base);
+    if live_switch_plan().is_some()
+        && let Some(anc_s) = crate::present::secs_since_world_anchor()
+    {
+        let wf = crate::present::WORLD_FRAME_COUNT.load(Ordering::Relaxed);
+        diag_tick_live_switch(exe_base, wf, anc_s);
+    }
+}
+
+/// Raises a device reset with no recorded frame outstanding. Main thread only.
+///
+/// The first flush retires every recorded frame. The second holds the main thread until the
+/// render thread has run the reset, whichever of its two tests picks the request up.
+unsafe fn reset_with_render_thread_drained(exe_base: usize, raise: impl FnOnce()) {
+    let flush: unsafe extern "C" fn(u8) =
+        unsafe { std::mem::transmute(exe_base + RVA_FLUSH_RENDER_THREAD) };
+    unsafe { flush(1) };
+    raise();
+    unsafe { flush(1) };
+    if unsafe { device_reset_busy(exe_base) } {
+        safety::log_line("[PcSettings][Live] WARN: device reset still outstanding after flush");
+    }
+}
+
+/// True from `RequestDeviceReset` until `ExecuteDeviceReset` is over: the render thread may be
+/// reading the staged `CSettings`, so they must not be rewritten.
+unsafe fn device_reset_busy(exe_base: usize) -> bool {
+    [RVA_DEVICE_RESET_PENDING, RVA_DEVICE_RESET_IN_PROGRESS]
+        .iter()
+        .any(|&rva| unsafe { std::ptr::read_volatile((exe_base + rva) as *const u8) } != 0)
+}
+
+/// Drains the queued live apply, or leaves it for a later frame while a reset is outstanding.
+fn apply_pending_live(exe_base: usize) {
+    if exe_base == 0 || PENDING_LIVE_APPLY.lock().is_none() {
         return;
     }
-    if unsafe { *((exe_base + RVA_DEVICE_RESET_IN_PROGRESS) as *const u8) } != 0 {
+    if unsafe { device_reset_busy(exe_base) } {
         return;
     }
     let Some(req) = PENDING_LIVE_APPLY.lock().take() else {
@@ -3597,19 +3707,23 @@ pub fn tick_live_runtime(exe_base: usize) {
             if needs_reset != 0 || csm_rt_changed || req.force_frame_reset {
                 // Stage pending_cs (`mgr+0x1638`) and trigger RAGE's native synchronized Device Reset
                 // (`g_DeviceResetMgr->RequestDeviceReset 0x02473670`) instead of calling
-                // `ApplyPendingSettings(0x022429d0)` off-sync on the Present thread. That guarantees
+                // `ApplyPendingSettings(0x022429d0)` directly. That guarantees
                 // render/update worker threads pause at the frame barrier and ALL 48 subsystem reset
                 // callbacks (`cb#0` ApplyPendingSettings .. `cb#11` CSM RT rebuild .. `cb#47`) run
                 // atomically in dependency order with zero NULL RT races.
-                *mgr_ptr.add(0x248b) = 1;
-                *mgr_ptr.add(0x2489) = 1;
-                PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
-                request_native_device_reset(exe_base);
-                safety::log_line(&format!(
-                    "[PcSettings][Live] queued native RequestDeviceReset(0x02473670) (needs_reset={needs_reset} csm_rt={} force={})",
-                    u8::from(csm_rt_changed),
-                    u8::from(req.force_frame_reset)
-                ));
+                reset_with_render_thread_drained(exe_base, || {
+                    *mgr_ptr.add(0x248b) = 1;
+                    *mgr_ptr.add(0x2489) = 1;
+                    PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
+                    request_native_device_reset(exe_base);
+                    safety::log_line(&format!(
+                        "[PcSettings][Live] queued native RequestDeviceReset(0x02473670) (needs_reset={needs_reset} csm_rt={} force={} drained=1 tid={})",
+                        u8::from(csm_rt_changed),
+                        u8::from(req.force_frame_reset),
+                        windows_sys::Win32::System::Threading::GetCurrentThreadId()
+                    ));
+                });
+                safety::log_line("[PcSettings][Live] device reset flush returned to main thread");
             } else {
                 write_flat_non_restart_to_csettings(active_cs, &req.flat);
                 let fn_apply: unsafe extern "C" fn(*mut u8, u8) =
@@ -3621,6 +3735,7 @@ pub fn tick_live_runtime(exe_base: usize) {
                     "[PcSettings][Live] applied via Immediate ApplyGraphicsSettings(0x022434a0) DONE",
                 );
             }
+            sync_open_settings_page(exe_base, active_cs);
         }
     }
 
@@ -4324,6 +4439,136 @@ mod tests {
         assert_eq!(v2_def.graphics.csm_quality, None);
         assert_eq!(v2_def.graphics.global_illumination_quality, None);
         assert_eq!(v2_def.graphics.bvh_quality, None);
+    }
+
+    #[test]
+    fn live_apply_waits_for_outstanding_device_reset() {
+        // [0] = reset pending (0x075de420), [1] = reset in progress (0x075de421)
+        let mut flags = [0u8; 2];
+        let base = flags.as_mut_ptr() as usize - RVA_DEVICE_RESET_PENDING;
+        assert!(!unsafe { device_reset_busy(base) });
+        *PENDING_LIVE_APPLY.lock() = Some(PendingLiveApply {
+            flat: series_x_defaults_flat(),
+            rebuild_samplers: false,
+            update_dof: false,
+            force_frame_reset: false,
+        });
+        for i in 0..2 {
+            unsafe { ((base + RVA_DEVICE_RESET_PENDING + i) as *mut u8).write_volatile(1) };
+            assert!(unsafe { device_reset_busy(base) });
+            apply_pending_live(base);
+            assert!(PENDING_LIVE_APPLY.lock().is_some(), "must stay queued");
+            unsafe { ((base + RVA_DEVICE_RESET_PENDING + i) as *mut u8).write_volatile(0) };
+        }
+        // The Present-side tick never consumes it.
+        tick_display_rollback();
+        assert!(PENDING_LIVE_APPLY.lock().is_some());
+        // No settings manager exists here, so draining writes nothing.
+        apply_pending_live(base);
+        assert!(PENDING_LIVE_APPLY.lock().is_none());
+    }
+
+    #[test]
+    fn device_reset_is_raised_between_two_render_thread_flushes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        static CALLS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+        extern "C" fn flush(force: u8) {
+            CALLS.lock().push(format!("flush({force})"));
+        }
+        unsafe {
+            // A reserved range stands in for the EXE image: only the two pages used are committed.
+            let base = VirtualAlloc(
+                std::ptr::null(),
+                RVA_DEVICE_RESET_PENDING + 0x1000,
+                MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8;
+            assert!(!base.is_null());
+            for rva in [RVA_FLUSH_RENDER_THREAD, RVA_DEVICE_RESET_PENDING] {
+                let page = base.add(rva & !0xfff).cast();
+                assert!(!VirtualAlloc(page, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            }
+            // mov rax, imm64; jmp rax
+            let code = base.add(RVA_FLUSH_RENDER_THREAD);
+            code.cast::<[u8; 2]>().write([0x48, 0xb8]);
+            code.add(2).cast::<usize>().write_unaligned(flush as *const () as usize);
+            code.add(10).cast::<[u8; 2]>().write([0xff, 0xe0]);
+
+            reset_with_render_thread_drained(base as usize, || CALLS.lock().push("raise".into()));
+            assert_eq!(*CALLS.lock(), ["flush(1)", "raise", "flush(1)"]);
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn live_apply_fields_match_what_the_live_apply_writes() {
+        let mut f = series_x_defaults_flat();
+        f.global_illumination_quality = 1;
+        // Bytes the writer leaves alone keep both fill patterns.
+        let written = |fill: u8| {
+            let mut cs = vec![fill; CSETTINGS_SIZE];
+            cs[0x4a8..0x4ac].fill(0);
+            unsafe { write_flat_non_restart_to_csettings(cs.as_mut_ptr(), &f) };
+            cs
+        };
+        let (a, b) = (written(0x5a), written(0xa5));
+        let mut expected: Vec<usize> = (0..CSETTINGS_SIZE).filter(|&i| a[i] == b[i]).collect();
+        // `apply_pending_live` writes these three itself.
+        expected.extend([0x594, 0x654, 0x658].iter().flat_map(|&o| o..o + 4));
+        expected.sort_unstable();
+        let mut listed: Vec<usize> = LIVE_APPLY_FIELDS
+            .iter()
+            .flat_map(|&(o, n)| o..o + n)
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn open_settings_page_follows_live_apply() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        unsafe {
+            let size = RVA_OPEN_SETTINGS_PAGE_PTR + 0x1000;
+            let base =
+                VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!base.is_null());
+            let slot = base.add(RVA_OPEN_SETTINGS_PAGE_PTR);
+            let slot_page = slot.sub(RVA_OPEN_SETTINGS_PAGE_PTR & 0xfff);
+            assert!(!VirtualAlloc(slot_page.cast(), 0x1000, MEM_COMMIT, PAGE_READWRITE).is_null());
+
+            let mut active = vec![0u64; CSETTINGS_SIZE / 8];
+            let active = active.as_mut_ptr().cast::<u8>();
+            active.add(0x10).cast::<usize>().write(0x1234);
+            active.add(0x4a0).cast::<i32>().write(2);
+            // Page closed: nothing to do.
+            sync_open_settings_page(base as usize, active);
+
+            let mut page = vec![0u64; (0x708 + CSETTINGS_SIZE) / 8];
+            let page = page.as_mut_ptr().cast::<u8>();
+            slot.cast::<*mut u8>().write(page);
+            for copy in [0x10, 0x708] {
+                page.add(copy + 0x4a0).cast::<i32>().write(3);
+                // Not a live-apply field: the player's own pending edit.
+                page.add(copy + 0x170).cast::<i32>().write(7);
+            }
+            // Unknown layout: left untouched.
+            sync_open_settings_page(base as usize, active);
+            assert_eq!(page.add(0x10 + 0x4a0).cast::<i32>().read(), 3);
+
+            for copy in [0x10, 0x708] {
+                page.add(copy + 0x10).cast::<usize>().write(0x1234);
+            }
+            sync_open_settings_page(base as usize, active);
+            for copy in [0x10, 0x708] {
+                assert_eq!(page.add(copy + 0x4a0).cast::<i32>().read(), 2);
+                assert_eq!(page.add(copy + 0x170).cast::<i32>().read(), 7);
+            }
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[test]

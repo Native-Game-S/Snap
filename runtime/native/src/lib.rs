@@ -372,7 +372,7 @@ pub extern "C" fn gta6_native_note_platform_io(kind: u32, bytes: u64, us: u64) {
 }
 
 /// Called by `doomsday_platform` once per main update, right before input is sampled.
-/// One atomic load unless an NVIDIA Reflex session is live.
+/// Runs the Reflex sleep (NVIDIA session only).
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_native_reflex_sim_start() {
     streamline::on_simulation_start();
@@ -939,14 +939,19 @@ pub unsafe extern "C" fn gta6_native_sr_clear_radiance(ctx: *mut u8, mode: u32) 
     unsafe { cmdlist::sr_clear_radiance(ctx, mode) };
 }
 
+/// Main thread's per-frame sync with the render thread, called from `0x008126a2`. Applies queued
+/// live settings once it returns, and times it when profiling is on.
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_native_diag_main_sync(wait_flag: u8) -> u64 {
     let orig: extern "C" fn(u8) -> u64 =
         unsafe { std::mem::transmute(big0::exe_base() + 0x023c_f6a0) };
-    if !profile::enabled() {
-        return orig(wait_flag);
-    }
-    profile::wrap_main_sync(orig, wait_flag)
+    let ret = if profile::enabled() {
+        profile::wrap_main_sync(orig, wait_flag)
+    } else {
+        orig(wait_flag)
+    };
+    pc_settings::on_main_sync();
+    ret
 }
 
 #[unsafe(no_mangle)]

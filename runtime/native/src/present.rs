@@ -6036,12 +6036,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
     drop(sc_guard);
     {
         let eb = crate::big0::exe_base();
-        crate::pc_settings::tick_live_runtime(eb);
+        crate::pc_settings::tick_display_rollback();
         if wf_cur > 0 {
             crate::pc_settings::maybe_apply_native_dof(eb);
-            if let Some(anc_s) = secs_since_world_anchor() {
-                crate::pc_settings::diag_tick_live_switch(eb, wf_cur, anc_s);
-            }
         }
     }
     PERF_PRESENT_US.fetch_add(t_pres.elapsed().as_micros() as u64, Ordering::Relaxed);
