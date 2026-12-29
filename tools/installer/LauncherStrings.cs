@@ -411,7 +411,7 @@ namespace GTA6Launcher {
             Add("cfg.upd.check", "检查更新", "Check Updates");
             Add("cfg.upd.apply", "↻ 重启更新", "↻ Restart");
             Add("cfg.upd.cur_ver", "当前版本：{0}", "Version: {0}");
-            Add("cfg.upd.disabled_ver", "当前版本：{0}（自动更新已关闭，新版请手动下载覆盖）", "Version: {0} (Auto-update disabled; download new releases manually)");
+            Add("cfg.upd.disabled_ver", "当前版本：{0}（不自动更新，请点「检查更新」手动更新）", "Version: {0} (Auto-update off; click Check Updates to update)");
 
             Add("cfg.kicker.hw", "03 // 环境与硬件检测", "03 // ENVIRONMENT & HARDWARE");
             Add("cfg.hw.checking", "检测中…", "Checking…");

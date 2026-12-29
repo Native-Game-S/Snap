@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.1.3a`)**: **Urgent Launcher Hotfix (Zero-Recook Upgrade from `0.1.3`)** — (1) **Removed Online Auto-Update**: disables startup/interactive auto-update checks, hides auto-update controls & top pill, and cleans leftover `update\` folders on launch (download future releases manually from Releases); (2) **Duplicate ~290 GB Cooked Install Guard**: detects both complete and partial/interrupted cooked installs across sibling folders and local drives to auto-reuse them, and prompts before converting into an empty folder with one-click cleanup of the old cooked install (**strictly preserving `build\saves\` and `build\playtests\`**) or switching to the existing folder; (3) **Automatic Stale Temp Cleanup & Delete-Before-Recook**: cleans leftover `*.pc_tmp / *.v2_tmp / *.v2_bak / *.copy_tmp / build\tools_tmp` and obsolete legacy binaries/PSO caches automatically, and deletes obsolete target files before recooking in Steps 2–8 to prevent 2× peak disk usage. Full `0.1.3` release notes (native DLSS/DLAA/DLSS-G/Reflex, distant tree & VRAM-pressure fixes, car-paint/`GI=3` fixes, 24 clean-room HLSL shaders, streaming I/O) and honest known issues are below.
+> **Status (`0.1.3b`)**: **Launcher Hotfix (Zero-Recook Upgrade from `0.1.3` / `0.1.3a`)** — (1) **Auto-Update Off, Manual Check & Update Restored**: disables automatic background update checks/downloads on startup and hides the auto-update toggle, while keeping the top-bar and Config-tab **Check Updates** & **Restart to Update** buttons with full SHA-256 verification and rollback backup; (2) **Duplicate ~290 GB Cooked Install Guard**: detects both complete and partial/interrupted cooked installs across sibling folders and local drives to auto-reuse them, and prompts before converting into an empty folder with one-click cleanup of the old cooked install (**strictly preserving `build\saves\` and `build\playtests\`**) or switching to the existing folder; (3) **Automatic Stale Temp Cleanup & Delete-Before-Recook**: cleans leftover `*.pc_tmp / *.v2_tmp / *.v2_bak / *.copy_tmp / build\tools_tmp` and obsolete legacy binaries/PSO caches automatically, and deletes obsolete target files before recooking in Steps 2–8 to prevent 2× peak disk usage. Full `0.1.3` release notes (native DLSS/DLAA/DLSS-G/Reflex, distant tree & VRAM-pressure fixes, car-paint/`GI=3` fixes, 24 clean-room HLSL shaders, streaming I/O) and honest known issues are below.
 >
 > **Open-Source Release (GNU GPL v3.0)**: The **core native runtime source (`runtime/native/`, `runtime/platform/`) and full offline toolchain (`tools/pe_relinker/`, `tools/rpf9_cooker/`, `tools/bink_cooker/`, `tools/pso_prewarm/`, `tools/shader_compiler/`, `tools/arch_guard/`, etc.) are now open-source under GNU GPL v3.0**. Anyone can inspect the code, run `bridge_guard.py`, and build directly from source to independently verify our zero-forwarding, zero-translation native D3D12 architecture.
 > - GitHub: https://github.com/Native-Game-S/doomsday
@@ -52,7 +52,20 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ---
 
-## Release Notes (`0.1.3a`)
+## Release Notes (`0.1.3b`)
+
+### doomsday 0.1.3b Hotfix (Auto-Update Off, Manual Check & Update Restored + Stale Cleanup & Duplicate ~290 GB Guard, Zero-Recook Upgrade from `0.1.3` / `0.1.3a`)
+
+- **Auto-Update Disabled, Manual Update Restored**:
+  - Launcher never checks or downloads updates automatically on startup (hides the auto-update toggle and ignores legacy `auto_update=1` settings);
+  - Restored the top-bar **Check Updates** pill and Config-tab **Check Updates** / **Restart to Update** buttons with SHA-256 verification, two-phase atomic replacement, and rollback backup so users can still update the launcher manually whenever they choose.
+- **Full `0.1.3a` Stale Cleanup & Duplicate ~290 GB Guard Preserved**:
+  - Auto-detects and reuses existing (including partial/interrupted) cooked folders on sibling/local drives; prompts before converting into an empty folder to clean the old install (**strictly preserving `build\saves\` and `build\playtests\`**) or switch to it;
+  - Automatically cleans leftover `*.pc_tmp / *.v2_tmp / *.v2_bak / *.copy_tmp / *.tmp`, `build\tools_tmp`, and obsolete caches, and deletes obsolete targets before recooking in Steps 2–8.
+- **Zero-Recook Upgrade from `0.1.3` / `0.1.3a`**:
+  - Updates only `doomsday启动器.exe`; existing `0.1.3` / `0.1.3a` installs automatically skip all Steps 1–8 and can launch directly.
+
+### Previous Release Summary (`0.1.3a`)
 
 ### doomsday 0.1.3a Urgent Hotfix (Auto-Update Removed + Old/Temp File Cleanup & Duplicate ~290 GB Guard, Zero-Recook Upgrade from `0.1.3`)
 

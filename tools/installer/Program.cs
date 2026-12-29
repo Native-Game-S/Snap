@@ -572,6 +572,7 @@ namespace GTA6Launcher {
         private readonly bool _initExpandLog;
         private readonly bool _autoExit;
         private readonly bool _autoUpdateApply;
+        private readonly string _cliUpdateFeed;
         private readonly string _postUpdateMarker;
         private readonly ProcessPriorityClass _toolPriority;
         private readonly string _simBinkVendor;
@@ -598,6 +599,11 @@ namespace GTA6Launcher {
         private bool _mouseInvertY;
         private bool _autoUpdateEnabled = false;
         private string _customUpdateFeed = "";
+        private volatile bool _updateInProgress;
+        private volatile bool _updateCancelRequested;
+        private readonly object _updateStateLock = new object();
+        private UpdateManifest _stagedManifest;
+        private string _stagedDir;
 
         public LauncherForm(string autoSource, string autoOutput, bool autoConvert, bool initExpandLog, bool autoExit, ProcessPriorityClass toolPriority, string simBinkVendor, bool autoUpdateApply, string cliUpdateFeed, string postUpdateMarker) {
             _autoSource = autoSource;
@@ -606,6 +612,7 @@ namespace GTA6Launcher {
             _initExpandLog = initExpandLog;
             _autoExit = autoExit;
             _autoUpdateApply = autoUpdateApply;
+            _cliUpdateFeed = cliUpdateFeed;
             _postUpdateMarker = postUpdateMarker;
             _toolPriority = toolPriority;
             _simBinkVendor = simBinkVendor;
@@ -716,9 +723,7 @@ namespace GTA6Launcher {
             }
 
             if (_autoUpdateApply) {
-                AppendLog("[UPDATE] Online auto-update is disabled in this version.");
-                AutoExitCode = 0;
-                this.Dispatcher.BeginInvoke(new Action(delegate { this.Close(); }));
+                StartUpdateCheck(true, true);
                 return;
             }
 
@@ -731,6 +736,7 @@ namespace GTA6Launcher {
                     this.Dispatcher.BeginInvoke(new Action(delegate { this.Close(); }));
                 }
             }
+            // Note: Startup background auto-update is intentionally disabled; users can update manually via "Check Updates".
         }
 
         private void OnFormContentRendered(object sender, EventArgs e) {
@@ -837,6 +843,7 @@ namespace GTA6Launcher {
                 _cancelRequested = true;
                 KillActiveChild();
             }
+            _updateCancelRequested = true;
             _isClosingOrClosed = true;
         }
 
@@ -1243,16 +1250,21 @@ namespace GTA6Launcher {
                 } catch { }
             }
 
-            // 4. Leftover update cache/backups under launcher root (auto-update removed)
+            // 4. Stale update partial downloads and older rollback backups under launcher root (keeps newest 1 backup_*)
             if (!string.IsNullOrEmpty(launcherRootDir)) {
                 string updDir = Path.Combine(launcherRootDir, "update");
                 if (Directory.Exists(updDir)) {
                     try {
                         foreach (string f in Directory.GetFiles(updDir, "*.part")) tryDeleteFile(f);
-                        foreach (string d in Directory.GetDirectories(updDir, "staging_*")) tryDeleteDir(d);
-                        foreach (string d in Directory.GetDirectories(updDir, "backup_*")) tryDeleteDir(d);
-                        if (Directory.GetFiles(updDir).Length == 0 && Directory.GetDirectories(updDir).Length == 0) {
-                            try { Directory.Delete(updDir, false); } catch { }
+                        var baks = new List<DirectoryInfo>();
+                        foreach (string d in Directory.GetDirectories(updDir, "backup_*")) {
+                            baks.Add(new DirectoryInfo(d));
+                        }
+                        baks.Sort(delegate(DirectoryInfo a, DirectoryInfo b) {
+                            return b.CreationTimeUtc.CompareTo(a.CreationTimeUtc);
+                        });
+                        for (int i = 1; i < baks.Count; i++) {
+                            tryDeleteDir(baks[i].FullName);
                         }
                     } catch { }
                 }
@@ -3504,11 +3516,15 @@ namespace GTA6Launcher {
                 foreach (string d in Directory.GetDirectories(updDir, "staging_*")) {
                     try { Directory.Delete(d, true); } catch { }
                 }
+                var baks = new List<DirectoryInfo>();
                 foreach (string d in Directory.GetDirectories(updDir, "backup_*")) {
-                    try { Directory.Delete(d, true); } catch { }
+                    baks.Add(new DirectoryInfo(d));
                 }
-                if (Directory.GetFiles(updDir).Length == 0 && Directory.GetDirectories(updDir).Length == 0) {
-                    try { Directory.Delete(updDir, false); } catch { }
+                baks.Sort(delegate(DirectoryInfo a, DirectoryInfo b) {
+                    return b.CreationTimeUtc.CompareTo(a.CreationTimeUtc);
+                });
+                for (int i = 1; i < baks.Count; i++) {
+                    try { baks[i].Delete(true); } catch { }
                 }
             } catch { }
         }
@@ -3525,19 +3541,24 @@ namespace GTA6Launcher {
         {
             RunOnUi(delegate {
                 if (_isClosingOrClosed) return;
+                _lastUpdateUiKind = kind;
+                _lastUpdateUiTone = tone;
+                _lastUpdateUiManual = isManual;
+                _lastUpdateUiTargetVer = targetVer ?? "";
+                _lastUpdateUiPct = pct;
+                _lastUpdateUiDetail = detail ?? "";
                 if (_lblUpdateStatus != null) {
-                    _lblUpdateStatus.Text = LauncherStrings.F("cfg.upd.disabled_ver", _version);
-                    _lblUpdateStatus.Foreground = FreezeBrush(ColPlat2);
+                    _lblUpdateStatus.Text = text;
+                    _lblUpdateStatus.Foreground = FreezeBrush(ToneToColor(tone));
                 }
                 if (_btnApplyUpdate != null) {
-                    _btnApplyUpdate.Visibility = Visibility.Collapsed;
-                    _btnApplyUpdate.IsEnabled = false;
+                    _btnApplyUpdate.Visibility = showApplyBtn ? Visibility.Visible : Visibility.Collapsed;
+                    _btnApplyUpdate.IsEnabled = showApplyBtn && !_busy && !_updateInProgress;
                 }
                 if (_btnCheckUpdate != null) {
-                    _btnCheckUpdate.Visibility = Visibility.Collapsed;
-                    _btnCheckUpdate.IsEnabled = false;
+                    _btnCheckUpdate.IsEnabled = !_updateInProgress;
                 }
-                UpdateTopUpdatePillVisual(UpdateUiStateKind.Idle, UiSemanticTone.Neutral, false);
+                UpdateTopUpdatePillVisual(kind, tone, showApplyBtn);
             });
         }
 
@@ -3546,19 +3567,225 @@ namespace GTA6Launcher {
         }
 
         private void OnApplyUpdateClicked(object sender, EventArgs e) {
-            AppendLog("[UPDATE] Online auto-update is disabled in this version.");
+            ApplyStagedUpdateAndRestart(true);
         }
 
         private void StartUpdateCheck(bool isManual, bool autoApplyAndRestart) {
-            AppendLog("[UPDATE] Online auto-update is disabled in this version; skipping update check.");
-            SetUpdateUiStatus(UpdateUiStateKind.Idle, LauncherStrings.F("cfg.upd.disabled_ver", _version), UiSemanticTone.Neutral, false, isManual);
-            if (autoApplyAndRestart) {
-                RunOnUi(delegate {
-                    if (!_isClosingOrClosed) {
-                        AutoExitCode = 0;
-                        this.Close();
+            if (_updateInProgress) return;
+            _updateInProgress = true;
+            _updateCancelRequested = false;
+
+            string envFeed = Environment.GetEnvironmentVariable("GTA6_UPDATE_FEED");
+            string feedUrl = ResolveUpdateFeedUrlStatic(_cliUpdateFeed, envFeed, _customUpdateFeed);
+
+            SetUpdateUiStatus(UpdateUiStateKind.Checking, LauncherStrings.T("upd.ui.checking"), UiSemanticTone.Info, false, isManual);
+            AppendLog(string.Format(CultureInfo.InvariantCulture,
+                "[UPDATE] CHECK_START manual={0} auto_apply={1} local_ver={2} local_seq={3} feed={4}",
+                isManual ? 1 : 0, autoApplyAndRestart ? 1 : 0, _version, _localBuildSeq, feedUrl));
+
+            var th = new Thread(delegate() {
+                bool exitAfter = autoApplyAndRestart;
+                int exitCode = 0;
+                try {
+                    string json;
+                    string fetchErr;
+                    if (!FetchManifestJsonStatic(feedUrl, 5000, 15000, out json, out fetchErr)) {
+                        AppendLog("[UPDATE] CHECK_FAILED: " + fetchErr);
+                        string uiMsg = isManual
+                            ? LauncherStrings.F("upd.ui.check_fail_manual", fetchErr)
+                            : LauncherStrings.F("upd.ui.check_fail_auto", _version);
+                        SetUpdateUiStatus(UpdateUiStateKind.OfflineOrFailed, uiMsg, UiSemanticTone.Neutral, false, isManual, "", 0, fetchErr);
+                        exitCode = 1;
+                        return;
                     }
-                });
+
+                    UpdateManifest manifest;
+                    string parseErr;
+                    if (!TryParseUpdateManifestJsonStatic(json, out manifest, out parseErr)) {
+                        AppendLog("[UPDATE] MANIFEST_INVALID: " + parseErr);
+                        string uiMsg = isManual
+                            ? LauncherStrings.F("upd.ui.manifest_fail_manual", parseErr)
+                            : LauncherStrings.F("upd.ui.manifest_fail_auto", _version);
+                        SetUpdateUiStatus(UpdateUiStateKind.ManifestInvalid, uiMsg, UiSemanticTone.Error, false, isManual, "", 0, parseErr);
+                        exitCode = 1;
+                        return;
+                    }
+
+                    string cmpReason;
+                    UpdateCompareResult cmp = CompareUpdateVersionStatic(_version, _localBuildSeq, manifest, out cmpReason);
+                    AppendLog(string.Format(CultureInfo.InvariantCulture,
+                        "[UPDATE] CHECK_RESULT result={0} local={1}(seq={2}) remote={3}(seq={4}) reason={5}",
+                        cmp, _version, _localBuildSeq, manifest.Version, manifest.Seq, cmpReason));
+
+                    if (cmp == UpdateCompareResult.UpToDate || cmp == UpdateCompareResult.OlderThanLocal) {
+                        SetUpdateUiStatus(UpdateUiStateKind.UpToDate, LauncherStrings.F("upd.ui.uptodate", _version), UiSemanticTone.Success, false, isManual);
+                        exitCode = 0;
+                        return;
+                    }
+                    if (cmp == UpdateCompareResult.DevSkip || cmp == UpdateCompareResult.Invalid) {
+                        SetUpdateUiStatus(UpdateUiStateKind.DevOrOlder, LauncherStrings.F("upd.ui.ver_reason", _version, cmpReason), UiSemanticTone.Neutral, false, isManual, "", 0, cmpReason);
+                        exitCode = 0;
+                        return;
+                    }
+
+                    // Update available -> download, verify SHA-256, and stage into update/staging_<ver>
+                    SetUpdateUiStatus(UpdateUiStateKind.Downloading, LauncherStrings.F("upd.ui.downloading", _version, manifest.Version, 0), UiSemanticTone.Info, false, isManual, manifest.Version, 0);
+                    string updDir = Path.Combine(_rootDir, "update");
+                    Directory.CreateDirectory(updDir);
+                    string partPath = Path.Combine(updDir, "download_" + SanitizeTagStatic(manifest.Version) + ".zip.part");
+                    string dlErr;
+                    bool dlOk = DownloadAndVerifyPackageStatic(
+                        manifest.Url,
+                        partPath,
+                        manifest.Size,
+                        manifest.Sha256,
+                        10000,
+                        30000,
+                        delegate(int pct, long got, long tot) {
+                            SetUpdateUiStatus(
+                                UpdateUiStateKind.Downloading,
+                                LauncherStrings.F("upd.ui.downloading", _version, manifest.Version, pct),
+                                UiSemanticTone.Info,
+                                false,
+                                isManual,
+                                manifest.Version,
+                                pct);
+                        },
+                        delegate { return _updateCancelRequested; },
+                        AppendLog,
+                        out dlErr);
+                    if (!dlOk) {
+                        AppendLog("[UPDATE] DOWNLOAD_FAILED: " + dlErr);
+                        SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.F("upd.ui.failed", dlErr), UiSemanticTone.Error, false, isManual, manifest.Version, 0, dlErr);
+                        exitCode = 1;
+                        return;
+                    }
+
+                    SetUpdateUiStatus(UpdateUiStateKind.Verifying, LauncherStrings.F("upd.ui.verifying", manifest.Version), UiSemanticTone.Info, false, isManual, manifest.Version);
+                    string stagingDir = Path.Combine(updDir, "staging_" + SanitizeTagStatic(manifest.Version));
+                    string extErr;
+                    bool extOk = ExtractAndValidatePackageStatic(partPath, stagingDir, manifest.Version, out extErr);
+                    try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+                    if (!extOk) {
+                        AppendLog("[UPDATE] STAGE_FAILED: " + extErr);
+                        SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.F("upd.ui.failed", extErr), UiSemanticTone.Error, false, isManual, manifest.Version, 0, extErr);
+                        exitCode = 1;
+                        return;
+                    }
+
+                    lock (_updateStateLock) {
+                        _stagedManifest = manifest;
+                        _stagedDir = stagingDir;
+                    }
+                    AppendLog(string.Format(CultureInfo.InvariantCulture,
+                        "[UPDATE] STAGE_READY {0} -> {1} dir={2}", _version, manifest.Version, stagingDir));
+
+                    if (autoApplyAndRestart) {
+                        exitAfter = false; // ApplyStagedUpdateAndRestart handles exit/restart
+                        RunOnUi(delegate { ApplyStagedUpdateAndRestart(false); });
+                        return;
+                    }
+
+                    string readyMsg = LauncherStrings.F("upd.ui.ready", _version, manifest.Version);
+                    SetUpdateUiStatus(UpdateUiStateKind.ReadyToApply, readyMsg, UiSemanticTone.Success, true, isManual, manifest.Version);
+
+                    if (isManual && !_busy) {
+                        RunOnUi(delegate {
+                            if (_busy) return;
+                            string noteLine = string.IsNullOrWhiteSpace(manifest.Notes) ? "" : LauncherStrings.F("msg.upd_apply.notes", manifest.Notes);
+                            var ans = MessageBox.Show(
+                                this,
+                                LauncherStrings.F("msg.upd_apply.body", _version, manifest.Version, noteLine),
+                                LauncherStrings.T("msg.upd_apply.title"),
+                                MessageBoxButton.YesNo,
+                                MessageBoxImage.Information);
+                            if (ans == MessageBoxResult.Yes) {
+                                ApplyStagedUpdateAndRestart(true);
+                            }
+                        });
+                    }
+                } finally {
+                    _updateInProgress = false;
+                    RunOnUi(delegate {
+                        if (_isClosingOrClosed) return;
+                        if (_btnCheckUpdate != null) _btnCheckUpdate.IsEnabled = true;
+                        bool hasStaged;
+                        lock (_updateStateLock) { hasStaged = (_stagedManifest != null && !string.IsNullOrEmpty(_stagedDir)); }
+                        if (_btnApplyUpdate != null) {
+                            _btnApplyUpdate.Visibility = hasStaged ? Visibility.Visible : Visibility.Collapsed;
+                            _btnApplyUpdate.IsEnabled = hasStaged && !_busy;
+                        }
+                        if (exitAfter) {
+                            AutoExitCode = exitCode;
+                            this.Close();
+                        }
+                    });
+                }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private void ApplyStagedUpdateAndRestart(bool interactive) {
+            if (_busy) {
+                AppendLog("[UPDATE] APPLY_DEFERRED: launcher is busy (conversion or game running)");
+                if (interactive) {
+                    MessageBox.Show(this, LauncherStrings.T("msg.upd_busy.body"), LauncherStrings.T("msg.upd_busy.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                } else if (_autoUpdateApply) {
+                    AutoExitCode = 1;
+                    this.Close();
+                }
+                return;
+            }
+            UpdateManifest manifest;
+            string stagingDir;
+            lock (_updateStateLock) {
+                manifest = _stagedManifest;
+                stagingDir = _stagedDir;
+            }
+            if (manifest == null || string.IsNullOrEmpty(stagingDir) || !Directory.Exists(stagingDir)) {
+                SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.T("upd.ui.no_staged"), UiSemanticTone.Error, false);
+                if (!interactive && _autoUpdateApply) { AutoExitCode = 1; this.Close(); }
+                return;
+            }
+
+            string backupDir;
+            string applyErr;
+            bool ok = ApplyStagedUpdateStatic(_rootDir, stagingDir, _version, manifest.Version, _busy, AppendLog, out backupDir, out applyErr, null);
+            if (!ok) {
+                SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.F("upd.ui.failed", applyErr), UiSemanticTone.Error, false, true, manifest.Version, 0, applyErr);
+                if (interactive) {
+                    MessageBox.Show(this, LauncherStrings.F("msg.upd_fail.body", applyErr), LauncherStrings.T("msg.upd_fail.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+                } else if (_autoUpdateApply) {
+                    AutoExitCode = 1;
+                    this.Close();
+                }
+                return;
+            }
+
+            lock (_updateStateLock) {
+                _stagedManifest = null;
+                _stagedDir = null;
+            }
+
+            string newExe = Path.Combine(_rootDir, "doomsday启动器.exe");
+            try {
+                var psi = new ProcessStartInfo();
+                psi.FileName = newExe;
+                psi.WorkingDirectory = _rootDir;
+                psi.UseShellExecute = false;
+                string relaunchMarker = Environment.GetEnvironmentVariable("GTA6_UPDATE_RELAUNCH_MARKER");
+                if (!string.IsNullOrWhiteSpace(relaunchMarker)) {
+                    psi.Arguments = string.Format(CultureInfo.InvariantCulture, "--post-update-marker \"{0}\"", relaunchMarker.Trim());
+                }
+                AppendLog("[UPDATE] RELAUNCHING new launcher: " + newExe + (string.IsNullOrEmpty(psi.Arguments) ? "" : (" " + psi.Arguments)));
+                Process.Start(psi);
+                AutoExitCode = 0;
+                this.Close();
+            } catch (Exception ex) {
+                AppendLog("[UPDATE] RELAUNCH_FAILED: " + ex.Message);
+                SetUpdateUiStatus(UpdateUiStateKind.RelaunchManual, LauncherStrings.T("upd.ui.relaunch_manual"), UiSemanticTone.Success, false);
+                if (!interactive && _autoUpdateApply) { AutoExitCode = 1; this.Close(); }
             }
         }
 
@@ -4718,8 +4945,10 @@ namespace GTA6Launcher {
             if (_txtCustomRes != null) _txtCustomRes.IsEnabled = !_busy;
             if (_btnApplyCustomRes != null) _btnApplyCustomRes.IsEnabled = !_busy;
             if (_btnApplyUpdate != null) {
-                _btnApplyUpdate.Visibility = Visibility.Collapsed;
-                _btnApplyUpdate.IsEnabled = false;
+                bool hasStaged;
+                lock (_updateStateLock) { hasStaged = (_stagedManifest != null && !string.IsNullOrEmpty(_stagedDir)); }
+                _btnApplyUpdate.Visibility = hasStaged ? Visibility.Visible : Visibility.Collapsed;
+                _btnApplyUpdate.IsEnabled = hasStaged && !_busy && !_updateInProgress;
             }
             _btnExportLogs.IsEnabled = true;
 

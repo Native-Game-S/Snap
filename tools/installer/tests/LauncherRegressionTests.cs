@@ -2657,12 +2657,13 @@ namespace GTA6Launcher
                             && form.ConvertButtonText.Contains("62.4%"),
                             "ui_h_state_converting_62_4_pct");
 
-                        // Complete state (▶ 开始游戏 enabled; online auto-update pill/apply hidden since 0.1.3a)
+                        // Complete state (▶ 开始游戏 enabled; manual update staged -> apply + top pill visible, auto-update toggle stays off/hidden)
                         form.InjectDemoUiStateForVerification("complete");
-                        Assert(form.PlayButtonText == "▶ 开始游戏" && !form.IsApplyUpdateVisible && !form.IsTopUpdatePillVisible
-                            && !form.AutoUpdateValue
+                        Assert(form.PlayButtonText == "▶ 开始游戏"
+                            && form.IsApplyUpdateVisible && form.IsTopUpdatePillVisible && form.IsCheckUpdateVisible
+                            && !form.AutoUpdateValue && !form.IsAutoUpdateToggleVisible
                             && Math.Abs(form.CurrentProgressPermille - 1000.0) < 0.1,
-                            "ui_h_state_complete_and_update_pill_hidden");
+                            "ui_h_state_complete_and_manual_update_pill");
 
                         // Log view
                         form.InjectDemoUiStateForVerification("log");
@@ -3002,8 +3003,10 @@ namespace GTA6Launcher
             Directory.CreateDirectory(cPlaytests);
             Directory.CreateDirectory(Path.Combine(cToolsTmp, "sub"));
             Directory.CreateDirectory(cEmb);
-            Directory.CreateDirectory(Path.Combine(cUpd, "staging_1"));
-            Directory.CreateDirectory(Path.Combine(cUpd, "backup_1"));
+            Directory.CreateDirectory(Path.Combine(cUpd, "backup_old"));
+            Directory.CreateDirectory(Path.Combine(cUpd, "backup_new"));
+            Directory.SetCreationTimeUtc(Path.Combine(cUpd, "backup_old"), new DateTime(2026, 12, 20, 0, 0, 0, DateTimeKind.Utc));
+            Directory.SetCreationTimeUtc(Path.Combine(cUpd, "backup_new"), new DateTime(2026, 12, 29, 0, 0, 0, DateTimeKind.Utc));
 
             // Files that MUST be cleaned
             string staleRpfTmp = Path.Combine(cAssets, "levels.rpf.pc_tmp");
@@ -3033,8 +3036,8 @@ namespace GTA6Launcher
             File.WriteAllBytes(wrongWavePso, new byte[1024]);
             File.WriteAllBytes(legacyHotDescs, new byte[512]);
             File.WriteAllBytes(staleUpdPart, new byte[1024]);
-            File.WriteAllBytes(Path.Combine(cUpd, "staging_1", "a.bin"), new byte[256]);
-            File.WriteAllBytes(Path.Combine(cUpd, "backup_1", "b.bin"), new byte[256]);
+            File.WriteAllBytes(Path.Combine(cUpd, "backup_old", "a.bin"), new byte[256]);
+            File.WriteAllBytes(Path.Combine(cUpd, "backup_new", "b.bin"), new byte[256]);
 
             // Files that MUST be preserved
             string validRpf = Path.Combine(cAssets, "levels.rpf");
@@ -3055,8 +3058,9 @@ namespace GTA6Launcher
                 && !File.Exists(staleCopyTmp) && !File.Exists(legacyExe) && !File.Exists(legacyPak)
                 && !File.Exists(legacyAssetsPso) && !File.Exists(staleToolsTmpFile) && !File.Exists(staleEmbTmp)
                 && !File.Exists(legacyV5Pso) && !File.Exists(wrongWavePso) && !File.Exists(legacyHotDescs)
-                && !File.Exists(staleUpdPart) && !Directory.Exists(cUpd),
-                "cleanup_stale_files_removes_all_temps_legacy_and_update_leftovers", "cnt=" + cleanCnt + " bytes=" + freed);
+                && !File.Exists(staleUpdPart) && !Directory.Exists(Path.Combine(cUpd, "backup_old"))
+                && Directory.Exists(Path.Combine(cUpd, "backup_new")),
+                "cleanup_stale_files_removes_all_temps_legacy_and_old_update_backups", "cnt=" + cleanCnt + " bytes=" + freed);
             Assert(File.Exists(validRpf) && File.Exists(validPso) && File.Exists(validEmb)
                 && File.Exists(userSave) && File.ReadAllText(userSave) == "KEEP_USER_SAVE"
                 && File.Exists(userMark) && File.ReadAllText(userMark) == "KEEP_USER_PLAYTEST",
