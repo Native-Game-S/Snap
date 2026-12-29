@@ -1343,7 +1343,11 @@ pub fn format_osd_lines_with_mode_and_fg(
     upscale_line: Option<String>,
     fg: crate::framegen::FrameGenOsdSnapshot,
 ) -> Vec<OsdLine> {
-    let fg_tag = fg_osd_short_tag(fg.ver_major);
+    let (fg_tag, fg_mult) = if fg.dlssg_shown > 0 {
+        ("DLSSG", fg.dlssg_shown)
+    } else {
+        (fg_osd_short_tag(fg.ver_major), 2)
+    };
     let fps_line = if fg.active {
         let nat_str = match fs.fps_05s {
             Some(f) => format!("{:>3}", f.round().clamp(0.0, 9999.0) as u32),
@@ -1353,14 +1357,14 @@ pub fn format_osd_lines_with_mode_and_fg(
             Some(m) => format!("{m:>4.1}"),
             None => "  --".to_string(),
         };
-        let disp_fps = fg.display_fps_05s.or_else(|| fs.fps_05s.map(|f| f * 2.0));
+        let disp_fps = fg.display_fps_05s.or_else(|| fs.fps_05s.map(|f| f * f64::from(fg_mult)));
         let disp_str = match disp_fps {
             Some(f) => format!("{:>3}", f.round().clamp(0.0, 9999.0) as u32),
             None => " --".to_string(),
         };
         OsdLine {
             label: "FPS   ".to_string(),
-            value: format!("Nat {nat_str} ({ms_str}ms) -> Disp {disp_str} [{fg_tag} x2]"),
+            value: format!("Nat {nat_str} ({ms_str}ms) -> Disp {disp_str} [{fg_tag} x{fg_mult}]"),
         }
     } else {
         let fps_str = match fs.fps_05s {
@@ -1397,7 +1401,7 @@ pub fn format_osd_lines_with_mode_and_fg(
     }
     if let Some(up_val) = upscale_line {
         let full_up = if fg.active {
-            format!("{up_val} | {fg_tag} x2")
+            format!("{up_val} | {fg_tag} x{fg_mult}")
         } else {
             up_val
         };
@@ -1407,15 +1411,44 @@ pub fn format_osd_lines_with_mode_and_fg(
         });
     }
     if fg.active {
-        lines.push(OsdLine {
-            label: "FG    ".to_string(),
-            value: format!(
+        let value = if fg.dlssg_shown > 0 {
+            let avg = if fg.dlssg_shown_avg > 0.0 {
+                format!("{:.2}", fg.dlssg_shown_avg)
+            } else {
+                "--".to_string()
+            };
+            let status = if fg.dlssg_status == 0 {
+                "OK".to_string()
+            } else {
+                format!("ERR {:#x}", fg.dlssg_status)
+            };
+            format!(" gen={} shown/frame {avg} status {status}", fg.generated_frames)
+        } else {
+            format!(
                 " gen={} disp {:.1}ms pace_err {:.1}ms",
                 fg.generated_frames, fg.last_dispatch_ms, fg.last_pacing_err_ms
-            ),
+            )
+        };
+        lines.push(OsdLine {
+            label: "FG    ".to_string(),
+            value,
         });
     }
     lines
+}
+
+/// NVIDIA Reflex row of the detailed OSD; `None` while Reflex is off.
+fn reflex_osd_line(mode: crate::streamline::ReflexMode) -> Option<OsdLine> {
+    use crate::streamline::ReflexMode;
+    let value = match mode {
+        ReflexMode::Off => return None,
+        ReflexMode::On => " On",
+        ReflexMode::Boost => " On+Boost",
+    };
+    Some(OsdLine {
+        label: "REFLEX".to_string(),
+        value: value.to_string(),
+    })
 }
 
 pub fn format_osd_lines(fs: &FrameWindowStats, hw: &HardwareTelemetry) -> Vec<OsdLine> {
@@ -2079,6 +2112,13 @@ fn create_osd_gpu_overlay(
     }
 }
 
+/// Invalidates cached back-buffer RTV pointers when swapchain buffers are released.
+pub fn invalidate_backbuffer_views() {
+    if let Some(ov) = GPU_OVERLAY.lock().as_mut() {
+        ov.rtv_raw_ptrs = [0; 3];
+    }
+}
+
 /// Records the OSD overlay draw onto `backbuffers[idx]`.
 ///
 /// Caller contract (`present.rs`):
@@ -2196,20 +2236,34 @@ pub fn record_draw(
         }
         let mode = current_mode();
         let upscale_line = if mode == OsdMode::Detailed {
-            let (is_fsr, rw, rh, scale_pct, rcas_pct) =
+            let (active, rw, rh, scale_pct, rcas_pct) =
                 crate::fsr::active_upscaler_osd_info(width, height);
-            let s = if is_fsr {
-                let tag = crate::fsr::detected_upscaler_short_tag();
-                format!(" {tag:<4} {scale_pct:>3}% RCAS {rcas_pct:>3}%  {rw}x{rh}->{width}x{height}")
-            } else {
-                format!(" TAA2 {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
+            let s = match active {
+                crate::fsr::UpscaleMode::Fsr => {
+                    let tag = crate::fsr::detected_upscaler_short_tag();
+                    format!(" {tag:<4} {scale_pct:>3}% RCAS {rcas_pct:>3}%  {rw}x{rh}->{width}x{height}")
+                }
+                crate::fsr::UpscaleMode::Dlss => {
+                    let tag = if (rw, rh) == (width, height) { "DLAA" } else { "DLSS" };
+                    let preset = match crate::streamline::requested_dlss_preset() {
+                        crate::streamline::DlssPreset::Default => String::new(),
+                        p => format!("-{}", p.as_str().to_ascii_uppercase()),
+                    };
+                    format!(" {tag}{preset} {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
+                }
+                crate::fsr::UpscaleMode::Taa2 => {
+                    format!(" TAA2 {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
+                }
             };
             Some(s)
         } else {
             None
         };
         let fg_snap = crate::framegen::osd_snapshot();
-        let lines = format_osd_lines_with_mode_and_fg(&fstats, &hw, mode, upscale_line, fg_snap);
+        let mut lines = format_osd_lines_with_mode_and_fg(&fstats, &hw, mode, upscale_line, fg_snap);
+        if mode == OsdMode::Detailed {
+            lines.extend(reflex_osd_line(crate::streamline::active_reflex_mode()));
+        }
         let hdr_linear = rtv_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
         let (verts, rect) = build_osd_vertices(&lines, width, height, hdr_linear);
         if log_snap_enabled() {
@@ -2450,6 +2504,9 @@ mod tests {
         // Dual-metric OSD when Frame Generation is active (NEVER display-only FPS!).
         let fg_on = crate::framegen::FrameGenOsdSnapshot {
             active: true,
+            dlssg_shown: 0,
+            dlssg_shown_avg: 0.0,
+            dlssg_status: 0,
             display_fps_05s: Some(141.0),
             generated_frames: 320,
             last_dispatch_ms: 0.7,
@@ -2472,6 +2529,40 @@ mod tests {
         assert_eq!(fg_det[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG x2]");
         assert_eq!(fg_det[5].full_text(), "UPSC   FSR3  67% RCAS  50%  1706x960->2560x1440 | FG x2");
         assert_eq!(fg_det[6].full_text(), "FG     gen=320 disp 0.7ms pace_err 0.3ms");
+
+        // DLSS Frame Generation + Reflex OSD formatting
+        let dlssg = crate::framegen::FrameGenOsdSnapshot {
+            active: true,
+            dlssg_shown: 3,
+            dlssg_shown_avg: 2.98,
+            display_fps_05s: Some(125.4),
+            generated_frames: 1234,
+            ..Default::default()
+        };
+        let line = |fg, i: usize| {
+            let l = format_osd_lines_with_mode_and_fg(
+                &fs,
+                &hw_core,
+                OsdMode::Detailed,
+                Some(" DLSS  75%".into()),
+                fg,
+            );
+            l[i].full_text()
+        };
+        assert_eq!(line(dlssg, 0), "FPS   Nat  71 (14.0ms) -> Disp 125 [DLSSG x3]");
+        assert_eq!(line(dlssg, 5), "UPSC   DLSS  75% | DLSSG x3");
+        assert_eq!(line(dlssg, 6), "FG     gen=1234 shown/frame 2.98 status OK");
+        let bad = crate::framegen::FrameGenOsdSnapshot {
+            dlssg_shown_avg: 0.0,
+            dlssg_status: 2,
+            ..dlssg
+        };
+        assert_eq!(line(bad, 6), "FG     gen=1234 shown/frame -- status ERR 0x2");
+
+        use crate::streamline::ReflexMode;
+        assert_eq!(reflex_osd_line(ReflexMode::Off), None);
+        assert_eq!(reflex_osd_line(ReflexMode::On).unwrap().full_text(), "REFLEX On");
+        assert_eq!(reflex_osd_line(ReflexMode::Boost).unwrap().full_text(), "REFLEX On+Boost");
 
         // Auto-detected FSR 4 + ML FG4 badge formatting
         let fg4_on = crate::framegen::FrameGenOsdSnapshot {

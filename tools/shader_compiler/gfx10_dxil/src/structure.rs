@@ -44,6 +44,8 @@ pub enum Atom {
     Phi(Value),
     /// `s_wqm` result: some lane of the quad is in the source mask.
     Quad(Value),
+    /// Pixel-shader helper lane (`WQM(entry_exec) & ~entry_exec` -> `dx.op.isHelperLane.i1`).
+    Helper,
     /// A mask the pass cannot see into (loaded, built from scalars, an
     /// EXEC write it does not follow): the lane's bit of the register pair
     /// this value is a dword of.
@@ -540,6 +542,12 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// SSA copies of pre-WQM entry EXEC (exact non-helper lane mask at shader entry).
+    entry_exec: HashSet<Key>,
+    /// SSA lane masks proven to contain zero WQM helper lanes (subsets of `entry_exec`).
+    no_helpers: HashSet<Key>,
+    /// Whether an `s_wqm` instruction has been observed in the current pass.
+    saw_wqm: bool,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -620,6 +628,9 @@ impl<'a> Lanes<'a> {
             wide: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            entry_exec: HashSet::new(),
+            no_helpers: HashSet::new(),
+            saw_wqm: false,
         })
     }
 
@@ -637,6 +648,9 @@ impl<'a> Lanes<'a> {
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
         self.active.clear();
+        self.entry_exec.clear();
+        self.no_helpers.clear();
+        self.saw_wqm = false;
     }
 
     /// Lane masks, branch conditions and forward-edge knowledge, block by
@@ -651,6 +665,8 @@ impl<'a> Lanes<'a> {
                 lo
             };
             self.masks.insert((lo, hi), Bool::TRUE);
+            self.entry_exec.insert((lo, hi));
+            self.no_helpers.insert((lo, hi));
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
@@ -1125,16 +1141,52 @@ impl<'a> Lanes<'a> {
             _ => (None, op),
         };
         let mut derived = exec_out.is_some() || save.is_some();
+        let src_key = |n: usize, l: &Self| -> Option<Key> {
+            let Operand::Scalar { code, .. } = *src.get(n)? else {
+                return None;
+            };
+            (code != NULL).then(|| l.key(|r| inst.read(r), code))?
+        };
         let mut arg = |n: usize, l: &mut Self| {
             let (m, d) = l.operand(inst, src.get(n)?)?;
             derived |= d;
             Some(m)
         };
         if let Some(saveexec) = save {
+            let k0 = src_key(0, self);
+            let k_exec_in = self.key(|r| inst.read(r), EXEC);
             let s = arg(0, self)?;
             let exec = self.exec(inst);
             let new = self.combine(f, s, exec)?;
             let saved = if saveexec { exec } else { new };
+            if saveexec
+                && let Some(d) = dst
+                && let Some(ke) = k_exec_in
+            {
+                if self.entry_exec.contains(&ke) {
+                    self.entry_exec.insert(d);
+                    self.no_helpers.insert(d);
+                } else if self.no_helpers.contains(&ke) {
+                    self.no_helpers.insert(d);
+                }
+            }
+            let new_no_helpers = match f {
+                "and" => {
+                    k0.is_some_and(|k| self.no_helpers.contains(&k))
+                        || k_exec_in.is_some_and(|k| self.no_helpers.contains(&k))
+                }
+                "andn2" => k0.is_some_and(|k| self.no_helpers.contains(&k)),
+                "andn1" => k_exec_in.is_some_and(|k| self.no_helpers.contains(&k)),
+                _ => false,
+            };
+            if new_no_helpers {
+                if let Some(e) = exec_out {
+                    self.no_helpers.insert(e);
+                }
+                if !saveexec && let Some(d) = dst {
+                    self.no_helpers.insert(d);
+                }
+            }
             return Some(SopMasks {
                 dst: dst.map(|d| (d, saved)),
                 exec: exec_out.map(|e| (e, new)),
@@ -1142,14 +1194,32 @@ impl<'a> Lanes<'a> {
                 scc: Some(new),
             });
         }
+        let k0 = src_key(0, self);
+        let k1 = src_key(1, self);
         let (result, scc) = match op {
-            "mov" => (arg(0, self)?, None),
+            "mov" => {
+                let m = arg(0, self)?;
+                if let Some(k) = k0 {
+                    if self.entry_exec.contains(&k) {
+                        for out in dst.into_iter().chain(exec_out) {
+                            self.entry_exec.insert(out);
+                            self.no_helpers.insert(out);
+                        }
+                    } else if self.no_helpers.contains(&k) {
+                        for out in dst.into_iter().chain(exec_out) {
+                            self.no_helpers.insert(out);
+                        }
+                    }
+                }
+                (m, None)
+            }
             "not" => {
                 let a = arg(0, self)?;
                 let r = self.b.not(a);
                 (r, Some(r))
             }
             "wqm" => {
+                self.saw_wqm = true;
                 let a = arg(0, self)?;
                 let lo = dst.or(exec_out)?.0;
                 let born = self.born(lo);
@@ -1168,9 +1238,45 @@ impl<'a> Lanes<'a> {
                     (self.b.ite(u, a, c), None)
                 }
             }
+            "andn2"
+                if self.saw_wqm
+                    && k1.is_some_and(|k| self.entry_exec.contains(&k))
+                    && !k0.is_some_and(|k| self.no_helpers.contains(&k)) =>
+            {
+                // Post-WQM `a & ~entry_exec` isolates active WQM helper lanes (`a & Helper`)
+                // instead of folding to `Bool::FALSE` via `WQM(TRUE) == TRUE`.
+                let (a, _c) = (arg(0, self)?, arg(1, self)?);
+                let h = self.b.atom(Atom::Helper, 0);
+                let r = self.b.and(a, h);
+                (r, Some(r))
+            }
+            "andn1"
+                if self.saw_wqm
+                    && k0.is_some_and(|k| self.entry_exec.contains(&k))
+                    && !k1.is_some_and(|k| self.no_helpers.contains(&k)) =>
+            {
+                let (_a, c) = (arg(0, self)?, arg(1, self)?);
+                let h = self.b.atom(Atom::Helper, 0);
+                let r = self.b.and(c, h);
+                (r, Some(r))
+            }
             _ => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
                 let r = self.combine(op, a, c)?;
+                let res_no_helpers = match op {
+                    "and" => {
+                        k0.is_some_and(|k| self.no_helpers.contains(&k))
+                            || k1.is_some_and(|k| self.no_helpers.contains(&k))
+                    }
+                    "andn2" => k0.is_some_and(|k| self.no_helpers.contains(&k)),
+                    "andn1" => k1.is_some_and(|k| self.no_helpers.contains(&k)),
+                    _ => false,
+                };
+                if res_no_helpers {
+                    for out in dst.into_iter().chain(exec_out) {
+                        self.no_helpers.insert(out);
+                    }
+                }
                 (r, Some(r))
             }
         };
@@ -1919,6 +2025,44 @@ mod tests {
                 .iter()
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
+        );
+    }
+
+    #[test]
+    fn wqm_andn2_entry_exec_yields_helper_atom() {
+        // Exact `VEH_FLAKES_ON` idiom:
+        //   s_mov_b64 s[68:69], exec
+        //   s_wqm_b64 exec, exec
+        //   s_andn2_b64 s[2:3], exec, s[68:69]
+        //   v_cndmask_b32 v13, 0, 1, s[2:3]
+        //   s_and_b64 exec, exec, s[68:69]
+        //   s_andn2_b64 s[4:5], exec, s[68:69]  (post-WQM exit -> FALSE)
+        let p = build(
+            &[
+                0xBEC4_047E, // s_mov_b64 s[68:69], exec
+                0xBEFE_0A7E, // s_wqm_b64 exec, exec
+                0x8A82_447E, // s_andn2_b64 s[2:3], exec, s[68:69]
+                0xD501_000D,
+                0x0009_0280, // v_cndmask_b32 v13, 0, 1, s[2:3]
+                0x87FE_447E, // s_and_b64 exec, exec, s[68:69]
+                0x8A84_447E, // s_andn2_b64 s[4:5], exec, s[68:69]
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let s2 = p.blocks[0].insts[2].write(Reg::S(2)).expect("s2 write");
+        let m_helper = s.masks[&s2];
+        assert_eq!(
+            s.bools.node(m_helper),
+            Some((Atom::Helper, Bool::FALSE, Bool::TRUE)),
+            "post-WQM s_andn2(exec, entry_exec) must produce Atom::Helper"
+        );
+        let s4 = p.blocks[0].insts[5].write(Reg::S(4)).expect("s4 write");
+        assert_eq!(
+            s.masks[&s4],
+            Bool::FALSE,
+            "after s_and(exec, entry_exec) clears helpers, s_andn2(exec, entry_exec) must fold to FALSE"
         );
     }
 }

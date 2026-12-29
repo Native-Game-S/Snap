@@ -58,10 +58,10 @@ impl PcContract {
     }
 }
 
-/// All 121 factual PC semantic contracts (104 EI/4K/DispatchMesh + 17 FPS-independent/stochastic).
+/// All 143 factual PC semantic contracts (126 EI/4K/DispatchMesh incl. BUG #30 shadowmask & gi=3 SR + 17 FPS-independent/stochastic).
 /// Clean-room data table derived from game shader keys & docs/native/{OI_011_D3_AUDIT,HAIR_TIME_BASED,SHADER_SOURCE_REWRITE_PLAN}.md.
 pub const KNOWN_PC_CONTRACTS: &[(&str, PcContract)] = &[
-    // --- 1. R2-04 Folded EI Consumers (18: 16 Mode A + 2 Mode B) ---
+    // --- 1. R2-04 Folded EI Consumers (39: 24 Mode A + 15 Mode B) ---
     ("1dfa276634207ac4ece44b6e75e6fa59", PcContract::EiFoldConsumerModeA),
     ("1f20c5a40e91fbfb28ca47788e2d0e57", PcContract::EiFoldConsumerModeA),
     ("39f4c2a21a3053fd81148d27c1d3e95d", PcContract::EiFoldConsumerModeA),
@@ -78,12 +78,36 @@ pub const KNOWN_PC_CONTRACTS: &[(&str, PcContract)] = &[
     ("e64945548af684d9bbc819472271d5f7", PcContract::EiFoldConsumerModeA),
     ("f75c3d454a44e1f94debb9a70ca62527", PcContract::EiFoldConsumerModeA),
     ("ff325958a4135c8645dedc534e1c2f3c", PcContract::EiFoldConsumerModeA),
+    // 0.1.0..0.1.2 full-res SR (gi = 3) Mode A consumers (7) + 249288f GI3 water SR (1)
+    ("a3d7a44a0e12b4cbeeb416038dd88011", PcContract::EiFoldConsumerModeA),
+    ("8f62b5d5ce6bdc23820c428396d2fd61", PcContract::EiFoldConsumerModeA),
+    ("1376d37ac5312faf96aed873be2f2ef1", PcContract::EiFoldConsumerModeA),
+    ("e05f95f412cda57445f9f47de70d61dc", PcContract::EiFoldConsumerModeA),
+    ("e165fd06c1d215559910e035cf67ced9", PcContract::EiFoldConsumerModeA),
+    ("003252d6c545a5d73bbb65aebee4d82f", PcContract::EiFoldConsumerModeA),
+    ("b53acd332b77592914cfa964cecfb122", PcContract::EiFoldConsumerModeA),
+    ("cdbeec94723fcd7ae005918501ad65db", PcContract::EiFoldConsumerModeA),
+    // Mode B Shadowmask consumers (2 original + 13 BUG #30 in 0.1.2)
     ("6497e1581ce50123b860aae7c8ba3afd", PcContract::EiFoldConsumerModeB),
     ("6d23364622418869dac8dae919206fde", PcContract::EiFoldConsumerModeB),
+    ("ff9aae55aa673097eb8c23a0dc145fe8", PcContract::EiFoldConsumerModeB),
+    ("4b48014769d4dcbd80ed6ce18f383e93", PcContract::EiFoldConsumerModeB),
+    ("40b962f10dcf7f9c71adc8f29a1f2305", PcContract::EiFoldConsumerModeB),
+    ("e7611b7d9e89f746039e20b4153337a8", PcContract::EiFoldConsumerModeB),
+    ("c35d636fe3b6724f3a527917e348ddd9", PcContract::EiFoldConsumerModeB),
+    ("bbb12270190f4bdefebd9347e44a10b8", PcContract::EiFoldConsumerModeB),
+    ("8114a919cef52eef4669831952f131ef", PcContract::EiFoldConsumerModeB),
+    ("7f86da71fd3b9b342e5085661281a0fb", PcContract::EiFoldConsumerModeB),
+    ("c0673b5ec223d56879406808051fbf86", PcContract::EiFoldConsumerModeB),
+    ("11f20e64179a01ca2572c6054cbd1f05", PcContract::EiFoldConsumerModeB),
+    ("ea343a03f9669443a4d295f5fcc3d879", PcContract::EiFoldConsumerModeB),
+    ("f9e72896d5ec699728dec21d782399d2", PcContract::EiFoldConsumerModeB),
+    ("d8f82684be48e20f756e2cc7c2c70285", PcContract::EiFoldConsumerModeB),
     // --- 2. R2-04 Dual Consumer + Producer (1) ---
     ("2b53ca687fa9a5e868fc6003627bc60e", PcContract::EiFoldDualModeA),
-    // --- 3. R2-04 Folded EI Producers (14: 13 Mode A + 1 Mode B) ---
+    // --- 3. R2-04 Folded EI Producers (15: 13 Mode A + 2 Mode B) ---
     ("7334bda151abb113e80b8be963675504", PcContract::EiFoldProducerModeB),
+    ("225f079ecfd85fb63e9b0454508f198d", PcContract::EiFoldProducerModeB),
     ("70e2fecb83daeb63322c226aeff9d0f4", PcContract::EiFoldProducerModeA),
     ("6086e1067597ff986789dcc0d2b73a0c", PcContract::EiFoldProducerModeA),
     ("108c1287b50d1363551e2be5f969799a", PcContract::EiFoldProducerModeA),
@@ -309,11 +333,11 @@ pub fn enforce_abi_and_contract_guard(
 ) -> Result<()> {
     let declared = PcContract::parse(&entry.pc_semantic_contract)?;
 
-    // 1. Cross-check against built-in 121-rule PC semantic contract table
+    // 1. Cross-check against built-in 142-rule PC semantic contract table (0.1.2 parity)
     if let Some(required) = expected_contract_for_key(&entry.key_hex) {
         ensure!(
             declared == required,
-            "ABI GUARD FAIL [{}]: key is in 121-rule PC contract table requiring {:?}, but manifest declared {:?}",
+            "ABI GUARD FAIL [{}]: key is in 142-rule PC contract table requiring {:?}, but manifest declared {:?}",
             entry.key_hex,
             required.as_str(),
             declared.as_str()

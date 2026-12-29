@@ -1054,7 +1054,7 @@ fn exit_seed_values(st: &Structured, b: usize) -> Vec<Value> {
                             work.extend(edges.iter().copied());
                         }
                     }
-                    Atom::Constant(_) => {}
+                    Atom::Constant(_) | Atom::Helper => {}
                 }
             }
         }

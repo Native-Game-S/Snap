@@ -932,14 +932,21 @@ pub unsafe extern "C" fn gta6_native_sr_clear_radiance(ctx: *mut u8, mode: u32) 
     unsafe { cmdlist::sr_clear_radiance(ctx, mode) };
 }
 
+/// Main thread's per-frame sync with the render thread, called from `0x008126a2`. Applies queued
+/// live settings once it returns, and times it when profiling is on.
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_native_diag_main_sync(wait_flag: u8) -> u64 {
     let orig: extern "C" fn(u8) -> u64 =
         unsafe { std::mem::transmute(big0::exe_base() + 0x023c_f6a0) };
-    if !profile::enabled() {
-        return orig(wait_flag);
-    }
-    profile::wrap_main_sync(orig, wait_flag)
+    let ret = if profile::enabled() {
+        profile::wrap_main_sync(orig, wait_flag)
+    } else {
+        orig(wait_flag)
+    };
+    pc_settings::on_main_sync();
+    // Real main-thread Reflex sleep + PCL_SIMULATION_START (0 overhead when inactive).
+    streamline::on_simulation_start();
+    ret
 }
 
 #[unsafe(no_mangle)]
@@ -1128,8 +1135,50 @@ pub unsafe extern "C" fn gta6_native_fsr_get_render_res(
     unsafe { fsr::fsr_get_render_res(fsr_obj, out_w, out_h, display_w, display_h) }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_dlss_try_create(fsr_obj: *mut u8) -> u32 {
+    unsafe { fsr::dlss_try_create(fsr_obj) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_upscaler_destroy_ctx(
+    context: *mut *mut c_void,
+    mem_cb: *const c_void,
+) -> u32 {
+    unsafe { fsr::upscaler_destroy_ctx(context, mem_cb) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_dlss_try_jitter(
+    fsr_obj: *const u8,
+    index: i32,
+    out_x: *mut f32,
+    out_y: *mut f32,
+) -> u32 {
+    unsafe { fsr::dlss_try_jitter(fsr_obj, index, out_x, out_y) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_dlss_try_dispatch(
+    fsr_obj: *mut u8,
+    params: *const u8,
+    sga_ctx: *mut u8,
+    jitter_xy: *const f32,
+) -> u32 {
+    unsafe { fsr::dlss_try_dispatch(fsr_obj, params, sga_ctx, jitter_xy) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_dlss_try_gpu_mem(
+    fsr_obj: *const u8,
+    out_bytes: *mut u64,
+) -> u32 {
+    unsafe { fsr::dlss_try_gpu_mem(fsr_obj, out_bytes) }
+}
+
 mod pc_settings;
 mod framegen;
+mod streamline;
 
 // =============================================================================
 // Shared UI Language Query Helpers (`doomsday_platform.dll` single source of truth)

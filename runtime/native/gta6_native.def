@@ -246,3 +246,8 @@ EXPORTS
     gta6_native_settings_query_status
     gta6_native_settings_get_displays_text
     gta6_native_upscaler_dispatch_hook
+    gta6_native_dlss_try_create
+    gta6_native_upscaler_destroy_ctx
+    gta6_native_dlss_try_jitter
+    gta6_native_dlss_try_dispatch
+    gta6_native_dlss_try_gpu_mem

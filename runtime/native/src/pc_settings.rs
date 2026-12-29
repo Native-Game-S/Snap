@@ -27,14 +27,18 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FILTER_ANISOTROPIC, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_SAMPLER_DESC,
 };
 
+use crate::framegen::FrameGenMode;
 use crate::fsr::{RenderScaleConfig, UpscaleMode};
 use crate::safety;
+use crate::streamline::{self, DlssPreset, NvFeature, ReflexMode};
 
 pub const SCHEMA_VERSION_V2: u32 = 2;
 pub const CSETTINGS_SIZE: usize = 0x6F8;
 
 const RVA_APPLY_GRAPHICS_SETTINGS: usize = 0x0224_34a0;
 const RVA_NEEDS_RESET: usize = 0x0224_48c0;
+/// Settings page object while one is open, null otherwise (`0x023a59f9` clears it).
+const RVA_OPEN_SETTINGS_PAGE_PTR: usize = 0x078a_ef40;
 const RVA_REBUILD_ALL_SAMPLERS: usize = 0x0247_5f80;
 const RVA_DOF_MANAGER_PTR: usize = 0x09e2_4e70;
 const RVA_DOF_IMPL_PTR: usize = 0x07b9_43c8;
@@ -46,8 +50,11 @@ const RVA_DOF_IMPL_PTR: usize = 0x07b9_43c8;
 ///   -> `CSettingsManager::ApplyPendingSettings 0x022429d0`, ..., `cb#11` = `0x03292f80`
 ///   -> `0x00cc38a0` CSM/alpha-tinted/ptfx RT rebuild).
 const RVA_DEVICE_RESET_MGR: usize = 0x075d_e450;
+const RVA_DEVICE_RESET_PENDING: usize = 0x075d_e420;
 const RVA_DEVICE_RESET_IN_PROGRESS: usize = 0x075d_e421;
 const RVA_REQUEST_DEVICE_RESET: usize = 0x0247_3670;
+/// RAGE's render-thread flush: runs four empty frames, each waited for by the main thread.
+const RVA_FLUSH_RENDER_THREAD: usize = 0x023c_a960;
 
 unsafe extern "system" {
     fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
@@ -354,6 +361,10 @@ pub struct PcSettingsV2 {
     pub display: DisplaySettings,
     pub upscaling: UpscalingSettings,
     pub frame_generation: FrameGenSettings,
+    /// `nvidia.reflex`: off / on / boost.
+    pub reflex: Option<ReflexMode>,
+    /// `nvidia.dlss_preset`: default / j / k / l / m.
+    pub dlss_preset: Option<DlssPreset>,
     pub graphics: GraphicsSettings,
     pub osd: OsdSettings,
 }
@@ -365,6 +376,8 @@ impl Default for PcSettingsV2 {
             display: DisplaySettings::default(),
             upscaling: UpscalingSettings::default(),
             frame_generation: FrameGenSettings::default(),
+            reflex: None,
+            dlss_preset: None,
             graphics: GraphicsSettings::default(),
             osd: OsdSettings::default(),
         }
@@ -709,6 +722,7 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
             cfg.upscaling.mode = match s.trim().to_ascii_lowercase().as_str() {
                 "native_taa" | "taa2" | "native" | "off" => Some(UpscaleMode::Taa2),
                 "fsr3" | "fsr" | "fsr31" | "fsr3.1" | "fsr4" => Some(UpscaleMode::Fsr),
+                "dlss" | "dlaa" => Some(UpscaleMode::Dlss),
                 _ => None,
             };
         }
@@ -736,6 +750,15 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
             let parsed = crate::framegen::FrameGenMode::parse(s)
                 .unwrap_or(crate::framegen::FrameGenMode::Off);
             cfg.frame_generation.mode = Some(parsed.as_str().to_string());
+        }
+    }
+
+    if let Some(nv) = root.get("nvidia") {
+        if let Some(s) = nv.get("reflex").and_then(JsonVal::as_str) {
+            cfg.reflex = ReflexMode::parse(s);
+        }
+        if let Some(s) = nv.get("dlss_preset").and_then(JsonVal::as_str) {
+            cfg.dlss_preset = DlssPreset::parse(s);
         }
     }
 
@@ -1099,11 +1122,7 @@ pub fn serialize_settings_json(cfg: &PcSettingsV2) -> String {
     // upscaling
     let mut u = Vec::new();
     if let Some(v) = cfg.upscaling.mode {
-        let m = match v {
-            UpscaleMode::Taa2 => "native_taa",
-            UpscaleMode::Fsr => "fsr3",
-        };
-        u.push(("mode".into(), json_str_lit(m)));
+        u.push(("mode".into(), json_str_lit(v.as_str())));
     }
     if let Some(v) = cfg.upscaling.quality {
         u.push(("quality".into(), json_str_lit(v.as_str())));
@@ -1126,6 +1145,20 @@ pub fn serialize_settings_json(cfg: &PcSettingsV2) -> String {
     s.push_str("  \"frame_generation\": {\n");
     push_kv_list(&mut s, "    ", &fg);
     s.push_str("  },\n");
+
+    // nvidia (omitted when all values are at default)
+    let mut nv = Vec::new();
+    if let Some(r) = cfg.reflex {
+        nv.push(("reflex".into(), json_str_lit(r.as_str())));
+    }
+    if let Some(p) = cfg.dlss_preset {
+        nv.push(("dlss_preset".into(), json_str_lit(p.as_str())));
+    }
+    if !nv.is_empty() {
+        s.push_str("  \"nvidia\": {\n");
+        push_kv_list(&mut s, "    ", &nv);
+        s.push_str("  },\n");
+    }
 
     // graphics
     let g = &cfg.graphics;
@@ -1757,6 +1790,14 @@ pub fn fsr_sharpness_from_settings() -> Option<f32> {
         .map(|p| (p.min(100) as f32) / 100.0)
 }
 
+pub fn reflex_mode_from_settings() -> Option<ReflexMode> {
+    active_settings().reflex
+}
+
+pub fn dlss_preset_from_settings() -> Option<DlssPreset> {
+    active_settings().dlss_preset
+}
+
 pub fn frame_gen_mode_from_settings() -> Option<crate::framegen::FrameGenMode> {
     active_settings()
         .frame_generation
@@ -2138,13 +2179,13 @@ fn live_switch_plan() -> Option<&'static LiveSwitchPlan> {
         .as_ref()
 }
 
-/// Default-OFF runtime verification probe called once per 3D Present frame after world anchor.
+/// Default-OFF runtime verification probe called once per main-thread sync after world anchor.
 /// Zero cost (single `OnceLock` load) when `GTA6_DIAG_LIVE_SWITCH` is unset.
 pub fn diag_tick_live_switch(exe_base: usize, wf_cur: u64, anchor_sec: f64) {
     let Some(plan) = live_switch_plan() else {
         return;
     };
-    if exe_base == 0 || anchor_sec < 3.0 {
+    if exe_base == 0 || anchor_sec < 3.0 || unsafe { device_reset_busy(exe_base) } {
         return;
     }
     let step = LIVE_SWITCH_STEP.load(Ordering::Relaxed);
@@ -2256,12 +2297,14 @@ pub fn diag_tick_live_switch(exe_base: usize, wf_cur: u64, anchor_sec: f64) {
         } else {
             // Synchronized Frame Reset via RAGE's native `g_DeviceResetMgr->RequestDeviceReset`
             // (`0x02473670`), identical to `CSettingsManager::RequestApplySettings (0x02244bf0)`.
-            *mgr_ptr.add(0x248b) = 1;
-            *mgr_ptr.add(0x2489) = 1;
-            PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
-            request_native_device_reset(exe_base);
+            reset_with_render_thread_drained(exe_base, || {
+                *mgr_ptr.add(0x248b) = 1;
+                *mgr_ptr.add(0x2489) = 1;
+                PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
+                request_native_device_reset(exe_base);
+            });
             safety::log_line(&format!(
-                "[DIAG_LIVE_SWITCH] step={}/{} {}={val_str} needs_reset={needs_reset} csm_rt={} queued native RequestDeviceReset(0x02473670)",
+                "[DIAG_LIVE_SWITCH] step={}/{} {}={val_str} needs_reset={needs_reset} csm_rt={} ran native RequestDeviceReset(0x02473670)",
                 step + 1,
                 plan.cycles,
                 plan.field,
@@ -2358,7 +2401,7 @@ unsafe fn apply_single_cfg_to_raw(settings: *mut u8, cfg: &PcSettingsV2) {
 // Phase 3: Cross-DLL C-ABI, Live Apply Queue, 15s Rollback & DXGI VRAM Budget
 // =============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 3;
+pub const PC_SETTINGS_CABI_VER: u32 = 4;
 
 pub const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 pub const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
@@ -2387,11 +2430,11 @@ pub struct PcSettingsFlatC {
     pub osd_mode: u8, // 0=Compact, 1=Detailed
     pub _pad_disp: [u8; 2],
     // Upscaling, Frame Generation & Preset (6)
-    pub upscale_mode: u32,      // 0=Taa2, 1=Fsr
+    pub upscale_mode: u32,      // `UpscaleMode`: 0=Taa2, 1=Fsr, 2=Dlss
     pub upscale_quality: u32,   // 0=NativeAa..5=Custom
     pub render_scale_pct: u32,  // 50..=100
     pub fsr_sharpness_pct: u32, // 0..=100
-    pub frame_gen_mode: u32,    // 0=Off (default), 1=Fsr3Fg (explicit dispatch)
+    pub frame_gen_mode: u32,    // `FrameGenMode`: 0=Off (default), 1=Fsr3Fg, 2..=6=DLSS-G x2..x6
     pub preset_id: u32,         // 0=Custom, 1=Low, 2=Med, 3=HighSeriesX, 4=Ultra
     // Antialiasing & Sharpen (3)
     pub taa_quality: i32,
@@ -2485,6 +2528,9 @@ pub struct PcSettingsFlatC {
     pub exp_slod4: f32,
     pub exp_small_cull: f32,
     pub exp_max_upgrades: i32,
+    // NVIDIA Streamline (2; defaults Off / Default)
+    pub reflex_mode: u32, // `ReflexMode`: 0=Off, 1=On, 2=On+Boost
+    pub dlss_preset: u32, // `DlssPreset`: 0=Default, 1=J, 2=K, 3=L, 4=M
 }
 
 #[repr(C)]
@@ -2513,6 +2559,15 @@ pub struct PcSettingsRuntimeStatusC {
     pub _pad_ffx_ver: [u8; 2],
     pub fsr_ver_str: [u8; 16],
     pub fg_ver_str: [u8; 16],
+    // NVIDIA Streamline runtime status (8 bytes -> total 92 bytes, 4B aligned)
+    pub is_nvidia_gpu: u8,
+    pub dlss_available: u8,
+    pub dlssg_available: u8,
+    pub reflex_available: u8,
+    pub nv_unavail_reason: u8,    // `streamline::Unavail` for DLSS/Reflex
+    pub dlssg_unavail_reason: u8, // `streamline::Unavail` for DLSS-G (incl. 6=HagsDisabled)
+    pub dlssg_max_generated: u8,
+    pub dlssg_vsync_supported: u8,
 }
 
 fn encode_cstr_fixed_16(s: &str) -> [u8; 16] {
@@ -2628,6 +2683,8 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         exp_slod4: 1.0,
         exp_small_cull: 1.0,
         exp_max_upgrades: 5,
+        reflex_mode: 0,
+        dlss_preset: 0,
     };
     if let Some(snap) = CSETTINGS_ORIG_SNAPSHOT.get() {
         let u8_at = |o: usize| -> u8 { u8::from(snap[o] != 0) };
@@ -2807,7 +2864,7 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
         .upscaling
         .mode
         .unwrap_or_else(crate::fsr::requested_upscale_mode);
-    f.upscale_mode = u32::from(up_mode == UpscaleMode::Fsr);
+    f.upscale_mode = up_mode as u32;
     if let Some(q) = cfg.upscaling.quality {
         f.upscale_quality = upscale_quality_to_u32(q);
     }
@@ -2829,6 +2886,12 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
         .and_then(crate::framegen::FrameGenMode::parse)
         .unwrap_or_else(crate::framegen::requested_mode);
     f.frame_gen_mode = fg_m as u32;
+    f.reflex_mode = cfg
+        .reflex
+        .unwrap_or_else(crate::streamline::requested_reflex_mode) as u32;
+    f.dlss_preset = cfg
+        .dlss_preset
+        .unwrap_or_else(crate::streamline::requested_dlss_preset) as u32;
 
     let g = &cfg.graphics;
     let e = &g.expert_texture_lod;
@@ -2926,11 +2989,13 @@ pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.vsync = f.vsync.min(2);
     f.osd_enabled = u8::from(f.osd_enabled != 0);
     f.osd_mode = f.osd_mode.min(1);
-    f.upscale_mode = f.upscale_mode.min(1);
+    f.upscale_mode = f.upscale_mode.min(2);
     f.upscale_quality = f.upscale_quality.min(5);
     f.render_scale_pct = f.render_scale_pct.clamp(50, 100); // NO >100% SSAA
     f.fsr_sharpness_pct = f.fsr_sharpness_pct.min(100);
-    f.frame_gen_mode = f.frame_gen_mode.min(1);
+    f.frame_gen_mode = f.frame_gen_mode.min(6);
+    f.reflex_mode = f.reflex_mode.min(2);
+    f.dlss_preset = f.dlss_preset.min(4);
     f.preset_id = f.preset_id.min(4);
     f.taa_quality = f.taa_quality.clamp(1, 2);
     f.sharpen_enabled = u8::from(f.sharpen_enabled != 0);
@@ -3028,22 +3093,16 @@ pub fn flat_to_settings_v2(flat: &PcSettingsFlatC, defaults: &PcSettingsFlatC) -
     cfg.display.fps_cap = Some(flat.fps_cap);
     cfg.display.vsync = Some(flat.vsync);
 
-    cfg.upscaling.mode = Some(if flat.upscale_mode == 1 {
-        UpscaleMode::Fsr
-    } else {
-        UpscaleMode::Taa2
-    });
+    cfg.upscaling.mode = Some(UpscaleMode::from_u32(flat.upscale_mode));
     cfg.upscaling.quality = Some(u32_to_upscale_quality(flat.upscale_quality));
     cfg.upscaling.render_scale_pct = Some(flat.render_scale_pct);
     cfg.upscaling.fsr_sharpness_pct = Some(flat.fsr_sharpness_pct);
-    cfg.frame_generation.mode = Some(
-        if flat.frame_gen_mode == 1 {
-            "fsr3_fg"
-        } else {
-            "off"
-        }
-        .to_string(),
-    );
+    cfg.frame_generation.mode =
+        Some(FrameGenMode::from_u32(flat.frame_gen_mode).as_str().to_string());
+    cfg.reflex = (flat.reflex_mode != defaults.reflex_mode)
+        .then(|| ReflexMode::from_u32(flat.reflex_mode));
+    cfg.dlss_preset = (flat.dlss_preset != defaults.dlss_preset)
+        .then(|| DlssPreset::from_u32(flat.dlss_preset));
 
     cfg.osd.enabled = Some(flat.osd_enabled != 0);
     cfg.osd.mode = Some(
@@ -3223,8 +3282,29 @@ pub fn estimate_vram_delta_mb(draft: &PcSettingsFlatC, baseline: &PcSettingsFlat
     delta += (draft.ped_prop_max_texture_quality - baseline.ped_prop_max_texture_quality) as f32 * 30.0;
     let wat_px = |f: &PcSettingsFlatC| (f.water_reflection_res_x * f.water_reflection_res_y) as f32;
     delta += ((wat_px(draft) - wat_px(baseline)) / (512.0 * 256.0)) * 24.0;
-    delta += (i32::from(draft.frame_gen_mode == 1) - i32::from(baseline.frame_gen_mode == 1)) as f32 * 120.0;
+    delta += estimate_fg_vram_mb(draft.frame_gen_mode, draft.width, draft.height)
+        - estimate_fg_vram_mb(baseline.frame_gen_mode, baseline.width, baseline.height);
     delta.round() as i32
+}
+
+/// Resolution-aware VRAM estimate for Frame Generation:
+/// - AMD FSR FG (`1`): ~120 MiB
+/// - NVIDIA DLSS-G (`2..=6`): Streamline 2.14 empirical table (~272 MiB @ 1080p, ~489 MiB @ 1440p, ~725 MiB @ 4K).
+fn estimate_fg_vram_mb(fg_mode: u32, width: u32, height: u32) -> f32 {
+    match fg_mode {
+        0 => 0.0,
+        1 => 120.0,
+        _ => {
+            let px = u64::from(width) * u64::from(height);
+            if px <= 1920 * 1080 {
+                272.0
+            } else if px <= 2560 * 1440 {
+                489.0
+            } else {
+                725.0
+            }
+        }
+    }
 }
 
 /// Pure unit-testable 15-second display/resolution rollback state machine.
@@ -3431,6 +3511,66 @@ unsafe fn write_flat_non_restart_to_csettings(settings: *mut u8, f: &PcSettingsF
     // all 25 Restart-Only fields (BVH, RT-shad, static pools, unverified NeedsReset) are skipped here.
 }
 
+/// `CSettings` fields `(offset, size)` a live apply writes: the set in
+/// `write_flat_non_restart_to_csettings` plus scaling mode and output size.
+#[rustfmt::skip]
+const LIVE_APPLY_FIELDS: [(usize, usize); 53] = [
+    (0x2c8, 4), (0x4a0, 4), (0x4a8, 4), (0x4b4, 4), (0x4c0, 4), (0x4d0, 4),
+    (0x4f4, 4), (0x4fc, 1), (0x500, 4), (0x50c, 4), (0x514, 4), (0x520, 4),
+    (0x524, 4), (0x528, 4), (0x52c, 4), (0x530, 4), (0x534, 4), (0x538, 4),
+    (0x53c, 4), (0x540, 4), (0x544, 4), (0x548, 4), (0x54c, 4), (0x550, 4),
+    (0x554, 4), (0x558, 4), (0x55c, 4), (0x560, 4), (0x564, 4), (0x568, 4),
+    (0x56c, 1), (0x570, 4), (0x574, 4), (0x591, 1), (0x594, 4), (0x59c, 4),
+    (0x5a0, 1), (0x5a4, 4), (0x5a9, 1), (0x5ac, 4), (0x5b0, 1), (0x5c8, 4),
+    (0x5d0, 4), (0x5d4, 4), (0x5e0, 4), (0x5f0, 4), (0x5f4, 4), (0x608, 4),
+    (0x614, 4), (0x61c, 4), (0x620, 4), (0x654, 4), (0x658, 4),
+];
+
+/// Copies the live-apply fields from `src` to `dst` and returns how many differed.
+unsafe fn copy_live_apply_fields(dst: *mut u8, src: *const u8) -> usize {
+    let mut changed = 0;
+    for (off, len) in LIVE_APPLY_FIELDS {
+        unsafe {
+            let from = std::slice::from_raw_parts(src.add(off), len);
+            let to = std::slice::from_raw_parts_mut(dst.add(off), len);
+            if from != to {
+                to.copy_from_slice(from);
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
+/// Brings the open settings page up to date with what a live apply just made active.
+///
+/// The page takes two `CSettings` copies when it opens: `+0x10` is the edited one and `+0x708`
+/// the one "discard" restores (`0x023a7180`). On close `0x023a59c0` compares `+0x10` with the
+/// active settings and, if they differ, `0x023a5b40` keeps five active fields and submits the
+/// rest of the page's copy. With a stale copy that puts the previous preset back.
+unsafe fn sync_open_settings_page(exe_base: usize, active_cs: *const u8) {
+    let page = unsafe { *((exe_base + RVA_OPEN_SETTINGS_PAGE_PTR) as *const *mut u8) };
+    if page.is_null() {
+        return;
+    }
+    unsafe {
+        let (edited, original) = (page.add(0x10), page.add(0x708));
+        // First option group's vtable: same class, so all three must agree.
+        let group_vt = |cs: *const u8| *(cs.add(0x10) as *const usize);
+        if group_vt(edited) != group_vt(active_cs) || group_vt(original) != group_vt(active_cs) {
+            safety::log_line(
+                "[PcSettings][Live] WARN: settings page layout not recognised, not synced",
+            );
+            return;
+        }
+        let edited_n = copy_live_apply_fields(edited, active_cs);
+        let original_n = copy_live_apply_fields(original, active_cs);
+        safety::log_line(&format!(
+            "[PcSettings][Live] settings page copies synced (edited={edited_n} original={original_n} fields)"
+        ));
+    }
+}
+
 fn execute_display_revert(prev: DisplayPrevState, reason: &str) {
     let defs = series_x_defaults_flat();
     let mut cur_flat = settings_v2_to_flat(&active_settings(), &defs);
@@ -3468,9 +3608,8 @@ fn execute_display_revert(prev: DisplayPrevState, reason: &str) {
 }
 
 /// Runs once per Present frame (both Main Menu and 3D Pause Menu) outside `SWAP_CHAIN.lock()`
-/// to tick the 15s display rollback timer and apply any queued live graphics/display updates.
-pub fn tick_live_runtime(exe_base: usize) {
-    // 1. Check 15s resolution rollback expiration
+/// to tick the 15s display rollback timer. Queued updates are applied by `on_main_sync`.
+pub fn tick_display_rollback() {
     let expired = {
         let mut rb = ROLLBACK_STATE.lock();
         rb.poll_timeout(monotonic_ms())
@@ -3478,12 +3617,57 @@ pub fn tick_live_runtime(exe_base: usize) {
     if let Some(prev) = expired {
         execute_display_revert(prev, "15s_timeout");
     }
+}
 
-    // 2. Drain pending live apply (defer by 1 frame if ExecuteDeviceReset is already in flight)
-    if exe_base == 0 {
+/// RAGE main thread, right after its per-frame sync with the render thread (`0x023cf6a0`):
+/// the last frame is handed over and the next one is not being recorded yet.
+///
+/// The render thread tests the reset request twice per frame: at `0x023cf537`, before it
+/// releases the main thread, and at `0x023cf562`, after Present. A request that first shows up
+/// at the second test runs the reset while the main thread records the next frame, which is then
+/// drawn with objects the reset destroyed. See `reset_with_render_thread_drained`.
+pub fn on_main_sync() {
+    let exe_base = crate::big0::exe_base();
+    apply_pending_live(exe_base);
+    if live_switch_plan().is_some()
+        && let Some(anc_s) = crate::present::secs_since_world_anchor()
+    {
+        let wf = crate::present::WORLD_FRAME_COUNT.load(Ordering::Relaxed);
+        diag_tick_live_switch(exe_base, wf, anc_s);
+    }
+}
+
+/// Raises a device reset with no recorded frame outstanding. Main thread only.
+///
+/// The first flush retires every recorded frame. The second holds the main thread until the
+/// render thread has run the reset, whichever of its two tests picks the request up.
+unsafe fn reset_with_render_thread_drained(exe_base: usize, raise: impl FnOnce()) {
+    let flush: unsafe extern "C" fn(u8) =
+        unsafe { std::mem::transmute(exe_base + RVA_FLUSH_RENDER_THREAD) };
+    unsafe { flush(1) };
+    // Drop any live DLSS-G resource tags before `ExecuteDeviceReset` rebuilds RAGE render targets.
+    crate::streamline::stop_generation(true);
+    raise();
+    unsafe { flush(1) };
+    if unsafe { device_reset_busy(exe_base) } {
+        safety::log_line("[PcSettings][Live] WARN: device reset still outstanding after flush");
+    }
+}
+
+/// True from `RequestDeviceReset` until `ExecuteDeviceReset` is over: the render thread may be
+/// reading the staged `CSettings`, so they must not be rewritten.
+unsafe fn device_reset_busy(exe_base: usize) -> bool {
+    [RVA_DEVICE_RESET_PENDING, RVA_DEVICE_RESET_IN_PROGRESS]
+        .iter()
+        .any(|&rva| unsafe { std::ptr::read_volatile((exe_base + rva) as *const u8) } != 0)
+}
+
+/// Drains the queued live apply, or leaves it for a later frame while a reset is outstanding.
+fn apply_pending_live(exe_base: usize) {
+    if exe_base == 0 || PENDING_LIVE_APPLY.lock().is_none() {
         return;
     }
-    if unsafe { *((exe_base + RVA_DEVICE_RESET_IN_PROGRESS) as *const u8) } != 0 {
+    if unsafe { device_reset_busy(exe_base) } {
         return;
     }
     let Some(req) = PENDING_LIVE_APPLY.lock().take() else {
@@ -3526,19 +3710,23 @@ pub fn tick_live_runtime(exe_base: usize) {
             if needs_reset != 0 || csm_rt_changed || req.force_frame_reset {
                 // Stage pending_cs (`mgr+0x1638`) and trigger RAGE's native synchronized Device Reset
                 // (`g_DeviceResetMgr->RequestDeviceReset 0x02473670`) instead of calling
-                // `ApplyPendingSettings(0x022429d0)` off-sync on the Present thread. That guarantees
+                // `ApplyPendingSettings(0x022429d0)` directly. That guarantees
                 // render/update worker threads pause at the frame barrier and ALL 48 subsystem reset
                 // callbacks (`cb#0` ApplyPendingSettings .. `cb#11` CSM RT rebuild .. `cb#47`) run
                 // atomically in dependency order with zero NULL RT races.
-                *mgr_ptr.add(0x248b) = 1;
-                *mgr_ptr.add(0x2489) = 1;
-                PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
-                request_native_device_reset(exe_base);
-                safety::log_line(&format!(
-                    "[PcSettings][Live] queued native RequestDeviceReset(0x02473670) (needs_reset={needs_reset} csm_rt={} force={})",
-                    u8::from(csm_rt_changed),
-                    u8::from(req.force_frame_reset)
-                ));
+                reset_with_render_thread_drained(exe_base, || {
+                    *mgr_ptr.add(0x248b) = 1;
+                    *mgr_ptr.add(0x2489) = 1;
+                    PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
+                    request_native_device_reset(exe_base);
+                    safety::log_line(&format!(
+                        "[PcSettings][Live] queued native RequestDeviceReset(0x02473670) (needs_reset={needs_reset} csm_rt={} force={} drained=1 tid={})",
+                        u8::from(csm_rt_changed),
+                        u8::from(req.force_frame_reset),
+                        windows_sys::Win32::System::Threading::GetCurrentThreadId()
+                    ));
+                });
+                safety::log_line("[PcSettings][Live] device reset flush returned to main thread");
             } else {
                 write_flat_non_restart_to_csettings(active_cs, &req.flat);
                 let fn_apply: unsafe extern "C" fn(*mut u8, u8) =
@@ -3550,6 +3738,7 @@ pub fn tick_live_runtime(exe_base: usize) {
                     "[PcSettings][Live] applied via Immediate ApplyGraphicsSettings(0x022434a0) DONE",
                 );
             }
+            sync_open_settings_page(exe_base, active_cs);
         }
     }
 
@@ -3608,10 +3797,19 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     if flat.upscale_mode == 1 && !crate::fsr::is_available() {
         flat.upscale_mode = 0;
     }
+    if flat.upscale_mode == 2 && !streamline::selectable(NvFeature::Dlss).0 {
+        flat.upscale_mode = 0;
+    }
     // If AMD FFX Frame Generation is unavailable (missing DLL, WARP, 4K no UI split, init fail),
     // honestly force OFF with zero fake/duplicate frames.
     if flat.frame_gen_mode == 1 && !crate::framegen::is_available() {
         flat.frame_gen_mode = 0;
+    }
+    if flat.frame_gen_mode >= 2 && !streamline::selectable(NvFeature::DlssFrameGen).0 {
+        flat.frame_gen_mode = 0;
+    }
+    if flat.reflex_mode != 0 && !streamline::selectable(NvFeature::Reflex).0 {
+        flat.reflex_mode = 0;
     }
 
     let defs = series_x_defaults_flat();
@@ -3653,20 +3851,14 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     );
     crate::osd::set_visible(flat.osd_enabled != 0, "settings_ui");
 
-    // Apply live Frame Generation mode immediately (default OFF; zero restart required).
-    crate::framegen::set_live_mode(if flat.frame_gen_mode == 1 {
-        crate::framegen::FrameGenMode::Fsr3Fg
-    } else {
-        crate::framegen::FrameGenMode::Off
-    });
+    // Apply live Frame Generation, Reflex, and DLSS preset immediately (zero restart required).
+    crate::framegen::set_live_mode(FrameGenMode::from_u32(flat.frame_gen_mode));
+    streamline::set_live_reflex_mode(ReflexMode::from_u32(flat.reflex_mode));
+    streamline::set_live_dlss_preset(DlssPreset::from_u32(flat.dlss_preset));
 
-    // Update live FSR / render scale config
+    // Update live FSR / DLSS / render scale config
     if upscale_changed {
-        let mode = if flat.upscale_mode == 1 {
-            UpscaleMode::Fsr
-        } else {
-            UpscaleMode::Taa2
-        };
+        let mode = UpscaleMode::from_u32(flat.upscale_mode);
         let scale_cfg = u32_to_upscale_quality(flat.upscale_quality)
             .to_render_scale_config()
             .or_else(|| crate::fsr::parse_render_scale_str(&format!("{}%", flat.render_scale_pct)))
@@ -3685,9 +3877,9 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
                     "[PcSettings] saved Schema v2 settings atomically to {} (preset={}, upscale={}, scale={}%, fg={}, res={}x{})",
                     p.display(),
                     preset_id_to_str(flat.preset_id),
-                    if flat.upscale_mode == 1 { "fsr3" } else { "native_taa" },
+                    UpscaleMode::from_u32(flat.upscale_mode).as_str(),
                     flat.render_scale_pct,
-                    if flat.frame_gen_mode == 1 { "fsr3_fg" } else { "off" },
+                    FrameGenMode::from_u32(flat.frame_gen_mode).as_str(),
                     flat.width,
                     flat.height
                 ));
@@ -3816,6 +4008,9 @@ pub fn c_abi_query_status(
     } else {
         (0, String::new())
     };
+    let (dlss_ok, nv_reason) = streamline::selectable(NvFeature::Dlss);
+    let (dlssg_ok, dlssg_reason) = streamline::selectable(NvFeature::DlssFrameGen);
+    let (reflex_ok, _) = streamline::selectable(NvFeature::Reflex);
     let st = PcSettingsRuntimeStatusC {
         abi_version: PC_SETTINGS_CABI_VER,
         struct_size: std::mem::size_of::<PcSettingsRuntimeStatusC>() as u32,
@@ -3840,6 +4035,14 @@ pub fn c_abi_query_status(
         _pad_ffx_ver: [0; 2],
         fsr_ver_str: encode_cstr_fixed_16(&fsr_ver_name),
         fg_ver_str: encode_cstr_fixed_16(&fg_ver_name),
+        is_nvidia_gpu: u8::from(streamline::is_nvidia_gpu()),
+        dlss_available: u8::from(dlss_ok),
+        dlssg_available: u8::from(dlssg_ok),
+        reflex_available: u8::from(reflex_ok),
+        nv_unavail_reason: nv_reason as u8,
+        dlssg_unavail_reason: dlssg_reason as u8,
+        dlssg_max_generated: streamline::dlssg_max_generated().min(5) as u8,
+        dlssg_vsync_supported: u8::from(streamline::dlssg_vsync_supported()),
     };
     unsafe { *out_status = st };
     1
@@ -3948,9 +4151,52 @@ mod tests {
         assert_eq!(estimate_vram_delta_mb(&flat, &defs), 120);
         flat.frame_gen_mode = 99;
         clamp_flat_safety(&mut flat);
-        assert_eq!(flat.frame_gen_mode, 1);
+        assert_eq!(flat.frame_gen_mode, 6);
+        flat.frame_gen_mode = 1;
         let back = flat_to_settings_v2(&flat, &defs);
         assert_eq!(back.frame_generation.mode.as_deref(), Some("fsr3_fg"));
+    }
+
+    #[test]
+    fn nvidia_settings_roundtrip_vram_and_apply_live() {
+        let mut defs = series_x_defaults_flat();
+        defs.width = 2560;
+        defs.height = 1440;
+        assert_eq!((defs.upscale_mode, defs.frame_gen_mode, defs.reflex_mode), (0, 0, 0));
+        // Defaults omit the "nvidia" JSON section completely.
+        assert!(!serialize_settings_json(&flat_to_settings_v2(&defs, &defs)).contains("nvidia"));
+
+        let mut f = defs;
+        f.upscale_mode = 2;
+        f.frame_gen_mode = 3;
+        f.reflex_mode = 2;
+        f.dlss_preset = 2;
+        let json = serialize_settings_json(&flat_to_settings_v2(&f, &defs));
+        let (parsed, _) = parse_settings_json(&json).expect("nvidia settings must parse");
+        assert_eq!(parsed.upscaling.mode, Some(UpscaleMode::Dlss));
+        assert_eq!(parsed.frame_generation.mode.as_deref(), Some("dlssg_x3"));
+        assert_eq!(parsed.reflex, Some(ReflexMode::Boost));
+        assert_eq!(parsed.dlss_preset, Some(DlssPreset::K));
+        let back = settings_v2_to_flat(&parsed, &defs);
+        assert_eq!((back.upscale_mode, back.frame_gen_mode, back.reflex_mode, back.dlss_preset), (2, 3, 2, 2));
+
+        // All NVIDIA options apply live (zero restart required).
+        for (up, fg, rx, pr) in [(2, 0, 0, 0), (0, 0, 1, 0), (2, 2, 1, 2), (2, 4, 2, 4), (1, 1, 0, 0)] {
+            let mut c = defs;
+            (c.upscale_mode, c.frame_gen_mode, c.reflex_mode, c.dlss_preset) = (up, fg, rx, pr);
+            assert!(!compute_restart_required(&c, &defs));
+            assert!(!compute_restart_required(&defs, &c));
+        }
+
+        // Resolution-aware VRAM estimates: FSR FG = 120 MiB; NVIDIA DLSS-G = 272 / 489 / 725 MiB.
+        assert_eq!(estimate_fg_vram_mb(0, 2560, 1440), 0.0);
+        assert_eq!(estimate_fg_vram_mb(1, 2560, 1440), 120.0);
+        assert_eq!(estimate_fg_vram_mb(2, 1920, 1080), 272.0);
+        assert_eq!(estimate_fg_vram_mb(2, 2560, 1440), 489.0);
+        assert_eq!(estimate_fg_vram_mb(4, 3840, 2160), 725.0);
+        let mut dlssg_1440 = defs;
+        dlssg_1440.frame_gen_mode = 2;
+        assert_eq!(estimate_vram_delta_mb(&dlssg_1440, &defs), 489);
     }
 
     #[test]
@@ -4197,6 +4443,136 @@ mod tests {
     }
 
     #[test]
+    fn live_apply_waits_for_outstanding_device_reset() {
+        // [0] = reset pending (0x075de420), [1] = reset in progress (0x075de421)
+        let mut flags = [0u8; 2];
+        let base = flags.as_mut_ptr() as usize - RVA_DEVICE_RESET_PENDING;
+        assert!(!unsafe { device_reset_busy(base) });
+        *PENDING_LIVE_APPLY.lock() = Some(PendingLiveApply {
+            flat: series_x_defaults_flat(),
+            rebuild_samplers: false,
+            update_dof: false,
+            force_frame_reset: false,
+        });
+        for i in 0..2 {
+            unsafe { ((base + RVA_DEVICE_RESET_PENDING + i) as *mut u8).write_volatile(1) };
+            assert!(unsafe { device_reset_busy(base) });
+            apply_pending_live(base);
+            assert!(PENDING_LIVE_APPLY.lock().is_some(), "must stay queued");
+            unsafe { ((base + RVA_DEVICE_RESET_PENDING + i) as *mut u8).write_volatile(0) };
+        }
+        // The Present-side tick never consumes it.
+        tick_display_rollback();
+        assert!(PENDING_LIVE_APPLY.lock().is_some());
+        // No settings manager exists here, so draining writes nothing.
+        apply_pending_live(base);
+        assert!(PENDING_LIVE_APPLY.lock().is_none());
+    }
+
+    #[test]
+    fn device_reset_is_raised_between_two_render_thread_flushes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        static CALLS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+        extern "C" fn flush(force: u8) {
+            CALLS.lock().push(format!("flush({force})"));
+        }
+        unsafe {
+            // A reserved range stands in for the EXE image: only the two pages used are committed.
+            let base = VirtualAlloc(
+                std::ptr::null(),
+                RVA_DEVICE_RESET_PENDING + 0x1000,
+                MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8;
+            assert!(!base.is_null());
+            for rva in [RVA_FLUSH_RENDER_THREAD, RVA_DEVICE_RESET_PENDING] {
+                let page = base.add(rva & !0xfff).cast();
+                assert!(!VirtualAlloc(page, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+            }
+            // mov rax, imm64; jmp rax
+            let code = base.add(RVA_FLUSH_RENDER_THREAD);
+            code.cast::<[u8; 2]>().write([0x48, 0xb8]);
+            code.add(2).cast::<usize>().write_unaligned(flush as *const () as usize);
+            code.add(10).cast::<[u8; 2]>().write([0xff, 0xe0]);
+
+            reset_with_render_thread_drained(base as usize, || CALLS.lock().push("raise".into()));
+            assert_eq!(*CALLS.lock(), ["flush(1)", "raise", "flush(1)"]);
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn live_apply_fields_match_what_the_live_apply_writes() {
+        let mut f = series_x_defaults_flat();
+        f.global_illumination_quality = 1;
+        // Bytes the writer leaves alone keep both fill patterns.
+        let written = |fill: u8| {
+            let mut cs = vec![fill; CSETTINGS_SIZE];
+            cs[0x4a8..0x4ac].fill(0);
+            unsafe { write_flat_non_restart_to_csettings(cs.as_mut_ptr(), &f) };
+            cs
+        };
+        let (a, b) = (written(0x5a), written(0xa5));
+        let mut expected: Vec<usize> = (0..CSETTINGS_SIZE).filter(|&i| a[i] == b[i]).collect();
+        // `apply_pending_live` writes these three itself.
+        expected.extend([0x594, 0x654, 0x658].iter().flat_map(|&o| o..o + 4));
+        expected.sort_unstable();
+        let mut listed: Vec<usize> = LIVE_APPLY_FIELDS
+            .iter()
+            .flat_map(|&(o, n)| o..o + n)
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn open_settings_page_follows_live_apply() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        unsafe {
+            let size = RVA_OPEN_SETTINGS_PAGE_PTR + 0x1000;
+            let base =
+                VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!base.is_null());
+            let slot = base.add(RVA_OPEN_SETTINGS_PAGE_PTR);
+            let slot_page = slot.sub(RVA_OPEN_SETTINGS_PAGE_PTR & 0xfff);
+            assert!(!VirtualAlloc(slot_page.cast(), 0x1000, MEM_COMMIT, PAGE_READWRITE).is_null());
+
+            let mut active = vec![0u64; CSETTINGS_SIZE / 8];
+            let active = active.as_mut_ptr().cast::<u8>();
+            active.add(0x10).cast::<usize>().write(0x1234);
+            active.add(0x4a0).cast::<i32>().write(2);
+            // Page closed: nothing to do.
+            sync_open_settings_page(base as usize, active);
+
+            let mut page = vec![0u64; (0x708 + CSETTINGS_SIZE) / 8];
+            let page = page.as_mut_ptr().cast::<u8>();
+            slot.cast::<*mut u8>().write(page);
+            for copy in [0x10, 0x708] {
+                page.add(copy + 0x4a0).cast::<i32>().write(3);
+                // Not a live-apply field: the player's own pending edit.
+                page.add(copy + 0x170).cast::<i32>().write(7);
+            }
+            // Unknown layout: left untouched.
+            sync_open_settings_page(base as usize, active);
+            assert_eq!(page.add(0x10 + 0x4a0).cast::<i32>().read(), 3);
+
+            for copy in [0x10, 0x708] {
+                page.add(copy + 0x10).cast::<usize>().write(0x1234);
+            }
+            sync_open_settings_page(base as usize, active);
+            for copy in [0x10, 0x708] {
+                assert_eq!(page.add(copy + 0x4a0).cast::<i32>().read(), 2);
+                assert_eq!(page.add(copy + 0x170).cast::<i32>().read(), 7);
+            }
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
     fn csm_alpha_ptfx_rt_fields_trigger_device_reset_detection() {
         let mut a = vec![0u8; CSETTINGS_SIZE];
         let mut b = vec![0u8; CSETTINGS_SIZE];
@@ -4225,8 +4601,8 @@ mod tests {
 
     #[test]
     fn runtime_status_cabi_layout_and_fixed_cstr() {
-        assert_eq!(PC_SETTINGS_CABI_VER, 3);
-        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 84);
+        assert_eq!(PC_SETTINGS_CABI_VER, 4);
+        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 92);
         let b = encode_cstr_fixed_16("4.1.2");
         assert_eq!(&b[..6], b"4.1.2\0");
         let long = encode_cstr_fixed_16("12345678901234567890");

@@ -486,13 +486,31 @@ static ZERO_SHARDS: [Mutex<()>; 64] = {
 const VMEM_LAZY_CACHE_PAGES: usize = 2048;
 static VMEM_LAZY_CACHE_TARGET_PAGES: AtomicUsize = AtomicUsize::new(VMEM_LAZY_CACHE_PAGES);
 
-pub fn set_warm_cache_for_pressure(level: crate::mem_pressure::PressureLevel) {
-    let target = match level {
+/// Pure target warm-page cache capacity (64 KiB pages): `NativeVmem` Pool1 lives purely in
+/// host RAM (zero local VRAM), so VRAM-only pressure (`!sys_ram_tight`) preserves the full
+/// 128 MiB (2,048 pages) warm cache to avoid `VMEM_OS_LOCK` commit/decommit storms. Only when
+/// host physical RAM is genuinely tight (`sys_ram_tight == true`) does the warm cache shrink.
+#[inline]
+pub(crate) fn warm_cache_target_pages_eval(
+    level: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
+) -> usize {
+    if !sys_ram_tight {
+        return VMEM_LAZY_CACHE_PAGES;
+    }
+    match level {
         crate::mem_pressure::PressureLevel::Normal => VMEM_LAZY_CACHE_PAGES,
         crate::mem_pressure::PressureLevel::Moderate => 1024, // 64 MiB
         crate::mem_pressure::PressureLevel::High => 256,      // 16 MiB
         crate::mem_pressure::PressureLevel::Critical => 0,    // 0 MiB
-    };
+    }
+}
+
+pub fn set_warm_cache_for_pressure(
+    level: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
+) {
+    let target = warm_cache_target_pages_eval(level, sys_ram_tight);
     let prev = VMEM_LAZY_CACHE_TARGET_PAGES.swap(target, Ordering::Release);
     if target < prev || (target == 0 && warm_cache_bytes() > 0) {
         LAZY_DECOMMIT_CV.notify_one();

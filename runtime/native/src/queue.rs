@@ -281,6 +281,7 @@ pub extern "C" fn queue_exec_rage(
     let nq = unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue_raw) }
         .expect("0x24821dd: null queue");
     let (kind, wd_slot, qmeta) = lookup_queue_meta_slot(queue_raw);
+    crate::streamline::note_render_submit(kind);
     let slice = unsafe { std::slice::from_raw_parts(lists, count as usize) };
 
     // GPU-side synchronization for native Buffer / Image / Cooked texture DMA uploads.

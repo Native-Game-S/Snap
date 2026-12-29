@@ -1,0 +1,20 @@
+# GTA VI Native Windows Port — High-Speed Open-Water Boating Benchmark Route (`boat_drive`)
+# Start preset: `GTA6_TELEPORT=boat_drive` (`(-2381.000, -5514.000, 1.200)`, next to unlocked center-console outboard boat at Brian's dock in Gambit Bay)
+# Timing prefix `^<sec>` is relative to `[TELEPORT_SETTLED]`.
+# Recommended steady measurement window: `-ProfAfterSettle 14.0:30.0 -ExitAfterSettle 46.0` (30.0s full-throttle open-water boating).
+#
+# Sequence:
+#   1. `^0.6 .. ^2.4s`: Swim 2.5 m to the unlocked white center-console outboard boat moored at Brian's dock.
+#   2. `^2.5s`: Press `Y` to climb aboard and start engine (do NOT touch left stick before `^13.5s`).
+#   3. `^10.5 .. ^13.5s`: Pull smoothly forward clear of Brian's wooden dock (`RT=0.75`).
+#   4. `^13.5 .. ^16.3s`: Steer right (`LX=0.75`) away from the shoreline piers straight out into wide-open Gambit Bay.
+#   5. `^16.3 .. ^46.5s`: Full-throttle (`RT=1.00`, ~60+ km/h) across open Gambit Bay & islands with left/right panoramic camera sweeps.
+
+^0.6:LSU:1800
+^2.5:Y:450
+^10.5:RT=0.75:3000
+^13.5:RT=0.85+LX=0.75:2800
+^16.3:RT=1.00:10000
+^26.3:RT=1.00+RSR_SLOW:2500
+^28.8:RT=1.00+RSL_SLOW:2500
+^31.3:RT=1.00:15200

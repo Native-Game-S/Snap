@@ -1,0 +1,15 @@
+{
+  "key": "3c3bda65d9009e11357802b627cf71ad",
+  "name": "TAA_Utilities:CS_ReconstructSurfaces_94a9c826_Wrapped",
+  "wave": 64,
+  "backend": "hw",
+  "adapter": "AMD Radeon RX 9070 (0x7550)",
+  "is_gfx": false,
+  "is_indirect": false,
+  "oracle_gpu_ms": 0.02768,
+  "cand_gpu_ms": 0.02480,
+  "overall_pass": true,
+  "uavs": [
+    {"heap_slot": 575945, "domain": "IntegerBits(fmt=42)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []}
+  ]
+}

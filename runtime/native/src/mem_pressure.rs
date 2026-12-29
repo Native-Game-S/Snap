@@ -167,13 +167,28 @@ pub fn is_local_vram_tight() -> bool {
     )
 }
 
-/// Pure evaluator for host system RAM / OS commit tightness (`avail_phys < 4.5 GiB` or
-/// `avail_pagefile < 2.25 GiB`). Used so host-RAM-only caches (`PsoLru`, `dxr_geom_sidecar`
-/// predecode cache) are only shed on `Moderate` when host RAM/commit is actually constrained.
+/// Minimum available physical host RAM (4.5 GiB enter / 5.0 GiB hold) below which host RAM is
+/// considered genuinely constrained.
+///
+/// Windows `MEMORYSTATUSEX::ullAvailPageFile` reports remaining *current* OS commit headroom
+/// (`CommitLimit - CommitTotal`). Under Windows' default system-managed pagefile, `CommitLimit`
+/// grows on demand as commit rises; a low `ullAvailPageFile` while ample physical RAM remains
+/// free (`>= 4.5 GiB`) does NOT reflect physical RAM pressure (only a fixed/exhausted pagefile
+/// combined with genuinely tight physical RAM threatens allocation failure). Therefore
+/// `avail_pagefile` only reinforces pressure classification once `avail_phys` is already below
+/// `SYS_RAM_TIGHT_PHYS_BYTES`, and NEVER triggers `High`/`Critical` or host-RAM cache evictions
+/// on its own when physical RAM is plentiful.
+pub const SYS_RAM_TIGHT_PHYS_BYTES: u64 = 4_608 * MIB;
+pub const SYS_RAM_HOLD_TIGHT_PHYS_BYTES: u64 = 5_120 * MIB;
+
+/// Pure evaluator for genuine host physical RAM tightness (`avail_phys < 4.5 GiB`).
+/// Host-RAM-only caches (`PsoLru`, `dxr_geom_sidecar` predecode, `dxr` standby LRU, `vmem` warm
+/// page cache, `cmdlist` allocator spares, background PSO workers) are ONLY shed on
+/// `Moderate`/`High`/`Critical` when this returns `true`, preventing VRAM-only `Critical` from
+/// wiping host-RAM caches on systems with 10+ GiB of free physical RAM.
 #[inline]
-pub fn is_sys_ram_tight_eval(avail_phys: u64, avail_pagefile: u64) -> bool {
-    (avail_phys > 0 && avail_phys < 4_608 * MIB)
-        || (avail_pagefile > 0 && avail_pagefile < 2_304 * MIB)
+pub fn is_sys_ram_tight_eval(avail_phys: u64, _avail_pagefile: u64) -> bool {
+    avail_phys > 0 && avail_phys < SYS_RAM_TIGHT_PHYS_BYTES
 }
 
 #[inline]
@@ -213,22 +228,29 @@ pub fn configured_tex_stream_retain_ms() -> u32 {
     })
 }
 
-/// Softened Mip-stream retention target floors (ms) under pressure (BUG #34 fix):
+/// Softened Mip-stream retention target floors (ms) under pressure:
 /// - `Moderate`: `min(configured/2, 2500)` ms
 /// - `High`: `min(configured/4, 1000)` ms (keeps a 1s shelf instead of dropping to 0 ms)
-/// - `Critical`: `0` ms (vanilla Xbox 500 ms timeout)
-/// Combined with per-poll slew-rate ramping (`step_tex_stream_retain_floor_ms`), the active
-/// retention floor never collapses `6000 ms -> 0 ms` in a single frame, eliminating the
-/// single-frame 1 GB avalanche eviction stutter (95-114 ms).
+/// - `Critical` (VRAM-only, `sys_ram_tight == false`): `min(configured/8, 500)` ms with gentle
+///   `1500 ms/poll` step decay (`6000 -> 4500 -> 3000 -> 1500 -> 500`) so VRAM pressure frees
+///   out-of-frustum mips smoothly without a 1-frame 0-ms avalanche eviction storm
+/// - `Critical` (host RAM tight, `sys_ram_tight == true`): `0` ms with fast `3000 ms/poll` decay
+///   (`6000 -> 3000 -> 0`, still never 1-frame `6000 -> 0`).
 pub const MODERATE_TEX_STREAM_RETAIN_MS: u32 = 2_500;
 pub const HIGH_TEX_STREAM_RETAIN_MS: u32 = 1_000;
-/// Maximum retention decay per `poll_and_trim` (~30 frames / ~0.5 s) under `Moderate`/`High`.
+pub const CRITICAL_VRAM_ONLY_TEX_STREAM_RETAIN_MS: u32 = 500;
+/// Maximum retention decay per `poll_and_trim` (~30 frames / ~0.5 s) under `Moderate`, `High`,
+/// or VRAM-only `Critical`.
 pub const TEX_RETAIN_DECAY_STEP_MS: u32 = 1_500;
-/// Faster retention decay per poll under `Critical` (`6000 -> 3000 -> 0`, still never 1-frame 6000->0).
+/// Faster retention decay per poll under host-RAM-tight `Critical` (`6000 -> 3000 -> 0`).
 pub const TEX_RETAIN_CRITICAL_DECAY_STEP_MS: u32 = 3_000;
 
 #[inline]
-pub const fn tex_stream_retain_floor_ms_eval(level: PressureLevel, configured_ms: u32) -> u32 {
+pub const fn tex_stream_retain_floor_ms_eval_ex(
+    level: PressureLevel,
+    sys_ram_tight: bool,
+    configured_ms: u32,
+) -> u32 {
     match level {
         PressureLevel::Normal => configured_ms,
         PressureLevel::Moderate => {
@@ -247,30 +269,58 @@ pub const fn tex_stream_retain_floor_ms_eval(level: PressureLevel, configured_ms
                 HIGH_TEX_STREAM_RETAIN_MS
             }
         }
-        PressureLevel::Critical => 0,
+        PressureLevel::Critical => {
+            if sys_ram_tight {
+                0
+            } else {
+                let eighth = configured_ms / 8;
+                if eighth < CRITICAL_VRAM_ONLY_TEX_STREAM_RETAIN_MS {
+                    eighth
+                } else {
+                    CRITICAL_VRAM_ONLY_TEX_STREAM_RETAIN_MS
+                }
+            }
+        }
     }
 }
 
+#[inline]
+pub const fn tex_stream_retain_floor_ms_eval(level: PressureLevel, configured_ms: u32) -> u32 {
+    tex_stream_retain_floor_ms_eval_ex(level, true, configured_ms)
+}
+
 /// Pure per-poll ramp step for `ACTIVE_TEX_RETAIN_FLOOR_MS`:
-/// - Decay toward a lower target is slew-limited (`1500 ms/poll` on `Moderate`/`High`,
-///   `3000 ms/poll` on `Critical`) so a sudden escalation never expires a 6s backlog on one frame.
+/// - Decay toward a lower target is slew-limited (`1500 ms/poll` on `Moderate`/`High` and
+///   VRAM-only `Critical`; `3000 ms/poll` on host-RAM-tight `Critical`) so a sudden escalation
+///   never expires a 6s backlog on one frame.
 /// - Recovery toward a higher target applies immediately to stop unnecessary evictions.
+#[inline]
+pub const fn step_tex_stream_retain_floor_ms_ex(
+    current_ms: u32,
+    level: PressureLevel,
+    sys_ram_tight: bool,
+    configured_ms: u32,
+) -> u32 {
+    let target = tex_stream_retain_floor_ms_eval_ex(level, sys_ram_tight, configured_ms);
+    if target >= current_ms {
+        return target;
+    }
+    let max_step = if matches!(level, PressureLevel::Critical) && sys_ram_tight {
+        TEX_RETAIN_CRITICAL_DECAY_STEP_MS
+    } else {
+        TEX_RETAIN_DECAY_STEP_MS
+    };
+    let stepped = current_ms.saturating_sub(max_step);
+    if stepped < target { target } else { stepped }
+}
+
 #[inline]
 pub const fn step_tex_stream_retain_floor_ms(
     current_ms: u32,
     level: PressureLevel,
     configured_ms: u32,
 ) -> u32 {
-    let target = tex_stream_retain_floor_ms_eval(level, configured_ms);
-    if target >= current_ms {
-        return target;
-    }
-    let max_step = match level {
-        PressureLevel::Critical => TEX_RETAIN_CRITICAL_DECAY_STEP_MS,
-        _ => TEX_RETAIN_DECAY_STEP_MS,
-    };
-    let stepped = current_ms.saturating_sub(max_step);
-    if stepped < target { target } else { stepped }
+    step_tex_stream_retain_floor_ms_ex(current_ms, level, true, configured_ms)
 }
 
 /// Active PC Mip-stream retention floor (ms): uses the slew-rate-smoothed value updated by
@@ -281,7 +331,7 @@ pub fn tex_stream_retain_floor_ms() -> u32 {
     let cfg = configured_tex_stream_retain_ms();
     let active = ACTIVE_TEX_RETAIN_FLOOR_MS.load(Ordering::Relaxed);
     if active == u32::MAX {
-        tex_stream_retain_floor_ms_eval(level(), cfg)
+        tex_stream_retain_floor_ms_eval_ex(level(), is_sys_ram_tight(), cfg)
     } else {
         active.min(cfg)
     }
@@ -628,6 +678,7 @@ pub fn classify_pressure_full(
         diag_budget_cap,
     );
     let sys_ram_tight = is_sys_ram_tight_eval(avail_phys, avail_pagefile);
+    let phys_ram_hold_tight = avail_phys > 0 && avail_phys < SYS_RAM_HOLD_TIGHT_PHYS_BYTES;
     let vram_tight = eff_budget > 0
         && (vram_pct >= 85 || (vram_pct >= 75 && vram_free < VRAM_TIGHT_HEADROOM_BYTES));
     let vram_moderate = eff_budget > 0
@@ -644,25 +695,32 @@ pub fn classify_pressure_full(
         && (vram_free < VRAM_HIGH_HEADROOM_BYTES || sys_ram_tight);
 
     // Upgrade thresholds:
-    //   Critical: VRAM >= 97% OR avail_phys < 1024 MiB OR avail_pagefile < 1024 MiB
+    //   Commit headroom (`avail_pagefile`, Windows `ullAvailPageFile`) is only consulted when
+    //   physical RAM is ALSO tight (`sys_ram_tight`: `avail_phys < 4.5 GiB`), because system-
+    //   managed pagefiles grow on demand and low `ullAvailPageFile` with ample free physical RAM
+    //   must never falsely escalate to High/Critical.
+    //   Critical: VRAM >= 97% OR avail_phys < 1024 MiB
+    //             OR (sys_ram_tight AND avail_pagefile < 1024 MiB)
     //   High:     (VRAM >= 93% OR (VRAM >= 90% AND headroom < 1.5 GiB))
-    //             OR avail_phys < 1800 MiB OR avail_pagefile < 1536 MiB
+    //             OR avail_phys < 1800 MiB
+    //             OR (sys_ram_tight AND avail_pagefile < 1536 MiB)
     //             OR (VRAM >= 82% AND nonlocal >= 2048 MiB AND (headroom < 1.5 GiB OR sys_ram_tight))
     //             OR (avail_phys < 4096 MiB AND nonlocal >= 2816 MiB)
     //             OR nonlocal >= 5120 MiB
     //   Moderate: (VRAM >= 85% OR (VRAM >= 80% AND headroom < 2.5 GiB))
-    //             OR avail_phys < 3072 MiB OR avail_pagefile < 2048 MiB
+    //             OR avail_phys < 3072 MiB
+    //             OR (sys_ram_tight AND avail_pagefile < 2048 MiB)
     //             OR (vram_tight AND nonlocal >= 1600 MiB)
     //             OR (avail_phys < 4608 MiB AND nonlocal >= 2560 MiB)
     //             OR nonlocal >= 4096 MiB
     let raw = if vram_pct >= 97
         || (avail_phys > 0 && avail_phys < 1024 * MIB)
-        || (avail_pagefile > 0 && avail_pagefile < 1024 * MIB)
+        || (sys_ram_tight && avail_pagefile > 0 && avail_pagefile < 1024 * MIB)
     {
         PressureLevel::Critical
     } else if vram_high
         || (avail_phys > 0 && avail_phys < 1800 * MIB)
-        || (avail_pagefile > 0 && avail_pagefile < 1536 * MIB)
+        || (sys_ram_tight && avail_pagefile > 0 && avail_pagefile < 1536 * MIB)
         || vram_high_nonlocal
         || (avail_phys > 0 && avail_phys < 4096 * MIB && nonlocal_usage >= 2816 * MIB)
         || nonlocal_usage >= 5120 * MIB
@@ -670,7 +728,7 @@ pub fn classify_pressure_full(
         PressureLevel::High
     } else if vram_moderate
         || (avail_phys > 0 && avail_phys < 3072 * MIB)
-        || (avail_pagefile > 0 && avail_pagefile < 2048 * MIB)
+        || (sys_ram_tight && avail_pagefile > 0 && avail_pagefile < 2048 * MIB)
         || (vram_tight && nonlocal_usage >= 1600 * MIB)
         || (avail_phys > 0 && avail_phys < 4608 * MIB && nonlocal_usage >= 2560 * MIB)
         || nonlocal_usage >= 4096 * MIB
@@ -699,16 +757,16 @@ pub fn classify_pressure_full(
         && (vram_pct >= 81 || (vram_pct >= 71 && vram_free < VRAM_HOLD_HEADROOM_BYTES));
     let hold_critical = vram_pct >= 93
         || (avail_phys > 0 && avail_phys < 1280 * MIB)
-        || (avail_pagefile > 0 && avail_pagefile < 1280 * MIB);
+        || (phys_ram_hold_tight && avail_pagefile > 0 && avail_pagefile < 1280 * MIB);
     let hold_high = vram_hold_high
         || (avail_phys > 0 && avail_phys < 2048 * MIB)
-        || (avail_pagefile > 0 && avail_pagefile < 1792 * MIB)
+        || (phys_ram_hold_tight && avail_pagefile > 0 && avail_pagefile < 1792 * MIB)
         || vram_hold_high_nonlocal
         || (avail_phys > 0 && avail_phys < 4608 * MIB && nonlocal_usage >= 2560 * MIB)
         || nonlocal_usage >= 4608 * MIB;
     let hold_moderate = vram_hold_moderate
         || (avail_phys > 0 && avail_phys < 3328 * MIB)
-        || (avail_pagefile > 0 && avail_pagefile < 2304 * MIB)
+        || (phys_ram_hold_tight && avail_pagefile > 0 && avail_pagefile < 2304 * MIB)
         || (vram_hold_tight && nonlocal_usage >= 1344 * MIB)
         || (avail_phys > 0 && avail_phys < 5120 * MIB && nonlocal_usage >= 2304 * MIB)
         || nonlocal_usage >= 3584 * MIB;
@@ -737,9 +795,9 @@ pub fn pso_lru_effective_cap_eval(
     }
     match level {
         PressureLevel::Normal => base_cap,
-        // `PsoLru` consumes host RAM/commit, not local VRAM; on VRAM-only `Moderate` or `High`
-        // (BUG #34 fix) with ample host RAM, keep `base_cap` intact so active outdoor PSOs
-        // (~1,600-2,100) are never evicted and reloaded in a stall storm.
+        // `PsoLru` consumes host RAM/commit, not local VRAM; on VRAM-only `Moderate`, `High`, or
+        // `Critical` with ample host RAM (`!sys_ram_tight`), keep `base_cap` intact so active
+        // outdoor PSOs (~1,600-2,100) are never evicted and reloaded in a stall storm.
         PressureLevel::Moderate => {
             if sys_ram_tight {
                 base_cap.min(3072)
@@ -754,7 +812,13 @@ pub fn pso_lru_effective_cap_eval(
                 base_cap
             }
         }
-        PressureLevel::Critical => base_cap.min(1024),
+        PressureLevel::Critical => {
+            if sys_ram_tight {
+                base_cap.min(1024)
+            } else {
+                base_cap
+            }
+        }
     }
 }
 
@@ -835,8 +899,8 @@ pub fn poll_and_trim(frame: u64) {
     }
     LAST_POLL_FRAME.store(frame, Ordering::Relaxed);
 
-    let (mut loc_usage, mut loc_budget, mut dedicated_vram, mut nl_usage, mut nl_budget) =
-        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut loc_usage, mut loc_budget, mut dedicated_vram, mut nl_usage) =
+        (0u64, 0u64, 0u64, 0u64);
     if let Some(g) = device::try_gpu() {
         dedicated_vram = g.caps.dedicated_vram_bytes;
         if dedicated_vram > 0 {
@@ -862,9 +926,8 @@ pub fn poll_and_trim(frame: u64) {
         .is_ok()
         {
             nl_usage = nl.CurrentUsage;
-            nl_budget = nl.Budget;
             LAST_NONLOCAL_USAGE.store(nl_usage, Ordering::Relaxed);
-            LAST_NONLOCAL_BUDGET.store(nl_budget, Ordering::Relaxed);
+            LAST_NONLOCAL_BUDGET.store(nl.Budget, Ordering::Relaxed);
         }
     }
     let (avail_phys, total_phys, avail_pf, total_pf) = query_os_mem();
@@ -891,16 +954,32 @@ pub fn poll_and_trim(frame: u64) {
     );
     let eff_b = effective_vram_budget(loc_budget, diag_cap);
     let vram_tight = is_local_vram_tight_with_phys_eval(loc_usage, loc_budget, dedicated_vram, diag_cap);
+    let sys_ram_tight = is_sys_ram_tight_eval(avail_phys, avail_pf);
     let mut up_s = UPGRADE_MODERATE_STREAK.load(Ordering::Relaxed);
     let mut dn_s = DOWNGRADE_STREAK.load(Ordering::Relaxed);
     let next = step_pressure_transition(prev, cand, vram_tight, &mut up_s, &mut dn_s);
     UPGRADE_MODERATE_STREAK.store(up_s, Ordering::Relaxed);
     DOWNGRADE_STREAK.store(dn_s, Ordering::Relaxed);
 
+    // Advance slew-rate-limited Mip retention floor (never drops 6000 ms -> 0 in 1 frame;
+    // VRAM-only Critical steps down gently by 1500 ms/poll to 500 ms shelf, while RAM-tight
+    // Critical steps down faster by 3000 ms/poll to 0 ms).
+    let cfg_retain = configured_tex_stream_retain_ms();
+    let cur_retain = {
+        let raw_active = ACTIVE_TEX_RETAIN_FLOOR_MS.load(Ordering::Relaxed);
+        if raw_active == u32::MAX {
+            tex_stream_retain_floor_ms_eval_ex(prev, sys_ram_tight, cfg_retain)
+        } else {
+            raw_active.min(cfg_retain)
+        }
+    };
+    let next_retain = step_tex_stream_retain_floor_ms_ex(cur_retain, next, sys_ram_tight, cfg_retain);
+    ACTIVE_TEX_RETAIN_FLOOR_MS.store(next_retain, Ordering::Relaxed);
+
     if next != prev {
         CURRENT_LEVEL.store(next as u8, Ordering::Release);
         safety::log_line(&format!(
-            "MEM_PRESSURE transition: {} -> {} at frame #{frame} | vram_local={:.1}/{:.1}MiB (eff_budget={:.1}MiB) nonlocal={:.1}MiB avail_ram={:.1}/{:.1}MiB avail_pf={:.1}/{:.1}MiB",
+            "MEM_PRESSURE transition: {} -> {} at frame #{frame} | vram_local={:.1}/{:.1}MiB (eff_budget={:.1}MiB) nonlocal={:.1}MiB avail_ram={:.1}/{:.1}MiB avail_pf={:.1}/{:.1}MiB vram_tight={} sys_ram_tight={} retain_ms={}",
             prev.as_str(),
             next.as_str(),
             loc_usage as f64 / MIB as f64,
@@ -911,34 +990,26 @@ pub fn poll_and_trim(frame: u64) {
             total_phys as f64 / MIB as f64,
             avail_pf as f64 / MIB as f64,
             total_pf as f64 / MIB as f64,
+            vram_tight,
+            sys_ram_tight,
+            next_retain,
         ));
     }
 
-    // Advance slew-rate-limited Mip retention floor (BUG #34: never drops 6000 ms -> 0 in 1 frame).
-    let cfg_retain = configured_tex_stream_retain_ms();
-    let cur_retain = {
-        let raw_active = ACTIVE_TEX_RETAIN_FLOOR_MS.load(Ordering::Relaxed);
-        if raw_active == u32::MAX {
-            tex_stream_retain_floor_ms_eval(prev, cfg_retain)
-        } else {
-            raw_active.min(cfg_retain)
-        }
-    };
-    let next_retain = step_tex_stream_retain_floor_ms(cur_retain, next, cfg_retain);
-    ACTIVE_TEX_RETAIN_FLOOR_MS.store(next_retain, Ordering::Relaxed);
-
     // Update DXR pressure flags (strictly using real DXGI over-budget for RTAS soft-cap guard,
     // NEVER lowering RTAS build caps on `diag_cap`!) and run non-blocking idle/cache trims.
+    // Host-RAM-only caches (`vmem` warm cache, `dxr_geom_sidecar` predecode, `dxr` standby LRU,
+    // `cmdlist` allocator spares, `PsoLru`) are strictly gated by `sys_ram_tight` even on Critical.
     let real_dxgi_over = loc_budget > 0 && loc_usage > loc_budget;
     dxr::sync_pressure_state(next, real_dxgi_over);
-    vmem::set_warm_cache_for_pressure(next);
+    vmem::set_warm_cache_for_pressure(next, sys_ram_tight);
     if next >= PressureLevel::Moderate || prev != next {
         TRIM_EVENTS_TOTAL.fetch_add(1, Ordering::Relaxed);
         tex_cooked::trim_idle_heaps_for_pressure(next);
         buffer::trim_idle_pools_for_pressure(next);
-        dxr::trim_for_pressure(next);
-        crate::dxr_geom_sidecar::trim_for_pressure(next);
-        cmdlist::trim_idle_allocators_for_pressure(next);
+        dxr::trim_for_pressure(next, sys_ram_tight);
+        crate::dxr_geom_sidecar::trim_for_pressure(next, sys_ram_tight);
+        cmdlist::trim_idle_allocators_for_pressure(next, sys_ram_tight);
     }
 }
 
@@ -1279,9 +1350,10 @@ mod tests {
         assert_eq!(pso_lru_effective_cap_eval(4096, false, PressureLevel::Moderate, true), 3072);
         assert_eq!(pso_lru_effective_cap_eval(4096, false, PressureLevel::High, false), 4096);
         assert_eq!(pso_lru_effective_cap_eval(4096, false, PressureLevel::High, true), 1536);
-        assert_eq!(pso_lru_effective_cap_eval(4096, false, PressureLevel::Critical, false), 1024);
+        assert_eq!(pso_lru_effective_cap_eval(4096, false, PressureLevel::Critical, false), 4096);
+        assert_eq!(pso_lru_effective_cap_eval(4096, false, PressureLevel::Critical, true), 1024);
         assert!(is_sys_ram_tight_eval(4_000 * MIB, 20_000 * MIB));
-        assert!(is_sys_ram_tight_eval(16_000 * MIB, 2_000 * MIB));
+        assert!(!is_sys_ram_tight_eval(16_000 * MIB, 2_000 * MIB));
         assert!(!is_sys_ram_tight_eval(8_168 * MIB, 16_000 * MIB));
         // Low available system RAM triggers Moderate/High/Critical independently
         assert_eq!(
@@ -1415,32 +1487,45 @@ mod tests {
             classify_pressure(4_000 * MIB, b16, 4_700 * MIB, ok_ram, 0, PressureLevel::High),
             PressureLevel::High
         );
-        // Tight OS commit headroom (`avail_pagefile`) elevates pressure even with plenty of free RAM
-        // (16 GiB player PC at 5.23 GiB free RAM & 1.39 GiB AvailPageFile -> High -> trims caches),
-        // while roomy 32 GiB commit (20+ GiB free pagefile) stays strictly Normal.
+        // Windows `ullAvailPageFile` (growable system-managed commit headroom) MUST NOT escalate
+        // to High/Critical when physical RAM is ample (`>= 4.5 GiB` free), while genuinely tight
+        // physical RAM (`< 4.5 GiB`) + low commit headroom elevates to Moderate/High/Critical.
         assert_eq!(
             classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 5_350 * MIB, 20_000 * MIB, 0, PressureLevel::Normal),
             PressureLevel::Normal
         );
         assert_eq!(
             classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 5_350 * MIB, 1_900 * MIB, 0, PressureLevel::Normal),
-            PressureLevel::Moderate
+            PressureLevel::Normal
         );
         assert_eq!(
             classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 5_350 * MIB, 1_423 * MIB, 0, PressureLevel::Normal),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 5_350 * MIB, 900 * MIB, 0, PressureLevel::Normal),
+            PressureLevel::Normal
+        );
+        // When physical RAM IS tight (`avail_phys = 4,000 MiB < 4.5 GiB`), low commit escalates cleanly:
+        assert_eq!(
+            classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 4_000 * MIB, 1_900 * MIB, 0, PressureLevel::Normal),
+            PressureLevel::Moderate
+        );
+        assert_eq!(
+            classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 4_000 * MIB, 1_423 * MIB, 0, PressureLevel::Normal),
             PressureLevel::High
         );
         assert_eq!(
-            classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 5_350 * MIB, 900 * MIB, 0, PressureLevel::High),
+            classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 4_000 * MIB, 900 * MIB, 0, PressureLevel::High),
             PressureLevel::Critical
         );
         // Hysteresis drops cleanly back to Normal once Windows auto-expands pagefile >= 2.3 GiB.
         assert_eq!(
-            classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 5_350 * MIB, 2_200 * MIB, 0, PressureLevel::Moderate),
+            classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 4_000 * MIB, 2_200 * MIB, 0, PressureLevel::Moderate),
             PressureLevel::Moderate
         );
         assert_eq!(
-            classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 5_350 * MIB, 2_400 * MIB, 0, PressureLevel::Moderate),
+            classify_pressure_with_commit(3_000 * MIB, b8, 600 * MIB, 4_000 * MIB, 2_400 * MIB, 0, PressureLevel::Moderate),
             PressureLevel::Normal
         );
     }
@@ -1573,7 +1658,8 @@ mod tests {
             ),
             PressureLevel::High
         );
-        // (d) `sys_ram_tight == true` via tight pagefile (< 2.25 GiB) -> `High`:
+        // (d) Tight pagefile alone with ample free phys RAM (`10,000 MiB`) MUST NOT falsely mark
+        //     `sys_ram_tight == true` or jump into `High` (stays `Normal` at 82% with 2.5 GiB free VRAM):
         assert_eq!(
             classify_pressure_full(
                 11_751 * MIB,
@@ -1581,11 +1667,11 @@ mod tests {
                 phys16,
                 2_284 * MIB,
                 10_000 * MIB,
-                2_100 * MIB, // < 2.25 GiB -> sys_ram_tight = true
+                2_100 * MIB,
                 0,
-                PressureLevel::Moderate
+                PressureLevel::Normal
             ),
-            PressureLevel::High
+            PressureLevel::Normal
         );
 
         // 3. Hysteresis exit: fragmented 16 GiB GPU at 79% (3,006 MiB free >= 1.75 GiB) & ample RAM
@@ -1640,6 +1726,125 @@ mod tests {
         assert_eq!(
             step_tex_stream_retain_floor_ms(s4, PressureLevel::Normal, 6_000),
             6_000
+        );
+    }
+
+    /// Round 21 Part A regression suite (session_20261229_101437 RX 9070 16 GiB + 48 GiB RAM):
+    /// 1. Low `avail_pagefile` alone with ample `avail_phys` and non-tight VRAM MUST NOT enter High/Critical.
+    /// 2. VRAM >= 97% with ample host RAM (`sys_ram_tight == false`) triggers VRAM-only Critical:
+    ///    - `tex_stream_retain_floor` steps down gently (`6000 -> 4500 -> 3000 -> 1500 -> 500`), never 1-frame 0.
+    ///    - Host-RAM-only caches (`PsoLru`, `dxr_geom_sidecar` predecode, `dxr` standby LRU,
+    ///      `vmem` warm page cache, `cmdlist` allocator spares) stay completely UNTOUCHED.
+    /// 3. Genuine tight host RAM (`sys_ram_tight == true`) sheds all host-RAM caches & fast-decays retain floor.
+    /// 4. Low `avail_phys` (< 4.5 GiB) + low `avail_pagefile` (< 1.0 GiB) -> `Critical` + full trim.
+    #[test]
+    fn r21_critical_vram_only_isolation_and_pagefile_semantics() {
+        let phys16 = 16_304 * MIB;
+        let b16_narrow = 11_523 * MIB; // Exact WDDM-narrowed DXGI budget from session_20261229_101437
+
+        // (1) Only `avail_pagefile` low (800 MiB / 1400 MiB), ample `avail_phys` (15 GiB), non-tight VRAM:
+        //     MUST stay Normal and MUST report `is_sys_ram_tight_eval == false`.
+        assert!(!is_sys_ram_tight_eval(15_829 * MIB, 800 * MIB));
+        assert_eq!(
+            classify_pressure_full(
+                7_000 * MIB,
+                15_000 * MIB,
+                phys16,
+                900 * MIB,
+                15_829 * MIB,
+                800 * MIB,
+                0,
+                PressureLevel::Normal
+            ),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            classify_pressure_full(
+                7_000 * MIB,
+                15_000 * MIB,
+                phys16,
+                900 * MIB,
+                8_000 * MIB,
+                1_400 * MIB,
+                0,
+                PressureLevel::Normal
+            ),
+            PressureLevel::Normal
+        );
+
+        // (2) Exact `session_20261229_101437` frame #17281 snapshot: VRAM 11,184 / 11,523 MiB (97.06%),
+        //     15.5 GiB free phys RAM, 115 GiB free pagefile -> enters VRAM-only `Critical`,
+        //     `is_sys_ram_tight_eval == false`, ALL host-RAM caches stay intact!
+        let pl_vram_crit = classify_pressure_full(
+            11_184 * MIB,
+            b16_narrow,
+            phys16,
+            1_003 * MIB,
+            15_829 * MIB,
+            117_726 * MIB,
+            0,
+            PressureLevel::High,
+        );
+        assert_eq!(pl_vram_crit, PressureLevel::Critical);
+        let ram_tight_ok = is_sys_ram_tight_eval(15_829 * MIB, 117_726 * MIB);
+        assert!(!ram_tight_ok);
+        // Host-RAM caches untouched on VRAM-only Critical:
+        assert_eq!(pso_lru_effective_cap_eval(4096, false, pl_vram_crit, ram_tight_ok), 4096);
+        assert!(dxr_geom_sidecar::predecode_allowed_eval(pl_vram_crit, ram_tight_ok));
+        assert!(!dxr_geom_sidecar::should_trim_predecode_for_pressure_eval(pl_vram_crit, ram_tight_ok));
+        assert_eq!(dxr::effective_standby_budget_for_level(256 * MIB, pl_vram_crit, ram_tight_ok), 256 * MIB);
+        assert_eq!(vmem::warm_cache_target_pages_eval(pl_vram_crit, ram_tight_ok), 2048);
+        assert_eq!(cmdlist::alloc_recreate_interval_eval(pl_vram_crit, ram_tight_ok), u32::MAX);
+        assert_eq!(cmdlist::idle_spares_for_pressure_eval(pl_vram_crit, ram_tight_ok), 24);
+        // VRAM-only Critical Mip retain floor decays gently (1500 ms/poll) to 500 ms shelf, never 1-frame 0:
+        let v1 = step_tex_stream_retain_floor_ms_ex(6_000, pl_vram_crit, ram_tight_ok, 6_000);
+        assert_eq!(v1, 4_500);
+        let v2 = step_tex_stream_retain_floor_ms_ex(v1, pl_vram_crit, ram_tight_ok, 6_000);
+        assert_eq!(v2, 3_000);
+        let v3 = step_tex_stream_retain_floor_ms_ex(v2, pl_vram_crit, ram_tight_ok, 6_000);
+        assert_eq!(v3, 1_500);
+        let v4 = step_tex_stream_retain_floor_ms_ex(v3, pl_vram_crit, ram_tight_ok, 6_000);
+        assert_eq!(v4, 500);
+        let v5 = step_tex_stream_retain_floor_ms_ex(v4, pl_vram_crit, ram_tight_ok, 6_000);
+        assert_eq!(v5, 500);
+
+        // (3) Genuine tight host RAM (`avail_phys = 900 MiB`) -> Critical + `sys_ram_tight == true` -> trims all!
+        let pl_ram_crit = classify_pressure_full(
+            6_000 * MIB,
+            15_000 * MIB,
+            phys16,
+            600 * MIB,
+            900 * MIB,
+            10_000 * MIB,
+            0,
+            PressureLevel::High,
+        );
+        assert_eq!(pl_ram_crit, PressureLevel::Critical);
+        assert!(is_sys_ram_tight_eval(900 * MIB, 10_000 * MIB));
+        assert_eq!(pso_lru_effective_cap_eval(4096, false, pl_ram_crit, true), 1024);
+        assert!(!dxr_geom_sidecar::predecode_allowed_eval(pl_ram_crit, true));
+        assert!(dxr_geom_sidecar::should_trim_predecode_for_pressure_eval(pl_ram_crit, true));
+        assert_eq!(dxr::effective_standby_budget_for_level(256 * MIB, pl_ram_crit, true), 0);
+        assert_eq!(vmem::warm_cache_target_pages_eval(pl_ram_crit, true), 0);
+        assert_eq!(cmdlist::alloc_recreate_interval_eval(pl_ram_crit, true), 16);
+        assert_eq!(cmdlist::idle_spares_for_pressure_eval(pl_ram_crit, true), 0);
+        assert_eq!(step_tex_stream_retain_floor_ms_ex(6_000, pl_ram_crit, true, 6_000), 3_000);
+        assert_eq!(step_tex_stream_retain_floor_ms_ex(3_000, pl_ram_crit, true, 6_000), 0);
+
+        // (4) Low `avail_phys` (3.5 GiB < 4.5 GiB) + low `avail_pagefile` (900 MiB < 1.0 GiB) -> `Critical`!
+        assert!(is_sys_ram_tight_eval(3_584 * MIB, 900 * MIB));
+        assert_eq!(
+            classify_pressure_full(
+                6_000 * MIB,
+                15_000 * MIB,
+                phys16,
+                600 * MIB,
+                3_584 * MIB,
+                900 * MIB,
+                0,
+                PressureLevel::Normal
+            ),
+            PressureLevel::Critical
         );
     }
 

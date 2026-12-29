@@ -536,6 +536,30 @@ namespace GTA6Launcher
             logs = 0;
             LauncherForm.SyncRuntimeDllsStatic(pkgAssets, dstAssets, delegate { logs++; });
             Assert(logs == 0, "core_dll_sync_optional_ffx_sdk2_idempotent");
+            // Optional NVIDIA Streamline v2.14.16 DLLs + license notices must sync into assets\streamline\ and remain idempotent
+            string pkgStreamline = Path.Combine(pkgAssets, "streamline");
+            Directory.CreateDirectory(pkgStreamline);
+            File.WriteAllText(Path.Combine(pkgStreamline, "sl.interposer.dll"), "sl_interposer_v21416");
+            File.WriteAllText(Path.Combine(pkgStreamline, "nvngx_dlss.dll"), "nvngx_dlss_310");
+            File.WriteAllText(Path.Combine(pkgStreamline, "nvngx_dlss.license.txt"), "nv_rtx_license");
+            File.WriteAllText(Path.Combine(pkgStreamline, "reflex.license.txt"), "nv_reflex_license");
+            File.WriteAllText(Path.Combine(pkgStreamline, "LICENSE_MIT.txt"), "sl_mit_license");
+            File.WriteAllText(Path.Combine(pkgStreamline, "3rd-party-licenses.txt"), "sl_3p_notices");
+            logs = 0;
+            LauncherForm.SyncRuntimeDllsStatic(pkgAssets, dstAssets, delegate { logs++; });
+            Assert(
+                logs == 6 &&
+                File.Exists(Path.Combine(dstAssets, "streamline", "sl.interposer.dll")) &&
+                File.Exists(Path.Combine(dstAssets, "streamline", "nvngx_dlss.dll")) &&
+                File.Exists(Path.Combine(dstAssets, "streamline", "nvngx_dlss.license.txt")) &&
+                File.Exists(Path.Combine(dstAssets, "streamline", "reflex.license.txt")) &&
+                File.Exists(Path.Combine(dstAssets, "streamline", "LICENSE_MIT.txt")) &&
+                File.Exists(Path.Combine(dstAssets, "streamline", "3rd-party-licenses.txt")),
+                "core_dll_sync_optional_streamline"
+            );
+            logs = 0;
+            LauncherForm.SyncRuntimeDllsStatic(pkgAssets, dstAssets, delegate { logs++; });
+            Assert(logs == 0, "core_dll_sync_optional_streamline_idempotent");
             // Same-dir output (pkgAssets == dstAssets) must still sync d3d12\D3D12Core.dll into assets\d3d12\
             logs = 0;
             LauncherForm.SyncRuntimeDllsStatic(pkgAssets, pkgAssets, delegate { logs++; });
@@ -2453,6 +2477,9 @@ namespace GTA6Launcher
                 Assert(LauncherForm.IsAllowedPackageMemberStatic("tools/THIRD_PARTY_NOTICES.txt"), "upd_allowlist_accepts_tools_notices");
                 Assert(LauncherForm.IsAllowedPackageMemberStatic("d3d12/D3D12Core.dll"), "upd_allowlist_accepts_agility_d3d12core");
                 Assert(LauncherForm.IsAllowedPackageMemberStatic("d3d12/LICENSE.txt"), "upd_allowlist_accepts_agility_license");
+                Assert(LauncherForm.IsAllowedPackageMemberStatic("assets/streamline/sl.interposer.dll"), "upd_allowlist_accepts_streamline_dll");
+                Assert(LauncherForm.IsAllowedPackageMemberStatic("assets/streamline/nvngx_dlss.license.txt"), "upd_allowlist_accepts_streamline_license");
+                Assert(!LauncherForm.IsAllowedPackageMemberStatic("assets/streamline/bad.bin"), "upd_allowlist_rejects_streamline_bin_ext");
                 Assert(!LauncherForm.IsAllowedPackageMemberStatic("d3d12/bad.bin"), "upd_allowlist_rejects_d3d12_bin_ext");
                 Assert(!LauncherForm.IsAllowedPackageMemberStatic("d3d12/bad.rpf"), "upd_allowlist_rejects_d3d12_rpf_ext");
 

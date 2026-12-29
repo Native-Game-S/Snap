@@ -149,14 +149,24 @@ pub fn signal_main_fence() -> u64 {
 
 static NATIVE_GPU: OnceLock<Option<NativeGpu>> = OnceLock::new();
 
-fn make_queue(device: &ID3D12Device, ty: D3D12_COMMAND_LIST_TYPE) -> Option<ID3D12CommandQueue> {
-    let desc = D3D12_COMMAND_QUEUE_DESC {
+fn queue_desc(ty: D3D12_COMMAND_LIST_TYPE) -> D3D12_COMMAND_QUEUE_DESC {
+    D3D12_COMMAND_QUEUE_DESC {
         Type: ty,
         Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
         Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
         NodeMask: 0,
-    };
-    unsafe { device.CreateCommandQueue(&desc).ok() }
+    }
+}
+
+fn make_queue(device: &ID3D12Device, ty: D3D12_COMMAND_LIST_TYPE) -> Option<ID3D12CommandQueue> {
+    unsafe { device.CreateCommandQueue(&queue_desc(ty)).ok() }
+}
+
+/// The Direct queue the swapchain presents on. Always returns a native `ID3D12CommandQueue`.
+/// Only goes through Streamline when DLSS-G was explicitly requested at boot; default is pure native.
+fn make_present_queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    crate::streamline::create_present_queue(&queue_desc(D3D12_COMMAND_LIST_TYPE_DIRECT))
+        .or_else(|| make_queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT))
 }
 
 fn set_queue_name(q: &ID3D12CommandQueue, name: &str) {
@@ -219,7 +229,9 @@ pub fn init_native_gpu() -> Option<&'static NativeGpu> {
             };
 
             let device2: Option<ID3D12Device2> = created.device.cast().ok();
-            let direct_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            // Strict no-op (0 DLL loads, 0 proxies) when all NVIDIA features are OFF at boot.
+            crate::streamline::boot(&created.device, created.caps.vendor_id, created.caps.is_warp);
+            let direct_queue = make_present_queue(&created.device)?;
             let upload_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let tex_copy_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_COPY)?;
             let serialize_compute = safety::diag_serialize_compute();

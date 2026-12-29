@@ -168,7 +168,7 @@ fn gfx_conv_id(field: GfxField, phase: u8) -> u32 {
 // Cross-DLL C-ABI Mirror (exact match with runtime/native/src/pc_settings.rs)
 // ============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 3;
+pub const PC_SETTINGS_CABI_VER: u32 = 4;
 const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
 const APPLY_FLAG_GRAPHICS: u32 = 1 << 2;
@@ -281,6 +281,8 @@ pub struct PcSettingsFlatC {
     pub exp_slod4: f32,
     pub exp_small_cull: f32,
     pub exp_max_upgrades: i32,
+    pub reflex_mode: u32,
+    pub dlss_preset: u32,
 }
 
 impl PcSettingsFlatC {
@@ -386,6 +388,8 @@ impl PcSettingsFlatC {
             exp_slod4: 1.0,
             exp_small_cull: 1.0,
             exp_max_upgrades: 5,
+            reflex_mode: 0,
+            dlss_preset: 0,
         }
     }
 }
@@ -416,6 +420,14 @@ pub struct PcSettingsRuntimeStatusC {
     pub _pad_ffx_ver: [u8; 2],
     pub fsr_ver_str: [u8; 16],
     pub fg_ver_str: [u8; 16],
+    pub is_nvidia_gpu: u8,
+    pub dlss_available: u8,
+    pub dlssg_available: u8,
+    pub reflex_available: u8,
+    pub nv_unavail_reason: u8,
+    pub dlssg_unavail_reason: u8,
+    pub dlssg_max_generated: u8,
+    pub dlssg_vsync_supported: u8,
 }
 
 fn decode_cstr_fixed(buf: &[u8]) -> &str {
@@ -977,6 +989,10 @@ pub enum GfxField {
     ExpMaxUpgrades = 102,
     // Curated Graphics Advanced Fold Toggle (103)
     ShowAdvancedGfxToggle = 103,
+    // NVIDIA Streamline controls in the same Upscaling group (shown on NVIDIA GPUs only; default OFF)
+    ReflexMode = 104,
+    DlssPreset = 105,
+    FgMultiplier = 107,
     // Action rows (110..=113)
     ActionApply = 110,
     ActionResetPage = 111,
@@ -998,10 +1014,13 @@ const ALL_FIELDS: &[GfxField] = &[
     GfxField::OsdMode,
     GfxField::QuickPreset,
     GfxField::UpscaleMode,
+    GfxField::DlssPreset,
     GfxField::UpscaleQuality,
     GfxField::RenderScalePct,
     GfxField::FsrSharpnessPct,
     GfxField::FrameGenMode,
+    GfxField::FgMultiplier,
+    GfxField::ReflexMode,
     GfxField::TaaQuality,
     GfxField::SharpenEnabled,
     GfxField::TaaSharpenIntensity,
@@ -1124,6 +1143,9 @@ impl GfxField {
             Self::RenderScalePct => "Render Scale (%)",
             Self::FsrSharpnessPct => "FSR Sharpness (%)",
             Self::FrameGenMode => "Frame Generation",
+            Self::FgMultiplier => "FG Multiplier",
+            Self::ReflexMode => "NVIDIA Reflex Low Latency",
+            Self::DlssPreset => "DLSS Preset",
             Self::TaaQuality => "Anti-Aliasing Quality",
             Self::SharpenEnabled => "Image Sharpening",
             Self::TaaSharpenIntensity => "TAA Sharpen Intensity",
@@ -1229,6 +1251,9 @@ impl GfxField {
             Self::RenderScalePct => "渲染比例 (%)",
             Self::FsrSharpnessPct => "FSR 锐化 (%)",
             Self::FrameGenMode => "帧生成",
+            Self::FgMultiplier => "帧生成倍数",
+            Self::ReflexMode => "NVIDIA Reflex 低延迟",
+            Self::DlssPreset => "DLSS 预设",
             Self::TaaQuality => "抗锯齿质量",
             Self::SharpenEnabled => "画面锐化",
             Self::TaaSharpenIntensity => "TAA 锐化强度",
@@ -1383,11 +1408,14 @@ impl GfxField {
             Self::OsdEnabled => "Toggle the top-right native D3D12 performance overlay (synced live with F10). Off by default with zero overhead.",
             Self::OsdMode => "Choose overlay detail: Compact shows FPS, frame time, and 1% low; Detailed adds GPU/VRAM/CPU usage, upscaler, and resolution.",
             Self::QuickPreset => "Quickly fills all graphics settings below. Editing any individual setting switches back to Custom. Ultra stays within verified safe limits.",
-            Self::UpscaleMode => "Select native temporal anti-aliasing (TAA2) or official PC AMD FidelityFX FSR upscaling (auto-detects FSR 4 or FSR 3.1 on supported GPUs; falls back to TAA2 if DLLs are missing).",
+            Self::UpscaleMode => "Select native temporal anti-aliasing (TAA2), official PC AMD FidelityFX FSR (auto-detects FSR 4 or FSR 3.1), or NVIDIA DLSS (DLAA at 100% render scale on GeForce RTX GPUs). Falls back to TAA2 if DLLs are missing.",
             Self::UpscaleQuality => "Select a render scale preset (100% Native AA / 75% Ultra Quality / 67% Quality / 59% Balanced / 50% Performance) or adjust Render Scale manually.",
             Self::RenderScalePct => "Fine-tune internal 3D render resolution scale (50% to 100%). UI always composites at full native output resolution.",
             Self::FsrSharpnessPct => "Adjust AMD FSR RCAS sharpening strength (0% Off to 100% Max). Active only when Upscaling is set to AMD FSR.",
-            Self::FrameGenMode => "Official PC AMD FidelityFX explicit Frame Generation (auto-detects FSR 4 ML or FSR 3 FG, zero proxy swapchain, Off by default). Generated frames improve display smoothness and are tracked separately from native FPS in the OSD.",
+            Self::FrameGenMode => "Select Frame Generation: Off (default, zero overhead), official PC AMD FidelityFX explicit Frame Generation (FSR 4 ML / FSR 3 FG, fixed x2), or NVIDIA DLSS Frame Generation on supported RTX GPUs (requires Reflex and Windows HAGS). Generated frames never count toward native FPS.",
+            Self::DlssPreset => "AI model used by NVIDIA DLSS and DLAA. Default lets NVIDIA choose for each quality mode. K is the recommended transformer model; J has slightly less ghosting with more flicker; L and M are sharper and more stable (L has higher GPU cost). Active when Upscaling is NVIDIA DLSS.",
+            Self::FgMultiplier => "Frames displayed per rendered frame with NVIDIA DLSS Frame Generation (x2 adds 1 generated frame, x3 adds 2, up to the NVIDIA driver limit). AMD FSR Frame Generation is always x2.",
+            Self::ReflexMode => "NVIDIA Reflex synchronizes CPU and GPU to reduce input latency; On + Boost also keeps GPU clocks high. While active, Reflex enforces the frame rate limit. Required while DLSS Frame Generation is enabled. Off by default with zero overhead.",
             Self::TaaQuality => "Adjust native TAA sampling quality. Minimum is Normal (1) to preserve temporal GI and reflection stability.",
             Self::SharpenEnabled => "Toggle native TAA post-sharpening pass (CSettings +0x5b0). Disables TAA Sharpen Intensity when Off.",
             Self::TaaSharpenIntensity => "Adjust native TAA post-sharpening strength (CSettings +0x2c8, default 1.00, max 4.00).",
@@ -1488,11 +1516,14 @@ impl GfxField {
             Self::OsdEnabled => "开启或关闭右上角原生 D3D12 性能监视器，与键盘 F10 快捷键实时双向同步；默认关闭且零性能开销。",
             Self::OsdMode => "切换性能监视器视图：精简模式仅显示 FPS、帧时间与 1% low；详细模式额外显示 GPU/VRAM/CPU 与当前超分及分辨率信息。",
             Self::QuickPreset => "一键填充下方全部独立画质项的快捷入口；修改任意单项后将自动切回“自定义”。极高*档位仅在明确验证安全的范围内提升，绝不启用不安全档位。",
-            Self::UpscaleMode => "选择原生时间抗锯齿 (TAA2) 或官方 PC 版 AMD FidelityFX FSR 超分辨率（按当前显卡自动识别启用 FSR 4 或 FSR 3.1）；缺少官方 DLL 时诚实回退原生 TAA2。",
+            Self::UpscaleMode => "选择原生时间抗锯齿 (TAA2)、官方 PC 版 AMD FidelityFX FSR（自动识别 FSR 4 或 FSR 3.1）或 NVIDIA DLSS（GeForce RTX 显卡在 100% 渲染比例下为 DLAA）。缺少官方 DLL 时诚实回退原生 TAA2。",
             Self::UpscaleQuality => "选择常用超分渲染比例档位（100% 原生抗锯齿 / 75% 超高质量 / 67% 质量 / 59% 平衡 / 50% 性能），或拖动下方滑块自定义。",
             Self::RenderScalePct => "精确调整内部 3D 渲染分辨率比例（50% 至 100%）。UI 始终以原生高清画布合成不被模糊；首版禁用超过 100% 的超采样。",
             Self::FsrSharpnessPct => "调整 AMD FSR 内置 RCAS 锐化强度（0% 关闭至 100% 最强），仅在超分辨率方式设为 AMD FSR 时生效。",
-            Self::FrameGenMode => "使用官方 PC 版 AMD FidelityFX 显式帧生成（按当前显卡自动识别启用 FSR 4 机器学习帧生成或 FSR 3 帧生成，零代理交换链，默认关闭）。插帧仅提升显示流畅度，绝不计入原生帧率统计；开启后性能监视器将同时显示原生帧率与显示帧率。镜头切换与暂停菜单期间自动重置，绝不输出伪造重复帧。",
+            Self::FrameGenMode => "选择帧生成方式：关闭（默认，零额外开销）、官方 PC 版 AMD FidelityFX 显式帧生成（自动识别 FSR 4 机器学习或 FSR 3 帧生成，固定 x2），或在支持的 RTX 显卡上启用 NVIDIA DLSS 帧生成（需开启 Reflex 与 Windows HAGS）。生成帧绝不计入原生帧率统计。",
+            Self::DlssPreset => "NVIDIA DLSS 与 DLAA 使用的 AI 模型。默认由 NVIDIA 按质量档位自动选择；K 为推荐的 Transformer 模型；J 重影略少但闪烁稍多；L 与 M 更锐利稳定（其中 L 开销更高）。仅在超分辨率设为 NVIDIA DLSS 时生效。",
+            Self::FgMultiplier => "使用 NVIDIA DLSS 帧生成时每个渲染帧对应的显示帧数（x2 增加 1 个生成帧，x3 增加 2 个，上限以 NVIDIA 驱动上报为准）。AMD FSR 帧生成固定为 x2。",
+            Self::ReflexMode => "NVIDIA Reflex 同步 CPU 与 GPU 管线以降低操作延迟；“开启 + 增强”还会维持更高 GPU 频率。启用后帧率上限由 Reflex 执行；开启 DLSS 帧生成时必须启用。默认关闭且零性能开销。",
             Self::TaaQuality => "调整原生 TAA 抗锯齿采样质量。为保护时间全局光照与反射稳定性，最低限定为标准 (1)，禁止完全关闭。",
             Self::SharpenEnabled => "开关原生 TAA 后期锐化通道（CSettings +0x5b0）。关闭时下方 TAA 锐化强度滑块将置灰。",
             Self::TaaSharpenIntensity => "调整原生 TAA 后期锐化强度（CSettings +0x2c8，默认 1.00，最高 4.00）。",
@@ -1669,10 +1700,47 @@ fn subhdr_names(lang: UiLang) -> &'static [&'static str] {
 // Quick-Apply Presets (Draft-fill shortcut ONLY; never overrides individual edits)
 // ============================================================================
 
+/// `(index of cur, last index)` for a stepper over a list of setting values.
+fn stepper_pos(options: &[u32], cur: u32) -> (u32, u32) {
+    let pos = options.iter().position(|&v| v == cur).unwrap_or(0);
+    (pos as u32, options.len() as u32 - 1)
+}
+
+/// Setting value at stepper index `idx`, clamped to the last option.
+fn stepper_value(options: &[u32], idx: u32) -> u32 {
+    options[(idx as usize).min(options.len() - 1)]
+}
+
+/// Fields shown in the Graphics -> Upscaling group (`H_SUBHDR_BASE + 5`):
+/// Non-NVIDIA GPUs (AMD/Intel/WARP) keep the clean 5-row layout; NVIDIA GPUs get the 3 NVIDIA rows
+/// right alongside AMD FSR in the same section.
+fn upscaling_group_fields(is_nvidia_gpu: bool) -> &'static [GfxField] {
+    if is_nvidia_gpu {
+        &[
+            GfxField::UpscaleMode,
+            GfxField::DlssPreset,
+            GfxField::UpscaleQuality,
+            GfxField::RenderScalePct,
+            GfxField::FsrSharpnessPct,
+            GfxField::FrameGenMode,
+            GfxField::FgMultiplier,
+            GfxField::ReflexMode,
+        ]
+    } else {
+        &[
+            GfxField::UpscaleMode,
+            GfxField::UpscaleQuality,
+            GfxField::RenderScalePct,
+            GfxField::FsrSharpnessPct,
+            GfxField::FrameGenMode,
+        ]
+    }
+}
+
 /// Applies a quick preset (`1=Low, 2=Med, 3=HighSeriesX, 4=Ultra`) onto `dst` while respecting
 /// all safety gates (`gi <= 2`, `water_surface_wave_sim_quality == 2`, `render_scale_pct <= 100`).
 pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, preset_id: u32) {
-    // Preserve Display & OSD & Upscaling fields when applying a Graphics quick preset.
+    // Preserve Display & OSD & Upscaling & NVIDIA fields when applying a Graphics quick preset.
     let saved_out = dst.output_index;
     let saved_wm = dst.window_mode;
     let saved_w = dst.width;
@@ -1686,6 +1754,8 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     let saved_rs = dst.render_scale_pct;
     let saved_sh = dst.fsr_sharpness_pct;
     let saved_fg = dst.frame_gen_mode;
+    let saved_rx = dst.reflex_mode;
+    let saved_dp = dst.dlss_preset;
 
     *dst = *defs;
     dst.output_index = saved_out;
@@ -1701,6 +1771,8 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     dst.render_scale_pct = saved_rs;
     dst.fsr_sharpness_pct = saved_sh;
     dst.frame_gen_mode = saved_fg;
+    dst.reflex_mode = saved_rx;
+    dst.dlss_preset = saved_dp;
 
     match preset_id {
         1 => {
@@ -1910,6 +1982,10 @@ struct GfxSettingsUiState {
     status_note: String,
     snapshot: PcSettingsFlatC,
     staged: PcSettingsFlatC,
+    /// Last staged DLSS `frame_gen_mode` (2..=6), restored when re-selecting NVIDIA DLSS FG.
+    last_dlssg_mode: u32,
+    /// `reflex_mode` before DLSS-G was enabled, restored cleanly when leaving DLSS-G.
+    reflex_before_dlssg: u32,
     defaults: PcSettingsFlatC,
     boot: PcSettingsFlatC,
     rt_status: PcSettingsRuntimeStatusC,
@@ -1941,6 +2017,8 @@ impl GfxSettingsUiState {
             status_note: String::new(),
             snapshot: defs,
             staged: defs,
+            last_dlssg_mode: 2,
+            reflex_before_dlssg: 0,
             defaults: defs,
             boot: defs,
             rt_status: PcSettingsRuntimeStatusC::default(),
@@ -1974,7 +2052,7 @@ impl GfxSettingsUiState {
                 self.boot = boot;
                 self.snapshot = act;
                 if reset_staged {
-                    self.staged = act;
+                    self.sync_staged_from_active(act);
                 }
             }
             let mut buf = vec![0u8; 8192];
@@ -2003,6 +2081,112 @@ impl GfxSettingsUiState {
                     Ordering::Release,
                 );
             }
+        }
+    }
+
+    fn sync_staged_from_active(&mut self, act: PcSettingsFlatC) {
+        self.staged = act;
+        if act.frame_gen_mode >= 2 {
+            self.last_dlssg_mode = act.frame_gen_mode.clamp(2, 6);
+        }
+        // Preserve active Reflex selection so reopening Settings while DLSS-G + Reflex are ON
+        // and disabling DLSS-G does not silently turn Reflex off.
+        self.reflex_before_dlssg = act.reflex_mode.min(2);
+    }
+
+    fn upscale_options(&self) -> Vec<u32> {
+        let mut v = vec![0];
+        if self.rt_status.fsr_available != 0 {
+            v.push(1);
+        }
+        if self.rt_status.dlss_available != 0 {
+            v.push(2);
+        }
+        v
+    }
+
+    fn frame_gen_options(&self) -> Vec<u32> {
+        let mut v = vec![0];
+        if self.rt_status.fg_available != 0 {
+            v.push(1);
+        }
+        if self.rt_status.dlssg_available != 0 {
+            v.push(2);
+        }
+        v
+    }
+
+    fn dlssg_max_mode(&self) -> u32 {
+        (u32::from(self.rt_status.dlssg_max_generated) + 1)
+            .max(self.staged.frame_gen_mode)
+            .clamp(2, 6)
+    }
+
+    fn is_dlssg_staged(&self) -> bool {
+        self.staged.frame_gen_mode >= 2
+    }
+
+    fn reflex_options(&self) -> &'static [u32] {
+        if self.rt_status.reflex_available == 0 {
+            &[0]
+        } else if self.is_dlssg_staged() {
+            &[1, 2]
+        } else {
+            &[0, 1, 2]
+        }
+    }
+
+    fn stage_frame_gen(&mut self, mode: u32) {
+        let was_dlssg = self.is_dlssg_staged();
+        if was_dlssg {
+            self.last_dlssg_mode = self.staged.frame_gen_mode.clamp(2, 6);
+        }
+        self.staged.frame_gen_mode = mode;
+        if self.is_dlssg_staged() && !was_dlssg {
+            self.reflex_before_dlssg = self.staged.reflex_mode;
+            self.staged.reflex_mode = self.staged.reflex_mode.max(self.reflex_options()[0]);
+        } else if was_dlssg && !self.is_dlssg_staged() {
+            self.staged.reflex_mode = self.reflex_before_dlssg;
+        }
+    }
+
+    fn nv_unavail_text_for(reason: u8, lang: UiLang) -> &'static str {
+        match reason {
+            1 => tr_lang(lang, "需要 NVIDIA GeForce 显卡。", "An NVIDIA GeForce graphics card is required."),
+            3 => tr_lang(lang, "当前运行在 WARP 软件渲染器上。", "The game is running on the WARP software renderer."),
+            4 => tr_lang(lang, "当前显卡、驱动或 Windows 版本不支持。", "Not supported by this graphics card, driver or Windows version."),
+            5 => tr_lang(lang, "NVIDIA Streamline 初始化失败，详见日志。", "NVIDIA Streamline could not start. See the log."),
+            6 => tr_lang(
+                lang,
+                "需要开启 Windows 硬件加速 GPU 计划 (HAGS) 并重启系统。",
+                "Requires Windows Hardware-Accelerated GPU Scheduling (HAGS) enabled.",
+            ),
+            _ => tr_lang(
+                lang,
+                "未在 streamline 文件夹中找到官方 NVIDIA Streamline DLL。",
+                "Official NVIDIA Streamline DLLs were not found in the streamline folder.",
+            ),
+        }
+    }
+
+    fn dlssg_vsync_warning(&self, lang: UiLang) -> Option<&'static str> {
+        if !self.is_dlssg_staged() {
+            return None;
+        }
+        if self.staged.vsync >= 2 {
+            Some(tr_lang(
+                lang,
+                "警告：DLSS 帧生成不支持半速垂直同步；当前将暂停插帧，请将垂直同步设为关闭。",
+                "Warning: DLSS Frame Generation does not support Half VSync; frame generation will stay paused until VSync is Off.",
+            ))
+        } else if self.staged.vsync == 1 && self.rt_status.dlssg_vsync_supported == 0 {
+            Some(tr_lang(
+                lang,
+                "提示：当前驱动未上报 DLSS 帧生成垂直同步支持，建议将垂直同步设为关闭。",
+                "Note: Current driver has not reported VSync support for DLSS Frame Generation; VSync Off is recommended.",
+            ))
+        } else {
+            None
         }
     }
 
@@ -2105,9 +2289,12 @@ impl GfxSettingsUiState {
         match field {
             GfxField::RefreshRate | GfxField::HdrStatus | GfxField::WaterWaveSimLocked => false,
             GfxField::OsdMode => self.staged.osd_enabled != 0,
-            GfxField::UpscaleQuality => self.staged.upscale_mode == 1,
+            GfxField::UpscaleQuality => self.staged.upscale_mode != 0,
             GfxField::FsrSharpnessPct => self.staged.upscale_mode == 1,
-            GfxField::FrameGenMode => self.rt_status.fg_available != 0,
+            GfxField::FrameGenMode => self.frame_gen_options().len() > 1,
+            GfxField::FgMultiplier => self.rt_status.dlssg_available != 0 && self.is_dlssg_staged(),
+            GfxField::ReflexMode => self.rt_status.reflex_available != 0,
+            GfxField::DlssPreset => self.staged.upscale_mode == 2,
             GfxField::TaaSharpenIntensity => self.staged.sharpen_enabled != 0,
             GfxField::MotionBlurScale | GfxField::MotionBlurLimit => self.staged.motion_blur != 0,
             _ => true,
@@ -2130,7 +2317,13 @@ impl GfxSettingsUiState {
             GfxField::UpscaleQuality => s.upscale_quality != d.upscale_quality,
             GfxField::RenderScalePct => s.render_scale_pct != d.render_scale_pct,
             GfxField::FsrSharpnessPct => s.fsr_sharpness_pct != d.fsr_sharpness_pct,
-            GfxField::FrameGenMode => s.frame_gen_mode != d.frame_gen_mode,
+            GfxField::FrameGenMode => s.frame_gen_mode.min(2) != d.frame_gen_mode.min(2),
+            GfxField::FgMultiplier => s.frame_gen_mode > 2,
+            GfxField::ReflexMode => {
+                let base = self.reflex_options()[0];
+                s.reflex_mode.max(base) != d.reflex_mode.max(base)
+            }
+            GfxField::DlssPreset => s.dlss_preset != d.dlss_preset,
             GfxField::TaaQuality => s.taa_quality != d.taa_quality,
             GfxField::SharpenEnabled => s.sharpen_enabled != d.sharpen_enabled,
             GfxField::TaaSharpenIntensity => (s.taa_sharpen_intensity - d.taa_sharpen_intensity).abs() > 1e-3,
@@ -2233,15 +2426,15 @@ impl GfxSettingsUiState {
             GfxField::Vsync => (s.vsync.min(2), 2),
             GfxField::OsdMode => (u32::from(s.osd_mode != 0), 1),
             GfxField::QuickPreset => (s.preset_id.min(4), 4),
-            GfxField::UpscaleMode => {
-                let max = if self.rt_status.fsr_available != 0 { 1 } else { 0 };
-                (s.upscale_mode.min(max), max)
-            }
+            GfxField::UpscaleMode => stepper_pos(&self.upscale_options(), s.upscale_mode),
             GfxField::UpscaleQuality => (s.upscale_quality.min(5), 5),
-            GfxField::FrameGenMode => {
-                let max = if self.rt_status.fg_available != 0 { 1 } else { 0 };
-                (s.frame_gen_mode.min(max), max)
+            GfxField::FrameGenMode => stepper_pos(&self.frame_gen_options(), s.frame_gen_mode.min(2)),
+            GfxField::FgMultiplier if self.is_dlssg_staged() => {
+                (s.frame_gen_mode - 2, self.dlssg_max_mode() - 2)
             }
+            GfxField::FgMultiplier => (0, 0),
+            GfxField::ReflexMode => stepper_pos(self.reflex_options(), s.reflex_mode),
+            GfxField::DlssPreset => (s.dlss_preset.min(4), 4),
             GfxField::TaaQuality => ((s.taa_quality.clamp(1, 2) - 1) as u32, 1),
             GfxField::GlobalIllumination => (s.global_illumination_quality.clamp(0, 3) as u32, 3),
             GfxField::AmbientLighting => (s.ambient_lighting_quality.clamp(0, 3) as u32, 3),
@@ -2420,12 +2613,15 @@ impl GfxSettingsUiState {
                 _ => tr_lang(lang, "自定义", "Custom").into(),
             },
             GfxField::UpscaleMode => {
-                if idx == 1 && self.rt_status.fsr_available != 0 {
-                    self.format_fsr_label()
-                } else if self.rt_status.fsr_available == 0 {
-                    tr_lang(lang, "原生 TAA2 (无 FSR)", "Native TAA2 (No FSR)").into()
-                } else {
-                    tr_lang(lang, "原生 TAA2", "Native TAA2").into()
+                let opts = self.upscale_options();
+                match opts.get(idx as usize) {
+                    Some(1) => self.format_fsr_label(),
+                    Some(2) if self.staged.render_scale_pct >= 100 => "NVIDIA DLAA".into(),
+                    Some(2) => "NVIDIA DLSS".into(),
+                    _ if opts.len() == 1 => {
+                        tr_lang(lang, "原生 TAA2 (无超分)", "Native TAA2 (No Upscaler)").into()
+                    }
+                    _ => tr_lang(lang, "原生 TAA2", "Native TAA2").into(),
                 }
             }
             GfxField::UpscaleQuality => match idx {
@@ -2437,7 +2633,8 @@ impl GfxSettingsUiState {
                 _ => tr_lang(lang, "自定义", "Custom").into(),
             },
             GfxField::FrameGenMode => {
-                if self.rt_status.fg_available == 0 {
+                let opts = self.frame_gen_options();
+                if opts.len() == 1 {
                     match self.rt_status.fg_unavail_reason {
                         1 => tr_lang(lang, "不可用 (缺少组件)", "Unavailable (Missing DLL)").into(),
                         2 => tr_lang(lang, "不可用 (软渲染)", "Unavailable (WARP)").into(),
@@ -2445,10 +2642,35 @@ impl GfxSettingsUiState {
                         4 => tr_lang(lang, "不可用 (初始化失败)", "Unavailable (Init Failed)").into(),
                         _ => tr_lang(lang, "不可用", "Unavailable").into(),
                     }
-                } else if idx == 1 {
-                    self.format_fg_label(lang)
                 } else {
-                    tr_lang(lang, "关闭", "Off").into()
+                    match opts.get(idx as usize) {
+                        Some(1) => self.format_fg_label(lang),
+                        Some(2) => "NVIDIA DLSS".into(),
+                        _ => tr_lang(lang, "关闭", "Off").into(),
+                    }
+                }
+            }
+            GfxField::FgMultiplier => match self.staged.frame_gen_mode {
+                0 => tr_lang(lang, "关闭", "Off").into(),
+                1 => "x2".into(),
+                _ => format!("x{}", idx + 2),
+            },
+            GfxField::DlssPreset => match idx {
+                1 => "J".into(),
+                2 => "K".into(),
+                3 => "L".into(),
+                4 => "M".into(),
+                _ => tr_lang(lang, "默认 (NVIDIA)", "Default (NVIDIA)").into(),
+            },
+            GfxField::ReflexMode => {
+                if self.rt_status.reflex_available == 0 {
+                    tr_lang(lang, "不可用", "Unavailable").into()
+                } else {
+                    match stepper_value(self.reflex_options(), idx) {
+                        0 => tr_lang(lang, "关闭", "Off").into(),
+                        1 => tr_lang(lang, "开启", "On").into(),
+                        _ => tr_lang(lang, "开启 + 增强", "On + Boost").into(),
+                    }
                 }
             }
             GfxField::TaaQuality => {
@@ -2630,12 +2852,7 @@ impl GfxSettingsUiState {
                 }
             }
             GfxField::UpscaleMode => {
-                let allowed = if self.rt_status.fsr_available != 0 {
-                    idx.min(1)
-                } else {
-                    0
-                };
-                self.staged.upscale_mode = allowed;
+                self.staged.upscale_mode = stepper_value(&self.upscale_options(), idx);
             }
             GfxField::UpscaleQuality => {
                 let q = idx.min(5);
@@ -2650,11 +2867,20 @@ impl GfxSettingsUiState {
                 }
             }
             GfxField::FrameGenMode => {
-                self.staged.frame_gen_mode = if self.rt_status.fg_available != 0 {
-                    idx.min(1)
-                } else {
-                    0
-                };
+                match stepper_value(&self.frame_gen_options(), idx) {
+                    2 if self.is_dlssg_staged() => {}
+                    2 => self.stage_frame_gen(self.last_dlssg_mode),
+                    v => self.stage_frame_gen(v),
+                }
+            }
+            GfxField::FgMultiplier => {
+                if self.is_field_enabled(field) {
+                    self.staged.frame_gen_mode = (idx + 2).min(self.dlssg_max_mode());
+                }
+            }
+            GfxField::DlssPreset => self.staged.dlss_preset = idx.min(4),
+            GfxField::ReflexMode => {
+                self.staged.reflex_mode = stepper_value(self.reflex_options(), idx);
             }
             GfxField::TaaQuality => self.staged.taa_quality = (idx.min(1) + 1) as i32,
             GfxField::GlobalIllumination => {
@@ -2900,7 +3126,16 @@ impl GfxSettingsUiState {
             GfxField::UpscaleQuality => self.staged.upscale_quality = d.upscale_quality,
             GfxField::RenderScalePct => self.staged.render_scale_pct = d.render_scale_pct,
             GfxField::FsrSharpnessPct => self.staged.fsr_sharpness_pct = d.fsr_sharpness_pct,
-            GfxField::FrameGenMode => self.staged.frame_gen_mode = d.frame_gen_mode,
+            GfxField::FrameGenMode => self.stage_frame_gen(d.frame_gen_mode),
+            GfxField::FgMultiplier => {
+                if self.is_dlssg_staged() {
+                    self.staged.frame_gen_mode = 2;
+                }
+            }
+            GfxField::ReflexMode => {
+                self.staged.reflex_mode = d.reflex_mode.max(self.reflex_options()[0]);
+            }
+            GfxField::DlssPreset => self.staged.dlss_preset = d.dlss_preset,
             GfxField::TaaQuality => self.staged.taa_quality = d.taa_quality,
             GfxField::SharpenEnabled => self.staged.sharpen_enabled = d.sharpen_enabled,
             GfxField::TaaSharpenIntensity => self.staged.taa_sharpen_intensity = d.taa_sharpen_intensity,
@@ -3009,6 +3244,10 @@ impl GfxSettingsUiState {
             self.staged.render_scale_pct = d.render_scale_pct;
             self.staged.fsr_sharpness_pct = d.fsr_sharpness_pct;
             self.staged.frame_gen_mode = d.frame_gen_mode;
+            self.staged.reflex_mode = d.reflex_mode;
+            self.staged.dlss_preset = d.dlss_preset;
+            self.reflex_before_dlssg = d.reflex_mode;
+            self.last_dlssg_mode = 2;
             self.status_note = tr(
                 "已将全部超分、帧生成与画质设置恢复为 Series X 原厂默认（选择“应用并保存设置”后生效）。",
                 "Restored all Upscaling, Frame Generation, and Graphics settings to Series X defaults (select \"Apply & Save\" to apply).",
@@ -3177,6 +3416,13 @@ impl GfxSettingsUiState {
                     out.push_str(&format!("\nDetected on GPU: {}", self.format_fsr_label()));
                 }
             }
+            if f == GfxField::UpscaleMode
+                && self.rt_status.is_nvidia_gpu != 0
+                && self.rt_status.dlss_available == 0
+            {
+                out.push_str(tr_lang(lang, "\nNVIDIA DLSS 不可用原因：", "\nNVIDIA DLSS unavailable: "));
+                out.push_str(Self::nv_unavail_text_for(self.rt_status.nv_unavail_reason, lang));
+            }
             if f == GfxField::FrameGenMode && self.rt_status.fg_available != 0 {
                 if zh {
                     out.push_str(&format!("\n当前显卡已识别：{}", self.format_fg_label(lang)));
@@ -3184,7 +3430,33 @@ impl GfxSettingsUiState {
                     out.push_str(&format!("\nDetected on GPU: {}", self.format_fg_label(lang)));
                 }
             }
-            if f == GfxField::FrameGenMode && self.rt_status.fg_available == 0 {
+            if f == GfxField::FrameGenMode
+                && self.rt_status.is_nvidia_gpu != 0
+                && self.rt_status.dlssg_available == 0
+            {
+                let r = if self.rt_status.dlssg_unavail_reason != 0 {
+                    self.rt_status.dlssg_unavail_reason
+                } else {
+                    self.rt_status.nv_unavail_reason
+                };
+                out.push_str(tr_lang(
+                    lang,
+                    "\nNVIDIA DLSS 帧生成不可用原因：",
+                    "\nNVIDIA DLSS FG unavailable: ",
+                ));
+                out.push_str(Self::nv_unavail_text_for(r, lang));
+            }
+            if f == GfxField::ReflexMode && self.rt_status.reflex_available == 0 {
+                out.push_str(tr_lang(lang, "\n不可用原因：", "\nReason: "));
+                out.push_str(Self::nv_unavail_text_for(self.rt_status.nv_unavail_reason, lang));
+            }
+            if matches!(f, GfxField::FrameGenMode | GfxField::Vsync) {
+                if let Some(w) = self.dlssg_vsync_warning(lang) {
+                    out.push('\n');
+                    out.push_str(w);
+                }
+            }
+            if f == GfxField::FrameGenMode && self.frame_gen_options().len() == 1 {
                 let why = if zh {
                     match self.rt_status.fg_unavail_reason {
                         1 => "未检测到官方组件 amd_fidelityfx_framegeneration_dx12.dll 或 amd_fidelityfx_loader_dx12.dll，已保持关闭且不产生伪造帧。",
@@ -3446,6 +3718,9 @@ fn is_dynamic_label_stepper(field: GfxField) -> bool {
             | GfxField::RefreshRate
             | GfxField::UpscaleMode
             | GfxField::FrameGenMode
+            | GfxField::FgMultiplier
+            | GfxField::ReflexMode
+            | GfxField::DlssPreset
             | GfxField::HdrStatus
     )
 }
@@ -4235,12 +4510,16 @@ pub unsafe fn populate_item_source(
                 items: g_preset,
             });
 
-            let mut g_up = Vec::with_capacity(5);
-            push_stepper(&mut st, tbls, &mut g_up, GfxField::UpscaleMode);
-            push_stepper(&mut st, tbls, &mut g_up, GfxField::UpscaleQuality);
-            push_float_slider(&mut st, tbls, &mut g_up, GfxField::RenderScalePct);
-            push_float_slider(&mut st, tbls, &mut g_up, GfxField::FsrSharpnessPct);
-            push_stepper(&mut st, tbls, &mut g_up, GfxField::FrameGenMode);
+            let up_fields = upscaling_group_fields(st.rt_status.is_nvidia_gpu != 0);
+            let mut g_up = Vec::with_capacity(up_fields.len());
+            for &field in up_fields {
+                match field {
+                    GfxField::RenderScalePct | GfxField::FsrSharpnessPct => {
+                        push_float_slider(&mut st, tbls, &mut g_up, field);
+                    }
+                    _ => push_stepper(&mut st, tbls, &mut g_up, field),
+                }
+            }
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 5,
                 order: 490,
@@ -4912,6 +5191,36 @@ mod tests {
                 let desc = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
                 assert_pure_efigs_ascii(&format!("fg_unavail_desc({reason})"), &desc);
             }
+            // NVIDIA options, HAGS/unavailable reasons (0..=6), and VSync warnings in English
+            st.rt_status.is_nvidia_gpu = 1;
+            for avail in [0u8, 1u8] {
+                st.rt_status.dlss_available = avail;
+                st.rt_status.dlssg_available = avail;
+                st.rt_status.reflex_available = avail;
+                (st.staged.upscale_mode, st.staged.frame_gen_mode, st.staged.reflex_mode) = (2, 3, 1);
+                for reason in 0u8..=6u8 {
+                    st.rt_status.nv_unavail_reason = reason;
+                    st.rt_status.dlssg_unavail_reason = reason;
+                    for vsync in 0u32..=2u32 {
+                        st.staged.vsync = vsync;
+                        for f in [
+                            GfxField::UpscaleMode,
+                            GfxField::FrameGenMode,
+                            GfxField::FgMultiplier,
+                            GfxField::ReflexMode,
+                            GfxField::DlssPreset,
+                            GfxField::Vsync,
+                        ] {
+                            let desc = st.format_text_for_hash(st.desc_hash(f)).unwrap();
+                            assert_pure_efigs_ascii(&format!("nv_desc({f:?}, {avail}, {reason}, {vsync})"), &desc);
+                            for v in 0..=st.stepper_spec(f).1 {
+                                let opt = st.format_stepper_value_for(f, v as i32);
+                                assert_pure_efigs_ascii(&format!("nv_opt({f:?}={v})"), &opt);
+                            }
+                        }
+                    }
+                }
+            }
             // Monitor label re-localized cleanly from Chinese DXGI string -> pure ASCII English
             assert_eq!(st.format_stepper_value_for(GfxField::OutputMonitor, 0), "Display 1 (2560x1440)");
             assert_eq!(st.format_stepper_value_for(GfxField::OutputMonitor, 1), "Primary Display (1920x1080)");
@@ -4993,8 +5302,8 @@ mod tests {
     #[test]
     fn test_auto_detected_fsr4_and_fsr3_labels_and_cabi_size() {
         crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
-            assert_eq!(PC_SETTINGS_CABI_VER, 3);
-            assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 84);
+            assert_eq!(PC_SETTINGS_CABI_VER, 4);
+            assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 92);
 
             let mut st = GfxSettingsUiState::new();
             st.session_open = true;
@@ -5025,6 +5334,81 @@ mod tests {
             st.rt_status.fg_ver_str[..5].copy_from_slice(b"3.1.6");
             assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "AMD FSR 3.1 (3.1.6)");
             assert_eq!(st.format_stepper_value(GfxField::FrameGenMode), "AMD FSR 3 帧生成 (3.1.6)");
+        });
+    }
+
+    #[test]
+    fn test_nvidia_same_page_ui_hiding_hags_vsync_and_reopen_reflex_preservation() {
+        // Non-NVIDIA GPUs keep exact 5 rows (no greyed-out NVIDIA rows); NVIDIA gets 8 rows in same group.
+        let amd_rows = upscaling_group_fields(false);
+        assert_eq!(amd_rows.len(), 5);
+        assert!(!amd_rows.contains(&GfxField::DlssPreset));
+        assert!(!amd_rows.contains(&GfxField::FgMultiplier));
+        assert!(!amd_rows.contains(&GfxField::ReflexMode));
+        let nv_rows = upscaling_group_fields(true);
+        assert_eq!(nv_rows.len(), 8);
+        assert!(nv_rows.contains(&GfxField::UpscaleMode));
+        assert!(nv_rows.contains(&GfxField::DlssPreset));
+        assert!(nv_rows.contains(&GfxField::FrameGenMode));
+        assert!(nv_rows.contains(&GfxField::FgMultiplier));
+        assert!(nv_rows.contains(&GfxField::ReflexMode));
+
+        crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            let mut st = GfxSettingsUiState::new();
+            st.session_open = true;
+            st.rt_status.is_nvidia_gpu = 1;
+            st.rt_status.fsr_available = 1;
+            st.rt_status.fg_available = 1;
+            st.rt_status.dlss_available = 1;
+            st.rt_status.reflex_available = 1;
+            // HAGS disabled -> DLSS & Reflex available, DLSS-G unavailable with explicit HAGS message.
+            st.rt_status.dlssg_available = 0;
+            st.rt_status.dlssg_unavail_reason = 6;
+            assert_eq!(st.stepper_spec(GfxField::UpscaleMode), (0, 2));
+            assert_eq!(st.stepper_spec(GfxField::FrameGenMode), (0, 1));
+            let fg_desc = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
+            assert!(fg_desc.contains("HAGS"), "expected HAGS notice, got: {fg_desc}");
+
+            // Enable DLSS-G + test multiplier & Reflex linkage.
+            st.rt_status.dlssg_available = 1;
+            st.rt_status.dlssg_unavail_reason = 0;
+            st.rt_status.dlssg_max_generated = 3; // up to x4
+            st.set_stepper_index(GfxField::UpscaleMode, 2);
+            assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "NVIDIA DLAA");
+            st.staged.render_scale_pct = 67;
+            assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "NVIDIA DLSS");
+            assert!(st.is_field_enabled(GfxField::DlssPreset));
+            assert!(!st.is_field_enabled(GfxField::FsrSharpnessPct));
+
+            // Reopen Settings while DLSS-G x4 + Reflex Boost are active -> disabling DLSS-G must
+            // preserve Reflex Boost instead of turning Reflex off!
+            let mut active = st.defaults;
+            active.upscale_mode = 2;
+            active.frame_gen_mode = 4; // DLSS-G x4
+            active.reflex_mode = 2; // On + Boost
+            st.sync_staged_from_active(active);
+            assert_eq!(st.staged.frame_gen_mode, 4);
+            assert_eq!(st.staged.reflex_mode, 2);
+            st.set_stepper_index(GfxField::FrameGenMode, 0); // turn DLSS-G off
+            assert_eq!(st.staged.frame_gen_mode, 0);
+            assert_eq!(
+                st.staged.reflex_mode, 2,
+                "disabling DLSS-G after reopening settings must not turn off Reflex"
+            );
+            // Re-selecting DLSS-G restores remembered x4 multiplier.
+            st.set_stepper_index(GfxField::FrameGenMode, 2);
+            assert_eq!(st.staged.frame_gen_mode, 4);
+
+            // VSync incompatibility warnings (half-rate VSync=2 and driver-unsupported VSync=1).
+            st.staged.vsync = 2;
+            let warn2 = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
+            assert!(warn2.contains("半速垂直同步"), "expected half-rate VSync warning: {warn2}");
+            st.staged.vsync = 1;
+            st.rt_status.dlssg_vsync_supported = 0;
+            let warn1 = st.format_text_for_hash(st.desc_hash(GfxField::FrameGenMode)).unwrap();
+            assert!(warn1.contains("垂直同步"), "expected VSync notice: {warn1}");
+            st.rt_status.dlssg_vsync_supported = 1;
+            assert!(st.dlssg_vsync_warning(UiLang::ZhHans).is_none());
         });
     }
 }

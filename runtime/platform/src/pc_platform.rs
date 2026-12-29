@@ -457,7 +457,8 @@ pub fn native_blackbox_capture(kind: u32, exit_code: u32, exc_ptrs: *mut c_void)
         .bb_cap
         .is_some_and(|f| f(kind, exit_code, exc_ptrs) != 0)
 }
-pub fn native_upload_tex2d_plane(res: *mut c_void, src: *const u8, stride: u32, w: u32, h: u32) -> bool { native_api().up_tex2d.is_some_and(|f| f(res, src, stride, w, h) != 0) }
+/// Returns `1` on upload success, `2` if skipped cleanly during process shutdown, `0` on failure.
+pub fn native_upload_tex2d_plane(res: *mut c_void, src: *const u8, stride: u32, w: u32, h: u32) -> u32 { native_api().up_tex2d.map_or(0, |f| f(res, src, stride, w, h)) }
 pub fn native_note_dstorage_io() { if let Some(f) = native_api().note_ds { f(); } }
 pub fn native_note_platform_io(kind: u32, bytes: u64, us: u64) { if let Some(f) = native_api().note_io { f(kind, bytes, us); } }
 pub fn native_on_va_unmap(addr: u64, bytes: u64) { if let Some(f) = native_api().va_unmap { f(addr, bytes); } }

@@ -486,16 +486,28 @@ mod tests {
     }
 
     #[test]
-    fn contracts_table_has_exact_121_unique_entries() {
-        assert_eq!(KNOWN_PC_CONTRACTS.len(), 121);
+    fn contracts_table_has_exact_143_unique_entries() {
+        assert_eq!(KNOWN_PC_CONTRACTS.len(), 143);
         let mut uniq = BTreeSet::new();
         for &(k, _) in KNOWN_PC_CONTRACTS {
             assert_eq!(k.len(), 32, "invalid key len {}", k);
             assert!(uniq.insert(k), "duplicate contract key {}", k);
         }
         assert_eq!(
+            expected_contract_for_key("cdbeec94723fcd7ae005918501ad65db"),
+            Some(PcContract::EiFoldConsumerModeA)
+        );
+        assert_eq!(
             expected_contract_for_key("f75c3d454a44e1f94debb9a70ca62527"),
             Some(PcContract::EiFoldConsumerModeA)
+        );
+        assert_eq!(
+            expected_contract_for_key("bbb12270190f4bdefebd9347e44a10b8"),
+            Some(PcContract::EiFoldConsumerModeB)
+        );
+        assert_eq!(
+            expected_contract_for_key("225f079ecfd85fb63e9b0454508f198d"),
+            Some(PcContract::EiFoldProducerModeB)
         );
         assert_eq!(
             expected_contract_for_key("aeafbb31c67774f6624689cd4d4fc337"),
