@@ -1,12 +1,11 @@
 THIRD-PARTY SOFTWARE NOTICES AND LICENSES
 =========================================
 
-This project is open-source: the core native runtime (`runtime/`), offline
-preparation tools (`tools/*` excluding `tools/installer/`), and offline shader
-compiler (`tools/shader_compiler/`) are licensed under GNU GPL v3.0 (see
-`COPYING` and `LICENSE`), while the WPF launcher UI shell (`tools/installer/`)
-is licensed under the MIT License. This file lists third-party open-source
-components and redistributable binaries used in binary releases.
+This distribution contains proprietary closed-source components (runtime DLLs,
+launcher, and offline preparation tools), permissively licensed third-party
+components, Microsoft Windows SDK redistributable components, NVIDIA Streamline
+/ DLSS / Reflex redistributable components, and ONE separately isolated GNU GPL
+v3.0 standalone CLI executable (`tools/shader_compiler.exe`).
 
 ==============================================================================
 PART A — STANDALONE GPL-3.0 EXTERNAL CLI TOOL (`tools/shader_compiler.exe`)
@@ -30,13 +29,6 @@ PART B — MICROSOFT REDISTRIBUTABLE COMPONENTS (`tools/dxil.dll`, `d3d12/D3D12C
    strictly for offline DXIL container validation and signing, redistributed
    unmodified pursuant to the Microsoft Windows SDK Distributable Code license
    terms.
-
-   `tools/dxcompiler.dll`
-   Unmodified redistributable component of the Microsoft Windows SDK
-   (`Redist\D3D\x64\dxcompiler.dll`, Copyright (c) Microsoft Corporation), used
-   strictly for offline HLSL-to-DXIL compilation of our clean-room source shaders
-   (`shaders_src/`), redistributed unmodified pursuant to the Microsoft Windows
-   SDK Distributable Code license terms.
 
 2. `d3d12/D3D12Core.dll`
    Unmodified x64 redistributable runtime component of the Microsoft Direct3D 12
@@ -215,3 +207,61 @@ PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)
    All third-party Rust crates compiled into the distributed binaries use
    permissive licenses only (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause,
    Zlib, ISC, Unicode-3.0, CC0-1.0, BSL-1.0). Zero copyleft crates are linked.
+
+==============================================================================
+PART D — NVIDIA REDISTRIBUTABLE COMPONENTS (STREAMLINE v2.14.16 / DLSS / REFLEX)
+==============================================================================
+
+Official, unmodified x64 production binaries from NVIDIA Streamline SDK v2.14.16
+(`https://github.com/NVIDIAGameWorks/Streamline/releases/tag/v2.14.16`,
+Authenticode signed by NVIDIA Corporation), bundled under `assets/streamline/`
+and loaded strictly on demand on NVIDIA GPUs (`PCI vendor 0x10DE`) only after
+runtime `WinVerifyTrust` Authenticode verification:
+
+Verified Official Signed Binaries (8 files):
+- `assets/streamline/sl.interposer.dll` (FileVersion 2.14.16.0, 652,928 B,
+  SHA-256 `B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF`)
+- `assets/streamline/sl.common.dll` (FileVersion 2.14.16.0, 843,904 B,
+  SHA-256 `38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75`)
+- `assets/streamline/sl.dlss.dll` (FileVersion 2.14.16.0, 422,016 B,
+  SHA-256 `18871EEA87C90345DA97D8109FAA81EA7D5840E8D99B51B55B0E46CFA177F84E`)
+- `assets/streamline/sl.dlss_g.dll` (FileVersion 2.14.16.0, 637,056 B,
+  SHA-256 `3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F`)
+- `assets/streamline/sl.pcl.dll` (FileVersion 2.14.16.0, 360,064 B,
+  SHA-256 `5698C38E722318681F215C9FE68E45B9BEDD51378ACC699D8EEE26E961E57770`)
+- `assets/streamline/sl.reflex.dll` (FileVersion 2.14.16.0, 388,736 B,
+  SHA-256 `443577E869352436FF7EC8F4D9C90418D3E95368436CE219261E0F4F07A38122`)
+- `assets/streamline/nvngx_dlss.dll` (FileVersion 310.9.16.0, 58,956,912 B,
+  SHA-256 `D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E`)
+- `assets/streamline/nvngx_dlssg.dll` (FileVersion 310.9.16.0, 7,506,544 B,
+  SHA-256 `8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7`)
+
+Governing Licenses (verbatim copies included under `assets/streamline/`):
+1. Streamline Framework & MIT Plugins (`sl.interposer.dll`, `sl.common.dll`,
+   `sl.dlss.dll`, `sl.pcl.dll`, `sl.reflex.dll`):
+   - `assets/streamline/LICENSE_MIT.txt` (MIT License)
+   - `assets/streamline/3rd-party-licenses.txt` (third-party library notices)
+   (`sl.nvperf.dll` is NOT included in this distribution.)
+2. NVIDIA DLSS / DLSS Frame Generation Binaries (`nvngx_dlss.dll`,
+   `nvngx_dlssg.dll`, `sl.dlss_g.dll`):
+   - `assets/streamline/nvngx_dlss.license.txt` (NVIDIA RTX SDKs License +
+     NVIDIA RTX Supplement, v. March 14, 2024; object-code redistribution
+     incorporated into an application with material additional functionality
+     pursuant to §1(c) and §2(a)).
+3. NVIDIA Reflex Low Latency SDK Component (`sl.reflex.dll`):
+   - `assets/streamline/reflex.license.txt` (License Agreement for NVIDIA SDKs
+     + Reflex Low Latency SDK Supplement, v. Dec 9, 2020; object-code
+     redistribution incorporated into an application pursuant to §1.1(iii) and
+     §1.2).
+
+Redistribution & Trademark Notice:
+- These NVIDIA binaries are redistributed strictly unmodified as integrated
+  components of this proprietary closed-source application, for execution solely
+  on supported NVIDIA GPU hardware, and may NOT be extracted or redistributed
+  as a standalone product or relicensed under any copyleft license.
+- No GPL/LGPL/copyleft code links to or loads these binaries (the isolated
+  standalone GPL-3.0 CLI `tools/shader_compiler.exe` runs only offline and
+  never links or loads Streamline).
+- This software is an independent project and is NOT sponsored, endorsed, or
+  affiliated with NVIDIA Corporation. NVIDIA, GeForce, RTX, DLSS, and Reflex
+  are trademarks and/or registered trademarks of NVIDIA Corporation.

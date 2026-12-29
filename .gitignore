@@ -22,4 +22,5 @@ assets/pack/
 assets/data/
 assets/pc_rt_geom/
 assets/d3d12/
+assets/streamline/
 __pycache__/

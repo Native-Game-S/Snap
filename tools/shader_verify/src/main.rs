@@ -8,7 +8,7 @@ use clap::Parser;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use crate::metrics::evaluate_uav_slice;
+use crate::metrics::{UnorderedMode, evaluate_uav_slice_with_mode};
 use crate::png_out::write_rgb8_png;
 use crate::replay::{BackendKind, ReplayDevice};
 use crate::snapshot::{CaptureSnapshot, load_rect_gs_from_g6dx, load_shader_from_g6dx};
@@ -96,6 +96,14 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     unordered_u32: bool,
 
+    /// Per-UAV unordered atomic-append sorted-set comparator (affects ONLY named UAVs; all others stay strictly ordered).
+    /// Forms:
+    ///   uavN=u32 | uavN=u64 | uavN=u32x2 | uavN=u32x3 | uavN=u32x4 | uavN=stride:B | SLOT=stride:B
+    ///   uavN=stride:B@cnt:uavM+BYTE_OFF[@base:BASE_OFF]
+    ///   uavN=stride:B@bucket_elems:E
+    #[arg(long = "uav-unordered")]
+    uav_unordered: Vec<String>,
+
     /// Print top-N mismatched coordinates/values for failing UAVs
     #[arg(long, default_value_t = 0)]
     dump_top_diffs: usize,
@@ -111,6 +119,137 @@ struct Cli {
     /// Optional GFX PSO DepthFunc override (1=NEVER, 2=LESS, 3=EQUAL, 4=LEQUAL, 5=GREATER, 6=NEQUAL, 7=GEQUAL, 8=ALWAYS)
     #[arg(long)]
     gfx_depth_func: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UavTargetRef {
+    Idx(usize),
+    Slot(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnorderedSpecKind {
+    SortedMultiset {
+        stride: usize,
+    },
+    CounterBounded {
+        stride: usize,
+        counter_ref: UavTargetRef,
+        counter_byte_off: usize,
+        base_byte_offset: usize,
+    },
+    BucketedMultiset {
+        stride: usize,
+        bucket_elems: usize,
+    },
+    GroupPrefixAlloc {
+        group_elems: usize,
+        counter_ref: UavTargetRef,
+        counter_byte_off: usize,
+    },
+}
+
+fn parse_uav_target_ref(s: &str) -> Result<UavTargetRef> {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("uav") {
+        Ok(UavTargetRef::Idx(rest.parse()?))
+    } else {
+        Ok(UavTargetRef::Slot(t.parse()?))
+    }
+}
+
+fn parse_stride_token(tok: &str) -> Result<usize> {
+    let t = tok.trim();
+    let stride = match t {
+        "u32" => 4,
+        "u64" | "u32x2" => 8,
+        "u32x3" => 12,
+        "u32x4" => 16,
+        _ if t.starts_with("stride:") => t["stride:".len()..].trim().parse()?,
+        _ => bail!("invalid unordered stride token {:?} (expected u32|u64|u32x2|u32x3|u32x4|stride:B)", t),
+    };
+    ensure!(stride >= 1, "unordered stride must be >= 1");
+    Ok(stride)
+}
+
+fn parse_uav_unordered_spec(spec: &str) -> Result<(UavTargetRef, UnorderedSpecKind)> {
+    let Some((lhs, rhs)) = spec.split_once('=') else {
+        bail!("invalid --uav-unordered {:?} (expected uavN=<mode> or SLOT=<mode>)", spec);
+    };
+    let target = parse_uav_target_ref(lhs)?;
+    let parts: Vec<&str> = rhs.trim().split('@').collect();
+    ensure!(!parts.is_empty(), "empty --uav-unordered rhs in {:?}", spec);
+    if let Some(gp_s) = parts[0].trim().strip_prefix("group_prefix:") {
+        let group_elems: usize = gp_s.trim().parse()?;
+        ensure!(group_elems >= 1, "group_prefix size must be >= 1");
+        ensure!(
+            parts.len() == 2,
+            "group_prefix requires @cnt:uavM+BYTE_OFF in {:?}",
+            spec
+        );
+        let Some(cnt_part) = parts[1].strip_prefix("cnt:") else {
+            bail!("group_prefix requires @cnt:uavM+BYTE_OFF in {:?}", spec);
+        };
+        let Some((cref_s, off_s)) = cnt_part.split_once('+') else {
+            bail!("invalid @cnt clause {:?} (expected @cnt:uavM+BYTE_OFF)", parts[1]);
+        };
+        let counter_ref = parse_uav_target_ref(cref_s)?;
+        let counter_byte_off: usize = off_s.trim().parse()?;
+        return Ok((
+            target,
+            UnorderedSpecKind::GroupPrefixAlloc {
+                group_elems,
+                counter_ref,
+                counter_byte_off,
+            },
+        ));
+    }
+    let stride = parse_stride_token(parts[0])?;
+    if parts.len() == 1 {
+        return Ok((target, UnorderedSpecKind::SortedMultiset { stride }));
+    }
+    if let Some(cnt_part) = parts[1].strip_prefix("cnt:") {
+        let Some((cref_s, off_s)) = cnt_part.split_once('+') else {
+            bail!("invalid @cnt clause {:?} (expected @cnt:uavM+BYTE_OFF)", parts[1]);
+        };
+        let counter_ref = parse_uav_target_ref(cref_s)?;
+        let counter_byte_off: usize = off_s.trim().parse()?;
+        let mut base_byte_offset = 0usize;
+        for extra in &parts[2..] {
+            if let Some(b_s) = extra.strip_prefix("base:") {
+                base_byte_offset = b_s.trim().parse()?;
+            } else {
+                bail!("unexpected extra clause {:?} in --uav-unordered {:?}", extra, spec);
+            }
+        }
+        return Ok((
+            target,
+            UnorderedSpecKind::CounterBounded {
+                stride,
+                counter_ref,
+                counter_byte_off,
+                base_byte_offset,
+            },
+        ));
+    }
+    if let Some(be_s) = parts[1].strip_prefix("bucket_elems:") {
+        ensure!(parts.len() == 2, "unexpected extra clauses after @bucket_elems in {:?}", spec);
+        let bucket_elems: usize = be_s.trim().parse()?;
+        ensure!(bucket_elems >= 1, "bucket_elems must be >= 1");
+        return Ok((target, UnorderedSpecKind::BucketedMultiset { stride, bucket_elems }));
+    }
+    bail!("unrecognized --uav-unordered modifier {:?} in {:?}", parts[1], spec);
+}
+
+fn read_u32_at(buf: &[u8], byte_off: usize, label: &str) -> Result<usize> {
+    ensure!(
+        byte_off.saturating_add(4) <= buf.len(),
+        "{} counter byte_off {} + 4 exceeds buffer length {}",
+        label,
+        byte_off,
+        buf.len()
+    );
+    Ok(u32::from_le_bytes(buf[byte_off..byte_off + 4].try_into().unwrap()) as usize)
 }
 
 fn main() -> Result<()> {
@@ -239,7 +378,24 @@ fn main() -> Result<()> {
         }
     }
 
+    let mut uav_unord_by_idx: std::collections::BTreeMap<usize, UnorderedSpecKind> =
+        std::collections::BTreeMap::new();
+    let mut uav_unord_by_slot: std::collections::BTreeMap<u32, UnorderedSpecKind> =
+        std::collections::BTreeMap::new();
+    for spec in &cli.uav_unordered {
+        let (tref, kind) = parse_uav_unordered_spec(spec)?;
+        match tref {
+            UavTargetRef::Idx(i) => {
+                uav_unord_by_idx.insert(i, kind);
+            }
+            UavTargetRef::Slot(s) => {
+                uav_unord_by_slot.insert(s, kind);
+            }
+        }
+    }
+
     struct EvalTarget {
+        idx: usize,
         id: u32,
         label_prefix: &'static str,
         eval_fmt: u32,
@@ -248,6 +404,7 @@ fn main() -> Result<()> {
         row_pitch: u32,
         depth: u32,
         post_file: Option<PathBuf>,
+        unordered_spec: Option<UnorderedSpecKind>,
     }
     let targets: Vec<EvalTarget> = if snap.is_gfx {
         snap.rtvs
@@ -259,7 +416,12 @@ fn main() -> Result<()> {
                     .or_else(|| uav_fmt_by_idx.get(&i))
                     .copied()
                     .unwrap_or(rtv.view_fmt);
+                let unordered_spec = uav_unord_by_slot
+                    .get(&rtv.rtv_idx)
+                    .or_else(|| uav_unord_by_idx.get(&i))
+                    .cloned();
                 EvalTarget {
+                    idx: i,
                     id: rtv.rtv_idx,
                     label_prefix: "rtv",
                     eval_fmt,
@@ -268,6 +430,7 @@ fn main() -> Result<()> {
                     row_pitch: rtv.row_pitch,
                     depth: 1,
                     post_file: Some(rtv.post_file.clone()),
+                    unordered_spec,
                 }
             })
             .collect()
@@ -282,7 +445,12 @@ fn main() -> Result<()> {
                     .or_else(|| uav_fmt_by_idx.get(&uav_idx))
                     .copied()
                     .unwrap_or(slot.view_fmt);
+                let unordered_spec = uav_unord_by_slot
+                    .get(&slot.heap_slot)
+                    .or_else(|| uav_unord_by_idx.get(&uav_idx))
+                    .cloned();
                 EvalTarget {
+                    idx: uav_idx,
                     id: slot.heap_slot,
                     label_prefix: "slot",
                     eval_fmt,
@@ -291,9 +459,123 @@ fn main() -> Result<()> {
                     row_pitch: slot.row_pitch,
                     depth: if slot.res_dim == 4 { u32::from(slot.depth_or_array) } else { 1 },
                     post_file: slot.post_file.clone(),
+                    unordered_spec,
                 }
             })
             .collect()
+    };
+
+    // Reject typos: every --uav-unordered target must match an existing UAV/RTV in the snapshot.
+    for &idx in uav_unord_by_idx.keys() {
+        ensure!(
+            targets.iter().any(|t| t.idx == idx),
+            "--uav-unordered uav{} does not exist in snapshot (count={})",
+            idx,
+            targets.len()
+        );
+    }
+    for &slot in uav_unord_by_slot.keys() {
+        ensure!(
+            targets.iter().any(|t| t.id == slot),
+            "--uav-unordered slot {} does not exist in snapshot",
+            slot
+        );
+    }
+
+    // Preload live post files so counter-bounded unordered sanity checks can read counter UAVs.
+    let mut live_posts: std::collections::BTreeMap<u32, Vec<u8>> = std::collections::BTreeMap::new();
+    for t in &targets {
+        if let Some(post_p) = &t.post_file {
+            if let Ok(bytes) = std::fs::read(post_p) {
+                live_posts.insert(t.id, bytes);
+            }
+        }
+    }
+
+    let resolve_ref_id = |r: UavTargetRef| -> Result<u32> {
+        match r {
+            UavTargetRef::Idx(i) => targets
+                .iter()
+                .find(|t| t.idx == i)
+                .map(|t| t.id)
+                .ok_or_else(|| anyhow::anyhow!("counter ref uav{} not found in snapshot", i)),
+            UavTargetRef::Slot(s) => targets
+                .iter()
+                .find(|t| t.id == s)
+                .map(|t| t.id)
+                .ok_or_else(|| anyhow::anyhow!("counter ref slot {} not found in snapshot", s)),
+        }
+    };
+
+    let resolve_mode = |t: &EvalTarget,
+                        a_map: &std::collections::BTreeMap<u32, Vec<u8>>,
+                        b_map: &std::collections::BTreeMap<u32, Vec<u8>>|
+     -> Result<UnorderedMode> {
+        if let Some(spec) = &t.unordered_spec {
+            match *spec {
+                UnorderedSpecKind::SortedMultiset { stride } => {
+                    Ok(UnorderedMode::SortedMultiset { stride })
+                }
+                UnorderedSpecKind::CounterBounded {
+                    stride,
+                    counter_ref,
+                    counter_byte_off,
+                    base_byte_offset,
+                } => {
+                    let cid = resolve_ref_id(counter_ref)?;
+                    let abuf = a_map.get(&cid).ok_or_else(|| {
+                        anyhow::anyhow!("counter UAV id={} missing from oracle/lhs map", cid)
+                    })?;
+                    let bbuf = b_map.get(&cid).ok_or_else(|| {
+                        anyhow::anyhow!("counter UAV id={} missing from cand/rhs map", cid)
+                    })?;
+                    let oracle_count = read_u32_at(abuf, counter_byte_off, "oracle")?;
+                    let cand_count = read_u32_at(bbuf, counter_byte_off, "cand")?;
+                    Ok(UnorderedMode::CounterBounded {
+                        stride,
+                        oracle_count,
+                        cand_count,
+                        base_byte_offset,
+                    })
+                }
+                UnorderedSpecKind::BucketedMultiset {
+                    stride,
+                    bucket_elems,
+                } => Ok(UnorderedMode::BucketedMultiset {
+                    stride,
+                    bucket_elems,
+                }),
+                UnorderedSpecKind::GroupPrefixAlloc {
+                    group_elems,
+                    counter_ref,
+                    counter_byte_off,
+                } => {
+                    let cid = resolve_ref_id(counter_ref)?;
+                    let abuf = a_map.get(&cid).ok_or_else(|| {
+                        anyhow::anyhow!("counter UAV id={} missing from oracle/lhs map", cid)
+                    })?;
+                    let bbuf = b_map.get(&cid).ok_or_else(|| {
+                        anyhow::anyhow!("counter UAV id={} missing from cand/rhs map", cid)
+                    })?;
+                    let oracle_total = read_u32_at(abuf, counter_byte_off, "oracle")?;
+                    let cand_total = read_u32_at(bbuf, counter_byte_off, "cand")?;
+                    Ok(UnorderedMode::GroupPrefixAlloc {
+                        group_elems,
+                        oracle_total,
+                        cand_total,
+                    })
+                }
+            }
+        } else if cli.unordered_u32
+            && matches!(
+                crate::metrics::classify_dxgi_format(t.eval_fmt),
+                crate::metrics::MetricDomain::IntegerBits
+            )
+        {
+            Ok(UnorderedMode::SortedMultiset { stride: 4 })
+        } else {
+            Ok(UnorderedMode::Ordered)
+        }
     };
 
     let mut overall_pass = true;
@@ -304,28 +586,28 @@ fn main() -> Result<()> {
 
         // Optional live-capture sanity check: Oracle_replay vs live post_file
         let mut live_sanity_note = String::from("n/a");
-        if let Some(post_p) = &t.post_file {
-            if let Ok(live_post) = std::fs::read(post_p) {
-                if live_post.len() == ob.len() {
-                    let (srep, _) = evaluate_uav_slice(
-                        &live_post,
-                        ob,
-                        t.eval_fmt,
-                        t.width,
-                        t.height,
-                        t.row_pitch,
-                        t.depth,
-                        cli.unordered_u32,
-                    )?;
-                    live_sanity_note = format!(
-                        "pass={} mae={:.3e} max_abs={:.3e}",
-                        srep.passed, srep.mae, srep.max_abs_err
-                    );
-                }
+        if let Some(live_post) = live_posts.get(&t.id) {
+            if live_post.len() == ob.len() {
+                let sanity_mode = resolve_mode(t, &live_posts, &oracle_uavs)?;
+                let (srep, _) = evaluate_uav_slice_with_mode(
+                    live_post,
+                    ob,
+                    t.eval_fmt,
+                    t.width,
+                    t.height,
+                    t.row_pitch,
+                    t.depth,
+                    &sanity_mode,
+                )?;
+                live_sanity_note = format!(
+                    "pass={} mae={:.3e} max_abs={:.3e}",
+                    srep.passed, srep.mae, srep.max_abs_err
+                );
             }
         }
 
-        let (rep, imgs) = evaluate_uav_slice(
+        let eval_mode = resolve_mode(t, &oracle_uavs, &cand_uavs)?;
+        let (rep, imgs) = evaluate_uav_slice_with_mode(
             ob,
             cb,
             t.eval_fmt,
@@ -333,7 +615,7 @@ fn main() -> Result<()> {
             t.height,
             t.row_pitch,
             t.depth,
-            cli.unordered_u32,
+            &eval_mode,
         )?;
         if !rep.passed {
             overall_pass = false;
@@ -615,5 +897,227 @@ dsv=44,45,2560,1440,0,10240,2,dsv_pre.bin
         assert_eq!(dsv.view_fmt, 45);
         assert_eq!(dsv.n_planes, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unordered_sorted_multiset_strides_pass_on_permutation_fail_on_diff() {
+        use crate::metrics::{UnorderedMode, evaluate_uav_slice_with_mode};
+
+        // 12-byte structured records (e.g. shadowmask 3x u32 append list)
+        let r0: [u32; 3] = [0x11223344, 0xAAAA0001, 0];
+        let r1: [u32; 3] = [0x55667788, 0xBBBB0002, 0];
+        let r2: [u32; 3] = [0x99AABBCC, 0xCCCC0003, 0];
+        let r3: [u32; 3] = [0x11223344, 0xAAAA0001, 0]; // intentional duplicate
+        let pack12 = |recs: &[[u32; 3]]| -> Vec<u8> {
+            recs.iter()
+                .flat_map(|r| r.iter().flat_map(|w| w.to_le_bytes()))
+                .collect()
+        };
+        let ora = pack12(&[r0, r1, r2, r3]);
+        let perm = pack12(&[r2, r3, r0, r1]);
+        let diff_bit = pack12(&[r2, r3, [0x11223345, 0xAAAA0001, 0], r1]);
+        let diff_mult = pack12(&[r2, r2, r0, r1]); // same unique set {r0,r1,r2}, wrong multiplicity!
+
+        // Strictly ordered mode MUST reject permutation
+        let (ro, _) =
+            evaluate_uav_slice_with_mode(&ora, &perm, 0, 48, 1, 48, 1, &UnorderedMode::Ordered)
+                .unwrap();
+        assert!(!ro.passed, "ordered mode must fail on permuted records");
+
+        // Unordered stride=12 MUST accept exact multiset permutation
+        let m12 = UnorderedMode::SortedMultiset { stride: 12 };
+        let (rp, _) = evaluate_uav_slice_with_mode(&ora, &perm, 0, 48, 1, 48, 1, &m12).unwrap();
+        assert!(rp.passed, "permuted identical multiset must pass: {:?}", rp.fail_reasons);
+        assert_eq!(rp.bit_mismatches, 0);
+
+        // Single-bit flip in any record MUST fail
+        let (rb, _) = evaluate_uav_slice_with_mode(&ora, &diff_bit, 0, 48, 1, 48, 1, &m12).unwrap();
+        assert!(!rb.passed, "single-bit difference must fail");
+        assert!(rb.bit_mismatches > 0);
+
+        // Multiplicity mismatch ([r0,r0,r1,r2] vs [r0,r1,r2,r2]) MUST fail
+        let (rm, _) = evaluate_uav_slice_with_mode(&ora, &diff_mult, 0, 48, 1, 48, 1, &m12).unwrap();
+        assert!(!rm.passed, "multiplicity mismatch must fail");
+
+        // Also test stride=8 records (shadowmask 2x u32 append list) even when view_fmt=41 (R32F bitcast)
+        let pack8 = |recs: &[[u32; 2]]| -> Vec<u8> {
+            recs.iter()
+                .flat_map(|r| r.iter().flat_map(|w| w.to_le_bytes()))
+                .collect()
+        };
+        let o8 = pack8(&[[10, 20], [30, 40], [50, 60]]);
+        let p8 = pack8(&[[50, 60], [10, 20], [30, 40]]);
+        let d8 = pack8(&[[50, 60], [10, 21], [30, 40]]);
+        let m8 = UnorderedMode::SortedMultiset { stride: 8 };
+        assert!(evaluate_uav_slice_with_mode(&o8, &p8, 41, 6, 1, 24, 1, &m8).unwrap().0.passed);
+        assert!(!evaluate_uav_slice_with_mode(&o8, &d8, 41, 6, 1, 24, 1, &m8).unwrap().0.passed);
+    }
+
+    #[test]
+    fn unordered_counter_bounded_checks_count_active_set_and_ordered_tail() {
+        use crate::metrics::{UnorderedMode, evaluate_uav_slice_with_mode};
+
+        // 4-byte header + 3 active 8-byte records + 2 untouched 8-byte tail records
+        let mut ora = vec![0xDEu8, 0xAD, 0xBE, 0xEF];
+        for rec in [[1u32, 100], [2, 200], [3, 300], [0xDEAD, 0xBEEF], [0xCAFE, 0xBABE]] {
+            for w in rec {
+                ora.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let mut cand_ok = vec![0xDEu8, 0xAD, 0xBE, 0xEF];
+        for rec in [[3u32, 300], [1, 100], [2, 200], [0xDEAD, 0xBEEF], [0xCAFE, 0xBABE]] {
+            for w in rec {
+                cand_ok.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let m_ok = UnorderedMode::CounterBounded {
+            stride: 8,
+            oracle_count: 3,
+            cand_count: 3,
+            base_byte_offset: 4,
+        };
+        let (r_ok, _) = evaluate_uav_slice_with_mode(&ora, &cand_ok, 0, 44, 1, 44, 1, &m_ok).unwrap();
+        assert!(r_ok.passed, "expected counter-bounded pass: {:?}", r_ok.fail_reasons);
+
+        // Counter mismatch MUST fail
+        let m_cnt_bad = UnorderedMode::CounterBounded {
+            stride: 8,
+            oracle_count: 3,
+            cand_count: 2,
+            base_byte_offset: 4,
+        };
+        assert!(!evaluate_uav_slice_with_mode(&ora, &cand_ok, 0, 44, 1, 44, 1, &m_cnt_bad).unwrap().0.passed);
+
+        // Stray write into untouched tail beyond active_count MUST fail
+        let mut cand_tail_bad = cand_ok.clone();
+        cand_tail_bad[4 + 3 * 8] ^= 0x01;
+        assert!(!evaluate_uav_slice_with_mode(&ora, &cand_tail_bad, 0, 44, 1, 44, 1, &m_ok).unwrap().0.passed);
+
+        // Header prefix mismatch MUST fail
+        let mut cand_hdr_bad = cand_ok.clone();
+        cand_hdr_bad[0] ^= 0xFF;
+        assert!(!evaluate_uav_slice_with_mode(&ora, &cand_hdr_bad, 0, 44, 1, 44, 1, &m_ok).unwrap().0.passed);
+    }
+
+    #[test]
+    fn unordered_bucketed_multiset_allows_intra_bucket_rejects_cross_bucket() {
+        use crate::metrics::{UnorderedMode, evaluate_uav_slice_with_mode};
+
+        let pack4 = |xs: &[u32]| -> Vec<u8> { xs.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        // 2 buckets of 3 u32 elements each: [10,20,30] | [40,50,60]
+        let ora = pack4(&[10, 20, 30, 40, 50, 60]);
+        let intra = pack4(&[30, 10, 20, 60, 40, 50]); // permuted within each bucket -> PASS
+        let cross = pack4(&[10, 20, 40, 30, 50, 60]); // 30 & 40 swapped across buckets -> FAIL
+        let mb = UnorderedMode::BucketedMultiset {
+            stride: 4,
+            bucket_elems: 3,
+        };
+        assert!(evaluate_uav_slice_with_mode(&ora, &intra, 42, 6, 1, 24, 1, &mb).unwrap().0.passed);
+        assert!(!evaluate_uav_slice_with_mode(&ora, &cross, 42, 6, 1, 24, 1, &mb).unwrap().0.passed);
+    }
+
+    #[test]
+    fn parse_uav_unordered_spec_valid_and_invalid() {
+        use super::{UavTargetRef, UnorderedSpecKind, parse_uav_unordered_spec};
+
+        assert_eq!(
+            parse_uav_unordered_spec("uav2=u32x3").unwrap(),
+            (UavTargetRef::Idx(2), UnorderedSpecKind::SortedMultiset { stride: 12 })
+        );
+        assert_eq!(
+            parse_uav_unordered_spec("105=stride:12@cnt:uav0+16").unwrap(),
+            (
+                UavTargetRef::Slot(105),
+                UnorderedSpecKind::CounterBounded {
+                    stride: 12,
+                    counter_ref: UavTargetRef::Idx(0),
+                    counter_byte_off: 16,
+                    base_byte_offset: 0,
+                }
+            )
+        );
+        assert_eq!(
+            parse_uav_unordered_spec("uav3=stride:8@cnt:uav0+20@base:16").unwrap(),
+            (
+                UavTargetRef::Idx(3),
+                UnorderedSpecKind::CounterBounded {
+                    stride: 8,
+                    counter_ref: UavTargetRef::Idx(0),
+                    counter_byte_off: 20,
+                    base_byte_offset: 16,
+                }
+            )
+        );
+        assert_eq!(
+            parse_uav_unordered_spec("uav1=u32@bucket_elems:256").unwrap(),
+            (
+                UavTargetRef::Idx(1),
+                UnorderedSpecKind::BucketedMultiset {
+                    stride: 4,
+                    bucket_elems: 256,
+                }
+            )
+        );
+        assert_eq!(
+            parse_uav_unordered_spec("uav3=group_prefix:64@cnt:uav0+4").unwrap(),
+            (
+                UavTargetRef::Idx(3),
+                UnorderedSpecKind::GroupPrefixAlloc {
+                    group_elems: 64,
+                    counter_ref: UavTargetRef::Idx(0),
+                    counter_byte_off: 4,
+                }
+            )
+        );
+        assert!(parse_uav_unordered_spec("uav1=stride:0").is_err());
+        assert!(parse_uav_unordered_spec("uav1=badmode").is_err());
+        assert!(parse_uav_unordered_spec("no_equals_sign").is_err());
+    }
+
+    #[test]
+    fn unordered_group_prefix_alloc_checks_deltas_spans_and_overlaps() {
+        use crate::metrics::{UnorderedMode, evaluate_uav_slice_with_mode};
+
+        let pack4 = |vals: &[u32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        // 3 groups of 4 elements:
+        // Group 0 counts [2, 0, 3, 1] (total 6)
+        // Group 1 counts [0, 0, 0, 0] (total 0)
+        // Group 2 counts [4, 1, 0, 2] (total 7) -> grand total = 13
+        // Oracle order: G0@0, G1@6, G2@6
+        let ora = pack4(&[
+            0, 2, 2, 5, // G0 base=0
+            6, 6, 6, 6, // G1 base=6 (empty)
+            6, 10, 11, 11, // G2 base=6
+        ]);
+        // Candidate order: G2@0, G0@7, G1@13 -> valid permutation => PASS
+        let cand_ok = pack4(&[
+            7, 9, 9, 12, // G0 base=7
+            13, 13, 13, 13, // G1 base=13 (empty)
+            0, 4, 5, 5, // G2 base=0
+        ]);
+        let mode_ok = UnorderedMode::GroupPrefixAlloc {
+            group_elems: 4,
+            oracle_total: 13,
+            cand_total: 13,
+        };
+        assert!(evaluate_uav_slice_with_mode(&ora, &cand_ok, 42, 12, 1, 48, 1, &mode_ok).unwrap().0.passed);
+
+        // Wrong intra-group delta (lane 1 in G0) -> FAIL
+        let bad_delta = pack4(&[7, 10, 9, 12, 13, 13, 13, 13, 0, 4, 5, 5]);
+        assert!(!evaluate_uav_slice_with_mode(&ora, &bad_delta, 42, 12, 1, 48, 1, &mode_ok).unwrap().0.passed);
+
+        // Overlapping non-empty group bases (G0@4 overlaps G2@0..7) -> FAIL
+        let bad_overlap = pack4(&[4, 6, 6, 9, 13, 13, 13, 13, 0, 4, 5, 5]);
+        assert!(!evaluate_uav_slice_with_mode(&ora, &bad_overlap, 42, 12, 1, 48, 1, &mode_ok).unwrap().0.passed);
+
+        // Total mismatch -> FAIL
+        let mode_bad_tot = UnorderedMode::GroupPrefixAlloc {
+            group_elems: 4,
+            oracle_total: 13,
+            cand_total: 12,
+        };
+        assert!(!evaluate_uav_slice_with_mode(&ora, &cand_ok, 42, 12, 1, 48, 1, &mode_bad_tot).unwrap().0.passed);
     }
 }

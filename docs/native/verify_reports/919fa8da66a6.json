@@ -1,0 +1,21 @@
+{
+  "key": "919fa8da66a6eee03bbca04385f0fc36",
+  "name": "shader_binning_utils:CS_GenerateShaderBinOffsets_84edd24c_Wrapped",
+  "wave": 64,
+  "backend": "hw",
+  "adapter": "AMD Radeon RX 9070 (0x7550)",
+  "is_gfx": false,
+  "is_indirect": false,
+  "oracle_gpu_ms": 0.00568,
+  "cand_gpu_ms": 0.00360,
+  "overall_pass": true,
+  "uavs": [
+    {"heap_slot": 826386, "domain": "IntegerBits(fmt=42)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 826387, "domain": "UnorderedBucketedSet(fmt=57,stride=2,bucket_elems=16386,buckets=363)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 826388, "domain": "IntegerBits(fmt=39)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 826389, "domain": "UnorderedGroupPrefixAlloc(fmt=42,G=64,groups=257,total=283/283,non_empty=24)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 826390, "domain": "IntegerBits(fmt=39)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 826391, "domain": "UnorderedGroupPrefixAlloc(fmt=42,G=64,groups=257,total=858/858,non_empty=6)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []},
+    {"heap_slot": 826392, "domain": "UnorderedBucketedSet(fmt=57,stride=2,bucket_elems=16386,buckets=363)", "passed": true, "mae": 0.000000e0, "signed_me": 0.000000e0, "max_abs_err": 0.000000e0, "dark_smape_p999": 0.000000, "dark_smape_max": 0.000000, "ulp_p999": 0, "ulp_max": 0, "ulp_zero_pct": 100.0000, "psnr_db": 999.00, "ev4_psnr_db": 999.00, "ev6_psnr_db": 999.00, "ev4_max_de": 0.000, "ev6_max_de": 0.000, "nan_inf": 0, "preexisting_nan_inf": 0, "dark_black_dots": 0, "bit_mismatches": 0, "live_oracle_sanity": "pass=true mae=0.000e0 max_abs=0.000e0", "fail_reasons": []}
+  ]
+}

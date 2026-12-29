@@ -6174,6 +6174,17 @@ impl<'a> Lower<'a> {
             // lanes it adds only feed derivatives, and exports keep their own
             // masks. Wrong if such a section had a side effect.
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
+            // Active pixel-shader helper lane (`s_wqm` + `s_andn2(..., entry_exec)`):
+            // lower directly to SM 6.6 `dx.op.isHelperLane.i1` (opcode 221).
+            Atom::Helper => {
+                if self.s.pixel {
+                    Ok(self
+                        .s
+                        .op(at, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]))
+                } else {
+                    Ok(self.s.m.bool(false))
+                }
+            }
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
             Atom::Opaque(v) if self.console_lanes => {

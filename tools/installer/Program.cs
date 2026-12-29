@@ -1297,6 +1297,20 @@ namespace GTA6Launcher {
                 "amd_fidelityfx_framegeneration_dx12.dll",
                 "amd_fidelityfx_dx12.dll"
             };
+            string[] optionalStreamlineFiles = new string[] {
+                "sl.interposer.dll",
+                "sl.common.dll",
+                "sl.dlss.dll",
+                "sl.dlss_g.dll",
+                "sl.pcl.dll",
+                "sl.reflex.dll",
+                "nvngx_dlss.dll",
+                "nvngx_dlssg.dll",
+                "LICENSE_MIT.txt",
+                "nvngx_dlss.license.txt",
+                "reflex.license.txt",
+                "3rd-party-licenses.txt"
+            };
 
             string pkgRoot = Path.GetDirectoryName(srcAssets);
             string agilitySrc = string.IsNullOrEmpty(pkgRoot) ? null : Path.Combine(pkgRoot, "d3d12", "D3D12Core.dll");
@@ -1323,6 +1337,21 @@ namespace GTA6Launcher {
                     string src = Path.Combine(srcAssets, dll);
                     if (File.Exists(src)) {
                         SyncSingleFileByHashStatic(src, Path.Combine(dstAssets, dll), dll, logFn);
+                    }
+                }
+                string srcStreamlineDir = Path.Combine(srcAssets, "streamline");
+                if (Directory.Exists(srcStreamlineDir)) {
+                    string dstStreamlineDir = Path.Combine(dstAssets, "streamline");
+                    bool dstStreamlineCreated = false;
+                    foreach (string name in optionalStreamlineFiles) {
+                        string src = Path.Combine(srcStreamlineDir, name);
+                        if (File.Exists(src)) {
+                            if (!dstStreamlineCreated) {
+                                Directory.CreateDirectory(dstStreamlineDir);
+                                dstStreamlineCreated = true;
+                            }
+                            SyncSingleFileByHashStatic(src, Path.Combine(dstStreamlineDir, name), @"streamline\" + name, logFn);
+                        }
                     }
                 }
             }

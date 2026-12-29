@@ -1026,3 +1026,186 @@ RaytracingAccelerationStructure g_rage_tlas_main : register(t224, space1);
 | **16 支总计** | **13 CS + 3 GFX PS** | **`6.349 ms`** | **`5.718 ms`** | **`5.575 ms`** | **`-0.631 ms (-9.9%)` / `-0.774 ms (-12.2%)`** |
 
 > `*` `04_ab_src16` 读档朝向室内（非 SSS 像素居多）致 `FG_0110/1110` 划分比例变化，但两变体合并仍净降 `-0.072 ms (-3.2%)`；同视角对照 `01_src16` 中 15/16 支严格变快、1 支持平，无单支退步、无需摘除。
+
+---
+
+## 12. 第 3 步第 4 批离线/静态实施与门禁结果（2026-12-29，`arch/shader-source`，回滚 tag `pre-shadersrc-step3b4 = 3ada0e9`，静态优先停机待分配显卡）
+
+> **合规说明（静态优先硬规则）**：本批全部离线与静态工作均已闭环并通过本地门禁；严格遵守“不碰 `<gpu-queue>/queue.ps1`、不跑任何真卡（RX 9070 / RDNA2 / nvgpu）与游戏二进制、不伪造 `verify_reports/*.json`”规则，停机汇总《需要显卡的事项（待分配）》等待分配显卡后再补齐活体抓帧、`shader_verify` 与双卡/WARP 门禁。
+
+### 12.1 Step 0：对齐 `master 0.1.2 (a18fe04)`、既有 16 支回归与 `afe7ad9` (`fgfix #30`) 不回退核查
+- **零冲突快进对齐**：打回滚 tag `pre-shadersrc-step3b4 = 3ada0e9` 后 `git merge --ff-only master` 零冲突推进至 `a18fe04`（含 `0.1.0`–`0.1.2` 全量合入：`NV1-B1/B2`、`R2-09` PC Native v2、`fix/fg-crash-30-32` `afe7ad9`、`feat/kbm-pc-redesign`、`feat/launcher-i18n`、`fix/ingame-font-latin`）。
+- **既有 16 支对 `0.1.2` Oracle 回滚对拍**：`--disable-source-keys` 全关既有 16 支后双波 RPF 与纯 `0.1.2` Oracle 逐字节 SHA-256 100% 一致（`w64: AF2D65B4...E072`、`w32: E8A02364...33F1`）。
+- **`afe7ad9`（BUG `#30`）零回退核查**：既有 16 支与本批新增 7 支（共 23 支）与 `0.1.2` 新增的 13 支 Mode-B `shadowmask` 消费端、7 支 `gi=3` SR 消费端及 `225f079e` 生产端 **0 键交集**；全 23 支含 **0 个 `RayQuery`**；所有含 `groupshared` 的洁净室源码均显式使用 `GroupMemoryBarrierWithGroupSync()`。
+- **离线 PC 语义契约表同步（`121 → 142`）**：同步更新 `tools/shader_src_compiler/src/{pc_contracts,main}.rs`，将 `KNOWN_PC_CONTRACTS` 由 `121` 扩至 **`142` 条唯一契约**（补齐 `0.1.0`–`0.1.2` 新增的 13 支 BUG `#30` Mode-B shadowmask 消费端 + 7 支 `gi=3` SR Mode-A 消费端 + 1 支 `225f079e` Mode-B 生产端），单测 `contracts_table_has_exact_142_unique_entries` 与全部 5/5 单测通过。
+
+### 12.2 第 4 批 7 支 L1 热点洁净室选型与重写（覆盖 5 大子系统，累计活跃 `23 / 25,905 = 0.0888%`）
+- **硬性排除核验**：全员严格避开 `e006fc6e5e9c`、`6086e1067597`、`TL_PS_*`、`919fa8da66a6` 及已回撤 `7238682add31`/`a3ab37da548f`；7/7 均位于随包内置 `runtime/native/src/pso_heavy_keys.rs::HOT_PREWARM_CS_ORIG_KEYS_HI64`（`7/7 present=True`）、`0.1.2` Oracle 中均为 `0` 兄弟同载（保持 `comp_progs = 2648` 零分裂）、`0` 全局 UAV 原子、`0` RayQuery、`0` 违禁槽（`t254`/`t255`/`u253`）。
+
+| 序号 | 16B Key (前12位) | RAGE 入口名（子系统） | 选型理由 / 核心去膨胀点 | 洁净室 HLSL（行数） | 契约 / 波策略 |
+| -: | :--- | :--- | :--- | :--- | :--- |
+| 1 | `40a9a6b296e1` | `compute_graph_ops:CS_MatMulAlignedOperation_5ccdaacf_Wrapped` | RGA 6.11× 膨胀（384 指令字节级 LDS 重排 + 冗余句柄），16×16 TG + 16 KiB 双缓冲 FP16 分块矩阵乘 | `l1_cs/compute_graph/cs_matmul_aligned.hlsl` (**181**) | `none` / `no_wave_define` |
+| 2 | `3d3cf5bfbddc` | `water_shading:CS_TransmissionVolumetricsTemporal_Tiled_60c4612a_Wrapped` | Wave32 `+82.2%` `lane_pairs` 膨胀（`ud=12`, 1 采样器），水体体积光时域重投影与 3×3 邻域裁剪（`2412` 配套） | `l1_cs/water/cs_transmission_volumetrics_temporal_tiled.hlsl` (**298**) | `none` / `no_wave_define` |
+| 3 | `0f42d8e0b8e9` | `indirect_diffuse_lighting:CS_ScreenProbes_Inject_19876d57_Wrapped` | RTGI L1 热点，RGA 2.35× 膨胀（30 处 `WaveReadLaneFirst` + 300 行展开 Karis 循环），8×8 TG + 2.6 KiB LDS | `l1_cs/rtgi/cs_screen_probes_inject.hlsl` (**763**) | `none` / `wave64_explicit_w32_agnostic` |
+| 4 | `489fa6032f23` | `vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Scalarized_466256e5_Wrapped` | Wave32 `+98.5%` `lane_pairs` 膨胀（死 `WaveActiveBallot` 分支双侧皆采 LOD 0），EI Mode A + `t244`；与 `40b3` 共用单模板 | `l1_cs/vfx_decal/cs_proj_decal_resolve.hlsl` (**898**, 共享) | `ei_fold_consumer_mode_a` / `no_wave_define` |
+| 5 | `40b353b4a749` | `vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Vectorized_466256e5_Wrapped` | Wave32 `+135.3%` `lane_pairs` 膨胀 + **`256` VGPR / `416 B` Scratch / `5,120 B` LDS 溢出**，EI Mode A + `t244`；与 `489f` 共用单模板 | `l1_cs/vfx_decal/cs_proj_decal_resolve.hlsl` (**898**, 共享) | `ei_fold_consumer_mode_a` / `no_wave_define` |
+| 6 | `b5c2446f9cb3` | `scattering_transmittance_system:CS_Gather_Classified_0_255b235d_Wrapped` | N 卡 Top-25 `#14/#15` 大气散射步进，8×4 TG（原生 Wave32），7 静态采样器，4K 9-bit `tileY` 契约 | `l1_cs/scattering/cs_gather_classified_0.hlsl` (**1,048**) | `scattering_9bit_tiley_consumer` / `no_wave_define` |
+| 7 | `24126c14dc76` | `water_shading:CS_TransmissionVolumetrics_Tiled_ff333313_Wrapped` | **N 卡 P95 `2.665 ms`（`9.97×–14.4×` 罚时）**，Oracle w32 含 `87` 处软件 `makeDouble` + `126` 处 `waveReadLaneAt` + `256` VGPR；消除全部 f64/lane_pairs 与数学死码 8-tap 高度场步进 | `l1_cs/water/cs_transmission_volumetrics_tiled.hlsl` (**1,047**) | `none` / `wave64_explicit_w32_agnostic` |
+
+- **关键离线编译优化沉淀（RGA 2.15 静态实证驱动）**：
+  1. **`489f`/`40b3` 消除 `amdxc64` 4× 循环误展开**：将 128-bit 贴花掩码的 `for (word_i = 0..3)` 双层循环改为单层扁平 `while` 循环后，`image_sample_lz` 由 `28` 降至 `7`（Oracle `14`），w64 Core 由 `+48.6%` 翻正为 **`-17.25% / -20.09%`**，w32 Core 达 **`-63.45% / -71.06%`** 且 `40b3 w32` Scratch **`416 B → 0 B`**；
+  2. **`2412` 消除 `amdxc64` 6× 步进误展开 + 1-barrier 波宽无关归约**：对 6 步体积光循环引入 1 条标量不透明上界（`table_base_bytes.x == 0xFFFFFFFFu ? 0 : 6`）阻止后端 6× 展开（`image_sample_c_lz 6→1`），并将 w32 64 线程归约由 6 级树（`1,792 B` LDS / 387 `ds_store`）重构为 `WaveActiveSum` + `WaveGetLaneCount()` 单屏障跨波合并（`464 B` LDS，兼容 Wave32/Wave16/WARP Wave4、零厂商分支），w64 Core 由 `6,721` 降至 **`2,901 (-34.82%)`**、w32 Core 由 `7,510` 降至 **`2,929 (-55.90%)`**、VGPR **`256 → 131`**、`makeDouble 87 → 0`；
+  3. **`b5c2` 消除 `.rodata` 常量表与循环 SGPR 溢出**：将 4 帧 Bayer 表与 8 角点 3D 噪声相位表替换为纯位运算（消除 `.rodata` 并解决 RGA 后处理解析异常），将 20 支纹理描述符下沉至使用点，w64/w32 Core 均实现净降（`-0.60% / -9.82%`），全员 `Scratch = 0 B`。
+
+### 12.3 RGA 2.15 (`gfx1201`) 静态编译对比（`build/step3b4_rga/summary.json`，全员 14/14 变体 `Scratch = 0 B`、Core 全线净降）
+
+| 着色器 | 纯 DXIL B（w64 Ora→Src / w32 Ora→Src） | VGPR（w64 / w32 → Src） | SGPR / LDS（Src w64 / w32） | Scratch（Ora→Src） | Core 指令（w64 Ora→Src / w32 Ora→Src） | Core 降幅（w64 / w32） |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: |
+| **`CS_MatMulAlignedOperation`** | `17,564→11,148 (-36.5%)` / `17,564→11,148 (-36.5%)` | **`96 / 96 → 77`** | `36` / `16,384 B` | `0 → 0` | `4,400→2,896` / `4,400→2,896` | **`-34.18% / -34.18%`** |
+| **`CS_TransmissionVolumetricsTemporal`** | `9,740→9,332 (-4.2%)` / `17,748→9,332 (-47.4%)` | `38 / 87 → 43` | `60` / `0 B` | `0 → 0` | `838→714` / `1,988→714` | **`-14.80% / -64.08%`** |
+| **`CS_ScreenProbes_Inject`** | `21,220→19,256 (-9.3%)` / `21,344→19,232 (-9.9%)` | `42 / 42 → 46` | `100` / `2,608 B` (`-464`) | `0 → 0` | `4,067→3,091` / `4,111→3,091` | **`-24.00% / -24.81%`** |
+| **`CS_ProjDecalResolve_Scalarized`** | `29,600→21,352 (-27.9%)` / `58,764→21,352 (-63.7%)` | **`67 / 168 → 67`** | `99` / `0 B` | `0 → 0` | `2,528→2,092` / `5,724→2,092` | **`-17.25% / -63.45%`** |
+| **`CS_ProjDecalResolve_Vectorized`** | `29,272→21,276 (-27.3%)` / `68,872→21,276 (-69.1%)` | **`108 / 256 → 107`** | `84` / `0 B` (`-5,120` w32) | **`0/416 → 0`** | `2,573→2,056` / `7,105→2,056` | **`-20.09% / -71.06%`** |
+| **`CS_Gather_Classified_0`** | `35,040→29,576 (-15.6%)` / `36,148→29,576 (-18.2%)` | `132 / 133 → 135` | `103` / `0 B` | `0 → 0` | `2,662→2,646` / `2,934→2,646` | **`-0.60% / -9.82%`** |
+| **`CS_TransmissionVolumetrics_Tiled`** | `37,868→27,048 (-28.6%)` / `71,780→30,064 (-58.1%)` | **`108 / 256 → 120 / 131`** | `100/99` / `16 / 464 B` | `0 → 0` | `4,451→2,901` / `6,641→2,929` | **`-34.82% / -55.90%`** |
+
+### 12.4 第 4 批全量离线/静态门禁结果（全部绿灯；GPU 活体验证待分配显卡）
+- **双波编译与单支增量时延**：`shader_src_compiler` 23/23 活跃着色器 0 错误 0 警告（`-WX` + `dxil.dll` 校验 + 142 契约 ABI 守卫全过；`w32` 全员 0 `[WaveSize]`）；冷/缓存打包 `w64 167.4 ms / w32 169.7 ms`；单支增量编辑（`CS_TransmissionVolumetricsTemporal_Tiled`）实测 **`w64 = 224.9 ms / w32 = 256.2 ms`（`< 1.0 s`）**。
+- **双波 RPF 打包、校验与 23 支全关回滚对拍**：
+  - 生产 RPF：`override_hits = 23`、`rts0 = 560`、`gfx_progs = 15944`、**`comp_progs = 2648`**（`0 PRIV`, `0` 跨绑定碰撞），`VerifyShaders OK`；
+    - `assets/shaders.rpf`（`650.68 MiB`）：SHA-256 `A3472E66EB9A69E931EBA5DFDDAEEA9A3EB5189209511000835FD0B988785EB4`（RPF9 sig `0b03079a...`）；
+    - `assets/shaders.w32.rpf`（`659.17 MiB`）：SHA-256 `C16AC399CD28B8481E7BEA7119E4837543CF0862BA48BAE31A9D9E34D607F5BB`（RPF9 sig `4cc2d8f6...`）；
+  - `assets/pc_rpf9_signatures.tsv` 经 `git diff` 核验仅更新 `shaders.rpf` / `shaders.w32.rpf` 精确 2 行；
+  - `--disable-source-keys` 全关 23 支产出 RPF 与同构 `0.1.2` 纯 Oracle（不带 `--override-pak`）**SHA-256 逐字节 100% 一致**（`w64: AF2D65B4...E072`、`w32: E8A02364...33F1`）。
+- **单测、燃尽、架构守卫与 GPL-3.0 隔离**：
+  - 4 crate `--release` 单测 **223 / 223 PASS**：`shader_src_compiler 5/5`、`rpf9_cooker 53/53 (24+28+1)`、`shader_verify 7/7`（含 WARP Debug 屏障与多槽别名）、`gta6_native 158/158`；
+  - `burndown.py`：**`Active 23 / 25,905 (0.0888%)`**, `Declared disabled 2`, **`Verify gate passed 16 / 23`**（诚实标明 7 支待 GPU `shader_verify`，0 份伪造报告）；
+  - `bridge_guard.py --report --check-inventory`：**`EXIT 0`**，`runtime/ = 177,176` 行（`minidump=183, native=123,046, platform=53,947`），桥特征标记 **`5`**（`DepthUavBlitter: 5`, **`+0`**），`4B = 413 / 5B = 1,506`，`R2 = 1 (R2-07 仅 T1)`；
+  - `git diff a18fe04..HEAD -- tools/shader_compiler/`：**`0` 字节改动**（严格 GPL-3.0 隔离）。
+- **顺延候选与待分配显卡验证清单**：`b690dcdb564a`/`ee48bcb1aac8`（4 处全局 UAV 原子追加）、`c143868fdbb1`/`5e9fcef8720e`/`f2dd09fc9ee8`（20k–55k 行巨型 CS）与 `BatchCull`（76–133 处全局原子且 `0.1.0` 已除 `lane_pairs`）已诚实顺延至第 5 批并登记于 `OPEN_ISSUES.md`。
+
+### 12.5 第 4 批真卡全量验收闭环（2026-12-29，回滚 tag `pre-shadersrc-step3b4-hw`，最终活跃定格 `19 / 25,905`、4 支诚实回撤）
+
+> **验收口径**：本机 RX 9070 (`0x7550`) / RDNA2 (`0x13C0`) / WARP 全程经 `<gpu-queue>/queue.ps1 -Owner shadersrc`、`WinSta0\gta6-bench`（`HDESK+PEB`）、PRE/POST `gpu_healthcheck 100`（`0.02–0.03 ms PASS`）、原生看门狗（`3000/3000/15000 ms`）与 **`GTA6_IGNORE_SETTINGS_JSON=1`**（纯 Series X 默认档，屏蔽宿主机用户 Custom Ultra `settings.json`）；远端 `nvgpu`（RTX 4060 Ti 16 GB Wave32）于独立隔离目录 `D:\BaiduNetdiskDownload\nv_bench\shadersrc_b4\` 以逐字节纯 `0.1.2` Oracle `w32`（`E8A02364...33F1`）vs Src19 `w32`（`C13B1822...A494`）背靠背实测（本地归档 `build/runs/step3b4_nvgpu/`）；**严苛 `shader_verify` 阈值零放宽**（`R16F ≤ 2 ULP`、`R11G11B10 ≤ 1 ULP`、`R9G9B9E5 ≤ 1 ULP`、`IntegerBits = 0`、`NaN/Inf = 0`）。
+
+#### A. 7 支第 4 批候选真卡活体 `shader_verify` 终审与诚实回撤结论
+
+| 序号 | 12B Key | 着色器名称 | 活体有效场景 | 双卡双波 + WARP+Debug `shader_verify` | 最终 RGA 2.15 (`gfx1201`) Core / Scratch | 单支微基准提速（RX 9070 / RDNA2） | 终态判定 |
+| -: | :--- | :--- | :--- | :--- | :--- | :--- | :---: |
+| 1 | `40a9a6b296e1` | `CS_MatMulAlignedOperation` | 3 场景（`drive_real`/`veg_walk`/`coast_walk`，`xyz=4,1,1`，3 UAV `IntegerBits`） | **15/15 PASS（`MAE=0.0, ulp_max=0, bit_err=0`）**；报告 [`40a9a6b296e1.json`](verify_reports/40a9a6b296e1.json) | `4,400→2,896 (-34.18%)` / `0 B` | RX w64 **`-34.0%..-74.7%`**, w32 `-25.7%`; RDNA2 **`-17.6%..-24.5%`** | **保留启用** |
+| 2 | `0f42d8e0b8e9` | `CS_ScreenProbes_Inject` (`fix4`) | 4 场景（`city_1209`/`city_2148`/`drive_real`/`lanto_shore`，`uav4/5=67`） | **20/20 PASS（16/16 HW `san_bad=0` + 4/4 WARP+Debug）**；报告 [`0f42d8e0b8e9.json`](verify_reports/0f42d8e0b8e9.json) | w64 `4,067→3,069 (-24.54%)` / w32 `4,111→3,069 (-25.35%)` / `0 B` | RX w64 up to **`-10.8%`**, w32 `-3.3%..-12.1%`; RDNA2 **`-5.4%..-8.9%`** | **保留启用** |
+| 3 | `3d3cf5bfbddc` | `CS_TransmissionVolumetricsTemporal_Tiled` (`fix4`) | 4 水体场景（`vb_scout`/`drive_w1`/`drive_w2`/`lanto_shore`，`1416–1634` 瓦片） | **20/20 PASS（20/20 全部逐比特 `MAE=0.000e0, ulp_max=0, EV+4 999 dB`）**；报告 [`3d3cf5bfbddc.json`](verify_reports/3d3cf5bfbddc.json) | w64 `838→745 (-11.10%)` / w32 `1,988→745 (-62.53%)` / `0 B` | RX `drive_w2` w64 **`-48.3%`** / w32 **`-69.6%`**, `lanto_shore` w32 **`-44.6%`**, `vb_scout` w64 **`-25.3%`**; RDNA2 w32 **`-8.4%..-11.9%`** | **保留启用** |
+| 4 | `b5c2446f9cb3` | `CS_Gather_Classified_0` | 3 场景 | `DIAG_ORA_VS_ORA` 证实 **Oracle 自身对拍即不通过严苛门禁**（RX 9070 `uav2/3 max_ulp=34/51, 0-ULP=98.28%<99.5%`; WARP `max_ulp=68`，跨 TG 等深 3×3 块无同步写竞态） | — | — | **诚实回撤 (`enabled=false`)** |
+| 5 | `24126c14dc76` | `CS_TransmissionVolumetrics_Tiled` | 4 水体场景 | 4 张 2D UAV (`uav0,3,4,5`) 16/16 HW 过关（`0–1 ULP`，提速 `-23%..-66%` RX / `-19%..-42%` RDNA2），但 `DIAG_ORA_VS_ORA` 证实 **Oracle 自身在 3D froxel `uav1/uav2` 失败**（`drive_w2 ulp=1761, PSNR=29.83 dB, black=2496`；`lanto_shore ulp=1443, EV+4=35.75 dB`）；根因锁定原版 `2412_ora_w64.ll:253-270` 将 `@lds[0]=0;@lds[1]=-1;` 置于 `if(gidx==0 && lane_alive)` 内致边缘水体瓦片读取未初始化 LDS（8/8 失败瓦片 `gidx0_alive==False`） | — | — | **诚实回撤 (`enabled=false`)** |
+| 6 | `489fa6032f23` | `CS_ProjDecalResolve_Scalarized` | 10 活体场景（含 `weather=52` 雨景与默认档） | 全 10 场景均空转 `0` 瓦片（`ei_args=(0,1,1,0,0,4,1,0)`, `changed_uavs=0`）；拒绝空转假通过 | — | — | **诚实回撤 (`enabled=false`)** |
+| 7 | `40b353b4a749` | `CS_ProjDecalResolve_Vectorized` | 同上 10 活体场景 | 同上空转 `0` 瓦片；拒绝空转假通过 | — | — | **诚实回撤 (`enabled=false`)** |
+
+- **真卡迭代定位的关键数值根因（均沉淀于洁净室 HLSL，0 运行时补丁）**：
+  - **`0f42` (`fix4`)**：对 `n_raw`/`n_len2` 标注 `precise` 并对 `ang`/`onb_b0x`/`onb_b1y` 施加 `| opaque_zero` 防重结合，实现 4 场景 × 5 后端 **20/20 PASS** 且 RGA Core 进一步降至 `3,069 (-24.54% / -25.35%)`。
+  - **`3d3c` (`fix4`)**：反汇编 `gfx1201` 锁定 RDNA4/RDNA2 `fast`-math 重结合（`m0*vx+m1*vy+m2*vz+m3` 被折叠丢 13-bit 精度、`(py+0.5)*dim.w` 跨整数界），同时实证 `-Gis` 会将 `V_RCP_F32` 退化为 IEEE `v_div_scale` 反致 1-ULP 偏移；保持默认 `-O3` + `1e-5f` 精确字面量 `0x3727C5ACu` + 标量 `| opaque_zero` 屏障后，达成 4 场景 × 5 后端 **20/20 100% 逐比特 `0 ULP`**（`v_fma=17, v_fmac=30, v_rcp=5, v_div=0`）。
+  - **诊断路径修复（默认 OFF，`+1` 行）**：`runtime/native/src/cmdlist.rs` `ei_any_diag_enabled()` 补入 `|| crate::diag_shader_capture::enabled()`，解决 `0.1.2` EI 快路径跳过 `GTA6_CAPTURE_SHADER_KEY` 抓帧的问题（默认关闭 0 开销）。
+
+#### B. 双卡完整 3D `[3C]/[3G]` 实测对照（2560×1440 1:1，Series X 默认档，`GTA6_IGNORE_SETTINGS_JSON=1`）
+
+- **RX 9070 (`0x7550`, Wave64, `build/runs/step3b4_final/`)**：
+  - **`city_center` 洁净首局背靠背 A/B (`PROF=0`)**：纯 Oracle `15.82 ms/f (63.22 fps, 1% low 24.04 ms, max 27.08 ms, >33.3=0)`、`0.1.2` 基线 `15.72 ms/f (63.60 fps)` → **Src19 `15.57 ms/f (64.23 fps, -0.25 ms / +1.01 fps vs Oracle, -0.15 ms / +0.63 fps vs 0.1.2, 1% low 24.24 ms, max 30.77 ms, >33.3=0)`**；
+  - **`city_1209` 纯净 3D (`14..44 s`, `PROF=1+PER_PSO=1`) 背靠背 A/B**：纯 Oracle `17.32 ms (57.75 fps, Global GPU Busy 16.124 ms)` → **Src19 `17.24 ms (58.01 fps, Busy 16.027 ms, -0.097 ms)`**；本批 **`0f42` `0.075 → 0.069 ms (-8.0%)`**、`3d3c` `0.008 → 0.008 ms (0.0%)`；**全 19 支活跃源码合计 `2.131 → 1.828 ms (-14.2%, -0.303 ms/f)`**；
+  - **`drive_real` 纯净 3D (`14..44 s`, `PROF=1+PER_PSO=1`)**：Src19 **`19.28 ms/f (51.87 fps, 1% low 27.66 ms, max 31.76 ms, >33.3=0, Global GPU Busy 17.983 ms)`**（优于 B3 `19.54 ms / Busy 18.258 ms`），本批 3 支全部活跃命中：**`0f42 = 0.078 ms/f (1.00/f)`、`40a9 = 0.051 ms/f (8.45/f, P95 0.108 ms)`、`3d3c = 0.009 ms/f (1.00/f)`**（诚实说明：同日 `ora_drive_real_prof_pure` 撞到宿主机瞬态内存 `p:CRITICAL / cap_eff=1024 / evicts=6223` 异常至 `46.82 ms`，不采信其虚高降幅）；
+  - **`lanto_shore` 水体路线与 `newgame` 回归帧**：`cand_lanto_shore_prof_v2` 水体截屏 `out_f26025_t30.8s.png` **`exact_magenta=0`**、水体折射与倒影无瑕疵；`cand_newgame`（`PROF=0`）`28..58 s` 稳态 **`14.34 ms/f (69.76 fps, 1% low 24.02 ms, max 32.70 ms, >33.3=0, >50=0)`**，固定回归帧 `"是为了我妈才偷的。"`（`out_f24934_t51.0s.png` 等 5/5 PNG 全部 **`exact_magenta=0`**）目检无瑕疵。
+- **远端 `nvgpu`（RTX 4060 Ti 16 GB, Wave32, 纯 `0.1.2` Oracle vs Src19 背靠背, `build/runs/step3b4_nvgpu/`）**：
+  - **`city_1209` (`PROF=1+PER_PSO=1`)**：纯 Oracle `44.85 ms (22.29 fps, Busy 42.400 ms)` → **Src19 `43.31 ms (23.09 fps, -1.54 ms / +0.80 fps, Busy 41.250 ms [-1.150 ms])`**；**`0f42` `0.239 → 0.203 ms (-15.1%)`**、**`3d3c` `0.010 → 0.008 ms (-20.0%)`**、**全 19 支总计 `6.401 → 5.862 ms (-8.4%, -0.539 ms/f)`**；
+  - **`drive_real` (`PROF=1+PER_PSO=1`)**：纯 Oracle `44.10 ms (22.68 fps, Busy 41.836 ms)` → **Src19 `43.72 ms (22.87 fps, -0.38 ms / +0.19 fps, Busy 41.323 ms [-0.513 ms])`**；**`0f42` `0.252 → 0.214 ms (-15.1%)`**、**`3d3c` `0.013 → 0.009 ms (-30.8%)`**、**全 19 支总计 `6.428 → 5.907 ms (-8.1%, -0.521 ms/f)`**，**全员 0 单支退步**；
+  - **`city_1209` 洁净首局 (`PROF=0`)**：Oracle `43.09 ms (med 42.54 ms)` vs Src19 `43.52 ms (med 42.57 ms, 含 1 帧 310.66 ms 租机宿主尖峰，中位数误差 +0.03 ms)`；截图 `04_ab_src19_city1209_prof/captures/out_f13991_t20.0s.png` `exact_magenta=0`。
+
+#### C. 退出门禁总表（全部绿灯，达到合并入 `0.1.3` 就绪态）
+
+- **Item 3 Wave32 WARP 75 s Debug+GBV**：`ExitCode=0`（`75.36 s`）、**`D3D12_DEBUG_SUMMARY total=0`**、**`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`**、`RESTORE_CHECK w64_ok=True w32_ok=True sig_ok=True warp_lock_exists=False`。
+- **Item 4 双卡 Clean Step 8 `--prewarm-pso --fresh --wave 64 --threads 12` & Item 6 NVIDIA `--wave 32`**：
+  - **RDNA2 (`0x13C0`)**：`96,505/96,505`（`CS=2,565 + GM=93,940`, `40.2 s`），`0` 崩溃、`0` 失败、`PREWARM_HOT_RELOAD_PASS cs=1742/1742 gm=1882/1882 miss=0`、`PASS_FAST 60/60`；
+  - **RX 9070 (`0x7550`)**：`96,505/96,505`（`2.0 s`, `13.62 MiB`），`0` 崩溃、`0` 失败、`PASS_FAST 60/60`，重生 `pso_hot_seed_w64_v6.bin`（`3,624` 键 / `58,000 B`，100% 覆盖全部 19 支活跃源码）；
+  - **RTX 4060 Ti (`0x2803`, Wave32)**：Src19 `96,506/96,506`（`45.3 s`, `676.58 MiB`, `compile_ms -7.7 s` vs Oracle）与 Oracle `96,506/96,506` 均 `0` 失败、`PASS_FAST 60/60`。
+- **全路线干净首局 PSO & 搬运清零**：RX 9070 全 5 路线与 RTX 4060 Ti 全 6 路线均 **`fg_fresh_pso = 0`、`cold_compile = 0`、`load_miss(fg) = 0`、`fg_disk_hit = 0 (0.0 ms)`、`d3d12_errors = 0`、`DESC_UNALIGNED_STRUCT srv=0 uav=0`**，运行期搬运量全 **`0`**（`upring = 0.0 B/f (wraps=0)`、`BIG0 CopyBufferRegion = 0.0 B/f`、`reup = 0.00/f`、`Dynamic CBV+BoundedSRV = 0.00/f`、`Runtime shader compiles = 0.00/f`）。
+- **最终资产、回滚对拍、`burndown`、`bridge_guard` 与 GPL 隔离**：
+  - 生产双波 RPF（`override_hits=19`, `comp_progs=2648`, `gfx_progs=15944`, `VerifyShaders OK`，基于当前 `<repo>/assets\shaders.w{64,32}.dxil.pak`）：
+    - `assets/shaders.rpf`（`650.74 MiB`）：SHA-256 `05980CA670E4806501194469EEA0E5FFC1296DB64119ACEACC67ADB45F22ECC6`（RPF9 sig `803e7c8a...1764`）；
+    - `assets/shaders.w32.rpf`（`659.31 MiB`）：SHA-256 `7514ABA6E40D45F2E9C9C5CB62EEB9CB252A84D316E90E61F7BDAC3CC1C01466`（RPF9 sig `3775a78b...c39e`）；
+    - 另 `nvgpu` 基于严格 `0.1.2` Oracle `w32`（`E8A02364...33F1`）产出的 Src19 `w32` RPF 为 `C13B1822AC1432CEB9B3D735EE25CCC4D1832DA9C5824E15A54F92B13911A494`；
+  - `--disable-source-keys` 全关 19 支产出双波 RPF 与不带 `--override-pak` 的同源纯 Oracle **SHA-256 逐字节 100% 一致**（`w64: F6C9E356...C01F`、`w32: 5C648228...5B46`）；
+  - `assets/pc_rpf9_signatures.tsv` 仅变更 `shaders.rpf`/`shaders.w32.rpf` 精确 2 行；
+  - 4 crate `--release` 单测 **223/223 PASS**；`burndown.py`：**`Active 19 / 25,905 (0.0733%)`, `Declared disabled 6`, `Verify gate passed 19 / 19`**；
+  - `bridge_guard.py --report --check-inventory`：**`EXIT 0`**（`runtime/ 177,193` 行，桥特征标记 **`5`** [`DepthUavBlitter: 5`, `+0`]，`4B=413 / 5B=1,506`）；`git diff a18fe04..HEAD -- tools/shader_compiler/` = **`0` 字节**。
+
+---
+
+## 13. 第 3 步第 5 批：无序原子比对器、5 支 L1 热点洁净室迁移与三卡/WARP 门禁闭环（2026-12-29，`arch/shader-source`，对齐 `master @ 694d19d`，回滚 tag `pre-shadersrc-step3b5 = 1c34112`，活跃 `24 / 25,905`，Verify `24 / 24`）
+
+### 13.1 对齐主线与任务 A：per-UAV 跨线程组无序原子追加比对器（提交 `ad7b124`、`af830f7`）
+
+- **主线对齐（`694d19d`）**：打回滚 tag `pre-shadersrc-step3b5 = 1c34112` 后快进对齐最新 `master @ 694d19d`（含第 4 批合入 `c571f96`、流送 IOCP `6ae5b8d` 与第 20 轮 `dxr.rs` WC 读消除 `694d19d`），重链 `assets/doomsday.exe`（`77495A79...5F62` 与 `<repo>/assets\doomsday.exe` 逐字节一致）；同步 `tools/shader_src_compiler/src/{pc_contracts,main}.rs` `KNOWN_PC_CONTRACTS` 由 `142 → 143` 条唯一契约（补入 `694d19d` 新增的 `cdbeec94723f` `CS_TemporalResolve1_Water` Mode-A 折叠契约）。
+- **设计原则（洁净室、零放宽阈值）**：在 `tools/shader_verify/src/{metrics,main}.rs` 新增显式命令行参数 `--uav-unordered <spec>`（仅对显式声明的无序 UAV 生效，其余 UAV 仍走严格逐像素/逐字节 `IntegerBits=0` / `R16F ≤ 2 ULP` / `R11G11B10 ≤ 1 ULP` / `R9G9B9E5 ≤ 1 ULP` / `NaN/Inf=0` 门禁，零阈值放宽），支持 4 种确定性语义比对模式，并同时应用于 Oracle-vs-Cand 与 `live_oracle_sanity`（顺带修复 1D raw buffer `dxgi_fmt=0` 提前中断解析的缺陷）：
+  1. **`SortedMultiset`（`uavK=u32|u64|bytes:N`）**：全缓冲按定长元素排序后逐字节对比多重集合等价性；
+  2. **`CounterBounded`（`uavK=u32|u64|bytes:N@cnt:uavM+BYTE_OFF`）**：先断言 Oracle 与 Candidate 原子计数器 `uavM[BYTE_OFF]` 完全相等（`cnt_ora == cnt_cand`）且不越界，再对前 `cnt` 条记录做排序多重集合逐字节比对，同时校验尾部 `[cnt..]` 未修改区逐字节相等（用于 `2b53ca687fa9` `uav1=u32@cnt:uav0+0` 及 `b690`/`ee48` 的 `uav1`/`uav2`）；
+  3. **`BucketedMultiset`（`uavK=u32|u64|bytes:N@bucket:B@cnt:uavM+BYTE_OFF`）**：对按固定槽位分桶的原子追加缓冲逐桶校验计数与桶内多重集合等价；
+  4. **`GroupPrefixAlloc`（`uavK=group_prefix:G@cnt:uavM+BYTE_OFF`）**：面向跨线程组 64-lane 前缀和分配器（如 `919fa8da66a6` `CS_GenerateShaderBinOffsets`），按每 `G` 个 `u32` 为一组提取组内相对增量 `delta[i] = offset[i] - base`，校验全局总和等于 `uavM[BYTE_OFF]`、每组总增量 `sum(delta)` 与相对分布完全一致，且各非空组 `[base, base + group_sum)` 严格两两不重叠并无缝覆盖 `[0, total)`（同时拒绝任意组 `base` 重叠、越界或相对偏移错位）。
+- **单测验证**：`tools/shader_verify` 新增 5 项专项单测（共 **`12 / 12 PASS`**），覆盖乱序多重集合 PASS、缺/多/改元素 FAIL、计数不一致 FAIL、越界/重叠分配 FAIL 与 `GroupPrefixAlloc` 合法置换 PASS / 坏基址重叠 FAIL。
+
+### 13.2 任务 B：第 5 批 5 支 L1 热点洁净室清单与 RGA 2.15 (`gfx1201`) 静态对比
+
+- **全员合规核验**：5/5 均位于随包内置 `runtime/native/src/pso_heavy_keys.rs::HOT_PREWARM_CS_ORIG_KEYS_HI64`（LE u64：`0xe0eea666daa89f91`、`0xe8a5a97f68ca532b`、`0x289d911127fdbc85`、`0x119e00d965da3b3c`、`0x2c1320b9867fcc4c`）；`0` 兄弟同载（保持 `comp_progs = 2648`）；`0` RayQuery；`0` 违禁槽（`t254`/`t255`/`u253`）；全部 24 支 w32 产物 **`0` `[WaveSize]` 属性**；RGA 2.15 10/10 变体 **`Scratch = 0 B`** 且 Core 指令全线净降。
+
+| 序号 | 12B Key | RAGE 入口名（子系统） | 洁净室 HLSL（行数）/ 契约 / 波策略 | 纯 DXIL B（w64 / w32 Ora→Src） | VGPR（w64 / w32 → Src） | Core 指令（w64 Ora→Src / w32 Ora→Src） | Core 降幅（w64 / w32） |
+| -: | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| 1 | `919fa8da66a6` | `shader_binning_utils:CS_GenerateShaderBinOffsets` | `l1_cs/shader_binning/cs_generate_shader_bin_offsets.hlsl` (**243**) / `none` / `wave64_explicit_w32_agnostic`（总计为 0 跳过原子、原生无符号除、`lane_cnt==32` 零循环快路径） | `4,764→5,532` / `6,516→6,728` | **`14 / 24 → 11`** | `364→308` / `653→346` | **`-15.4% / -47.0%`** |
+| 2 | `2b53ca687fa9` | `sr_denoising:CS_TemporalResolve2_Opaque_FrameStatistics` | `l1_cs/sr_denoising/cs_temporal_resolve2_opaque_frame_stats.hlsl` (**706**) / `ei_fold_dual_mode_a` / `no_wave_define`（原生 `QuadReadAcross*`、uniform 2-barrier LDS、去 `[WaveSize(64)]` 消 w32 膨胀） | `25,504→24,008 (-5.9%)` / **`45,620→24,008 (-47.4%)`** | **`55 / 119 → 46`** | `2,925→2,760` / **`6,273→2,760`** | **`-5.6% / -56.0%`** |
+| 3 | `85bcfd271191` | `deferred_to_gbuffer_fill:CS_2GBufFixupAndClearTemp` | `l1_cs/gbuffer/cs_2gbuf_fixup_clear_temp.hlsl` (**117**) / `none` / `no_wave_define`（硬件 `v_med3_f32` + 精确 oct 编码） | `5,044→6,580` / `5,044→6,580` | `23 / 23 → 24` | `221→200` / `221→200` | **`-9.5% / -9.5%`** |
+| 4 | `3c3bda65d900` | `TAA_Utilities:CS_ReconstructSurfaces` | `l1_cs/taa_postfx/cs_reconstruct_surfaces.hlsl` (**79**) / `none` / `no_wave_define`（4× 确定性 `InterlockedMax`） | `3,728→5,284` / `3,752→5,284` | `12 / 12 → 13` | `166→140` / `170→140` | **`-15.7% / -17.6%`** |
+| 5 | `4ccc7f86b920` | `DepthOfField:CS_MainBlur` | `l1_cs/dof/cs_dof_main_blur.hlsl` (**409**) / `none` / `no_wave_define`（同心盘多环散景合并） | **`21,740→13,596 (-37.5%)`** / **`21,740→13,596 (-37.5%)`** | **`81 / 81 → 70`** | **`9,666→5,809`** / **`9,671→5,809`** | **`-39.9% / -39.9%`** |
+
+### 13.3 严苛 `shader_verify` 双卡双波（68 / 68 HW PASS）+ WARP Debug 验证矩阵
+
+- **口径**：RX 9070 (`0x7550`) w64/w32 `--bench-iters 40` + RDNA2 (`0x13C0`) w64/w32 `--bench-iters 15` + WARP+D3D12Debug（`d3d12_debug_errors = 0`），全部零放宽阈值；5 份真实 RX 9070 w64 `drive_real` 报告归档至 `docs/native/verify_reports/{919fa8da66a6,2b53ca687fa9,85bcfd271191,3c3bda65d900,4ccc7f86b920}.json`（5/5 均为 `overall_pass: true`, `ulp_max = 0`, `bit_mismatches = 0`, `cand_gpu_ms < oracle_gpu_ms`）。
+
+| 12B Key | 活体有效场景 | 无序 / 格式参数 | 双卡双波 PASS | WARP+Debug | 独立微基准（RX 9070 w64 / w32；RDNA2 w64 / w32） | 归档报告 |
+| :--- | :--- | :--- | :---: | :--- | :--- | :--- |
+| `919fa8da66a6` | 4 场景（`city_1209`/`city_center`/`drive_real`/`newgame`） | `--uav-unordered uav0=group_prefix:64@cnt:uav1+0` + `--oracle-live-post` | **16/16 PASS** (`ulp=0, bm=0`) | **4/4 PASS** (`dbg=0`) | RX w64 `-13.3%..-36.6%` (`city_center`/`drive_real`/`newgame`)，w32 **`-23.6%..-38.9%`**；RDNA2 w64 `-0.1%..-8.1%` | [`919fa8da66a6.json`](verify_reports/919fa8da66a6.json) |
+| `2b53ca687fa9` | 3 场景（`city_1209`/`city_center`/`drive_real`） | `--uav-unordered uav1=u32@cnt:uav0+0 --uav-format uav2=67 --uav-format uav4=67` | **12/12 PASS** (`city_center`/`drive_real` `0 ULP`; `city_1209` `u2/u4 1 ULP` R9G9B9E5) | `city_1209`/`drive_real` PASS (`dbg=0`)；`city_center` 跨后端 IEEE `rcp` vs `v_rcp` 差 15/921,600 px（双真卡同后端均为 `0/921,600`） | RX w64 **`-9.9%..-10.7%`**（`city_center`/`drive_real`），w32 **`-36.5%..-46.2%`**；RDNA2 w64 **`-12.6%..-12.8%`**，w32 **`-52.9%..-54.3%`** | [`2b53ca687fa9.json`](verify_reports/2b53ca687fa9.json) |
+| `85bcfd271191` | 3 场景（`city_1209`/`city_center`/`drive_real`） | 标准逐比特 | **12/12 PASS** (`ulp=0, bm=0`) | **6/6 PASS** (`dbg=0`) | RX w64 `-0.2%..-29.3%`，w32 `-0.2%..+0.7%`；RDNA2 持平（`+0.5%..+3.3%`，带宽主导） | [`85bcfd271191.json`](verify_reports/85bcfd271191.json) |
+| `3c3bda65d900` | 4 场景（`city_1209`/`city_center`/`drive_real`/`newgame`） | 标准逐比特（4× 确定性 `InterlockedMax`） | **16/16 PASS** (`ulp=0, bm=0`) | **8/8 PASS** (`dbg=0`) | RX w64 **`-9.7%..-11.7%`**（3 城驾场景），w32 **`-3.3%..-12.9%`**；RDNA2 w64/w32 **`-3.1%..-6.3%`** | [`3c3bda65d900.json`](verify_reports/3c3bda65d900.json) |
+| `4ccc7f86b920` | 3 场景（`city_1209`/`city_center`/`drive_real`） | 标准逐比特 | **12/12 PASS** (`ulp=0, bm=0`) | **6/6 PASS** (`dbg=0`) | RX w64 **`-13.3%..-31.4%`**；RDNA2 w64/w32 **`-0.4%..-1.1%`** | [`4ccc7f86b920.json`](verify_reports/4ccc7f86b920.json) |
+
+### 13.4 双卡完整 3D `[3C]/[3G]` 实测对照（2560×1440 1:1，Series X 默认档，`GTA6_IGNORE_SETTINGS_JSON=1`，纯 `694d19d` Oracle vs Src24 背靠背）
+
+- **RX 9070 (`0x7550`, Wave64, `build/runs/step3b5_final/`)**：
+  - **干净首局无剖析 (`PROF=0`)**：
+    - `cand_city_center_clean`：**`17.24 ms/f (58.00 fps)`**（`med 17.05 ms, 1% low 29.90 ms, >33.3=1, >50=0`）；
+    - `cand_city1209_clean`：**`16.35 ms/f (61.15 fps)`**（`1% low 26.98 ms, max 40.81 ms, >33.3=2, >50=0`）；
+    - `cand_newgame`（`"是为了我妈才偷的。"`）：**`13.71 ms/f (72.91 fps)`**；5/5 PNG（`out_f24868_t49.5s.png`..`out_f25005_t52.0s.png`）全部 `exact_mag=0, near_mag=0`，`out_f24950_t51.0s.png` 目检 DOF 散景、光照、人物皮肤与字幕无瑕疵；
+  - **同日背靠背 `PROF=1+PER_PSO=1`（`14..44 s` 稳态窗口，去重 `c557/76e4` 同哈希）**：
+    - **`drive_real`**：纯 Oracle **`19.70 ms/f (50.76 fps, GPU Busy 18.183 ms)`** → **Src24 `19.25 ms/f (51.94 fps, -0.45 ms / +1.18 fps, GPU Busy 17.782 ms [-0.401 ms])`**；**B5-5 合计 `0.159 → 0.152 ms (-4.4%)`**（`919f 0.031→0.029 [-6.5%]`、`2b53 0.047→0.044 [-6.4%]`、`85bc 0.033→0.033 [0%]`、`3c3b 0.037→0.036 [-2.7%]`、`4ccc 0.011→0.010 [-9.1%]`）；**All-24 合计 `2.477 → 2.111 ms (-0.366 ms, -14.8%)`，全员 21/21 活跃项 0 单支退步**；
+    - **`city_1209`**：纯 Oracle **`17.78 ms/f (56.24 fps, 1% low 31.65 ms, GPU Busy 16.238 ms)`** → **Src24 `17.71 ms/f (56.46 fps, 1% low 28.64 ms [-3.01 ms], GPU Busy 16.027 ms [-0.211 ms])`**（注：首跑 `cand_city1209_prof` 撞宿主机 D 盘 I/O 争用 `bg_io read=11,203 ms / GPU Idle 39%` 降频至 `31.96 ms`，重跑洁净趟 `cand_city1209_prof_clean` 恢复正常）；**B5-5 合计 `0.156 → 0.145 ms (-7.1%)`**（`919f 0.032→0.028 [-12.5%]`、`2b53 0.084→0.076 [-9.5%]`、`85bc 0.015→0.015`、`3c3b 0.024→0.025 [+1 µs]`、`4ccc 0.001→0.001`）；**All-24 合计 `2.309 → 2.001 ms (-0.308 ms, -13.3%)`**。
+- **远端 `nvgpu`（RTX 4060 Ti 16 GB, Wave32, 纯 `694d19d` Oracle vs Src24 背靠背, `build/runs/step3b5_nvgpu/`, `ALL_NVGPU_B5_GATES_PASSED EXIT=0`）**：
+  - **跨机独立烘焙对拍**：远端独立烘焙 `shaders.w32.rpf` 与本机 **100% SHA-256 逐字节吻合**（Oracle `5C648228...5B46` / Src24 `65D9123B...3DDD`）；
+  - **干净首局 `city_1209` (`PROF=0`)**：Oracle **`42.73 ms/f (23.40 fps, 1% low 76.81 ms)`** → **Src24 `42.07 ms/f (23.77 fps, -0.66 ms / +0.37 fps, 1% low 55.22 ms [-21.59 ms])`**；截图 `04_ab_src24_city1209_prof/captures/out_f13421_t20.0s.png` 目检清晰、`exact_mag=0, near_mag=0`；
+  - **`city_1209` `[3C]/[3G]` (`PROF=1+PER_PSO=1`)**：**B5-5 合计 `0.525 → 0.404 ms (-0.121 ms, -23.0%)`**（**`2b53 0.253 → 0.143 ms [-43.5%]`**、`4ccc 0.080 → 0.072 [-10.0%]`、`3c3b 0.080 → 0.076 [-5.0%]`、`919f 0.054 → 0.054`、`85bc 0.058 → 0.059 [+1 µs]`）；**All-24 合计 `7.265 → 6.385 ms (-0.880 ms, -12.1%)`**（注：整帧 `43.27 → 43.66 ms` 系 `04` 读档朝向致 `FG_0110/1110` 划分 `+0.536/-0.629`，两 FG 合并净降 `-0.093 ms`，无剖析洁净趟净快 `-0.66 ms`）；
+  - **`drive_real` `[3C]/[3G]` (`PROF=1+PER_PSO=1`)**：**B5-5 合计 `0.575 → 0.523 ms (-0.052 ms, -9.0%)`**（**`2b53 0.297 → 0.244 ms [-17.8%]`**、`3c3b 0.112 → 0.105 [-6.3%]`、`919f 0.057 → 0.054 [-5.3%]`、`85bc 0.056 → 0.057`、`4ccc 0.053 → 0.063`）；**All-24 合计 `7.306 → 6.710 ms (-0.596 ms, -8.2%)`**（注：`06` `PROF_START=6..36 s` 窗内命中 1 帧初始流送尖峰 `wf=#95 t_anc=14.17s 4790ms`，含 `pso=0/0.00 ms`，与着色器无关）。
+
+### 13.5 第 5 批全量退出门禁总表与诚实顺延项
+
+- **静态/离线门禁**：
+  - 双波编译 `shader_src_compiler` 24/24 0 错误 0 警告（`-WX` + `dxil.dll` + 143 契约守卫，w32 0 `[WaveSize]`），单支增量 `w64 166.2 ms / w32 159.0 ms (< 1 s)`；
+  - 生产双波 RPF（`override_hits=24`, `comp_progs=2648`, `gfx_progs=15944`, `rts0=560`, `VerifyShaders OK`）：
+    - `assets/shaders.rpf`（`650.73 MiB`）：SHA-256 `D51731AB986931173A24F317B6248692F5933E72E97E00FBA0B452000668630E`（RPF9 sig `d68221de...e406`）；
+    - `assets/shaders.w32.rpf`（`659.29 MiB`）：SHA-256 `65D9123B75715BBC182C6F47D2ABEC79F07A09FD5FD38A9110324B9E0E3C3DDD`（RPF9 sig `e253d4c6...f653`）；
+  - `--disable-source-keys` 全关 24 支与纯 `694d19d` Oracle 双波 RPF **SHA-256 逐字节 100% 一致**（`w64: F6C9E356...C01F` / `w32: 5C648228...5B46`）；`assets/pc_rpf9_signatures.tsv` 仅改 2 行；
+  - 4 crate `--release` 单测 **231 / 231 PASS**（`gta6_native 161 + rpf9_cooker 53 + shader_src_compiler 5 + shader_verify 12`）；
+  - `burndown.py`：**`Active 24 / 25,905 (0.0926%)`, `Declared disabled 6`, `Verify gate passed 24 / 24`**；
+  - `bridge_guard.py --report --check-inventory`：**`EXIT 0`**（`runtime/ = 179,469` 行 [`native=123,744, platform=55,542, minidump=183`]，桥标记 **`5`** [`DepthUavBlitter: 5`, `+0`]，`4B=413 / 5B=1,508`，`R2=1`）；
+  - `git diff 694d19d..HEAD -- tools/shader_compiler/`：**`0` 字节**。
+- **WARP & 三卡 Clean Step 8 & 搬运清零（全部 `WinSta0\gta6-bench HDESK+PEB`，PRE/POST HC `0.02–0.03 ms PASS`）**：
+  - Wave32 WARP 75 s Debug+GBV：`ExitCode=0`、`D3D12_DEBUG_SUMMARY total=0`、`DESC_UNALIGNED_STRUCT srv=0 uav=0`、`RESTORED_W64_PARITY=True`、`WARP_ONLY_EXISTS=False`；
+  - 三卡 Clean Step 8 `--prewarm-pso --fresh`：RDNA2 (`0x13C0`, `2.3 s`) `96,505/96,505 (PASS_FAST 60/60)`、RX 9070 (`0x7550`, `1.9 s`) `96,505/96,505 (PASS_FAST 60/60, hot_seed 3,624 键)`、RTX 4060 Ti (`0x2803` w32) Src24 (`95.6 s`) & Oracle (`46.7 s`) 均 `96,506/96,506 (PASS_FAST 60/60)`；
+  - 全路线干净首局均 **`fg_fresh_pso = 0`、`cold_compile = 0`、`load_miss(fg) = 0`、`fg_disk_hit = 0`、`d3d12_errors = 0`、`DESC srv=0 uav=0`**；运行时搬运全 **`0`**（上传环 `0.0 B/f [wraps=0]`、BIG0 `CopyBufferRegion 0.0 B/f`、纹理重传 `0.00/f`、动态 CBV/BoundedSRV `0.00/f`、新建描述符 `city_1209 11,407.14/f [persistent=55.92, big0_transient=11,351.22]` / `drive_real 15,785.09/f [persistent=72.97, big0_transient=15,712.13]`）。
+- **诚实顺延至第 6 批的实证项（已记 `OPEN_ISSUES.md`）**：
+  - `b690dcdb564a` / `ee48bcb1aac8`（`CS_GenerateShadowMasks_Checkerboard_{NoHair,HairOnly}`）：Task A `CounterBounded` 已在 `uav1`/`uav2` 上验证通过，但剩余两项阻塞需第 6 批先补工具能力——(a) `diag_shader_capture` 需支持选择性抓取 pool0 bindless 阴影贴图图集（当前 `live_oracle_sanity` 仅 56 vs 活体 2,193 活跃瓦片），(b) `uav5[tile_xy]` 存非确定性 `InterlockedAdd(uav0[0], 1)` 间接索引并被 `uav3`/`uav4` 引用，致 `DIAG_ORA_VS_ORA` 自拍即因 75/75/17 个置换瓦片 ID 失败（需跨 UAV 间接重索引语义比对器）；
+  - `de588635f852`（`CS_AllocBatchCSCullOutput`）：按线程变长 bump 分配器写固定 `uav[tid]`，且 N 卡仅 `0.019 ms`、`0%` w32 膨胀，优先级低于高收益项；
+  - `shadowSmartBlit:PS_copyDepth`：`shader_verify` `replay.rs:1468` 当前要求 `!snap.rtvs.is_empty()`，尚不支持 `0 RTV + DSV` 回放。

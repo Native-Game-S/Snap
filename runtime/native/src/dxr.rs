@@ -228,8 +228,12 @@ pub fn sync_pressure_state(level: crate::mem_pressure::PressureLevel, real_dxgi_
 
 /// Non-blocking pressure-driven trim of standby `StaticBlasLru` entries + completely empty RTAS
 /// slabs (and unreferenced static sidecar VRAM). Never evicts active BLASes or lowers RT quality.
-pub fn trim_for_pressure(level: crate::mem_pressure::PressureLevel) {
-    trim_static_blas_lru_under_pressure();
+/// `StaticBlasLru` standby eviction is gated by `sys_ram_tight` so VRAM-only pressure keeps
+/// warm standby BLASes (already residing inside live RTAS slabs, with on-demand
+/// `evict_standby_for_headroom` reclaiming space whenever an active build needs it) instead of
+/// thrashing 60k+ static sidecar evictions & rebuilds.
+pub fn trim_for_pressure(level: crate::mem_pressure::PressureLevel, sys_ram_tight: bool) {
+    trim_static_blas_lru_under_pressure(level, sys_ram_tight);
     trim_idle_rtas_slabs_for_pressure(level);
     trim_idle_bvh_wb_slabs_for_pressure(level);
 }
@@ -596,8 +600,16 @@ struct InstMetaRing {
 }
 unsafe impl Send for InstMetaRing {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BlasMetaEntry {
+    off: u32,
+    bytes: u32,
+    hash_lo: u64,
+    hash_hi: u64,
+}
+
 static BLAS_GEOM_META_ARENA: OnceLock<Mutex<Option<BlasGeomMetaArena>>> = OnceLock::new();
-static BLAS_META_OFF_MAP: OnceLock<RwLock<FxHashMap<u64, (u32, u32)>>> = OnceLock::new();
+static BLAS_META_OFF_MAP: OnceLock<RwLock<FxHashMap<u64, BlasMetaEntry>>> = OnceLock::new();
 static INST_META_RING: OnceLock<Mutex<Option<InstMetaRing>>> = OnceLock::new();
 
 thread_local! {
@@ -605,7 +617,7 @@ thread_local! {
 }
 
 #[inline]
-fn blas_meta_off_map() -> &'static RwLock<FxHashMap<u64, (u32, u32)>> {
+fn blas_meta_off_map() -> &'static RwLock<FxHashMap<u64, BlasMetaEntry>> {
     BLAS_META_OFF_MAP.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
@@ -824,13 +836,67 @@ fn get_compact_geom_rels(cg: *const u8) -> u32 {
     })
 }
 
-unsafe fn write_blas_geom_meta_inputs(
-    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
-) -> (u32, u32) {
-    let n = inputs.NumDescs as usize;
-    if n == 0 {
-        return (u32::MAX, 0);
+#[inline]
+unsafe fn compact_geom_ib_and_stride(cg: *const u8, b0: u8) -> (u64, u64) {
+    let mut ib_va = unsafe { std::ptr::read_unaligned(cg.add(0x10) as *const u64) };
+    if (b0 & 4) != 0 && ib_va != 0 {
+        // Matches build-time `dxr_blas_winding_swap_{0xacfd7a,0x7573b}`: winding-flipped
+        // geometry switches IB to `ib_va + swap_delta` (`*(cg + 0x04)`) and keeps clean stride.
+        let swap_delta = unsafe { std::ptr::read_unaligned(cg.add(0x04) as *const u32) } as u64;
+        ib_va = ib_va.wrapping_add(swap_delta);
     }
+    let stride = (unsafe { std::ptr::read_unaligned(cg.add(0x1a) as *const u16) } & 0x7fff) as u64;
+    (ib_va, stride)
+}
+
+/// Computes a 128-bit cached-RAM fingerprint of `words` (before arena transform slot
+/// patching, so embedded transform slots are `(0, 0)`) and `embedded_xfs`. Stored in
+/// `BLAS_META_OFF_MAP` so `PERFORM_UPDATE` can skip unchanged refreshes without reading
+/// Write-Combined `GPU_UPLOAD` memory or locking `BLAS_GEOM_META_ARENA`.
+#[inline]
+fn blas_meta_content_hash(words: &[u32], embedded_xfs: &[(usize, [f32; 12])]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4u64;
+    for &w in words {
+        let v = w as u64;
+        h1 ^= v;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_add(v.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(27);
+    }
+    h1 ^= embedded_xfs.len() as u64;
+    h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+    h2 ^= (embedded_xfs.len() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    for &(gi, ref mat12) in embedded_xfs {
+        let gv = gi as u64;
+        h1 ^= gv;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_add(gv ^ 0x94d0_49bb_1331_11eb).rotate_left(19);
+        for &f in mat12 {
+            let bits = f.to_bits() as u64;
+            h1 ^= bits;
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.wrapping_add(bits.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(23);
+        }
+    }
+    // Finalize both lanes so (0, 0) stays reserved for unhashed static/compact entries.
+    h1 ^= h1 >> 33;
+    h1 = h1.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h1 ^= h1 >> 33;
+    h2 ^= h2 >> 30;
+    h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h2 ^= h2 >> 27;
+    if h1 == 0 && h2 == 0 {
+        h1 = 1;
+    }
+    (h1, h2)
+}
+
+unsafe fn fill_blas_geom_meta_words(
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    words: &mut [u32],
+    embedded_xfs: &mut Vec<(usize, [f32; 12])>,
+) {
+    let n = inputs.NumDescs as usize;
     let is_ptrs = inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS;
     let p_geoms = if is_ptrs {
         std::ptr::null()
@@ -857,22 +923,11 @@ unsafe fn write_blas_geom_meta_inputs(
         (std::ptr::null(), std::ptr::null(), 0u16, std::ptr::null())
     };
 
-    let header_and_geoms_words = 4 + n * 12;
-    let header_and_geoms_bytes = (header_and_geoms_words as u32) * 4;
-    let mut stack_buf = [0u32; 4 + 16 * 12];
-    let mut heap_buf: Vec<u32>;
-    let words: &mut [u32] = if n <= 16 {
-        &mut stack_buf[..header_and_geoms_words]
-    } else {
-        heap_buf = vec![0u32; header_and_geoms_words];
-        &mut heap_buf[..header_and_geoms_words]
-    };
     words[0] = n as u32;
     words[1] = 0;
     words[2] = 0;
     words[3] = 0;
 
-    let mut embedded_xfs: Vec<(usize, [f32; 12])> = Vec::new();
     let mut tail_cur = tail_base;
 
     for i in 0..n {
@@ -996,11 +1051,15 @@ unsafe fn write_blas_geom_meta_inputs(
         dst_w[10] = 0;
         dst_w[11] = 0;
     }
+}
+
+fn commit_blas_geom_meta_words(
+    arena: &mut BlasGeomMetaArena,
+    words: &mut [u32],
+    embedded_xfs: &[(usize, [f32; 12])],
+) -> (u32, u32) {
+    let header_and_geoms_bytes = (words.len() as u32) * 4;
     let total_bytes = header_and_geoms_bytes.saturating_add((embedded_xfs.len() as u32) * 48);
-    let mut guard = ensure_blas_geom_meta_arena().lock();
-    let Some(arena) = guard.as_mut() else {
-        return (u32::MAX, 0);
-    };
     let Some(off) = alloc_blas_meta_block(arena, total_bytes) else {
         return (u32::MAX, 0);
     };
@@ -1030,6 +1089,114 @@ unsafe fn write_blas_geom_meta_inputs(
         );
     }
     (off, total_bytes)
+}
+
+unsafe fn write_blas_geom_meta_inputs(
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> BlasMetaEntry {
+    let n = inputs.NumDescs as usize;
+    if n == 0 {
+        return BlasMetaEntry {
+            off: u32::MAX,
+            bytes: 0,
+            hash_lo: 0,
+            hash_hi: 0,
+        };
+    }
+    let header_and_geoms_words = 4 + n * 12;
+    let mut stack_buf = [0u32; 4 + 16 * 12];
+    let mut heap_buf: Vec<u32>;
+    let words: &mut [u32] = if n <= 16 {
+        &mut stack_buf[..header_and_geoms_words]
+    } else {
+        heap_buf = vec![0u32; header_and_geoms_words];
+        &mut heap_buf[..header_and_geoms_words]
+    };
+    let mut embedded_xfs: Vec<(usize, [f32; 12])> = Vec::new();
+    unsafe { fill_blas_geom_meta_words(inputs, words, &mut embedded_xfs) };
+    let (hash_lo, hash_hi) = blas_meta_content_hash(words, &embedded_xfs);
+
+    let mut guard = ensure_blas_geom_meta_arena().lock();
+    let Some(arena) = guard.as_mut() else {
+        return BlasMetaEntry {
+            off: u32::MAX,
+            bytes: 0,
+            hash_lo: 0,
+            hash_hi: 0,
+        };
+    };
+    let (off, bytes) = commit_blas_geom_meta_words(arena, words, &embedded_xfs);
+    BlasMetaEntry {
+        off,
+        bytes,
+        hash_lo,
+        hash_hi,
+    }
+}
+
+/// Refreshes `t243` `BlasGeomMeta` on dynamic BLAS `PERFORM_UPDATE` (`Flags & 0x20 != 0`).
+/// Fast path: compares a 128-bit cached-RAM fingerprint against `BLAS_META_OFF_MAP` so
+/// unchanged updates return in O(n) L1-cache work with zero Write-Combined PCIe reads
+/// and zero `BLAS_GEOM_META_ARENA` lock acquisitions.
+unsafe fn refresh_blas_geom_meta_on_update(
+    dest_va: u64,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) {
+    let n = inputs.NumDescs as usize;
+    if n == 0 {
+        return;
+    }
+    let header_and_geoms_words = 4 + n * 12;
+    let mut stack_buf = [0u32; 4 + 16 * 12];
+    let mut heap_buf: Vec<u32>;
+    let words: &mut [u32] = if n <= 16 {
+        &mut stack_buf[..header_and_geoms_words]
+    } else {
+        heap_buf = vec![0u32; header_and_geoms_words];
+        &mut heap_buf[..header_and_geoms_words]
+    };
+    let mut embedded_xfs: Vec<(usize, [f32; 12])> = Vec::new();
+    unsafe { fill_blas_geom_meta_words(inputs, words, &mut embedded_xfs) };
+    let expected_bytes = ((words.len() * 4) + (embedded_xfs.len() * 48)) as u32;
+    let (hash_lo, hash_hi) = blas_meta_content_hash(words, &embedded_xfs);
+
+    if let Some(existing) = blas_meta_off_map().read().get(&dest_va).copied()
+        && existing.off != u32::MAX
+        && existing.bytes == expected_bytes
+        && existing.hash_lo == hash_lo
+        && existing.hash_hi == hash_hi
+    {
+        RTAS_DYN_UPD_META_UNCHANGED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    let (meta_off, meta_bytes) = {
+        let mut guard = ensure_blas_geom_meta_arena().lock();
+        let Some(arena) = guard.as_mut() else {
+            return;
+        };
+        commit_blas_geom_meta_words(arena, words, &embedded_xfs)
+    };
+    if meta_off == u32::MAX {
+        return;
+    }
+    RTAS_DYN_UPD_META_UPDATED.fetch_add(1, Ordering::Relaxed);
+    let _ = fast_set_blas_meta_off(dest_va, meta_off);
+    let prev = blas_meta_off_map().write().insert(
+        dest_va,
+        BlasMetaEntry {
+            off: meta_off,
+            bytes: meta_bytes,
+            hash_lo,
+            hash_hi,
+        },
+    );
+    if let Some(old) = prev
+        && old.off != u32::MAX
+        && old.off != meta_off
+    {
+        retire_blas_meta_block(old.off, old.bytes);
+    }
 }
 
 unsafe fn write_blas_geom_meta_from_compact(r14: *const u8, n: usize) -> (u32, u32) {
@@ -1066,13 +1233,10 @@ unsafe fn write_blas_geom_meta_from_compact(r14: *const u8, n: usize) -> (u32, u
         let vb_base = unsafe { std::ptr::read_unaligned(cg.add(0x08) as *const u64) };
         let vb_byte_off = unsafe { std::ptr::read_unaligned(cg.add(0x24) as *const u32) } as u64;
         let vb_va = vb_base.wrapping_add(vb_byte_off);
-        let ib_va = unsafe { std::ptr::read_unaligned(cg.add(0x10) as *const u64) };
+        let (ib_va, stride) = unsafe { compact_geom_ib_and_stride(cg, b0) };
         let vfmt = unsafe { *cg.add(0x18) } as i32;
         let raw_ifmt = unsafe { *cg.add(0x19) };
         let ifmt = if raw_ifmt == 0x35 { 57i32 } else { raw_ifmt as i32 };
-        let stride_lo =
-            (unsafe { std::ptr::read_unaligned(cg.add(0x1a) as *const u16) } & 0x7fff) as u64;
-        let stride = stride_lo | (((b0 & 4) as u64) << 13);
         let vcnt = unsafe { std::ptr::read_unaligned(cg.add(0x1c) as *const u32) };
         let icnt = unsafe { std::ptr::read_unaligned(cg.add(0x20) as *const u32) };
         let xf_ptr = unsafe { std::ptr::read_unaligned(cg.add(0x28) as *const *const f32) };
@@ -1566,8 +1730,8 @@ fn real_free_rtas_va(addr: u64) -> bool {
         crate::vram_ledger::rtas_note_free(addr);
     }
     let _ = fast_set_blas_meta_off(addr, u32::MAX);
-    if let Some((meta_off, meta_bytes)) = blas_meta_off_map().write().remove(&addr) {
-        retire_blas_meta_block(meta_off, meta_bytes);
+    if let Some(old) = blas_meta_off_map().write().remove(&addr) {
+        retire_blas_meta_block(old.off, old.bytes);
     } else if let Some(ring) = ensure_inst_meta_ring().lock().as_mut() {
         ring.tlas_to_inst_meta_va.remove(&addr);
     }
@@ -1658,6 +1822,8 @@ static RTAS_LRU_REBIND_RACE_ABORT: AtomicU64 = AtomicU64::new(0);
 static RTAS_CNT_STATIC_BUILD: AtomicU64 = AtomicU64::new(0);
 static RTAS_CNT_DYN_FULL: AtomicU64 = AtomicU64::new(0);
 static RTAS_CNT_DYN_UPDATE: AtomicU64 = AtomicU64::new(0);
+static RTAS_DYN_UPD_META_UPDATED: AtomicU64 = AtomicU64::new(0);
+static RTAS_DYN_UPD_META_UNCHANGED: AtomicU64 = AtomicU64::new(0);
 static RTAS_CNT_TLAS: AtomicU64 = AtomicU64::new(0);
 
 pub fn log_static_blas_lru_summary() {
@@ -1675,7 +1841,7 @@ pub fn log_static_blas_lru_summary() {
         (g.entries.len(), g.retiring_vas.len())
     });
     safety::log_line(&format!(
-        "NativeDXR StaticBlasLru SUMMARY: hits={} (same_va={} rebind={} race_abort={}) miss={} ins={} compact_upg={} evict={} skip_non_sc={} entries={} retiring={} standby={:.1}MiB | builds=(static={} dyn_full={} dyn_upd={} tlas={} copy={})",
+        "NativeDXR StaticBlasLru SUMMARY: hits={} (same_va={} rebind={} race_abort={}) miss={} ins={} compact_upg={} evict={} skip_non_sc={} entries={} retiring={} standby={:.1}MiB | builds=(static={} dyn_full={} dyn_upd={} tlas={} copy={}) dyn_upd_meta=(upd={} same={})",
         same + reb,
         same,
         reb,
@@ -1693,6 +1859,8 @@ pub fn log_static_blas_lru_summary() {
         RTAS_CNT_DYN_UPDATE.load(Ordering::Relaxed),
         RTAS_CNT_TLAS.load(Ordering::Relaxed),
         RTAS_COPY_CALLS.load(Ordering::Relaxed),
+        RTAS_DYN_UPD_META_UPDATED.load(Ordering::Relaxed),
+        RTAS_DYN_UPD_META_UNCHANGED.load(Ordering::Relaxed),
     ));
 }
 
@@ -1837,8 +2005,12 @@ fn evict_standby_to_budget(
 pub(crate) fn effective_standby_budget_for_level(
     base_budget: u64,
     level: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
 ) -> u64 {
     const MIB: u64 = 1024 * 1024;
+    if !sys_ram_tight {
+        return base_budget;
+    }
     match level {
         crate::mem_pressure::PressureLevel::Normal => base_budget,
         crate::mem_pressure::PressureLevel::Moderate => base_budget.min(64 * MIB),
@@ -1848,10 +2020,17 @@ pub(crate) fn effective_standby_budget_for_level(
 }
 
 fn effective_standby_budget_bytes(base_budget: u64) -> u64 {
-    effective_standby_budget_for_level(base_budget, crate::mem_pressure::level())
+    effective_standby_budget_for_level(
+        base_budget,
+        crate::mem_pressure::level(),
+        crate::mem_pressure::is_sys_ram_tight(),
+    )
 }
 
-fn trim_static_blas_lru_under_pressure() {
+fn trim_static_blas_lru_under_pressure(
+    level: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
+) {
     let Some(mtx) = STATIC_BLAS_LRU.get() else {
         return;
     };
@@ -1859,7 +2038,7 @@ fn trim_static_blas_lru_under_pressure() {
     let mut unref_sidecars = Vec::new();
     {
         let mut lru = mtx.lock();
-        let target = effective_standby_budget_bytes(lru.budget_bytes);
+        let target = effective_standby_budget_for_level(lru.budget_bytes, level, sys_ram_tight);
         if lru.standby_bytes > target {
             evict_standby_to_budget(&mut lru, target, &mut to_free, &mut unref_sidecars);
         }
@@ -1982,7 +2161,10 @@ pub(crate) fn on_sidecar_va_freed(sidecar_va: u64) {
         // Guard against ABA: only remove if `blas_meta_off_map` still points at this exact block.
         let still_matches = {
             let mut map = blas_meta_off_map().write();
-            if map.get(&blas_va).copied() == Some((meta_off, meta_bytes)) {
+            if map
+                .get(&blas_va)
+                .is_some_and(|e| e.off == meta_off && e.bytes == meta_bytes)
+            {
                 map.remove(&blas_va);
                 true
             } else {
@@ -2020,13 +2202,10 @@ unsafe fn compute_static_blas_key_from_compact(
         let vb_base = unsafe { std::ptr::read_unaligned(cg.add(0x08) as *const u64) };
         let vb_byte_off = unsafe { std::ptr::read_unaligned(cg.add(0x24) as *const u32) } as u64;
         let vb_va = vb_base.wrapping_add(vb_byte_off);
-        let ib_va = unsafe { std::ptr::read_unaligned(cg.add(0x10) as *const u64) };
+        let (ib_va, stride) = unsafe { compact_geom_ib_and_stride(cg, b0) };
         let vfmt = unsafe { *cg.add(0x18) } as u32;
         let raw_ifmt = unsafe { *cg.add(0x19) };
         let ifmt = if raw_ifmt == 0x35 { 57u32 } else { raw_ifmt as u32 };
-        let stride_lo =
-            (unsafe { std::ptr::read_unaligned(cg.add(0x1a) as *const u16) } & 0x7fff) as u64;
-        let stride = stride_lo | (((b0 & 4) as u64) << 13);
         let vcnt = unsafe { std::ptr::read_unaligned(cg.add(0x1c) as *const u32) };
         let icnt = unsafe { std::ptr::read_unaligned(cg.add(0x20) as *const u32) };
         let xf_ptr = unsafe { std::ptr::read_unaligned(cg.add(0x28) as *const *const f32) };
@@ -2418,13 +2597,19 @@ pub unsafe extern "C" fn gta6_native_rtas_static_lru_lookup(
                 // `sidecar_va_to_keys` atomically under `STATIC_BLAS_LRU` so `on_sidecar_va_freed`
                 // cannot interleave and leave a stale `meta_valid = true`.
                 let _ = fast_set_blas_meta_off(blas_va, new_off);
-                let prev = blas_meta_off_map()
-                    .write()
-                    .insert(blas_va, (new_off, new_bytes));
-                if let Some((old_off, old_bytes)) = prev
-                    && old_off != new_off
+                let prev = blas_meta_off_map().write().insert(
+                    blas_va,
+                    BlasMetaEntry {
+                        off: new_off,
+                        bytes: new_bytes,
+                        hash_lo: 0,
+                        hash_hi: 0,
+                    },
+                );
+                if let Some(old) = prev
+                    && old.off != new_off
                 {
-                    retire_old = Some((old_off, old_bytes));
+                    retire_old = Some((old.off, old.bytes));
                 }
                 let prev_vas = if let Some(ent) = lru.entries.get_mut(&key) {
                     let pv = std::mem::replace(&mut ent.sidecar_vas, sidecar_vas.clone());
@@ -3985,7 +4170,7 @@ pub unsafe extern "C" fn gta6_native_tlas_write_all_instances(
                 blas_meta_off_map()
                     .read()
                     .get(&blas_va)
-                    .map_or(u32::MAX, |&(o, _)| o)
+                    .map_or(u32::MAX, |e| e.off)
             });
             (id_mask, blas_va, off)
         };
@@ -4257,19 +4442,18 @@ pub unsafe extern "C" fn gta6_native_cl_build_rtas(
                     *st.dyn_full_flags_hist.entry(bd.Inputs.Flags.0 as u32).or_insert(0) += 1;
                 }
             }
-            let (meta_off, meta_bytes) = unsafe { write_blas_geom_meta_inputs(&bd.Inputs) };
-            let _ = fast_set_blas_meta_off(dest_va, meta_off);
-            let prev = blas_meta_off_map()
-                .write()
-                .insert(dest_va, (meta_off, meta_bytes));
-            if let Some((old_off, old_bytes)) = prev
-                && old_off != meta_off
+            let meta = unsafe { write_blas_geom_meta_inputs(&bd.Inputs) };
+            let _ = fast_set_blas_meta_off(dest_va, meta.off);
+            let prev = blas_meta_off_map().write().insert(dest_va, meta);
+            if let Some(old) = prev
+                && old.off != meta.off
             {
-                retire_blas_meta_block(old_off, old_bytes);
+                retire_blas_meta_block(old.off, old.bytes);
             }
-            static_blas_lru_note_build(dest_va, &bd.Inputs, meta_off, meta_bytes);
+            static_blas_lru_note_build(dest_va, &bd.Inputs, meta.off, meta.bytes);
         } else {
             RTAS_CNT_DYN_UPDATE.fetch_add(1, Ordering::Relaxed);
+            unsafe { refresh_blas_geom_meta_on_update(dest_va, &bd.Inputs) };
             if crate::profile::in_window() {
                 let mut st = DYN_BLAS_PROF
                     .get_or_init(|| Mutex::new(DynBlasProfStats::default()))
@@ -4363,17 +4547,23 @@ pub unsafe extern "C" fn gta6_native_rtas_copy(
     }
     let src_meta = blas_meta_off_map().read().get(&src).copied();
     let mut dst_meta = (u32::MAX, 0u32);
-    if let Some((src_off, src_bytes)) = src_meta {
-        let (meta_off, meta_bytes) = clone_blas_geom_meta(src_off, src_bytes);
+    if let Some(src_ent) = src_meta {
+        let (meta_off, meta_bytes) = clone_blas_geom_meta(src_ent.off, src_ent.bytes);
         dst_meta = (meta_off, meta_bytes);
         let _ = fast_set_blas_meta_off(dst, meta_off);
-        let prev = blas_meta_off_map()
-            .write()
-            .insert(dst, (meta_off, meta_bytes));
-        if let Some((old_off, old_bytes)) = prev
-            && old_off != meta_off
+        let prev = blas_meta_off_map().write().insert(
+            dst,
+            BlasMetaEntry {
+                off: meta_off,
+                bytes: meta_bytes,
+                hash_lo: src_ent.hash_lo,
+                hash_hi: src_ent.hash_hi,
+            },
+        );
+        if let Some(old) = prev
+            && old.off != meta_off
         {
-            retire_blas_meta_block(old_off, old_bytes);
+            retire_blas_meta_block(old.off, old.bytes);
         }
     }
     if mode == 1 {
@@ -4686,6 +4876,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_geom_winding_swap_applies_delta_and_cleans_stride() {
+        let mut cg = [0u8; CG_STRIDE];
+        cg[0] = 0x05; // bit 0 active + bit 2 winding-flipped
+        cg[0x04..0x08].copy_from_slice(&0x1200u32.to_le_bytes()); // swap_delta
+        cg[0x10..0x18].copy_from_slice(&0x3000_0000u64.to_le_bytes()); // ib_norm_va
+        cg[0x1a..0x1c].copy_from_slice(&(24u16 | 0x8000).to_le_bytes()); // stride + stale bit 15
+        let (ib_swap, stride_swap) = unsafe { compact_geom_ib_and_stride(cg.as_ptr(), cg[0]) };
+        assert_eq!(ib_swap, 0x3000_1200);
+        assert_eq!(stride_swap, 24);
+
+        cg[0] = 0x01; // bit 2 clear (normal winding)
+        let (ib_norm, stride_norm) = unsafe { compact_geom_ib_and_stride(cg.as_ptr(), cg[0]) };
+        assert_eq!(ib_norm, 0x3000_0000);
+        assert_eq!(stride_norm, 24);
+    }
+
+    #[test]
+    fn blas_meta_content_hash_detects_vb_and_xf_changes() {
+        let mut words = vec![0u32; 4 + 12];
+        words[0] = 1;
+        words[4] = 101; // vb_slot
+        words[5] = 0x400; // vb_off
+        words[6] = 16 | (2 << 24); // stride + vfmt
+        words[7] = 128; // vcnt
+        words[8] = 102; // ib_slot
+        words[9] = 0x80; // ib_off
+        words[10] = 57; // ifmt
+        words[11] = 64; // tri_cnt
+
+        let mat_a = [1.0f32, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 3.0];
+        let h_a = blas_meta_content_hash(&words, &[(0, mat_a)]);
+        assert_ne!(h_a, (0, 0));
+        assert_eq!(h_a, blas_meta_content_hash(&words, &[(0, mat_a)]));
+
+        // Changed VB offset (e.g. dynamic ring VB swap on PERFORM_UPDATE) must change hash.
+        let mut words_vb_chg = words.clone();
+        words_vb_chg[5] = 0x800;
+        assert_ne!(h_a, blas_meta_content_hash(&words_vb_chg, &[(0, mat_a)]));
+
+        // Changed embedded transform must change hash.
+        let mut mat_b = mat_a;
+        mat_b[3] = 9.0;
+        assert_ne!(h_a, blas_meta_content_hash(&words, &[(0, mat_b)]));
+    }
+
+    #[test]
     fn adaptive_static_blas_lru_budget_tiers_match_vram_caps() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
@@ -4707,20 +4943,30 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         assert_eq!(RTAS_SLAB_BYTES, 16 * MIB);
         assert_eq!(RTAS_MAX_SUBALLOC_BYTES, 4 * MIB);
+        // VRAM-only pressure (`sys_ram_tight == false`) preserves full standby budget:
+        for lv in [
+            crate::mem_pressure::PressureLevel::Normal,
+            crate::mem_pressure::PressureLevel::Moderate,
+            crate::mem_pressure::PressureLevel::High,
+            crate::mem_pressure::PressureLevel::Critical,
+        ] {
+            assert_eq!(effective_standby_budget_for_level(256 * MIB, lv, false), 256 * MIB);
+        }
+        // Genuine tight host RAM (`sys_ram_tight == true`) progressively trims standby:
         assert_eq!(
-            effective_standby_budget_for_level(256 * MIB, crate::mem_pressure::PressureLevel::Normal),
+            effective_standby_budget_for_level(256 * MIB, crate::mem_pressure::PressureLevel::Normal, true),
             256 * MIB
         );
         assert_eq!(
-            effective_standby_budget_for_level(256 * MIB, crate::mem_pressure::PressureLevel::Moderate),
+            effective_standby_budget_for_level(256 * MIB, crate::mem_pressure::PressureLevel::Moderate, true),
             64 * MIB
         );
         assert_eq!(
-            effective_standby_budget_for_level(256 * MIB, crate::mem_pressure::PressureLevel::High),
+            effective_standby_budget_for_level(256 * MIB, crate::mem_pressure::PressureLevel::High, true),
             32 * MIB
         );
         assert_eq!(
-            effective_standby_budget_for_level(256 * MIB, crate::mem_pressure::PressureLevel::Critical),
+            effective_standby_budget_for_level(256 * MIB, crate::mem_pressure::PressureLevel::Critical, true),
             0
         );
     }

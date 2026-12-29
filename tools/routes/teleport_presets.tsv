@@ -20,6 +20,7 @@
 #   - `lanto_underwater`: Lanto Keys shallow bay submerged underwater
 #   - `deep_underwater`:  Keys causeway deep seagrass underwater diving
 #   - `city_drive`:       Vice City Downtown West Royale Ave active southbound traffic lane (for driving route `city_drive.txt`)
+#   - `boat_drive`:       Lanto Keys Brian's wooden dock next to unlocked center-console outboard boat (for open-water boating route `boat_drive.txt`)
 
 name              x          y          z      heading   pitch   fov   time   weather  snap  ped_heading
 living_room       -2352.750  -5526.450  5.983   -82.00   -3.00  50.0  13:45   keep     0      -82.00
@@ -32,3 +33,4 @@ keys_bridge       -2445.984  -3456.991 24.109   -10.64   -5.00  50.0  13:45   ke
 lanto_underwater  -2395.000  -5505.000  2.000    60.00   -8.00  50.0  13:45   keep     1       60.00
 deep_underwater   -1815.000  -5040.000  14.000  -45.00   -5.00  50.0  13:45   keep     1      -45.00
 city_drive         -657.500   -208.000  2.380   178.00    1.00  50.0  13:45   keep     1      178.00
+boat_drive        -2381.000  -5514.000  1.200   150.00   -4.00  50.0  13:45   keep     1      150.00

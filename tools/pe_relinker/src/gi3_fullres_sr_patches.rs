@@ -19,6 +19,19 @@
 //!    At 1440p `gi = 3`, `SR_buf_B + 0x20` (`8 * tiles`) reaches `115,200 > 65,535`. Shift all 4
 //!    call sites from `or reg, 0x20` (`+0x20` full-res / `+0x60` half-res) to `or reg, 0x30`
 //!    (`+0x30` / `+0x70`, Mode A dual-slot `(ceil(N/4), 4, 1)`), paired with folded consumers.
+//!
+//! 4. **Fix #5 (Water Reflection Full-Res `0x004d75e5`)**:
+//!    Layer 2 (Water) in `0x004d6570` previously fell through to half-res 2×2 upscaler
+//!    `CS_TemporalResolve2_Water` (`47601715`) whenever `[0x06b4df59] != 0`, even when `gi = 3`
+//!    (`is_sr_half_res() == 0`). Route Layer 2 to RAGE's native 1:1 full-res
+//!    `CS_TemporalResolve1_Water` (`eax = 0x0f`, `cdbeec94`, already LDS 12×12 + Mode A folded
+//!    `SR_buf_B_1 + 0x10`) when `is_sr_half_res() == 0`, keeping `gi = 0..2` bit-exact.
+//!
+//! 5. **Fix #6 (Destroy Double-Free Guard `0x0358d4a6` in `0x0358d170`)**:
+//!    At SR target creation (`0x01eece61..0x01eece96`), `sr_width >= full_width` aliases
+//!    `0x0876e680[i] -> 0x0876e640[i]` and `0x0876e6a0[i] -> 0x0876e660[i]`, but `0x0358d170`
+//!    unconditionally frees all four slots. Guard `0x0358d4a6..0x0358d4d1` so aliased slots are
+//!    nulled without freeing and freed exactly once by the second pass (`0x0358d4d1..0x0358d508`).
 
 use crate::{FnPatchSpec, PatchAction};
 use anyhow::{Result, bail};
@@ -32,6 +45,10 @@ const RVA_SR_RAMP2_B: u32 = 0x0876_e174;
 const RVA_SR_RAMP3_A: u32 = 0x0876_e180;
 const RVA_SR_RAMP3_B: u32 = 0x0876_e184;
 const RVA_CONST_0_01: u32 = 0x06b4_dfa0; // f32(0.01f) loaded at 0x0358ec76 for code after 0x0358ec8b
+const RVA_WATER_HALF_RES_FLAG: u32 = 0x06b4_df59; // byte flag gating CS_TemporalResolve2_Water vs 1_Water
+const RVA_SR_FULL_BUF_0X680: u32 = 0x0876_e680; // full-res SR buffer array aliased into 0x0876e640 under gi=3
+const RVA_FREE_SR_VIEW: u32 = 0x01b7_8860; // frees [0x0876e660+i] / [0x0876e6a0+i]
+const RVA_FREE_SR_BUF: u32 = 0x04fa_f600; // frees [0x0876e640+i] / [0x0876e680+i]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gi3FullResSrStub {
@@ -41,6 +58,10 @@ pub(crate) enum Gi3FullResSrStub {
     SpatialFilterDispatch,
     /// `0x0358ebd9`: add `if (a >= b) a = b - 1e-5f` guard to the 3 unguarded SR ramps.
     SrRampGuard,
+    /// `0x004d75e5`: route Water (Layer 2) to `CS_TemporalResolve1_Water` (`0x0f`) when `!is_sr_half_res()`.
+    WaterTemporalResolveFullRes,
+    /// `0x0358d4a6`: skip duplicate frees of aliased `0x0876e660/6a0` and `0x0876e640/680` under `gi=3`.
+    SrDestroyAliasGuard,
 }
 
 struct Asm {
@@ -83,6 +104,12 @@ impl Asm {
     }
     fn jmp(&mut self, label: usize) {
         self.buf.push(0xE9);
+        let off = self.buf.len();
+        self.buf.extend_from_slice(&0i32.to_le_bytes());
+        self.rel32_fixups.push((off, label));
+    }
+    fn jz(&mut self, label: usize) {
+        self.buf.extend_from_slice(&[0x0F, 0x84]);
         let off = self.buf.len();
         self.buf.extend_from_slice(&0i32.to_le_bytes());
         self.rel32_fixups.push((off, label));
@@ -199,6 +226,36 @@ pub(crate) const GI3_FULLRES_SR_PATCHES: &[FnPatchSpec] = &[
         expected: &[0x83, 0xc8, 0x20], // or eax, 0x20
         action: PatchAction::RawBytes(&[0x83, 0xc8, 0x30]), // or eax, 0x30
     },
+    // Fix #5: `0x004d75e5` in `0x004d6570` (Layer 2 Water TemporalResolve dispatch):
+    // When `!is_sr_half_res()` (`gi = 3`), take `eax = 0x0f` (`CS_TemporalResolve1_Water`, `cdbeec94`)
+    // instead of half-res 2x2 upscaler `CS_TemporalResolve2_Water` (`47601715`).
+    FnPatchSpec {
+        label: "gi3_sr_water_tr1_0x4d75e5",
+        phase: "GI3-SR",
+        rva: 0x004d_75e5,
+        // 0x004d75e5: cmp byte ptr [0x06b4df59], 0; mov eax, 0xf; je 0x4d7752 (18B -> fallthrough 0x004d75f7)
+        expected: &[
+            0x80, 0x3d, 0x6d, 0x69, 0x67, 0x06, 0x00, 0xb8, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x84,
+            0x5b, 0x01, 0x00, 0x00,
+        ],
+        action: PatchAction::PcGi3FullResSr(Gi3FullResSrStub::WaterTemporalResolveFullRes),
+    },
+    // Fix #6: `0x0358d4a6` in `0x0358d170` (SR target destroy loop):
+    // Under `gi = 3`, `0x01eece61..0x01eece96` aliases `[0x0876e680+i] -> [0x0876e640+i]` and
+    // `[0x0876e6a0+i] -> [0x0876e660+i]`. Skip freeing aliased entries in the first pair so the
+    // second pair (`0x0358d4d1..0x0358d508`) frees each underlying object exactly once.
+    FnPatchSpec {
+        label: "gi3_sr_destroy_alias_guard_0x358d4a6",
+        phase: "GI3-SR",
+        rva: 0x0358_d4a6,
+        expected: &[
+            0x48, 0x85, 0xc9, 0x74, 0x0e, 0xe8, 0xb0, 0xb3, 0x5e, 0xfe, 0x4a, 0xc7, 0x44, 0x2f,
+            0x18, 0x00, 0x00, 0x00, 0x00, 0x4a, 0x8b, 0x4c, 0x37, 0x18, 0x48, 0x85, 0xc9, 0x74,
+            0x0e, 0xe8, 0x38, 0x21, 0xa2, 0x01, 0x4a, 0xc7, 0x44, 0x37, 0x18, 0x00, 0x00, 0x00,
+            0x00,
+        ],
+        action: PatchAction::PcGi3FullResSr(Gi3FullResSrStub::SrDestroyAliasGuard),
+    },
 ];
 
 pub(crate) fn emit_gi3_fullres_sr_stub(stub_rva: u32, kind: Gi3FullResSrStub) -> Result<Vec<u8>> {
@@ -285,6 +342,53 @@ pub(crate) fn emit_gi3_fullres_sr_stub(stub_rva: u32, kind: Gi3FullResSrStub) ->
             a.emit_rip_rva(&[0xc5, 0xfa, 0x10, 0x15], RVA_CONST_0_01)?;
             a.jmp_rva(0x0358_ec8b)?;
         }
+        Gi3FullResSrStub::WaterTemporalResolveFullRes => {
+            let lbl_fullres = a.new_label();
+            let lbl_halfres = a.new_label();
+            // Inside `0x004d6570`, rsp % 16 == 0 and `rbx`/`rsi`/`rdi`/`r14` are callee-saved.
+            // Preserve original `[0x06b4df59] == 0 -> eax = 0x0f -> 0x004d7752` fast path.
+            a.emit_rip_rva(&[0x8a, 0x05], RVA_WATER_HALF_RES_FLAG)?; // mov al, [0x06b4df59]
+            a.emit(&[0x84, 0xc0]); // test al, al
+            a.jz(lbl_fullres);
+            a.emit(&[0x48, 0x83, 0xec, 0x20]); // sub rsp, 0x20
+            a.call_rva(RVA_IS_SR_HALF_RES)?;
+            a.emit(&[0x48, 0x83, 0xc4, 0x20]); // add rsp, 0x20
+            a.emit(&[0x84, 0xc0]); // test al, al
+            a.jnz(lbl_halfres);
+            a.bind(lbl_fullres);
+            a.emit(&[0xb8, 0x0f, 0x00, 0x00, 0x00]); // mov eax, 0x0f
+            a.jmp_rva(0x004d_7752)?;
+            a.bind(lbl_halfres);
+            a.jmp_rva(0x004d_75f7)?;
+        }
+        Gi3FullResSrStub::SrDestroyAliasGuard => {
+            let lbl_zero_r13 = a.new_label();
+            let lbl_slot2 = a.new_label();
+            let lbl_zero_r14 = a.new_label();
+            let lbl_done = a.new_label();
+            // Inside `0x0358d170`, rsp % 16 == 0 with 0x20B shadow space already reserved:
+            //   r13 = 0x0876e660, r14 = 0x0876e640, r12 = 0x0876e6a0, rdi = -0x18/-0x10/-0x08,
+            //   rcx = [rdi + r13 + 0x18].
+            a.emit(&[0x48, 0x85, 0xc9]); // test rcx, rcx
+            a.jz(lbl_slot2);
+            a.emit(&[0x4a, 0x3b, 0x4c, 0x27, 0x18]); // cmp rcx, [rdi + r12 + 0x18]
+            a.jz(lbl_zero_r13);
+            a.call_rva(RVA_FREE_SR_VIEW)?;
+            a.bind(lbl_zero_r13);
+            a.emit(&[0x4a, 0xc7, 0x44, 0x2f, 0x18, 0x00, 0x00, 0x00, 0x00]); // mov qword [rdi+r13+0x18], 0
+            a.bind(lbl_slot2);
+            a.emit(&[0x4a, 0x8b, 0x4c, 0x37, 0x18]); // mov rcx, [rdi + r14 + 0x18]
+            a.emit(&[0x48, 0x85, 0xc9]); // test rcx, rcx
+            a.jz(lbl_done);
+            a.emit_rip_rva(&[0x48, 0x8d, 0x05], RVA_SR_FULL_BUF_0X680)?; // lea rax, [0x0876e680]
+            a.emit(&[0x48, 0x3b, 0x4c, 0x07, 0x18]); // cmp rcx, [rdi + rax + 0x18]
+            a.jz(lbl_zero_r14);
+            a.call_rva(RVA_FREE_SR_BUF)?;
+            a.bind(lbl_zero_r14);
+            a.emit(&[0x4a, 0xc7, 0x44, 0x37, 0x18, 0x00, 0x00, 0x00, 0x00]); // mov qword [rdi+r14+0x18], 0
+            a.bind(lbl_done);
+            a.jmp_rva(0x0358_d4d1)?;
+        }
     }
     a.finish()
 }
@@ -307,5 +411,13 @@ mod tests {
         let s3 = emit_gi3_fullres_sr_stub(base + 0x200, Gi3FullResSrStub::SrRampGuard)
             .expect("ramp guard stub");
         assert!(s3.len() >= 180 && s3[s3.len() - 5] == 0xE9);
+
+        let s4 = emit_gi3_fullres_sr_stub(base + 0x400, Gi3FullResSrStub::WaterTemporalResolveFullRes)
+            .expect("water tr1 stub");
+        assert!(s4.len() >= 40 && s4[0] == 0x8A && s4[s4.len() - 5] == 0xE9);
+
+        let s5 = emit_gi3_fullres_sr_stub(base + 0x500, Gi3FullResSrStub::SrDestroyAliasGuard)
+            .expect("destroy alias guard stub");
+        assert!(s5.len() >= 60 && s5[0] == 0x48 && s5[s5.len() - 5] == 0xE9);
     }
 }

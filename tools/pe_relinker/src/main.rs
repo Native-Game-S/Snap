@@ -212,7 +212,7 @@ pub(crate) enum PatchAction {
     PcR203DrawTriFanIndexed,
     /// R2-03: redirect 5-byte `call 0x04f54050` at `QUADLIST` producer sites to shared `.gta6pc`
     /// static-IB `DrawIndexedInstanced` (`0x0248ce00`) helper using `g_QuadListStaticIB` (`0x075e77c8`).
-    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub), PcGi3FullResSr(gi3_fullres_sr_patches::Gi3FullResSrStub), PcTaa2EntityMask(taa2_entitymask_patches::Taa2EntityMaskStub),
+    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub), PcGi3FullResSr(gi3_fullres_sr_patches::Gi3FullResSrStub), PcTaa2EntityMask(taa2_entitymask_patches::Taa2EntityMaskStub), PcTreeHandoff(tree_handoff_patches::TreeHandoffStub), PcDlssNative(dlss_native_patches::DlssNativeStub),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -9398,6 +9398,8 @@ mod veh_2lyr_pool_patches;
 mod gi3_fullres_sr_patches;
 mod rt_local_shadows_patches;
 mod taa2_entitymask_patches;
+mod tree_handoff_patches;
+mod dlss_native_patches;
 
 #[derive(Debug, Clone, Copy)]
 struct Section {
@@ -9460,6 +9462,8 @@ fn all_patches(
     out.extend(gi3_fullres_sr_patches::GI3_FULLRES_SR_PATCHES.iter());
     out.extend(rt_local_shadows_patches::RT_LOCAL_SHADOWS_PATCHES.iter());
     out.extend(taa2_entitymask_patches::TAA2_ENTITYMASK_PATCHES.iter());
+    out.extend(tree_handoff_patches::TREE_HANDOFF_PATCHES.iter());
+    out.extend(dlss_native_patches::DLSS_NATIVE_PATCHES.iter());
     if test_harness {
         out.extend(test_harness_patches::TEST_HARNESS_PATCHES.iter());
     }
@@ -9481,6 +9485,8 @@ fn patch_count(profile: ResolvedCpuProfile, test_harness: bool, pc_ttpf_v2: bool
         + gi3_fullres_sr_patches::GI3_FULLRES_SR_PATCHES.len()
         + rt_local_shadows_patches::RT_LOCAL_SHADOWS_PATCHES.len()
         + taa2_entitymask_patches::TAA2_ENTITYMASK_PATCHES.len()
+        + tree_handoff_patches::TREE_HANDOFF_PATCHES.len()
+        + dlss_native_patches::DLSS_NATIVE_PATCHES.len()
         + if test_harness {
             test_harness_patches::TEST_HARNESS_PATCHES.len()
         } else {
@@ -9556,7 +9562,9 @@ fn validate_patch_table() -> Result<()> {
             | PatchAction::PcR68P2Tail(_)
             | PatchAction::PcVeh2LyrPool(_)
             | PatchAction::PcGi3FullResSr(_)
-            | PatchAction::PcTaa2EntityMask(_) => 5,
+            | PatchAction::PcTaa2EntityMask(_)
+            | PatchAction::PcTreeHandoff(_)
+            | PatchAction::PcDlssNative(_) => 5,
             PatchAction::PcR210EmbeddedSh { .. } => 13,
             PatchAction::LeaTempPathW { prefix } => prefix.len() + 4,
         };
@@ -9753,6 +9761,12 @@ fn main() -> Result<()> {
             if !list.contains(&"gta6_native_depth_bounds_supported") {
                 list.push("gta6_native_depth_bounds_supported");
             }
+        } else if let PatchAction::PcDlssNative(kind) = p.action {
+            let sym = kind.symbol();
+            let list = dll_syms.entry(TargetDll::Gta6Native).or_default();
+            if !list.contains(&sym) {
+                list.push(sym);
+            }
         }
     }
 
@@ -9904,6 +9918,7 @@ fn main() -> Result<()> {
     let mut tramp_rvas: BTreeMap<(TargetDll, &'static str), u32> = BTreeMap::new();
     let mut stub_rvas: BTreeMap<u32, u32> = BTreeMap::new();
     let mut sync_after_helper_rva: Option<u32> = None;
+    let mut tree_extra_lod_helper_rva: Option<u32> = None;
     let mut non_dsv_helper_rva: Option<u32> = None;
     let mut r203_trifan_helper_rva: Option<u32> = None;
     let mut r203_quadlist_helper_rva: Option<u32> = None;
@@ -10169,6 +10184,31 @@ fn main() -> Result<()> {
                 })?;
                 stub_rvas.insert(p.rva, stub_rva);
             }
+            PatchAction::PcTreeHandoff(kind) => {
+                let helper_rva = match tree_extra_lod_helper_rva {
+                    Some(r) => r,
+                    None => {
+                        let r = rx_arena.alloc_code_fn(
+                            &mut pe,
+                            16,
+                            tree_handoff_patches::emit_tree_extra_lod_helper,
+                        )?;
+                        tree_extra_lod_helper_rva = Some(r);
+                        r
+                    }
+                };
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    tree_handoff_patches::emit_tree_handoff_stub(rva, kind, helper_rva)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcDlssNative(kind) => {
+                let iat = iat_slot_rvas[&(TargetDll::Gta6Native, kind.symbol())];
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    dlss_native_patches::emit_dlss_native_stub(rva, kind, iat)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
             PatchAction::CallSyncAfterHelper => {
                 if sync_after_helper_rva.is_none() {
                     let helper_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
@@ -10428,8 +10468,8 @@ fn main() -> Result<()> {
         sections[xbld1_idx].raw_ptr as usize,
         sections[xbld1_idx].raw_size,
     ));
-    let retplne_tail_start = align_up(agility_buf.len() as u32, 16);
-    if retplne_raw_size.saturating_sub(retplne_tail_start) >= 32 {
+    let retplne_tail_start = align_up(agility_buf.len() as u32, 4);
+    if retplne_raw_size.saturating_sub(retplne_tail_start) >= 16 {
         ro_caves.push(in_image_arena::Cave::disk(
             "retplne_tail",
             retplne_rva + retplne_tail_start,
@@ -10437,9 +10477,31 @@ fn main() -> Result<()> {
             retplne_raw_size - retplne_tail_start,
         ));
     }
-    ro_caves.extend(rw_init_arena.drain_remaining_tails(&mut pe, 16, 32));
+    // Reclaim verified all-zero trailing file-alignment padding inside `.rdata` (same 4 KiB RO page,
+    // zero section/RVA/SizeOfImage changes; updates `.rdata` `VirtualSize` in-place to `raw_size`).
+    if let Some(rdata_sec) = sections.get_mut(1) {
+        let tail_start = align_up(rdata_sec.vsize, 4);
+        if rdata_sec.raw_size > tail_start && rdata_sec.raw_size - tail_start >= 16 {
+            let tail_len = rdata_sec.raw_size - tail_start;
+            let tail_off = (rdata_sec.raw_ptr + tail_start) as usize;
+            if pe[tail_off..tail_off + tail_len as usize]
+                .iter()
+                .all(|&b| b == 0)
+            {
+                rdata_sec.vsize = rdata_sec.raw_size;
+                write_u32(&mut pe, sec_tbl_off + 40 + 8, rdata_sec.raw_size);
+                ro_caves.push(in_image_arena::Cave::disk(
+                    "rdata_zero_tail",
+                    rdata_sec.vaddr + tail_start,
+                    tail_off,
+                    tail_len,
+                ));
+            }
+        }
+    }
+    ro_caves.extend(rw_init_arena.drain_remaining_tails(&mut pe, 4, 16));
     ro_caves.extend(rdata_drop_caves);
-    ro_caves.extend(rx_arena.drain_remaining_tails(&mut pe, 16, 32));
+    ro_caves.extend(rx_arena.drain_remaining_tails(&mut pe, 4, 16));
     let mut ro_arena = in_image_arena::CavePool::new("ro_in_image", ro_caves, 0x00);
 
     // 7. Allocate DLL names, Hint/Name strings, and ILTs in `ro_arena`, populating both ILT and IAT.
@@ -10575,6 +10637,8 @@ fn main() -> Result<()> {
             == Some(emb_sh1.as_slice()),
         "LZ77 self-check failed for embedded Sh#2"
     );
+    // Reserve the 36-byte fixed descriptor before chunked payload placement so it never fragments.
+    let (emb_desc_rva, emb_desc_off) = ro_arena.reserve_bytes(&mut pe, 36, 4)?;
     let sh0_chunks = ro_arena.alloc_chunked(&mut pe, &emb_sh0_packed, 4)?;
     let sh1_chunks = ro_arena.alloc_chunked(&mut pe, &emb_sh1_packed, 4)?;
     let encode_chunks = |chunks: &[(u32, u32)]| -> Vec<u8> {
@@ -10601,7 +10665,7 @@ fn main() -> Result<()> {
     ] {
         desc_bytes.extend_from_slice(&w.to_le_bytes());
     }
-    let emb_desc_rva = ro_arena.alloc_bytes(&mut pe, &desc_bytes, 4)?;
+    pe[emb_desc_off..emb_desc_off + 36].copy_from_slice(&desc_bytes);
     println!(
         "  Embedded cooked PC Sh#1 ({emb_sh0_len}B -> {}B LZ77 in {} chunks, ptr @ {emb_sh0_ptr_rva:#x}) & Sh#2 ({emb_sh1_len}B -> {}B LZ77 in {} chunks, ptr @ {emb_sh1_ptr_rva:#x}), desc @ {emb_desc_rva:#x}",
         emb_sh0_packed.len(),
@@ -10981,7 +11045,8 @@ fn main() -> Result<()> {
             | PatchAction::PcR68P2Tail(_)
             | PatchAction::PcVeh2LyrPool(_)
             | PatchAction::PcGi3FullResSr(_)
-            | PatchAction::PcTaa2EntityMask(_) => {
+            | PatchAction::PcTaa2EntityMask(_)
+            | PatchAction::PcDlssNative(_) => {
                 let target_rva = stub_rvas[&p.rva];
                 let rel = (target_rva as i64) - ((p.rva as i64) + 5);
                 anyhow::ensure!(
@@ -10996,6 +11061,36 @@ fn main() -> Result<()> {
                     "  [{}] {:#010x} {:<28} -> .gta6pc stub {:#x}",
                     p.phase, p.rva, p.label, target_rva
                 );
+            }
+            PatchAction::PcTreeHandoff(kind) => {
+                let target_rva = stub_rvas[&p.rva];
+                let rel = (target_rva as i64) - ((p.rva as i64) + 5);
+                anyhow::ensure!(
+                    rel >= i32::MIN as i64 && rel <= i32::MAX as i64,
+                    "patch '{}' PcTreeHandoff rel32 out of range: {rel:#x}",
+                    p.label
+                );
+                if kind.is_call() {
+                    anyhow::ensure!(
+                        n == 5,
+                        "patch '{}' PcTreeHandoff call site expects 5B, got {n}B",
+                        p.label
+                    );
+                    pe[off] = 0xE8;
+                    write_u32(&mut pe, off + 1, (rel as i32) as u32);
+                    println!(
+                        "  [{}] {:#010x} {:<28} -> call .gta6pc stub {:#x}",
+                        p.phase, p.rva, p.label, target_rva
+                    );
+                } else {
+                    pe[off] = 0xE9;
+                    write_u32(&mut pe, off + 1, (rel as i32) as u32);
+                    pe[off + 5..off + n].fill(0xCC);
+                    println!(
+                        "  [{}] {:#010x} {:<28} -> .gta6pc stub {:#x}",
+                        p.phase, p.rva, p.label, target_rva
+                    );
+                }
             }
             PatchAction::PcSetBvhRecordVb { .. } => {
                 anyhow::ensure!(

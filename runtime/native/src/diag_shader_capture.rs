@@ -909,13 +909,29 @@ pub fn before_compute_dispatch(
         return None;
     }
     let occ = spec.occ_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if occ == 1 {
+        safety::log_line(&format!(
+            "[SHADER_CAPTURE] First hit key={} name={} q={queue_kind} cl7={} indirect={} xyz={dispatch_xyz:?} target_occ={}",
+            &spec.key_hex[..12],
+            spec.name,
+            cl7.is_some(),
+            ei.is_some(),
+            cfg.target_occurrence
+        ));
+    }
     if occ != cfg.target_occurrence {
         return None;
     }
     if spec.captured.swap(true, Ordering::AcqRel) {
         return None;
     }
-    let cl7 = cl7?;
+    let Some(cl7) = cl7 else {
+        safety::log_line(&format!(
+            "[SHADER_CAPTURE] WARN: cl7=None, cannot capture key={} q={queue_kind}",
+            &spec.key_hex[..12]
+        ));
+        return None;
+    };
     let g = device::gpu()?;
 
     // Collect target heap slots across table words 0..4

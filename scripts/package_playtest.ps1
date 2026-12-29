@@ -115,6 +115,10 @@ foreach ($name in 'doomsday_native','doomsday_platform') {
 foreach ($ffxDll in 'amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','amd_fidelityfx_framegeneration_dx12.dll') {
     Copy-Item -LiteralPath "redist/ffx/$ffxDll" -Destination "$stage/assets/$ffxDll"
 }
+[IO.Directory]::CreateDirectory((Join-Path $stage 'assets/streamline')) | Out-Null
+foreach ($slFile in 'sl.interposer.dll','sl.common.dll','sl.dlss.dll','sl.dlss_g.dll','sl.pcl.dll','sl.reflex.dll','nvngx_dlss.dll','nvngx_dlssg.dll','LICENSE_MIT.txt','nvngx_dlss.license.txt','reflex.license.txt','3rd-party-licenses.txt') {
+    Copy-Item -LiteralPath "redist/streamline/$slFile" -Destination "$stage/assets/streamline/$slFile"
+}
 
 # Build single-EXE bilingual (ZH/EN) High-DPI GUI installer & launcher (.NET Framework 4.8 WPF Direction H, no console window)
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'

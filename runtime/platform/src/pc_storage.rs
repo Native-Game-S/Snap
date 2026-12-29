@@ -14,7 +14,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
@@ -28,10 +28,14 @@ const INVALID_HANDLE_VALUE_PTR: *mut c_void = (-1isize) as *mut c_void;
 const GENERIC_READ_FLAG: u32 = 0x8000_0000;
 const FILE_SHARE_ALL_READ: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 const OPEN_EXISTING_DISP: u32 = 3;
-const FILE_FLAG_RANDOM_ACCESS_BITS: u32 = 0x1000_0000;
 const FILE_FLAG_OVERLAPPED_BITS: u32 = 0x4000_0000;
+const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x01;
+const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x02;
 const WIN32_ERROR_HANDLE_EOF: u32 = 38;
 const WIN32_ERROR_IO_PENDING: u32 = 997;
+const WIN32_INFINITE: u32 = 0xFFFF_FFFF;
+const IOCP_WAKE_KEY: usize = 1;
+const IOCP_IRP_KEY: usize = 2;
 
 #[repr(C)]
 struct WinOverlapped {
@@ -44,6 +48,15 @@ struct WinOverlapped {
 
 const _: () = assert!(std::mem::size_of::<WinOverlapped>() == 32);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinOverlappedEntry {
+    completion_key: usize,
+    overlapped: *mut WinOverlapped,
+    internal: usize,
+    bytes_transferred: u32,
+}
+
 unsafe extern "system" {
     fn GetFinalPathNameByHandleW(
         hfile: *mut c_void,
@@ -55,7 +68,7 @@ unsafe extern "system" {
         lpfilename: *const u16,
         dwdesiredaccess: u32,
         dwsharemode: u32,
-        lpsecurityattributes: *mut c_void,
+        lpsecurityattributes: *const c_void,
         dwcreationdisposition: u32,
         dwflagsandattributes: u32,
         htemplatefile: *mut c_void,
@@ -86,12 +99,43 @@ unsafe extern "system" {
         lpname: *const u16,
     ) -> *mut c_void;
     fn CloseHandle(hobject: *mut c_void) -> i32;
+    fn CreateIoCompletionPort(
+        filehandle: *mut c_void,
+        existingcompletionport: *mut c_void,
+        completionkey: usize,
+        numberofconcurrentthreads: u32,
+    ) -> *mut c_void;
+    fn GetQueuedCompletionStatusEx(
+        completionport: *mut c_void,
+        lpcompletionportentries: *mut WinOverlappedEntry,
+        ulcount: u32,
+        ulnumentriesremoved: *mut u32,
+        dwmilliseconds: u32,
+        falertable: i32,
+    ) -> i32;
+    fn PostQueuedCompletionStatus(
+        completionport: *mut c_void,
+        dwnumberofbytestransferred: u32,
+        dwcompletionkey: usize,
+        lpoverlapped: *mut WinOverlapped,
+    ) -> i32;
+    fn SetFileCompletionNotificationModes(filehandle: *mut c_void, flags: u8) -> i32;
 }
 
-/// Owned Windows file handle opened with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`.
-/// Safe to read concurrently from multiple threads via per-thread `OVERLAPPED` + `hEvent`,
-/// bypassing Windows NT's synchronous `FileObject->Lock` serialization on shared `.rpf`/`.ttpf` handles.
-struct OverlappedHandle(*mut c_void);
+const IOCP_STATE_UNINIT: u8 = 0;
+const IOCP_STATE_ASSOCIATING: u8 = 1;
+const IOCP_STATE_SKIP_ON_SUCCESS: u8 = 2;
+const IOCP_STATE_ALWAYS_POST: u8 = 3;
+const IOCP_STATE_SYNC_ONLY: u8 = 4;
+
+/// Owned Windows file handle opened with `FILE_FLAG_OVERLAPPED` (preserving native Windows Cache
+/// Manager sequential read-ahead on contiguous `.ttpf`/`.rpf` chunk runs while bypassing NT's
+/// synchronous `FileObject->Lock` serialization). Lazily associates with the scheduler IOCP on
+/// first asynchronous submission.
+struct OverlappedHandle {
+    raw: *mut c_void,
+    iocp_state: AtomicU8,
+}
 unsafe impl Send for OverlappedHandle {}
 unsafe impl Sync for OverlappedHandle {}
 
@@ -103,27 +147,77 @@ impl OverlappedHandle {
                 wide.as_ptr(),
                 GENERIC_READ_FLAG,
                 FILE_SHARE_ALL_READ,
-                std::ptr::null_mut(),
+                std::ptr::null(),
                 OPEN_EXISTING_DISP,
-                FILE_FLAG_OVERLAPPED_BITS | FILE_FLAG_RANDOM_ACCESS_BITS,
+                FILE_FLAG_OVERLAPPED_BITS,
                 std::ptr::null_mut(),
             )
         };
         if h.is_null() || h == INVALID_HANDLE_VALUE_PTR {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Self(h))
+        Ok(Self {
+            raw: h,
+            iocp_state: AtomicU8::new(IOCP_STATE_UNINIT),
+        })
     }
 
     #[inline]
     fn raw(&self) -> *mut c_void {
-        self.0
+        self.raw
+    }
+
+    #[inline]
+    fn ensure_iocp(&self, iocp: *mut c_void) -> u8 {
+        let st = self.iocp_state.load(Ordering::Acquire);
+        if st >= IOCP_STATE_SKIP_ON_SUCCESS {
+            return st;
+        }
+        if iocp.is_null() {
+            return IOCP_STATE_SYNC_ONLY;
+        }
+        if self
+            .iocp_state
+            .compare_exchange(
+                IOCP_STATE_UNINIT,
+                IOCP_STATE_ASSOCIATING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let res = unsafe { CreateIoCompletionPort(self.raw, iocp, IOCP_IRP_KEY, 0) };
+            let next = if !res.is_null() {
+                let modes_ok = unsafe {
+                    SetFileCompletionNotificationModes(
+                        self.raw,
+                        FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE,
+                    )
+                };
+                if modes_ok != 0 {
+                    IOCP_STATE_SKIP_ON_SUCCESS
+                } else {
+                    IOCP_STATE_ALWAYS_POST
+                }
+            } else {
+                IOCP_STATE_SYNC_ONLY
+            };
+            self.iocp_state.store(next, Ordering::Release);
+            return next;
+        }
+        loop {
+            let cur = self.iocp_state.load(Ordering::Acquire);
+            if cur != IOCP_STATE_ASSOCIATING {
+                return cur;
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// Creates an independent synchronous `File` referencing the exact same kernel file object
     /// (ZERO path re-resolution / ZERO TOCTOU) for one-time open/test validation via `Read + Seek`.
     fn reopen_sync_file(&self) -> Result<File, std::io::Error> {
-        let h = unsafe { ReOpenFile(self.0, GENERIC_READ_FLAG, FILE_SHARE_ALL_READ, 0) };
+        let h = unsafe { ReOpenFile(self.raw, GENERIC_READ_FLAG, FILE_SHARE_ALL_READ, 0) };
         if h.is_null() || h == INVALID_HANDLE_VALUE_PTR {
             return Err(std::io::Error::last_os_error());
         }
@@ -133,11 +227,11 @@ impl OverlappedHandle {
 
 impl Drop for OverlappedHandle {
     fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE_PTR {
+        if !self.raw.is_null() && self.raw != INVALID_HANDLE_VALUE_PTR {
             unsafe {
-                let _ = CloseHandle(self.0);
+                let _ = CloseHandle(self.raw);
             }
-            self.0 = std::ptr::null_mut();
+            self.raw = std::ptr::null_mut();
         }
     }
 }
@@ -246,8 +340,9 @@ fn default_ttpf_open_mode() -> TtpfOpenMode {
     TtpfOpenMode::StrictPcV2Only
 }
 
-/// Opens a file with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` and explicit `.ttpf`
-/// validation policy via `ReOpenFile` on the exact same kernel file object (zero TOCTOU).
+/// Opens a file with `FILE_FLAG_OVERLAPPED` (native Windows Cache Manager sequential read-ahead,
+/// zero `FILE_FLAG_RANDOM_ACCESS`) and explicit `.ttpf` validation policy via `ReOpenFile` on the
+/// exact same kernel file object (zero TOCTOU).
 pub fn open_ds_file_with_mode(
     pc_path: &Path,
     mode: TtpfOpenMode,
@@ -633,17 +728,47 @@ impl Lane {
 }
 
 /// Streaming backlog burst hysteresis thresholds:
-/// - Steady-state ambient 3D gameplay queues `0..30` small requests (`< 2 MiB`): stays on gentle
-///   `2` (`<=12T`) / `3` (`>12T`) `BELOW_NORMAL` workers to protect `1% low` frame times.
-/// - Cutscene camera cuts / multi-km warps / MLO loads flood `64..3900+` requests (`8..310 MiB`):
-///   immediately unlocks the full background-core-isolated worker pool (`6` on 12T, `8` on 16T+)
-///   at `NORMAL` priority until the backlog drains back down to `<= 16` reads & `<= 2 MiB`.
-const DS_BURST_ENTER_READS: usize = 64;
-const DS_BURST_ENTER_BYTES: u64 = 8 * 1024 * 1024;
+/// - Steady-state ambient 3D gameplay queues `0..60` small requests (`< 4 MiB`): stays on gentle
+///   `2` (`<=12T`) / `3` (`>12T`) `BELOW_NORMAL` CPU inflate workers and `QD=12` IOCP IRPs to keep
+///   DRAM-less NVMe latency low and protect `1% low` / `>33.3ms = 0` frame pacing.
+/// - Cutscene cuts / warps / high-speed driving & boating flood `>= 96` reads or `>= 8 MiB`:
+///   immediately unlocks all background-core-isolated workers (`6` on 12T, `8` on 16T+, kept at
+///   `BELOW_NORMAL` during active 3D so RAGE render/main threads are never preempted) and full
+///   `QD=32` NVMe depth, holding burst for `DS_BURST_HOLD_MS` (`120 ms`) after backlog dips below
+///   exit thresholds (`<= 24` reads & `<= 2 MiB`).
+#[allow(dead_code)] const DS_BURST_ENTER_READS: usize = 64;
+#[allow(dead_code)] const DS_BURST_ENTER_BYTES: u64 = 8 * 1024 * 1024;
 const DS_BURST_EXIT_READS: usize = 16;
 const DS_BURST_EXIT_BYTES: u64 = 2 * 1024 * 1024;
+const DS_BURST_HOLD_ENTER_READS: usize = 96;
+const DS_BURST_HOLD_ENTER_BYTES: u64 = 8 * 1024 * 1024;
+const DS_BURST_HOLD_EXIT_READS: usize = 24;
+const DS_BURST_HOLD_MS: u64 = 120;
 
+/// Native Win32 IOCP async I/O prefetch & same-file contiguous coalescing bounds.
+const DS_COALESCE_MAX_GAP: u64 = 4096;
+const DS_COALESCE_MAX_BYTES: u64 = 256 * 1024;
+const DS_COALESCE_MAX_REQS: usize = 16;
+const DS_COALESCE_UNCOMP_MAX_BYTES: u64 = 64 * 1024;
+const DS_IO_MAX_INFLIGHT_IRPS: usize = 32;
+const DS_IO_STEADY_3D_IRPS: usize = 12;
+const DS_IO_MAX_PREFETCH_BYTES: u64 = 24 * 1024 * 1024;
+const DS_IO_RESUME_PREFETCH_BYTES: u64 = 16 * 1024 * 1024;
+const DS_PREFETCH_POOL_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Adaptive Stage 1 IOCP queue depth: full `QD=32` during loading/warps/bursts/sync waits for
+/// maximum NVMe bandwidth, and `QD=12` during quiet steady-state 3D so DRAM-less NVMe SSDs keep
+/// individual IRP latency snappy (`< 1.5 ms`) while still overlapping `12x` coalesced reads.
 #[inline]
+pub(crate) fn ds_io_qd_cap_eval(active_3d: bool, burst_active: bool, sync_waiters: usize) -> usize {
+    if !active_3d || burst_active || sync_waiters > 0 {
+        DS_IO_MAX_INFLIGHT_IRPS
+    } else {
+        DS_IO_STEADY_3D_IRPS
+    }
+}
+
+#[inline] #[allow(dead_code)]
 pub(crate) fn ds_burst_next_state(
     currently_burst: bool,
     queued_reads: usize,
@@ -654,6 +779,75 @@ pub(crate) fn ds_burst_next_state(
     } else {
         !(queued_reads <= DS_BURST_EXIT_READS && queued_bytes <= DS_BURST_EXIT_BYTES)
     }
+}
+
+/// Hold-time hysteresis preventing `burst 1 -> 0 -> 1` worker/priority flapping between 16 ms
+/// frame batches during sustained high-speed driving, boating, and city traversal.
+#[inline]
+pub(crate) fn ds_burst_next_state_with_hold(
+    currently_burst: bool,
+    queued_reads: usize,
+    queued_bytes: u64,
+    now: Instant,
+    hold_until: Option<Instant>,
+) -> (bool, Option<Instant>) {
+    let hold_dur = Duration::from_millis(DS_BURST_HOLD_MS);
+    let above_enter =
+        queued_reads >= DS_BURST_HOLD_ENTER_READS || queued_bytes >= DS_BURST_HOLD_ENTER_BYTES;
+    let above_exit = queued_reads > DS_BURST_HOLD_EXIT_READS || queued_bytes > DS_BURST_EXIT_BYTES;
+    if !currently_burst {
+        if above_enter {
+            (true, Some(now + hold_dur))
+        } else {
+            (false, None)
+        }
+    } else if above_exit {
+        (true, Some(now + hold_dur))
+    } else if hold_until.is_some_and(|deadline| now < deadline) {
+        (true, hold_until)
+    } else {
+        (false, None)
+    }
+}
+
+/// Pure predicate deciding whether `next` disk read on the same lane can coalesce into the current
+/// sequential NVMe `ReadFile` span without crossing a lane status barrier.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_coalesce_disk_read(
+    group_file: usize,
+    group_start: u64,
+    group_end: u64,
+    group_len: usize,
+    next_file: usize,
+    next_off: u64,
+    next_len: u64,
+    next_is_buffered: bool,
+    next_seq: u64,
+    lane_first_status_seq: Option<u64>,
+) -> bool {
+    if group_len >= DS_COALESCE_MAX_REQS
+        || !next_is_buffered
+        || next_file == 0
+        || next_file != group_file
+        || next_len == 0
+    {
+        return false;
+    }
+    if lane_first_status_seq.is_some_and(|ss| next_seq >= ss) {
+        return false;
+    }
+    if next_off < group_end {
+        return false;
+    }
+    let gap = next_off - group_end;
+    if gap > DS_COALESCE_MAX_GAP {
+        return false;
+    }
+    let Some(next_end) = next_off.checked_add(next_len) else {
+        return false;
+    };
+    next_end.saturating_sub(group_start) <= DS_COALESCE_MAX_BYTES
 }
 
 /// Chooses the next lane to service: strictly highest priority class (`2 > 1 > 0`), and among
@@ -671,33 +865,225 @@ where
         .map(|(id, _, _)| id)
 }
 
+/// Bounded reusable buffer pool for Stage 1 IOCP prefetched compressed/coalesced disk spans.
+/// Shared read-only across Stage 2 parallel `zlib` workers via `Arc<PooledPrefetchBuf>`; recycled
+/// automatically on last `Arc` drop with strict RAII byte backpressure accounting.
+struct PrefetchBufPool {
+    buckets: [Vec<Vec<u8>>; 6], // 16K, 32K, 64K, 128K, 256K, 512K
+    pooled_bytes: usize,
+}
+
+impl PrefetchBufPool {
+    const fn new() -> Self {
+        Self {
+            buckets: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            pooled_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn bucket_idx(len: usize) -> Option<(usize, usize)> {
+        let cap = len.max(16 * 1024).next_power_of_two();
+        match cap {
+            16_384 => Some((0, 16_384)),
+            32_768 => Some((1, 32_768)),
+            65_536 => Some((2, 65_536)),
+            131_072 => Some((3, 131_072)),
+            262_144 => Some((4, 262_144)),
+            524_288 => Some((5, 524_288)),
+            _ => None,
+        }
+    }
+
+    fn acquire(&mut self, len: usize) -> Vec<u8> {
+        if let Some((bidx, cap)) = Self::bucket_idx(len)
+            && let Some(mut v) = self.buckets[bidx].pop()
+        {
+            self.pooled_bytes = self.pooled_bytes.saturating_sub(cap);
+            if v.len() < len {
+                v.resize(len, 0);
+            } else {
+                v.truncate(len);
+            }
+            return v;
+        }
+        let alloc_cap = Self::bucket_idx(len).map_or(len, |(_, c)| c);
+        let mut v = Vec::with_capacity(alloc_cap);
+        // SAFETY: Stage 1 `ReadFile` overwrites `[0..len]` before Stage 2 reads any slice.
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            v.set_len(len);
+        }
+        v
+    }
+
+    fn release(&mut self, mut v: Vec<u8>) {
+        let cap = v.capacity();
+        if let Some((bidx, bcap)) = Self::bucket_idx(cap)
+            && cap == bcap
+            && self.pooled_bytes.saturating_add(bcap) <= DS_PREFETCH_POOL_MAX_BYTES
+        {
+            v.clear();
+            self.buckets[bidx].push(v);
+            self.pooled_bytes += bcap;
+        }
+    }
+}
+
+static PREFETCH_POOL: OnceLock<Mutex<PrefetchBufPool>> = OnceLock::new();
+static DS_PREFETCH_INFLIGHT_BYTES: AtomicU64 = AtomicU64::new(0);
+static DS_IO_BACKPRESSURED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn prefetch_buf_pool() -> &'static Mutex<PrefetchBufPool> {
+    PREFETCH_POOL.get_or_init(|| Mutex::new(PrefetchBufPool::new()))
+}
+
+struct PooledPrefetchBuf {
+    buf: Vec<u8>,
+    accounted_bytes: u64,
+}
+
+impl PooledPrefetchBuf {
+    #[inline]
+    fn new(buf: Vec<u8>, accounted_bytes: u64) -> Self {
+        Self {
+            buf,
+            accounted_bytes,
+        }
+    }
+}
+
+impl Drop for PooledPrefetchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() > 0 {
+            prefetch_buf_pool().lock().release(buf);
+        }
+        if self.accounted_bytes > 0 {
+            let prev = DS_PREFETCH_INFLIGHT_BYTES.fetch_sub(self.accounted_bytes, Ordering::SeqCst);
+            let now = prev.saturating_sub(self.accounted_bytes);
+            if now < DS_IO_RESUME_PREFETCH_BYTES
+                && DS_IO_BACKPRESSURED.swap(false, Ordering::SeqCst)
+                && let Some(sched) = SCHED_GLOBAL.get()
+            {
+                sched.wake_io_direct();
+            }
+        }
+    }
+}
+
+enum PrefetchedData {
+    None,
+    Buf {
+        buf: Arc<PooledPrefetchBuf>,
+        rel_off: usize,
+        src_len: usize,
+        disk_us_share: u64,
+        is_ttpf: bool,
+        is_strict_pc_v2: bool,
+    },
+    Err {
+        hr: HRESULT,
+        disk_us_share: u64,
+        is_ttpf: bool,
+    },
+}
+
+struct ReadyWork {
+    lane_id: u64,
+    seq: u64,
+    sub_req: SubmittedRead,
+    prefetched: PrefetchedData,
+    _disk_guard: Option<DsDiskGuard>,
+}
+unsafe impl Send for ReadyWork {}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
+    ready: [VecDeque<ReadyWork>; 3],
+    ready_count: usize,
     next_id: u64,
     next_seq: u64,
     active_workers: usize,
     sync_waiters: usize,
+    push_waiters: usize,
+    closing_waiters: usize,
     queued_reads: usize,
     queued_bytes: u64,
     burst_active: bool,
+    burst_hold_until: Option<Instant>,
+    io_needs_wake: bool,
 }
 
 impl Lanes {
     #[inline]
     fn refresh_burst(&mut self) -> bool {
-        let next = ds_burst_next_state(self.burst_active, self.queued_reads, self.queued_bytes);
+        let now = Instant::now();
+        let (next, hold) = ds_burst_next_state_with_hold(
+            self.burst_active,
+            self.queued_reads,
+            self.queued_bytes,
+            now,
+            self.burst_hold_until,
+        );
         let entered = !self.burst_active && next;
         self.burst_active = next;
+        self.burst_hold_until = hold;
         entered
     }
+
+    #[inline]
+    fn has_finished_waiters(&self) -> bool {
+        self.sync_waiters > 0 || self.push_waiters > 0 || self.closing_waiters > 0
+    }
+
+    #[inline]
+    fn push_ready(&mut self, class: usize, item: ReadyWork) {
+        let idx = class.min(2);
+        self.ready[idx].push_back(item);
+        self.ready_count += 1;
+    }
+
+    #[inline]
+    fn pop_ready(&mut self) -> Option<ReadyWork> {
+        for idx in (0..3).rev() {
+            if let Some(item) = self.ready[idx].pop_front() {
+                self.ready_count = self.ready_count.saturating_sub(1);
+                return Some(item);
+            }
+        }
+        None
+    }
 }
+
+struct IocpHandle(*mut c_void);
+unsafe impl Send for IocpHandle {}
+unsafe impl Sync for IocpHandle {}
 
 struct Scheduler {
     lanes: Mutex<Lanes>,
     work: Condvar,
     finished: Condvar,
+    iocp: IocpHandle,
     total_workers: usize,
     logical_cpus: usize,
+}
+
+impl Scheduler {
+    #[inline]
+    fn wake_io_direct(&self) {
+        if !self.iocp.0.is_null() {
+            unsafe {
+                let _ = PostQueuedCompletionStatus(
+                    self.iocp.0,
+                    0,
+                    IOCP_WAKE_KEY,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
 }
 
 static SCHED_GLOBAL: OnceLock<Scheduler> = OnceLock::new();
@@ -757,6 +1143,10 @@ struct DsStreamDiagWindow {
     starve_age_us_peak: u64,
     push_blk_cnt: u64,
     push_blk_us: u64,
+    io_irps: u64,
+    io_sync_hits: u64,
+    io_coal_reqs: u64,
+    io_qd_peak: u64,
 }
 
 impl DsStreamDiagWindow {
@@ -791,6 +1181,10 @@ impl DsStreamDiagWindow {
             starve_age_us_peak: 0,
             push_blk_cnt: 0,
             push_blk_us: 0,
+            io_irps: 0,
+            io_sync_hits: 0,
+            io_coal_reqs: 0,
+            io_qd_peak: 0,
         }
     }
 }
@@ -867,6 +1261,21 @@ fn diag_ds_note_push_block(us: u64) {
     let mut w = diag_ds_win().lock();
     w.push_blk_cnt += 1;
     w.push_blk_us = w.push_blk_us.saturating_add(us);
+}
+
+fn diag_ds_note_io_irp(n_reqs: usize, sync_hit: bool, inflight_qd: usize) {
+    if !diag_ds_stream_enabled() {
+        return;
+    }
+    let mut w = diag_ds_win().lock();
+    w.io_irps += 1;
+    w.io_coal_reqs += n_reqs as u64;
+    if sync_hit {
+        w.io_sync_hits += 1;
+    }
+    if (inflight_qd as u64) > w.io_qd_peak {
+        w.io_qd_peak = inflight_qd as u64;
+    }
 }
 
 fn diag_ds_record_and_maybe_flush(
@@ -951,8 +1360,13 @@ fn diag_ds_record_and_maybe_flush(
     let util = if dt_ms > 0.0 { total_wrk_ms / dt_ms } else { 0.0 };
     let active_3d = u8::from(DS_ACTIVE_3D.load(Ordering::Relaxed));
     let burst_u8 = u8::from(burst_active);
+    let coal_ratio = if snap.io_irps > 0 {
+        (snap.io_coal_reqs as f64) / (snap.io_irps as f64)
+    } else {
+        1.0
+    };
     pc_log!(
-        "[DS_STREAM] dt={dt_ms:.0}ms 3d={active_3d} burst={burst_u8} cap={cur_cap}/{total_workers} run={cur_running} sw={sync_waiters} q_cur={cur_q_reads} q_pk={}({:.1}M) lanes_pk={} starve_pk={:.1}ms | reqs={}(z={}[rfc={},rawfb={}],u={},pg={},ttpf={},rpf={},mem={}) | disk={disk_mb:.1}M({:.1}MB/s) dec={dec_mb:.1}M({:.1}MB/s) raw={raw_mb:.1}M util={util:.2}x | q_wait={:.2}/{:.1}ms disk={:.2}/{:.1}ms({:.0}ms) zlib={:.2}/{:.1}ms({:.0}ms) page={:.2}/{:.1}ms({:.0}ms) e2e={:.2}/{:.1}ms | push_blk={}/{:.1}ms",
+        "[DS_STREAM] dt={dt_ms:.0}ms 3d={active_3d} burst={burst_u8} cap={cur_cap}/{total_workers} run={cur_running} sw={sync_waiters} q_cur={cur_q_reads} q_pk={}({:.1}M) lanes_pk={} starve_pk={:.1}ms | reqs={}(z={}[rfc={},rawfb={}],u={},pg={},ttpf={},rpf={},mem={}) | disk={disk_mb:.1}M({:.1}MB/s) dec={dec_mb:.1}M({:.1}MB/s) raw={raw_mb:.1}M util={util:.2}x | q_wait={:.2}/{:.1}ms disk={:.2}/{:.1}ms({:.0}ms) zlib={:.2}/{:.1}ms({:.0}ms) page={:.2}/{:.1}ms({:.0}ms) e2e={:.2}/{:.1}ms | push_blk={}/{:.1}ms | io=(irps={},coal={coal_ratio:.2}x,sync={},qd_pk={})",
         snap.q_depth_peak,
         (snap.q_bytes_peak as f64) / (1024.0 * 1024.0),
         snap.lanes_active_peak,
@@ -983,6 +1397,9 @@ fn diag_ds_record_and_maybe_flush(
         (snap.e2e_us_max as f64) / 1000.0,
         snap.push_blk_cnt,
         (snap.push_blk_us as f64) / 1000.0,
+        snap.io_irps,
+        snap.io_sync_hits,
+        snap.io_qd_peak,
     );
 }
 
@@ -1170,19 +1587,29 @@ fn scheduler() -> Option<&'static Scheduler> {
     let sched = SCHED_GLOBAL.get_or_init(|| {
         let logical_cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
         let total_workers = ds_pool_worker_count(logical_cpus);
+        let iocp = unsafe {
+            CreateIoCompletionPort(INVALID_HANDLE_VALUE_PTR, std::ptr::null_mut(), 0, 1)
+        };
         Scheduler {
             lanes: Mutex::new(Lanes {
                 lanes: HashMap::new(),
+                ready: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+                ready_count: 0,
                 next_id: 1,
                 next_seq: 1,
                 active_workers: 0,
                 sync_waiters: 0,
+                push_waiters: 0,
+                closing_waiters: 0,
                 queued_reads: 0,
                 queued_bytes: 0,
                 burst_active: false,
+                burst_hold_until: None,
+                io_needs_wake: false,
             }),
             work: Condvar::new(),
             finished: Condvar::new(),
+            iocp: IocpHandle(iocp),
             total_workers,
             logical_cpus,
         }
@@ -1205,13 +1632,23 @@ fn scheduler() -> Option<&'static Scheduler> {
             true,
             diag_ds_3d_workers_override(),
         );
+        let has_iocp = !sched.iocp.0.is_null();
+        if has_iocp {
+            let _ = std::thread::Builder::new()
+                .name("pc-dstorage-io".into())
+                .spawn(move || io_feeder_loop(sched));
+        }
         for i in 0..workers {
             let _ = std::thread::Builder::new()
                 .name(format!("pc-dstorage-{i}"))
                 .spawn(move || worker_loop(sched, workers, logical_cpus));
         }
         pc_log!(
-            "DStorage PC worker pool started ({workers} threads, 3D steady={steady_3d_cap}/{workers} burst={burst_3d_cap}/{workers}, logical_cpus={logical_cpus}, OVERLAPPED+reusable-zlib+FIFO, bg-core-isolated, ZERO BCPack)"
+            "DStorage PC 2-stage pipeline started (iocp={has_iocp}, qd={DS_IO_STEADY_3D_IRPS}/{DS_IO_MAX_INFLIGHT_IRPS}, coalesce<={}K/gap<={}K/max={}, inflate_workers={workers}, 3D steady={steady_3d_cap}/{workers} burst={burst_3d_cap}/{workers} enter={DS_BURST_HOLD_ENTER_READS}r/{}M hold={DS_BURST_HOLD_MS}ms, logical_cpus={logical_cpus}, bg-core-isolated, ZERO BCPack)",
+            DS_COALESCE_MAX_BYTES / 1024,
+            DS_COALESCE_MAX_GAP / 1024,
+            DS_COALESCE_MAX_REQS,
+            DS_BURST_HOLD_ENTER_BYTES / (1024 * 1024)
         );
     });
     Some(sched)
@@ -1326,6 +1763,724 @@ std::thread_local! {
     static WORKER_SCRATCH: RefCell<WorkerScratch> = const { RefCell::new(WorkerScratch::new()) };
 }
 
+struct IrpSubItem {
+    lane_id: u64,
+    lane_class: usize,
+    seq: u64,
+    sub_req: SubmittedRead,
+    rel_off: usize,
+    read_len: usize,
+    is_ttpf: bool,
+    is_strict_pc_v2: bool,
+    disk_guard: Option<DsDiskGuard>,
+}
+
+/// Pinned heap-allocated overlapped I/O request block for Stage 1 Win32 IOCP.
+/// `ov` MUST remain the first field (`#[repr(C)]`) so `OVERLAPPED_ENTRY.overlapped` maps directly
+/// back to `*mut IoIrp`. Recycled locally in `io_feeder_loop` (`free_irps`) for zero per-IRP allocs.
+#[repr(C)]
+struct IoIrp {
+    ov: WinOverlapped,
+    file_handle: *mut c_void,
+    skip_on_success: bool,
+    direct_uncomp: bool,
+    base_offset: u64,
+    total_len: usize,
+    done_len: usize,
+    started_at: Option<Instant>,
+    dst_ptr: *mut u8,
+    buf: Option<Vec<u8>>,
+    accounted_bytes: u64,
+    items: Vec<IrpSubItem>,
+}
+
+const _: () = assert!(std::mem::offset_of!(IoIrp, ov) == 0);
+
+impl IoIrp {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            ov: WinOverlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            },
+            file_handle: std::ptr::null_mut(),
+            skip_on_success: false,
+            direct_uncomp: false,
+            base_offset: 0,
+            total_len: 0,
+            done_len: 0,
+            started_at: None,
+            dst_ptr: std::ptr::null_mut(),
+            buf: None,
+            accounted_bytes: 0,
+            items: Vec::with_capacity(DS_COALESCE_MAX_REQS),
+        })
+    }
+
+    #[inline]
+    fn arm_next_read(&mut self) -> (u32, *mut c_void) {
+        let off = self.base_offset.wrapping_add(self.done_len as u64);
+        self.ov = WinOverlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: off as u32,
+            offset_high: (off >> 32) as u32,
+            h_event: std::ptr::null_mut(),
+        };
+        let rem = (self.total_len - self.done_len).min(0x4000_0000) as u32;
+        let ptr = unsafe { self.dst_ptr.add(self.done_len) }.cast::<c_void>();
+        (rem, ptr)
+    }
+}
+
+enum IrpSubmitOutcome {
+    Pending,
+    Done(Result<(), HRESULT>, bool), // (result, was_sync_hit)
+}
+
+fn submit_or_continue_irp(irp: &mut Box<IoIrp>, initial_sync_possible: bool) -> IrpSubmitOutcome {
+    let mut sync_hit = initial_sync_possible;
+    loop {
+        if irp.done_len >= irp.total_len {
+            return IrpSubmitOutcome::Done(Ok(()), sync_hit);
+        }
+        let (to_read, ptr) = irp.arm_next_read();
+        let mut nread: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                irp.file_handle,
+                ptr,
+                to_read,
+                &mut nread,
+                &mut irp.ov as *mut WinOverlapped,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(0) as u32;
+            if err == WIN32_ERROR_IO_PENDING {
+                return IrpSubmitOutcome::Pending;
+            }
+            if err == WIN32_ERROR_HANDLE_EOF {
+                return IrpSubmitOutcome::Done(Err(ERROR_HANDLE_EOF_HR), false);
+            }
+            return IrpSubmitOutcome::Done(Err((0x8007_0000 | (err & 0xFFFF)) as i32), false);
+        }
+        if !irp.skip_on_success {
+            // Kernel will still deliver a completion packet to the IOCP.
+            return IrpSubmitOutcome::Pending;
+        }
+        if nread == 0 && irp.ov.internal_high > 0 {
+            nread = irp.ov.internal_high as u32;
+        }
+        if nread == 0 {
+            return IrpSubmitOutcome::Done(Err(ERROR_HANDLE_EOF_HR), sync_hit);
+        }
+        irp.done_len = irp.done_len.saturating_add(nread as usize).min(irp.total_len);
+        if irp.done_len >= irp.total_len {
+            return IrpSubmitOutcome::Done(Ok(()), sync_hit);
+        }
+        sync_hit = false;
+    }
+}
+
+fn finalize_irp(
+    sched: &'static Scheduler,
+    irp: &mut Box<IoIrp>,
+    res: Result<(), HRESULT>,
+    sync_hit: bool,
+    inflight_qd_before: usize,
+) {
+    let n_items = irp.items.len().max(1);
+    let irp_us = irp
+        .started_at
+        .map_or(0, |t0| t0.elapsed().as_micros() as u64);
+    let total_b = irp.total_len as u64;
+    if res.is_ok() {
+        DS_DISK_COMPLETED_REQS.fetch_add(n_items as u64, Ordering::Relaxed);
+        DS_DISK_READ_BYTES.fetch_add(total_b, Ordering::Relaxed);
+        if crate::pc_platform::stutter_log_enabled() {
+            crate::pc_platform::native_note_platform_io(10, total_b, irp_us);
+        }
+    }
+    if diag_ds_stream_enabled() {
+        diag_ds_note_io_irp(n_items, sync_hit, inflight_qd_before.max(1));
+    }
+
+    if irp.direct_uncomp {
+        // Single uncompressed direct-to-RAM read: complete right here with ZERO Stage 2 hop!
+        let Some(mut item) = irp.items.pop() else {
+            return;
+        };
+        let req = &item.sub_req.req;
+        let dst_len = req.destination_size as u64;
+        if res.is_ok() {
+            DS_COMPLETED_REQS.fetch_add(1, Ordering::Relaxed);
+            TOTAL_READ_BYTES.fetch_add(dst_len, Ordering::Relaxed);
+            crate::pc_platform::native_note_dstorage_io();
+        } else if let Err(hr) = res {
+            static DS_ERR_LOG: AtomicU64 = AtomicU64::new(0);
+            if DS_ERR_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
+                pc_log!(
+                    "WARN: DStorage direct request FAILED hr={:#x} opts={:#x} dst={:?} dst_sz={} src_sz={} off={:#x}",
+                    hr as u32, req.options, req.destination, req.destination_size, req.source_size, req.offset
+                );
+            }
+        }
+        let diag_on = diag_ds_stream_enabled();
+        let e2e_us = item
+            .sub_req
+            .submitted_at
+            .map_or(0, |t_sub| t_sub.elapsed().as_micros() as u64);
+        let q_wait_us = match (irp.started_at, item.sub_req.submitted_at) {
+            (Some(ts), Some(t_sub)) => ts.saturating_duration_since(t_sub).as_micros() as u64,
+            _ => 0,
+        };
+        let sample = diag_on.then(|| ReqDiagSample {
+            is_zlib: false,
+            rfc1950_ok: false,
+            raw_fb_ok: false,
+            is_page: false,
+            is_mem: false,
+            is_ttpf: item.is_ttpf,
+            disk_bytes: item.read_len as u64,
+            dec_bytes: 0,
+            raw_bytes: item.read_len as u64,
+            disk_us: irp_us,
+            zlib_us: 0,
+            page_us: 0,
+        });
+        drop(item.disk_guard.take());
+        let mut g = sched.lanes.lock();
+        g.queued_reads = g.queued_reads.saturating_sub(1);
+        g.queued_bytes = g.queued_bytes.saturating_sub(dst_len);
+        let _ = g.refresh_burst();
+        if let Some(lane) = g.lanes.get_mut(&item.lane_id) {
+            lane.running.remove(&item.seq);
+            if let Err(hr) = res {
+                lane.failures.insert(item.seq, hr);
+            }
+            lane.flush();
+        }
+        if g.has_finished_waiters() {
+            sched.finished.notify_all();
+        }
+        let diag_snap = sample.as_ref().map(|_| {
+            let cap_now = current_active_worker_cap(
+                sched.total_workers,
+                sched.logical_cpus,
+                g.sync_waiters,
+                g.burst_active,
+            );
+            (
+                g.queued_reads as u64,
+                g.active_workers,
+                cap_now,
+                g.sync_waiters,
+                g.burst_active,
+            )
+        });
+        drop(g);
+        if let (Some(s), Some((cur_q, cur_run, cap_now, sw_now, burst_now))) = (sample, diag_snap) {
+            diag_ds_record_and_maybe_flush(
+                &s,
+                q_wait_us,
+                e2e_us,
+                cur_q,
+                cur_run,
+                cap_now,
+                sched.total_workers,
+                sw_now,
+                burst_now,
+            );
+        }
+        return;
+    }
+
+    let accounted = std::mem::take(&mut irp.accounted_bytes);
+    let raw_buf = irp.buf.take();
+    let per_item_disk_us = irp_us / (n_items as u64);
+
+    match res {
+        Ok(()) => {
+            let buf_arc = Arc::new(PooledPrefetchBuf::new(
+                raw_buf.unwrap_or_default(),
+                accounted,
+            ));
+            let mut g = sched.lanes.lock();
+            for item in irp.items.drain(..) {
+                g.push_ready(
+                    item.lane_class,
+                    ReadyWork {
+                        lane_id: item.lane_id,
+                        seq: item.seq,
+                        sub_req: item.sub_req,
+                        prefetched: PrefetchedData::Buf {
+                            buf: Arc::clone(&buf_arc),
+                            rel_off: item.rel_off,
+                            src_len: item.read_len,
+                            disk_us_share: per_item_disk_us,
+                            is_ttpf: item.is_ttpf,
+                            is_strict_pc_v2: item.is_strict_pc_v2,
+                        },
+                        _disk_guard: item.disk_guard,
+                    },
+                );
+            }
+            let cap = current_active_worker_cap(
+                sched.total_workers,
+                sched.logical_cpus,
+                g.sync_waiters,
+                g.burst_active,
+            );
+            if g.active_workers < cap {
+                if n_items > 1 || g.ready_count > 1 {
+                    sched.work.notify_all();
+                } else {
+                    sched.work.notify_one();
+                }
+            }
+        }
+        Err(hr) => {
+            // Release pooled prefetch buffer & backpressure bytes immediately via RAII Drop.
+            if let Some(b) = raw_buf {
+                drop(PooledPrefetchBuf::new(b, accounted));
+            }
+            let mut g = sched.lanes.lock();
+            for item in irp.items.drain(..) {
+                g.push_ready(
+                    item.lane_class,
+                    ReadyWork {
+                        lane_id: item.lane_id,
+                        seq: item.seq,
+                        sub_req: item.sub_req,
+                        prefetched: PrefetchedData::Err {
+                            hr,
+                            disk_us_share: per_item_disk_us,
+                            is_ttpf: item.is_ttpf,
+                        },
+                        _disk_guard: item.disk_guard,
+                    },
+                );
+            }
+            sched.work.notify_all();
+        }
+    }
+}
+
+/// Stage 1 dedicated Win32 IOCP async I/O feeder (`pc-dstorage-io`).
+/// Keeps up to `DS_IO_MAX_INFLIGHT_IRPS` (32) overlapped `ReadFile` IRPs in flight on NVMe,
+/// coalesces consecutive same-file contiguous/near-contiguous chunks (up to 256 KiB / 16 reqs),
+/// and hands prefetched spans directly to Stage 2 parallel `zlib` inflate workers.
+fn io_feeder_loop(sched: &'static Scheduler) {
+    IS_DS_BG_WORKER.with(|c| c.set(true));
+    let _ = crate::pc_audio::apply_bg_worker_affinity();
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    }
+    let iocp = sched.iocp.0;
+    let mut free_irps: Vec<Box<IoIrp>> = (0..DS_IO_MAX_INFLIGHT_IRPS)
+        .map(|_| IoIrp::new())
+        .collect();
+    let mut inflight_irps: usize = 0;
+    let mut entries = [WinOverlappedEntry {
+        completion_key: 0,
+        overlapped: std::ptr::null_mut(),
+        internal: 0,
+        bytes_transferred: 0,
+    }; DS_IO_MAX_INFLIGHT_IRPS];
+
+    loop {
+        // 1. Fill NVMe queue up to adaptive QD cap (12 in quiet steady 3D, 32 in warp/burst/sync)
+        //    within the bounded 24 MiB prefetch RAM budget.
+        let mut backpressured = false;
+        while inflight_irps < DS_IO_MAX_INFLIGHT_IRPS {
+            if DS_PREFETCH_INFLIGHT_BYTES.load(Ordering::Acquire) >= DS_IO_MAX_PREFETCH_BYTES {
+                backpressured = true;
+                break;
+            }
+            enum PopAction {
+                Empty,
+                BypassReady,
+                DiskIrp(Box<IoIrp>),
+            }
+
+            let action = {
+                let mut g = sched.lanes.lock();
+                g.io_needs_wake = false;
+                let qd_cap = ds_io_qd_cap_eval(
+                    DS_ACTIVE_3D.load(Ordering::Acquire),
+                    g.burst_active,
+                    g.sync_waiters,
+                );
+                if inflight_irps >= qd_cap {
+                    PopAction::Empty
+                } else {
+                let chosen_id = pick_next_lane_id_from_iter(
+                    g.lanes
+                        .iter()
+                        .map(|(&id, l)| (id, l.class, l.reads.front().map(|&(s, _)| s))),
+                );
+                match chosen_id {
+                    None => {
+                        // Always arm wake so newly submitted reads immediately fill remaining NVMe
+                        // QD slots instead of waiting behind an in-flight IRP.
+                        g.io_needs_wake = true;
+                        PopAction::Empty
+                    }
+                    Some(id) => {
+                        if diag_ds_stream_enabled() {
+                            diag_ds_note_queue_snapshot(&g, Some(id));
+                        }
+                        let (lane_class, first_status_seq, first_peek) = {
+                            let lane = g.lanes.get(&id).unwrap();
+                            let fss = lane.statuses.front().map(|&(s, _)| s);
+                            let fp = lane.reads.front().map(|&(s, ref sr)| (s, sr.req));
+                            (lane.class, fss, fp)
+                        };
+                        let Some((seq0, r0)) = first_peek else {
+                            continue;
+                        };
+                        let is_mem0 = (r0.options & OPT_MEM_SRC) != 0;
+                        let is_bcpack0 = (r0.options & OPT_BCPACK_MASK) != 0;
+                        let is_zlib0 = (r0.options & OPT_ZLIB) != 0;
+                        let is_page0 = (r0.options & OPT_PAGE_DEST) != 0;
+                        let read_len0 = if is_zlib0 {
+                            r0.source_size as usize
+                        } else {
+                            (r0.destination_size as usize).min(r0.source_size as usize)
+                        };
+                        let can_disk0 = !is_mem0
+                            && !is_bcpack0
+                            && !r0.source.is_null()
+                            && !r0.destination.is_null()
+                            && r0.destination_size > 0
+                            && read_len0 > 0;
+                        if !can_disk0 {
+                            let (seq, sr) = g.lanes.get_mut(&id).unwrap().reads.pop_front().unwrap();
+                            g.lanes.get_mut(&id).unwrap().running.insert(seq);
+                            g.push_ready(
+                                lane_class,
+                                ReadyWork {
+                                    lane_id: id,
+                                    seq,
+                                    sub_req: sr,
+                                    prefetched: PrefetchedData::None,
+                                    _disk_guard: None,
+                                },
+                            );
+                            let cap = current_active_worker_cap(
+                                sched.total_workers,
+                                sched.logical_cpus,
+                                g.sync_waiters,
+                                g.burst_active,
+                            );
+                            if g.active_workers < cap {
+                                sched.work.notify_one();
+                            }
+                            PopAction::BypassReady
+                        } else {
+                            let ds_file0 = unsafe { &*(r0.source.cast::<DsFile>()) };
+                            let iocp_st = ds_file0.handle.ensure_iocp(iocp);
+                            if iocp_st == IOCP_STATE_SYNC_ONLY {
+                                let (seq, sr) =
+                                    g.lanes.get_mut(&id).unwrap().reads.pop_front().unwrap();
+                                g.lanes.get_mut(&id).unwrap().running.insert(seq);
+                                g.push_ready(
+                                    lane_class,
+                                    ReadyWork {
+                                        lane_id: id,
+                                        seq,
+                                        sub_req: sr,
+                                        prefetched: PrefetchedData::None,
+                                        _disk_guard: None,
+                                    },
+                                );
+                                sched.work.notify_one();
+                                PopAction::BypassReady
+                            } else {
+                                let (is_ttpf0, is_v2_0, v2_err0) = match ds_file0.ttpf {
+                                    DsTtpfFormat::NotTtpf => (false, false, Ok(())),
+                                    DsTtpfFormat::LegacyV1_0x50 => (true, false, Ok(())),
+                                    DsTtpfFormat::PcNativeV2 { ref pack, .. } => (
+                                        true,
+                                        true,
+                                        validate_ds_request_on_v2(
+                                            pack,
+                                            r0.offset,
+                                            r0.source_size as usize,
+                                            r0.destination_size as usize,
+                                            r0.options,
+                                        ),
+                                    ),
+                                };
+                                if let Err(hr) = v2_err0 {
+                                    let (seq, sr) =
+                                        g.lanes.get_mut(&id).unwrap().reads.pop_front().unwrap();
+                                    g.lanes.get_mut(&id).unwrap().running.insert(seq);
+                                    g.push_ready(
+                                        lane_class,
+                                        ReadyWork {
+                                            lane_id: id,
+                                            seq,
+                                            sub_req: sr,
+                                            prefetched: PrefetchedData::Err {
+                                                hr,
+                                                disk_us_share: 0,
+                                                is_ttpf: true,
+                                            },
+                                            _disk_guard: None,
+                                        },
+                                    );
+                                    sched.work.notify_one();
+                                    PopAction::BypassReady
+                                } else {
+                                    let mut irp =
+                                        free_irps.pop().unwrap_or_else(IoIrp::new);
+                                    irp.items.clear();
+                                    irp.file_handle = ds_file0.handle.raw();
+                                    irp.skip_on_success = iocp_st == IOCP_STATE_SKIP_ON_SUCCESS;
+                                    irp.base_offset = r0.offset;
+                                    irp.done_len = 0;
+
+                                    let lane = g.lanes.get_mut(&id).unwrap();
+                                    let (s0, sr0) = lane.reads.pop_front().unwrap();
+                                    debug_assert_eq!(s0, seq0);
+                                    lane.running.insert(s0);
+                                    let mut group_end = r0.offset.saturating_add(read_len0 as u64);
+                                    irp.items.push(IrpSubItem {
+                                        lane_id: id,
+                                        lane_class,
+                                        seq: s0,
+                                        sub_req: sr0,
+                                        rel_off: 0,
+                                        read_len: read_len0,
+                                        is_ttpf: is_ttpf0,
+                                        is_strict_pc_v2: is_v2_0,
+                                        disk_guard: Some(DsDiskGuard::enter()),
+                                    });
+
+                                    // Coalesce consecutive same-file contiguous/near-contiguous chunks
+                                    // on this lane without crossing a lane Status barrier.
+                                    let r0_can_coalesce = is_zlib0
+                                        || is_page0
+                                        || (read_len0 as u64) <= DS_COALESCE_UNCOMP_MAX_BYTES;
+                                    if r0_can_coalesce {
+                                        let group_file = r0.source as usize;
+                                        while let Some(&(next_seq, ref next_sr)) =
+                                            lane.reads.front()
+                                        {
+                                            let nr = &next_sr.req;
+                                            let n_mem = (nr.options & OPT_MEM_SRC) != 0;
+                                            let n_bc = (nr.options & OPT_BCPACK_MASK) != 0;
+                                            let n_z = (nr.options & OPT_ZLIB) != 0;
+                                            let n_pg = (nr.options & OPT_PAGE_DEST) != 0;
+                                            let n_len = if n_z {
+                                                nr.source_size as usize
+                                            } else {
+                                                (nr.destination_size as usize)
+                                                    .min(nr.source_size as usize)
+                                            };
+                                            let n_buf = !n_mem
+                                                && !n_bc
+                                                && !nr.destination.is_null()
+                                                && nr.destination_size > 0
+                                                && (n_z
+                                                    || n_pg
+                                                    || (n_len as u64)
+                                                        <= DS_COALESCE_UNCOMP_MAX_BYTES);
+                                            if !can_coalesce_disk_read(
+                                                group_file,
+                                                irp.base_offset,
+                                                group_end,
+                                                irp.items.len(),
+                                                nr.source as usize,
+                                                nr.offset,
+                                                n_len as u64,
+                                                n_buf,
+                                                next_seq,
+                                                first_status_seq,
+                                            ) {
+                                                break;
+                                            }
+                                            if let DsTtpfFormat::PcNativeV2 { ref pack, .. } =
+                                                ds_file0.ttpf
+                                            {
+                                                if validate_ds_request_on_v2(
+                                                    pack,
+                                                    nr.offset,
+                                                    nr.source_size as usize,
+                                                    nr.destination_size as usize,
+                                                    nr.options,
+                                                )
+                                                .is_err()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                            let (ns, nsr) = lane.reads.pop_front().unwrap();
+                                            lane.running.insert(ns);
+                                            let rel_off = (nsr.req.offset - irp.base_offset) as usize;
+                                            group_end = nsr
+                                                .req
+                                                .offset
+                                                .saturating_add(n_len as u64);
+                                            irp.items.push(IrpSubItem {
+                                                lane_id: id,
+                                                lane_class,
+                                                seq: ns,
+                                                sub_req: nsr,
+                                                rel_off,
+                                                read_len: n_len,
+                                                is_ttpf: is_ttpf0,
+                                                is_strict_pc_v2: is_v2_0,
+                                                disk_guard: Some(DsDiskGuard::enter()),
+                                            });
+                                        }
+                                    }
+
+                                    let span_len = (group_end - irp.base_offset) as usize;
+                                    irp.total_len = span_len;
+                                    irp.direct_uncomp =
+                                        irp.items.len() == 1 && !is_zlib0 && !is_page0;
+                                    PopAction::DiskIrp(irp)
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            };
+
+            match action {
+                PopAction::Empty => break,
+                PopAction::BypassReady => continue,
+                PopAction::DiskIrp(mut irp) => {
+                    if irp.direct_uncomp {
+                        irp.buf = None;
+                        irp.accounted_bytes = 0;
+                        irp.dst_ptr = irp.items[0].sub_req.req.destination.cast::<u8>();
+                    } else {
+                        let span_len = irp.total_len;
+                        let mut b = prefetch_buf_pool().lock().acquire(span_len);
+                        irp.dst_ptr = b.as_mut_ptr();
+                        irp.buf = Some(b);
+                        irp.accounted_bytes = span_len as u64;
+                        DS_PREFETCH_INFLIGHT_BYTES
+                            .fetch_add(irp.accounted_bytes, Ordering::SeqCst);
+                    }
+                    irp.started_at = (diag_ds_stream_enabled()
+                        || crate::pc_platform::stutter_log_enabled())
+                    .then(Instant::now);
+
+                    match submit_or_continue_irp(&mut irp, true) {
+                        IrpSubmitOutcome::Pending => {
+                            inflight_irps += 1;
+                            // Leak Box pointer into kernel until IOCP delivers `lpOverlapped`.
+                            let _raw = Box::into_raw(irp);
+                        }
+                        IrpSubmitOutcome::Done(res, sync_hit) => {
+                            finalize_irp(sched, &mut irp, res, sync_hit, inflight_irps + 1);
+                            if free_irps.len() < DS_IO_MAX_INFLIGHT_IRPS {
+                                free_irps.push(irp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. If paused due to prefetch RAM backpressure, arm wake flag so Stage 2 releases resume
+        //    Stage 1 immediately once prefetch bytes drop below `DS_IO_RESUME_PREFETCH_BYTES`.
+        if backpressured {
+            DS_IO_BACKPRESSURED.store(true, Ordering::SeqCst);
+            if DS_PREFETCH_INFLIGHT_BYTES.load(Ordering::SeqCst) < DS_IO_MAX_PREFETCH_BYTES {
+                DS_IO_BACKPRESSURED.store(false, Ordering::SeqCst);
+                continue;
+            }
+        }
+
+        // 3. Reap completed NVMe IRPs (batch up to 32 per syscall) or sleep until work/wake arrives.
+        let mut removed: u32 = 0;
+        let ok = unsafe {
+            GetQueuedCompletionStatusEx(
+                iocp,
+                entries.as_mut_ptr(),
+                entries.len() as u32,
+                &mut removed,
+                WIN32_INFINITE,
+                0,
+            )
+        };
+        if ok == 0 {
+            std::thread::yield_now();
+            continue;
+        }
+        let qd_snap = inflight_irps;
+        for entry in &entries[..removed as usize] {
+            if entry.completion_key != IOCP_IRP_KEY || entry.overlapped.is_null() {
+                continue;
+            }
+            inflight_irps = inflight_irps.saturating_sub(1);
+            let mut irp = unsafe { Box::from_raw(entry.overlapped.cast::<IoIrp>()) };
+            let mut nread: u32 = 0;
+            let got = unsafe { GetOverlappedResult(irp.file_handle, &irp.ov, &mut nread, 0) };
+            let step_res = if got != 0 {
+                if nread == 0 {
+                    Err(ERROR_HANDLE_EOF_HR)
+                } else {
+                    irp.done_len = irp
+                        .done_len
+                        .saturating_add(nread as usize)
+                        .min(irp.total_len);
+                    Ok(())
+                }
+            } else {
+                let err = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(0) as u32;
+                if err == WIN32_ERROR_HANDLE_EOF {
+                    Err(ERROR_HANDLE_EOF_HR)
+                } else {
+                    Err((0x8007_0000 | (err & 0xFFFF)) as i32)
+                }
+            };
+            match step_res {
+                Ok(()) if irp.done_len < irp.total_len => {
+                    match submit_or_continue_irp(&mut irp, false) {
+                        IrpSubmitOutcome::Pending => {
+                            inflight_irps += 1;
+                            let _raw = Box::into_raw(irp);
+                        }
+                        IrpSubmitOutcome::Done(res, _) => {
+                            finalize_irp(sched, &mut irp, res, false, qd_snap);
+                            if free_irps.len() < DS_IO_MAX_INFLIGHT_IRPS {
+                                free_irps.push(irp);
+                            }
+                        }
+                    }
+                }
+                Ok(()) => {
+                    finalize_irp(sched, &mut irp, Ok(()), false, qd_snap);
+                    if free_irps.len() < DS_IO_MAX_INFLIGHT_IRPS {
+                        free_irps.push(irp);
+                    }
+                }
+                Err(hr) => {
+                    finalize_irp(sched, &mut irp, Err(hr), false, qd_snap);
+                    if free_irps.len() < DS_IO_MAX_INFLIGHT_IRPS {
+                        free_irps.push(irp);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: usize) {
     IS_DS_BG_WORKER.with(|c| c.set(true));
     unsafe {
@@ -1333,6 +2488,7 @@ fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: us
     }
     let _ = crate::pc_audio::apply_bg_worker_affinity();
     let mut cur_prio_normal = false;
+    let use_iocp = !sched.iocp.0.is_null();
     let mut g = sched.lanes.lock();
     loop {
         let cap = current_active_worker_cap(
@@ -1342,7 +2498,7 @@ fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: us
             g.burst_active,
         );
         if g.active_workers >= cap {
-            if cur_prio_normal && !g.burst_active && g.sync_waiters == 0 {
+            if cur_prio_normal && DS_ACTIVE_3D.load(Ordering::Relaxed) && g.sync_waiters == 0 {
                 drop(g);
                 unsafe {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -1354,15 +2510,36 @@ fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: us
             sched.work.wait(&mut g);
             continue;
         }
-        // Pick highest priority class (2 > 1 > 0), then globally oldest seq (FIFO across equal lanes).
-        let chosen_id = pick_next_lane_id_from_iter(
-            g.lanes
-                .iter()
-                .map(|(&id, l)| (id, l.class, l.reads.front().map(|&(s, _)| s))),
-        );
 
-        let Some(id) = chosen_id else {
-            if cur_prio_normal && !g.burst_active && g.sync_waiters == 0 {
+        let work_item = if use_iocp {
+            g.pop_ready()
+        } else {
+            let chosen_id = pick_next_lane_id_from_iter(
+                g.lanes
+                    .iter()
+                    .map(|(&id, l)| (id, l.class, l.reads.front().map(|&(s, _)| s))),
+            );
+            chosen_id.and_then(|id| {
+                if diag_ds_stream_enabled() {
+                    diag_ds_note_queue_snapshot(&g, Some(id));
+                }
+                g.lanes.get_mut(&id).and_then(|lane| {
+                    lane.reads.pop_front().map(|(seq, sub_req)| {
+                        lane.running.insert(seq);
+                        ReadyWork {
+                            lane_id: id,
+                            seq,
+                            sub_req,
+                            prefetched: PrefetchedData::None,
+                            _disk_guard: None,
+                        }
+                    })
+                })
+            })
+        };
+
+        let Some(item) = work_item else {
+            if cur_prio_normal && DS_ACTIVE_3D.load(Ordering::Relaxed) && g.sync_waiters == 0 {
                 drop(g);
                 unsafe {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -1374,28 +2551,23 @@ fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: us
             sched.work.wait(&mut g);
             continue;
         };
-        if diag_ds_stream_enabled() {
-            diag_ds_note_queue_snapshot(&g, Some(id));
-        }
-        let popped = g
-            .lanes
-            .get_mut(&id)
-            .and_then(|lane| lane.reads.pop_front().map(|item| {
-                lane.running.insert(item.0);
-                item
-            }));
-        let Some((seq, sub_req)) = popped else {
-            continue;
-        };
+
+        let id = item.lane_id;
+        let seq = item.seq;
+        let sub_req = item.sub_req;
+        let prefetched = item.prefetched;
+        let disk_guard = item._disk_guard;
+
         g.queued_reads = g.queued_reads.saturating_sub(1);
         g.queued_bytes = g
             .queued_bytes
             .saturating_sub(sub_req.req.destination_size as u64);
         let _ = g.refresh_burst();
         g.active_workers += 1;
-        let want_normal = !DS_ACTIVE_3D.load(Ordering::Relaxed)
-            || g.sync_waiters > 0
-            || g.burst_active;
+        // During active 3D keep Stage 2 inflate workers at BELOW_NORMAL even in burst mode so
+        // bursting all 8 workers drains streaming backlogs on spare CPU cycles with ZERO preemption
+        // of RAGE's NORMAL-priority main/render/REC_WRK threads.
+        let want_normal = !DS_ACTIVE_3D.load(Ordering::Relaxed) || g.sync_waiters > 0;
         drop(g);
 
         if want_normal != cur_prio_normal {
@@ -1421,7 +2593,11 @@ fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: us
         } else {
             None
         };
-        let res = execute_request_diag(&sub_req, diag_sample.as_mut());
+        let res = execute_request_prefetched_diag(&sub_req, &prefetched, diag_sample.as_mut());
+        // Drop prefetched Arc & disk_guard BEFORE taking the scheduler lock so backpressure
+        // releases promptly and `DS_DISK_INFLIGHT_REQS` decrements before `lane.flush()`.
+        drop(prefetched);
+        drop(disk_guard);
         if let Err(hr) = res {
             static DS_ERR_LOG: AtomicU64 = AtomicU64::new(0);
             if DS_ERR_LOG.fetch_add(1, Ordering::Relaxed) < 12 {
@@ -1462,10 +2638,12 @@ fn worker_loop(sched: &'static Scheduler, total_workers: usize, logical_cpus: us
         } else {
             None
         };
-        if g.active_workers + 1 < next_cap && g.queued_reads > 0 {
+        if g.active_workers + 1 < next_cap && (if use_iocp { g.ready_count > 0 } else { g.queued_reads > 0 }) {
             sched.work.notify_one();
         }
-        sched.finished.notify_all();
+        if g.has_finished_waiters() {
+            sched.finished.notify_all();
+        }
         if let (Some(sample), Some((cur_q, cur_run, cap_now, sw_now, burst_now))) =
             (diag_sample, diag_snap)
         {
@@ -1497,12 +2675,15 @@ fn read_exact_at_overlapped(
     let t_rd = crate::pc_platform::stutter_log_enabled().then(Instant::now);
     while !dst.is_empty() {
         let to_read = dst.len().min(0x4000_0000) as u32;
+        // Setting bit 0 of `h_event` is the documented Win32 mechanism preventing completion
+        // posting to the handle's IOCP if this file handle is already IOCP-associated.
+        let ov_event = ((io_event as usize) | 1) as *mut c_void;
         let mut ov = WinOverlapped {
             internal: 0,
             internal_high: 0,
             offset: offset as u32,
             offset_high: (offset >> 32) as u32,
-            h_event: io_event,
+            h_event: ov_event,
         };
         let mut nread: u32 = 0;
         let ok = unsafe {
@@ -1555,11 +2736,12 @@ fn read_exact_at_overlapped(
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn execute_request(sub: &SubmittedRead) -> Result<(), HRESULT> {
-    execute_request_diag(sub, None)
+    execute_request_prefetched_diag(sub, &PrefetchedData::None, None)
 }
 
-fn execute_request_diag(
+fn execute_request_prefetched_diag(
     sub: &SubmittedRead,
+    prefetched: &PrefetchedData,
     diag: Option<&mut ReqDiagSample>,
 ) -> Result<(), HRESULT> {
     let req = &sub.req;
@@ -1590,10 +2772,22 @@ fn execute_request_diag(
     if req.destination.is_null() || req.destination_size == 0 {
         return Ok(());
     }
+    if let PrefetchedData::Err {
+        hr,
+        disk_us_share,
+        is_ttpf,
+    } = prefetched
+    {
+        if let Some(d) = diag {
+            d.is_ttpf = *is_ttpf;
+            d.disk_us = *disk_us_share;
+        }
+        return Err(*hr);
+    }
     let _req_guard = DsReqGuard::enter();
     WORKER_SCRATCH.with(|cell| {
         let mut ws = cell.borrow_mut();
-        let res = execute_request_with_scratch(sub, &mut ws, diag);
+        let res = execute_request_with_scratch(sub, prefetched, &mut ws, diag);
         ws.trim_oversized();
         res
     })
@@ -1601,6 +2795,7 @@ fn execute_request_diag(
 
 fn execute_request_with_scratch(
     sub: &SubmittedRead,
+    prefetched: &PrefetchedData,
     ws: &mut WorkerScratch,
     mut diag: Option<&mut ReqDiagSample>,
 ) -> Result<(), HRESULT> {
@@ -1620,7 +2815,7 @@ fn execute_request_with_scratch(
     };
 
     if req.options & OPT_ZLIB != 0 {
-        // Read compressed bytes (from memory or file), then inflate with zlib-rs
+        // Read compressed bytes (from Stage 1 IOCP prefetch, memory, or fallback file), then inflate with zlib-rs
         let src_len = req.source_size as usize;
         if let Some(d) = diag.as_deref_mut() {
             d.is_zlib = true;
@@ -1628,7 +2823,24 @@ fn execute_request_with_scratch(
         }
         let _comp_guard: DsScratchGuard;
         let mut is_strict_pc_v2 = false;
-        let src_slice: &[u8] = if req.options & OPT_MEM_SRC != 0 {
+        let src_slice: &[u8] = if let PrefetchedData::Buf {
+            buf,
+            rel_off,
+            src_len: pf_len,
+            disk_us_share,
+            is_ttpf,
+            is_strict_pc_v2: pf_v2,
+        } = prefetched
+        {
+            is_strict_pc_v2 = *pf_v2;
+            if let Some(d) = diag.as_deref_mut() {
+                d.is_ttpf = *is_ttpf;
+                d.disk_bytes = *pf_len as u64;
+                d.disk_us = *disk_us_share;
+            }
+            _comp_guard = DsScratchGuard::add(0);
+            &buf.buf[*rel_off..(*rel_off + *pf_len)]
+        } else if req.options & OPT_MEM_SRC != 0 {
             if req.source.is_null() {
                 return Err(E_INVALIDARG);
             }
@@ -1699,12 +2911,28 @@ fn execute_request_with_scratch(
             }
         }
     } else {
-        // Uncompressed raw read directly into destination RAM
+        // Uncompressed raw read directly into destination RAM (or from Stage 1 coalesced prefetch)
         let copy_len = dst_len.min(req.source_size as usize);
         if let Some(d) = diag.as_deref_mut() {
             d.raw_bytes = copy_len as u64;
         }
-        if req.options & OPT_MEM_SRC != 0 {
+        if let PrefetchedData::Buf {
+            buf,
+            rel_off,
+            src_len: pf_len,
+            disk_us_share,
+            is_ttpf,
+            ..
+        } = prefetched
+        {
+            if let Some(d) = diag.as_deref_mut() {
+                d.is_ttpf = *is_ttpf;
+                d.disk_bytes = *pf_len as u64;
+                d.disk_us = *disk_us_share;
+            }
+            let n = copy_len.min(*pf_len);
+            dst_slice[..n].copy_from_slice(&buf.buf[*rel_off..(*rel_off + n)]);
+        } else if req.options & OPT_MEM_SRC != 0 {
             if req.source.is_null() {
                 return Err(E_INVALIDARG);
             }
@@ -1829,8 +3057,13 @@ impl Drop for DsQueue {
                 g.queued_bytes = g.queued_bytes.saturating_sub(dropped_bytes);
                 let _ = g.refresh_burst();
             }
-            while g.lanes.get(&self.id).is_some_and(|l| !l.running.is_empty()) {
-                sched.finished.wait(&mut g);
+            if g.lanes.get(&self.id).is_some_and(|l| !l.running.is_empty()) {
+                sched.work.notify_all();
+                g.closing_waiters += 1;
+                while g.lanes.get(&self.id).is_some_and(|l| !l.running.is_empty()) {
+                    sched.finished.wait(&mut g);
+                }
+                g.closing_waiters = g.closing_waiters.saturating_sub(1);
             }
             g.lanes.remove(&self.id);
             let _ = DS_LIVE_QUEUES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
@@ -1860,7 +3093,9 @@ fn push_cmd(this: *const DsQueue, cmd: Command) {
         if blk_t0.is_none() && diag_ds_stream_enabled() {
             blk_t0 = Some(Instant::now());
         }
+        g.push_waiters += 1;
         sched.finished.wait(&mut g);
+        g.push_waiters = g.push_waiters.saturating_sub(1);
     }
     if let Some(t0) = blk_t0 {
         diag_ds_note_push_block(t0.elapsed().as_micros() as u64);
@@ -1892,7 +3127,7 @@ fn snapshot_page_vas(r: &DsRequest) -> Option<Box<[u64]>> {
     Some(vas.into_boxed_slice())
 }
 
-fn submit_locked(g: &mut Lanes, id: u64) {
+fn submit_locked(g: &mut Lanes, id: u64) -> bool {
     let mut next_seq = g.next_seq;
     let mut added_reads = 0usize;
     let mut added_bytes = 0u64;
@@ -1921,14 +3156,20 @@ fn submit_locked(g: &mut Lanes, id: u64) {
         lane.flush();
     }
     g.next_seq = next_seq;
+    let mut wake_io = false;
     if added_reads > 0 {
         g.queued_reads = g.queued_reads.saturating_add(added_reads);
         g.queued_bytes = g.queued_bytes.saturating_add(added_bytes);
-        let _ = g.refresh_burst();
+        let entered_burst = g.refresh_burst();
+        if g.io_needs_wake || entered_burst {
+            g.io_needs_wake = false;
+            wake_io = true;
+        }
     }
     if sub_now.is_some() {
         diag_ds_note_queue_snapshot(g, None);
     }
+    wake_io
 }
 
 #[unsafe(no_mangle)]
@@ -1963,11 +3204,15 @@ pub unsafe extern "system" fn gta6_pc_ds_submit_and_status(
     let id = unsafe { (*this).id };
     let Some(sched) = scheduler() else { return };
     let mut g = sched.lanes.lock();
-    submit_locked(&mut g, id);
+    let wake_io = submit_locked(&mut g, id);
+    let use_iocp = !sched.iocp.0.is_null();
     // Native async completion: RAGE polls `gta6_pc_ds_is_complete(arr)` (`0x04f65820`/`0x000e8960`)
     // and only unpins pages after `arr[0] != E_PENDING`. Block synchronously ONLY if caller omitted `arr`.
     if arr.is_null() {
         g.sync_waiters += 1;
+        if wake_io {
+            sched.wake_io_direct();
+        }
         sched.work.notify_all();
         let t_dsw = crate::pc_platform::stutter_log_enabled().then(std::time::Instant::now);
         while g
@@ -1986,16 +3231,21 @@ pub unsafe extern "system" fn gta6_pc_ds_submit_and_status(
             }
         }
     } else {
-        let cap = current_active_worker_cap(
-            sched.total_workers,
-            sched.logical_cpus,
-            g.sync_waiters,
-            g.burst_active,
-        );
-        if g.active_workers < cap {
-            sched.work.notify_all();
+        if !use_iocp || g.ready_count > 0 {
+            let cap = current_active_worker_cap(
+                sched.total_workers,
+                sched.logical_cpus,
+                g.sync_waiters,
+                g.burst_active,
+            );
+            if g.active_workers < cap {
+                sched.work.notify_all();
+            }
         }
         drop(g);
+        if wake_io {
+            sched.wake_io_direct();
+        }
     }
 }
 
@@ -2717,5 +3967,334 @@ mod pc_v2_tests {
         ws.trim_oversized();
         assert!(ws.page_buf.capacity() <= DS_SCRATCH_KEEP_CAP);
         assert!(ws.page_buf.len() <= DS_SCRATCH_KEEP_CAP);
+    }
+
+    #[test]
+    fn ds_iocp_coalesce_and_burst_hold_policies() {
+        // Coalescing allows contiguous and <=4 KiB gap reads on the same file up to 256 KiB / 16 reqs.
+        assert!(can_coalesce_disk_read(
+            0x1000,
+            4096,
+            24_576,
+            1,
+            0x1000,
+            24_576,
+            20_480,
+            true,
+            2,
+            Some(10),
+        ));
+        assert!(can_coalesce_disk_read(
+            0x1000,
+            4096,
+            24_576,
+            1,
+            0x1000,
+            24_576 + 4096,
+            20_480,
+            true,
+            2,
+            None,
+        ));
+        // Reject gap > 4 KiB, backward/overlapping offset, different file, non-buffered, status barrier, >256 KiB, or >=16 reqs.
+        assert!(!can_coalesce_disk_read(
+            0x1000,
+            4096,
+            24_576,
+            1,
+            0x1000,
+            24_576 + 4097,
+            20_480,
+            true,
+            2,
+            None,
+        ));
+        assert!(!can_coalesce_disk_read(
+            0x1000, 4096, 24_576, 1, 0x1000, 20_000, 4096, true, 2, None
+        ));
+        assert!(!can_coalesce_disk_read(
+            0x1000, 4096, 24_576, 1, 0x2000, 24_576, 4096, true, 2, None
+        ));
+        assert!(!can_coalesce_disk_read(
+            0x1000, 4096, 24_576, 1, 0x1000, 24_576, 4096, false, 2, None
+        ));
+        assert!(!can_coalesce_disk_read(
+            0x1000,
+            4096,
+            24_576,
+            1,
+            0x1000,
+            24_576,
+            4096,
+            true,
+            10,
+            Some(10),
+        ));
+        assert!(!can_coalesce_disk_read(
+            0x1000,
+            4096,
+            4096 + DS_COALESCE_MAX_BYTES - 4096,
+            4,
+            0x1000,
+            4096 + DS_COALESCE_MAX_BYTES - 4096,
+            8192,
+            true,
+            5,
+            None,
+        ));
+        assert!(!can_coalesce_disk_read(
+            0x1000,
+            4096,
+            65_536,
+            DS_COALESCE_MAX_REQS,
+            0x1000,
+            65_536,
+            4096,
+            true,
+            17,
+            None,
+        ));
+
+        // Adaptive Stage 1 IOCP queue depth: 32 in loading/burst/sync, 12 in quiet steady 3D.
+        assert_eq!(ds_io_qd_cap_eval(false, false, 0), DS_IO_MAX_INFLIGHT_IRPS);
+        assert_eq!(ds_io_qd_cap_eval(true, true, 0), DS_IO_MAX_INFLIGHT_IRPS);
+        assert_eq!(ds_io_qd_cap_eval(true, false, 1), DS_IO_MAX_INFLIGHT_IRPS);
+        assert_eq!(ds_io_qd_cap_eval(true, false, 0), DS_IO_STEADY_3D_IRPS);
+
+        // Burst hold-time hysteresis: enters at >=96 reads or >=8 MiB, holds across brief dips for 120ms, then exits at <=24 reads & <=2 MiB.
+        let t0 = Instant::now();
+        assert_eq!(
+            ds_burst_next_state_with_hold(false, 95, 7 * 1024 * 1024, t0, None),
+            (false, None)
+        );
+        let (b1, h1) = ds_burst_next_state_with_hold(false, 96, 0, t0, None);
+        assert!(b1);
+        assert_eq!(h1, Some(t0 + Duration::from_millis(DS_BURST_HOLD_MS)));
+        // Brief dip below exit threshold at +60ms stays in burst without extending deadline.
+        let t1 = t0 + Duration::from_millis(60);
+        let (b2, h2) = ds_burst_next_state_with_hold(b1, 4, 0, t1, h1);
+        assert!(b2);
+        assert_eq!(h2, h1);
+        // Sustained backlog >24 reads at +80ms refreshes hold deadline.
+        let t2 = t0 + Duration::from_millis(80);
+        let (b3, h3) = ds_burst_next_state_with_hold(b2, 30, 0, t2, h2);
+        assert!(b3);
+        assert_eq!(h3, Some(t2 + Duration::from_millis(DS_BURST_HOLD_MS)));
+        // Once past refreshed hold deadline with <=24 reads & <=2 MiB, exits cleanly.
+        let t3 = t2 + Duration::from_millis(DS_BURST_HOLD_MS);
+        assert_eq!(
+            ds_burst_next_state_with_hold(b3, 24, 2 * 1024 * 1024, t3, h3),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn ds_iocp_two_stage_queue_end_to_end_coalesced_zlib_direct_and_eof() {
+        let dir = temp_dir("iocp_e2e");
+        let path = dir.join("iocp_stream.rpf");
+
+        // Build 24 consecutive 4 KiB-aligned zlib-compressed 32 KiB chunks + 4 raw 80 KiB blocks
+        // (raw blocks >64 KiB exercise the direct-to-RAM Stage 1 zero-copy completion path).
+        const N_ZLIB: usize = 24;
+        const UNCOMP_SZ: usize = 32 * 1024;
+        const N_RAW: usize = 4;
+        const RAW_SZ: usize = 80 * 1024;
+
+        let mut file_bytes: Vec<u8> = Vec::new();
+        let mut z_meta: Vec<(u64, usize, Vec<u8>)> = Vec::with_capacity(N_ZLIB);
+        let mut raw_meta: Vec<(u64, usize, Vec<u8>)> = Vec::with_capacity(N_RAW);
+
+        for i in 0..N_ZLIB {
+            let mut plain = vec![0u8; UNCOMP_SZ];
+            for (j, b) in plain.iter_mut().enumerate() {
+                *b = ((i * 31 + (j >> 4) * 7 + (j & 3)) & 0xFF) as u8;
+            }
+            let mut comp = vec![0u8; zlib_rs::compress_bound(UNCOMP_SZ)];
+            let clen = zlib_rs::compress_slice(&mut comp, &plain, zlib_rs::DeflateConfig::new(1))
+                .0
+                .len();
+            let off = file_bytes.len() as u64;
+            file_bytes.extend_from_slice(&comp[..clen]);
+            let pad = (4096 - (file_bytes.len() % 4096)) % 4096;
+            file_bytes.resize(file_bytes.len() + pad, 0);
+            z_meta.push((off, clen, plain));
+        }
+        for i in 0..N_RAW {
+            let mut plain = vec![0u8; RAW_SZ];
+            for (j, b) in plain.iter_mut().enumerate() {
+                *b = ((0xA0 + i * 17 + (j * 13)) & 0xFF) as u8;
+            }
+            let off = file_bytes.len() as u64;
+            file_bytes.extend_from_slice(&plain);
+            raw_meta.push((off, RAW_SZ, plain));
+        }
+        std::fs::write(&path, &file_bytes).unwrap();
+
+        let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        let mut ds_file: *mut DsFile = std::ptr::null_mut();
+        assert_eq!(unsafe { gta6_pc_ds_open_file(wide.as_ptr(), &mut ds_file) }, S_OK);
+        assert!(!ds_file.is_null());
+
+        let qdesc = QueueDesc {
+            source_type: 0,
+            capacity: 256,
+            priority: 1,
+            name: c"test_iocp_e2e".as_ptr(),
+            unknown: 0,
+        };
+        let mut q: *mut DsQueue = std::ptr::null_mut();
+        assert_eq!(unsafe { gta6_pc_ds_create_queue(&qdesc, &mut q) }, S_OK);
+        assert!(!q.is_null());
+
+        // Batch 1: 12 contiguous zlib chunks + 2 direct uncompressed reads behind status1.
+        let mut z_out: Vec<Vec<u8>> = (0..N_ZLIB).map(|_| vec![0u8; UNCOMP_SZ]).collect();
+        let mut raw_out: Vec<Vec<u8>> = (0..N_RAW).map(|_| vec![0u8; RAW_SZ]).collect();
+        let st1 = gta6_pc_ds_create_status(1);
+        let st2 = gta6_pc_ds_create_status(1);
+
+        for i in 0..12 {
+            let (off, clen, _) = &z_meta[i];
+            let req = DsRequest {
+                options: OPT_ZLIB,
+                destination: z_out[i].as_mut_ptr().cast(),
+                page_offset: 0,
+                destination_size: UNCOMP_SZ as u32,
+                source: ds_file.cast(),
+                offset: *off,
+                source_size: *clen as u32,
+                intermediate_size: 0,
+                tag: i as u64,
+                name: std::ptr::null(),
+            };
+            unsafe { gta6_pc_ds_enqueue_read(q, &req) };
+        }
+        for i in 0..2 {
+            let (off, rlen, _) = &raw_meta[i];
+            let req = DsRequest {
+                options: 0,
+                destination: raw_out[i].as_mut_ptr().cast(),
+                page_offset: 0,
+                destination_size: *rlen as u32,
+                source: ds_file.cast(),
+                offset: *off,
+                source_size: *rlen as u32,
+                intermediate_size: 0,
+                tag: (100 + i) as u64,
+                name: std::ptr::null(),
+            };
+            unsafe { gta6_pc_ds_enqueue_read(q, &req) };
+        }
+        unsafe { gta6_pc_ds_submit_and_status(q, st1) };
+
+        // Batch 2: remaining 12 contiguous zlib chunks + 2 raw reads behind status2.
+        for i in 12..N_ZLIB {
+            let (off, clen, _) = &z_meta[i];
+            let req = DsRequest {
+                options: OPT_ZLIB,
+                destination: z_out[i].as_mut_ptr().cast(),
+                page_offset: 0,
+                destination_size: UNCOMP_SZ as u32,
+                source: ds_file.cast(),
+                offset: *off,
+                source_size: *clen as u32,
+                intermediate_size: 0,
+                tag: i as u64,
+                name: std::ptr::null(),
+            };
+            unsafe { gta6_pc_ds_enqueue_read(q, &req) };
+        }
+        for i in 2..N_RAW {
+            let (off, rlen, _) = &raw_meta[i];
+            let req = DsRequest {
+                options: 0,
+                destination: raw_out[i].as_mut_ptr().cast(),
+                page_offset: 0,
+                destination_size: *rlen as u32,
+                source: ds_file.cast(),
+                offset: *off,
+                source_size: *rlen as u32,
+                intermediate_size: 0,
+                tag: (100 + i) as u64,
+                name: std::ptr::null(),
+            };
+            unsafe { gta6_pc_ds_enqueue_read(q, &req) };
+        }
+        unsafe { gta6_pc_ds_submit_and_status(q, st2) };
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !unsafe { gta6_pc_ds_is_complete(st1) && gta6_pc_ds_is_complete(st2) } {
+            assert!(Instant::now() < deadline, "IOCP 2-stage queue timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(unsafe { (*st1).entries[0].load(Ordering::Acquire) }, S_OK);
+        assert_eq!(unsafe { (*st2).entries[0].load(Ordering::Acquire) }, S_OK);
+        for i in 0..N_ZLIB {
+            assert_eq!(z_out[i], z_meta[i].2, "zlib chunk {i} mismatch");
+        }
+        for i in 0..N_RAW {
+            assert_eq!(raw_out[i], raw_meta[i].2, "raw block {i} mismatch");
+        }
+
+        // Batch 3: verify fallback direct `execute_request` on the SAME IOCP-associated handle does
+        // NOT post bogus completion packets to IOCP (bit 0 of hEvent set!).
+        let mut fb_dst = vec![0u8; RAW_SZ];
+        let fb_sub = SubmittedRead {
+            req: DsRequest {
+                options: 0,
+                destination: fb_dst.as_mut_ptr().cast(),
+                page_offset: 0,
+                destination_size: RAW_SZ as u32,
+                source: ds_file.cast(),
+                offset: raw_meta[0].0,
+                source_size: RAW_SZ as u32,
+                intermediate_size: 0,
+                tag: 999,
+                name: std::ptr::null(),
+            },
+            page_vas: None,
+            submitted_at: None,
+        };
+        assert_eq!(execute_request(&fb_sub), Ok(()));
+        assert_eq!(fb_dst, raw_meta[0].2);
+
+        // Batch 4: EOF error propagates cleanly through Stage 1 IOCP into StatusArray.
+        let mut eof_buf = vec![0u8; 4096];
+        let st_eof = gta6_pc_ds_create_status(1);
+        let eof_req = DsRequest {
+            options: 0,
+            destination: eof_buf.as_mut_ptr().cast(),
+            page_offset: 0,
+            destination_size: 4096,
+            source: ds_file.cast(),
+            offset: file_bytes.len() as u64,
+            source_size: 4096,
+            intermediate_size: 0,
+            tag: 1000,
+            name: std::ptr::null(),
+        };
+        unsafe {
+            gta6_pc_ds_enqueue_read(q, &eof_req);
+            gta6_pc_ds_submit_and_status(q, st_eof);
+        }
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while !unsafe { gta6_pc_ds_is_complete(st_eof) } {
+            assert!(Instant::now() < deadline2, "IOCP EOF status timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            unsafe { (*st_eof).entries[0].load(Ordering::Acquire) },
+            ERROR_HANDLE_EOF_HR
+        );
+
+        unsafe {
+            gta6_pc_ds_destroy_status(st1);
+            gta6_pc_ds_destroy_status(st2);
+            gta6_pc_ds_destroy_status(st_eof);
+            gta6_pc_ds_destroy_queue(q);
+            drop(Box::from_raw(ds_file));
+        }
+        assert_eq!(DS_PREFETCH_INFLIGHT_BYTES.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

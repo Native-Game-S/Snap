@@ -264,7 +264,6 @@ pub enum FrameGenMode {
     Fsr3Fg = 1,
     /// NVIDIA DLSS Frame Generation, 1 generated frame per rendered frame.
     DlssG2 = 2,
-    /// DLSS Multi Frame Generation, 2 to 5 generated frames (as far as the driver allows).
     DlssG3 = 3,
     DlssG4 = 4,
     DlssG5 = 5,

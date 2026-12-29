@@ -3305,6 +3305,26 @@ pub fn estimate_vram_delta_mb(draft: &PcSettingsFlatC, baseline: &PcSettingsFlat
     delta.round() as i32
 }
 
+/// Resolution-aware VRAM estimate for Frame Generation:
+/// - AMD FSR FG (`1`): ~120 MiB
+/// - NVIDIA DLSS-G (`2..=6`): Streamline 2.14 empirical table (~272 MiB @ 1080p, ~489 MiB @ 1440p, ~725 MiB @ 4K).
+fn estimate_fg_vram_mb(fg_mode: u32, width: u32, height: u32) -> f32 {
+    match fg_mode {
+        0 => 0.0,
+        1 => 120.0,
+        _ => {
+            let px = u64::from(width) * u64::from(height);
+            if px <= 1920 * 1080 {
+                272.0
+            } else if px <= 2560 * 1440 {
+                489.0
+            } else {
+                725.0
+            }
+        }
+    }
+}
+
 /// Pure unit-testable 15-second display/resolution rollback state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayPrevState {
@@ -3856,7 +3876,7 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     streamline::set_live_reflex_mode(ReflexMode::from_u32(flat.reflex_mode));
     streamline::set_live_dlss_preset(DlssPreset::from_u32(flat.dlss_preset));
 
-    // Update live FSR / render scale config
+    // Update live FSR / DLSS / render scale config
     if upscale_changed {
         let mode = UpscaleMode::from_u32(flat.upscale_mode);
         let scale_cfg = u32_to_upscale_quality(flat.upscale_quality)

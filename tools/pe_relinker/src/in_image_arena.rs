@@ -689,7 +689,7 @@ pub fn discover_dropped_import_rdata_caves(
     let mut caves = Vec::new();
     for (s, e) in merged {
         let aligned_s = align_up(s, 2);
-        if e.saturating_sub(aligned_s) < 24 {
+        if e.saturating_sub(aligned_s) < 16 {
             continue;
         }
         if let Some(off) = rva_to_off(sections, aligned_s) {
@@ -714,7 +714,7 @@ pub fn lz77_compress(src: &[u8]) -> Vec<u8> {
     const MAX_MATCH: usize = 130;
     const HASH_BITS: usize = 14;
     const HASH_SIZE: usize = 1 << HASH_BITS;
-    const MAX_CHAIN: usize = 32;
+    const MAX_CHAIN: usize = 256;
 
     let mut out = Vec::with_capacity(src.len());
     let mut head = vec![u32::MAX; HASH_SIZE];

@@ -3593,6 +3593,7 @@ pub unsafe fn unmap_upload(img: *mut u8, subres: u32, written_begin: usize, writ
 }
 /// Uploads a linear CPU 2D plane directly into subresource 0 of a native `ID3D12Resource*`
 /// (used by native Windows Media Foundation H.264/IYUV video decoding via `AsyncTexPipe`).
+/// Returns `1` on success, `2` if skipped cleanly during process/GPU shutdown, `0` on failure.
 pub fn upload_tex2d_plane(
     res_raw: *mut c_void,
     src_ptr: *const u8,
@@ -3600,14 +3601,17 @@ pub fn upload_tex2d_plane(
     width: u32,
     height: u32,
 ) -> u32 {
+    if crate::safety::is_submission_frozen() {
+        return 2;
+    }
     if res_raw.is_null() || src_ptr.is_null() || src_stride == 0 || width == 0 || height == 0 {
         return 0;
     }
     let Some(g) = device::gpu() else {
-        return 0;
+        return if crate::safety::is_submission_frozen() { 2 } else { 0 };
     };
     let Some(meta) = meta_from_res(res_raw) else {
-        return 0;
+        return if crate::safety::is_submission_frozen() { 2 } else { 0 };
     };
     let rd = unsafe { meta.res.GetDesc() };
     let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -3631,7 +3635,7 @@ pub fn upload_tex2d_plane(
     let src_pitch = src_stride as usize;
     let copy_w = (width as usize).min(src_pitch).min(dst_pitch);
     let rows = (height as usize).min(fp.Footprint.Height.max(1) as usize);
-    u32::from(crate::tex_cooked::upload_linear_subresources(
+    let ok = crate::tex_cooked::upload_linear_subresources(
         g,
         &meta.res,
         meta.init_layout,
@@ -3653,7 +3657,14 @@ pub fn upload_tex2d_plane(
                 }
             }
         },
-    ))
+    );
+    if ok {
+        1
+    } else if crate::safety::is_submission_frozen() {
+        2
+    } else {
+        0
+    }
 }
 
 #[inline]

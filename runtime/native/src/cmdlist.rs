@@ -133,13 +133,20 @@ const MAX_SPARE_ALLOCS: u64 = 48;
 const MAX_IDLE_SPARES_PER_BUCKET: usize = 24;
 
 /// Pressure-aware `ID3D12CommandAllocator` recreate interval on hardware GPUs:
-/// under `Normal` pressure warm allocators are NEVER destroyed (`u32::MAX`), eliminating
-/// periodic `CreateCommandAllocator` + AMD UMD PM4 chunk `NtGdiDdDDICreateAllocation`/
-/// `MapGpuVirtualAddress`/`MakeResident`/`Lock2` storms on `RT` and `REC_WRK`. Under
-/// `Moderate`/`High`/`Critical` pressure, tightens to `32`/`16` so NonLocal RAM shrinks promptly.
+/// command allocator PM4 chunks live in host/NonLocal system RAM, NOT local VRAM. Keep warm
+/// allocators untouched (`u32::MAX`) whenever host physical RAM is ample (`!sys_ram_tight`)—
+/// including under VRAM-only `Moderate`/`High`/`Critical`—eliminating periodic AMD UMD
+/// `CreateCommandAllocator` / `MakeResident` storms on `RT` and `REC_WRK`. Tighten to `32`/`16`
+/// only when host physical RAM is genuinely tight (`sys_ram_tight == true`).
 #[inline]
-fn alloc_recreate_interval() -> u32 {
-    match crate::mem_pressure::level() {
+pub(crate) fn alloc_recreate_interval_eval(
+    level: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
+) -> u32 {
+    if !sys_ram_tight {
+        return u32::MAX;
+    }
+    match level {
         crate::mem_pressure::PressureLevel::Normal => u32::MAX,
         crate::mem_pressure::PressureLevel::Moderate => 32,
         crate::mem_pressure::PressureLevel::High
@@ -148,7 +155,21 @@ fn alloc_recreate_interval() -> u32 {
 }
 
 #[inline]
-fn idle_spares_for_pressure(level: crate::mem_pressure::PressureLevel) -> usize {
+fn alloc_recreate_interval() -> u32 {
+    alloc_recreate_interval_eval(
+        crate::mem_pressure::level(),
+        crate::mem_pressure::is_sys_ram_tight(),
+    )
+}
+
+#[inline]
+pub(crate) fn idle_spares_for_pressure_eval(
+    level: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
+) -> usize {
+    if !sys_ram_tight {
+        return MAX_IDLE_SPARES_PER_BUCKET;
+    }
     match level {
         crate::mem_pressure::PressureLevel::Normal => MAX_IDLE_SPARES_PER_BUCKET,
         crate::mem_pressure::PressureLevel::Moderate => 1,
@@ -157,9 +178,21 @@ fn idle_spares_for_pressure(level: crate::mem_pressure::PressureLevel) -> usize 
     }
 }
 
-/// Actively sweeps completed idle spare command allocators from `BUSY_ALLOC_POOLS` under pressure.
-pub fn trim_idle_allocators_for_pressure(level: crate::mem_pressure::PressureLevel) {
-    if safety::is_submission_frozen() {
+#[inline]
+fn idle_spares_for_pressure(
+    level: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
+) -> usize {
+    idle_spares_for_pressure_eval(level, sys_ram_tight)
+}
+
+/// Actively sweeps completed idle spare command allocators from `BUSY_ALLOC_POOLS` when host
+/// physical RAM is genuinely tight (`sys_ram_tight == true`).
+pub fn trim_idle_allocators_for_pressure(
+    level: crate::mem_pressure::PressureLevel,
+    sys_ram_tight: bool,
+) {
+    if safety::is_submission_frozen() || !sys_ram_tight {
         return;
     }
     let Some(pools) = BUSY_ALLOC_POOLS.get() else {
@@ -168,7 +201,7 @@ pub fn trim_idle_allocators_for_pressure(level: crate::mem_pressure::PressureLev
     let Some(done) = safety::capture_completed_queue_fvs() else {
         return;
     };
-    let max_idle = idle_spares_for_pressure(level);
+    let max_idle = idle_spares_for_pressure(level, sys_ram_tight);
     let mut trim_raws: Vec<usize> = Vec::new();
     for bucket in pools.iter() {
         let Some(mut q) = bucket.try_lock() else {
@@ -382,7 +415,10 @@ pub extern "system" fn gta6_native_alloc_reset(item: *mut u8) -> i32 {
         let pos = q.iter().position(|ba| entry_is_completed(&ba.entry, &done));
         let taken = pos.and_then(|idx| q.remove(idx));
         // Trim excess completed idle spares in this bucket beyond the pressure-aware floor.
-        let max_idle = idle_spares_for_pressure(crate::mem_pressure::level());
+        let max_idle = idle_spares_for_pressure(
+            crate::mem_pressure::level(),
+            crate::mem_pressure::is_sys_ram_tight(),
+        );
         let mut completed_kept = 0usize;
         let mut i = 0usize;
         while i < q.len() {
@@ -3647,6 +3683,7 @@ fn ei_any_diag_enabled() -> bool {
             || crate::diag_hang::enabled()
             || crate::diag_ar::enabled()
             || crate::diag_gpu_audit::enabled()
+            || crate::diag_shader_capture::enabled()
     })
 }
 

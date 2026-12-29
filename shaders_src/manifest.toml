@@ -54,6 +54,41 @@ enabled = true
 tier = "L1"
 owner_subsystem = "wind_sim"
 
+[families.compute_graph]
+enabled = true
+tier = "L1"
+owner_subsystem = "compute_graph"
+
+[families.water_volumetrics]
+enabled = true
+tier = "L1"
+owner_subsystem = "water_shading"
+
+[families.vfx_proj_decal]
+enabled = true
+tier = "L1"
+owner_subsystem = "vfx_decal"
+
+[families.shader_binning]
+enabled = true
+tier = "L1"
+owner_subsystem = "shader_binning"
+
+[families.sr_denoising]
+enabled = true
+tier = "L1"
+owner_subsystem = "sr_denoising"
+
+[families.gbuffer_fixup]
+enabled = true
+tier = "L1"
+owner_subsystem = "gbuffer"
+
+[families.dof]
+enabled = true
+tier = "L1"
+owner_subsystem = "dof"
+
 # --- Stage B.0 (#0 Pure Dispatch) ---
 [[shaders]]
 key = "aeafbb31c67774f6624689cd4d4fc337"
@@ -464,3 +499,286 @@ flags_override = { fold_1d_x4 = false }
 pc_semantic_contract = "none"
 wave_policy = "no_wave_define"
 verify_gate = "postfx_composite"
+
+# --- Step 3 Batch 4: L1 Hotspot Migration (7 CS across 5 subsystems, Wave32 lane_pairs + RX 9070 hotspots) ---
+
+# B4-1) Compute Graph Aligned FP16 Tiled MatMul (6.11x RGA bloat; 16x16 TG, 16 KiB LDS)
+[[shaders]]
+key = "40a9a6b296e1d702e82d4cc61d0d578a"
+name = "compute_graph_ops:CS_MatMulAlignedOperation_5ccdaacf_Wrapped"
+family = "compute_graph"
+enabled = true
+source = "l1_cs/compute_graph/cs_matmul_aligned.hlsl"
+entry = "CS_MatMulAlignedOperation"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "compute_graph"
+
+# B4-2) Water Transmission Volumetrics Temporal Tiled (+82.2% Wave32 lane_pairs bloat, ud=12, 1 sampler)
+[[shaders]]
+key = "3d3cf5bfbddc0a2ee3817734755cd0be"
+name = "water_shading:CS_TransmissionVolumetricsTemporal_Tiled_60c4612a_Wrapped"
+family = "water_volumetrics"
+enabled = true
+source = "l1_cs/water/cs_transmission_volumetrics_temporal_tiled.hlsl"
+entry = "CS_TransmissionVolumetricsTemporal_Tiled"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 12
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "water_volumetrics"
+
+# B4-3) RTGI ScreenProbes Ray Inject (2.35x RGA bloat, 8x8 TG + 3 KiB LDS, 3 samplers)
+[[shaders]]
+key = "0f42d8e0b8e9dbaab6b0aa7c332dc992"
+name = "indirect_diffuse_lighting:CS_ScreenProbes_Inject_19876d57_Wrapped"
+family = "rtgi_screen_probes"
+enabled = true
+source = "l1_cs/rtgi/cs_screen_probes_inject.hlsl"
+entry = "CS_ScreenProbes_Inject"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "rtgi_lighting"
+
+# B4-4) Projected Decal VBuffer Resolve Scalarized (EI Mode A + t244, +98.5% Wave32 lane_pairs bloat; shared template)
+# ROLLED BACK (enabled = false) in Step 3 Batch 4 HW verification: all 10 live 3D scenes (incl. rain weather=52
+# and Series X default GTA6_IGNORE_SETTINGS_JSON=1) dispatched 0 active tiles (ei_args=(0,1,1,0,0,4,1,0),
+# changed_uavs=0). Refusing vacuous 0-tile pass; clean-room HLSL kept for future active-decal save. See OPEN_ISSUES.md.
+[[shaders]]
+key = "489fa6032f235d7fa7a24ae56321ed52"
+name = "vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Scalarized_466256e5_Wrapped"
+family = "vfx_proj_decal"
+enabled = false
+source = "l1_cs/vfx_decal/cs_proj_decal_resolve.hlsl"
+entry = "CS_ProjDecalResolve"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["DECAL_TILE_REVERSE=0", "DECAL_SCALARIZED=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [244]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = true }
+pc_semantic_contract = "ei_fold_consumer_mode_a"
+wave_policy = "no_wave_define"
+verify_gate = "vfx_proj_decal"
+
+# B4-5) Projected Decal VBuffer Resolve Vectorized (EI Mode A + t244, +135.3% Wave32 lane_pairs bloat; shared template)
+# ROLLED BACK (enabled = false) in Step 3 Batch 4 HW verification: all 10 live 3D scenes dispatched 0 active tiles
+# (ei_args=(0,1,1,0,0,4,1,0), changed_uavs=0). Refusing vacuous 0-tile pass; HLSL kept. See OPEN_ISSUES.md.
+[[shaders]]
+key = "40b353b4a749119569f7ad67d67f2932"
+name = "vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Vectorized_466256e5_Wrapped"
+family = "vfx_proj_decal"
+enabled = false
+source = "l1_cs/vfx_decal/cs_proj_decal_resolve.hlsl"
+entry = "CS_ProjDecalResolve"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["DECAL_TILE_REVERSE=1", "DECAL_SCALARIZED=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [244]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = true }
+pc_semantic_contract = "ei_fold_consumer_mode_a"
+wave_policy = "no_wave_define"
+verify_gate = "vfx_proj_decal"
+
+# B4-6) Scattering Gather Classified 0 (NV Top-25 #14/#15, 4K 9-bit tileY contract, 8x4 TG, 7 samplers)
+# ROLLED BACK (enabled = false) in Step 3 Batch 4 HW verification: DIAG_ORA_VS_ORA proved Oracle vs Oracle itself
+# fails strict shader_verify on uav2/uav3 (RX 9070 max_ulp=34/51, 0-ULP=98.278% < 99.5%; WARP max_ulp=68) due to
+# cross-TG unsynchronized write races on equal-depth 3x3 blocks. Clean-room HLSL kept; see OPEN_ISSUES.md.
+[[shaders]]
+key = "b5c2446f9cb3135c1f04c42ac6ce8a36"
+name = "scattering_transmittance_system:CS_Gather_Classified_0_255b235d_Wrapped"
+family = "scattering_deferred"
+enabled = false
+source = "l1_cs/scattering/cs_gather_classified_0.hlsl"
+entry = "CS_Gather_Classified_0"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "scattering_9bit_tiley_consumer"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+# B4-7) Water Transmission Volumetrics Tiled (NV P95 2.665 ms, 9.97x-14.4x penalty, +89.6% W32 + 87x makeDouble eliminated)
+# ROLLED BACK (enabled = false) in Step 3 Batch 4 HW verification: all 4 2D UAVs (uav0,3,4,5) passed 16/16 HW (0-1 ULP,
+# -23%..-66% RX 9070 / -19%..-42% RDNA2), but DIAG_ORA_VS_ORA proved Oracle vs Oracle itself fails strict shader_verify
+# on 3D froxel uav1/uav2 (drive_w2 ulp=1761 PSNR=29.83dB; lanto_shore ulp=1443 PSNR=35.75dB; live_oracle_sanity FAIL 16/16)
+# because Oracle gates @lds[0..1] init behind (gidx==0 && lane_alive) (2412_ora_w64.ll:253-270), reading uninitialized LDS
+# on every partial water-edge tile (8/8 failing tiles had gidx0_alive=False). Clean-room HLSL kept; see OPEN_ISSUES.md.
+[[shaders]]
+key = "24126c14dc7619b082ef571296038890"
+name = "water_shading:CS_TransmissionVolumetrics_Tiled_ff333313_Wrapped"
+family = "water_volumetrics"
+enabled = false
+source = "l1_cs/water/cs_transmission_volumetrics_tiled.hlsl"
+entry = "CS_TransmissionVolumetrics_Tiled"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 12
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "water_volumetrics"
+
+# --- Step 3 Batch 5: Unordered Atomic Comparator Unlocked + L1 Hotspots (5 CS across 5 subsystems) ---
+
+# B5-1) Shader Binning Offsets (L1-A #13: RTX 4060 Ti #9 0.396 ms / 13.2x NV penalty, +36.7% W32 bloat)
+# Unlocked by Task A BucketedMultiset (uav1/uav6 stride:2) + GroupPrefixAlloc (uav3/uav5 G=64).
+[[shaders]]
+key = "919fa8da66a6eee03bbca04385f0fc36"
+name = "shader_binning_utils:CS_GenerateShaderBinOffsets_84edd24c_Wrapped"
+family = "shader_binning"
+enabled = true
+source = "l1_cs/shader_binning/cs_generate_shader_bin_offsets.hlsl"
+entry = "CS_GenerateShaderBinOffsets"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 16
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "shader_binning"
+
+# B5-2) SR Denoising TemporalResolve2 Opaque FrameStatistics (L1-A #39: +78.8% W32 bloat, RGA 2.11x Core, EI-Dual Mode A)
+# Unlocked by Task A CounterBounded (uav1=u32@cnt:uav0+0).
+[[shaders]]
+key = "2b53ca687fa9a5e868fc6003627bc60e"
+name = "sr_denoising:CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped"
+family = "sr_denoising"
+enabled = true
+source = "l1_cs/sr_denoising/cs_temporal_resolve2_opaque_frame_stats.hlsl"
+entry = "CS_TemporalResolve2_Opaque_FrameStatistics"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [244]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = true }
+pc_semantic_contract = "ei_fold_dual_mode_a"
+wave_policy = "no_wave_define"
+verify_gate = "sr_denoising"
+
+# B5-3) Deferred GBuffer Fixup & ClearTemp (L1-A: 0.181 ms drv_nv, 4 active GBuffer UAVs)
+[[shaders]]
+key = "85bcfd2711919d2831bd354e7b159631"
+name = "deferred_to_gbuffer_fill:CS_2GBufFixupAndClearTemp_649be315_Wrapped"
+family = "gbuffer_fixup"
+enabled = true
+source = "l1_cs/gbuffer/cs_2gbuf_fixup_clear_temp.hlsl"
+entry = "CS_2GBufFixupAndClearTemp"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 12
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_fixup"
+
+# B5-4) TAA Utilities ReconstructSurfaces (L1-A: 0.195 ms cty_nv, 4x deterministic AtomicUMax)
+[[shaders]]
+key = "3c3bda65d9009e11357802b627cf71ad"
+name = "TAA_Utilities:CS_ReconstructSurfaces_94a9c826_Wrapped"
+family = "taa_disocclusion"
+enabled = true
+source = "l1_cs/taa_postfx/cs_reconstruct_surfaces.hlsl"
+entry = "CS_ReconstructSurfaces"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "taa_postfx"
+
+# B5-5) DepthOfField MainBlur (L1-A: concentric-disk + multi-ring bokeh gather, R11G11B10F + R16F)
+[[shaders]]
+key = "4ccc7f86b920132c5486868bc0183f17"
+name = "DepthOfField:CS_MainBlur_446b3af2_Wrapped"
+family = "dof"
+enabled = true
+source = "l1_cs/dof/cs_dof_main_blur.hlsl"
+entry = "CS_MainBlur"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "dof"

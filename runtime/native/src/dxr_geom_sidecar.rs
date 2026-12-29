@@ -21,8 +21,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::fs::FileExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,8 +35,60 @@ use windows_sys::Win32::System::SystemInformation::{
     GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
 
+const INVALID_HANDLE_VALUE_PTR: HANDLE = (-1isize) as HANDLE;
+const GENERIC_READ_FLAG: u32 = 0x8000_0000;
+const FILE_SHARE_ALL_READ: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+const OPEN_EXISTING_DISP: u32 = 3;
+const FILE_FLAG_OVERLAPPED_BITS: u32 = 0x4000_0000;
+const WIN32_ERROR_IO_PENDING: u32 = 997;
+
+#[repr(C)]
+struct WinOverlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: HANDLE,
+}
+
+const _: () = assert!(std::mem::size_of::<WinOverlapped>() == 32);
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn CreateFileW(
+        lpfilename: *const u16,
+        dwdesiredaccess: u32,
+        dwsharemode: u32,
+        lpsecurityattributes: *const c_void,
+        dwcreationdisposition: u32,
+        dwflagsandattributes: u32,
+        htemplatefile: HANDLE,
+    ) -> HANDLE;
+    fn ReOpenFile(
+        horiginalfile: HANDLE,
+        dwdesiredaccess: u32,
+        dwsharemode: u32,
+        dwflagsandattributes: u32,
+    ) -> HANDLE;
+    fn ReadFile(
+        hfile: HANDLE,
+        lpbuffer: *mut c_void,
+        nnumberofbytestoread: u32,
+        lpnumberofbytesread: *mut u32,
+        lpoverlapped: *mut WinOverlapped,
+    ) -> i32;
+    fn GetOverlappedResult(
+        hfile: HANDLE,
+        lpoverlapped: *const WinOverlapped,
+        lpnumberofbytestransferred: *mut u32,
+        bwait: i32,
+    ) -> i32;
+    fn CreateEventW(
+        lpeventattributes: *const c_void,
+        bmanualreset: i32,
+        binitialstate: i32,
+        lpname: *const u16,
+    ) -> HANDLE;
     fn CreateFileMappingW(
         hfile: HANDLE,
         lpfilemappingattributes: *const c_void,
@@ -573,18 +625,14 @@ fn predecode_queue() -> &'static (Mutex<PredecodeQueue>, Condvar) {
 }
 
 /// Pre-decoded sidecar cache lives purely in host RAM (not local VRAM): keep it active on
-/// `Normal` and on VRAM-only `Moderate`/`High` (BUG #34 fix), pausing/trimming only when host
-/// RAM/commit is actually tight (`sys_ram_tight`) or overall pressure reaches `Critical`.
+/// `Normal` and on VRAM-only `Moderate`/`High`/`Critical` (BUG #34 + R21), pausing/trimming
+/// ONLY when host physical RAM is actually tight (`sys_ram_tight == true`).
 #[inline]
 pub(crate) fn predecode_allowed_eval(
     pl: crate::mem_pressure::PressureLevel,
     sys_ram_tight: bool,
 ) -> bool {
-    pl == crate::mem_pressure::PressureLevel::Normal
-        || (matches!(
-            pl,
-            crate::mem_pressure::PressureLevel::Moderate | crate::mem_pressure::PressureLevel::High
-        ) && !sys_ram_tight)
+    pl == crate::mem_pressure::PressureLevel::Normal || !sys_ram_tight
 }
 
 #[inline]
@@ -627,11 +675,9 @@ fn ensure_predecode_workers() {
                         || !predecode_allowed()
                         || predecoded_cache().lock().contains(&key);
                     if !skip {
-                        if let Some(layout) = compute_packed_layout(&rec)
-                            && let Some(raw) = read_and_decode_record(registry(), &rec)
-                        {
+                        if let Some(layout) = compute_packed_layout(&rec) {
                             let mut packed = Vec::with_capacity(layout.total_packed);
-                            if pack_decoded_into(&layout, &raw, &mut packed)
+                            if decode_and_pack_record(registry(), &rec, &layout, &mut packed)
                                 && !safety::is_submission_frozen()
                                 && predecode_allowed()
                             {
@@ -700,23 +746,19 @@ fn evict_predecoded_keys(keys: &[PredecodeKey], record_recent_dtor: bool) {
 }
 
 /// Pure predicate deciding whether `trim_for_pressure` should flush host-RAM sidecar predecode
-/// queues/caches: true on `Critical`, or on `Moderate`/`High` only when `sys_ram_tight == true`.
+/// queues/caches: true on `Moderate`/`High`/`Critical` ONLY when `sys_ram_tight == true`.
 #[inline]
 pub(crate) fn should_trim_predecode_for_pressure_eval(
     level: crate::mem_pressure::PressureLevel,
     sys_ram_tight: bool,
 ) -> bool {
-    level >= crate::mem_pressure::PressureLevel::Critical
-        || (matches!(
-            level,
-            crate::mem_pressure::PressureLevel::Moderate | crate::mem_pressure::PressureLevel::High
-        ) && sys_ram_tight)
+    level >= crate::mem_pressure::PressureLevel::Moderate && sys_ram_tight
 }
 
-/// Releases all pre-decoded sidecar host RAM on `Critical`, or on `Moderate`/`High` only when
-/// host system RAM / OS commit is actually tight (BUG #34 fix).
-pub fn trim_for_pressure(level: crate::mem_pressure::PressureLevel) {
-    if !should_trim_predecode_for_pressure_eval(level, crate::mem_pressure::is_sys_ram_tight()) {
+/// Releases all pre-decoded sidecar host RAM on `Moderate`/`High`/`Critical` ONLY when
+/// host physical RAM is actually tight (`sys_ram_tight == true`).
+pub fn trim_for_pressure(level: crate::mem_pressure::PressureLevel, sys_ram_tight: bool) {
+    if !should_trim_predecode_for_pressure_eval(level, sys_ram_tight) {
         return;
     }
     if let Some((mtx, _)) = PREDECODE_QUEUE.get() {
@@ -758,22 +800,7 @@ fn upload_record_to_gpu(
         buffer::alloc_and_upload_static_default(&packed)?
     } else {
         PREDECODE_MISSES.fetch_add(1, Ordering::Relaxed);
-        let raw = read_and_decode_record(reg, rec)?;
-        thread_local! {
-            static TLS_PACKED_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-        }
-        TLS_PACKED_SCRATCH.with(|cell| {
-            let mut packed = cell.borrow_mut();
-            if !pack_decoded_into(&layout, &raw, &mut packed) {
-                return None;
-            }
-            let res = buffer::alloc_and_upload_static_default(&packed);
-            if packed.capacity() > 4 * 1024 * 1024 {
-                packed.clear();
-                packed.shrink_to(256 * 1024);
-            }
-            res
-        })?
+        decode_pack_and_upload_scratch(reg, rec, &layout)?
     };
 
     let vb_float3_va = if layout.vb_len > 0 {
@@ -979,8 +1006,68 @@ impl MappedGeomIndex {
     }
 }
 
+/// Owned Windows file handle opened with `FILE_FLAG_OVERLAPPED` (no `FILE_FLAG_RANDOM_ACCESS`),
+/// allowing all 4 background `gta6-sidecar-predec` workers and all `REC_WRK` threads to execute
+/// concurrent NVMe reads without serializing on NT's synchronous `FileObject->Lock` (eliminating
+/// priority inversion where `REC_WRK` stalled behind `BELOW_NORMAL` predecode workers).
+struct OverlappedSidecarHandle {
+    raw: HANDLE,
+}
+unsafe impl Send for OverlappedSidecarHandle {}
+unsafe impl Sync for OverlappedSidecarHandle {}
+
+impl OverlappedSidecarHandle {
+    fn open_read_only(path: &Path) -> Result<Self, String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ_FLAG,
+                FILE_SHARE_ALL_READ,
+                std::ptr::null(),
+                OPEN_EXISTING_DISP,
+                FILE_FLAG_OVERLAPPED_BITS,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h == INVALID_HANDLE_VALUE_PTR {
+            return Err(format!("open failed: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self { raw: h })
+    }
+
+    #[inline]
+    fn raw(&self) -> HANDLE {
+        self.raw
+    }
+
+    /// Reopens the exact same kernel file object synchronously (`ReOpenFile`, zero TOCTOU) for
+    /// one-time header + archive-table parsing during `open_g6rg`.
+    fn reopen_sync_file(&self) -> Result<File, String> {
+        let h = unsafe { ReOpenFile(self.raw, GENERIC_READ_FLAG, FILE_SHARE_ALL_READ, 0) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE_PTR {
+            return Err(format!(
+                "reopen failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(unsafe { File::from_raw_handle(h) })
+    }
+}
+
+impl Drop for OverlappedSidecarHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() && self.raw != INVALID_HANDLE_VALUE_PTR {
+            unsafe {
+                let _ = CloseHandle(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
 struct SidecarFileHandle {
-    file: File,
+    file: OverlappedSidecarHandle,
     index: MappedGeomIndex,
     payload_end: u64,
 }
@@ -1096,7 +1183,7 @@ fn candidate_sidecar_dirs() -> Vec<PathBuf> {
 }
 
 fn map_geom_index_ro(
-    f: &File,
+    raw_h: HANDLE,
     geom_index_off: u64,
     num_geoms: usize,
 ) -> Result<MappedGeomIndex, String> {
@@ -1120,7 +1207,6 @@ fn map_geom_index_ro(
     let map_len_usize =
         usize::try_from(map_len).map_err(|_| "geom_index map_len exceeds usize".to_string())?;
 
-    let raw_h = f.as_raw_handle() as HANDLE;
     let mh = unsafe { CreateFileMappingW(raw_h, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) };
     if mh.is_null() {
         return Err("CreateFileMappingW(PAGE_READONLY) failed".into());
@@ -1153,7 +1239,8 @@ fn open_g6rg(
     archive_key_to_id: &mut FxHashMap<String, u32>,
     gid_to_locs: &mut Vec<Vec<(u16, u32)>>,
 ) -> Result<(SidecarFileHandle, usize), String> {
-    let mut f = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let ov_file = OverlappedSidecarHandle::open_read_only(path)?;
+    let mut f = ov_file.reopen_sync_file()?;
     let actual_len = f
         .metadata()
         .map_err(|e| format!("stat failed: {e}"))?
@@ -1221,10 +1308,11 @@ fn open_g6rg(
         gid_to_locs[gid as usize].push((file_idx, local_aid as u32));
     }
 
-    let index = map_geom_index_ro(&f, geom_index_off, num_geoms)?;
+    drop(f);
+    let index = map_geom_index_ro(ov_file.raw(), geom_index_off, num_geoms)?;
     Ok((
         SidecarFileHandle {
-            file: f,
+            file: ov_file,
             index,
             payload_end,
         },
@@ -1288,7 +1376,7 @@ fn registry() -> &'static SidecarRegistry {
         }
 
         safety::log_line(&format!(
-            "NativeDXR GeomSidecar: mmap-ro indexed {} .g6rg files ({} archives, {} geometries, 0 heap index commit) from {}",
+            "NativeDXR GeomSidecar: overlapped+mmap-ro indexed {} .g6rg files ({} archives, {} geometries, 0 heap index commit) from {}",
             files.len(),
             archive_key_to_id.len(),
             total_geoms,
@@ -1303,59 +1391,288 @@ fn registry() -> &'static SidecarRegistry {
     })
 }
 
-fn read_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8]) -> bool {
-    while !dst.is_empty() {
-        match file.seek_read(dst, offset) {
-            Ok(0) => return false,
-            Ok(n) => {
-                offset += n as u64;
-                dst = &mut dst[n..];
-            }
-            Err(_) => return false,
+const SIDECAR_SCRATCH_MAX_CAP: usize = 4 * 1024 * 1024;
+const SIDECAR_SCRATCH_TRIM_CAP: usize = 256 * 1024;
+
+/// Per-thread reusable buffers, Win32 overlapped I/O event, and `zlib_rs::Inflate` instance.
+/// Eliminates per-record heap alloc/zeroing (both `uncomp_len` and `42 KiB` `Inflate` window)
+/// across both `gta6-sidecar-predec` background workers and `REC_WRK` render threads.
+struct SidecarDecodeScratch {
+    comp_buf: Vec<u8>,
+    raw_buf: Vec<u8>,
+    packed_buf: Vec<u8>,
+    inflater: Option<zlib_rs::Inflate>,
+    io_event: HANDLE,
+}
+
+impl SidecarDecodeScratch {
+    const fn new() -> Self {
+        Self {
+            comp_buf: Vec::new(),
+            raw_buf: Vec::new(),
+            packed_buf: Vec::new(),
+            inflater: None,
+            io_event: std::ptr::null_mut(),
         }
+    }
+
+    #[inline]
+    fn ensure_io_event(&mut self) -> Option<HANDLE> {
+        if self.io_event.is_null() {
+            let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if ev.is_null() {
+                return None;
+            }
+            self.io_event = ev;
+        }
+        Some(self.io_event)
+    }
+
+    #[inline]
+    fn trim_vec(v: &mut Vec<u8>) {
+        if v.capacity() > SIDECAR_SCRATCH_MAX_CAP {
+            v.clear();
+            v.shrink_to(SIDECAR_SCRATCH_TRIM_CAP);
+        }
+    }
+
+    #[inline]
+    fn trim_oversized(&mut self) {
+        Self::trim_vec(&mut self.comp_buf);
+        Self::trim_vec(&mut self.raw_buf);
+        Self::trim_vec(&mut self.packed_buf);
+    }
+}
+
+impl Drop for SidecarDecodeScratch {
+    fn drop(&mut self) {
+        if !self.io_event.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.io_event);
+            }
+            self.io_event = std::ptr::null_mut();
+        }
+    }
+}
+
+thread_local! {
+    static TLS_SIDECAR_SCRATCH: RefCell<SidecarDecodeScratch> =
+        const { RefCell::new(SidecarDecodeScratch::new()) };
+}
+
+fn read_exact_at_overlapped(
+    file: &OverlappedSidecarHandle,
+    mut offset: u64,
+    mut dst: &mut [u8],
+    io_event: HANDLE,
+) -> bool {
+    while !dst.is_empty() {
+        let to_read = dst.len().min(0x4000_0000) as u32;
+        let mut ov = WinOverlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: offset as u32,
+            offset_high: (offset >> 32) as u32,
+            h_event: io_event,
+        };
+        let mut nread: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                file.raw(),
+                dst.as_mut_ptr().cast(),
+                to_read,
+                &mut nread,
+                &mut ov,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(0) as u32;
+            if err == WIN32_ERROR_IO_PENDING {
+                let wait_ok = unsafe { GetOverlappedResult(file.raw(), &ov, &mut nread, 1) };
+                if wait_ok == 0 {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if nread == 0 && ov.internal_high > 0 {
+            nread = ov.internal_high as u32;
+        }
+        if nread == 0 {
+            return false;
+        }
+        let n = (nread as usize).min(dst.len());
+        offset = offset.wrapping_add(n as u64);
+        dst = &mut dst[n..];
     }
     true
 }
 
-fn read_and_decode_record(reg: &SidecarRegistry, rec: &DiskGeomRecord) -> Option<Vec<u8>> {
+#[inline]
+fn inflate_exact_reused(
+    inf: &mut zlib_rs::Inflate,
+    dst: &mut [u8],
+    src: &[u8],
+) -> Result<usize, zlib_rs::InflateError> {
+    inf.reset(true);
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        match inf.decompress(
+            &src[in_pos..],
+            &mut dst[out_pos..],
+            zlib_rs::InflateFlush::NoFlush,
+        ) {
+            Ok(zlib_rs::Status::StreamEnd) => return Ok(inf.total_out() as usize),
+            Ok(zlib_rs::Status::Ok) => {
+                let new_in = inf.total_in() as usize;
+                let new_out = inf.total_out() as usize;
+                if new_in == in_pos && new_out == out_pos {
+                    return Err(zlib_rs::InflateError::DataError);
+                }
+                in_pos = new_in;
+                out_pos = new_out;
+            }
+            Ok(zlib_rs::Status::BufError) => return Err(zlib_rs::InflateError::DataError),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Decodes `rec` directly from the overlapped `.g6rg` handle into `scratch`'s reusable buffers
+/// (ZERO `FileObject->Lock` serialization, ZERO per-record `42 KiB` `Inflate` alloc/zero, ZERO
+/// intermediate `raw` heap alloc) and returns a slice borrowing the decoded raw geometry bytes.
+fn read_and_decode_into_scratch<'a>(
+    reg: &SidecarRegistry,
+    rec: &DiskGeomRecord,
+    scratch: &'a mut SidecarDecodeScratch,
+) -> Option<&'a [u8]> {
     let fh = reg.files.get(rec.file_idx as usize)?;
     if rec.comp_len == 0 || rec.uncomp_len == 0 {
         return None;
     }
-
-    thread_local! {
-        static TLS_COMP_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    let io_ev = scratch.ensure_io_event()?;
+    let clen = rec.comp_len as usize;
+    let ulen = rec.uncomp_len as usize;
+    if scratch.comp_buf.len() < clen {
+        scratch.comp_buf.resize(clen, 0);
     }
-    TLS_COMP_BUF.with(|cell| {
-        let mut comp = cell.borrow_mut();
-        let clen = rec.comp_len as usize;
-        if comp.len() < clen {
-            comp.resize(clen, 0);
+    if !read_exact_at_overlapped(&fh.file, rec.data_offset, &mut scratch.comp_buf[..clen], io_ev) {
+        return None;
+    }
+    if (rec.flags & GEOM_FLAG_PAYLOAD_ZLIB) != 0 {
+        if scratch.raw_buf.len() < ulen {
+            scratch.raw_buf.resize(ulen, 0);
         }
-        if !read_exact_at(&fh.file, rec.data_offset, &mut comp[..clen]) {
-            return None;
-        }
-        let res = if (rec.flags & GEOM_FLAG_PAYLOAD_ZLIB) != 0 {
-            let mut out = vec![0u8; rec.uncomp_len as usize];
-            let cfg = zlib_rs::InflateConfig { window_bits: 15 };
-            let (slice, rc) = zlib_rs::decompress_slice(&mut out, &comp[..clen], cfg);
-            if rc != zlib_rs::ReturnCode::Ok || slice.len() != rec.uncomp_len as usize {
+        let inf = scratch
+            .inflater
+            .get_or_insert_with(|| zlib_rs::Inflate::new(true, 15));
+        match inflate_exact_reused(inf, &mut scratch.raw_buf[..ulen], &scratch.comp_buf[..clen]) {
+            Ok(got) if got == ulen => Some(&scratch.raw_buf[..ulen]),
+            other => {
                 safety::log_line(&format!(
-                    "WARN: NativeDXR GeomSidecar zlib inflate failed ({rc:?}, got={}, exp={})",
-                    slice.len(),
-                    rec.uncomp_len
+                    "WARN: NativeDXR GeomSidecar zlib inflate failed ({other:?}, exp={ulen})"
                 ));
                 None
-            } else {
-                Some(out)
             }
-        } else {
-            (clen == rec.uncomp_len as usize).then(|| comp[..clen].to_vec())
-        };
-        if comp.capacity() > 4 * 1024 * 1024 {
-            comp.clear();
-            comp.shrink_to(256 * 1024);
         }
+    } else if clen == ulen {
+        Some(&scratch.comp_buf[..clen])
+    } else {
+        None
+    }
+}
+
+fn decode_and_pack_record(
+    reg: &SidecarRegistry,
+    rec: &DiskGeomRecord,
+    layout: &PackedGeomLayout,
+    dst_packed: &mut Vec<u8>,
+) -> bool {
+    TLS_SIDECAR_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let ok = if let Some(raw) = read_and_decode_into_scratch(reg, rec, &mut s) {
+            pack_decoded_into(layout, raw, dst_packed)
+        } else {
+            false
+        };
+        s.trim_oversized();
+        ok
+    })
+}
+
+/// Zero-allocation `REC_WRK` cache-miss path: reads, inflates, packs into TLS `packed_buf`, and
+/// uploads into static `DEFAULT` GPU memory without a single per-record heap allocation.
+fn decode_pack_and_upload_scratch(
+    reg: &SidecarRegistry,
+    rec: &DiskGeomRecord,
+    layout: &PackedGeomLayout,
+) -> Option<(StaticDefaultBacking, u64, u16)> {
+    TLS_SIDECAR_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let fh = reg.files.get(rec.file_idx as usize)?;
+        if rec.comp_len == 0 || rec.uncomp_len == 0 {
+            return None;
+        }
+        let io_ev = s.ensure_io_event()?;
+        let clen = rec.comp_len as usize;
+        let ulen = rec.uncomp_len as usize;
+        if s.comp_buf.len() < clen {
+            s.comp_buf.resize(clen, 0);
+        }
+        if !read_exact_at_overlapped(&fh.file, rec.data_offset, &mut s.comp_buf[..clen], io_ev) {
+            s.trim_oversized();
+            return None;
+        }
+        let packed_ok = if (rec.flags & GEOM_FLAG_PAYLOAD_ZLIB) != 0 {
+            if s.raw_buf.len() < ulen {
+                s.raw_buf.resize(ulen, 0);
+            }
+            let SidecarDecodeScratch {
+                comp_buf,
+                raw_buf,
+                packed_buf,
+                inflater,
+                ..
+            } = &mut *s;
+            let inf = inflater.get_or_insert_with(|| zlib_rs::Inflate::new(true, 15));
+            match inflate_exact_reused(inf, &mut raw_buf[..ulen], &comp_buf[..clen]) {
+                Ok(got) if got == ulen => pack_decoded_into(layout, &raw_buf[..ulen], packed_buf),
+                other => {
+                    safety::log_line(&format!(
+                        "WARN: NativeDXR GeomSidecar zlib inflate failed ({other:?}, exp={ulen})"
+                    ));
+                    false
+                }
+            }
+        } else if clen == ulen {
+            let SidecarDecodeScratch {
+                comp_buf,
+                packed_buf,
+                ..
+            } = &mut *s;
+            pack_decoded_into(layout, &comp_buf[..clen], packed_buf)
+        } else {
+            false
+        };
+        let res = if packed_ok {
+            buffer::alloc_and_upload_static_default(&s.packed_buf)
+        } else {
+            None
+        };
+        s.trim_oversized();
+        res
+    })
+}
+
+#[cfg(test)]
+fn read_and_decode_record(reg: &SidecarRegistry, rec: &DiskGeomRecord) -> Option<Vec<u8>> {
+    TLS_SIDECAR_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let res = read_and_decode_into_scratch(reg, rec, &mut s).map(|b| b.to_vec());
+        s.trim_oversized();
         res
     })
 }
@@ -1887,8 +2204,135 @@ mod tests {
         assert!(!predecode_allowed_eval(PressureLevel::High, true));
         assert!(should_trim_predecode_for_pressure_eval(PressureLevel::High, true));
 
-        // Critical: emergency backstop always pauses & trims.
-        assert!(!predecode_allowed_eval(PressureLevel::Critical, false));
-        assert!(should_trim_predecode_for_pressure_eval(PressureLevel::Critical, false));
+        // Critical: VRAM-only (sys_ram_tight == false) MUST keep predecode allowed & untrimmed;
+        // RAM-tight Critical (sys_ram_tight == true) pauses & trims cleanly.
+        assert!(predecode_allowed_eval(PressureLevel::Critical, false));
+        assert!(!should_trim_predecode_for_pressure_eval(PressureLevel::Critical, false));
+        assert!(!predecode_allowed_eval(PressureLevel::Critical, true));
+        assert!(should_trim_predecode_for_pressure_eval(PressureLevel::Critical, true));
+    }
+
+    #[test]
+    fn overlapped_concurrent_zlib_sidecar_decode_and_pack() {
+        use std::sync::Arc;
+
+        // Build a .g6rg fixture with 16 distinct zlib-compressed VB+IB geometries (varying sizes)
+        // and verify 8 concurrent threads reading & inflating through the single OverlappedSidecarHandle.
+        const N_GEOMS: usize = 16;
+        let mut payload_blob: Vec<u8> = Vec::new();
+        let mut expected_packed: Vec<Vec<u8>> = Vec::with_capacity(N_GEOMS);
+        let mut recs: Vec<[u8; G6RG_RECORD_LEN]> = Vec::with_capacity(N_GEOMS);
+
+        for g in 0..N_GEOMS {
+            let vtx = (17 + g * 19) as u32;
+            let idx = (21 + g * 15) as u32; // multiple of 3, non-16B-aligned lengths exercise padding!
+            let vb_len = (vtx as usize) * 12;
+            let ib_len = (idx as usize) * 2;
+            let raw_len = vb_len + ib_len;
+            let mut raw = vec![0u8; raw_len];
+            for (k, b) in raw.iter_mut().enumerate() {
+                *b = ((g * 43 + k * 11 + (k >> 5)) & 0xFF) as u8;
+            }
+            let mut comp = vec![0u8; zlib_rs::compress_bound(raw_len)];
+            let clen = zlib_rs::compress_slice(&mut comp, &raw, zlib_rs::DeflateConfig::new(1))
+                .0
+                .len();
+            let data_off = G6RG_HEADER_LEN + payload_blob.len() as u64;
+            payload_blob.extend_from_slice(&comp[..clen]);
+
+            let flags = GEOM_FLAG_HAS_VB_FLOAT3 | GEOM_FLAG_HAS_IB_R16 | GEOM_FLAG_PAYLOAD_ZLIB;
+            recs.push(build_record_bytes(
+                0,
+                g as u32,
+                (g as u32) * 0x100,
+                flags,
+                vtx,
+                idx,
+                data_off,
+                clen as u32,
+                raw_len as u32,
+            ));
+            let rec_meta = DiskGeomRecord {
+                file_idx: 0,
+                flags,
+                vertex_count: vtx,
+                index_count: idx,
+                data_offset: data_off,
+                comp_len: clen as u32,
+                uncomp_len: raw_len as u32,
+            };
+            let layout = compute_packed_layout(&rec_meta).unwrap();
+            let mut packed = Vec::new();
+            assert!(pack_decoded_into(&layout, &raw, &mut packed));
+            expected_packed.push(packed);
+        }
+
+        let payload_len = payload_blob.len() as u64;
+        let arch_off = G6RG_HEADER_LEN + payload_len;
+        let mut arch_tbl = Vec::new();
+        let name = "stream_city.rpf";
+        arch_tbl.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        arch_tbl.extend_from_slice(name.as_bytes());
+        let geom_index_off = arch_off + arch_tbl.len() as u64;
+        let block_hashes_off = geom_index_off + (recs.len() * G6RG_RECORD_LEN) as u64;
+        let total_len = block_hashes_off;
+
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(G6RG_MAGIC);
+        hdr[4..8].copy_from_slice(&G6RG_VERSION.to_le_bytes());
+        hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(recs.len() as u32).to_le_bytes());
+        hdr[16..24].copy_from_slice(&payload_len.to_le_bytes());
+        hdr[24..32].copy_from_slice(&arch_off.to_le_bytes());
+        hdr[32..40].copy_from_slice(&geom_index_off.to_le_bytes());
+        hdr[40..48].copy_from_slice(&block_hashes_off.to_le_bytes());
+        hdr[56..64].copy_from_slice(&total_len.to_le_bytes());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gta6_test_sidecar_ov_{}.g6rg",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&tmp).unwrap();
+            f.write_all(&hdr).unwrap();
+            f.write_all(&payload_blob).unwrap();
+            f.write_all(&arch_tbl).unwrap();
+            for r in &recs {
+                f.write_all(r).unwrap();
+            }
+        }
+
+        let mut key_to_id = FxHashMap::default();
+        let mut gid_to_locs = Vec::new();
+        let (fh, n) = open_g6rg(&tmp, 0, &mut key_to_id, &mut gid_to_locs).unwrap();
+        assert_eq!(n, N_GEOMS);
+        let reg = Arc::new(SidecarRegistry {
+            files: vec![fh],
+            archive_key_to_id: key_to_id,
+            gid_to_locs,
+        });
+        let exp = Arc::new(expected_packed);
+        let aid = reg.archive_key_to_id[name];
+
+        let mut threads = Vec::new();
+        for tid in 0..8usize {
+            let reg_c = Arc::clone(&reg);
+            let exp_c = Arc::clone(&exp);
+            threads.push(std::thread::spawn(move || {
+                let mut packed = Vec::new();
+                for iter in 0..48usize {
+                    let g = (tid * 5 + iter * 3) % N_GEOMS;
+                    let rec = reg_c.lookup_record(aid, g as u32, (g as u32) * 0x100).unwrap();
+                    let layout = compute_packed_layout(&rec).unwrap();
+                    assert!(decode_and_pack_record(&reg_c, &rec, &layout, &mut packed));
+                    assert_eq!(packed, exp_c[g], "tid={tid} iter={iter} geom={g} mismatch");
+                }
+            }));
+        }
+        for th in threads {
+            th.join().expect("concurrent overlapped sidecar worker panicked");
+        }
+        drop(reg);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

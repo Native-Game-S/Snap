@@ -4459,7 +4459,8 @@ impl PsoLruCache {
         }
         let cur_f = cur_frame.max(1);
         let pre_anchor_pin_unbound = !crate::present::world_anchor_reached()
-            && crate::mem_pressure::level() < crate::mem_pressure::PressureLevel::High;
+            && !(crate::mem_pressure::level() >= crate::mem_pressure::PressureLevel::High
+                && crate::mem_pressure::is_sys_ram_tight());
         let mut scanned = 0usize;
         let limit = self.entries.len();
         let mut evicted = 0usize;
@@ -4545,7 +4546,8 @@ impl PsoLruCache {
         }
         let cur_f = cur_frame.max(1);
         let pre_anchor_pin_unbound = !crate::present::world_anchor_reached()
-            && crate::mem_pressure::level() < crate::mem_pressure::PressureLevel::High;
+            && !(crate::mem_pressure::level() >= crate::mem_pressure::PressureLevel::High
+                && crate::mem_pressure::is_sys_ram_tight());
         let mut scanned = 0usize;
         let limit = self.entries.len();
         let mut evicted = 0usize;
@@ -5089,10 +5091,11 @@ struct CreateBgScheduler {
 }
 
 /// Pure pressure-check predicate executed BEFORE popping from `bg_mtx`
-/// (`G2-B2` + `R2` + `0.0.18a` `S3-B2` + BUG #34): prevents silently dropping a popped `bp_id`
-/// under low physical RAM, tight OS commit/pagefile (`AvailPageFile < 1536 MiB`), `Critical`
-/// pressure, or `High` pressure when host RAM/commit is actually tight (`is_sys_ram_tight_eval`).
-/// VRAM-only `High` with ample host RAM MUST NOT pause background PSO workers.
+/// (`G2-B2` + `R2` + `0.0.18a` `S3-B2` + BUG #34 + R21): prevents silently dropping a popped
+/// `bp_id` when host physical RAM is genuinely tight (`avail_phys < 1536 MiB`, or
+/// `is_sys_ram_tight_eval` combined with `avail_pagefile < 1536 MiB` or `High`/`Critical`
+/// pressure). VRAM-only `High`/`Critical` or a growable `avail_pagefile` dip with ample free
+/// physical RAM MUST NOT pause background PSO workers.
 #[inline]
 fn bg_worker_should_pause_under_pressure(
     processed: u64,
@@ -5103,12 +5106,11 @@ fn bg_worker_should_pause_under_pressure(
     if (processed & 0xF) != 0 {
         return false;
     }
-    let low_ram = (avail_phys_bytes > 0 && avail_phys_bytes < 1536 * 1024 * 1024)
-        || (avail_pagefile_bytes > 0 && avail_pagefile_bytes < 1536 * 1024 * 1024);
     let sys_ram_tight =
         crate::mem_pressure::is_sys_ram_tight_eval(avail_phys_bytes, avail_pagefile_bytes);
-    let high_p = pressure >= crate::mem_pressure::PressureLevel::Critical
-        || (pressure == crate::mem_pressure::PressureLevel::High && sys_ram_tight);
+    let low_ram = (avail_phys_bytes > 0 && avail_phys_bytes < 1536 * 1024 * 1024)
+        || (sys_ram_tight && avail_pagefile_bytes > 0 && avail_pagefile_bytes < 1536 * 1024 * 1024);
+    let high_p = pressure >= crate::mem_pressure::PressureLevel::High && sys_ram_tight;
     low_ram || high_p
 }
 
@@ -11037,9 +11039,9 @@ mod tests {
         let gib = 1024u64 * 1024 * 1024;
 
         // 1. Pressure predicate fires only on 16-item cadence and triggers BEFORE pop_front().
-        //    BUG #34: VRAM-only High with ample host RAM (16 GiB) MUST NOT pause background PSO
-        //    workers; High pauses ONLY when host RAM/commit is tight (`is_sys_ram_tight_eval`),
-        //    and Critical / low RAM (<1536 MiB) always pause.
+        //    BUG #34 + R21: VRAM-only High AND Critical with ample host RAM (16 GiB) MUST NOT
+        //    pause background PSO workers; High/Critical pause ONLY when host RAM is genuinely
+        //    tight (`is_sys_ram_tight_eval`), and raw low physical RAM (<1536 MiB) always pauses.
         assert!(bg_worker_should_pause_under_pressure(
             0,
             1 * gib,
@@ -11061,9 +11063,18 @@ mod tests {
             16 * gib,
             crate::mem_pressure::PressureLevel::High
         ));
+        assert!(
+            !bg_worker_should_pause_under_pressure(
+                16,
+                16 * gib,
+                16 * gib,
+                crate::mem_pressure::PressureLevel::Critical
+            ),
+            "VRAM-only Critical with 16 GiB free RAM/pagefile must NOT pause bg PSO workers"
+        );
         assert!(bg_worker_should_pause_under_pressure(
             16,
-            16 * gib,
+            4 * gib,
             16 * gib,
             crate::mem_pressure::PressureLevel::Critical
         ));
@@ -11741,21 +11752,31 @@ mod tests {
             "unpopulated AvailPageFile == 0 must not spuriously throttle"
         );
 
-        // Every-16-item pressure pause guard (used by both `bg_worker` and `PreMatDynRunner::step`).
+        // Every-16-item pressure pause guard (used by both `bg_worker` and `PreMatDynRunner::step`):
+        // Low `AvailPageFile` alone with ample free phys RAM (>= 4.5 GiB) must NOT pause;
+        // low `AvailPageFile` (< 1536 MiB) combined with tight phys RAM (< 4.5 GiB) MUST pause.
         assert!(
-            bg_worker_should_pause_under_pressure(0, 5 * gib + 235 * mib, 1423 * mib, normal),
-            "AvailPageFile 1423 MiB (< 1536 MiB) must pause at processed=0"
+            !bg_worker_should_pause_under_pressure(0, 5 * gib + 235 * mib, 1423 * mib, normal),
+            "growable AvailPageFile dip with >5 GiB free phys RAM must not pause bg workers"
         );
         assert!(
-            bg_worker_should_pause_under_pressure(16, 16 * gib, 1535 * mib, normal),
-            "AvailPageFile 1535 MiB (< 1536 MiB) must pause at processed=16"
+            !bg_worker_should_pause_under_pressure(16, 16 * gib, 1535 * mib, normal),
+            "growable AvailPageFile dip with 16 GiB free phys RAM must not pause bg workers"
         );
         assert!(
-            !bg_worker_should_pause_under_pressure(16, 16 * gib, 1536 * mib, normal),
-            "AvailPageFile == 1536 MiB must not pause"
+            bg_worker_should_pause_under_pressure(0, 4 * gib, 1423 * mib, normal),
+            "tight phys RAM (4 GiB) + AvailPageFile 1423 MiB (< 1536 MiB) must pause at processed=0"
         );
         assert!(
-            !bg_worker_should_pause_under_pressure(1, 16 * gib, 1423 * mib, normal),
+            bg_worker_should_pause_under_pressure(16, 4 * gib, 1535 * mib, normal),
+            "tight phys RAM (4 GiB) + AvailPageFile 1535 MiB (< 1536 MiB) must pause at processed=16"
+        );
+        assert!(
+            !bg_worker_should_pause_under_pressure(16, 4 * gib, 1536 * mib, normal),
+            "tight phys RAM (4 GiB) + AvailPageFile == 1536 MiB under Normal must not pause"
+        );
+        assert!(
+            !bg_worker_should_pause_under_pressure(1, 4 * gib, 1423 * mib, normal),
             "non-16 cadence must not query/pause"
         );
         assert!(

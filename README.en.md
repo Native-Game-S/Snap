@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.1.2`)**: **Fast-Iteration Update #2** shipping full English Launcher UI and non-Simplified-Chinese Windows in-game font hotfix (zero-recook upgrade from `0.1.1`): (1) **Full Bilingual English/Chinese Launcher UI**: built-in 534-key string table that follows Windows UI language by default (English on non-Chinese Windows, Simplified Chinese on Chinese Windows), live top-bar `EN`/`ZH` toggle + Config language selector persisted to `launcher_prefs.txt` (plus `--lang` / `GTA6_LAUNCHER_LANG`), and localized GPU/hardware probe strings; (2) **Fixed In-Game Tofu Blocks on English & Non-SC Windows**: added a Scaleform font-library glyph-safety gate (`pc_i18n.rs`) forcing 100% pure ASCII English across all PC-injected Settings tabs (Display / Graphics / Controls / Mods) whenever the active `gfxfontlib_*` is not `chinese_simplified`, paired with bilingual Keybind HUD & shader-compile title verified via `Segoe UI` + Win32 `GetGlyphIndicesW` (auto-falling back to English if no CJK font is installed; Simplified Chinese Windows remains 100% unchanged); (3) **Zero-Recook Incremental Upgrade**: existing `0.1.1` installs skip all Steps 1–8 automatically (zero 250 GB bulk re-cook, zero `.ttpf` re-cook, zero shader/PSO rebuild) and only update the launcher + two runtime DLLs. Verified on AMD RX 9070 at native 2560×1440 1:1 (`15.72 ms / 63.60 fps`, zero regression vs same-session `0.1.1` `15.69 ms / 63.72 fps`, `d3d12_errors=0 / fg_fresh_pso=0 / exact_mag=0`). Per-release notes and honest known issues are below.
+> **Status (`0.1.3`)**: **Major Update** shipping native NVIDIA DLSS / DLAA / DLSS-G / Reflex, root-cause fixes for distant tree pop-out and high-VRAM-pressure stutter, car-paint flicker & `GI=3` water fixes, Batches 4–5 clean-room HLSL shaders (**24 active**), and streaming IOCP / sidecar concurrency: (1) **Native NVIDIA DLSS / DLAA / DLSS-G / Reflex**: bundles official Streamline v2.14.16 (8 DLLs + 4 licenses) with adaptive Graphics UI (RTX shows DLSS/Preset/FG Multiplier/Reflex; AMD/Intel stays clean with FSR only); (2) **Distant Tree Pop-Out & VRAM-Pressure Stutter Fixes**: natively synchronizes `tree_quality=2/3` 3D tree cull/streaming radius, decouples VRAM vs host-RAM memory pressure, and fixes preset-switch `RequestDeviceReset` crash; (3) **Car-Paint Flicker & `GI=3` Water Fixes** (**Note: `GI=3` still has untested scenes/settings combinations — player testing & feedback are welcome**); (4) **Batches 4–5 Clean-Room HLSL Shaders (24 Active) & Streaming I/O**: native 2560×1440 1:1 RX 9070 `city_center` 30 s steady-state reaches **`70.87 fps`** (`14.11 ms`, `>33.3 ms = 0`, `d3d12_errors=0 / fg_fresh_pso=0`). Per-release notes and honest known issues are below.
 >
 > **Open-Source Release (GNU GPL v3.0)**: The **core native runtime source (`runtime/native/`, `runtime/platform/`) and full offline toolchain (`tools/pe_relinker/`, `tools/rpf9_cooker/`, `tools/bink_cooker/`, `tools/pso_prewarm/`, `tools/shader_compiler/`, `tools/arch_guard/`, etc.) are now open-source under GNU GPL v3.0**. Anyone can inspect the code, run `bridge_guard.py`, and build directly from source to independently verify our zero-forwarding, zero-translation native D3D12 architecture.
 > - GitHub: https://github.com/Native-Game-S/doomsday
@@ -52,7 +52,28 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ---
 
-## Release Notes (`0.1.2`)
+## Release Notes (`0.1.3`)
+
+### doomsday 0.1.3 Update (Native NVIDIA DLSS/DLAA/DLSS-G/Reflex + Distant Tree & VRAM-Pressure Fixes + Car-Paint/`GI=3` Fixes + 24 Clean-Room HLSL Shaders + Streaming I/O)
+
+- **Native NVIDIA DLSS / DLAA / DLSS-G Frame Generation & Reflex**:
+  - Bundles official NVIDIA Streamline v2.14.16 runtime (8 DLLs + 4 upstream license notices, synced automatically to `assets/streamline/`), exposing DLSS/DLAA, DLSS Preset, DLSS Frame Generation (with multiplier), and Reflex directly in the native Graphics Settings tab; fixes live DLSS-off in-flight frame race;
+  - Non-NVIDIA GPUs (AMD/Intel) hide NVIDIA-only controls cleanly while keeping native AMD FSR 4 / FSR 3.1 and Frame Generation intact.
+- **Root-Cause Fixes for Distant Tree Pop-Out & High-VRAM-Pressure FPS Drops**:
+  - Natively synchronizes `tree_quality=2/3` distant 3D tree cull & streaming outer distance (9 build-time EXE patches), eliminating Imposter → 3D handoff disappearances;
+  - Decouples VRAM pressure from host-RAM pressure and fixes pagefile classification so `CRITICAL` VRAM pressure no longer wipes host-RAM warm caches or PSO LRU; fixes main-thread preset-switch `RequestDeviceReset` crash and settings rollback.
+- **Car-Paint Flicker & `GI=3` Water Fixes (Player Feedback Requested)**:
+  - Offline shader compiler fixes DXR & helper-lane car-paint flicker (new GPL-3.0 tag `shader-compiler-249288f`) alongside `GI=3` full-res water reflection & double-free fixes;
+  - **`GI=3` Testing Notice**: Ultra Global Illumination (`GI=3`) runs beyond console shipping tiers; some scenes, settings combinations, and hardware setups have not yet been exhaustively tested and may still exhibit issues — please test and report findings (use `F9` to capture diagnostic clips/telemetry).
+- **Batches 4–5 Clean-Room HLSL Shaders (24 Active) & Streaming I/O Concurrency**:
+  - Added 8 active L1 hotspot clean-room HLSL compute shaders (total **24 / 25,905**) plus Win32 IOCP async prefetch/coalescing in `pc_storage` and concurrent `OVERLAPPED` reads in `dxr_geom_sidecar`; native 2560×1440 1:1 RX 9070 `city_center` 30 s steady-state reaches **`14.11 ms / 70.87 fps`** (`>33.3 ms = 0`, `d3d12_errors=0`, `fg_fresh_pso=0`).
+- **Incremental Upgrade from `0.1.1` / `0.1.2`**:
+  - Automatically skips ~250 GB bulk assets, all 789 videos, and `.ttpf` textures (Steps 1–5), re-running only Step 6 (shaders), Step 7 (EXE relink), and Step 8 (PSO prewarm).
+- **Honest Known Issues**:
+  - **`GI=3` coverage**: untested edge-case scenes/settings combinations may still surface issues — community feedback is requested;
+  - Native 1440p 1:1 **1% low ratio** on some routes and long-run VRAM heap fragmentation remain under optimization; **8 GB VRAM GPUs** remain below the 12 GB minimum spec.
+
+### Previous Release Summary (`0.1.2`)
 
 ### doomsday 0.1.2 Update (Full English Launcher UI + Non-SC Windows In-Game Font Hotfix, Zero-Recook Upgrade)
 

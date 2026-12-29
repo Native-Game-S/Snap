@@ -105,6 +105,59 @@ unsafe fn is_dlss_context(context: *mut *mut c_void) -> bool {
     !context.is_null() && unsafe { *context } == dlss_context()
 }
 
+impl UpscaleMode {
+    /// Value stored in settings.json.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Taa2 => "native_taa",
+            Self::Fsr => "fsr3",
+            Self::Dlss => "dlss",
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Fsr,
+            2 => Self::Dlss,
+            _ => Self::Taa2,
+        }
+    }
+}
+
+/// Backend behind the live RAGE external-upscaler slot (`0` = no context).
+static LIVE_BACKEND: AtomicU32 = AtomicU32::new(BACKEND_NONE);
+const BACKEND_NONE: u32 = 0;
+const BACKEND_FFX: u32 = 1;
+const BACKEND_DLSS: u32 = 2;
+
+/// True while RAGE's live external-upscaler slot currently holds an active DLSS context
+/// (remains true across in-flight frames after `set_live_config(Taa2/Fsr)` until
+/// `ExecuteDeviceReset` invokes `upscaler_destroy_ctx`).
+#[inline]
+pub fn is_dlss_live() -> bool {
+    LIVE_BACKEND.load(Ordering::Acquire) == BACKEND_DLSS
+}
+
+/// Non-null sentinel handle stored in `[fsr_obj + 0x128]` while DLSS drives RAGE's external slot.
+static DLSS_CONTEXT_TAG: u8 = 0;
+
+fn dlss_context() -> *mut c_void {
+    (&raw const DLSS_CONTEXT_TAG).cast_mut().cast()
+}
+
+unsafe fn is_dlss_context_ptr(ptr: *mut c_void) -> bool {
+    ptr == dlss_context()
+}
+
+const RVA_RAGE_IMG_BARRIER_LIMIT: usize = 0x0a94_3ab8;
+const RVA_RAGE_TRANSITION_IMG: usize = 0x04db_ce00;
+const RVA_RAGE_MIP_LOD_BIAS: usize = 0x013f_44a0;
+const RVA_RAGE_SUBCTX_FLUSH: usize = 0x04e3_4010;
+const RVA_RAGE_SUBCTX_ENSURE_CL: usize = 0x0018_8430;
+const D3D12_STATE_UAV: u32 = 0x08;
+const D3D12_STATE_NON_PIXEL_SR: u32 = 0x40;
+const D3D12_STATE_PIXEL_NON_PIXEL_SR: u32 = 0xC0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderScaleConfig {
     pub scale: f32,
@@ -936,8 +989,8 @@ pub fn detected_upscaler_short_tag() -> &'static str {
 /// advertised in `avail_mask` (`bit 0x40`), and backed by official PC FFX DLLs.
 pub fn select_upscaler_mode(avail_mask: u8) -> u32 {
     let req = requested_upscale_mode();
-    let dll_ok = match req {
-        UpscaleMode::Taa2 => false, // Avoid loading FSR DLLs on default native TAA2 runs.
+    let backend_ok = match req {
+        UpscaleMode::Taa2 => false, // Avoid loading FSR/Streamline DLLs on default native TAA2 runs.
         UpscaleMode::Fsr => is_available(),
         UpscaleMode::Dlss => crate::streamline::dlss_ready(),
     };
@@ -1031,7 +1084,7 @@ pub fn active_upscaler_summary(display_w: u32, display_h: u32) -> String {
             (_, false) => format!("ON(FSR_FG {fg_ver})"),
             (_, true) => "ON(FSR_FG)".to_string(),
         }
-    } else if crate::framegen::requested_mode() == crate::framegen::FrameGenMode::Fsr3Fg {
+    } else if fg_mode == crate::framegen::FrameGenMode::Fsr3Fg {
         if crate::framegen::is_available() {
             let (fg_maj, fg_ver) = crate::framegen::detected_fg_version();
             match (fg_maj, fg_ver.is_empty()) {
@@ -1381,6 +1434,247 @@ pub unsafe extern "system" fn gta6_native_fsr_dispatch(
     FFX_API_RETURN_ERROR_RUNTIME_ERROR
 }
 
+// =============================================================================
+// Direct Native RAGE -> DLSS Dispatch (zero FFX descriptor translation)
+// =============================================================================
+
+#[inline]
+fn mip_shifted_dims(base_w: u16, base_h: u16, view_flags_byte: u8) -> (u32, u32) {
+    let mip = (view_flags_byte >> 1) & 0x0f;
+    let w = (u32::from(base_w) >> mip).max(1);
+    let h = (u32::from(base_h) >> mip).max(1);
+    (w, h)
+}
+
+unsafe fn rage_view_res_and_dims(view: *const u8) -> (*mut c_void, (u32, u32)) {
+    if (view as usize) < 0x10000 {
+        return (std::ptr::null_mut(), (0, 0));
+    }
+    unsafe {
+        let img = *(view.add(0x08) as *const *const u8);
+        if (img as usize) < 0x10000 {
+            return (std::ptr::null_mut(), (0, 0));
+        }
+        let res = *(img.add(0x20) as *const *mut c_void);
+        let base_w = *(img.add(0x38) as *const u16);
+        let base_h = *(img.add(0x3a) as *const u16);
+        let vflags = *view.add(0x12);
+        (res, mip_shifted_dims(base_w, base_h, vflags))
+    }
+}
+
+/// Build-time hook at `FSR::Create` (`0x028ef22f`): creates a native DLSS upscaler context
+/// directly inside RAGE's `FSR` object without constructing any FFX descriptors.
+/// Returns `1` if handled by DLSS, `0` to continue into stock AMD FSR creation.
+pub unsafe fn dlss_try_create(fsr_obj: *mut u8) -> u32 {
+    if fsr_obj.is_null()
+        || requested_upscale_mode() != UpscaleMode::Dlss
+        || !crate::streamline::dlss_ready()
+    {
+        return 0;
+    }
+    CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        let rw = *(fsr_obj.add(0xf8) as *const u32);
+        let rh = *(fsr_obj.add(0xfc) as *const u32);
+        let dw = *(fsr_obj.add(0x100) as *const u32);
+        let dh = *(fsr_obj.add(0x104) as *const u32);
+        let hdr = *fsr_obj.add(0x145) != 0;
+        let phases = crate::streamline::jitter_phase_count(rw, dw);
+        *(fsr_obj.add(0x10c) as *mut i32) = phases;
+        *(fsr_obj.add(0x128) as *mut *mut c_void) = dlss_context();
+        LIVE_BACKEND.store(BACKEND_DLSS, Ordering::Release);
+        CREATE_OK.fetch_add(1, Ordering::Relaxed);
+        safety::log_line(&format!(
+            "[NativeUpscale] DLSS native context created: render={rw}x{rh} display={dw}x{dh} phases={phases} hdr={hdr}"
+        ));
+    }
+    1
+}
+
+/// Build-time router at `FSR::Destroy` (`0x028ef512`): destroys DLSS sentinel context natively or
+/// forwards FFX contexts to pure `gta6_native_fsr_destroy`.
+pub unsafe fn upscaler_destroy_ctx(context: *mut *mut c_void, mem_cb: *const c_void) -> u32 {
+    if context.is_null() {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+    if unsafe { is_dlss_context_ptr(*context) } {
+        DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        LIVE_BACKEND.store(BACKEND_NONE, Ordering::Release);
+        unsafe { *context = std::ptr::null_mut() };
+        safety::log_line("[NativeUpscale] DLSS native context destroyed");
+        return FFX_API_RETURN_OK;
+    }
+    unsafe { gta6_native_fsr_destroy(context, mem_cb) }
+}
+
+/// Build-time hook at `FSR::UpdateJitter` (`0x028ef5db`): writes Halton(2,3) jitter directly for
+/// DLSS without constructing FFX jitter query structs. Returns `1` if handled, `0` for FSR.
+pub unsafe fn dlss_try_jitter(
+    fsr_obj: *const u8,
+    index: i32,
+    out_x: *mut f32,
+    out_y: *mut f32,
+) -> u32 {
+    if fsr_obj.is_null() || out_x.is_null() || out_y.is_null() {
+        return 0;
+    }
+    if !unsafe { is_dlss_context_ptr(*(fsr_obj.add(0x128) as *const *mut c_void)) } {
+        return 0;
+    }
+    let phases = unsafe { *(fsr_obj.add(0x10c) as *const i32) };
+    let (x, y) = crate::streamline::jitter_offset(index, phases);
+    unsafe {
+        *out_x = x;
+        *out_y = y;
+    }
+    1
+}
+
+/// Build-time hook at `FSR::Dispatch` (`0x028eff80`): dispatches DLSS directly from RAGE's native
+/// `sga::ImageView*` / `ID3D12Resource*` pointers and native D3D12 states (ZERO FFX descriptors).
+/// Returns `1` if handled by DLSS (stub then jumps to `0x028f03e0`), `0` to continue AMD FSR.
+pub unsafe fn dlss_try_dispatch(
+    fsr_obj: *mut u8,
+    params: *const u8,
+    sga_ctx: *mut u8,
+    jitter_xy: *const f32,
+) -> u32 {
+    if fsr_obj.is_null() || params.is_null() || sga_ctx.is_null() || jitter_xy.is_null() {
+        return 0;
+    }
+    if !unsafe { is_dlss_context_ptr(*(fsr_obj.add(0x128) as *const *mut c_void)) } {
+        return 0;
+    }
+    let base = crate::big0::exe_base();
+    if base == 0 {
+        return 1;
+    }
+    // Single-frame deactivation grace: Streamline already deactivated on Present thread while RAGE
+    // is about to tear down the external upscaler slot on the next tick.
+    if !crate::streamline::session_live() {
+        return 1;
+    }
+
+    DISPATCH_TOTAL.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        // 1. Optional exposure texture (`params + 0x30` is direct `sga::Image*`, matching 0x028f008c).
+        let exp_img = *(params.add(0x30) as *const *mut u8);
+        let auto_exp = *fsr_obj.add(0x146) != 0;
+        let exposure = if !exp_img.is_null() && !auto_exp {
+            let tid = *(exp_img.add(0x12) as *const u16);
+            let limit = *((base + RVA_RAGE_IMG_BARRIER_LIMIT) as *const u16);
+            if tid.wrapping_sub(1) < limit {
+                *sga_ctx.add(0x121a4) = 1;
+                let subres_all = [0xffu8; 6];
+                let transition_img: unsafe extern "C" fn(*mut u8, u8, *mut u8, *const u8, u16) =
+                    std::mem::transmute(base + RVA_RAGE_TRANSITION_IMG);
+                transition_img(sga_ctx, 0, exp_img, subres_all.as_ptr(), 0x102);
+            }
+            let res = *(exp_img.add(0x20) as *const *mut c_void);
+            (!res.is_null()).then_some(crate::streamline::Texture {
+                resource: res,
+                state: D3D12_STATE_NON_PIXEL_SR,
+            })
+        } else {
+            None
+        };
+
+        // 2. Update RAGE's native mip LOD bias (`0x013f44a0`, exact match to 0x028f0326..0x028f035a).
+        let rw_cfg = *(fsr_obj.add(0xf8) as *const u32);
+        let dw_cfg = *(fsr_obj.add(0x100) as *const u32);
+        let update_lod: unsafe extern "C" fn(*mut u8, u32, u32) =
+            std::mem::transmute(base + RVA_RAGE_MIP_LOD_BIAS);
+        update_lod(fsr_obj.add(0x134), rw_cfg, dw_cfg);
+
+        // 3. Flush RAGE subctx barriers & acquire open Direct CL (exact match to 0x028f0380..0x028f03ba).
+        let subctx = sga_ctx.add(0x12780);
+        *sga_ctx.add(0x121a4) = 1;
+        let flush_barriers: unsafe extern "C" fn(*mut u8) =
+            std::mem::transmute(base + RVA_RAGE_SUBCTX_FLUSH);
+        flush_barriers(subctx);
+        let mut cl_raw = *(sga_ctx.add(0x127c8) as *const *mut c_void);
+        if cl_raw.is_null() {
+            let ensure_cl: unsafe extern "C" fn(*mut u8) =
+                std::mem::transmute(base + RVA_RAGE_SUBCTX_ENSURE_CL);
+            ensure_cl(subctx);
+            cl_raw = *(sga_ctx.add(0x127c8) as *const *mut c_void);
+        }
+        if cl_raw.is_null() {
+            DISPATCH_ERR.fetch_add(1, Ordering::Relaxed);
+            return 1;
+        }
+
+        // 4. Read native RAGE `sga::ImageView*` resources & mip-shifted dims directly.
+        let (color_res, render_dims) =
+            rage_view_res_and_dims(*(params as *const *const u8));
+        let (depth_res, _) =
+            rage_view_res_and_dims(*(params.add(0x08) as *const *const u8));
+        let (mvec_res, _) =
+            rage_view_res_and_dims(*(params.add(0x28) as *const *const u8));
+        let mut out_view = *(fsr_obj.add(0x88) as *const *const u8);
+        if out_view.is_null() {
+            out_view = *(fsr_obj.add(0x58) as *const *const u8);
+        }
+        let (output_res, upscale_dims) = rage_view_res_and_dims(out_view);
+
+        // RAGE negates jitter before upscaling (0x028f00ea: vxorps with -0.0f).
+        let jitter = (-*jitter_xy, -*jitter_xy.add(1));
+        let hdr = *fsr_obj.add(0x145) != 0;
+        let reset = *params.add(0x3d) != 0;
+
+        let ok = crate::streamline::evaluate_dlss(&crate::streamline::DlssInputs {
+            command_list: cl_raw,
+            color: crate::streamline::Texture {
+                resource: color_res,
+                state: D3D12_STATE_PIXEL_NON_PIXEL_SR,
+            },
+            depth: crate::streamline::Texture {
+                resource: depth_res,
+                state: D3D12_STATE_PIXEL_NON_PIXEL_SR,
+            },
+            motion_vectors: crate::streamline::Texture {
+                resource: mvec_res,
+                state: D3D12_STATE_PIXEL_NON_PIXEL_SR,
+            },
+            exposure,
+            output: crate::streamline::Texture {
+                resource: output_res,
+                state: D3D12_STATE_UAV,
+            },
+            render: render_dims,
+            upscale: upscale_dims,
+            jitter,
+            mv_scale: (1.0, 1.0),
+            mv_jittered: false,
+            pre_exposure: 1.0,
+            hdr,
+            reset,
+        });
+        if ok {
+            DISPATCH_OK.fetch_add(1, Ordering::Relaxed);
+        } else {
+            DISPATCH_ERR.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    1
+}
+
+/// Build-time hook at `FSR::GetGpuMemoryUsage` (`0x028f061f`): reports `slDLSSGetState` VRAM
+/// usage cleanly (never leaving RAGE's `[rsp+0x28]` uninitialized). Returns `1` if handled, `0` for FSR.
+pub unsafe fn dlss_try_gpu_mem(fsr_obj: *const u8, out_bytes: *mut u64) -> u32 {
+    if fsr_obj.is_null() {
+        return 0;
+    }
+    if !unsafe { is_dlss_context_ptr(*(fsr_obj.add(0x128) as *const *mut c_void)) } {
+        return 0;
+    }
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = crate::streamline::dlss_vram_bytes() };
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,7 +1695,7 @@ mod tests {
             assert_eq!(m as u32, v);
         }
 
-        // Mode selection honors both RAGE avail_mask bit 0x40 and real PC DLL presence.
+        // Mode selection honors both RAGE avail_mask bit 0x40 and backend readiness.
         assert_eq!(select_mode_from_inputs(UpscaleMode::Taa2, 0x60, true), RAGE_UPSCALER_TAA2);
         assert_eq!(select_mode_from_inputs(UpscaleMode::Fsr, 0x60, true), RAGE_UPSCALER_FSR);
         assert_eq!(select_mode_from_inputs(UpscaleMode::Fsr, 0x60, false), RAGE_UPSCALER_TAA2);

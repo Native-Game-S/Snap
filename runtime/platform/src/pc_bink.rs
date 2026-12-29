@@ -293,18 +293,33 @@ impl MfTrack {
 
             assert!(stride >= w && cur_len as usize >= y_bytes + 2 * uv_bytes,
                 "short IYUV frame at {timestamp}: {w}x{h} pitch={stride} bytes={cur_len}");
-            let plane = |res: usize, offset: usize, pitch: usize, width: usize, height: usize| {
-                assert!(crate::pc_platform::native_upload_tex2d_plane(res as *mut c_void,
-                    unsafe { src_ptr.add(offset) }, pitch as u32, width as u32, height as u32),
-                    "movie upload at {timestamp}: res={res:#x} offset={offset} pitch={pitch}");
+            let plane = |res: usize, offset: usize, pitch: usize, width: usize, height: usize| -> bool {
+                let status = crate::pc_platform::native_upload_tex2d_plane(
+                    res as *mut c_void,
+                    unsafe { src_ptr.add(offset) },
+                    pitch as u32,
+                    width as u32,
+                    height as u32,
+                );
+                if status == 2 {
+                    return false;
+                }
+                assert_eq!(
+                    status, 1,
+                    "movie upload at {timestamp}: res={res:#x} offset={offset} pitch={pitch}"
+                );
+                true
             };
-            plane(y_res, 0, stride, w, h);
+            let mut uploaded = plane(y_res, 0, stride, w, h);
             // The separate alpha track requests only the luminance plane.
-            if cb_res != 0 || cr_res != 0 {
-                plane(cb_res, y_bytes, uv_stride, w / 2, h / 2);
-                plane(cr_res, y_bytes + uv_bytes, uv_stride, w / 2, h / 2);
+            if uploaded && (cb_res != 0 || cr_res != 0) {
+                uploaded = plane(cb_res, y_bytes, uv_stride, w / 2, h / 2)
+                    && plane(cr_res, y_bytes + uv_bytes, uv_stride, w / 2, h / 2);
             }
             unsafe { buf.Unlock() }.expect("unlock movie frame");
+            if !uploaded {
+                return None;
+            }
             return Some(timestamp);
         }
     }

@@ -12,6 +12,9 @@ pub mod addrlib;
 pub mod bcpack;
 #[path = "../../rpf9_cooker/src/pc_v2_layout.rs"]
 pub mod pc_v2_layout;
+#[cfg(test)]
+#[path = "../../rpf9_cooker/src/sha256.rs"]
+pub mod sha256;
 mod v2_sample;
 
 use addrlib::{Dimension, Swizzle, Texture, TextureDesc};
@@ -123,7 +126,7 @@ struct Cli {
 enum Cmd {
     /// Audit all 57 source .ttpf packs against real D3D12 GetCopyableFootprints / GetResourceTiling / GetResourceAllocationInfo
     AuditAll {
-        /// Source view root containing data/ttdb and pack (e.g. <xbox-orig-view-dir>)
+        /// Source view root containing data/ttdb and pack (e.g. <xbox-clean-view>)
         #[arg(long)]
         src_root: PathBuf,
         /// Output directory for TSV/summary reports

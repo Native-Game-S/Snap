@@ -274,7 +274,505 @@ pub struct DiffImages {
     pub ev4_diff_rgb: Vec<u8>,
 }
 
+/// Per-UAV unordered atomic-append sorted-set comparison mode.
+/// Only applied to UAVs explicitly declared unordered; all other UAVs remain strictly ordered.
+/// No precision or exactness threshold is relaxed: sorted records must match bit-for-bit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnorderedMode {
+    Ordered,
+    /// Whole-buffer fixed-stride sorted multiset (`len % stride == 0`, 0 bit mismatches).
+    SortedMultiset { stride: usize },
+    /// Counter-bounded sorted multiset over `[base_byte_offset .. base_byte_offset + count * stride)`
+    /// with strict `oracle_count == cand_count` and strict ordered byte-exact checks on both prefix and tail.
+    CounterBounded {
+        stride: usize,
+        oracle_count: usize,
+        cand_count: usize,
+        base_byte_offset: usize,
+    },
+    /// Per-bucket fixed-stride sorted multiset: each contiguous bucket of `bucket_elems * stride` bytes
+    /// is sorted independently and compared bit-for-bit (cross-bucket element movement FAILS).
+    BucketedMultiset { stride: usize, bucket_elems: usize },
+    /// Cross-threadgroup atomic group-prefix allocator (`u32` offsets per element, grouped by `group_elems`):
+    /// verifies bit-exact intra-group prefix deltas (`off[g*G+l] - off[g*G]`), exact `oracle_total == cand_total`,
+    /// zero overlap/gap partition of `[0, total)`, and bit-exact sorted multiset of non-empty group spans.
+    GroupPrefixAlloc {
+        group_elems: usize,
+        oracle_total: usize,
+        cand_total: usize,
+    },
+}
+
+fn format_record_hex(rec: &[u8]) -> String {
+    if rec.len() % 4 == 0 && rec.len() <= 16 {
+        rec.chunks_exact(4)
+            .map(|c| format!("0x{:08X}", u32::from_le_bytes(c.try_into().unwrap())))
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        rec.iter()
+            .take(16)
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+}
+
+fn evaluate_unordered_bytes(
+    oracle: &[u8],
+    cand: &[u8],
+    dxgi_fmt: u32,
+    mode: &UnorderedMode,
+) -> Result<EvalReport> {
+    let mut fail_reasons = Vec::new();
+    let mut mismatches = 0usize;
+    let mut top_diffs: Vec<DiffSample> = Vec::new();
+    let (domain_label, total_elements) = match *mode {
+        UnorderedMode::Ordered => bail!("evaluate_unordered_bytes called with Ordered"),
+        UnorderedMode::SortedMultiset { stride } => {
+            ensure!(stride >= 1, "unordered stride must be >= 1");
+            ensure!(
+                oracle.len() % stride == 0,
+                "UAV byte length {} is not a multiple of unordered stride {}",
+                oracle.len(),
+                stride
+            );
+            let n = oracle.len() / stride;
+            let mut oa: Vec<&[u8]> = oracle.chunks_exact(stride).collect();
+            let mut ca: Vec<&[u8]> = cand.chunks_exact(stride).collect();
+            oa.sort_unstable();
+            ca.sort_unstable();
+            for (i, (x, y)) in oa.iter().zip(ca.iter()).enumerate() {
+                if x != y {
+                    mismatches += 1;
+                    if top_diffs.len() < 16 {
+                        top_diffs.push(DiffSample {
+                            x: i as u32,
+                            y: 0,
+                            z: 0,
+                            score: 1.0,
+                            detail: format!(
+                                "sorted_idx={} ora=[{}] cand=[{}]",
+                                i,
+                                format_record_hex(x),
+                                format_record_hex(y)
+                            ),
+                        });
+                    }
+                }
+            }
+            if mismatches != 0 {
+                fail_reasons.push(format!(
+                    "unordered_sorted_set(stride={stride}) bit_mismatches={mismatches} (must be 0)"
+                ));
+            }
+            (
+                format!("UnorderedSortedSet(fmt={dxgi_fmt},stride={stride},elems={n})"),
+                n,
+            )
+        }
+        UnorderedMode::CounterBounded {
+            stride,
+            oracle_count,
+            cand_count,
+            base_byte_offset,
+        } => {
+            ensure!(stride >= 1, "unordered stride must be >= 1");
+            ensure!(
+                base_byte_offset <= oracle.len(),
+                "base_byte_offset {} exceeds UAV len {}",
+                base_byte_offset,
+                oracle.len()
+            );
+            if oracle_count != cand_count {
+                fail_reasons.push(format!(
+                    "unordered_counter_bounded(stride={stride}) active_count mismatch: oracle={oracle_count} cand={cand_count}"
+                ));
+            }
+            let active_count = oracle_count.min(cand_count);
+            let active_bytes = active_count.saturating_mul(stride);
+            let active_end = base_byte_offset.saturating_add(active_bytes);
+            if active_end > oracle.len() {
+                fail_reasons.push(format!(
+                    "unordered_counter_bounded(stride={stride}) active range [{base_byte_offset}..{active_end}) exceeds UAV len {}",
+                    oracle.len()
+                ));
+            } else {
+                // 1. Strict ordered check on prefix [0..base_byte_offset)
+                let mut prefix_mm = 0usize;
+                for i in 0..base_byte_offset {
+                    if oracle[i] != cand[i] {
+                        prefix_mm += 1;
+                        if top_diffs.len() < 16 {
+                            top_diffs.push(DiffSample {
+                                x: i as u32,
+                                y: 0,
+                                z: 0,
+                                score: 1.0,
+                                detail: format!(
+                                    "prefix_byte={} ora=0x{:02X} cand=0x{:02X}",
+                                    i, oracle[i], cand[i]
+                                ),
+                            });
+                        }
+                    }
+                }
+                if prefix_mm != 0 {
+                    mismatches += prefix_mm;
+                    fail_reasons.push(format!(
+                        "unordered_counter_bounded prefix_ordered_mismatches={prefix_mm} (must be 0)"
+                    ));
+                }
+
+                // 2. Sorted multiset bit-exact check on active [base_byte_offset..active_end)
+                let mut oa: Vec<&[u8]> = oracle[base_byte_offset..active_end]
+                    .chunks_exact(stride)
+                    .collect();
+                let mut ca: Vec<&[u8]> = cand[base_byte_offset..active_end]
+                    .chunks_exact(stride)
+                    .collect();
+                oa.sort_unstable();
+                ca.sort_unstable();
+                let mut active_mm = 0usize;
+                for (i, (x, y)) in oa.iter().zip(ca.iter()).enumerate() {
+                    if x != y {
+                        active_mm += 1;
+                        if top_diffs.len() < 16 {
+                            top_diffs.push(DiffSample {
+                                x: i as u32,
+                                y: 1,
+                                z: 0,
+                                score: 1.0,
+                                detail: format!(
+                                    "active_sorted_idx={} ora=[{}] cand=[{}]",
+                                    i,
+                                    format_record_hex(x),
+                                    format_record_hex(y)
+                                ),
+                            });
+                        }
+                    }
+                }
+                if active_mm != 0 {
+                    mismatches += active_mm;
+                    fail_reasons.push(format!(
+                        "unordered_counter_bounded(stride={stride},active={active_count}) active_bit_mismatches={active_mm} (must be 0)"
+                    ));
+                }
+
+                // 3. Strict ordered check on untouched tail [active_end..len)
+                if oracle_count == cand_count {
+                    let mut tail_mm = 0usize;
+                    for i in active_end..oracle.len() {
+                        if oracle[i] != cand[i] {
+                            tail_mm += 1;
+                            if top_diffs.len() < 16 {
+                                top_diffs.push(DiffSample {
+                                    x: i as u32,
+                                    y: 2,
+                                    z: 0,
+                                    score: 1.0,
+                                    detail: format!(
+                                        "tail_byte={} ora=0x{:02X} cand=0x{:02X}",
+                                        i, oracle[i], cand[i]
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    if tail_mm != 0 {
+                        mismatches += tail_mm;
+                        fail_reasons.push(format!(
+                            "unordered_counter_bounded tail_ordered_mismatches={tail_mm} (must be 0)"
+                        ));
+                    }
+                }
+            }
+            (
+                format!(
+                    "UnorderedCounterBounded(fmt={dxgi_fmt},stride={stride},active={oracle_count}/{cand_count},base={base_byte_offset})"
+                ),
+                active_count,
+            )
+        }
+        UnorderedMode::BucketedMultiset {
+            stride,
+            bucket_elems,
+        } => {
+            ensure!(stride >= 1 && bucket_elems >= 1, "stride and bucket_elems must be >= 1");
+            ensure!(
+                oracle.len() % stride == 0,
+                "UAV byte length {} is not a multiple of unordered stride {}",
+                oracle.len(),
+                stride
+            );
+            let bucket_bytes = stride.checked_mul(bucket_elems).ok_or_else(|| anyhow::anyhow!("bucket_bytes overflow"))?;
+            let mut off = 0usize;
+            let mut bidx = 0usize;
+            while off < oracle.len() {
+                let end = (off + bucket_bytes).min(oracle.len());
+                let mut oa: Vec<&[u8]> = oracle[off..end].chunks_exact(stride).collect();
+                let mut ca: Vec<&[u8]> = cand[off..end].chunks_exact(stride).collect();
+                oa.sort_unstable();
+                ca.sort_unstable();
+                for (i, (x, y)) in oa.iter().zip(ca.iter()).enumerate() {
+                    if x != y {
+                        mismatches += 1;
+                        if top_diffs.len() < 16 {
+                            top_diffs.push(DiffSample {
+                                x: i as u32,
+                                y: bidx as u32,
+                                z: 0,
+                                score: 1.0,
+                                detail: format!(
+                                    "bucket={} sorted_idx={} ora=[{}] cand=[{}]",
+                                    bidx,
+                                    i,
+                                    format_record_hex(x),
+                                    format_record_hex(y)
+                                ),
+                            });
+                        }
+                    }
+                }
+                off = end;
+                bidx += 1;
+            }
+            if mismatches != 0 {
+                fail_reasons.push(format!(
+                    "unordered_bucketed(stride={stride},bucket_elems={bucket_elems},buckets={bidx}) bit_mismatches={mismatches} (must be 0)"
+                ));
+            }
+            (
+                format!(
+                    "UnorderedBucketedSet(fmt={dxgi_fmt},stride={stride},bucket_elems={bucket_elems},buckets={bidx})"
+                ),
+                oracle.len() / stride,
+            )
+        }
+        UnorderedMode::GroupPrefixAlloc {
+            group_elems,
+            oracle_total,
+            cand_total,
+        } => {
+            ensure!(group_elems >= 1, "group_elems must be >= 1");
+            ensure!(
+                oracle.len() % 4 == 0,
+                "UAV byte length {} is not a multiple of 4 for GroupPrefixAlloc",
+                oracle.len()
+            );
+            let n = oracle.len() / 4;
+            let ora: Vec<u32> = oracle
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let cnd: Vec<u32> = cand
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            if oracle_total != cand_total {
+                mismatches += 1;
+                fail_reasons.push(format!(
+                    "group_prefix_alloc(G={group_elems}) total mismatch: oracle={oracle_total} cand={cand_total}"
+                ));
+            }
+            let num_groups = n.div_ceil(group_elems);
+            let mut ora_bases: Vec<u32> = Vec::with_capacity(num_groups + 1);
+            let mut cand_bases: Vec<u32> = Vec::with_capacity(num_groups + 1);
+            let mut max_deltas: Vec<u32> = Vec::with_capacity(num_groups);
+            let mut delta_mm = 0usize;
+            for g in 0..num_groups {
+                let start = g * group_elems;
+                let end = (start + group_elems).min(n);
+                let ob = ora[start];
+                let cb = cnd[start];
+                ora_bases.push(ob);
+                cand_bases.push(cb);
+                let mut g_max_d = 0u32;
+                for idx in start..end {
+                    let od = ora[idx].wrapping_sub(ob);
+                    let cd = cnd[idx].wrapping_sub(cb);
+                    if od > g_max_d {
+                        g_max_d = od;
+                    }
+                    if od != cd {
+                        delta_mm += 1;
+                        if top_diffs.len() < 16 {
+                            top_diffs.push(DiffSample {
+                                x: idx as u32,
+                                y: g as u32,
+                                z: 0,
+                                score: 1.0,
+                                detail: format!(
+                                    "group={} lane={} ora_delta={} cand_delta={}",
+                                    g,
+                                    idx - start,
+                                    od,
+                                    cd
+                                ),
+                            });
+                        }
+                    }
+                }
+                max_deltas.push(g_max_d);
+            }
+            if delta_mm != 0 {
+                mismatches += delta_mm;
+                fail_reasons.push(format!(
+                    "group_prefix_alloc(G={group_elems}) intra_group_delta_mismatches={delta_mm} (must be 0)"
+                ));
+            }
+            let ot32 = u32::try_from(oracle_total).unwrap_or(u32::MAX);
+            let ct32 = u32::try_from(cand_total).unwrap_or(u32::MAX);
+            // Check base bounds and non-overlapping non-empty intervals for Candidate
+            let mut cand_sorted_unique = cand_bases.clone();
+            cand_sorted_unique.push(ct32);
+            cand_sorted_unique.sort_unstable();
+            cand_sorted_unique.dedup();
+            let mut non_empty_base_seen = std::collections::BTreeSet::new();
+            let mut range_mm = 0usize;
+            if cand_total > 0 && cand_sorted_unique.first().copied().unwrap_or(u32::MAX) != 0 {
+                range_mm += 1;
+                fail_reasons.push(format!(
+                    "group_prefix_alloc(G={group_elems}) cand min_base={} != 0 (gap at start)",
+                    cand_sorted_unique.first().copied().unwrap_or(u32::MAX)
+                ));
+            }
+            for g in 0..num_groups {
+                let cb = cand_bases[g];
+                let md = max_deltas[g];
+                if cb > ct32 || cb.saturating_add(md) > ct32 {
+                    range_mm += 1;
+                    if top_diffs.len() < 16 {
+                        top_diffs.push(DiffSample {
+                            x: g as u32,
+                            y: 1,
+                            z: 0,
+                            score: 1.0,
+                            detail: format!(
+                                "group={} cand_base={} max_delta={} exceeds total={}",
+                                g, cb, md, ct32
+                            ),
+                        });
+                    }
+                    continue;
+                }
+                if md > 0 {
+                    if !non_empty_base_seen.insert(cb) {
+                        range_mm += 1;
+                        if top_diffs.len() < 16 {
+                            top_diffs.push(DiffSample {
+                                x: g as u32,
+                                y: 2,
+                                z: 0,
+                                score: 1.0,
+                                detail: format!("group={} duplicate non-empty cand_base={}", g, cb),
+                            });
+                        }
+                    }
+                    let pos = cand_sorted_unique.binary_search(&cb).unwrap();
+                    let next_b = cand_sorted_unique.get(pos + 1).copied().unwrap_or(ct32);
+                    if cb.saturating_add(md) > next_b {
+                        range_mm += 1;
+                        if top_diffs.len() < 16 {
+                            top_diffs.push(DiffSample {
+                                x: g as u32,
+                                y: 3,
+                                z: 0,
+                                score: 1.0,
+                                detail: format!(
+                                    "group={} overlap: cand_base={} + max_delta={} > next_base={}",
+                                    g, cb, md, next_b
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            if range_mm != 0 {
+                mismatches += range_mm;
+                fail_reasons.push(format!(
+                    "group_prefix_alloc(G={group_elems}) range_overlap_or_oob={range_mm} (must be 0)"
+                ));
+            }
+            // Compare sorted multiset of positive group spans between Oracle and Candidate
+            let collect_spans = |mut bases: Vec<u32>, total: u32| -> (Vec<u32>, bool) {
+                let mut oob = false;
+                for &b in &bases {
+                    if b > total {
+                        oob = true;
+                    }
+                }
+                bases.push(total);
+                bases.sort_unstable();
+                let mut spans = Vec::new();
+                for w in bases.windows(2) {
+                    if w[1] > w[0] {
+                        spans.push(w[1] - w[0]);
+                    }
+                }
+                spans.sort_unstable();
+                (spans, oob)
+            };
+            let (ora_spans, ora_oob) = collect_spans(ora_bases, ot32);
+            let (cand_spans, cand_oob) = collect_spans(cand_bases, ct32);
+            if ora_oob || cand_oob || ora_spans != cand_spans {
+                let sm = ora_spans.len().abs_diff(cand_spans.len())
+                    + ora_spans
+                        .iter()
+                        .zip(cand_spans.iter())
+                        .filter(|(a, b)| a != b)
+                        .count()
+                    + usize::from(ora_oob || cand_oob);
+                mismatches += sm.max(1);
+                fail_reasons.push(format!(
+                    "group_prefix_alloc(G={group_elems}) span_multiset_mismatch: ora_spans={:?} cand_spans={:?}",
+                    &ora_spans[..ora_spans.len().min(8)],
+                    &cand_spans[..cand_spans.len().min(8)]
+                ));
+            }
+            (
+                format!(
+                    "UnorderedGroupPrefixAlloc(fmt={dxgi_fmt},G={group_elems},groups={num_groups},total={oracle_total}/{cand_total},non_empty={})",
+                    ora_spans.len()
+                ),
+                n,
+            )
+        }
+    };
+
+    Ok(EvalReport {
+        domain: domain_label,
+        passed: fail_reasons.is_empty(),
+        fail_reasons,
+        total_elements,
+        total_channels: total_elements,
+        nan_inf_count: 0,
+        preexisting_nan_inf_count: 0,
+        dark_black_dots: 0,
+        mae: if mismatches == 0 { 0.0 } else { 1.0 },
+        signed_me: 0.0,
+        max_abs_err: if mismatches == 0 { 0.0 } else { 1.0 },
+        max_rel_err_gt1: 0.0,
+        dark_smape_p999: 0.0,
+        dark_smape_max: 0.0,
+        ulp_p999: 0,
+        ulp_max: if mismatches == 0 { 0 } else { 1 },
+        ulp_zero_pct: if mismatches == 0 { 100.0 } else { 0.0 },
+        ulp_gt1_pct: 0.0,
+        mean_ulp_signed: 0.0,
+        psnr_db: if mismatches == 0 { 999.0 } else { 0.0 },
+        ev4_psnr_db: if mismatches == 0 { 999.0 } else { 0.0 },
+        ev6_psnr_db: if mismatches == 0 { 999.0 } else { 0.0 },
+        ev4_max_de: 0.0,
+        ev6_max_de: 0.0,
+        bit_mismatches: mismatches,
+        top_diffs,
+    })
+}
+
 /// Evaluates candidate output bytes against oracle output bytes using §7.4 format-layered gates.
+#[allow(dead_code)]
 pub fn evaluate_uav_slice(
     oracle: &[u8],
     cand: &[u8],
@@ -285,12 +783,36 @@ pub fn evaluate_uav_slice(
     slices: u32,
     unordered_u32: bool,
 ) -> Result<(EvalReport, Option<DiffImages>)> {
+    let mode = if unordered_u32 && matches!(classify_dxgi_format(dxgi_fmt), MetricDomain::IntegerBits) && oracle.len() % 4 == 0 {
+        UnorderedMode::SortedMultiset { stride: 4 }
+    } else {
+        UnorderedMode::Ordered
+    };
+    evaluate_uav_slice_with_mode(oracle, cand, dxgi_fmt, width, height, row_pitch, slices, &mode)
+}
+
+/// Evaluates candidate output bytes against oracle output bytes using §7.4 format-layered gates,
+/// with an optional per-UAV [`UnorderedMode`] for cross-threadgroup atomic-append buffers.
+pub fn evaluate_uav_slice_with_mode(
+    oracle: &[u8],
+    cand: &[u8],
+    dxgi_fmt: u32,
+    width: u32,
+    height: u32,
+    row_pitch: u32,
+    slices: u32,
+    unordered_mode: &UnorderedMode,
+) -> Result<(EvalReport, Option<DiffImages>)> {
     ensure!(
         oracle.len() == cand.len(),
         "UAV byte length mismatch: oracle={} cand={}",
         oracle.len(),
         cand.len()
     );
+    if !matches!(unordered_mode, UnorderedMode::Ordered) {
+        let rep = evaluate_unordered_bytes(oracle, cand, dxgi_fmt, unordered_mode)?;
+        return Ok((rep, None));
+    }
     let domain = classify_dxgi_format(dxgi_fmt);
     let bpp = dxgi_format_bpp(dxgi_fmt);
     let effective_w = width.max(1) as usize;
@@ -306,33 +828,13 @@ pub fn evaluate_uav_slice(
     if matches!(domain, MetricDomain::IntegerBits) {
         let mut mismatches = 0usize;
         let mut top_diffs: Vec<DiffSample> = Vec::new();
-        let total = oracle.len() / bpp.max(1);
-        if unordered_u32 && oracle.len() % 4 == 0 {
-            let mut oa: Vec<u32> = oracle
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            let mut ca: Vec<u32> = cand
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            oa.sort_unstable();
-            ca.sort_unstable();
-            for (i, (x, y)) in oa.iter().zip(ca.iter()).enumerate() {
-                if x != y {
-                    mismatches += 1;
-                    if top_diffs.len() < 16 {
-                        top_diffs.push(DiffSample {
-                            x: i as u32,
-                            y: 0,
-                            z: 0,
-                            score: 1.0,
-                            detail: format!("ora=0x{x:08X} cand=0x{y:08X}"),
-                        });
-                    }
-                }
-            }
-        } else if effective_w * effective_h * effective_slices > 1 && pitch >= effective_w * bpp {
+        let mut total = oracle.len() / bpp.max(1);
+        let use_pitched_tex = dxgi_fmt != 0
+            && (effective_h > 1 || effective_slices > 1 || bpp < 4)
+            && effective_w * bpp <= oracle.len()
+            && pitch >= effective_w * bpp;
+        if use_pitched_tex {
+            total = 0;
             for s in 0..effective_slices {
                 let s_off = s * slice_pitch;
                 if s_off + bpp > oracle.len() { break; }
@@ -340,6 +842,7 @@ pub fn evaluate_uav_slice(
                     let r_off = s_off + y * pitch;
                     if r_off + effective_w * bpp > oracle.len() { break; }
                     for x in 0..effective_w {
+                        total += 1;
                         let o = r_off + x * bpp;
                         if oracle[o..o + bpp] != cand[o..o + bpp] {
                             mismatches += 1;
@@ -367,7 +870,9 @@ pub fn evaluate_uav_slice(
                 }
             }
         } else {
-            for (i, (x, y)) in oracle.chunks_exact(4).zip(cand.chunks_exact(4)).enumerate() {
+            let mut o_chunks = oracle.chunks_exact(4);
+            let mut c_chunks = cand.chunks_exact(4);
+            for (i, (x, y)) in (&mut o_chunks).zip(&mut c_chunks).enumerate() {
                 if x != y {
                     mismatches += 1;
                     if top_diffs.len() < 16 {
@@ -379,6 +884,23 @@ pub fn evaluate_uav_slice(
                             z: 0,
                             score: 1.0,
                             detail: format!("ora=0x{ov:08X} cand=0x{cv:08X}"),
+                        });
+                    }
+                }
+            }
+            let o_rem = o_chunks.remainder();
+            let c_rem = c_chunks.remainder();
+            if !o_rem.is_empty() {
+                total += 1;
+                if o_rem != c_rem {
+                    mismatches += 1;
+                    if top_diffs.len() < 16 {
+                        top_diffs.push(DiffSample {
+                            x: (oracle.len() / 4) as u32,
+                            y: 0,
+                            z: 0,
+                            score: 1.0,
+                            detail: format!("tail ora={:02X?} cand={:02X?}", o_rem, c_rem),
                         });
                     }
                 }
