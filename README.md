@@ -84,7 +84,8 @@
 
 ### doomsday 0.1.3 更新（原生 NVIDIA DLSS/DLAA/DLSS-G/Reflex + 远景树消失与显存掉帧根治 + 车漆/`GI=3` 修复 + 24 支洁净室着色器 + 流送优化）
 
-- **原生 NVIDIA DLSS / DLAA / DLSS-G 帧生成与 Reflex 低延迟**：
+- **原生 NVIDIA DLSS / DLAA / DLSS-G 帧生成与 Reflex 低延迟（核心贡献者：[@ENiGMiST4X](https://github.com/ENiGMiST4X)，PR [#7](https://github.com/Native-Game-S/doomsday/pull/7)）**：
+  - 特别感谢 [@ENiGMiST4X](https://github.com/ENiGMiST4X) 贡献的 NVIDIA DLSS / DLAA / DLSS-G / Reflex 原生集成工作（`Co-authored-by: ENiGMiST4X <365728740+ENiGMiST4X@users.noreply.github.com>`），我们在其基础上完成了部分架构适配与设置页整合；
   - 随包内置官方 NVIDIA Streamline v2.14.16 运行库（8 枚 DLL 与 4 份原版许可，自动同步至 `assets/streamline/`），游戏内「画质」设置页同页集成 NVIDIA DLSS/DLAA、DLSS 预设、DLSS 帧生成（含倍率）与 Reflex 低延迟，并修复实时关闭 DLSS 时在途帧竞态；
   - AMD / Intel 显卡自动隐藏 NVIDIA 专属项，保持干净的 AMD FSR 4 / FSR 3.1 与帧生成体验。
 - **远景树木消失与高负载掉帧根治**：

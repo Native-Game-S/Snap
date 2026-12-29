@@ -84,7 +84,8 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ### doomsday 0.1.3 Update (Native NVIDIA DLSS/DLAA/DLSS-G/Reflex + Distant Tree & VRAM-Pressure Fixes + Car-Paint/`GI=3` Fixes + 24 Clean-Room HLSL Shaders + Streaming I/O)
 
-- **Native NVIDIA DLSS / DLAA / DLSS-G Frame Generation & Reflex**:
+- **Native NVIDIA DLSS / DLAA / DLSS-G Frame Generation & Reflex (Primary Contributor: [@ENiGMiST4X](https://github.com/ENiGMiST4X), PR [#7](https://github.com/Native-Game-S/doomsday/pull/7))**:
+  - Special thanks to [@ENiGMiST4X](https://github.com/ENiGMiST4X) for the NVIDIA DLSS / DLAA / DLSS-G / Reflex implementation (`Co-authored-by: ENiGMiST4X <365728740+ENiGMiST4X@users.noreply.github.com>`), which we adapted and integrated into the native Graphics settings UI;
   - Bundles official NVIDIA Streamline v2.14.16 runtime (8 DLLs + 4 upstream license notices, synced automatically to `assets/streamline/`), exposing DLSS/DLAA, DLSS Preset, DLSS Frame Generation (with multiplier), and Reflex directly in the native Graphics Settings tab; fixes live DLSS-off in-flight frame race;
   - Non-NVIDIA GPUs (AMD/Intel) hide NVIDIA-only controls cleanly while keeping native AMD FSR 4 / FSR 3.1 and Frame Generation intact.
 - **Root-Cause Fixes for Distant Tree Pop-Out & High-VRAM-Pressure FPS Drops**:
