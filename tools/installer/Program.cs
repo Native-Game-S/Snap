@@ -572,7 +572,6 @@ namespace GTA6Launcher {
         private readonly bool _initExpandLog;
         private readonly bool _autoExit;
         private readonly bool _autoUpdateApply;
-        private readonly string _cliUpdateFeed;
         private readonly string _postUpdateMarker;
         private readonly ProcessPriorityClass _toolPriority;
         private readonly string _simBinkVendor;
@@ -597,13 +596,8 @@ namespace GTA6Launcher {
         private bool _loadingKbmPrefs;
         private double _mouseSensDegPerCount = 0.07;
         private bool _mouseInvertY;
-        private bool _autoUpdateEnabled = true;
+        private bool _autoUpdateEnabled = false;
         private string _customUpdateFeed = "";
-        private volatile bool _updateInProgress;
-        private volatile bool _updateCancelRequested;
-        private readonly object _updateStateLock = new object();
-        private UpdateManifest _stagedManifest;
-        private string _stagedDir;
 
         public LauncherForm(string autoSource, string autoOutput, bool autoConvert, bool initExpandLog, bool autoExit, ProcessPriorityClass toolPriority, string simBinkVendor, bool autoUpdateApply, string cliUpdateFeed, string postUpdateMarker) {
             _autoSource = autoSource;
@@ -612,7 +606,6 @@ namespace GTA6Launcher {
             _initExpandLog = initExpandLog;
             _autoExit = autoExit;
             _autoUpdateApply = autoUpdateApply;
-            _cliUpdateFeed = cliUpdateFeed;
             _postUpdateMarker = postUpdateMarker;
             _toolPriority = toolPriority;
             _simBinkVendor = simBinkVendor;
@@ -723,7 +716,9 @@ namespace GTA6Launcher {
             }
 
             if (_autoUpdateApply) {
-                StartUpdateCheck(true, true);
+                AppendLog("[UPDATE] Online auto-update is disabled in this version.");
+                AutoExitCode = 0;
+                this.Dispatcher.BeginInvoke(new Action(delegate { this.Close(); }));
                 return;
             }
 
@@ -735,8 +730,6 @@ namespace GTA6Launcher {
                     AppendLog("[AUTO_EXIT] Convert button not enabled on load; exiting with code " + AutoExitCode);
                     this.Dispatcher.BeginInvoke(new Action(delegate { this.Close(); }));
                 }
-            } else if (_autoUpdateEnabled && !_autoExit) {
-                StartUpdateCheck(false, false);
             }
         }
 
@@ -844,7 +837,6 @@ namespace GTA6Launcher {
                 _cancelRequested = true;
                 KillActiveChild();
             }
-            _updateCancelRequested = true;
             _isClosingOrClosed = true;
         }
 
@@ -1003,16 +995,403 @@ namespace GTA6Launcher {
             return false;
         }
 
-        private static bool HasExistingCookedData(string dir) {
+        internal static bool HasExistingCookedDataStatic(string dir) {
             try {
                 string full = NormalizeDirPath(dir);
                 if (full.Length == 0 || !Directory.Exists(full)) return false;
-                if (File.Exists(Path.Combine(full, "assets", "doomsday.exe"))) return true;
-                if (File.Exists(Path.Combine(full, "assets", "pc_rpf9_signatures.tsv"))) return true;
+                string assets = Path.Combine(full, "assets");
+                if (File.Exists(Path.Combine(assets, "doomsday.exe"))) return true;
+                if (File.Exists(Path.Combine(assets, "pc_rpf9_signatures.tsv"))) return true;
+                if (File.Exists(Path.Combine(assets, "levels.rpf"))) return true;
+                if (File.Exists(Path.Combine(assets, "shaders.rpf"))) return true;
+                string moviesPc = Path.Combine(assets, "movies_pc");
+                if (Directory.Exists(moviesPc) &&
+                    (Directory.GetFiles(moviesPc, "*.mp4", SearchOption.TopDirectoryOnly).Length > 0 ||
+                     Directory.GetFiles(moviesPc, "*.g6mv", SearchOption.TopDirectoryOnly).Length > 0)) {
+                    return true;
+                }
                 string ck = Path.Combine(full, "build", "checkpoints");
-                if (Directory.Exists(ck) && Directory.GetFiles(ck, "step*.done", SearchOption.TopDirectoryOnly).Length > 0) return true;
+                if (Directory.Exists(ck) && Directory.GetFiles(ck, "*.done", SearchOption.TopDirectoryOnly).Length > 0) return true;
             } catch { }
             return false;
+        }
+
+        private static bool HasExistingCookedData(string dir) {
+            return HasExistingCookedDataStatic(dir);
+        }
+
+        private static int ScoreCookedCandidateDir(string dir) {
+            int score = 0;
+            try {
+                string assets = Path.Combine(dir, "assets");
+                if (File.Exists(Path.Combine(assets, "doomsday.exe"))) score += 100;
+                if (File.Exists(Path.Combine(assets, "pc_rpf9_signatures.tsv"))) score += 50;
+                if (File.Exists(Path.Combine(assets, "levels.rpf"))) score += 40;
+                if (File.Exists(Path.Combine(assets, "shaders.rpf"))) score += 20;
+                string ck = Path.Combine(dir, "build", "checkpoints");
+                if (Directory.Exists(ck)) {
+                    score += Directory.GetFiles(ck, "step*.done", SearchOption.TopDirectoryOnly).Length * 15;
+                    score += Math.Min(30, Directory.GetFiles(ck, "*.done", SearchOption.TopDirectoryOnly).Length);
+                }
+            } catch { }
+            return score;
+        }
+
+        internal static string TryAutoDetectExistingCookedDirStatic(
+            string launcherRootDir,
+            string excludeOutputDir,
+            string excludeSourceDir,
+            string savedLastOutputDir,
+            bool scanFixedDrives)
+        {
+            var sw = Stopwatch.StartNew();
+            const long BudgetMs = 400;
+            var skipNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+                "Windows", "Program Files", "Program Files (x86)", "ProgramData", "Users",
+                "$Recycle.Bin", "System Volume Information", "PerfLogs", "Recovery",
+                "MSOCache", ".git", "node_modules", "build", "assets", "tools", "scripts", "update"
+            };
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string bestDir = null;
+            int bestScore = 0;
+
+            Action<string> consider = delegate(string raw) {
+                try {
+                    if (string.IsNullOrWhiteSpace(raw) || !Directory.Exists(raw)) return;
+                    string norm = NormalizeDirPath(raw);
+                    if (norm.Length == 0 || !visited.Add(norm)) return;
+                    if (!string.IsNullOrEmpty(excludeOutputDir) && IsPathOverlapping(norm, excludeOutputDir)) return;
+                    if (!string.IsNullOrEmpty(excludeSourceDir) && IsPathOverlapping(norm, excludeSourceDir)) return;
+                    if (!HasExistingCookedDataStatic(norm)) return;
+                    int sc = ScoreCookedCandidateDir(norm);
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        bestDir = norm;
+                    }
+                } catch { }
+            };
+
+            // 1. Check saved global last_output.txt and launcher root first
+            consider(savedLastOutputDir);
+            consider(launcherRootDir);
+
+            // 2. Check parent & sibling folders around the launcher package (e.g. D:\doomsday-0.1.2 next to D:\doomsday-0.1.3)
+            try {
+                if (!string.IsNullOrEmpty(launcherRootDir)) {
+                    string parent = Path.GetDirectoryName(launcherRootDir);
+                    if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent)) {
+                        consider(parent);
+                        foreach (string sib in Directory.GetDirectories(parent)) {
+                            if (sw.ElapsedMilliseconds > BudgetMs) break;
+                            consider(sib);
+                        }
+                    }
+                }
+            } catch { }
+
+            if (!scanFixedDrives || sw.ElapsedMilliseconds > BudgetMs) {
+                return bestDir;
+            }
+
+            // 3. Bounded depth<=2 scan across fixed local drives (same budget as TryAutoDetectSourceDir)
+            try {
+                foreach (DriveInfo di in DriveInfo.GetDrives()) {
+                    if (sw.ElapsedMilliseconds > BudgetMs) break;
+                    if (!di.IsReady || di.DriveType != DriveType.Fixed) continue;
+                    string root = di.RootDirectory.FullName;
+                    string[] lvl1;
+                    try { lvl1 = Directory.GetDirectories(root); } catch { continue; }
+                    foreach (string d1 in lvl1) {
+                        if (sw.ElapsedMilliseconds > BudgetMs) break;
+                        string n1 = Path.GetFileName(d1);
+                        if (string.IsNullOrEmpty(n1) || n1[0] == '$' || skipNames.Contains(n1)) continue;
+                        consider(d1);
+                        string[] lvl2;
+                        try { lvl2 = Directory.GetDirectories(d1); } catch { continue; }
+                        foreach (string d2 in lvl2) {
+                            if (sw.ElapsedMilliseconds > BudgetMs) break;
+                            string n2 = Path.GetFileName(d2);
+                            if (string.IsNullOrEmpty(n2) || n2[0] == '$' || skipNames.Contains(n2)) continue;
+                            consider(d2);
+                        }
+                    }
+                }
+            } catch { }
+            return bestDir;
+        }
+
+        private string FindOtherExistingCookedDir(string currentOutputDir, string currentSourceDir) {
+            string savedLastOut = null;
+            try {
+                savedLastOut = ReadUserConfigWithLegacyMigrationStatic(GetLocalAppDataRootStatic(), "last_output.txt", null);
+                if (!string.IsNullOrWhiteSpace(savedLastOut)) savedLastOut = savedLastOut.Trim();
+            } catch { }
+            return TryAutoDetectExistingCookedDirStatic(_rootDir, currentOutputDir, currentSourceDir, savedLastOut, true);
+        }
+
+        internal static long CleanupStaleConversionFilesStatic(
+            string assetsDir,
+            string buildDir,
+            string launcherRootDir,
+            int activeWave,
+            bool includeToolsTmp,
+            out int deletedCount,
+            Action<string> logFn)
+        {
+            int localDeleted = 0;
+            long freedBytes = 0;
+
+            Action<string> tryDeleteFile = delegate(string fp) {
+                try {
+                    if (string.IsNullOrEmpty(fp) || !File.Exists(fp)) return;
+                    long sz = 0;
+                    try { sz = new FileInfo(fp).Length; } catch { }
+                    File.Delete(fp);
+                    freedBytes += sz;
+                    localDeleted++;
+                } catch { }
+            };
+
+            Action<string> tryDeleteDir = delegate(string dp) {
+                try {
+                    if (string.IsNullOrEmpty(dp) || !Directory.Exists(dp)) return;
+                    long sz = GetDirSizeFast(dp);
+                    Directory.Delete(dp, true);
+                    freedBytes += sz;
+                    localDeleted++;
+                } catch { }
+            };
+
+            // 1. Recursive stale temp files under assets\ (*.pc_tmp, *.v2_tmp, *.v2_bak, *.copy_tmp, *.tmp)
+            if (!string.IsNullOrEmpty(assetsDir) && Directory.Exists(assetsDir)) {
+                try {
+                    foreach (string f in Directory.GetFiles(assetsDir, "*.*", SearchOption.AllDirectories)) {
+                        string fn = Path.GetFileName(f);
+                        if (fn.EndsWith(".pc_tmp", StringComparison.OrdinalIgnoreCase) ||
+                            fn.EndsWith(".v2_tmp", StringComparison.OrdinalIgnoreCase) ||
+                            fn.EndsWith(".v2_bak", StringComparison.OrdinalIgnoreCase) ||
+                            fn.EndsWith(".copy_tmp", StringComparison.OrdinalIgnoreCase) ||
+                            fn.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) {
+                            tryDeleteFile(f);
+                        }
+                    }
+                } catch { }
+
+                // 2. Obsolete legacy binaries/intermediates in assets\ root (never touches valid cooked .rpf/.ttpf/DLLs)
+                string[] obsoleteAssets = new string[] {
+                    "gta6_win.exe", "gta6_win.dll", "gta6_win.pdb",
+                    "doomsday_native.pdb", "doomsday_platform.pdb",
+                    "shaders.dxil.pak", "shaders.w64.dxil.pak", "shaders.w32.dxil.pak",
+                    "shaders.w64.src.pak", "shaders.w32.src.pak",
+                    "shaders.w32.rpf", "shaders.w64.rpf"
+                };
+                foreach (string name in obsoleteAssets) {
+                    tryDeleteFile(Path.Combine(assetsDir, name));
+                }
+                try {
+                    foreach (string f in Directory.GetFiles(assetsDir, "pso_cache_*.bin", SearchOption.TopDirectoryOnly)) {
+                        tryDeleteFile(f);
+                    }
+                } catch { }
+            }
+
+            // 3. Stale working temps & obsolete legacy PSO caches under build\ (NEVER touches build\saves or build\playtests!)
+            if (!string.IsNullOrEmpty(buildDir) && Directory.Exists(buildDir)) {
+                if (includeToolsTmp) {
+                    string toolsTmp = Path.Combine(buildDir, "tools_tmp");
+                    if (Directory.Exists(toolsTmp)) {
+                        try {
+                            foreach (string f in Directory.GetFiles(toolsTmp, "*.*", SearchOption.TopDirectoryOnly)) {
+                                tryDeleteFile(f);
+                            }
+                            foreach (string d in Directory.GetDirectories(toolsTmp, "*", SearchOption.TopDirectoryOnly)) {
+                                tryDeleteDir(d);
+                            }
+                        } catch { }
+                    }
+                    string embDir = Path.Combine(buildDir, "emb_shaders");
+                    if (Directory.Exists(embDir)) {
+                        try {
+                            foreach (string f in Directory.GetFiles(embDir, "*.*", SearchOption.TopDirectoryOnly)) {
+                                if (f.EndsWith(".pc_tmp", StringComparison.OrdinalIgnoreCase) ||
+                                    f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) {
+                                    tryDeleteFile(f);
+                                }
+                            }
+                        } catch { }
+                    }
+                }
+
+                try {
+                    foreach (string f in Directory.GetFiles(buildDir, "pso_cache_*_v*.bin", SearchOption.TopDirectoryOnly)) {
+                        string fn = Path.GetFileName(f);
+                        if (fn.EndsWith("_v1.bin", StringComparison.OrdinalIgnoreCase) ||
+                            fn.EndsWith("_v2.bin", StringComparison.OrdinalIgnoreCase) ||
+                            fn.EndsWith("_v3.bin", StringComparison.OrdinalIgnoreCase) ||
+                            fn.EndsWith("_v4.bin", StringComparison.OrdinalIgnoreCase) ||
+                            fn.EndsWith("_v5.bin", StringComparison.OrdinalIgnoreCase)) {
+                            tryDeleteFile(f);
+                        } else if (activeWave == 64 && fn.IndexOf("_w32_", StringComparison.OrdinalIgnoreCase) >= 0) {
+                            tryDeleteFile(f);
+                        } else if (activeWave == 32 && fn.IndexOf("_w64_", StringComparison.OrdinalIgnoreCase) >= 0) {
+                            tryDeleteFile(f);
+                        }
+                    }
+                    foreach (string f in Directory.GetFiles(buildDir, "pso_hot_descs_*.bin", SearchOption.TopDirectoryOnly)) {
+                        tryDeleteFile(f);
+                    }
+                } catch { }
+            }
+
+            // 4. Leftover update cache/backups under launcher root (auto-update removed)
+            if (!string.IsNullOrEmpty(launcherRootDir)) {
+                string updDir = Path.Combine(launcherRootDir, "update");
+                if (Directory.Exists(updDir)) {
+                    try {
+                        foreach (string f in Directory.GetFiles(updDir, "*.part")) tryDeleteFile(f);
+                        foreach (string d in Directory.GetDirectories(updDir, "staging_*")) tryDeleteDir(d);
+                        foreach (string d in Directory.GetDirectories(updDir, "backup_*")) tryDeleteDir(d);
+                        if (Directory.GetFiles(updDir).Length == 0 && Directory.GetDirectories(updDir).Length == 0) {
+                            try { Directory.Delete(updDir, false); } catch { }
+                        }
+                    } catch { }
+                }
+            }
+
+            deletedCount = localDeleted;
+            if (deletedCount > 0 && logFn != null) {
+                logFn(LauncherStrings.F("log.cleanup.stale", deletedCount, freedBytes / (1024.0 * 1024.0 * 1024.0)));
+            }
+            return freedBytes;
+        }
+
+        internal static long CleanupObsoleteTtpfOutputsStatic(
+            IList<string> expectedTtpfRelPaths,
+            string assetsDir,
+            string checkpointDir,
+            string expectedStep3Token,
+            out int deletedCount,
+            Action<string> logFn)
+        {
+            deletedCount = 0;
+            long freedBytes = 0;
+            if (expectedTtpfRelPaths == null || string.IsNullOrEmpty(assetsDir) || !Directory.Exists(assetsDir)) {
+                return 0;
+            }
+            foreach (string rel in expectedTtpfRelPaths) {
+                if (string.IsNullOrEmpty(rel)) continue;
+                string dst = Path.Combine(assetsDir, rel.Replace('/', '\\'));
+                string safe = SafeKey(rel);
+                string marker = string.IsNullOrEmpty(checkpointDir) ? "" : Path.Combine(checkpointDir, "ttpf_" + safe + ".done");
+                bool done = !string.IsNullOrEmpty(marker) &&
+                    !string.IsNullOrEmpty(expectedStep3Token) &&
+                    IsMarkerTokenMatch(marker, expectedStep3Token) &&
+                    File.Exists(dst) && new FileInfo(dst).Length > 0;
+                if (done) continue;
+
+                // Delete stale/obsolete target & any staging temp files BEFORE cooking so we never need 2x disk space!
+                string[] targets = new string[] {
+                    dst,
+                    dst + ".v2_tmp",
+                    dst + ".v2_bak",
+                    dst + ".pc_tmp",
+                    Path.ChangeExtension(dst, ".ttpf.v2_tmp"),
+                    Path.ChangeExtension(dst, ".ttpf.v2_bak"),
+                    Path.ChangeExtension(dst, ".ttpf.pc_tmp")
+                };
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string t in targets) {
+                    if (string.IsNullOrEmpty(t) || !seen.Add(t)) continue;
+                    try {
+                        if (File.Exists(t)) {
+                            long sz = 0;
+                            try { sz = new FileInfo(t).Length; } catch { }
+                            File.Delete(t);
+                            freedBytes += sz;
+                            deletedCount++;
+                        }
+                    } catch { }
+                }
+            }
+            if (deletedCount > 0 && logFn != null) {
+                logFn(LauncherStrings.F("log.cleanup.step3_obsolete", deletedCount, freedBytes / (1024.0 * 1024.0 * 1024.0)));
+            }
+            return freedBytes;
+        }
+
+        internal static long CleanupOldCookedInstallKeepSavesStatic(string oldOutputDir, Action<string> logFn) {
+            long freedBytes = 0;
+            if (string.IsNullOrWhiteSpace(oldOutputDir) || !Directory.Exists(oldOutputDir)) return 0;
+            string norm = NormalizeDirPath(oldOutputDir);
+            string assets = Path.Combine(norm, "assets");
+            string build = Path.Combine(norm, "build");
+            bool isLauncherPkgDir = File.Exists(Path.Combine(norm, "doomsday启动器.exe")) ||
+                                    Directory.Exists(Path.Combine(norm, "tools"));
+
+            // Remove cooked assets\ (NEVER touches build\saves or build\playtests!
+            // If oldOutputDir is also a launcher package folder, preserve bundled runtime DLLs & streamline\.)
+            if (Directory.Exists(assets)) {
+                if (!isLauncherPkgDir) {
+                    try {
+                        freedBytes += GetDirSizeFast(assets);
+                        Directory.Delete(assets, true);
+                    } catch { }
+                } else {
+                    var keepFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+                        "doomsday_native.dll",
+                        "doomsday_platform.dll",
+                        "amd_fidelityfx_loader_dx12.dll",
+                        "amd_fidelityfx_upscaler_dx12.dll",
+                        "amd_fidelityfx_framegeneration_dx12.dll"
+                    };
+                    var keepDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+                        "streamline",
+                        "d3d12"
+                    };
+                    try {
+                        foreach (string f in Directory.GetFiles(assets, "*.*", SearchOption.TopDirectoryOnly)) {
+                            string fn = Path.GetFileName(f);
+                            if (keepFiles.Contains(fn)) continue;
+                            try {
+                                freedBytes += new FileInfo(f).Length;
+                                File.Delete(f);
+                            } catch { }
+                        }
+                        foreach (string d in Directory.GetDirectories(assets, "*", SearchOption.TopDirectoryOnly)) {
+                            string dn = Path.GetFileName(d);
+                            if (keepDirs.Contains(dn)) continue;
+                            try {
+                                freedBytes += GetDirSizeFast(d);
+                                Directory.Delete(d, true);
+                            } catch { }
+                        }
+                    } catch { }
+                }
+            }
+            if (Directory.Exists(build)) {
+                string[] cleanDirs = new string[] { "checkpoints", "emb_shaders", "tools_tmp", "temp" };
+                foreach (string sub in cleanDirs) {
+                    string p = Path.Combine(build, sub);
+                    if (Directory.Exists(p)) {
+                        try {
+                            freedBytes += GetDirSizeFast(p);
+                            Directory.Delete(p, true);
+                        } catch { }
+                    }
+                }
+                try {
+                    foreach (string f in Directory.GetFiles(build, "pso_*.bin", SearchOption.TopDirectoryOnly)) {
+                        try {
+                            freedBytes += new FileInfo(f).Length;
+                            File.Delete(f);
+                        } catch { }
+                    }
+                } catch { }
+            }
+            if (logFn != null) {
+                logFn(LauncherStrings.F("log.cleanup.old_dir", norm, freedBytes / (1024.0 * 1024.0 * 1024.0)));
+            }
+            return freedBytes;
         }
 
         private static string SuggestBestOutputDir(string excludeSourceDir) {
@@ -1090,6 +1469,12 @@ namespace GTA6Launcher {
                     }
                 }
             } catch { }
+            // 3.5 Auto-detect any existing cooked install on sibling folders / fixed drives so new release ZIPs never silently create a 2nd 290 GB copy
+            string detectedCooked = TryAutoDetectExistingCookedDirStatic(_rootDir, "", currentSourceDir, null, true);
+            if (!string.IsNullOrEmpty(detectedCooked)) {
+                AppendLog(LauncherStrings.F("log.ux.detected_output", detectedCooked));
+                return detectedCooked;
+            }
             // 4. If launcher itself is already in a clean, short, non-system location with >= 320 GB free, default to it
             string riskReason;
             bool pkgRisky = IsRiskyOutputLocation(_rootDir, out riskReason);
@@ -1973,7 +2358,7 @@ namespace GTA6Launcher {
             public double MouseSens = 0.07;
             public bool InvertY = false;
             public string DisplayMode = DefaultDisplayMode;
-            public bool AutoUpdate = true;
+            public bool AutoUpdate = false;
             public string UpdateFeed = "";
             public string Language = "auto";
         }
@@ -2117,7 +2502,8 @@ namespace GTA6Launcher {
             _mouseSensDegPerCount = p.MouseSens;
             _mouseInvertY = p.InvertY;
             _displayMode = p.DisplayMode;
-            _autoUpdateEnabled = p.AutoUpdate;
+            // Online auto-update is disabled; ignore any legacy auto_update=1 setting.
+            _autoUpdateEnabled = false;
             _customUpdateFeed = p.UpdateFeed ?? "";
 
             string envLang = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_LANG");
@@ -3118,15 +3504,11 @@ namespace GTA6Launcher {
                 foreach (string d in Directory.GetDirectories(updDir, "staging_*")) {
                     try { Directory.Delete(d, true); } catch { }
                 }
-                var baks = new List<DirectoryInfo>();
                 foreach (string d in Directory.GetDirectories(updDir, "backup_*")) {
-                    baks.Add(new DirectoryInfo(d));
+                    try { Directory.Delete(d, true); } catch { }
                 }
-                baks.Sort(delegate(DirectoryInfo a, DirectoryInfo b) {
-                    return b.CreationTimeUtc.CompareTo(a.CreationTimeUtc);
-                });
-                for (int i = 1; i < baks.Count; i++) {
-                    try { baks[i].Delete(true); } catch { }
+                if (Directory.GetFiles(updDir).Length == 0 && Directory.GetDirectories(updDir).Length == 0) {
+                    try { Directory.Delete(updDir, false); } catch { }
                 }
             } catch { }
         }
@@ -3143,24 +3525,19 @@ namespace GTA6Launcher {
         {
             RunOnUi(delegate {
                 if (_isClosingOrClosed) return;
-                _lastUpdateUiKind = kind;
-                _lastUpdateUiTone = tone;
-                _lastUpdateUiManual = isManual;
-                _lastUpdateUiTargetVer = targetVer ?? "";
-                _lastUpdateUiPct = pct;
-                _lastUpdateUiDetail = detail ?? "";
                 if (_lblUpdateStatus != null) {
-                    _lblUpdateStatus.Text = text;
-                    _lblUpdateStatus.Foreground = FreezeBrush(ToneToColor(tone));
+                    _lblUpdateStatus.Text = LauncherStrings.F("cfg.upd.disabled_ver", _version);
+                    _lblUpdateStatus.Foreground = FreezeBrush(ColPlat2);
                 }
                 if (_btnApplyUpdate != null) {
-                    _btnApplyUpdate.Visibility = showApplyBtn ? Visibility.Visible : Visibility.Collapsed;
-                    _btnApplyUpdate.IsEnabled = showApplyBtn && !_busy && !_updateInProgress;
+                    _btnApplyUpdate.Visibility = Visibility.Collapsed;
+                    _btnApplyUpdate.IsEnabled = false;
                 }
                 if (_btnCheckUpdate != null) {
-                    _btnCheckUpdate.IsEnabled = !_updateInProgress;
+                    _btnCheckUpdate.Visibility = Visibility.Collapsed;
+                    _btnCheckUpdate.IsEnabled = false;
                 }
-                UpdateTopUpdatePillVisual(kind, tone, showApplyBtn);
+                UpdateTopUpdatePillVisual(UpdateUiStateKind.Idle, UiSemanticTone.Neutral, false);
             });
         }
 
@@ -3169,225 +3546,19 @@ namespace GTA6Launcher {
         }
 
         private void OnApplyUpdateClicked(object sender, EventArgs e) {
-            ApplyStagedUpdateAndRestart(true);
+            AppendLog("[UPDATE] Online auto-update is disabled in this version.");
         }
 
         private void StartUpdateCheck(bool isManual, bool autoApplyAndRestart) {
-            if (_updateInProgress) return;
-            _updateInProgress = true;
-            _updateCancelRequested = false;
-
-            string envFeed = Environment.GetEnvironmentVariable("GTA6_UPDATE_FEED");
-            string feedUrl = ResolveUpdateFeedUrlStatic(_cliUpdateFeed, envFeed, _customUpdateFeed);
-
-            SetUpdateUiStatus(UpdateUiStateKind.Checking, LauncherStrings.T("upd.ui.checking"), UiSemanticTone.Info, false, isManual);
-            AppendLog(string.Format(CultureInfo.InvariantCulture,
-                "[UPDATE] CHECK_START manual={0} auto_apply={1} local_ver={2} local_seq={3} feed={4}",
-                isManual ? 1 : 0, autoApplyAndRestart ? 1 : 0, _version, _localBuildSeq, feedUrl));
-
-            var th = new Thread(delegate() {
-                bool exitAfter = autoApplyAndRestart;
-                int exitCode = 0;
-                try {
-                    string json;
-                    string fetchErr;
-                    if (!FetchManifestJsonStatic(feedUrl, 5000, 15000, out json, out fetchErr)) {
-                        AppendLog("[UPDATE] CHECK_FAILED: " + fetchErr);
-                        string uiMsg = isManual
-                            ? LauncherStrings.F("upd.ui.check_fail_manual", fetchErr)
-                            : LauncherStrings.F("upd.ui.check_fail_auto", _version);
-                        SetUpdateUiStatus(UpdateUiStateKind.OfflineOrFailed, uiMsg, UiSemanticTone.Neutral, false, isManual, "", 0, fetchErr);
-                        exitCode = 1;
-                        return;
+            AppendLog("[UPDATE] Online auto-update is disabled in this version; skipping update check.");
+            SetUpdateUiStatus(UpdateUiStateKind.Idle, LauncherStrings.F("cfg.upd.disabled_ver", _version), UiSemanticTone.Neutral, false, isManual);
+            if (autoApplyAndRestart) {
+                RunOnUi(delegate {
+                    if (!_isClosingOrClosed) {
+                        AutoExitCode = 0;
+                        this.Close();
                     }
-
-                    UpdateManifest manifest;
-                    string parseErr;
-                    if (!TryParseUpdateManifestJsonStatic(json, out manifest, out parseErr)) {
-                        AppendLog("[UPDATE] MANIFEST_INVALID: " + parseErr);
-                        string uiMsg = isManual
-                            ? LauncherStrings.F("upd.ui.manifest_fail_manual", parseErr)
-                            : LauncherStrings.F("upd.ui.manifest_fail_auto", _version);
-                        SetUpdateUiStatus(UpdateUiStateKind.ManifestInvalid, uiMsg, UiSemanticTone.Error, false, isManual, "", 0, parseErr);
-                        exitCode = 1;
-                        return;
-                    }
-
-                    string cmpReason;
-                    UpdateCompareResult cmp = CompareUpdateVersionStatic(_version, _localBuildSeq, manifest, out cmpReason);
-                    AppendLog(string.Format(CultureInfo.InvariantCulture,
-                        "[UPDATE] CHECK_RESULT result={0} local={1}(seq={2}) remote={3}(seq={4}) reason={5}",
-                        cmp, _version, _localBuildSeq, manifest.Version, manifest.Seq, cmpReason));
-
-                    if (cmp == UpdateCompareResult.UpToDate || cmp == UpdateCompareResult.OlderThanLocal) {
-                        SetUpdateUiStatus(UpdateUiStateKind.UpToDate, LauncherStrings.F("upd.ui.uptodate", _version), UiSemanticTone.Success, false, isManual);
-                        exitCode = 0;
-                        return;
-                    }
-                    if (cmp == UpdateCompareResult.DevSkip || cmp == UpdateCompareResult.Invalid) {
-                        SetUpdateUiStatus(UpdateUiStateKind.DevOrOlder, LauncherStrings.F("upd.ui.ver_reason", _version, cmpReason), UiSemanticTone.Neutral, false, isManual, "", 0, cmpReason);
-                        exitCode = 0;
-                        return;
-                    }
-
-                    // Update available -> download, verify SHA-256, and stage into update/staging_<ver>
-                    SetUpdateUiStatus(UpdateUiStateKind.Downloading, LauncherStrings.F("upd.ui.downloading", _version, manifest.Version, 0), UiSemanticTone.Info, false, isManual, manifest.Version, 0);
-                    string updDir = Path.Combine(_rootDir, "update");
-                    Directory.CreateDirectory(updDir);
-                    string partPath = Path.Combine(updDir, "download_" + SanitizeTagStatic(manifest.Version) + ".zip.part");
-                    string dlErr;
-                    bool dlOk = DownloadAndVerifyPackageStatic(
-                        manifest.Url,
-                        partPath,
-                        manifest.Size,
-                        manifest.Sha256,
-                        10000,
-                        30000,
-                        delegate(int pct, long got, long tot) {
-                            SetUpdateUiStatus(
-                                UpdateUiStateKind.Downloading,
-                                LauncherStrings.F("upd.ui.downloading", _version, manifest.Version, pct),
-                                UiSemanticTone.Info,
-                                false,
-                                isManual,
-                                manifest.Version,
-                                pct);
-                        },
-                        delegate { return _updateCancelRequested; },
-                        AppendLog,
-                        out dlErr);
-                    if (!dlOk) {
-                        AppendLog("[UPDATE] DOWNLOAD_FAILED: " + dlErr);
-                        SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.F("upd.ui.failed", dlErr), UiSemanticTone.Error, false, isManual, manifest.Version, 0, dlErr);
-                        exitCode = 1;
-                        return;
-                    }
-
-                    SetUpdateUiStatus(UpdateUiStateKind.Verifying, LauncherStrings.F("upd.ui.verifying", manifest.Version), UiSemanticTone.Info, false, isManual, manifest.Version);
-                    string stagingDir = Path.Combine(updDir, "staging_" + SanitizeTagStatic(manifest.Version));
-                    string extErr;
-                    bool extOk = ExtractAndValidatePackageStatic(partPath, stagingDir, manifest.Version, out extErr);
-                    try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
-                    if (!extOk) {
-                        AppendLog("[UPDATE] STAGE_FAILED: " + extErr);
-                        SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.F("upd.ui.failed", extErr), UiSemanticTone.Error, false, isManual, manifest.Version, 0, extErr);
-                        exitCode = 1;
-                        return;
-                    }
-
-                    lock (_updateStateLock) {
-                        _stagedManifest = manifest;
-                        _stagedDir = stagingDir;
-                    }
-                    AppendLog(string.Format(CultureInfo.InvariantCulture,
-                        "[UPDATE] STAGE_READY {0} -> {1} dir={2}", _version, manifest.Version, stagingDir));
-
-                    if (autoApplyAndRestart) {
-                        exitAfter = false; // ApplyStagedUpdateAndRestart handles exit/restart
-                        RunOnUi(delegate { ApplyStagedUpdateAndRestart(false); });
-                        return;
-                    }
-
-                    string readyMsg = LauncherStrings.F("upd.ui.ready", _version, manifest.Version);
-                    SetUpdateUiStatus(UpdateUiStateKind.ReadyToApply, readyMsg, UiSemanticTone.Success, true, isManual, manifest.Version);
-
-                    if (isManual && !_busy) {
-                        RunOnUi(delegate {
-                            if (_busy) return;
-                            string noteLine = string.IsNullOrWhiteSpace(manifest.Notes) ? "" : LauncherStrings.F("msg.upd_apply.notes", manifest.Notes);
-                            var ans = MessageBox.Show(
-                                this,
-                                LauncherStrings.F("msg.upd_apply.body", _version, manifest.Version, noteLine),
-                                LauncherStrings.T("msg.upd_apply.title"),
-                                MessageBoxButton.YesNo,
-                                MessageBoxImage.Information);
-                            if (ans == MessageBoxResult.Yes) {
-                                ApplyStagedUpdateAndRestart(true);
-                            }
-                        });
-                    }
-                } finally {
-                    _updateInProgress = false;
-                    RunOnUi(delegate {
-                        if (_isClosingOrClosed) return;
-                        if (_btnCheckUpdate != null) _btnCheckUpdate.IsEnabled = true;
-                        bool hasStaged;
-                        lock (_updateStateLock) { hasStaged = (_stagedManifest != null && !string.IsNullOrEmpty(_stagedDir)); }
-                        if (_btnApplyUpdate != null) {
-                            _btnApplyUpdate.Visibility = hasStaged ? Visibility.Visible : Visibility.Collapsed;
-                            _btnApplyUpdate.IsEnabled = hasStaged && !_busy;
-                        }
-                        if (exitAfter) {
-                            AutoExitCode = exitCode;
-                            this.Close();
-                        }
-                    });
-                }
-            });
-            th.IsBackground = true;
-            th.Start();
-        }
-
-        private void ApplyStagedUpdateAndRestart(bool interactive) {
-            if (_busy) {
-                AppendLog("[UPDATE] APPLY_DEFERRED: launcher is busy (conversion or game running)");
-                if (interactive) {
-                    MessageBox.Show(this, LauncherStrings.T("msg.upd_busy.body"), LauncherStrings.T("msg.upd_busy.title"), MessageBoxButton.OK, MessageBoxImage.Information);
-                } else if (_autoUpdateApply) {
-                    AutoExitCode = 1;
-                    this.Close();
-                }
-                return;
-            }
-            UpdateManifest manifest;
-            string stagingDir;
-            lock (_updateStateLock) {
-                manifest = _stagedManifest;
-                stagingDir = _stagedDir;
-            }
-            if (manifest == null || string.IsNullOrEmpty(stagingDir) || !Directory.Exists(stagingDir)) {
-                SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.T("upd.ui.no_staged"), UiSemanticTone.Error, false);
-                if (!interactive && _autoUpdateApply) { AutoExitCode = 1; this.Close(); }
-                return;
-            }
-
-            string backupDir;
-            string applyErr;
-            bool ok = ApplyStagedUpdateStatic(_rootDir, stagingDir, _version, manifest.Version, _busy, AppendLog, out backupDir, out applyErr, null);
-            if (!ok) {
-                SetUpdateUiStatus(UpdateUiStateKind.Error, LauncherStrings.F("upd.ui.failed", applyErr), UiSemanticTone.Error, false, true, manifest.Version, 0, applyErr);
-                if (interactive) {
-                    MessageBox.Show(this, LauncherStrings.F("msg.upd_fail.body", applyErr), LauncherStrings.T("msg.upd_fail.title"), MessageBoxButton.OK, MessageBoxImage.Error);
-                } else if (_autoUpdateApply) {
-                    AutoExitCode = 1;
-                    this.Close();
-                }
-                return;
-            }
-
-            lock (_updateStateLock) {
-                _stagedManifest = null;
-                _stagedDir = null;
-            }
-
-            string newExe = Path.Combine(_rootDir, "doomsday启动器.exe");
-            try {
-                var psi = new ProcessStartInfo();
-                psi.FileName = newExe;
-                psi.WorkingDirectory = _rootDir;
-                psi.UseShellExecute = false;
-                string relaunchMarker = Environment.GetEnvironmentVariable("GTA6_UPDATE_RELAUNCH_MARKER");
-                if (!string.IsNullOrWhiteSpace(relaunchMarker)) {
-                    psi.Arguments = string.Format(CultureInfo.InvariantCulture, "--post-update-marker \"{0}\"", relaunchMarker.Trim());
-                }
-                AppendLog("[UPDATE] RELAUNCHING new launcher: " + newExe + (string.IsNullOrEmpty(psi.Arguments) ? "" : (" " + psi.Arguments)));
-                Process.Start(psi);
-                AutoExitCode = 0;
-                this.Close();
-            } catch (Exception ex) {
-                AppendLog("[UPDATE] RELAUNCH_FAILED: " + ex.Message);
-                SetUpdateUiStatus(UpdateUiStateKind.RelaunchManual, LauncherStrings.T("upd.ui.relaunch_manual"), UiSemanticTone.Success, false);
-                if (!interactive && _autoUpdateApply) { AutoExitCode = 1; this.Close(); }
+                });
             }
         }
 
@@ -3686,6 +3857,11 @@ namespace GTA6Launcher {
             NativeWin32.ProbeDriveStorageKind(driveRoot, out _targetDriveKind, out _targetDriveIsHdd, out _targetDriveDetail);
             _outputIsRisky = IsRiskyOutputLocation(_outputDir, out _outputRiskReason);
             _outputValid = true;
+            if (!_busy && (Directory.Exists(_assetsDir) || Directory.Exists(_buildDir))) {
+                int staleCnt;
+                int probeWave = (_adapter != null && _adapter.Wave > 0) ? _adapter.Wave : 0;
+                CleanupStaleConversionFilesStatic(_assetsDir, _buildDir, _rootDir, probeWave, true, out staleCnt, AppendLog);
+            }
             if (_lblOutputDriveBadge != null) {
                 _lblOutputDriveBadge.Text = (!string.IsNullOrEmpty(_targetDriveKind) && _targetDriveKind != "Unknown")
                     ? _targetDriveKind
@@ -4542,10 +4718,8 @@ namespace GTA6Launcher {
             if (_txtCustomRes != null) _txtCustomRes.IsEnabled = !_busy;
             if (_btnApplyCustomRes != null) _btnApplyCustomRes.IsEnabled = !_busy;
             if (_btnApplyUpdate != null) {
-                bool hasStaged;
-                lock (_updateStateLock) { hasStaged = (_stagedManifest != null && !string.IsNullOrEmpty(_stagedDir)); }
-                _btnApplyUpdate.Visibility = hasStaged ? Visibility.Visible : Visibility.Collapsed;
-                _btnApplyUpdate.IsEnabled = hasStaged && !_busy && !_updateInProgress;
+                _btnApplyUpdate.Visibility = Visibility.Collapsed;
+                _btnApplyUpdate.IsEnabled = false;
             }
             _btnExportLogs.IsEnabled = true;
 
@@ -4844,7 +5018,40 @@ namespace GTA6Launcher {
             ValidateOutputFolder();
             if (!IsCoreStepsDone() || !IsStepDone(8)) ValidateSourceFolder();
             bool cpuOk = _cpu != null && _cpu.Parsed && _cpu.Ok;
-            if (!_outputValid || !_pathLenOk || _adapter == null || !_adapter.Ok || !cpuOk || !_diskOk || (!IsCoreStepsDone() && !_sourceValid)) {
+            if (!_outputValid || !_pathLenOk || _adapter == null || !_adapter.Ok || !cpuOk) {
+                RefreshUiState();
+                return;
+            }
+            // Check duplicate cooked install BEFORE the !_diskOk gate so users whose disk is full due to an
+            // existing 290 GB cooked copy can either switch to it or clean it (keeping saves) right here.
+            if (!_autoConvert && !HasExistingCookedDataStatic(_outputDir)) {
+                string otherCooked = FindOtherExistingCookedDir(_outputDir, (_txtSource.Text ?? "").Trim());
+                if (!string.IsNullOrEmpty(otherCooked)) {
+                    double otherGb = (GetDirSizeFast(Path.Combine(otherCooked, "assets")) + GetDirSizeFast(Path.Combine(otherCooked, "build"))) / (1024.0 * 1024.0 * 1024.0);
+                    var dupAns = MessageBox.Show(
+                        this,
+                        LauncherStrings.F("msg.dup_cooked.body", otherGb, otherCooked, _outputDir),
+                        LauncherStrings.T("msg.dup_cooked.title"),
+                        MessageBoxButton.YesNoCancel,
+                        MessageBoxImage.Warning,
+                        MessageBoxResult.No);
+                    if (dupAns == MessageBoxResult.Cancel) {
+                        return;
+                    }
+                    if (dupAns == MessageBoxResult.No) {
+                        _txtOutput.Text = otherCooked;
+                        ValidateOutputFolder();
+                        if (_outputValid) SaveOutputConfig(_outputDir);
+                        RefreshUiState();
+                        return;
+                    }
+                    if (dupAns == MessageBoxResult.Yes) {
+                        CleanupOldCookedInstallKeepSavesStatic(otherCooked, AppendLog);
+                        RefreshDiskSpace();
+                    }
+                }
+            }
+            if (!_diskOk || (!IsCoreStepsDone() && !_sourceValid)) {
                 RefreshUiState();
                 return;
             }
@@ -5429,6 +5636,9 @@ namespace GTA6Launcher {
             Directory.CreateDirectory(Path.Combine(_buildDir, "temp"));
             Directory.CreateDirectory(Path.Combine(_buildDir, "tools_tmp"));
 
+            int preCleanCnt;
+            CleanupStaleConversionFilesStatic(_assetsDir, _buildDir, _rootDir, wave, true, out preCleanCnt, AppendLog);
+
             AppendLog(string.Format(CultureInfo.InvariantCulture,
                 "[PIPELINE] mode={0} cpus={1} avail_phys={2:F2}GiB source={3}({4}) target={5}({6}) threads(verify={7},rpf={8},ttpf={9},shader={10},pso={11},bink={12}hw+{13}sw)",
                 _targetDriveIsHdd ? "HDD_SequentialIO_OverlappedCPUGPU" : "NVMe_SSD_ParallelDAG",
@@ -5732,6 +5942,8 @@ namespace GTA6Launcher {
                 step8OnHddDone.Dispose();
                 cpuHeavyDone.Dispose();
                 try { if (!string.IsNullOrEmpty(effectiveSwFlag) && File.Exists(effectiveSwFlag)) File.Delete(effectiveSwFlag); } catch { }
+                int postCleanCnt;
+                CleanupStaleConversionFilesStatic(_assetsDir, _buildDir, _rootDir, wave, true, out postCleanCnt, AppendLog);
             }
 
             LogPipelineProfileSummary(pipeSw.Elapsed.TotalSeconds);
@@ -5855,6 +6067,8 @@ namespace GTA6Launcher {
                         }
                         string tmp = dst + ".copy_tmp";
                         if (File.Exists(tmp)) File.Delete(tmp);
+                        // Delete mismatched obsolete target BEFORE copying so we never hold 2x large copies on disk.
+                        if (File.Exists(dst)) { try { File.Delete(dst); } catch { } }
                         var cpSw = Stopwatch.StartNew();
                         long tC0, tE0, tK0, tU0, tC1, tE1, tK1, tU1;
                         IntPtr curTh = NativeWin32.GetCurrentThread();
@@ -5958,6 +6172,9 @@ namespace GTA6Launcher {
                         string geomTmp = dstGeom + ".pc_tmp";
                         if (File.Exists(rpfTmp)) File.Delete(rpfTmp);
                         if (File.Exists(geomTmp)) File.Delete(geomTmp);
+                        // Delete obsolete uncheckpointed targets BEFORE cooking so large RPFs (levels.rpf 88GB + g6rg 44GB) never need 2x disk space!
+                        if (File.Exists(dstRpf)) { try { File.Delete(dstRpf); } catch { } }
+                        if (File.Exists(dstGeom)) { try { File.Delete(dstGeom); } catch { } }
                         long base2, base4;
                         lock (wLock) { base2 = step2DoneW; base4 = step4DoneW; }
                         int idxCopy = i;
@@ -5986,6 +6203,7 @@ namespace GTA6Launcher {
                         if (!rpfDone) {
                             string rpfTmp = dstRpf + ".pc_tmp";
                             if (File.Exists(rpfTmp)) File.Delete(rpfTmp);
+                            if (File.Exists(dstRpf)) { try { File.Delete(dstRpf); } catch { } }
                             long base2;
                             lock (wLock) { base2 = step2DoneW; }
                             int idxCopy = i;
@@ -6007,6 +6225,7 @@ namespace GTA6Launcher {
                         if (hasGeom && !geomDone) {
                             string geomTmp = dstGeom + ".pc_tmp";
                             if (File.Exists(geomTmp)) File.Delete(geomTmp);
+                            if (File.Exists(dstGeom)) { try { File.Delete(dstGeom); } catch { } }
                             long base4;
                             lock (wLock) { base4 = step4DoneW; }
                             int idxCopy = i;
@@ -6041,6 +6260,7 @@ namespace GTA6Launcher {
                         gate.WaitFor(relP, isCanceled);
                         string tmpP = dstP + ".pc_tmp";
                         if (File.Exists(tmpP)) File.Delete(tmpP);
+                        if (File.Exists(dstP)) { try { File.Delete(dstP); } catch { } }
                         long base4;
                         lock (wLock) { base4 = step4DoneW; }
                         string args = string.Format("--exe {0} cook-geom-sidecar {1} --top-key {2} --dst {3} --threads {4}",
@@ -6109,6 +6329,14 @@ namespace GTA6Launcher {
                 }
                 var sw3 = Stopwatch.StartNew();
                 AppendLog(LauncherStrings.F("log.s3.start", ttpfThreads));
+                int ttpfObsoleteCnt;
+                CleanupObsoleteTtpfOutputsStatic(
+                    GetExpectedTtpfRelPathsStatic(_inputs),
+                    _assetsDir,
+                    _checkpointDir,
+                    GetStepToken(3),
+                    out ttpfObsoleteCnt,
+                    AppendLog);
                 RunStep3CookTtpfsFast(srcDir, exePath, ttpfThreads);
                 gate.WaitForAll(isCanceled);
                 string step3VerifyErr;
@@ -6322,6 +6550,9 @@ namespace GTA6Launcher {
             if (File.Exists(tmpShadersRpf)) File.Delete(tmpShadersRpf);
             if (File.Exists(tmpSh0)) File.Delete(tmpSh0);
             if (File.Exists(tmpSh1)) File.Delete(tmpSh1);
+            if (File.Exists(dstShadersRpf)) { try { File.Delete(dstShadersRpf); } catch { } }
+            if (File.Exists(dstSh0)) { try { File.Delete(dstSh0); } catch { } }
+            if (File.Exists(dstSh1)) { try { File.Delete(dstSh1); } catch { } }
 
             string srcCompilerPath = Path.Combine(_toolsDir, "shader_src_compiler.exe");
             string dxcDllPath = Path.Combine(_toolsDir, "dxcompiler.dll");
@@ -6378,6 +6609,7 @@ namespace GTA6Launcher {
             string dstExe = Path.Combine(_assetsDir, "doomsday.exe");
             string tmpExe = dstExe + ".pc_tmp";
             if (File.Exists(tmpExe)) File.Delete(tmpExe);
+            if (File.Exists(dstExe)) { try { File.Delete(dstExe); } catch { } }
             var extraEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             extraEnv["GTA6_EMB_SH_DIR"] = _embShDir;
             RunToolEx(7, "pe_relinker", "pe_relinker.exe", BuildStep7RelinkArgs(exePath, tmpExe, cpuProf), null, null, extraEnv);
@@ -6849,6 +7081,18 @@ namespace GTA6Launcher {
                 if (string.Equals(prevBase, psoToken, StringComparison.Ordinal)) {
                     needFresh = false;
                     AppendLog(LauncherStrings.T("log.s8.resume_cache"));
+                }
+            }
+            if (needFresh) {
+                string[] stalePso = new string[] {
+                    cachePath,
+                    Path.Combine(_buildDir, string.Format("pso_hot_keys_w{0}_v6.bin", wave)),
+                    Path.Combine(_buildDir, string.Format("pso_hot_seed_w{0}_v6.bin", wave)),
+                    Path.Combine(_buildDir, string.Format("pso_hot_seed_descs_w{0}_v6.bin", wave)),
+                    Path.Combine(_buildDir, string.Format("pso_premat_dyn_keys_w{0}_v6.bin", wave))
+                };
+                foreach (string sp in stalePso) {
+                    try { if (File.Exists(sp)) File.Delete(sp); } catch { }
                 }
             }
             File.WriteAllText(cacheBaseFile, psoToken, new UTF8Encoding(false));

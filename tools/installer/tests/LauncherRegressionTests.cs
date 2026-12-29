@@ -1983,9 +1983,9 @@ namespace GTA6Launcher
             LauncherForm.ApplyDisplayLaunchEnvStatic(delegate(string k, string v) { envMap[k] = v; }, "1921x1080");
             Assert(envMap["GTA6_DISPLAY_MODE"] == "auto", "disp_env_invalid_fallback_auto");
 
-            // Unified launcher_prefs.txt parsing & roundtrip
+            // Unified launcher_prefs.txt parsing & roundtrip (auto-update disabled by default since 0.1.3a)
             var pDef = LauncherForm.ParseLauncherPrefsStatic(null);
-            Assert(Math.Abs(pDef.MouseSens - 0.07) < 1e-6 && !pDef.InvertY && pDef.DisplayMode == "auto" && pDef.AutoUpdate && pDef.UpdateFeed == "",
+            Assert(Math.Abs(pDef.MouseSens - 0.07) < 1e-6 && !pDef.InvertY && pDef.DisplayMode == "auto" && !pDef.AutoUpdate && pDef.UpdateFeed == "",
                 "prefs_defaults");
 
             var pCustom = new LauncherForm.LauncherPrefsData {
@@ -2657,11 +2657,12 @@ namespace GTA6Launcher
                             && form.ConvertButtonText.Contains("62.4%"),
                             "ui_h_state_converting_62_4_pct");
 
-                        // Complete state (▶ 开始游戏 enabled + staged update pill)
+                        // Complete state (▶ 开始游戏 enabled; online auto-update pill/apply hidden since 0.1.3a)
                         form.InjectDemoUiStateForVerification("complete");
-                        Assert(form.PlayButtonText == "▶ 开始游戏" && form.IsApplyUpdateVisible && form.IsTopUpdatePillVisible
+                        Assert(form.PlayButtonText == "▶ 开始游戏" && !form.IsApplyUpdateVisible && !form.IsTopUpdatePillVisible
+                            && !form.AutoUpdateValue
                             && Math.Abs(form.CurrentProgressPermille - 1000.0) < 0.1,
-                            "ui_h_state_complete_and_update_pill");
+                            "ui_h_state_complete_and_update_pill_hidden");
 
                         // Log view
                         form.InjectDemoUiStateForVerification("log");
@@ -2947,6 +2948,172 @@ namespace GTA6Launcher
             }
         }
 
+        private static void TestDiskCleanupAndDuplicateCookedGuard(string workDir) {
+            Console.WriteLine("=== [0.1.3a CLEANUP & DUP-GUARD] Existing Cooked Detection, Stale Cleanup & Save Preservation ===");
+            string dir = Path.Combine(workDir, "cleanup_dup_guard_013a");
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+
+            // 1. HasExistingCookedDataStatic detects both complete and interrupted/partial installs
+            string emptyDir = Path.Combine(dir, "empty");
+            Directory.CreateDirectory(emptyDir);
+            Assert(!LauncherForm.HasExistingCookedDataStatic(emptyDir), "cleanup_has_cooked_false_on_empty");
+
+            string partialCkDir = Path.Combine(dir, "partial_ck");
+            Directory.CreateDirectory(Path.Combine(partialCkDir, "build", "checkpoints"));
+            File.WriteAllText(Path.Combine(partialCkDir, "build", "checkpoints", "rpf_levels.rpf.done"), "tok", new UTF8Encoding(false));
+            Assert(LauncherForm.HasExistingCookedDataStatic(partialCkDir), "cleanup_has_cooked_true_on_partial_rpf_done");
+
+            string partialRpfDir = Path.Combine(dir, "partial_rpf");
+            Directory.CreateDirectory(Path.Combine(partialRpfDir, "assets"));
+            File.WriteAllText(Path.Combine(partialRpfDir, "assets", "levels.rpf"), "partial", new UTF8Encoding(false));
+            Assert(LauncherForm.HasExistingCookedDataStatic(partialRpfDir), "cleanup_has_cooked_true_on_levels_rpf");
+
+            string fullDir = Path.Combine(dir, "doomsday-0.1.3");
+            Directory.CreateDirectory(Path.Combine(fullDir, "assets"));
+            Directory.CreateDirectory(Path.Combine(fullDir, "build", "checkpoints"));
+            File.WriteAllText(Path.Combine(fullDir, "assets", "doomsday.exe"), "exe", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(fullDir, "assets", "pc_rpf9_signatures.tsv"), "sig", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(fullDir, "build", "checkpoints", "step7.done"), "tok", new UTF8Encoding(false));
+            Assert(LauncherForm.HasExistingCookedDataStatic(fullDir), "cleanup_has_cooked_true_on_full");
+
+            // 2. TryAutoDetectExistingCookedDirStatic finds sibling highest-scored cooked install & respects exclusions
+            string newLauncherDir = Path.Combine(dir, "doomsday-0.1.3a");
+            Directory.CreateDirectory(newLauncherDir);
+            string detected = LauncherForm.TryAutoDetectExistingCookedDirStatic(newLauncherDir, "", "", null, false);
+            Assert(string.Equals(detected, fullDir, StringComparison.OrdinalIgnoreCase),
+                "cleanup_autodetect_finds_best_sibling_cooked_dir", "detected=" + (detected ?? "null"));
+
+            string detectedExclFull = LauncherForm.TryAutoDetectExistingCookedDirStatic(newLauncherDir, fullDir, partialCkDir, null, false);
+            Assert(string.Equals(detectedExclFull, partialRpfDir, StringComparison.OrdinalIgnoreCase),
+                "cleanup_autodetect_respects_excluded_output_and_source", "detected=" + (detectedExclFull ?? "null"));
+
+            // 3. CleanupStaleConversionFilesStatic deletes temps/obsolete caches/update leftovers, preserves cooked assets & saves/playtests
+            string cleanRoot = Path.Combine(dir, "stale_clean_case");
+            string cAssets = Path.Combine(cleanRoot, "assets");
+            string cBuild = Path.Combine(cleanRoot, "build");
+            string cSaves = Path.Combine(cBuild, "saves");
+            string cPlaytests = Path.Combine(cBuild, "playtests", "session_1");
+            string cToolsTmp = Path.Combine(cBuild, "tools_tmp");
+            string cEmb = Path.Combine(cBuild, "emb_shaders");
+            string cUpd = Path.Combine(cleanRoot, "update");
+            Directory.CreateDirectory(Path.Combine(cAssets, "data", "ttdb"));
+            Directory.CreateDirectory(cSaves);
+            Directory.CreateDirectory(cPlaytests);
+            Directory.CreateDirectory(Path.Combine(cToolsTmp, "sub"));
+            Directory.CreateDirectory(cEmb);
+            Directory.CreateDirectory(Path.Combine(cUpd, "staging_1"));
+            Directory.CreateDirectory(Path.Combine(cUpd, "backup_1"));
+
+            // Files that MUST be cleaned
+            string staleRpfTmp = Path.Combine(cAssets, "levels.rpf.pc_tmp");
+            string staleTtpfTmp = Path.Combine(cAssets, "data", "ttdb", "x.ttpf.v2_tmp");
+            string staleTtpfBak = Path.Combine(cAssets, "data", "ttdb", "x.ttpf.v2_bak");
+            string staleCopyTmp = Path.Combine(cAssets, "static.bin.copy_tmp");
+            string legacyExe = Path.Combine(cAssets, "gta6_win.exe");
+            string legacyPak = Path.Combine(cAssets, "shaders.w64.dxil.pak");
+            string legacyAssetsPso = Path.Combine(cAssets, "pso_cache_w64_v5.bin");
+            string staleToolsTmpFile = Path.Combine(cToolsTmp, "shader_work.pak");
+            string staleEmbTmp = Path.Combine(cEmb, "embedded_sh0_w64.bin.pc_tmp");
+            string legacyV5Pso = Path.Combine(cBuild, "pso_cache_w64_v5.bin");
+            string wrongWavePso = Path.Combine(cBuild, "pso_cache_w32_v6.bin");
+            string legacyHotDescs = Path.Combine(cBuild, "pso_hot_descs_w64.bin");
+            string staleUpdPart = Path.Combine(cUpd, "dl.part");
+            File.WriteAllBytes(staleRpfTmp, new byte[4096]);
+            File.WriteAllBytes(staleTtpfTmp, new byte[1024]);
+            File.WriteAllBytes(staleTtpfBak, new byte[1024]);
+            File.WriteAllBytes(staleCopyTmp, new byte[512]);
+            File.WriteAllBytes(legacyExe, new byte[512]);
+            File.WriteAllBytes(legacyPak, new byte[2048]);
+            File.WriteAllBytes(legacyAssetsPso, new byte[1024]);
+            File.WriteAllBytes(staleToolsTmpFile, new byte[2048]);
+            File.WriteAllBytes(Path.Combine(cToolsTmp, "sub", "nested.tmp"), new byte[256]);
+            File.WriteAllBytes(staleEmbTmp, new byte[512]);
+            File.WriteAllBytes(legacyV5Pso, new byte[1024]);
+            File.WriteAllBytes(wrongWavePso, new byte[1024]);
+            File.WriteAllBytes(legacyHotDescs, new byte[512]);
+            File.WriteAllBytes(staleUpdPart, new byte[1024]);
+            File.WriteAllBytes(Path.Combine(cUpd, "staging_1", "a.bin"), new byte[256]);
+            File.WriteAllBytes(Path.Combine(cUpd, "backup_1", "b.bin"), new byte[256]);
+
+            // Files that MUST be preserved
+            string validRpf = Path.Combine(cAssets, "levels.rpf");
+            string validPso = Path.Combine(cBuild, "pso_cache_w64_v6.bin");
+            string validEmb = Path.Combine(cEmb, "embedded_sh0_w64.bin");
+            string userSave = Path.Combine(cSaves, "SGTA60001");
+            string userMark = Path.Combine(cPlaytests, "frame.png");
+            File.WriteAllText(validRpf, "KEEP_RPF", new UTF8Encoding(false));
+            File.WriteAllText(validPso, "KEEP_PSO_W64_V6", new UTF8Encoding(false));
+            File.WriteAllText(validEmb, "KEEP_EMB", new UTF8Encoding(false));
+            File.WriteAllText(userSave, "KEEP_USER_SAVE", new UTF8Encoding(false));
+            File.WriteAllText(userMark, "KEEP_USER_PLAYTEST", new UTF8Encoding(false));
+
+            int cleanCnt;
+            long freed = LauncherForm.CleanupStaleConversionFilesStatic(cAssets, cBuild, cleanRoot, 64, true, out cleanCnt, null);
+            Assert(cleanCnt >= 14 && freed > 0
+                && !File.Exists(staleRpfTmp) && !File.Exists(staleTtpfTmp) && !File.Exists(staleTtpfBak)
+                && !File.Exists(staleCopyTmp) && !File.Exists(legacyExe) && !File.Exists(legacyPak)
+                && !File.Exists(legacyAssetsPso) && !File.Exists(staleToolsTmpFile) && !File.Exists(staleEmbTmp)
+                && !File.Exists(legacyV5Pso) && !File.Exists(wrongWavePso) && !File.Exists(legacyHotDescs)
+                && !File.Exists(staleUpdPart) && !Directory.Exists(cUpd),
+                "cleanup_stale_files_removes_all_temps_legacy_and_update_leftovers", "cnt=" + cleanCnt + " bytes=" + freed);
+            Assert(File.Exists(validRpf) && File.Exists(validPso) && File.Exists(validEmb)
+                && File.Exists(userSave) && File.ReadAllText(userSave) == "KEEP_USER_SAVE"
+                && File.Exists(userMark) && File.ReadAllText(userMark) == "KEEP_USER_PLAYTEST",
+                "cleanup_stale_files_preserves_cooked_active_pso_saves_and_playtests");
+
+            // 4. CleanupObsoleteTtpfOutputsStatic deletes uncheckpointed/mismatched packs while preserving valid matched packs
+            string s3Dir = Path.Combine(dir, "step3_obsolete_ttpf");
+            string s3Assets = Path.Combine(s3Dir, "assets");
+            string s3Cp = Path.Combine(s3Dir, "checkpoints");
+            Directory.CreateDirectory(Path.Combine(s3Assets, "data", "ttdb"));
+            Directory.CreateDirectory(s3Cp);
+            string relDone = "data/ttdb/keep.ttpf";
+            string relStale = "data/ttdb/stale.ttpf";
+            string dstDone = Path.Combine(s3Assets, relDone.Replace('/', '\\'));
+            string dstStale = Path.Combine(s3Assets, relStale.Replace('/', '\\'));
+            File.WriteAllBytes(dstDone, new byte[2048]);
+            File.WriteAllBytes(dstStale, new byte[4096]);
+            File.WriteAllBytes(dstStale + ".v2_tmp", new byte[1024]);
+            string tok = "v4-pcv2:s3:test";
+            File.WriteAllText(LauncherForm.GetTtpfPackMarkerPath(s3Cp, relDone), tok, new UTF8Encoding(false));
+            File.WriteAllText(LauncherForm.GetTtpfPackMarkerPath(s3Cp, relStale), "v3:s3:old", new UTF8Encoding(false));
+            int s3Del;
+            long s3Freed = LauncherForm.CleanupObsoleteTtpfOutputsStatic(new string[] { relDone, relStale }, s3Assets, s3Cp, tok, out s3Del, null);
+            Assert(s3Del == 2 && s3Freed == 5120 && File.Exists(dstDone) && !File.Exists(dstStale) && !File.Exists(dstStale + ".v2_tmp"),
+                "cleanup_obsolete_ttpf_deletes_unmatched_preserves_done", "del=" + s3Del + " freed=" + s3Freed);
+
+            // 5. CleanupOldCookedInstallKeepSavesStatic cleans old cooked dir (and preserves launcher DLLs if mixed + ALWAYS preserves saves/playtests)
+            string oldPkgDir = Path.Combine(dir, "old_launcher_with_cooked");
+            Directory.CreateDirectory(Path.Combine(oldPkgDir, "tools"));
+            Directory.CreateDirectory(Path.Combine(oldPkgDir, "assets", "streamline"));
+            Directory.CreateDirectory(Path.Combine(oldPkgDir, "assets", "movies_pc"));
+            Directory.CreateDirectory(Path.Combine(oldPkgDir, "build", "checkpoints"));
+            Directory.CreateDirectory(Path.Combine(oldPkgDir, "build", "saves"));
+            Directory.CreateDirectory(Path.Combine(oldPkgDir, "build", "playtests"));
+            File.WriteAllText(Path.Combine(oldPkgDir, "doomsday启动器.exe"), "launcher", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(oldPkgDir, "assets", "doomsday_native.dll"), "KEEP_NATIVE_DLL", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(oldPkgDir, "assets", "streamline", "sl.interposer.dll"), "KEEP_SL", new UTF8Encoding(false));
+            File.WriteAllBytes(Path.Combine(oldPkgDir, "assets", "levels.rpf"), new byte[8192]);
+            File.WriteAllBytes(Path.Combine(oldPkgDir, "assets", "movies_pc", "intro.mp4"), new byte[4096]);
+            File.WriteAllText(Path.Combine(oldPkgDir, "build", "checkpoints", "step2.done"), "tok", new UTF8Encoding(false));
+            File.WriteAllBytes(Path.Combine(oldPkgDir, "build", "pso_cache_w64_v6.bin"), new byte[2048]);
+            File.WriteAllText(Path.Combine(oldPkgDir, "build", "saves", "save0.dat"), "MY_SAVE", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(oldPkgDir, "build", "playtests", "clip.mp4"), "MY_CLIP", new UTF8Encoding(false));
+
+            long oldFreed = LauncherForm.CleanupOldCookedInstallKeepSavesStatic(oldPkgDir, null);
+            Assert(oldFreed >= 14336
+                && !File.Exists(Path.Combine(oldPkgDir, "assets", "levels.rpf"))
+                && !Directory.Exists(Path.Combine(oldPkgDir, "assets", "movies_pc"))
+                && !Directory.Exists(Path.Combine(oldPkgDir, "build", "checkpoints"))
+                && !File.Exists(Path.Combine(oldPkgDir, "build", "pso_cache_w64_v6.bin"))
+                && File.Exists(Path.Combine(oldPkgDir, "assets", "doomsday_native.dll"))
+                && File.Exists(Path.Combine(oldPkgDir, "assets", "streamline", "sl.interposer.dll"))
+                && File.ReadAllText(Path.Combine(oldPkgDir, "build", "saves", "save0.dat")) == "MY_SAVE"
+                && File.ReadAllText(Path.Combine(oldPkgDir, "build", "playtests", "clip.mp4")) == "MY_CLIP",
+                "cleanup_old_cooked_dir_frees_game_files_preserves_saves_playtests_and_launcher_dlls", "freed=" + oldFreed);
+        }
+
         private static string FindFirstCjkLineForTest(string text) {
             if (string.IsNullOrEmpty(text)) return "";
             foreach (string line in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)) {
@@ -2982,6 +3149,7 @@ namespace GTA6Launcher
             TestAutoUpdateCoreAndSecurity(workDir);
             TestDirectionHUiAndAnimations(workDir);
             TestLauncherI18n(workDir);
+            TestDiskCleanupAndDuplicateCookedGuard(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "LAUNCHER_REGRESSION_SUMMARY passed={0} failed={1}", _passed, _failed));

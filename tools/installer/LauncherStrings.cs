@@ -411,6 +411,7 @@ namespace GTA6Launcher {
             Add("cfg.upd.check", "检查更新", "Check Updates");
             Add("cfg.upd.apply", "↻ 重启更新", "↻ Restart");
             Add("cfg.upd.cur_ver", "当前版本：{0}", "Version: {0}");
+            Add("cfg.upd.disabled_ver", "当前版本：{0}（自动更新已关闭，新版请手动下载覆盖）", "Version: {0} (Auto-update disabled; download new releases manually)");
 
             Add("cfg.kicker.hw", "03 // 环境与硬件检测", "03 // ENVIRONMENT & HARDWARE");
             Add("cfg.hw.checking", "检测中…", "Checking…");
@@ -774,6 +775,11 @@ namespace GTA6Launcher {
                 "当前游戏转译目录位于{0}：\n{1}\n\n完整转译将写入约 290 GB 文件，强烈建议先点“浏览…”换到其他空间充足的固态硬盘（例如 E:\\doomsday）。\n\n确定仍要转译到当前目录吗？",
                 "Output directory is on {0}:\n{1}\n\nFull conversion writes ~290 GB. A secondary SSD with plenty of free space (e.g. E:\\doomsday) is strongly recommended.\n\nContinue converting to this folder anyway?");
 
+            Add("msg.dup_cooked.title", "检测到本机已有旧转译目录", "Existing Converted Folder Detected");
+            Add("msg.dup_cooked.body",
+                "检测到本机已存在另一个转译目录（已占约 {0:F1} GB）：\n{1}\n\n如果直接转译到新目录：\n{2}\n会导致本机同时存在两份文件（约 580 GB）并可能耗尽硬盘空间！\n\n• 点【是 (Yes)】：自动清理旧目录的转译文件（保留存档与录像），再转译到新目录\n• 点【否 (No)】：直接切换到旧目录复用已有转译文件（推荐，省空间省时间）\n• 点【取消 (Cancel)】：取消操作",
+                "Another converted folder already exists on this PC (~{0:F1} GB):\n{1}\n\nConverting into the new folder:\n{2}\nwill keep TWO full copies (~580 GB) and may run out of disk space!\n\n• Click [Yes]: Clean old converted files (keeps saves & recordings), then convert to the new folder\n• Click [No]: Switch to the existing folder and reuse it (Recommended, saves space & time)\n• Click [Cancel]: Cancel");
+
             Add("msg.export.title", "导出日志", "Export Logs");
             Add("msg.export.empty", "当前还没有可导出的运行日志。", "There are no logs available to export yet.");
             Add("msg.export.ok_title", "导出日志成功", "Logs Exported");
@@ -953,6 +959,10 @@ namespace GTA6Launcher {
             Add("log.prefs.migrated_dir", "[PREFS] 已从旧偏好目录一次性迁移配置到 {0} (来源={1})", "[PREFS] Migrated legacy preferences to {0} (source={1})");
             Add("log.ux.restored_output", "[UX] 已恢复本启动器上次使用的转译目录: {0}", "[UX] Restored last output directory for this launcher: {0}");
             Add("log.ux.linked_output", "[UX] 已自动关联上次使用的游戏转译目录: {0}", "[UX] Auto-linked previously used output directory: {0}");
+            Add("log.ux.detected_output", "[UX] 已自动探测到本机已有转译目录并复用（避免重复转译两份）: {0}", "[UX] Auto-detected and reused existing converted folder (preventing duplicate copy): {0}");
+            Add("log.cleanup.stale", "[CLEANUP] 已清理旧转译残留/临时文件: 数量={0}，释放空间={1:F2} GB", "[CLEANUP] Cleaned stale/temp conversion files: count={0}, freed={1:F2} GB");
+            Add("log.cleanup.old_dir", "[CLEANUP] 已清理旧转译目录（保留存档与录像）: {0}，释放空间={1:F2} GB", "[CLEANUP] Cleaned old converted folder (kept saves & recordings): {0}, freed={1:F2} GB");
+            Add("log.cleanup.step3_obsolete", "[CLEANUP] 第 3 步前已清理旧版/未完成纹理包 {0} 个，释放空间 {1:F2} GB", "[CLEANUP] Cleaned {0} obsolete/incomplete TTPF files before Step 3, freed {1:F2} GB");
             Add("log.ux.recommended_output", "[UX] 检测到启动器位于 {0}，已自动推荐独立转译目录: {1}", "[UX] Launcher in {0}; auto-recommended separate output dir: {1}");
             Add("log.ux.wait_output", "[UX] 检测到启动器位于 {0} 且无其他 >=320 GB 非系统盘，等待用户手动选择转译目录", "[UX] Launcher in {0} with no other >=320 GB non-system drive; waiting for user selection");
             Add("log.ux.restored_source", "[UX] 已自动恢复上次使用的原件目录", "[UX] Restored last used source directory");

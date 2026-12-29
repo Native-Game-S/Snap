@@ -242,14 +242,6 @@ namespace GTA6Launcher {
         private UiSemanticTone _diskTone = UiSemanticTone.Neutral;
         private double _currentProgressPermille;
         private bool _isConvertingVisualMode;
-        private bool _hasStagedUpdateVisual;
-        private string _stagedVersionVisual = "";
-        private UpdateUiStateKind _lastUpdateUiKind = UpdateUiStateKind.Idle;
-        private UiSemanticTone _lastUpdateUiTone = UiSemanticTone.Neutral;
-        private bool _lastUpdateUiManual;
-        private string _lastUpdateUiTargetVer = "";
-        private int _lastUpdateUiPct;
-        private string _lastUpdateUiDetail = "";
         private bool _lastRamProbed;
         private ulong _lastRamTotalPhys;
         private ulong _lastRamAvailPhys;
@@ -721,16 +713,11 @@ namespace GTA6Launcher {
                 Margin = new Thickness(0, 0, 18, 0)
             };
 
-            _btnTopUpdatePill = CreateGhostPillButton(LauncherStrings.T("top.upd.uptodate"), 28, 11);
+            _btnTopUpdatePill = CreateGhostPillButton("", 28, 11);
             _btnTopUpdatePill.Padding = new Thickness(10, 0, 10, 0);
             _btnTopUpdatePill.Margin = new Thickness(0, 0, 6, 0);
-            _btnTopUpdatePill.Click += delegate {
-                if (_hasStagedUpdateVisual) {
-                    ApplyStagedUpdateAndRestart(true);
-                } else {
-                    StartUpdateCheck(true, false);
-                }
-            };
+            _btnTopUpdatePill.Visibility = Visibility.Collapsed;
+            _btnTopUpdatePill.IsEnabled = false;
 
             _btnHelpInfo = CreateGhostPillButton(LauncherStrings.T("top.help"), 28, 11);
             _btnHelpInfo.Padding = new Thickness(10, 0, 10, 0);
@@ -1353,6 +1340,8 @@ namespace GTA6Launcher {
             _btnApplyUpdate.Click += OnApplyUpdateClicked;
 
             _btnCheckUpdate = CreateObsidianRectButton(LauncherStrings.T("cfg.upd.check"), 28, 11);
+            _btnCheckUpdate.Visibility = Visibility.Collapsed;
+            _btnCheckUpdate.IsEnabled = false;
             _btnCheckUpdate.Click += OnCheckUpdateClicked;
 
             updBtns.Children.Add(_btnApplyUpdate);
@@ -1360,9 +1349,10 @@ namespace GTA6Launcher {
             DockPanel.SetDock(updBtns, Dock.Right);
             updRow.Children.Add(updBtns);
 
-            var updToggleWrap = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            _chkAutoUpdate = CreateIosToggleSwitch(true);
+            var updToggleWrap = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+            _chkAutoUpdate = CreateIosToggleSwitch(false);
             _chkAutoUpdate.Margin = new Thickness(0, 0, 8, 0);
+            _chkAutoUpdate.IsEnabled = false;
             _chkAutoUpdate.Checked += OnAutoUpdateCheckedChanged;
             _chkAutoUpdate.Unchecked += OnAutoUpdateCheckedChanged;
             updToggleWrap.Children.Add(_chkAutoUpdate);
@@ -1379,7 +1369,7 @@ namespace GTA6Launcher {
             updRow.Children.Add(updToggleWrap);
 
             _lblUpdateStatus = new TextBlock {
-                Text = LauncherStrings.F("cfg.upd.cur_ver", _version),
+                Text = LauncherStrings.F("cfg.upd.disabled_ver", _version),
                 FontSize = 11.5,
                 Foreground = FreezeBrush(ColPlat2),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -2114,102 +2104,16 @@ namespace GTA6Launcher {
         }
 
         private void UpdateTopUpdatePillVisual(UpdateUiStateKind kind, UiSemanticTone tone, bool showApplyBtn) {
-            _hasStagedUpdateVisual = showApplyBtn;
             if (_btnTopUpdatePill == null) return;
-            if (showApplyBtn) {
-                string ver = "";
-                lock (_updateStateLock) {
-                    if (_stagedManifest != null) ver = _stagedManifest.Version ?? "";
-                }
-                if (string.IsNullOrEmpty(ver)) ver = _stagedVersionVisual;
-                _btnTopUpdatePill.Content = string.IsNullOrEmpty(ver)
-                    ? LauncherStrings.T("top.upd.restart")
-                    : LauncherStrings.F("top.upd.restart_ver", ver);
-                _btnTopUpdatePill.Background = FreezeBrush(Color.FromArgb(156, 14, 62, 44));
-                _btnTopUpdatePill.BorderBrush = FreezeBrush(Color.FromArgb(115, 44, 230, 155));
-                _btnTopUpdatePill.Foreground = FreezeBrush(ColEmeraldPale);
-            } else {
-                string shortText;
-                switch (kind) {
-                    case UpdateUiStateKind.Checking:
-                        shortText = LauncherStrings.T("top.upd.checking");
-                        break;
-                    case UpdateUiStateKind.Downloading:
-                        shortText = LauncherStrings.T("top.upd.downloading");
-                        break;
-                    case UpdateUiStateKind.Verifying:
-                        shortText = LauncherStrings.T("top.upd.verifying");
-                        break;
-                    case UpdateUiStateKind.OfflineOrFailed:
-                    case UpdateUiStateKind.ManifestInvalid:
-                    case UpdateUiStateKind.Error:
-                        shortText = LauncherStrings.T("top.upd.offline");
-                        break;
-                    case UpdateUiStateKind.DevOrOlder:
-                        shortText = LauncherStrings.F("top.upd.version", _version);
-                        break;
-                    case UpdateUiStateKind.Idle:
-                    case UpdateUiStateKind.UpToDate:
-                    case UpdateUiStateKind.RelaunchManual:
-                    default:
-                        shortText = LauncherStrings.T("top.upd.uptodate");
-                        break;
-                }
-                _btnTopUpdatePill.Content = shortText;
-                _btnTopUpdatePill.Background = FreezeBrush(Color.FromArgb(148, 14, 22, 18));
-                _btnTopUpdatePill.BorderBrush = FreezeBrush(Color.FromArgb(36, 210, 240, 228));
-                _btnTopUpdatePill.Foreground = FreezeBrush(tone == UiSemanticTone.Success ? ColEmeraldPale : ColPlat2);
-            }
+            _btnTopUpdatePill.Content = "";
+            _btnTopUpdatePill.Visibility = Visibility.Collapsed;
         }
 
         private void RefreshUpdateStatusTextFromState() {
             if (_lblUpdateStatus == null) return;
-            string msg;
-            switch (_lastUpdateUiKind) {
-                case UpdateUiStateKind.Checking:
-                    msg = LauncherStrings.T("upd.ui.checking");
-                    break;
-                case UpdateUiStateKind.UpToDate:
-                    msg = LauncherStrings.F("upd.ui.uptodate", _version);
-                    break;
-                case UpdateUiStateKind.DevOrOlder:
-                    msg = LauncherStrings.F("upd.ui.ver_reason", _version, _lastUpdateUiDetail);
-                    break;
-                case UpdateUiStateKind.Downloading:
-                    msg = LauncherStrings.F("upd.ui.downloading", _version, _lastUpdateUiTargetVer, _lastUpdateUiPct);
-                    break;
-                case UpdateUiStateKind.Verifying:
-                    msg = LauncherStrings.F("upd.ui.verifying", _lastUpdateUiTargetVer);
-                    break;
-                case UpdateUiStateKind.ReadyToApply:
-                    msg = LauncherStrings.F("upd.ui.ready", _version, _lastUpdateUiTargetVer);
-                    break;
-                case UpdateUiStateKind.OfflineOrFailed:
-                    msg = _lastUpdateUiManual
-                        ? LauncherStrings.F("upd.ui.check_fail_manual", _lastUpdateUiDetail)
-                        : LauncherStrings.F("upd.ui.check_fail_auto", _version);
-                    break;
-                case UpdateUiStateKind.ManifestInvalid:
-                    msg = _lastUpdateUiManual
-                        ? LauncherStrings.F("upd.ui.manifest_fail_manual", _lastUpdateUiDetail)
-                        : LauncherStrings.F("upd.ui.manifest_fail_auto", _version);
-                    break;
-                case UpdateUiStateKind.Error:
-                    msg = string.IsNullOrEmpty(_lastUpdateUiDetail)
-                        ? LauncherStrings.T("upd.ui.no_staged")
-                        : LauncherStrings.F("upd.ui.failed", _lastUpdateUiDetail);
-                    break;
-                case UpdateUiStateKind.RelaunchManual:
-                    msg = LauncherStrings.T("upd.ui.relaunch_manual");
-                    break;
-                case UpdateUiStateKind.Idle:
-                default:
-                    msg = LauncherStrings.F("cfg.upd.cur_ver", _version);
-                    break;
-            }
-            _lblUpdateStatus.Text = msg;
-            _lblUpdateStatus.Foreground = FreezeBrush(ToneToColor(_lastUpdateUiTone));
-            UpdateTopUpdatePillVisual(_lastUpdateUiKind, _lastUpdateUiTone, _hasStagedUpdateVisual);
+            _lblUpdateStatus.Text = LauncherStrings.F("cfg.upd.disabled_ver", _version);
+            _lblUpdateStatus.Foreground = FreezeBrush(ColPlat2);
+            UpdateTopUpdatePillVisual(UpdateUiStateKind.Idle, UiSemanticTone.Neutral, false);
         }
 
         // =========================================================================
@@ -3121,12 +3025,9 @@ namespace GTA6Launcher {
                 _lblOutputStatus.Text = LauncherStrings.T("demo.out.ok");
                 _lblOutputStatus.Foreground = FreezeBrush(ColEmeraldBright);
                 _lblOutputDriveBadge.Text = "NVMe";
-                _lastUpdateUiKind = UpdateUiStateKind.UpToDate;
-                _lastUpdateUiTone = UiSemanticTone.Success;
-                _hasStagedUpdateVisual = false;
-                _lblUpdateStatus.Text = LauncherStrings.F("upd.ui.uptodate", _version);
-                _lblUpdateStatus.Foreground = FreezeBrush(ColEmeraldBright);
-                UpdateTopUpdatePillVisual(UpdateUiStateKind.UpToDate, UiSemanticTone.Success, false);
+                _lblUpdateStatus.Text = LauncherStrings.F("cfg.upd.disabled_ver", _version);
+                _lblUpdateStatus.Foreground = FreezeBrush(ColPlat2);
+                UpdateTopUpdatePillVisual(UpdateUiStateKind.Idle, UiSemanticTone.Neutral, false);
                 _sourceValid = true;
                 _outputValid = true;
                 _diskOk = true;
@@ -3189,15 +3090,11 @@ namespace GTA6Launcher {
                 _currentProgressPermille = 1000;
                 UpdateStepFilamentsUi(done, null);
                 UpdateEclipseProgressArc(1000, true);
-                _stagedVersionVisual = "c9d4a02";
-                _lastUpdateUiKind = UpdateUiStateKind.ReadyToApply;
-                _lastUpdateUiTone = UiSemanticTone.Success;
-                _lastUpdateUiTargetVer = "c9d4a02";
-                _lblUpdateStatus.Text = LauncherStrings.F("upd.ui.ready", _version, "c9d4a02");
-                _lblUpdateStatus.Foreground = FreezeBrush(ColEmeraldBright);
-                _btnApplyUpdate.Visibility = Visibility.Visible;
-                _btnApplyUpdate.IsEnabled = true;
-                UpdateTopUpdatePillVisual(UpdateUiStateKind.ReadyToApply, UiSemanticTone.Success, true);
+                _lblUpdateStatus.Text = LauncherStrings.F("cfg.upd.disabled_ver", _version);
+                _lblUpdateStatus.Foreground = FreezeBrush(ColPlat2);
+                _btnApplyUpdate.Visibility = Visibility.Collapsed;
+                _btnApplyUpdate.IsEnabled = false;
+                UpdateTopUpdatePillVisual(UpdateUiStateKind.Idle, UiSemanticTone.Neutral, false);
                 SwitchTab(LauncherTab.Home, false);
             } else if (string.Equals(mode, "config", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("ready");

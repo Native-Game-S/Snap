@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.1.3`)**: **Major Update** shipping native NVIDIA DLSS / DLAA / DLSS-G / Reflex, root-cause fixes for distant tree pop-out and high-VRAM-pressure stutter, car-paint flicker & `GI=3` water fixes, Batches 4–5 clean-room HLSL shaders (**24 active**), and streaming IOCP / sidecar concurrency: (1) **Native NVIDIA DLSS / DLAA / DLSS-G / Reflex**: bundles official Streamline v2.14.16 (8 DLLs + 4 licenses) with adaptive Graphics UI (RTX shows DLSS/Preset/FG Multiplier/Reflex; AMD/Intel stays clean with FSR only); (2) **Distant Tree Pop-Out & VRAM-Pressure Stutter Fixes**: natively synchronizes `tree_quality=2/3` 3D tree cull/streaming radius, decouples VRAM vs host-RAM memory pressure, and fixes preset-switch `RequestDeviceReset` crash; (3) **Car-Paint Flicker & `GI=3` Water Fixes** (**Note: `GI=3` still has untested scenes/settings combinations — player testing & feedback are welcome**); (4) **Batches 4–5 Clean-Room HLSL Shaders (24 Active) & Streaming I/O**: native 2560×1440 1:1 RX 9070 `city_center` 30 s steady-state reaches **`70.87 fps`** (`14.11 ms`, `>33.3 ms = 0`, `d3d12_errors=0 / fg_fresh_pso=0`). Per-release notes and honest known issues are below.
+> **Status (`0.1.3a`)**: **Urgent Launcher Hotfix (Zero-Recook Upgrade from `0.1.3`)** — (1) **Removed Online Auto-Update**: disables startup/interactive auto-update checks, hides auto-update controls & top pill, and cleans leftover `update\` folders on launch (download future releases manually from Releases); (2) **Duplicate ~290 GB Cooked Install Guard**: detects both complete and partial/interrupted cooked installs across sibling folders and local drives to auto-reuse them, and prompts before converting into an empty folder with one-click cleanup of the old cooked install (**strictly preserving `build\saves\` and `build\playtests\`**) or switching to the existing folder; (3) **Automatic Stale Temp Cleanup & Delete-Before-Recook**: cleans leftover `*.pc_tmp / *.v2_tmp / *.v2_bak / *.copy_tmp / build\tools_tmp` and obsolete legacy binaries/PSO caches automatically, and deletes obsolete target files before recooking in Steps 2–8 to prevent 2× peak disk usage. Full `0.1.3` release notes (native DLSS/DLAA/DLSS-G/Reflex, distant tree & VRAM-pressure fixes, car-paint/`GI=3` fixes, 24 clean-room HLSL shaders, streaming I/O) and honest known issues are below.
 >
 > **Open-Source Release (GNU GPL v3.0)**: The **core native runtime source (`runtime/native/`, `runtime/platform/`) and full offline toolchain (`tools/pe_relinker/`, `tools/rpf9_cooker/`, `tools/bink_cooker/`, `tools/pso_prewarm/`, `tools/shader_compiler/`, `tools/arch_guard/`, etc.) are now open-source under GNU GPL v3.0**. Anyone can inspect the code, run `bridge_guard.py`, and build directly from source to independently verify our zero-forwarding, zero-translation native D3D12 architecture.
 > - GitHub: https://github.com/Native-Game-S/doomsday
@@ -52,7 +52,22 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ---
 
-## Release Notes (`0.1.3`)
+## Release Notes (`0.1.3a`)
+
+### doomsday 0.1.3a Urgent Hotfix (Auto-Update Removed + Old/Temp File Cleanup & Duplicate ~290 GB Guard, Zero-Recook Upgrade from `0.1.3`)
+
+- **Removed Launcher Online Auto-Update**:
+  - Disabled startup and interactive update checks, hid the auto-update toggle, top-bar update pill, and check/restart-update buttons, and automatically cleans up leftover `update\` directories on launch; please download future releases manually from Releases.
+- **Prevented Duplicate ~290 GB Cooked Installs Filling Disks**:
+  - Expanded existing cooked-install detection to recognize both complete and interrupted/partial installs, automatically linking existing sibling/local-drive cooked installs instead of silently creating a 2nd 290 GB copy;
+  - If targeting a new empty folder while another cooked install exists on disk, prompts before conversion (prior to the free-space gate) to either **clean the old cooked install and continue** (**strictly preserving `build\saves\` and `build\playtests\`**) or **switch to the existing folder**.
+- **Automatic Stale File Cleanup & Delete-Before-Recook**:
+  - Automatically cleans leftover `*.pc_tmp / *.v2_tmp / *.v2_bak / *.copy_tmp / *.tmp`, `build\tools_tmp`, obsolete legacy binaries, and outdated/wrong-wave PSO caches on folder selection, before conversion, and on completion/cancel;
+  - Deletes obsolete target files before rewriting in Steps 2 / 3 / 4 / 6 / 7 / 8 so re-cooking never needs 2× peak disk space.
+- **Zero-Recook Upgrade from `0.1.3`**:
+  - Updates only `doomsday启动器.exe`; existing `0.1.3` installs automatically skip all Steps 1–8 and can launch directly.
+
+### Previous Release Summary (`0.1.3`)
 
 ### doomsday 0.1.3 Update (Native NVIDIA DLSS/DLAA/DLSS-G/Reflex + Distant Tree & VRAM-Pressure Fixes + Car-Paint/`GI=3` Fixes + 24 Clean-Room HLSL Shaders + Streaming I/O)
 
