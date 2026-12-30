@@ -107,8 +107,8 @@ PSOutput PS_DeferredTextured_TrunkWind(PSInput inp)
     ByteAddressBuffer cb_fade       = rage_raw_srv(t1, TRUNK_FADE_SLOT);  // +32 (or +0)
     ByteAddressBuffer cb_inst       = rage_raw_srv(t1, TRUNK_INST_SLOT);  // +96 (or +64)
     ByteAddressBuffer cb_cam        = rage_raw_srv(t1, TRUNK_CAM_SLOT);   // +224/+192/+160
-    ByteAddressBuffer cb_world      = rage_raw_srv(t1, TRUNK_WORLD_SLOT); // +416/+352/+288
-    ByteAddressBuffer cb_mat        = rage_raw_srv(t2, 0u);  // +0
+    RageCBV cb_world      = rage_cbv(t1, TRUNK_WORLD_SLOT); // +416/+352/+288
+    RageCBV cb_mat        = rage_cbv(t2, 0u);  // +0
 
     // Stage 1: Fetch bindless material texture heap slots (draw-uniform via ud[23])
 #if NV_GBUF_SIMPLIFY_TRUNK

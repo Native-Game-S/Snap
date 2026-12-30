@@ -751,6 +751,9 @@ fn effective_reflex_mode(
     dlssg_loaded: bool,
     dlssg_requested: bool,
 ) -> ReflexMode {
+    if crate::framegen::requested_mode().is_xefg() || crate::xess::xefg_swapchain_active() {
+        return ReflexMode::Off;
+    }
     if dlssg_loaded && dlssg_requested && requested == ReflexMode::Off {
         ReflexMode::On
     } else {
@@ -1514,6 +1517,11 @@ pub fn create_swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain1> {
+    // When Intel XeSS-FG is requested (e.g. DLSS SR + XeSS-FG on RTX 20/30), let XeFG own the
+    // proxy swapchain so DLSS SR can still evaluate on Tensor Cores without dual-proxy conflict.
+    if crate::framegen::requested_mode().is_xefg() {
+        return None;
+    }
     let s = session()?;
     let queue: &ID3D12CommandQueue = s.proxy_queue.get().unwrap_or(native_queue);
     let Some(proxy_factory) = (unsafe { upgrade(&s.api, factory) }) else {

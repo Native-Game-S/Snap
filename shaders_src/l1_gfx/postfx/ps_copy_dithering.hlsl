@@ -43,7 +43,7 @@ float4 PS_CopyDithering(PSInput inp) : SV_Target0
     uint2 pix = uint2(uint(inp.sv_pos.x), uint(inp.sv_pos.y));
     float bn = rage_tex2darr_f4(t0, 21u).Load(int4(int(pix.x & 63u), int(pix.y & 63u), int(frame_idx & 31u), 0)).x;
 
-    float dither_scale = rage_raw_srv(t1, 2u).Load<float>(396u);
+    float dither_scale = rage_cbv(t1, 2u).Load<float>(396u);
     float signed_noise = mad(bn, 2.0f, -1.0f);
     float3 out_rgb = mad(dither_scale, signed_noise, src.rgb);
     return float4(out_rgb, src.a);

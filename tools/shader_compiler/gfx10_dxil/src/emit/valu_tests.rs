@@ -1602,7 +1602,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
                 sgprs: 4,
                 base_register: 0,
                 user_data: 0,
-                slot: 0,
+                slot: 1,
             },
             RootParam {
                 root: RootType::Table,
@@ -1610,7 +1610,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
                 sgprs: 1,
                 base_register: 0,
                 user_data: 4,
-                slot: 1,
+                slot: 0,
             },
         ],
         used: vec![UsedResource {
@@ -1621,7 +1621,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
             stride: 0,
             dwords: 4,
             user_data: 4,
-            slot: 1,
+            slot: 0,
         }],
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1,
@@ -1751,7 +1751,7 @@ fn v_rcp_arcp_and_mbcnt_lane_peephole() {
         let (root, pso) = host.compute_pipeline(&mbcnt).expect("mbcnt pipeline");
         let mut ud = vec![0u32; mbcnt.user_data_dwords().max(1) as usize];
         for u in &mbcnt.user_data {
-            if (u.root, u.slot, u.dword) == (RootType::Constants, 0, 0) {
+            if (u.root, u.slot, u.dword) == (RootType::Constants, 1, 0) {
                 ud[u.index as usize] = 42;
             }
         }

@@ -1909,7 +1909,14 @@ impl ConsoleSim {
                     } else {
                         Self::read_scalar64(w, inst, &Operand::Scalar { code: VCC, dwords: 2 })
                     };
-                    if (m >> lane) & 1 != 0 { src_u(w, 1, lane) } else { src_u(w, 0, lane) }
+                    if v.abs != 0 || v.neg != 0 {
+                        let r = if (m >> lane) & 1 != 0 { src_f(w, 1, lane) } else { src_f(w, 0, lane) };
+                        apply_f32_omod_clamp(r, v.omod, v.clamp).to_bits()
+                    } else if (m >> lane) & 1 != 0 {
+                        src_u(w, 1, lane)
+                    } else {
+                        src_u(w, 0, lane)
+                    }
                 }
                 "v_perm_b32" => {
                     let hi = src_u(w, 0, lane) as u64;
@@ -1971,6 +1978,8 @@ impl ConsoleSim {
                 "v_sin_f32" => apply_f32_omod_clamp((src_f(w, 0, lane) * std::f32::consts::TAU).sin(), v.omod, v.clamp).to_bits(),
                 "v_cos_f32" => apply_f32_omod_clamp((src_f(w, 0, lane) * std::f32::consts::TAU).cos(), v.omod, v.clamp).to_bits(),
                 "v_cvt_f32_ubyte0" => apply_f32_omod_clamp((src_u(w, 0, lane) & 0xFF) as f32, v.omod, v.clamp).to_bits(),
+                "v_cvt_f32_ubyte1" => apply_f32_omod_clamp(((src_u(w, 0, lane) >> 8) & 0xFF) as f32, v.omod, v.clamp).to_bits(),
+                "v_cvt_f32_ubyte2" => apply_f32_omod_clamp(((src_u(w, 0, lane) >> 16) & 0xFF) as f32, v.omod, v.clamp).to_bits(),
                 "v_rcp_f32" | "v_rcp_iflag_f32" => apply_f32_omod_clamp(rcp_f32(src_f(w, 0, lane)), v.omod, v.clamp).to_bits(),
                 "v_sqrt_f32" => apply_f32_omod_clamp(src_f(w, 0, lane).sqrt(), v.omod, v.clamp).to_bits(),
                 "v_rsq_f32" => apply_f32_omod_clamp(1.0f32 / src_f(w, 0, lane).sqrt(), v.omod, v.clamp).to_bits(),
@@ -2031,6 +2040,37 @@ impl ConsoleSim {
                         (f32_to_f16(apply_f32_omod_clamp(fl, 0, v.clamp)), f32_to_f16(apply_f32_omod_clamp(fh, 0, v.clamp)))
                     };
                     (r_lo as u32) | ((r_hi as u32) << 16)
+                }
+                "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
+                    let mut xs = [0.0f32; 3];
+                    for i in 0..3 {
+                        let x = if (v.opsel_hi >> i) & 1 != 0 {
+                            let raw = match v.src[i] {
+                                Operand::Const(c @ 240..=248) => {
+                                    [0x3800u32, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118]
+                                        [usize::from(c - 240)]
+                                }
+                                _ => src_u(w, i, lane),
+                            };
+                            let h = if (v.opsel >> i) & 1 != 0 { (raw >> 16) as u16 } else { raw as u16 };
+                            f16_to_f32(h)
+                        } else {
+                            f32::from_bits(src_u(w, i, lane))
+                        };
+                        xs[i] = apply_f32_mods(x.to_bits(), (v.neg >> i) & 1 != 0, (v.neg_hi >> i) & 1 != 0);
+                    }
+                    let r = xs[0].mul_add(xs[1], xs[2]);
+                    if name == "v_fma_mix_f32" {
+                        apply_f32_omod_clamp(r, v.omod, v.clamp).to_bits()
+                    } else {
+                        let h = f32_to_f16(apply_f32_omod_clamp(r, 0, v.clamp)) as u32;
+                        let old = inst.read(Reg::V(dreg)).map_or(0, |ov| w.vvals[ov.0 as usize][lane]);
+                        if name == "v_fma_mixhi_f16" {
+                            (old & 0xFFFF) | (h << 16)
+                        } else {
+                            (old & 0xFFFF_0000) | h
+                        }
+                    }
                 }
                 other => return Err(SimError::UnsupportedOp(format!("Console VALU {other}"))),
             };
@@ -2992,8 +3032,18 @@ impl DxilSim {
                             if (mask >> lane) & 1 == 0 { continue; }
                             let reg_idx = Self::eval_val(m, w, args[2], lane).as_u32() as usize;
                             let mut a = [0u32; 4];
-                            for c in 0..4 {
-                                a[c] = user_data.get(reg_idx * 4 + c).copied().unwrap_or(0);
+                            match Self::eval_val(m, w, args[1], lane) {
+                                DVal::Handle(true, _, _, _) => {
+                                    for c in 0..4 {
+                                        a[c] = user_data.get(reg_idx * 4 + c).copied().unwrap_or(0);
+                                    }
+                                }
+                                DVal::Handle(false, slot, _, _) => {
+                                    for c in 0..4 {
+                                        a[c] = mem.buf_read_dw(slot, reg_idx * 4 + c);
+                                    }
+                                }
+                                _ => {}
                             }
                             res[lane] = DVal::Agg4(a);
                         }
@@ -4067,6 +4117,7 @@ fn wave32_equiv_real_iter1_escaped_hot_cs() {
         ("CS_Prop_BatchNoCull[local_waves]", "0dd55b09668ae35544361e93528c9f7a", [64, 1, 1]),
         ("CS_GenerateGeomImagePatches[local_waves]", "21f6ffe95899b7096d70e8ca31af173c", [8, 8, 1]),
         ("CS_Primary_RegisterAllocationRequests[local_waves]", "079de4b268f28982a4e08bda70b7218c", [4, 4, 4]),
+        ("CS_GenerateMaterialMasks[local_waves_empty_skip]", "e006fc6e5e9cd5ed601132d81d76bfc2", [64, 1, 1]),
     ];
     let keys: Vec<&str> = cases.iter().map(|c| c.1).collect();
     let Some(raw) = load_rpf_shaders(&keys) else {

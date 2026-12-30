@@ -40,7 +40,7 @@ inline void EvalVolumetricFog(
     Texture2D<float4>      vol_depth_tex  = ResourceDescriptorHeap[rage_table_view_slot(t1_base, 4u, RAGE_NULL_SRV_TEX2D)];
 
     ByteAddressBuffer cb_tile = rage_raw_srv(t0_base, 9u);
-    ByteAddressBuffer cb_fog  = rage_raw_srv(t0_base, 101u);
+    RageCBV cb_fog  = rage_cbv(t0_base, 101u);
     ByteAddressBuffer cb_view = rage_raw_srv(t1_base, 0u);
     ByteAddressBuffer cb_exp  = rage_raw_srv(t0_base, 6u);
 
@@ -73,7 +73,7 @@ inline void EvalVolumetricFog(
     if (is_sky)
     {
         float planet_r = cb_fog.Load<float>(2332u);
-        ByteAddressBuffer cb_sky = rage_raw_srv(t1_base, 7u);
+        RageCBV cb_sky = rage_cbv(t1_base, 7u);
         float cam_alt = cb_sky.Load<float>(200u);
 
         float h = (planet_r + 1.0f) + max(cam_alt, 0.0f) - cam_alt;
@@ -275,7 +275,7 @@ void CS_ApplyCombinedDeferredAddFogMod(
 
     ByteAddressBuffer cb_tile = rage_raw_srv(t0_base, 9u);
     ByteAddressBuffer cb_view = rage_raw_srv(t1_base, 0u);
-    ByteAddressBuffer cb_fog  = rage_raw_srv(t0_base, 101u);
+    RageCBV cb_fog  = rage_cbv(t0_base, 101u);
 
     Texture2D<float4> depth_tex     = ResourceDescriptorHeap[rage_table_view_slot(t1_base, 1u, RAGE_NULL_SRV_TEX2D)];
     Texture2D<float4> skip_mask_tex = ResourceDescriptorHeap[rage_table_view_slot(t0_base, 71u, RAGE_NULL_SRV_TEX2D)];

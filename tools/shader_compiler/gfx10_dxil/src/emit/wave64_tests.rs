@@ -64,7 +64,7 @@ fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
                 sgprs: 4,
                 base_register: 0,
                 user_data: 0,
-                slot: 0,
+                slot: 1,
             },
             RootParam {
                 root: RootType::Table,
@@ -72,7 +72,7 @@ fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
                 sgprs: 1,
                 base_register: 0,
                 user_data: 4,
-                slot: 1,
+                slot: 0,
             },
         ],
         used: vec![UsedResource {
@@ -83,7 +83,7 @@ fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
             stride: 0,
             dwords: 4,
             user_data: 4,
-            slot: 1,
+            slot: 0,
         }],
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
@@ -396,7 +396,7 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     for (below, expected) in [(64u32, u32::MAX), (40, 0x000F_FFFF), (33, 0x0001_FFFF), (10, 0x1F), (1, 1)] {
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
         for u in &shader.user_data {
-            if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
+            if let (RootType::Constants, 1, 0) = (u.root, u.slot, u.dword) {
                 ud[u.index as usize] = below;
             }
         }
@@ -430,7 +430,7 @@ fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
     };
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
-        if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
+        if let (RootType::Constants, 1, d @ 0..=1) = (u.root, u.slot, u.dword) {
             ud[u.index as usize] = constants[d as usize];
         }
     }

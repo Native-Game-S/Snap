@@ -61,6 +61,8 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 const CREATE_ALWAYS: u32 = 2;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 const INVALID_HANDLE_VALUE_USIZE: usize = usize::MAX;
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
 
 const RESERVED_MOD_IDS: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -100,6 +102,9 @@ unsafe extern "system" {
     ) -> i32;
     fn FlushFileBuffers(hFile: HANDLE) -> i32;
     fn CloseHandle(hObject: HANDLE) -> i32;
+    fn SetEnvironmentVariableW(lpName: *const u16, lpValue: *const u16) -> i32;
+    fn GetModuleHandleExW(dwFlags: u32, lpModuleName: *const u16, phModule: *mut HMODULE) -> i32;
+    fn GetModuleFileNameW(hModule: HMODULE, lpFilename: *mut u16, nSize: u32) -> u32;
 }
 
 // ============================================================================
@@ -145,11 +150,13 @@ type Gta6ModStartFn = unsafe extern "C" fn(*const Gta6ModHostApiV1) -> i32;
 type Gta6ModStopFn = unsafe extern "C" fn();
 type Gta6ModOnWorldReadyFn = unsafe extern "C" fn();
 type WsStartFn = unsafe extern "C" fn(*const u16) -> u8;
+type ViseBootstrapFn = unsafe extern "C" fn(*const u16);
 
 #[derive(Clone, Copy)]
 enum ModStartKind {
     Gta6Abi(Gta6ModStartFn),
     WsLifecycle(WsStartFn),
+    ViseLifecycle(ViseBootstrapFn),
 }
 
 #[repr(C)]
@@ -1586,17 +1593,19 @@ pub fn pe64_file_has_exports(path: &Path, required: &[&str]) -> bool {
 }
 
 /// Fail-closed static auto-discovery for standalone native lifecycle mod folders (without `mod.json`)
-/// that contain an x64 PE DLL exporting both `ws_start` and `ws_stop` (within depth <= 2, zero
-/// reparse points, canonical containment, zero `LoadLibraryExW`).
-fn discover_standalone_ws_mod(
+/// that contain an x64 PE DLL exporting either:
+/// - `ws_start` + `ws_stop`, or
+/// - `vise_core_bootstrap` + `vise_core_shutdown` (VISE core runtime entrypoint)
+/// within depth <= 2, zero reparse points, canonical containment, and zero `LoadLibraryExW`.
+fn discover_standalone_lifecycle_mod(
     dir_name: &str,
     mod_dir: &Path,
-) -> Option<(ModManifest, PathBuf, String)> {
+) -> Option<(ModManifest, PathBuf, String, &'static str)> {
     if is_reparse_point(mod_dir) {
         return None;
     }
-    let mut candidates: Vec<String> = Vec::new();
-    let collect_dir = |base: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<String>| {
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    let collect_dir = |base: &Path, rel_prefix: &str, depth: usize, out: &mut Vec<(usize, String)>| {
         let Ok(rd) = fs::read_dir(base) else {
             return;
         };
@@ -1615,7 +1624,7 @@ fn discover_standalone_ws_mod(
                 format!("{rel_prefix}/{fname}")
             };
             if p.is_file() && fname.to_ascii_lowercase().ends_with(".dll") {
-                out.push(rel);
+                out.push((depth, rel));
             } else if p.is_dir() && depth < 2 {
                 let Ok(rd2) = fs::read_dir(&p) else {
                     continue;
@@ -1631,7 +1640,7 @@ fn discover_standalone_ws_mod(
                     };
                     let rel2 = format!("{rel}/{fn2}");
                     if p2.is_file() && fn2.to_ascii_lowercase().ends_with(".dll") {
-                        out.push(rel2);
+                        out.push((depth + 1, rel2));
                     } else if p2.is_dir() && depth + 1 < 2 {
                         let Ok(rd3) = fs::read_dir(&p2) else {
                             continue;
@@ -1647,7 +1656,7 @@ fn discover_standalone_ws_mod(
                                 continue;
                             };
                             if p3.is_file() && fn3.to_ascii_lowercase().ends_with(".dll") {
-                                out.push(format!("{rel2}/{fn3}"));
+                                out.push((depth + 2, format!("{rel2}/{fn3}")));
                             }
                         }
                     }
@@ -1656,8 +1665,10 @@ fn discover_standalone_ws_mod(
         }
     };
     collect_dir(mod_dir, "", 0, &mut candidates);
+    // Prefer shallower DLLs first (e.g., top-level `vise_core.dll` before nested helper DLLs).
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    for rel in candidates {
+    for (_, rel) in candidates {
         let Ok((canon_dll, sha256)) = verify_mod_entry_dll(mod_dir, &rel) else {
             continue;
         };
@@ -1688,7 +1699,46 @@ fn discover_standalone_ws_mod(
                 supports_hot_stop: true,
                 supports_hot_unload: false,
             };
-            return Some((manifest, canon_dll, sha256));
+            return Some((manifest, canon_dll, sha256, "ws_start/ws_stop"));
+        }
+        if pe64_file_has_exports(&canon_dll, &["vise_core_bootstrap", "vise_core_shutdown"]) {
+            let manifest = ModManifest {
+                schema_version: MOD_SCHEMA_VERSION,
+                id: dir_name.to_owned(),
+                name: dir_name.to_owned(),
+                version: "1.0.0".to_owned(),
+                author: crate::pc_i18n::tr("第三方 VISE 框架", "Third-Party VISE Runtime")
+                    .to_owned(),
+                description: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!(
+                        "VISE 核心生命周期入口（{rel}，玩家自管 plugins/scripts，支持热停用）"
+                    )
+                } else {
+                    format!(
+                        "VISE core lifecycle entry ({rel}; user-managed plugins/scripts, hot-stop supported)"
+                    )
+                },
+                entry: rel,
+                api_version: MOD_ABI_VERSION,
+                game_build: CURRENT_GAME_BUILD.to_owned(),
+                load_stage: ModLoadStage::PostInit,
+                load_order: 0,
+                dependencies: Vec::new(),
+                conflicts: Vec::new(),
+                icon: None,
+                license: Some(
+                    crate::pc_i18n::tr("第三方许可（详见模块目录）", "Third-party (see mod folder)")
+                        .to_owned(),
+                ),
+                supports_hot_stop: true,
+                supports_hot_unload: false,
+            };
+            return Some((
+                manifest,
+                canon_dll,
+                sha256,
+                "vise_core_bootstrap/vise_core_shutdown",
+            ));
         }
     }
     None
@@ -2460,6 +2510,36 @@ static MOD_RANGE_SLOTS: [ModRangeSlot; MAX_MOD_RANGE_SLOTS] =
     [const { ModRangeSlot::empty() }; MAX_MOD_RANGE_SLOTS];
 static MOD_RANGE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Lock-free directory-prefix slots for attributing crashes inside child DLLs / `.asi` plugins
+/// dynamically loaded by a host mod (such as `vise_core.dll` loading `Mods/<id>/plugins/*.asi`).
+struct ModDirSlot {
+    ready: AtomicU32, // 0 = empty, 1 = writing, 2 = published
+    loaded_tick_ms: AtomicU64,
+    id_len: AtomicUsize,
+    dir_len: AtomicUsize,
+    id_bytes: UnsafeCell<[u8; 64]>,
+    dir_lower_w: UnsafeCell<[u16; 260]>,
+}
+
+unsafe impl Sync for ModDirSlot {}
+
+impl ModDirSlot {
+    const fn empty() -> Self {
+        Self {
+            ready: AtomicU32::new(0),
+            loaded_tick_ms: AtomicU64::new(0),
+            id_len: AtomicUsize::new(0),
+            dir_len: AtomicUsize::new(0),
+            id_bytes: UnsafeCell::new([0u8; 64]),
+            dir_lower_w: UnsafeCell::new([0u16; 260]),
+        }
+    }
+}
+
+static MOD_DIR_SLOTS: [ModDirSlot; MAX_MOD_RANGE_SLOTS] =
+    [const { ModDirSlot::empty() }; MAX_MOD_RANGE_SLOTS];
+static MOD_DIR_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 struct PreallocBlameTarget {
     ready: AtomicBool,
     path_w: UnsafeCell<[u16; 520]>,
@@ -2571,7 +2651,136 @@ fn register_loaded_mod_range(mod_id: &str, dll_path: &Path, hmod: HMODULE) {
     register_loaded_mod_range_raw(mod_id, dll_name, hmod as usize, sz);
 }
 
-fn lookup_mod_range_lockfree(pc: u64) -> Option<(&'static [u8], &'static [u8], u64, u64)> {
+fn normalize_dir_prefix_lower_w(dir: &Path) -> Option<Vec<u16>> {
+    let mut s = canonicalize_dir_string(dir).replace('/', "\\");
+    if s.is_empty() {
+        return None;
+    }
+    if !s.ends_with('\\') {
+        s.push('\\');
+    }
+    let w: Vec<u16> = s
+        .encode_utf16()
+        .map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u })
+        .collect();
+    if w.is_empty() || w.len() > 260 {
+        return None;
+    }
+    Some(w)
+}
+
+fn register_loaded_mod_dir_raw(mod_id: &str, dir_lower_w: &[u16]) {
+    if mod_id.is_empty() || dir_lower_w.is_empty() || dir_lower_w.len() > 260 {
+        return;
+    }
+    let now_ms = unsafe { GetTickCount64() };
+    let count = MOD_DIR_COUNT.load(Ordering::Acquire).min(MAX_MOD_RANGE_SLOTS);
+    for slot in &MOD_DIR_SLOTS[..count] {
+        if slot.ready.load(Ordering::Acquire) == 2 {
+            let dlen = slot.dir_len.load(Ordering::Relaxed).min(260);
+            let existing = unsafe { &(&*slot.dir_lower_w.get())[..dlen] };
+            if existing == dir_lower_w {
+                slot.loaded_tick_ms.store(now_ms, Ordering::Release);
+                return;
+            }
+        }
+    }
+    let idx = MOD_DIR_COUNT.fetch_add(1, Ordering::AcqRel);
+    if idx >= MAX_MOD_RANGE_SLOTS {
+        return;
+    }
+    let slot = &MOD_DIR_SLOTS[idx];
+    slot.ready.store(1, Ordering::Release);
+    let id_b = mod_id.as_bytes();
+    let id_n = id_b.len().min(64);
+    let dir_n = dir_lower_w.len().min(260);
+    unsafe {
+        (&mut *slot.id_bytes.get())[..id_n].copy_from_slice(&id_b[..id_n]);
+        (&mut *slot.dir_lower_w.get())[..dir_n].copy_from_slice(&dir_lower_w[..dir_n]);
+    }
+    slot.id_len.store(id_n, Ordering::Relaxed);
+    slot.dir_len.store(dir_n, Ordering::Relaxed);
+    slot.loaded_tick_ms.store(now_ms, Ordering::Relaxed);
+    slot.ready.store(2, Ordering::Release);
+}
+
+fn register_loaded_mod_dir(mod_id: &str, mod_dir: &Path) {
+    if let Some(w) = normalize_dir_prefix_lower_w(mod_dir) {
+        register_loaded_mod_dir_raw(mod_id, &w);
+    }
+}
+
+/// Pure lock-free, zero-allocation matcher checking whether a Win32 UTF-16 module path resides
+/// under a normalized lowercase directory prefix (`dir_prefix_lower_w`, ending in `'\\'`).
+/// On match, writes the ASCII/UTF-8-safe basename into `out_dll` and returns its byte length.
+fn match_module_path_against_dir_prefix(
+    mod_path_w: &[u16],
+    dir_prefix_lower_w: &[u16],
+    out_dll: &mut [u8; 64],
+) -> Option<usize> {
+    if dir_prefix_lower_w.is_empty() {
+        return None;
+    }
+    let stripped = if mod_path_w.len() >= 4
+        && mod_path_w[0] == b'\\' as u16
+        && mod_path_w[1] == b'\\' as u16
+        && mod_path_w[2] == b'?' as u16
+        && mod_path_w[3] == b'\\' as u16
+    {
+        &mod_path_w[4..]
+    } else {
+        mod_path_w
+    };
+    if stripped.len() <= dir_prefix_lower_w.len() {
+        return None;
+    }
+    for (&actual, &expected) in stripped.iter().zip(dir_prefix_lower_w.iter()) {
+        let norm = if actual == b'/' as u16 {
+            b'\\' as u16
+        } else if (b'A' as u16..=b'Z' as u16).contains(&actual) {
+            actual + 32
+        } else {
+            actual
+        };
+        if norm != expected {
+            return None;
+        }
+    }
+    let mut base_start = 0usize;
+    for (i, &ch) in stripped.iter().enumerate() {
+        if ch == b'\\' as u16 || ch == b'/' as u16 {
+            base_start = i + 1;
+        }
+    }
+    let base_w = &stripped[base_start..];
+    if base_w.is_empty() {
+        return None;
+    }
+    let mut n = 0usize;
+    for &u in base_w {
+        if n >= out_dll.len() {
+            break;
+        }
+        out_dll[n] = if (0x20..=0x7E).contains(&u) {
+            u as u8
+        } else {
+            b'?'
+        };
+        n += 1;
+    }
+    Some(n)
+}
+
+struct BlameMatch {
+    id_buf: [u8; 64],
+    id_len: usize,
+    dll_buf: [u8; 64],
+    dll_len: usize,
+    rva: u64,
+    elapsed_ms: u64,
+}
+
+fn lookup_mod_range_lockfree(pc: u64) -> Option<BlameMatch> {
     let pc_u = pc as usize;
     if pc_u < 0x10000 {
         return None;
@@ -2589,12 +2798,82 @@ fn lookup_mod_range_lockfree(pc: u64) -> Option<(&'static [u8], &'static [u8], u
             let loaded_ms = slot.loaded_tick_ms.load(Ordering::Relaxed);
             let now_ms = unsafe { GetTickCount64() };
             let elapsed_ms = now_ms.saturating_sub(loaded_ms);
-            let id_slice = unsafe { &(&*slot.id_bytes.get())[..id_n] };
-            let dll_slice = unsafe { &(&*slot.dll_bytes.get())[..dll_n] };
-            return Some((id_slice, dll_slice, (pc_u - base) as u64, elapsed_ms));
+            let mut m = BlameMatch {
+                id_buf: [0u8; 64],
+                id_len: id_n,
+                dll_buf: [0u8; 64],
+                dll_len: dll_n,
+                rva: (pc_u - base) as u64,
+                elapsed_ms,
+            };
+            unsafe {
+                m.id_buf[..id_n].copy_from_slice(&(&*slot.id_bytes.get())[..id_n]);
+                m.dll_buf[..dll_n].copy_from_slice(&(&*slot.dll_bytes.get())[..dll_n]);
+            }
+            return Some(m);
         }
     }
     None
+}
+
+fn lookup_mod_dir_lockfree(pc: u64) -> Option<BlameMatch> {
+    let pc_u = pc as usize;
+    if pc_u < 0x10000 {
+        return None;
+    }
+    let count = MOD_DIR_COUNT.load(Ordering::Acquire).min(MAX_MOD_RANGE_SLOTS);
+    if count == 0 {
+        return None;
+    }
+    let mut hmod: HMODULE = std::ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            pc_u as *const u16,
+            &mut hmod,
+        )
+    };
+    if ok == 0 || hmod.is_null() {
+        return None;
+    }
+    let mut path_w = [0u16; 520];
+    let n_w = unsafe { GetModuleFileNameW(hmod, path_w.as_mut_ptr(), path_w.len() as u32) } as usize;
+    if n_w == 0 || n_w >= path_w.len() {
+        return None;
+    }
+    let mod_path = &path_w[..n_w];
+    for slot in &MOD_DIR_SLOTS[..count] {
+        if slot.ready.load(Ordering::Acquire) != 2 {
+            continue;
+        }
+        let dir_n = slot.dir_len.load(Ordering::Relaxed).min(260);
+        let dir_prefix = unsafe { &(&*slot.dir_lower_w.get())[..dir_n] };
+        let mut dll_buf = [0u8; 64];
+        if let Some(dll_n) = match_module_path_against_dir_prefix(mod_path, dir_prefix, &mut dll_buf)
+        {
+            let id_n = slot.id_len.load(Ordering::Relaxed).min(64);
+            let loaded_ms = slot.loaded_tick_ms.load(Ordering::Relaxed);
+            let now_ms = unsafe { GetTickCount64() };
+            let elapsed_ms = now_ms.saturating_sub(loaded_ms);
+            let mut m = BlameMatch {
+                id_buf: [0u8; 64],
+                id_len: id_n,
+                dll_buf,
+                dll_len: dll_n,
+                rva: pc.saturating_sub(hmod as u64),
+                elapsed_ms,
+            };
+            unsafe {
+                m.id_buf[..id_n].copy_from_slice(&(&*slot.id_bytes.get())[..id_n]);
+            }
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn lookup_mod_pc_lockfree(pc: u64) -> Option<BlameMatch> {
+    lookup_mod_range_lockfree(pc).or_else(|| lookup_mod_dir_lockfree(pc))
 }
 
 struct StackBufWriter<'a> {
@@ -2655,15 +2934,19 @@ pub fn attribute_unhandled_crash_lockfree(
     rip: u64,
     stack_pcs: &[u64],
 ) -> Option<String> {
-    let matched = lookup_mod_range_lockfree(rip)
+    let matched = lookup_mod_pc_lockfree(rip)
         .map(|m| (m, b"rip".as_slice()))
         .or_else(|| {
             stack_pcs
                 .iter()
                 .take(6)
-                .find_map(|&pc| lookup_mod_range_lockfree(pc).map(|m| (m, b"stack".as_slice())))
+                .find_map(|&pc| lookup_mod_pc_lockfree(pc).map(|m| (m, b"stack".as_slice())))
         });
-    let ((id_b, dll_b, rva, elapsed_ms), source_b) = matched?;
+    let (m, source_b) = matched?;
+    let id_b = &m.id_buf[..m.id_len];
+    let dll_b = &m.dll_buf[..m.dll_len];
+    let rva = m.rva;
+    let elapsed_ms = m.elapsed_ms;
 
     // Write blame file with ZERO Rust heap allocation and ZERO locks.
     if BLAME_TARGET.ready.load(Ordering::Acquire) {
@@ -2970,10 +3253,10 @@ struct LoadedMod {
     on_world_ready_fn: Option<Gta6ModOnWorldReadyFn>,
     active: bool,
     faulted: bool,
-    // Heap-pinned host context & API table (or UTF-16 data dir for ws_start/ws_stop mods).
+    // Heap-pinned host context & API table (or UTF-16 root dir for ws_start / vise_core_bootstrap mods).
     _host_ctx: Option<Box<ModHostContext>>,
     _host_api: Option<Box<Gta6ModHostApiV1>>,
-    ws_data_dir_w: Option<Vec<u16>>,
+    lifecycle_dir_w: Option<Vec<u16>>,
 }
 
 unsafe impl Send for LoadedMod {}
@@ -3010,6 +3293,7 @@ static MODS_NEEDS_FRAME_POLL: AtomicBool = AtomicBool::new(false);
 static WORLD_ACTIVE_SIGNALED: AtomicBool = AtomicBool::new(false);
 static POST_INIT_CALLED: AtomicBool = AtomicBool::new(false);
 static WORLD_READY_DISPATCHED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_CALLED: AtomicBool = AtomicBool::new(false);
 static TICK_CB_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub fn enable_frame_poll_for_diag() {
@@ -3495,6 +3779,40 @@ fn call_ws_start_seh(func: WsStartFn, data_dir_w: *const u16) -> Result<u8, SehR
     }
 }
 
+struct ViseBootstrapCallCtx {
+    func: ViseBootstrapFn,
+    root_dir_w: *const u16,
+}
+
+unsafe extern "C" fn thunk_vise_bootstrap(p: *mut c_void) {
+    let c = unsafe { &mut *(p as *mut ViseBootstrapCallCtx) };
+    unsafe { (c.func)(c.root_dir_w) };
+}
+
+fn call_vise_bootstrap_seh(
+    func: ViseBootstrapFn,
+    root_dir_w: *const u16,
+) -> Result<(), SehResult> {
+    let mut ctx = ViseBootstrapCallCtx { func, root_dir_w };
+    let mut seh = SehResult::default();
+    unsafe {
+        gta6_mod_seh_call(
+            thunk_vise_bootstrap,
+            (&mut ctx as *mut ViseBootstrapCallCtx).cast(),
+            &mut seh,
+        );
+    }
+    if seh.caught != 0 { Err(seh) } else { Ok(()) }
+}
+
+fn set_vise_no_proxy_bootstrap_env() {
+    let k = to_wide_z(OsStr::new("VISE_XINPUT_NO_BOOTSTRAP"));
+    let v = to_wide_z(OsStr::new("1"));
+    unsafe {
+        let _ = SetEnvironmentVariableW(k.as_ptr(), v.as_ptr());
+    }
+}
+
 fn call_mod_void_seh(func: unsafe extern "C" fn()) -> Result<(), SehResult> {
     let mut ctx = VoidCallCtx { func };
     let mut seh = SehResult::default();
@@ -3522,6 +3840,25 @@ fn load_single_mod(
     state_entry: &mut ModStateEntry,
 ) -> (Result<LoadedMod, ValidationError>, bool) {
     let t0 = Instant::now();
+    // If loading a VISE core DLL directly from Mods/<id>/, disable VISE's xinput1_4 proxy
+    // bootstrap BEFORE LoadLibraryExW so an unused xinput1_4.dll left in the same directory
+    // cannot spawn a duplicate bootstrap thread if pulled in by a plugin dependency.
+    if pe64_file_has_exports(
+        &plan.dll_path,
+        &["vise_core_bootstrap", "vise_core_shutdown"],
+    ) {
+        set_vise_no_proxy_bootstrap_env();
+        if plan
+            .dll_path
+            .parent()
+            .is_some_and(|p| p.join("xinput1_4.dll").is_file())
+        {
+            pc_log!(
+                "[MODS] info: '{}' contains unused xinput1_4.dll proxy; Snap invokes vise_core_bootstrap directly (set VISE_XINPUT_NO_BOOTSTRAP=1)",
+                plan.manifest.id
+            );
+        }
+    }
     let dll_w = to_wide_z(plan.dll_path.as_os_str());
     let hmod = unsafe {
         LoadLibraryExW(
@@ -3546,13 +3883,16 @@ fn load_single_mod(
     let stop_raw = unsafe { GetProcAddress(hmod, b"Gta6ModStop\0".as_ptr()) };
     let world_ready_raw = unsafe { GetProcAddress(hmod, b"Gta6ModOnWorldReady\0".as_ptr()) };
 
-    // Native standalone lifecycle export pair (`ws_start(LPCWSTR data_dir) -> u8` + `ws_stop()`)
-    // when primary Snap Mod SDK exports are absent. Zero bridge, direct in-process invocation.
+    // Native standalone lifecycle export pairs when primary Snap Mod SDK exports are absent:
+    // 1. `ws_start(LPCWSTR data_dir) -> u8` + `ws_stop()`
+    // 2. `vise_core_bootstrap(LPCWSTR root_dir)` + `vise_core_shutdown()` (VISE core runtime)
+    // Zero compatibility bridge: direct in-process invocation under SEH with full crash attribution.
     if get_info_raw.is_none() && start_raw.is_none() && stop_raw.is_none() {
         let ws_start_raw = unsafe { GetProcAddress(hmod, b"ws_start\0".as_ptr()) };
         let ws_stop_raw = unsafe { GetProcAddress(hmod, b"ws_stop\0".as_ptr()) };
         if let (Some(ws_st_p), Some(ws_sp_p)) = (ws_start_raw, ws_stop_raw) {
             register_loaded_mod_range(&plan.manifest.id, &plan.dll_path, hmod);
+            register_loaded_mod_dir(&plan.manifest.id, &plan.mod_dir);
             let ws_start_fn: WsStartFn = unsafe { std::mem::transmute(ws_st_p) };
             let ws_stop_fn: Gta6ModStopFn = unsafe { std::mem::transmute(ws_sp_p) };
             let data_dir = plan
@@ -3595,7 +3935,7 @@ fn load_single_mod(
                             faulted: false,
                             _host_ctx: None,
                             _host_api: None,
-                            ws_data_dir_w: Some(data_dir_w),
+                            lifecycle_dir_w: Some(data_dir_w),
                         }),
                         true,
                     );
@@ -3624,6 +3964,99 @@ fn load_single_mod(
                 }
             }
         }
+
+        let vise_boot_raw = unsafe { GetProcAddress(hmod, b"vise_core_bootstrap\0".as_ptr()) };
+        let vise_stop_raw = unsafe { GetProcAddress(hmod, b"vise_core_shutdown\0".as_ptr()) };
+        if let (Some(vb_p), Some(vs_p)) = (vise_boot_raw, vise_stop_raw) {
+            register_loaded_mod_range(&plan.manifest.id, &plan.dll_path, hmod);
+            register_loaded_mod_dir(&plan.manifest.id, &plan.mod_dir);
+            if let Some(parent) = plan.dll_path.parent() {
+                register_loaded_mod_dir(&plan.manifest.id, parent);
+            }
+            let vise_boot_fn: ViseBootstrapFn = unsafe { std::mem::transmute(vb_p) };
+            let vise_stop_fn: Gta6ModStopFn = unsafe { std::mem::transmute(vs_p) };
+            let root_dir = plan
+                .dll_path
+                .parent()
+                .map(|p| canonicalize_dir_string(p))
+                .unwrap_or_else(|| canonicalize_dir_string(&plan.mod_dir));
+            // Non-blocking diagnostic hints only (never alters or blocks user-installed plugins).
+            let root_path = Path::new(&root_dir);
+            if root_path.join("plugins").join("vise-mnk.asi").is_file() {
+                pc_log!(
+                    "[MODS] info: '{}' has plugins/vise-mnk.asi (may overlap with Snap native KBM)",
+                    plan.manifest.id
+                );
+            }
+            if root_path.join("plugins").join("vise-vfs.asi").is_file() {
+                pc_log!(
+                    "[MODS] info: '{}' has plugins/vise-vfs.asi (Snap uses offline-cooked PC assets without Xbox DirectStorage COM)",
+                    plan.manifest.id
+                );
+            }
+            let root_dir_w = to_wide_z(OsStr::new(&root_dir));
+            match call_vise_bootstrap_seh(vise_boot_fn, root_dir_w.as_ptr()) {
+                Ok(()) => {
+                    let elapsed_ms = t0.elapsed().as_millis() as u64;
+                    if elapsed_ms > SLOW_MOD_START_WARN_MS {
+                        pc_log!(
+                            "[MODS] WARN: '{}' vise_core_bootstrap took {} ms (budget {} ms)",
+                            plan.manifest.id,
+                            elapsed_ms,
+                            SLOW_MOD_START_WARN_MS
+                        );
+                    }
+                    state_entry.last_status = "loaded_active".to_owned();
+                    state_entry.last_error_code.clear();
+                    state_entry.last_error_msg.clear();
+                    state_entry.last_load_ms = elapsed_ms;
+                    state_entry.last_version = plan.manifest.version.clone();
+                    state_entry.last_game_build = CURRENT_GAME_BUILD.to_owned();
+                    state_entry.last_entry_sha256 = plan.entry_sha256.clone();
+                    state_entry.updated_utc = now_epoch_string();
+                    pc_log!(
+                        "[MODS] loaded '{}' via native VISE core lifecycle (root_dir='{}', {} ms, sha256={}..)",
+                        plan.manifest.id,
+                        root_dir,
+                        elapsed_ms,
+                        &plan.entry_sha256[..12.min(plan.entry_sha256.len())]
+                    );
+                    let mut m = plan.manifest.clone();
+                    m.supports_hot_stop = true;
+                    return (
+                        Ok(LoadedMod {
+                            id: plan.manifest.id.clone(),
+                            manifest: m,
+                            dll_path: plan.dll_path.clone(),
+                            entry_sha256: plan.entry_sha256.clone(),
+                            module: hmod,
+                            start_kind: ModStartKind::ViseLifecycle(vise_boot_fn),
+                            stop_fn: vise_stop_fn,
+                            on_world_ready_fn: None,
+                            active: true,
+                            faulted: false,
+                            _host_ctx: None,
+                            _host_api: None,
+                            lifecycle_dir_w: Some(root_dir_w),
+                        }),
+                        true,
+                    );
+                }
+                Err(seh) => {
+                    state_entry.crash_count = state_entry.crash_count.saturating_add(1);
+                    return (
+                        Err(ValidationError::new(
+                            "ERR_MOD_FAULTED_START",
+                            format!(
+                                "SEH 0x{:08x} at 0x{:x} in vise_core_bootstrap (isolated; host continues)",
+                                seh.exception_code, seh.exception_addr
+                            ),
+                        )),
+                        true,
+                    );
+                }
+            }
+        }
     }
 
     let (Some(gi_p), Some(st_p), Some(sp_p)) = (get_info_raw, start_raw, stop_raw) else {
@@ -3634,15 +4067,17 @@ fn load_single_mod(
         return (
             Err(ValidationError::new(
                 "ERR_MISSING_EXPORT",
-                "missing required export(s): Gta6ModGetInfo/Start/Stop or ws_start/ws_stop",
+                "missing required export(s): Gta6ModGetInfo/Start/Stop, ws_start/ws_stop, or vise_core_bootstrap/vise_core_shutdown",
             )),
             false,
         );
     };
 
-    // Register module address range BEFORE calling any mod code so any unhandled crash
-    // (including from threads spawned inside Gta6ModStart) is immediately attributable.
+    // Register module address range and mod directory BEFORE calling any mod code so any
+    // unhandled crash (including from child DLLs or threads spawned inside Gta6ModStart) is
+    // immediately attributable.
     register_loaded_mod_range(&plan.manifest.id, &plan.dll_path, hmod);
+    register_loaded_mod_dir(&plan.manifest.id, &plan.mod_dir);
 
     let get_info_fn: Gta6ModGetInfoFn = unsafe { std::mem::transmute(gi_p) };
     let start_fn: Gta6ModStartFn = unsafe { std::mem::transmute(st_p) };
@@ -3787,7 +4222,7 @@ fn load_single_mod(
                     faulted: false,
                     _host_ctx: Some(host_ctx),
                     _host_api: Some(host_api),
-                    ws_data_dir_w: None,
+                    lifecycle_dir_w: None,
                 }),
                 true,
             )
@@ -3916,25 +4351,25 @@ fn scan_mods_directory_on_disk(mods_dir: &Path) -> DiskScanResult {
         let meta = match fs::metadata(&manifest_path) {
             Ok(m) if m.is_file() => m,
             _ => {
-                if let Some((ws_manifest, canon_dll, sha256)) =
-                    discover_standalone_ws_mod(&name, &path)
+                if let Some((standalone_manifest, canon_dll, sha256, kind_label)) =
+                    discover_standalone_lifecycle_mod(&name, &path)
                 {
                     pc_log!(
-                        "[MODS] discovered standalone ws_start/ws_stop mod '{}' (entry='{}')",
+                        "[MODS] discovered standalone {kind_label} mod '{}' (entry='{}')",
                         name,
-                        ws_manifest.entry
+                        standalone_manifest.entry
                     );
                     verified_entries.insert(
                         name.clone(),
                         (path.clone(), canon_dll.clone(), sha256.clone()),
                     );
-                    valid_manifests.insert(name.clone(), ws_manifest.clone());
+                    valid_manifests.insert(name.clone(), standalone_manifest.clone());
                     catalog.insert(
                         name.clone(),
                         CatalogEntry {
                             id: name,
                             mod_dir: path,
-                            manifest: Some(ws_manifest),
+                            manifest: Some(standalone_manifest),
                             partial_meta: PartialModMeta::default(),
                             dll_path: Some(canon_dll),
                             entry_sha256: Some(sha256),
@@ -4980,7 +5415,7 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
         HotRestart {
             start_kind: ModStartKind,
             api_ptr: usize,
-            ws_dir_ptr: usize,
+            lifecycle_dir_ptr: usize,
             world_ready_fn: Option<Gta6ModOnWorldReadyFn>,
             dispatch_wr: bool,
         },
@@ -5068,10 +5503,10 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                         };
                     }
                 }
-            } else if let Some((ws_m, dll_p, sha)) =
-                discover_standalone_ws_mod(mod_id, &cat.mod_dir)
+            } else if let Some((standalone_m, dll_p, sha, _kind)) =
+                discover_standalone_lifecycle_mod(mod_id, &cat.mod_dir)
             {
-                cat.manifest = Some(ws_m);
+                cat.manifest = Some(standalone_m);
                 cat.dll_path = Some(dll_p);
                 cat.entry_sha256 = Some(sha);
                 cat.scan_error = None;
@@ -5245,8 +5680,8 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                         ._host_api
                         .as_deref()
                         .map_or(0, |p| (p as *const Gta6ModHostApiV1) as usize),
-                    ws_dir_ptr: loaded
-                        .ws_data_dir_w
+                    lifecycle_dir_ptr: loaded
+                        .lifecycle_dir_w
                         .as_ref()
                         .map_or(0, |v| v.as_ptr() as usize),
                     world_ready_fn: loaded.on_world_ready_fn,
@@ -5391,7 +5826,7 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
         EnablePlan::HotRestart {
             start_kind,
             api_ptr,
-            ws_dir_ptr,
+            lifecycle_dir_ptr,
             world_ready_fn,
             dispatch_wr,
         } => {
@@ -5400,8 +5835,12 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                     call_mod_start_seh(start_fn, api_ptr as *const Gta6ModHostApiV1)
                 }
                 ModStartKind::WsLifecycle(ws_start_fn) => {
-                    call_ws_start_seh(ws_start_fn, ws_dir_ptr as *const u16)
+                    call_ws_start_seh(ws_start_fn, lifecycle_dir_ptr as *const u16)
                         .map(|rc| if rc != 0 { GTA6_MOD_OK } else { GTA6_MOD_ERR_INTERNAL })
+                }
+                ModStartKind::ViseLifecycle(vise_boot_fn) => {
+                    call_vise_bootstrap_seh(vise_boot_fn, lifecycle_dir_ptr as *const u16)
+                        .map(|()| GTA6_MOD_OK)
                 }
             };
             match res {
@@ -5721,12 +6160,12 @@ fn disable_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionReport
                 needs_restart: true,
                 message_zh: if crate::pc_i18n::active_ui_lang().is_zh() {
                     format!(
-                        "关闭 “{mod_name}” 时 Gta6ModStop 触发异常 0x{:08x}，已禁用并记录故障。",
+                        "关闭 “{mod_name}” 时停用回调触发异常 0x{:08x}，已禁用并记录故障。",
                         seh.exception_code
                     )
                 } else {
                     format!(
-                        "Gta6ModStop faulted (0x{:08x}) while disabling \"{mod_name}\"; disabled and logged.",
+                        "Stop callback faulted (0x{:08x}) while disabling \"{mod_name}\"; disabled and logged.",
                         seh.exception_code
                     )
                 },
@@ -6116,6 +6555,57 @@ pub extern "C" fn gta6_pc_mods_on_world_ready() {
         dispatch_world_ready_once(ped);
     } else {
         MODS_NEEDS_FRAME_POLL.store(true, Ordering::Release);
+    }
+}
+
+/// Cleanly stops all active loaded mods (`Gta6ModStop`, `ws_stop`, or `vise_core_shutdown`)
+/// under SEH outside the OS Loader Lock, WITHOUT calling `FreeLibrary`.
+fn shutdown_mods_on(mgr_lock: &Mutex<ModManager>) -> usize {
+    let targets: Vec<(String, Gta6ModStopFn)> = {
+        let mut mgr = mgr_lock.lock();
+        if mgr.bypassed || mgr.loaded.is_empty() {
+            return 0;
+        }
+        mgr.tick_cbs.clear();
+        TICK_CB_COUNT.store(0, Ordering::Release);
+        MODS_NEEDS_FRAME_POLL.store(false, Ordering::Release);
+        mgr.loaded
+            .values_mut()
+            .filter(|m| m.active && !m.faulted)
+            .map(|m| {
+                m.active = false;
+                (m.id.clone(), m.stop_fn)
+            })
+            .collect()
+    };
+    let mut stopped = 0usize;
+    for (id, stop_fn) in targets {
+        match call_mod_void_seh(stop_fn) {
+            Ok(()) => {
+                stopped += 1;
+                pc_log!("[MODS] clean shutdown stopped '{id}'");
+            }
+            Err(seh) => {
+                pc_log!(
+                    "[MODS] FAULT during clean shutdown of '{id}': SEH=0x{:08x} at 0x{:x}",
+                    seh.exception_code,
+                    seh.exception_addr
+                );
+            }
+        }
+    }
+    stopped
+}
+
+/// Clean process-exit notification from `snap_native.dll` before `ExitProcess(0)`.
+/// One-shot and zero-cost when no mods are loaded.
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_pc_mods_on_shutdown() {
+    if SHUTDOWN_CALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(mgr_lock) = MOD_MGR.get() {
+        let _ = shutdown_mods_on(mgr_lock);
     }
 }
 
@@ -7039,5 +7529,208 @@ mod tests {
         assert!(reloaded.profiles.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_vise_core_discovery_ignores_proxy_and_prefers_shallow_entry() {
+        let root = make_temp_dir("vise_disc");
+        let mods_dir = root.join("Mods");
+        let vise_dir = mods_dir.join("VISE");
+        let plugins_dir = vise_dir.join("plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        // Unused xinput1_4.dll proxy (no vise_core_* exports) + top-level vise_core.dll + deeper decoy.
+        fs::write(
+            vise_dir.join("xinput1_4.dll"),
+            build_minimal_pe64_with_exports(&["XInputGetState", "XInputSetState"]),
+        )
+        .unwrap();
+        fs::write(
+            vise_dir.join("vise_core.dll"),
+            build_minimal_pe64_with_exports(&["vise_core_bootstrap", "vise_core_shutdown"]),
+        )
+        .unwrap();
+        fs::write(
+            plugins_dir.join("nested_core.dll"),
+            build_minimal_pe64_with_exports(&["vise_core_bootstrap", "vise_core_shutdown"]),
+        )
+        .unwrap();
+
+        let scan = scan_mods_directory_on_disk(&mods_dir);
+        assert_eq!(scan.discovered_dirs, 1);
+        assert!(scan.scan_errors.is_empty());
+        let m = scan.valid_manifests.get("VISE").expect("VISE discovered");
+        assert_eq!(m.id, "VISE");
+        assert_eq!(m.entry, "vise_core.dll");
+        assert_eq!(m.load_stage, ModLoadStage::PostInit);
+        assert!(m.supports_hot_stop);
+
+        // Folder with only xinput1_4.dll proxy (no vise_core.dll) must fail closed.
+        let proxy_only = mods_dir.join("ProxyOnly");
+        fs::create_dir_all(&proxy_only).unwrap();
+        fs::write(
+            proxy_only.join("xinput1_4.dll"),
+            build_minimal_pe64_with_exports(&["XInputGetState"]),
+        )
+        .unwrap();
+
+        // Folder with partial export (missing vise_core_shutdown) must fail closed.
+        let partial = mods_dir.join("PartialVise");
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(
+            partial.join("vise_core.dll"),
+            build_minimal_pe64_with_exports(&["vise_core_bootstrap"]),
+        )
+        .unwrap();
+
+        let scan2 = scan_mods_directory_on_disk(&mods_dir);
+        assert_eq!(scan2.scan_errors["ProxyOnly"].code, "ERR_MANIFEST_MISSING");
+        assert_eq!(scan2.scan_errors["PartialVise"].code, "ERR_MANIFEST_MISSING");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_vise_core_seh_bootstrap_and_fault_isolation() {
+        static GOT_LEN: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn fake_vise_boot_ok(root_dir_w: *const u16) {
+            if root_dir_w.is_null() {
+                return;
+            }
+            let mut n = 0usize;
+            while unsafe { *root_dir_w.add(n) } != 0 && n < 512 {
+                n += 1;
+            }
+            GOT_LEN.store(n as u32, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn fake_vise_boot_fault(_root_dir_w: *const u16) {
+            unsafe {
+                std::ptr::write_volatile(std::hint::black_box(0x20usize) as *mut u32, 1);
+            }
+        }
+
+        let w = to_wide_z(OsStr::new(r"D:\Snap\Mods\VISE"));
+        call_vise_bootstrap_seh(fake_vise_boot_ok, w.as_ptr()).expect("bootstrap succeeds");
+        assert_eq!(GOT_LEN.load(Ordering::SeqCst), 17);
+
+        let seh = call_vise_bootstrap_seh(fake_vise_boot_fault, w.as_ptr()).unwrap_err();
+        assert_eq!(seh.caught, 1);
+        assert_eq!(seh.exception_code, 0xC000_0005);
+    }
+
+    #[test]
+    fn test_child_dll_dir_prefix_crash_blame_matcher() {
+        let prefix: Vec<u16> = r"d:\snap\mods\vise\".encode_utf16().collect();
+        let mut out = [0u8; 64];
+
+        let p1: Vec<u16> = r"D:\Snap\Mods\VISE\plugins\bad_menu.asi".encode_utf16().collect();
+        let n1 = match_module_path_against_dir_prefix(&p1, &prefix, &mut out).expect("must match");
+        assert_eq!(&out[..n1], b"bad_menu.asi");
+
+        let p2: Vec<u16> = r"\\?\D:\SNAP\MODS\VISE\plugins\sub\helper.dll"
+            .encode_utf16()
+            .collect();
+        let n2 = match_module_path_against_dir_prefix(&p2, &prefix, &mut out).expect("must match \\\\?\\");
+        assert_eq!(&out[..n2], b"helper.dll");
+
+        // Sibling folder `VISE2` must NOT match `vise\`.
+        let p3: Vec<u16> = r"D:\Snap\Mods\VISE2\plugins\other.asi".encode_utf16().collect();
+        assert!(match_module_path_against_dir_prefix(&p3, &prefix, &mut out).is_none());
+
+        // System DLL outside Mods must NOT match.
+        let p4: Vec<u16> = r"C:\Windows\System32\ntdll.dll".encode_utf16().collect();
+        assert!(match_module_path_against_dir_prefix(&p4, &prefix, &mut out).is_none());
+    }
+
+    #[test]
+    fn test_clean_shutdown_stops_active_mods_under_seh() {
+        static OK_STOPS: AtomicU32 = AtomicU32::new(0);
+        static INACTIVE_STOPS: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn fake_boot(_root: *const u16) {}
+        unsafe extern "C" fn fake_stop_ok() {
+            OK_STOPS.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn fake_stop_fault() {
+            unsafe {
+                std::ptr::write_volatile(std::hint::black_box(0x28usize) as *mut u32, 1);
+            }
+        }
+        unsafe extern "C" fn fake_stop_inactive() {
+            INACTIVE_STOPS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let make_loaded = |id: &str, active: bool, stop_fn: Gta6ModStopFn| LoadedMod {
+            id: id.to_owned(),
+            manifest: ModManifest {
+                schema_version: MOD_SCHEMA_VERSION,
+                id: id.to_owned(),
+                name: id.to_owned(),
+                version: "1.0.0".to_owned(),
+                author: "test".to_owned(),
+                description: String::new(),
+                entry: "vise_core.dll".to_owned(),
+                api_version: MOD_ABI_VERSION,
+                game_build: CURRENT_GAME_BUILD.to_owned(),
+                load_stage: ModLoadStage::PostInit,
+                load_order: 0,
+                dependencies: Vec::new(),
+                conflicts: Vec::new(),
+                icon: None,
+                license: None,
+                supports_hot_stop: true,
+                supports_hot_unload: false,
+            },
+            dll_path: PathBuf::from("vise_core.dll"),
+            entry_sha256: String::new(),
+            module: std::ptr::null_mut(),
+            start_kind: ModStartKind::ViseLifecycle(fake_boot),
+            stop_fn,
+            on_world_ready_fn: None,
+            active,
+            faulted: false,
+            _host_ctx: None,
+            _host_api: None,
+            lifecycle_dir_w: Some(to_wide_z(OsStr::new(r"D:\Snap\Mods\VISE"))),
+        };
+
+        let mut loaded = HashMap::new();
+        loaded.insert("vise_ok".to_owned(), make_loaded("vise_ok", true, fake_stop_ok));
+        loaded.insert(
+            "vise_fault".to_owned(),
+            make_loaded("vise_fault", true, fake_stop_fault),
+        );
+        loaded.insert(
+            "vise_off".to_owned(),
+            make_loaded("vise_off", false, fake_stop_inactive),
+        );
+
+        let mgr = Mutex::new(ModManager {
+            bypassed: false,
+            bypass_reason: String::new(),
+            safe_mode_scanned: false,
+            mods_dir: PathBuf::new(),
+            profile_key: String::new(),
+            state_path: PathBuf::new(),
+            state_file: ModsStateFile::default(),
+            catalog: BTreeMap::new(),
+            planned: Vec::new(),
+            loaded,
+            mapped_in_session: HashSet::new(),
+            tick_cbs: Vec::new(),
+            next_handle: 0,
+            post_init_done: true,
+            world_ready_done: false,
+        });
+
+        let stopped = shutdown_mods_on(&mgr);
+        assert_eq!(stopped, 1);
+        assert_eq!(OK_STOPS.load(Ordering::SeqCst), 1);
+        assert_eq!(INACTIVE_STOPS.load(Ordering::SeqCst), 0);
+        assert!(mgr.lock().loaded.values().all(|m| !m.active));
+
+        // Second call must be a no-op.
+        assert_eq!(shutdown_mods_on(&mgr), 0);
+        assert_eq!(OK_STOPS.load(Ordering::SeqCst), 1);
     }
 }

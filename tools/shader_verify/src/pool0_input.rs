@@ -376,8 +376,9 @@ pub fn validate_captured_slot_integrity(
 /// Exact contract (verified against real `step3b5_*` `b690`/`ee48` captures & Track 03 §1.3):
 /// - `table0_base = root_words[0] >> 5`
 /// - `table0 + 0` (Caster Table, 136 B stride): each entry with `u32[+4] != 0` declares
-///   a `pool0` slot whose expected `view_dim` is `Texture2D (4)` if `(u32[+0] & 3) == 3`,
-///   else `Texture2DArray (5)`.
+///   a `pool0` slot whose expected `view_dim` is `Texture2D (4)` if `(u32[+0] & 3) == 3` or
+///   `u32[+0] == 0` (unused placeholder caster bound to RAGE's dummy `Texture2D`, e.g. slot 32),
+///   else `Texture2DArray (5)` (`(u32[+0] & 3) == 1|2`).
 /// - `table0 + 27` (Light Table, 512 B stride): verified present and active `caster_id`
 ///   `(u32[i*512 + 64] >> 9) & 511 != 511` must lie within `table0 + 0`'s captured entries.
 /// - `table0 + 178` (Shadow/Contact Params, `>= 544 B`): `u32[+536]` and `u32[+540]`
@@ -497,7 +498,7 @@ pub fn resolve_shadowmask_b690_pool0_requirements(
                 ),
             ));
         }
-        let exp_vd = if (w0 & 3) == 3 {
+        let exp_vd = if (w0 & 3) == 3 || w0 == 0 {
             VIEW_DIM_TEX2D
         } else {
             VIEW_DIM_TEX2D_ARRAY

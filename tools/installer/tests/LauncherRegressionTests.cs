@@ -1174,10 +1174,12 @@ namespace GTA6Launcher
                 Assert(prewarmEnv.ContainsKey(sharedKey) && gameEnv.ContainsKey(sharedKey) && prewarmEnv[sharedKey] == gameEnv[sharedKey],
                     "core_step8_diag_env_parity_" + sharedKey);
             }
-            Assert(prewarmEnv["GTA6_USER_MARK"] == "0" && prewarmEnv["GTA6_STUTTER_LOG"] == "0" && prewarmEnv["GTA6_RECORD_PSO_MANIFEST"] == "0"
+            Assert(prewarmEnv["GTA6_NO_MODS"] == "1" && prewarmEnv["VISE_XINPUT_NO_BOOTSTRAP"] == "1"
+                && prewarmEnv["GTA6_USER_MARK"] == "0" && prewarmEnv["GTA6_STUTTER_LOG"] == "0" && prewarmEnv["GTA6_RECORD_PSO_MANIFEST"] == "0"
                 && !prewarmEnv.ContainsKey("GTA6_USER_MARK_DIR") && !prewarmEnv.ContainsKey("GTA6_DISPLAY_MODE"),
                 "core_step8_prewarm_env_isolated");
-            Assert(gameEnv["GTA6_USER_MARK"] == "1" && gameEnv["GTA6_USER_MARK_DIR"] == @"Y:\sess" && gameEnv["GTA6_STUTTER_LOG"] == "1",
+            Assert(gameEnv["GTA6_USER_MARK"] == "1" && gameEnv["GTA6_USER_MARK_DIR"] == @"Y:\sess" && gameEnv["GTA6_STUTTER_LOG"] == "1"
+                && !gameEnv.ContainsKey("GTA6_NO_MODS") && !gameEnv.ContainsKey("VISE_XINPUT_NO_BOOTSTRAP"),
                 "core_step8_game_env_full");
 
             string tok8a = LauncherForm.ComputeStepTokenStatic(8, "in", 32, "r", "b", "s", "d", "p", "coreA", "man", "cpu", "10de:2783", "0020", "sh", "e0", "e1");
@@ -4828,6 +4830,12 @@ namespace GTA6Launcher
             Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Snap015BinkCookerSha256)
                 == LauncherForm.LegacyByteIdenticalBinkCookerSha256,
                 "v015_snap_bink_cooker_sha_canonicalizes_to_legacy_bink");
+            Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.Snap016Rpf9CookerSha256)
+                == LauncherForm.Legacy0018Rpf9CookerSha256,
+                "v016_snap_rpf9_cooker_sha_canonicalizes_to_legacy0018");
+            Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Snap016BinkCookerSha256)
+                == LauncherForm.LegacyByteIdenticalBinkCookerSha256,
+                "v016_snap_bink_cooker_sha_canonicalizes_to_legacy_bink");
 
             // 2. Real STA WPF LauncherForm + real non-UI background thread calling BuildCurrentBudgetPlan
             string xtDir = Path.Combine(workDir, "v014a_xthread");

@@ -24,15 +24,18 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, 
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,
+    D3D12_BARRIER_ACCESS_COPY_DEST,
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
-    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_TYPE_BUFFER,
+    D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL_SHADING,
+    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_TYPE_BUFFER,
     D3D12_BARRIER_TYPE_GLOBAL, D3D12_BUFFER_BARRIER,
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
-    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_ELEMENTS_LAYOUT_ARRAY, D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS, D3D12_FENCE_FLAG_NONE,
     D3D12_GLOBAL_BARRIER, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
@@ -1626,10 +1629,19 @@ fn copy_tlas_inst_meta_on_cl(
         return;
     }
     if let Ok(cl7) = cl.cast::<ID3D12GraphicsCommandList7>() {
+        // Narrow barrier scope to shader SRV reads (`COMPUTE_SHADING` on compute CLs,
+        // `ALL_SHADING` on direct CLs) instead of `SYNC_ALL` + `ACCESS_COMMON`, avoiding
+        // full-GPU pipeline drains across the 5 per-frame TLAS InstMeta updates.
+        let shader_sync: D3D12_BARRIER_SYNC =
+            if unsafe { cl.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            } else {
+                D3D12_BARRIER_SYNC_ALL_SHADING
+            };
         let pre_bb = D3D12_BUFFER_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncBefore: shader_sync,
             SyncAfter: D3D12_BARRIER_SYNC_COPY,
-            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
             pResource: std::mem::ManuallyDrop::new(Some(dst_res.clone())),
             Offset: 0,
@@ -1670,9 +1682,9 @@ fn copy_tlas_inst_meta_on_cl(
 
         let post_bb = D3D12_BUFFER_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COPY,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: shader_sync,
             AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             pResource: std::mem::ManuallyDrop::new(Some(dst_res)),
             Offset: 0,
             Size: u64::MAX,

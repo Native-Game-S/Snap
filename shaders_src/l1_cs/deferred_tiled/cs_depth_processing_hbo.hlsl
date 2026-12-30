@@ -25,12 +25,15 @@ SamplerState g_samp1 : register(s1, space0);
 groupshared uint gs_raw_min[8][8]; // Quarter-res 2x2 unsigned min of raw depth bits (zero LDS atomics)
 
 #if !(defined(RAGE_HOST_WAVE) && (RAGE_HOST_WAVE == 64))
-groupshared float gs_min_z[64];
-groupshared float gs_max_z[64];
-groupshared float gs_ns_max_z[64];
-groupshared uint  gs_u0[64]; // reused for or_mask, f16_min, wet_or
-groupshared uint  gs_u1[64]; // reused for and_mask, f16_max
-groupshared uint  gs_any_ns[64];
+// Up to 16 waves per 64-thread group (WARP Wave4 = 16, Intel Wave16 = 4, NVIDIA Wave32 = 2, AMD Wave64 = 1)
+groupshared float gs_w_min_z[16];
+groupshared float gs_w_max_z[16];
+groupshared float gs_w_ns_max[16];
+groupshared uint  gs_w_or[16];
+groupshared uint  gs_w_and[16];
+groupshared uint  gs_w_any_ns[16];
+groupshared uint  gs_w_f16_min[16];
+groupshared uint  gs_w_f16_max[16];
 #endif
 
 static inline Texture2D<float4> rage_tex2d_f4(uint table_base_bytes, uint slot)
@@ -70,14 +73,13 @@ static inline void apply_hbo_tap(
     float hbo_r,
     uint flags,
     uint mat,
-    ByteAddressBuffer cb_hbo,
+    float hbo_scale,
     out float out_lin_z,
     out float out_delta,
     out bool out_applied)
 {
     if (is_hbo_eligible(raw_d, flags, mat))
     {
-        float hbo_scale = cb_hbo.Load<float>(308u);
         float h = mad(hbo_r, 2.0f, -1.0f);
         float s = (2.879520893096924f * abs(h)) * h;
         out_delta = hbo_scale * s;
@@ -142,7 +144,7 @@ static inline uint eval_wet_tap_flags(
     uint flags,
     uint mat,
     float puddle_w,
-    ByteAddressBuffer cb_scene)
+    float inv_w)
 {
     float wet_b = 0.0f;
     float neg_wet = 0.0f;
@@ -150,12 +152,6 @@ static inline uint eval_wet_tap_flags(
 
     if (raw_d > 0.0f)
     {
-        uint packed_wt = cb_scene.Load<uint>(504u);
-        float wt = f16tof32(packed_wt >> 16);
-        float inv_w = rcp(mad(0.4839215576648712f, 1.0f, -wt));
-        if (isinf(inv_w))
-            inv_w = abs(inv_w);
-
         float w_pos = saturate(wet_raw);
         float wet_a = saturate(inv_w * (w_pos + (-0.019999999552965164f)));
 
@@ -205,7 +201,7 @@ void CS_DepthProcessingHBO(
     const uint2 half_px = (gid.xy << 3) + tid.xy;
     const uint2 full_base = half_px << 1;
 
-    ByteAddressBuffer cb_depth = rage_raw_srv(t1, 12u);
+    RageCBV cb_depth = rage_cbv(t1, 12u);
     float4 depth_p = cb_depth.Load<float4>(0u);
     float2 inv_res = depth_p.xy;
     float  proj_a = depth_p.z;
@@ -231,14 +227,15 @@ void CS_DepthProcessingHBO(
 
     // Stage 2: Conditional HBO depth offset for all 4 pixels in 2x2 quad
     ByteAddressBuffer cb_hbo = rage_raw_srv(t0, 24u);
+    float hbo_scale = cb_hbo.Load<float>(308u);
     float adj_z0, adj_z1, adj_z2, adj_z3;
     float dlt0, dlt1, dlt2, dlt3;
     bool  app0, app1, app2, app3;
 
-    apply_hbo_tap(raw_d.x, lin_z.x, hbo_r.x, gflg.x, mat.x, cb_hbo, adj_z0, dlt0, app0);
-    apply_hbo_tap(raw_d.y, lin_z.y, hbo_r.y, gflg.y, mat.y, cb_hbo, adj_z1, dlt1, app1);
-    apply_hbo_tap(raw_d.z, lin_z.z, hbo_r.z, gflg.z, mat.z, cb_hbo, adj_z2, dlt2, app2);
-    apply_hbo_tap(raw_d.w, lin_z.w, hbo_r.w, gflg.w, mat.w, cb_hbo, adj_z3, dlt3, app3);
+    apply_hbo_tap(raw_d.x, lin_z.x, hbo_r.x, gflg.x, mat.x, hbo_scale, adj_z0, dlt0, app0);
+    apply_hbo_tap(raw_d.y, lin_z.y, hbo_r.y, gflg.y, mat.y, hbo_scale, adj_z1, dlt1, app1);
+    apply_hbo_tap(raw_d.z, lin_z.z, hbo_r.z, gflg.z, mat.z, hbo_scale, adj_z2, dlt2, app2);
+    apply_hbo_tap(raw_d.w, lin_z.w, hbo_r.w, gflg.w, mat.w, hbo_scale, adj_z3, dlt3, app3);
 
     float min_lin_z = min(adj_z0, min(min(adj_z1, adj_z2), adj_z3));
     float max_lin_z = max(adj_z0, max(max(adj_z1, adj_z2), adj_z3));
@@ -402,50 +399,55 @@ void CS_DepthProcessingHBO(
     tile_f16_min = WaveActiveMin(local_f16_min);
     tile_f16_max = WaveActiveMax(local_f16_max);
 #else
-    gs_min_z[flat_tid]    = min_lin_z;
-    gs_max_z[flat_tid]    = max_lin_z;
-    gs_ns_max_z[flat_tid] = local_ns_max;
-    gs_u0[flat_tid]       = local_or;
-    gs_u1[flat_tid]       = local_and;
-    gs_any_ns[flat_tid]   = local_any_ns ? 1u : 0u;
+    // Wave-size-agnostic hardware warp reduction + single-barrier LDS combine (1 barrier vs 14, WARP Wave4 safe)
+    uint  w_or      = WaveActiveBitOr(local_or);
+    uint  w_and     = WaveActiveBitAnd(local_and);
+    float w_min_z   = WaveActiveMin(min_lin_z);
+    float w_max_z   = WaveActiveMax(max_lin_z);
+    float w_ns_max  = WaveActiveMax(local_ns_max);
+    uint  w_any_ns  = WaveActiveAnyTrue(local_any_ns) ? 1u : 0u;
+    uint  w_f16_min = WaveActiveMin(local_f16_min);
+    uint  w_f16_max = WaveActiveMax(local_f16_max);
+
+    const uint w_cnt = WaveGetLaneCount();
+    const uint w_id  = flat_tid / w_cnt;
+    const uint n_wav = 64u / w_cnt;
+    if (WaveIsFirstLane())
+    {
+        gs_w_min_z[w_id]   = w_min_z;
+        gs_w_max_z[w_id]   = w_max_z;
+        gs_w_ns_max[w_id]  = w_ns_max;
+        gs_w_or[w_id]      = w_or;
+        gs_w_and[w_id]     = w_and;
+        gs_w_any_ns[w_id]  = w_any_ns;
+        gs_w_f16_min[w_id] = w_f16_min;
+        gs_w_f16_max[w_id] = w_f16_max;
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    [unroll]
-    for (uint s = 32u; s >= 1u; s >>= 1)
+    tile_min_z   = gs_w_min_z[0];
+    tile_max_z   = gs_w_max_z[0];
+    tile_ns_max  = gs_w_ns_max[0];
+    tile_or      = gs_w_or[0];
+    tile_and     = gs_w_and[0];
+    uint any_u   = gs_w_any_ns[0];
+    tile_f16_min = gs_w_f16_min[0];
+    tile_f16_max = gs_w_f16_max[0];
+    if (flat_tid == 0u)
     {
-        if (flat_tid < s)
+        for (uint wi = 1u; wi < n_wav; ++wi)
         {
-            gs_min_z[flat_tid]    = min(gs_min_z[flat_tid], gs_min_z[flat_tid + s]);
-            gs_max_z[flat_tid]    = max(gs_max_z[flat_tid], gs_max_z[flat_tid + s]);
-            gs_ns_max_z[flat_tid] = max(gs_ns_max_z[flat_tid], gs_ns_max_z[flat_tid + s]);
-            gs_u0[flat_tid]      |= gs_u0[flat_tid + s];
-            gs_u1[flat_tid]      &= gs_u1[flat_tid + s];
-            gs_any_ns[flat_tid]  |= gs_any_ns[flat_tid + s];
+            tile_min_z   = min(tile_min_z, gs_w_min_z[wi]);
+            tile_max_z   = max(tile_max_z, gs_w_max_z[wi]);
+            tile_ns_max  = max(tile_ns_max, gs_w_ns_max[wi]);
+            tile_or     |= gs_w_or[wi];
+            tile_and    &= gs_w_and[wi];
+            any_u       |= gs_w_any_ns[wi];
+            tile_f16_min = min(tile_f16_min, gs_w_f16_min[wi]);
+            tile_f16_max = max(tile_f16_max, gs_w_f16_max[wi]);
         }
-        GroupMemoryBarrierWithGroupSync();
     }
-    tile_min_z  = gs_min_z[0];
-    tile_max_z  = gs_max_z[0];
-    tile_ns_max = gs_ns_max_z[0];
-    tile_or     = gs_u0[0];
-    tile_and    = gs_u1[0];
-    tile_any_ns = (gs_any_ns[0] != 0u);
-
-    gs_u0[flat_tid] = local_f16_min;
-    gs_u1[flat_tid] = local_f16_max;
-    GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint s2 = 32u; s2 >= 1u; s2 >>= 1)
-    {
-        if (flat_tid < s2)
-        {
-            gs_u0[flat_tid] = min(gs_u0[flat_tid], gs_u0[flat_tid + s2]);
-            gs_u1[flat_tid] = max(gs_u1[flat_tid], gs_u1[flat_tid + s2]);
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    tile_f16_min = gs_u0[0];
-    tile_f16_max = gs_u1[0];
+    tile_any_ns = (any_u != 0u);
 #endif
 
     if (flat_tid == 0u)
@@ -468,7 +470,7 @@ void CS_DepthProcessingHBO(
         float puddle_w = 0.0f;
         if ((gflg.x & 72u) == 0u)
         {
-            float2 cam_xy = rage_raw_srv(t1, 11u).Load<float2>(192u);
+            float2 cam_xy = rage_cbv(t1, 11u).Load<float2>(192u);
             uint3 pxform = cb_scene.Load<uint3>(524u);
             float2 rel = pos.xy - cam_xy;
             float2 p_scale = float2(f16tof32(pxform.x >> 16), f16tof32(pxform.x));
@@ -482,26 +484,32 @@ void CS_DepthProcessingHBO(
                 puddle_w = pw;
         }
 
-        local_wet |= eval_wet_tap_flags(raw_d.x, wet_g.x, gflg.x, mat.x, puddle_w, cb_scene);
-        local_wet |= eval_wet_tap_flags(raw_d.y, wet_g.y, gflg.y, mat.y, puddle_w, cb_scene);
-        local_wet |= eval_wet_tap_flags(raw_d.z, wet_g.z, gflg.z, mat.z, puddle_w, cb_scene);
-        local_wet |= eval_wet_tap_flags(raw_d.w, wet_g.w, gflg.w, mat.w, puddle_w, cb_scene);
+        uint packed_wt = cb_scene.Load<uint>(504u);
+        float wt = f16tof32(packed_wt >> 16);
+        float inv_w = rcp(mad(0.4839215576648712f, 1.0f, -wt));
+        if (isinf(inv_w))
+            inv_w = abs(inv_w);
+
+        local_wet |= eval_wet_tap_flags(raw_d.x, wet_g.x, gflg.x, mat.x, puddle_w, inv_w);
+        local_wet |= eval_wet_tap_flags(raw_d.y, wet_g.y, gflg.y, mat.y, puddle_w, inv_w);
+        local_wet |= eval_wet_tap_flags(raw_d.z, wet_g.z, gflg.z, mat.z, puddle_w, inv_w);
+        local_wet |= eval_wet_tap_flags(raw_d.w, wet_g.w, gflg.w, mat.w, puddle_w, inv_w);
     }
 
     uint group_wet = 0u;
 #if defined(RAGE_HOST_WAVE) && (RAGE_HOST_WAVE == 64)
     group_wet = WaveActiveBitOr(local_wet);
 #else
-    gs_u0[flat_tid] = local_wet;
+    uint w_wet = WaveActiveBitOr(local_wet);
+    if (WaveIsFirstLane())
+        gs_w_or[w_id] = w_wet;
     GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint s3 = 32u; s3 >= 1u; s3 >>= 1)
+    if (flat_tid == 0u)
     {
-        if (flat_tid < s3)
-            gs_u0[flat_tid] |= gs_u0[flat_tid + s3];
-        GroupMemoryBarrierWithGroupSync();
+        group_wet = gs_w_or[0];
+        for (uint wi2 = 1u; wi2 < n_wav; ++wi2)
+            group_wet |= gs_w_or[wi2];
     }
-    group_wet = gs_u0[0];
 #endif
 
     if (flat_tid == 0u)

@@ -60,7 +60,7 @@ static inline uint f16_dot4_accum(float4 a, float4 b, uint acc_h)
 void CS_MatMulAlignedOperation(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
     const uint t0 = g_rage_table_base_bytes.x;
-    ByteAddressBuffer cb = rage_raw_srv(t0, 3u);
+    RageCBV cb = rage_cbv(t0, 3u);
 
     const uint4 dims    = cb.Load<uint4>(16u);
     const uint  M       = dims.x;

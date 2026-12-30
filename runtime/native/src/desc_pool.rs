@@ -113,19 +113,19 @@ pub(crate) fn unpack_static_slot_state(state: u64) -> (usize, u64, u32) {
     (bank_id, epoch, slot)
 }
 
-/// Lossless exact 64-bit key for a 16B-aligned `BIG0` RAW SRV (`(aligned_off, num_dw)`).
-/// Bit 63 is always 1 so any valid key is strictly non-zero.
+/// Lossless exact 64-bit key for a 16B-aligned `BIG0` view (`(aligned_off, num_dw, is_cbv)`).
+/// Bit 63 is always 1 so any valid key is strictly non-zero; bit 62 distinguishes native CBV vs RAW SRV.
 #[inline(always)]
-pub(crate) fn pack_raw_key(aligned_off: u64, num_dw: u32) -> u64 {
+pub(crate) fn pack_raw_key(aligned_off: u64, num_dw: u32, is_cbv: bool) -> u64 {
     let off16 = (aligned_off >> 4) & 0x0FFF_FFFF;
-    (1u64 << 63) | (u64::from(num_dw) << 28) | off16
+    (1u64 << 63) | (u64::from(is_cbv) << 62) | ((u64::from(num_dw) & 0x3FFF_FFFF) << 28) | off16
 }
 
 #[inline(always)]
-pub(crate) fn unpack_raw_key(key: u64) -> (u64, u32) {
+pub(crate) fn unpack_raw_key(key: u64) -> (u64, u32, bool) {
     let off16 = key & 0x0FFF_FFFF;
-    let num_dw = ((key >> 28) & 0xFFFF_FFFF) as u32;
-    (off16 << 4, num_dw)
+    let num_dw = ((key >> 28) & 0x3FFF_FFFF) as u32;
+    (off16 << 4, num_dw, ((key >> 62) & 1) != 0)
 }
 
 #[inline(always)]
@@ -754,12 +754,13 @@ impl BankedStaticPool {
                     Ok(_) => {
                         let slot = bank.alloc_cursor.fetch_add(1, Ordering::Relaxed);
                         let stg_h = pool.static_stg_handle(bank.stg_slot_base + slot);
-                        create_big0_raw_srv_into(
+                        create_big0_view_into(
                             &pool.device,
                             &pool.big0_res,
+                            pool.big0_gpu_va,
+                            pool.big0_total_sz,
                             aligned_off,
-                            num_dw,
-                            stg_h,
+                            num_dw, is_cbv, stg_h,
                         );
                         b.val
                             .store((slot + 1) | VAL_STG_READY, Ordering::Release);
@@ -806,7 +807,7 @@ impl BankedStaticPool {
 pub(crate) struct Big0RawPools {
     device: ID3D12Device,
     big0_res: ID3D12Resource,
-    /// Compact CPU-only staging heap for `P380` static pool (`2 * 32,768 = 65,536` slots = 2 MiB RAM).
+    big0_gpu_va: u64, big0_total_sz: u64,
     _stg_heap: ID3D12DescriptorHeap,
     static_stg_base: usize,
     gpu_vis_base: usize,
@@ -909,9 +910,8 @@ impl Big0RawPools {
                 p380_off as f64 / (1024.0 * 1024.0)
             ));
 
-            Big0RawPools {
-                device: g.device.clone(),
-                big0_res: b0.gpu_res.clone(),
+            descriptors::init_startup_null_cbv(g, unsafe { *((big0::exe_base() + 0x075e_7598) as *const u64) });
+            Big0RawPools { device: g.device.clone(), big0_res: b0.gpu_res.clone(), big0_gpu_va: b0.gpu_va, big0_total_sz: b0.gpu_total_sz,
                 _stg_heap: stg_heap,
                 static_stg_base,
                 gpu_vis_base,
@@ -947,8 +947,8 @@ impl Big0RawPools {
 
     /// Materializes a Static `P380` `BIG0` RAW SRV (`aligned_off >= p380_off`) into `static_pool`.
     #[inline]
-    fn materialize_static(&self, key: u64, is_cbv: bool) -> Option<(usize, u64, u32, usize)> {
-        let (aligned_off, num_dw) = unpack_raw_key(key);
+    fn materialize_static(&self, key: u64) -> Option<(usize, u64, u32, usize)> {
+        let (aligned_off, num_dw, is_cbv) = unpack_raw_key(key);
         for attempt in 0..2 {
             match self
                 .static_pool
@@ -1065,7 +1065,7 @@ pub extern "C" fn gta6_native_big0_raw_srv(
 ) {
     let is_cbv = site_id < 4;
     if let Some(meta) = master_ctx_slot_meta(dest) {
-        let key = pack_raw_key(aligned_off, num_dw);
+        let key = pack_raw_key(aligned_off, num_dw, is_cbv);
         let prev_key = meta.raw_key.load(Ordering::Relaxed);
         let prev_st = meta.state.load(Ordering::Relaxed);
         if prev_key == key && prev_st != SLOT_DIRECT_CTX {
@@ -1090,21 +1090,27 @@ pub extern "C" fn gta6_native_big0_raw_srv(
         return;
     }
 
-    // Rare fallback: `dest` outside `MASTER_CTX_HEAP` -> direct native `CreateShaderResourceView`
+    // Rare fallback: `dest` outside `MASTER_CTX_HEAP` -> direct native CBV / RAW SRV
     if let Some(pool) = Big0RawPools::get() {
-        create_big0_raw_srv_into(
+        create_big0_view_into(
             &pool.device,
             &pool.big0_res,
+            pool.big0_gpu_va,
+            pool.big0_total_sz,
             aligned_off,
             num_dw,
+            is_cbv,
             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest as usize },
         );
     } else if let (Some(g), Some(b0)) = (device::gpu(), big0::state()) {
-        create_big0_raw_srv_into(
+        create_big0_view_into(
             &g.device,
             &b0.gpu_res,
+            b0.gpu_va,
+            b0.gpu_total_sz,
             aligned_off,
             num_dw,
+            is_cbv,
             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest as usize },
         );
     }
@@ -1138,18 +1144,20 @@ fn resolve_ctx_slot_slow_ptr(meta: &CtxSlotMeta, raw_dest: u64, st: u64) -> usiz
             meta.state.store(SLOT_DIRECT_CTX, Ordering::Relaxed);
             return raw_dest as usize;
         }
-        let (aligned_off, num_dw) = unpack_raw_key(raw_key);
-        create_big0_raw_srv_into(
+        let (aligned_off, num_dw, is_cbv) = unpack_raw_key(raw_key);
+        create_big0_view_into(
             &pool.device,
             &pool.big0_res,
+            pool.big0_gpu_va,
+            pool.big0_total_sz,
             aligned_off,
             num_dw,
+            is_cbv,
             D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: raw_dest as usize,
             },
         );
         meta.state.store(SLOT_MAT_CTX, Ordering::Relaxed);
-        let is_cbv = st == SLOT_LAZY_DYN_CBV;
         tls_bump(|s| {
             s.raw_dyn_ctx_mat += 1;
             if is_cbv {
@@ -1170,12 +1178,11 @@ fn resolve_ctx_slot_slow_ptr(meta: &CtxSlotMeta, raw_dest: u64, st: u64) -> usiz
     }
     // 3. Lazy (or rotated) `P380` Static materialization via compact `Big0StaticPool`.
     let raw_key = meta.raw_key.load(Ordering::Relaxed);
-    let is_cbv = st == SLOT_LAZY_ST_CBV;
     if raw_key == 0 {
         meta.state.store(SLOT_DIRECT_CTX, Ordering::Relaxed);
         return raw_dest as usize;
     }
-    if let Some((bank_id, ep, slot, stg_ptr)) = pool.materialize_static(raw_key, is_cbv) {
+    if let Some((bank_id, ep, slot, stg_ptr)) = pool.materialize_static(raw_key) {
         meta.state.store(
             pack_static_slot_state(bank_id as u32, ep, slot),
             Ordering::Relaxed,
@@ -1183,12 +1190,15 @@ fn resolve_ctx_slot_slow_ptr(meta: &CtxSlotMeta, raw_dest: u64, st: u64) -> usiz
         return stg_ptr;
     }
     // Wait-free fallback when static bank is draining/contended: materialize directly in-place.
-    let (aligned_off, num_dw) = unpack_raw_key(raw_key);
-    create_big0_raw_srv_into(
+    let (aligned_off, num_dw, is_cbv) = unpack_raw_key(raw_key);
+    create_big0_view_into(
         &pool.device,
         &pool.big0_res,
+        pool.big0_gpu_va,
+        pool.big0_total_sz,
         aligned_off,
         num_dw,
+        is_cbv,
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: raw_dest as usize,
         },
@@ -1206,16 +1216,19 @@ fn resolve_ctx_slot_slow_ptr(meta: &CtxSlotMeta, raw_dest: u64, st: u64) -> usiz
 }
 
 #[cold]
-fn materialize_in_place_fallback(meta: &CtxSlotMeta, raw_dest: u64, is_cbv: bool) -> usize {
+fn materialize_in_place_fallback(meta: &CtxSlotMeta, raw_dest: u64, _is_cbv: bool) -> usize {
     let raw_key = meta.raw_key.load(Ordering::Relaxed);
     if raw_key != 0 {
         if let (Some(g), Some(b0)) = (device::gpu(), big0::state()) {
-            let (aligned_off, num_dw) = unpack_raw_key(raw_key);
-            create_big0_raw_srv_into(
+            let (aligned_off, num_dw, is_cbv) = unpack_raw_key(raw_key);
+            create_big0_view_into(
                 &g.device,
                 &b0.gpu_res,
+                b0.gpu_va,
+                b0.gpu_total_sz,
                 aligned_off,
                 num_dw,
+                is_cbv,
                 D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: raw_dest as usize,
                 },
@@ -1305,12 +1318,11 @@ pub(crate) fn try_direct_1slot_offset(
     }
     // Lazy (or rotated) `P380` Static -> materialize into compact `Big0StaticPool` + publish 1-slot GPU!
     let raw_key = meta.raw_key.load(Ordering::Relaxed);
-    let is_cbv = st == SLOT_LAZY_ST_CBV;
     if raw_key == 0 {
         meta.state.store(SLOT_DIRECT_CTX, Ordering::Relaxed);
         return Direct1SlotResult::NeedCopy(ch as usize);
     }
-    if let Some((bank_id, ep, slot, stg_ptr)) = pool.materialize_static(raw_key, is_cbv) {
+    if let Some((bank_id, ep, slot, stg_ptr)) = pool.materialize_static(raw_key) {
         meta.state.store(
             pack_static_slot_state(bank_id as u32, ep, slot),
             Ordering::Relaxed,
@@ -1323,6 +1335,53 @@ pub(crate) fn try_direct_1slot_offset(
     Direct1SlotResult::NeedCopy(resolve_ctx_slot_slow_ptr(meta, ch, st))
 }
 
+#[inline(always)]
+fn create_big0_view_into(
+    device: &ID3D12Device,
+    big0_res: &ID3D12Resource,
+    big0_gpu_va: u64,
+    big0_total_sz: u64,
+    aligned_off: u64,
+    num_dw: u32,
+    is_cbv: bool,
+    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    if is_cbv {
+        crate::diag_hang::note_cbv_create(1);
+        let raw_bytes = u64::from(num_dw) << 2;
+        if (aligned_off & 255) != 0 {
+            static CBV_UNALIGNED_LOG: AtomicU64 = AtomicU64::new(0);
+            if CBV_UNALIGNED_LOG.fetch_add(1, Ordering::Relaxed) < 32 {
+                safety::log_line(&format!(
+                    "WARN: NativeCBV unaligned aligned_off={aligned_off:#x} raw_bytes={raw_bytes} total={big0_total_sz:#x}"
+                ));
+            }
+        }
+        if raw_bytes > 65_536 {
+            static CBV_OVERSIZE_LOG: AtomicU64 = AtomicU64::new(0);
+            if CBV_OVERSIZE_LOG.fetch_add(1, Ordering::Relaxed) < 32 {
+                safety::log_line(&format!(
+                    "WARN: NativeCBV oversize aligned_off={aligned_off:#x} raw_bytes={raw_bytes} total={big0_total_sz:#x}"
+                ));
+            }
+        }
+        let cbv_off = aligned_off & !255;
+        let max_avail = big0_total_sz.saturating_sub(cbv_off) & !255;
+        let cbv_sz = ((raw_bytes.max(1) + 255) & !255)
+            .min(65_536)
+            .min(max_avail.max(256)) as u32;
+        let cbv_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: big0_gpu_va + cbv_off,
+            SizeInBytes: cbv_sz,
+        };
+        unsafe {
+            device.CreateConstantBufferView(Some(&cbv_desc), dst);
+        }
+    } else {
+        create_big0_raw_srv_into(device, big0_res, aligned_off, num_dw, dst);
+    }
+}
+
 // =============================================================================
 // Unit Tests
 // =============================================================================
@@ -1333,19 +1392,20 @@ mod tests {
 
     #[test]
     fn pack_unpack_raw_key_bijection() {
-        for &(off, dw) in &[
-            (0u64, 1u32),
-            (16, 4),
-            (256, 64),
-            (0x0ae2_0000, 1024),
-            (0x0fff_fff0, 0x00ff_ffff),
+        for &(off, dw, is_cbv) in &[
+            (0u64, 1u32, false),
+            (16, 4, false),
+            (256, 64, true),
+            (0x0ae2_0000, 1024, true),
+            (0x0fff_fff0, 0x00ff_ffff, false),
         ] {
-            let k = pack_raw_key(off, dw);
+            let k = pack_raw_key(off, dw, is_cbv);
             assert_ne!(k, 0);
             assert_eq!(k >> 63, 1);
-            let (o2, d2) = unpack_raw_key(k);
+            let (o2, d2, c2) = unpack_raw_key(k);
             assert_eq!(o2, off);
             assert_eq!(d2, dw);
+            assert_eq!(c2, is_cbv);
         }
     }
 

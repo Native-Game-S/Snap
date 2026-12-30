@@ -26,6 +26,7 @@ mod r2_04_patches;
 mod r2_05_desc_helpers;
 mod r2_08_patches;
 mod r2_10_patches;
+mod smh_hair_patches;
 mod test_harness_patches;
 
 use cpu_compat_patches::{CpuProfileArg, ResolvedCpuProfile};
@@ -212,7 +213,7 @@ pub(crate) enum PatchAction {
     PcR203DrawTriFanIndexed,
     /// R2-03: redirect 5-byte `call 0x04f54050` at `QUADLIST` producer sites to shared `.gta6pc`
     /// static-IB `DrawIndexedInstanced` (`0x0248ce00`) helper using `g_QuadListStaticIB` (`0x075e77c8`).
-    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub), PcGi3FullResSr(gi3_fullres_sr_patches::Gi3FullResSrStub), PcTaa2EntityMask(taa2_entitymask_patches::Taa2EntityMaskStub), PcTreeHandoff(tree_handoff_patches::TreeHandoffStub), PcDlssNative(dlss_native_patches::DlssNativeStub),
+    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub), PcGi3FullResSr(gi3_fullres_sr_patches::Gi3FullResSrStub), PcTaa2EntityMask(taa2_entitymask_patches::Taa2EntityMaskStub), PcTreeHandoff(tree_handoff_patches::TreeHandoffStub), PcDlssNative(dlss_native_patches::DlssNativeStub), PcSmhPathBDtSync,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4367,11 +4368,11 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
     // (Build-Time EXE Patches; restores stock 1x `g_sim_buf`, removes fixed-30 Hz
     //  accumulator & hold frames, replaces linear damping with continuous exp damping)
     // =========================================================================
-    // 1. Per-frame `g_inst_buf` (`[0x07c177c0]`) allocated at `5 * count * 0x150` + begin_frame()
-    //    (slot 0 = direct frame/CutInit/Paused/LOD entry; slots 1..=4 = intra-frame equal-split
-    //     substep entries used ONLY when `dt_frame > 1/30 s`).
+    // 1. Per-frame `g_inst_buf` (`[0x07c177c0]`) allocated at stock `1x` (`count * 0x150`) +
+    //    `begin_frame()` (single-step `k = 1` across `[1/3000, 1/15] s` keeps `M_frame` strictly
+    //    aligned with `t = 1.0` `g_pose_buf`, removing 5x SRV expansion).
     FnPatchSpec {
-        label: "smh_instbuf_alloc_5x_0xc1e9c5",
+        label: "smh_begin_frame_1x_0xc1e9c5",
         phase: "R56-Hair",
         rva: 0x00c1_e9c5,
         expected: &[0x69, 0xce, 0x50, 0x01, 0x00, 0x00],
@@ -4383,20 +4384,43 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             resume_rva: 0x00c1_e9cb,
         },
     },
-    // 2 & 3. Expand both `g_inst_buf` SRV byte-size bindings (`0x150 -> 0x690 = 5 * 0x150`; stride remains `0x150`).
+    // 2. Eliminate Xbox 30 Hz 33-frame slow `dt` EMA (`0x0429d505..0x0429d5a5`) and `50 ms` clamp
+    //    (`0x0429d5a6`) in `CPedHair::Update` (`0x0429d220`): set `[rdi + 0x1ec] = min(dt_raw, 1/15)`
+    //    directly so `0x053d94f0` builds `M_frame.t` over real `dt_raw` (`[rbx+0x1ec] - dt_raw == 0`
+    //    for all `>= 15 fps`), eliminating Galilean fictitious forward impulses on high-speed rides.
     FnPatchSpec {
-        label: "smh_instbuf_srv1_5x_0x50cefb1",
+        label: "cped_hair_dt_direct_0x429d505",
         phase: "R56-Hair",
-        rva: 0x050c_efb1,
-        expected: &[0x44, 0x69, 0xc8, 0x50, 0x01, 0x00, 0x00],
-        action: PatchAction::RawBytes(&[0x44, 0x69, 0xc8, 0x90, 0x06, 0x00, 0x00]),
+        rva: 0x0429_d505,
+        expected: &[
+            0xc5, 0xf8, 0x2e, 0x35, 0xf3, 0x99, 0xd2, 0x01, 0x0f, 0x86, 0x93, 0x00, 0x00, 0x00,
+            0xf6, 0x87, 0x05, 0x02, 0x00, 0x00, 0x02,
+        ],
+        action: PatchAction::RawBytes(&[
+            0xb8, 0x89, 0x88, 0x88, 0x3d, // mov eax, 0x3d888889 (1.0f / 15.0f)
+            0xc5, 0xf9, 0x6e, 0xc0,       // vmovd xmm0, eax
+            0xc5, 0xf2, 0x5d, 0xc0,       // vminss xmm0, xmm1, xmm0 (xmm1 == xmm14 == dt_raw)
+            0xe9, 0x97, 0x00, 0x00, 0x00, // jmp 0x0429d5ae
+            0xcc, 0xcc, 0xcc,
+        ]),
     },
+    // 3. Align `parent_158[+0x8c]` `f32 -> f16` rounding in `0x051ee350` from truncate-toward-zero
+    //    (`imm8 = 3`) to IEEE-754 round-to-nearest-even (`imm8 = 0`), matching `f32_to_f16`.
     FnPatchSpec {
-        label: "smh_instbuf_srv2_5x_0x472471",
+        label: "cped_hair_f16_rne_0x51ee352",
         phase: "R56-Hair",
-        rva: 0x0047_2471,
-        expected: &[0x44, 0x69, 0xc8, 0x50, 0x01, 0x00, 0x00],
-        action: PatchAction::RawBytes(&[0x44, 0x69, 0xc8, 0x90, 0x06, 0x00, 0x00]),
+        rva: 0x051e_e352,
+        expected: &[0xc4, 0xe3, 0x79, 0x1d, 0xc8, 0x03],
+        action: PatchAction::RawBytes(&[0xc4, 0xe3, 0x79, 0x1d, 0xc8, 0x00]),
+    },
+    // 4. Synchronize `smh_inst[+0x3c]` (`f16(dt_game)`) when `smh_build_inst` (`0x02bd3820`) takes
+    //    Path B (`r12b & 0x80 == 0`, raw render-bone `M_frame` fallback at `0x02bd39a9..0x02bd3b60`).
+    FnPatchSpec {
+        label: "smh_path_b_dt_sync_0x2bd3b5b",
+        phase: "R56-Hair",
+        rva: 0x02bd_3b5b,
+        expected: &[0xe8, 0x70, 0xaf, 0x4c, 0x02, 0xeb, 0x4c],
+        action: PatchAction::PcSmhPathBDtSync,
     },
     // 4. Keep Cut-Preroll iteration count FPS-invariant (`0x04ed92d0`):
     //    `vdivss xmm7, xmm2, xmm1` -> `vdivss xmm7, xmm2, xmm2` (= exact 1.0f, Console-30 parity).
@@ -9432,6 +9456,97 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             symbol: "gta6_native_heat_haze_check",
         },
     },
+    // Package 3-CBV: PC D3D12 native 256-byte alignment for `BIG0_R1/R2` linear sub-pool
+    // CBV allocations (`usage_type == 1` in `.rdata @ 0x062085c0`, read solely by `0x00031e30`).
+    // Guarantees `(ptr - BIG0_VBASE) % 256 == 0` at allocation time with zero runtime copies.
+    FnPatchSpec {
+        label: "cbv_align256_big0_r1r2_tbl1_0x62085c8",
+        phase: "P1.2",
+        rva: 0x0620_85c8,
+        expected: &[0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        action: PatchAction::RawBytes(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    },
+    // Package 3-CBV: PC D3D12 native 256-byte alignment for `BIG0_R0` downward bump allocator
+    // (`0x04d9d9a0`, single funnel for all Gfx/Comp `BIG0_R0` allocations including 64B facial
+    // blendshape CBVs at `0x0541058b`). Clamps `r8d = max(r8d, 0x100)` before `dec r8d; andn`
+    // so every `BIG0_R0` dynamic CBV is natively 256B-aligned at allocation time (zero copies).
+    FnPatchSpec {
+        label: "cbv_align256_big0_r0_alloc_0x4d9d9a0",
+        phase: "P1.2",
+        rva: 0x04d9_d9a0,
+        expected: &[0x4c, 0x8b, 0x91, 0x90, 0x00, 0x00, 0x00],
+        action: PatchAction::EmitStubJmpBack {
+            code: &[
+                0x41, 0x81, 0xf8, 0x00, 0x01, 0x00, 0x00, // cmp r8d, 0x100
+                0x73, 0x06,                               // jae +6
+                0x41, 0xb8, 0x00, 0x01, 0x00, 0x00,       // mov r8d, 0x100
+                0x4c, 0x8b, 0x91, 0x90, 0x00, 0x00, 0x00, // mov r10, qword ptr [rcx + 0x90]
+            ],
+            resume_rva: 0x04d9_d9a7,
+        },
+    },
+    // Package 1C-CPU: Native Windows `WaitOnAddress` / `WakeByAddressSingle` scheduler backend for
+    // RAGE's `sysDependency` thread pools (replaces Win32 Event `SetEvent`/`WaitForSingleObject`
+    // storm at `0x04da4240`, `0x0221c398..0x0221c3c2`, and `0x0221c412..0x0221c41c`).
+    FnPatchSpec {
+        label: "sysdep_signal_0x4da4240",
+        phase: "Plat",
+        rva: 0x04da_4240,
+        expected: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20],
+        action: PatchAction::JumpToExport {
+            dll: TargetDll::Gta6Native,
+            symbol: "gta6_native_sysdep_signal",
+        },
+    },
+    FnPatchSpec {
+        label: "sysdep_wait_0x221c398",
+        phase: "Plat",
+        rva: 0x0221_c398,
+        expected: &[
+            0x31, 0xc0, 0x87, 0x46, 0x10, 0x48, 0x89, 0xf9, 0xe8, 0x4b, 0x16, 0xb8, 0x02, 0x48,
+            0x85, 0xc0, 0x74, 0x0f, 0x48, 0x89, 0xc3, 0xc7, 0x46, 0x10, 0x01, 0x00, 0x00, 0x00,
+            0xe9, 0x9b, 0xfe, 0xff, 0xff, 0x48, 0x8b, 0x4e, 0x18, 0xe8, 0x0e, 0xc1, 0xf5, 0xfd,
+        ],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Native,
+            symbol: "gta6_native_sysdep_wait",
+            prefix: &[
+                0x48, 0x89, 0xf1, // mov rcx, rsi (worker*)
+                0x48, 0x89, 0xfa, // mov rdx, rdi (sched*)
+            ],
+            suffix: &[
+                0x48, 0x85, 0xc0,                   // test rax, rax
+                0x74, 0x1a,                         // je 0x0221c3c2 (check running & loop)
+                0x48, 0x89, 0xc3,                   // mov rbx, rax (popped job)
+                0xe9, 0xa4, 0xfe, 0xff, 0xff,       // jmp 0x0221c254 (execute immediately)
+            ],
+        },
+    },
+    FnPatchSpec {
+        label: "sysdep_shutdown_wake_0x221c412",
+        phase: "Plat",
+        rva: 0x0221_c412,
+        expected: &[0x48, 0x8b, 0x4c, 0x18, 0x18, 0xe8, 0x14, 0x95, 0xde, 0xfd],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Native,
+            symbol: "gta6_native_sysdep_shutdown_wake",
+            prefix: &[0x48, 0x8d, 0x0c, 0x18], // lea rcx, [rax + rbx] (worker*)
+            suffix: &[],
+        },
+    },
+    FnPatchSpec {
+        label: "job1_drain_bucket_0x4eea9a0",
+        phase: "Plat",
+        rva: 0x04ee_a9a0,
+        expected: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0xb8,
+            0x01, 0x00,
+        ],
+        action: PatchAction::JumpToExport {
+            dll: TargetDll::Gta6Native,
+            symbol: "gta6_native_job1_drain_bucket",
+        },
+    },
 ];
 
 mod agility_exports;
@@ -9612,7 +9727,8 @@ fn validate_patch_table() -> Result<()> {
             | PatchAction::PcGi3FullResSr(_)
             | PatchAction::PcTaa2EntityMask(_)
             | PatchAction::PcTreeHandoff(_)
-            | PatchAction::PcDlssNative(_) => 5,
+            | PatchAction::PcDlssNative(_)
+            | PatchAction::PcSmhPathBDtSync => 5,
             PatchAction::PcR210EmbeddedSh { .. } => 13,
             PatchAction::LeaTempPathW { prefix } => prefix.len() + 4,
         };
@@ -10277,6 +10393,14 @@ fn main() -> Result<()> {
                 let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
                     taa2_entitymask_patches::emit_taa2_entitymask_stub(rva, kind)
                 })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::PcSmhPathBDtSync => {
+                let stub_rva = rx_arena.alloc_code_fn(
+                    &mut pe,
+                    16,
+                    smh_hair_patches::emit_smh_path_b_dt_sync_stub,
+                )?;
                 stub_rvas.insert(p.rva, stub_rva);
             }
             PatchAction::PcTreeHandoff(kind) => {
@@ -11144,7 +11268,8 @@ fn main() -> Result<()> {
             | PatchAction::PcVeh2LyrPool(_)
             | PatchAction::PcGi3FullResSr(_)
             | PatchAction::PcTaa2EntityMask(_)
-            | PatchAction::PcDlssNative(_) => {
+            | PatchAction::PcDlssNative(_)
+            | PatchAction::PcSmhPathBDtSync => {
                 let target_rva = stub_rvas[&p.rva];
                 let rel = (target_rva as i64) - ((p.rva as i64) + 5);
                 anyhow::ensure!(

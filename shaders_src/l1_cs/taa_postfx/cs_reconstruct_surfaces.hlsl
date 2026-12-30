@@ -11,7 +11,7 @@ void CS_ReconstructSurfaces(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
 
     Texture2D<float4> t_mv = ResourceDescriptorHeap[
         rage_table_view_slot(ud1, 1u, RAGE_NULL_SRV_TEX2D)];
-    ByteAddressBuffer cb = rage_raw_srv(ud1, 3u);
+    RageCBV cb = rage_cbv(ud1, 3u);
 
     const float2 raw_mv = t_mv.Load(int3(px, 0)).xy;
     const float4 dims   = asfloat(cb.Load4(0u)); // (width, height, inv_w, inv_h)

@@ -25,7 +25,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BUFFER_SRV,
     D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
-    D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEPTH_STENCIL_VIEW_DESC,
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -357,7 +357,7 @@ const NULL_KIND_TEX1D_ARR_UAV: u8 = 18;
 const NULL_KIND_TEX2DMS_SRV: u8 = 19;
 const NULL_KIND_TEX2DMS_ARR_SRV: u8 = 20;
 const NULL_KIND_RTAS_SRV: u8 = 21;
-
+const NULL_KIND_CBV: u8 = 22;
 static RES_TO_SLOTS: OnceLock<[Mutex<FxHashMap<usize, Vec<(usize, u32)>>>; 64]> = OnceLock::new();
 
 #[inline]
@@ -803,7 +803,7 @@ fn write_null_descriptor_handles(
     let kind = (null_info & 0xFF) as u8;
     let raw_fmt = (null_info >> 8) & 0xFF;
     let stride = (null_info >> 16) & 0xFFFF;
-
+    if kind == NULL_KIND_CBV { write_null_cbv_handles(g, cpu, mir); return; }
     if kind == NULL_KIND_RTAS_SRV {
         let loc = crate::dxr::empty_tlas_va();
         let rtas_sd = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1185,9 +1185,9 @@ pub fn populate_typed_null_range_raw(
             8 => pack_null_info(NULL_KIND_TEX2D_ARR_SRV, DXGI_FORMAT(28)),
             9 => pack_null_info(NULL_KIND_TEXCUBE_ARR_SRV, DXGI_FORMAT(28)),
             10 => pack_null_info(NULL_KIND_TYPED_BUF_SRV, DXGI_FORMAT(2)),
-            15 if g.caps.raytracing_tier >= 10 || g.caps.is_warp => {
-                pack_null_info(NULL_KIND_RTAS_SRV, DXGI_FORMAT_UNKNOWN)
-            }
+            13 => pack_null_info(NULL_KIND_CBV, DXGI_FORMAT_UNKNOWN),
+            15 if g.caps.raytracing_tier >= 10 || g.caps.is_warp =>
+                pack_null_info(NULL_KIND_RTAS_SRV, DXGI_FORMAT_UNKNOWN),
             _ => pack_null_info(NULL_KIND_RAW_BUF_SRV, DXGI_FORMAT_R32_TYPELESS),
         };
         let h_srv = D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -3956,6 +3956,150 @@ pub(crate) fn ensure_specular_aa_scratch_uav_slot(
         SPECULAR_AA_UAV_RES_RAW[idx].store(raw, Ordering::Release);
     }
     Some(slot)
+}
+
+struct NullCbvZeroBuf {
+    _res: ID3D12Resource,
+    gpu_va: u64,
+}
+unsafe impl Send for NullCbvZeroBuf {}
+unsafe impl Sync for NullCbvZeroBuf {}
+
+static NULL_CBV_ZERO_BUF: OnceLock<NullCbvZeroBuf> = OnceLock::new();
+
+fn null_cbv_zero_gpu_va(g: &device::NativeGpu) -> u64 {
+    NULL_CBV_ZERO_BUF
+        .get_or_init(|| {
+            let hp = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let rd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: 65_536,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe {
+                g.device
+                    .CreateCommittedResource(
+                        &hp,
+                        D3D12_HEAP_FLAG_NONE,
+                        &rd,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut out,
+                    )
+                    .expect("CreateCommittedResource(NULL_CBV_ZERO_BUF, 64KiB) failed");
+            }
+            let res = out.expect("NULL_CBV_ZERO_BUF null");
+            let gpu_va = unsafe { res.GetGPUVirtualAddress() };
+            NullCbvZeroBuf { _res: res, gpu_va }
+        })
+        .gpu_va
+}
+
+fn write_null_cbv_handles(
+    g: &device::NativeGpu,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    mir: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) {
+    crate::diag_hang::note_cbv_create(2);
+    let cbv_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        BufferLocation: null_cbv_zero_gpu_va(g),
+        SizeInBytes: 65_536,
+    };
+    unsafe {
+        g.device.CreateConstantBufferView(Some(&cbv_desc), cpu);
+        if let Some(m) = mir {
+            g.device.CreateConstantBufferView(Some(&cbv_desc), m);
+        }
+    }
+}
+
+/// Initializes RAGE's startup NULL CBV slot (`[0x075e7598]`) as a real 64 KiB zero D3D12 CBV
+/// in both CPU staging and `HEAP0_GPU` (`publish_pool0_slot`).
+pub(crate) fn init_startup_null_cbv(g: &device::NativeGpu, dest: u64) {
+    if dest == 0 {
+        return;
+    }
+    if let Some((heap, slot)) = view_heap_slot(dest) {
+        if let Some(stg) = heap.cpu_staging_handle(slot) {
+            write_null_cbv_handles(g, stg, None);
+            heap.publish_pool0_slot(g, slot, stg);
+        } else {
+            write_null_cbv_handles(g, heap.gpu_visible_cpu_handle(slot), None);
+        }
+    } else {
+        write_null_cbv_handles(g, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest as usize }, None);
+    }
+}
+
+/// Creates a real native PC D3D12 `CreateConstantBufferView` for a persistent `sga::Buffer` CBV
+/// (`(usage_flags & 0x0004) != 0`), publishing to `HEAP0_GPU` and tracking `NULL_KIND_CBV`
+/// so resource teardown scrubs the slot back to a valid NULL CBV.
+pub fn create_cbv(res_raw: *mut c_void, gpu_va: u64, size_bytes: u64, dest: u64) {
+    if dest < 0x10000 || gpu_va == 0 {
+        return;
+    }
+    if crate::profile::LITE_WINDOW.load(Ordering::Relaxed) {
+        crate::profile::note_new_desc_created(crate::profile::DESC_NEW_CBV);
+    }
+    crate::diag_hang::note_cbv_create(0);
+    let Some(g) = device::gpu() else { return };
+    if (gpu_va & 255) != 0 {
+        static PERS_CBV_UNALIGNED_LOG: AtomicU64 = AtomicU64::new(0);
+        if PERS_CBV_UNALIGNED_LOG.fetch_add(1, Ordering::Relaxed) < 32 {
+            safety::log_line(&format!(
+                "WARN: NativeCBV persistent unaligned gpu_va={gpu_va:#x} size_bytes={size_bytes} dest={dest:#x}"
+            ));
+        }
+    }
+    if size_bytes > 65_536 {
+        static PERS_CBV_OVERSIZE_LOG: AtomicU64 = AtomicU64::new(0);
+        if PERS_CBV_OVERSIZE_LOG.fetch_add(1, Ordering::Relaxed) < 32 {
+            safety::log_line(&format!(
+                "WARN: NativeCBV persistent oversize gpu_va={gpu_va:#x} size_bytes={size_bytes} dest={dest:#x}"
+            ));
+        }
+    }
+    let cbv_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+        BufferLocation: gpu_va & !255,
+        SizeInBytes: ((size_bytes.max(1) + 255) & !255).min(65_536) as u32,
+    };
+    if let Some((heap, slot)) = view_heap_slot(dest) {
+        if let Some(stg) = heap.cpu_staging_handle(slot) {
+            unsafe { g.device.CreateConstantBufferView(Some(&cbv_desc), stg) };
+            heap.publish_pool0_slot(g, slot, stg);
+            track_slot_resource(
+                heap,
+                slot,
+                res_raw as usize,
+                pack_null_info(NULL_KIND_CBV, DXGI_FORMAT_UNKNOWN),
+            );
+        } else {
+            unsafe {
+                g.device
+                    .CreateConstantBufferView(Some(&cbv_desc), heap.gpu_visible_cpu_handle(slot));
+            }
+        }
+    } else {
+        unsafe {
+            g.device.CreateConstantBufferView(
+                Some(&cbv_desc),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest as usize },
+            );
+        }
+        crate::desc_pool::clear_ctx_slot_fast(dest);
+        crate::diag_desc_audit::bump_handle_write(dest);
+    }
 }
 
 #[cfg(test)]

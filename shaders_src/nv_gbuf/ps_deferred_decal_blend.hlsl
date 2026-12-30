@@ -78,8 +78,8 @@ PSOutput PS_DeferredTextured_DecalBlend(PSInput inp)
     ByteAddressBuffer cb_inst_alpha = rage_raw_srv(t1, 0u);  // +0
     ByteAddressBuffer cb_inst       = rage_raw_srv(t1, 1u);  // +32
     ByteAddressBuffer cb_cam        = rage_raw_srv(t1, 3u);  // +96
-    ByteAddressBuffer cb_world      = rage_raw_srv(t1, 5u);  // +160
-    ByteAddressBuffer cb_mat        = rage_raw_srv(t2, 0u);  // +0
+    RageCBV cb_world      = rage_cbv(t1, 5u);  // +160
+    RageCBV cb_mat        = rage_cbv(t2, 0u);  // +0
 
     // Stage 1: Fetch contiguous 5-slot bindless material descriptors (decal layout)
 #if NV_GBUF_SIMPLIFY_DECAL

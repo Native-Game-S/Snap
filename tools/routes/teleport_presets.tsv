@@ -14,7 +14,11 @@
 #   - `living_room`:      Lanto Keys safehouse living-room TV view (matches original `TV` spawn framing)
 #   - `bathroom_mirror`:  Lanto Keys safehouse bathroom mirror view (matches original `BATHROOM` spawn framing)
 #   - `keys_stop_corner`: Lanto Keys (`兰托礁岛`) STOP-sign street intersection facing down the open street
-#   - `city_center`:      Vice City Downtown (`common.rpf/e178` Downtown `West Royale Ave / Route 97` 6-lane corridor)
+#   - `city_center`:      [LEGACY WALL] Vice City Downtown (`West Royale Ave`, faces concrete wall — kept for legacy compat only; do NOT use as main perf benchmark)
+#   - `downtown_night_ave`:       [HEAVY MAIN] Vice City Downtown commercial avenue at night (open street, headlights, neon palms, peds, skyline, local-light volumetrics; from real playtest session_20261230_004228)
+#   - `downtown_night_rain`:      [HEAVY MAX]  Same Downtown commercial avenue in heavy rainstorm (weather=10, rain=1.0: wet reflections + puddles + rain + night local lights)
+#   - `bayside_waterfront_dusk`:  [HEAVY]      Bayside waterfront promenade at night (water reflections, warm restaurant light sea, lit skyline; from real playtest session_20261229_174643)
+#   - `peacock_highway_overlook`: [HEAVY]      Peacock Bay multi-lane highway viaduct facing downtown skyline & dense foliage (from real playtest session_20261229_101437)
 #   - `lanto_shore`:      Lanto Keys (`兰托礁岛`) Brian's wooden dock overlooking Gambit Bay shoreline & water
 #   - `keys_bridge`:      Keys overseas causeway (`跨海大桥`) highway deck looking across ocean & shoreline
 #   - `lanto_underwater`: Lanto Keys shallow bay submerged underwater
@@ -28,6 +32,10 @@ bathroom_mirror   -2347.539  -5533.996  5.983   -22.96   -4.80  50.0  13:45   ke
 keys_stop_corner  -2329.000  -5547.500  1.937  -125.00   -1.50  50.0  13:45   keep     1     -125.00
 city_center        -649.600   -195.000  2.380   178.00    1.00  50.0  13:45   keep     1      178.00
 city_civic         -681.530     37.000  2.263  -177.00    0.00  50.0  13:45   keep     1     -177.00
+downtown_night_ave        -487.517     21.241  2.518     8.36   -7.98  50.0  19:11     58     1        8.36
+downtown_night_rain       -487.517     21.241  2.518     8.36   -7.98  50.0  20:30     10     1        8.36
+bayside_waterfront_dusk   -270.840     54.844  2.381  -171.69   -2.18  50.0  19:11     58     1     -171.21
+peacock_highway_overlook -1558.187  -2399.583  9.692   -24.52  -11.47  50.0  14:21     58     1      -20.92
 lanto_shore       -2370.000  -5517.000  3.000    60.00   -8.00  50.0  13:45   keep     1       60.00
 keys_bridge       -2445.984  -3456.991 24.109   -10.64   -5.00  50.0  13:45   keep     0      -10.64
 lanto_underwater  -2395.000  -5505.000  2.000    60.00   -8.00  50.0  13:45   keep     1       60.00

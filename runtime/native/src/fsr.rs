@@ -62,6 +62,8 @@ pub enum UpscaleMode {
     Fsr,
     /// NVIDIA DLSS Super Resolution / DLAA dispatched directly from RAGE's native upscaler slot.
     Dlss,
+    /// Intel XeSS 3 Super Resolution dispatched directly from RAGE's native upscaler slot.
+    Xess,
 }
 
 impl UpscaleMode {
@@ -71,6 +73,7 @@ impl UpscaleMode {
             Self::Taa2 => "native_taa",
             Self::Fsr => "fsr3",
             Self::Dlss => "dlss",
+            Self::Xess => "xess",
         }
     }
 
@@ -78,6 +81,7 @@ impl UpscaleMode {
         match v {
             1 => Self::Fsr,
             2 => Self::Dlss,
+            3 => Self::Xess,
             _ => Self::Taa2,
         }
     }
@@ -88,9 +92,10 @@ static LIVE_BACKEND: AtomicU32 = AtomicU32::new(BACKEND_NONE);
 const BACKEND_NONE: u32 = 0;
 const BACKEND_FFX: u32 = 1;
 const BACKEND_DLSS: u32 = 2;
+const BACKEND_XESS: u32 = 3;
 
 /// True while RAGE's live external-upscaler slot currently holds an active DLSS context
-/// (remains true across in-flight frames after `set_live_config(Taa2/Fsr)` until
+/// (remains true across in-flight frames after `set_live_config(Taa2/Fsr/Xess)` until
 /// `ExecuteDeviceReset` invokes `upscaler_destroy_ctx`).
 #[inline]
 pub fn is_dlss_live() -> bool {
@@ -99,13 +104,23 @@ pub fn is_dlss_live() -> bool {
 
 /// Non-null sentinel handle stored in `[fsr_obj + 0x128]` while DLSS drives RAGE's external slot.
 static DLSS_CONTEXT_TAG: u8 = 0;
+/// Non-null sentinel handle stored in `[fsr_obj + 0x128]` while XeSS-SR drives RAGE's external slot.
+static XESS_CONTEXT_TAG: u8 = 0;
 
 fn dlss_context() -> *mut c_void {
     (&raw const DLSS_CONTEXT_TAG).cast_mut().cast()
 }
 
+fn xess_context() -> *mut c_void {
+    (&raw const XESS_CONTEXT_TAG).cast_mut().cast()
+}
+
 unsafe fn is_dlss_context_ptr(ptr: *mut c_void) -> bool {
     ptr == dlss_context()
+}
+
+unsafe fn is_xess_context_ptr(ptr: *mut c_void) -> bool {
+    ptr == xess_context()
 }
 
 const RVA_RAGE_IMG_BARRIER_LIMIT: usize = 0x0a94_3ab8;
@@ -242,6 +257,9 @@ pub fn parse_upscale_mode_str(raw: &str) -> Option<UpscaleMode> {
         "" | "taa2" | "taa" | "native" | "off" | "default" | "6" => Some(UpscaleMode::Taa2),
         "fsr" | "fsr3" | "fsr31" | "fsr3.1" | "fsr4" | "7" => Some(UpscaleMode::Fsr),
         "dlss" | "dlaa" => Some(UpscaleMode::Dlss),
+        "xess" | "xess2" | "xess3" | "xess_sr" | "xess-sr" | "xess_aa" | "3" => {
+            Some(UpscaleMode::Xess)
+        }
         _ => None,
     }
 }
@@ -395,7 +413,7 @@ pub fn compute_render_dims(display_w: u32, display_h: u32, scale: f32) -> (u32, 
 pub fn select_mode_from_inputs(requested: UpscaleMode, avail_mask: u8, backend_ready: bool) -> u32 {
     match requested {
         UpscaleMode::Taa2 => RAGE_UPSCALER_TAA2,
-        UpscaleMode::Fsr | UpscaleMode::Dlss => {
+        UpscaleMode::Fsr | UpscaleMode::Dlss | UpscaleMode::Xess => {
             if (avail_mask & AVAIL_BIT_FSR) != 0 && backend_ready {
                 RAGE_UPSCALER_FSR
             } else {
@@ -405,13 +423,14 @@ pub fn select_mode_from_inputs(requested: UpscaleMode, avail_mask: u8, backend_r
     }
 }
 
-/// FSR and DLSS share RAGE's external-upscaler slot, so switching directly between them routes
-/// through one TAA2 teardown frame so RAGE destroys the old context and creates the new one.
+/// FSR, DLSS, and XeSS share RAGE's external-upscaler slot, so switching directly between them
+/// routes through one TAA2 teardown frame so RAGE destroys the old context and creates the new one.
 fn must_recreate_context(requested: UpscaleMode, live_backend: u32) -> bool {
     match requested {
         UpscaleMode::Taa2 => false,
-        UpscaleMode::Fsr => live_backend == BACKEND_DLSS,
-        UpscaleMode::Dlss => live_backend == BACKEND_FFX,
+        UpscaleMode::Fsr => live_backend != BACKEND_NONE && live_backend != BACKEND_FFX,
+        UpscaleMode::Dlss => live_backend != BACKEND_NONE && live_backend != BACKEND_DLSS,
+        UpscaleMode::Xess => live_backend != BACKEND_NONE && live_backend != BACKEND_XESS,
     }
 }
 
@@ -613,6 +632,7 @@ pub fn active_upscaler_osd_info(display_w: u32, display_h: u32) -> (UpscaleMode,
         0 => match requested_upscale_mode() {
             UpscaleMode::Fsr if is_available() => UpscaleMode::Fsr,
             UpscaleMode::Dlss if crate::streamline::dlss_ready() => UpscaleMode::Dlss,
+            UpscaleMode::Xess if crate::xess::sr_ready() => UpscaleMode::Xess,
             _ => UpscaleMode::Taa2,
         },
         _ => UpscaleMode::Taa2,
@@ -627,6 +647,7 @@ pub fn active_upscaler_osd_info(display_w: u32, display_h: u32) -> (UpscaleMode,
 fn active_external_mode() -> UpscaleMode {
     match LIVE_BACKEND.load(Ordering::Relaxed) {
         BACKEND_DLSS => UpscaleMode::Dlss,
+        BACKEND_XESS => UpscaleMode::Xess,
         BACKEND_FFX => UpscaleMode::Fsr,
         _ => requested_upscale_mode(),
     }
@@ -928,9 +949,10 @@ pub fn detected_upscaler_short_tag() -> &'static str {
 pub fn select_upscaler_mode(avail_mask: u8) -> u32 {
     let req = requested_upscale_mode();
     let backend_ok = match req {
-        UpscaleMode::Taa2 => false, // Avoid loading FSR/Streamline DLLs on default native TAA2 runs.
+        UpscaleMode::Taa2 => false, // Avoid loading FSR/Streamline/XeSS DLLs on default native TAA2 runs.
         UpscaleMode::Fsr => is_available(),
         UpscaleMode::Dlss => crate::streamline::dlss_ready(),
+        UpscaleMode::Xess => crate::xess::sr_ready(),
     };
     let chosen = if must_recreate_context(req, LIVE_BACKEND.load(Ordering::Acquire)) {
         RAGE_UPSCALER_TAA2
@@ -944,6 +966,7 @@ pub fn select_upscaler_mode(avail_mask: u8) -> u32 {
             "[NativeUpscale] select_upscaler_mode: req={req:?} avail_mask={avail_mask:#04x} backend_ok={backend_ok} -> mode={chosen} ({})",
             match (chosen == RAGE_UPSCALER_FSR, req) {
                 (true, UpscaleMode::Dlss) => "DLSS",
+                (true, UpscaleMode::Xess) => "XeSS",
                 (true, _) => "FSR",
                 _ => "TAA2",
             }
@@ -1012,6 +1035,15 @@ pub fn active_upscaler_summary(display_w: u32, display_h: u32) -> String {
             "UNAVAILABLE"
         };
         format!("{state}({})", fg_mode.as_str())
+    } else if fg_mode.is_xefg() {
+        let state = if crate::xess::xefg_live().0 {
+            "ON"
+        } else if crate::xess::xefg_swapchain_active() {
+            "ARMED"
+        } else {
+            "UNAVAILABLE"
+        };
+        format!("{state}({})", fg_mode.as_str())
     } else if crate::framegen::is_actively_generating() {
         let (fg_maj, fg_ver) = crate::framegen::detected_fg_version();
         match (fg_maj, fg_ver.is_empty()) {
@@ -1046,6 +1078,14 @@ pub fn active_upscaler_summary(display_w: u32, display_h: u32) -> String {
             "Render={rw}x{rh} ({}, {:.2}%), Upscaler={tag}, FrameGen={fg_str}",
             cfg.label,
             cfg.scale * 100.0
+        )
+    } else if mode == RAGE_UPSCALER_FSR && active_external_mode() == UpscaleMode::Xess {
+        let tag = if (rw, rh) == (display_w, display_h) { "XeSS-AA" } else { "XeSS" };
+        format!(
+            "Render={rw}x{rh} ({}, {:.2}%), Upscaler={tag}({}), FrameGen={fg_str}",
+            cfg.label,
+            cfg.scale * 100.0,
+            crate::xess::sr_version_str()
         )
     } else if mode == RAGE_UPSCALER_FSR {
         let (fsr_maj, fsr_ver) = detected_upscaler_version();
@@ -1282,37 +1322,60 @@ unsafe fn rage_view_res_and_dims(view: *const u8) -> (*mut c_void, (u32, u32)) {
     }
 }
 
-/// Build-time hook at `FSR::Create` (`0x028ef22f`): creates a native DLSS upscaler context
-/// directly inside RAGE's `FSR` object without constructing any FFX descriptors.
-/// Returns `1` if handled by DLSS, `0` to continue into stock AMD FSR creation.
+/// Build-time hook at `FSR::Create` (`0x028ef22f`): creates a native DLSS or Intel XeSS-SR
+/// upscaler context directly inside RAGE's `FSR` object without constructing any FFX descriptors.
+/// Returns `1` if handled by DLSS/XeSS, `0` to continue into stock AMD FSR creation.
 pub unsafe fn dlss_try_create(fsr_obj: *mut u8) -> u32 {
-    if fsr_obj.is_null()
-        || requested_upscale_mode() != UpscaleMode::Dlss
-        || !crate::streamline::dlss_ready()
-    {
+    if fsr_obj.is_null() {
         return 0;
     }
-    CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
-    unsafe {
-        let rw = *(fsr_obj.add(0xf8) as *const u32);
-        let rh = *(fsr_obj.add(0xfc) as *const u32);
-        let dw = *(fsr_obj.add(0x100) as *const u32);
-        let dh = *(fsr_obj.add(0x104) as *const u32);
-        let hdr = *fsr_obj.add(0x145) != 0;
-        let phases = crate::streamline::jitter_phase_count(rw, dw);
-        *(fsr_obj.add(0x10c) as *mut i32) = phases;
-        *(fsr_obj.add(0x128) as *mut *mut c_void) = dlss_context();
-        LIVE_BACKEND.store(BACKEND_DLSS, Ordering::Release);
-        CREATE_OK.fetch_add(1, Ordering::Relaxed);
-        safety::log_line(&format!(
-            "[NativeUpscale] DLSS native context created: render={rw}x{rh} display={dw}x{dh} phases={phases} hdr={hdr}"
-        ));
+    let req = requested_upscale_mode();
+    if req == UpscaleMode::Dlss && crate::streamline::dlss_ready() {
+        CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        unsafe {
+            let rw = *(fsr_obj.add(0xf8) as *const u32);
+            let rh = *(fsr_obj.add(0xfc) as *const u32);
+            let dw = *(fsr_obj.add(0x100) as *const u32);
+            let dh = *(fsr_obj.add(0x104) as *const u32);
+            let hdr = *fsr_obj.add(0x145) != 0;
+            let phases = crate::streamline::jitter_phase_count(rw, dw);
+            *(fsr_obj.add(0x10c) as *mut i32) = phases;
+            *(fsr_obj.add(0x128) as *mut *mut c_void) = dlss_context();
+            LIVE_BACKEND.store(BACKEND_DLSS, Ordering::Release);
+            CREATE_OK.fetch_add(1, Ordering::Relaxed);
+            safety::log_line(&format!(
+                "[NativeUpscale] DLSS native context created: render={rw}x{rh} display={dw}x{dh} phases={phases} hdr={hdr}"
+            ));
+        }
+        return 1;
     }
-    1
+    if req == UpscaleMode::Xess && crate::xess::sr_ready() {
+        CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        unsafe {
+            let rw = *(fsr_obj.add(0xf8) as *const u32);
+            let rh = *(fsr_obj.add(0xfc) as *const u32);
+            let dw = *(fsr_obj.add(0x100) as *const u32);
+            let dh = *(fsr_obj.add(0x104) as *const u32);
+            let hdr = *fsr_obj.add(0x145) != 0;
+            if crate::xess::create_sr_context((rw, rh), (dw, dh), hdr) {
+                let phases = crate::streamline::jitter_phase_count(rw, dw);
+                *(fsr_obj.add(0x10c) as *mut i32) = phases;
+                *(fsr_obj.add(0x128) as *mut *mut c_void) = xess_context();
+                LIVE_BACKEND.store(BACKEND_XESS, Ordering::Release);
+                CREATE_OK.fetch_add(1, Ordering::Relaxed);
+                safety::log_line(&format!(
+                    "[NativeUpscale] XeSS-SR native context created: render={rw}x{rh} display={dw}x{dh} phases={phases} hdr={hdr}"
+                ));
+                return 1;
+            }
+            CREATE_ERR.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    0
 }
 
-/// Build-time router at `FSR::Destroy` (`0x028ef512`): destroys DLSS sentinel context natively or
-/// forwards FFX contexts to pure `gta6_native_fsr_destroy`.
+/// Build-time router at `FSR::Destroy` (`0x028ef512`): destroys DLSS/XeSS sentinel contexts natively
+/// or forwards FFX contexts to pure `gta6_native_fsr_destroy`.
 pub unsafe fn upscaler_destroy_ctx(context: *mut *mut c_void, mem_cb: *const c_void) -> u32 {
     if context.is_null() {
         return FFX_API_RETURN_ERROR_PARAMETER;
@@ -1324,11 +1387,19 @@ pub unsafe fn upscaler_destroy_ctx(context: *mut *mut c_void, mem_cb: *const c_v
         safety::log_line("[NativeUpscale] DLSS native context destroyed");
         return FFX_API_RETURN_OK;
     }
+    if unsafe { is_xess_context_ptr(*context) } {
+        DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        LIVE_BACKEND.store(BACKEND_NONE, Ordering::Release);
+        unsafe { *context = std::ptr::null_mut() };
+        crate::xess::destroy_sr_context();
+        safety::log_line("[NativeUpscale] XeSS-SR native context destroyed");
+        return FFX_API_RETURN_OK;
+    }
     unsafe { gta6_native_fsr_destroy(context, mem_cb) }
 }
 
 /// Build-time hook at `FSR::UpdateJitter` (`0x028ef5db`): writes Halton(2,3) jitter directly for
-/// DLSS without constructing FFX jitter query structs. Returns `1` if handled, `0` for FSR.
+/// DLSS and XeSS-SR without constructing FFX jitter query structs. Returns `1` if handled, `0` for FSR.
 pub unsafe fn dlss_try_jitter(
     fsr_obj: *const u8,
     index: i32,
@@ -1338,7 +1409,8 @@ pub unsafe fn dlss_try_jitter(
     if fsr_obj.is_null() || out_x.is_null() || out_y.is_null() {
         return 0;
     }
-    if !unsafe { is_dlss_context_ptr(*(fsr_obj.add(0x128) as *const *mut c_void)) } {
+    let ctx_ptr = unsafe { *(fsr_obj.add(0x128) as *const *mut c_void) };
+    if !unsafe { is_dlss_context_ptr(ctx_ptr) || is_xess_context_ptr(ctx_ptr) } {
         return 0;
     }
     let phases = unsafe { *(fsr_obj.add(0x10c) as *const i32) };
@@ -1350,9 +1422,9 @@ pub unsafe fn dlss_try_jitter(
     1
 }
 
-/// Build-time hook at `FSR::Dispatch` (`0x028eff80`): dispatches DLSS directly from RAGE's native
-/// `sga::ImageView*` / `ID3D12Resource*` pointers and native D3D12 states (ZERO FFX descriptors).
-/// Returns `1` if handled by DLSS (stub then jumps to `0x028f03e0`), `0` to continue AMD FSR.
+/// Build-time hook at `FSR::Dispatch` (`0x028eff80`): dispatches DLSS or XeSS-SR directly from RAGE's
+/// native `sga::ImageView*` / `ID3D12Resource*` pointers and native D3D12 states (ZERO FFX descriptors).
+/// Returns `1` if handled by DLSS/XeSS (stub then jumps to `0x028f03e0`), `0` to continue AMD FSR.
 pub unsafe fn dlss_try_dispatch(
     fsr_obj: *mut u8,
     params: *const u8,
@@ -1362,7 +1434,10 @@ pub unsafe fn dlss_try_dispatch(
     if fsr_obj.is_null() || params.is_null() || sga_ctx.is_null() || jitter_xy.is_null() {
         return 0;
     }
-    if !unsafe { is_dlss_context_ptr(*(fsr_obj.add(0x128) as *const *mut c_void)) } {
+    let ctx_ptr = unsafe { *(fsr_obj.add(0x128) as *const *mut c_void) };
+    let is_dlss = unsafe { is_dlss_context_ptr(ctx_ptr) };
+    let is_xess = !is_dlss && unsafe { is_xess_context_ptr(ctx_ptr) };
+    if !is_dlss && !is_xess {
         return 0;
     }
     let base = crate::big0::exe_base();
@@ -1371,7 +1446,7 @@ pub unsafe fn dlss_try_dispatch(
     }
     // Single-frame deactivation grace: Streamline already deactivated on Present thread while RAGE
     // is about to tear down the external upscaler slot on the next tick.
-    if !crate::streamline::session_live() {
+    if is_dlss && !crate::streamline::session_live() {
         return 1;
     }
 
@@ -1380,7 +1455,7 @@ pub unsafe fn dlss_try_dispatch(
         // 1. Optional exposure texture (`params + 0x30` is direct `sga::Image*`, matching 0x028f008c).
         let exp_img = *(params.add(0x30) as *const *mut u8);
         let auto_exp = *fsr_obj.add(0x146) != 0;
-        let exposure = if !exp_img.is_null() && !auto_exp {
+        let exposure = if is_dlss && !exp_img.is_null() && !auto_exp {
             let tid = *(exp_img.add(0x12) as *const u16);
             let limit = *((base + RVA_RAGE_IMG_BARRIER_LIMIT) as *const u16);
             if tid.wrapping_sub(1) < limit {
@@ -1442,36 +1517,49 @@ pub unsafe fn dlss_try_dispatch(
         let hdr = *fsr_obj.add(0x145) != 0;
         let reset = *params.add(0x3d) != 0;
 
-        let ok = crate::streamline::evaluate_dlss(&crate::streamline::DlssInputs {
-            command_list: cl_raw,
-            color: crate::streamline::Texture {
-                resource: color_res,
-                state: D3D12_STATE_PIXEL_NON_PIXEL_SR,
-            },
-            depth: crate::streamline::Texture {
-                resource: depth_res,
-                state: D3D12_STATE_PIXEL_NON_PIXEL_SR,
-            },
-            motion_vectors: crate::streamline::Texture {
-                resource: mvec_res,
-                state: D3D12_STATE_PIXEL_NON_PIXEL_SR,
-            },
-            exposure,
-            output: crate::streamline::Texture {
-                resource: output_res,
-                state: D3D12_STATE_UAV,
-            },
-            render: render_dims,
-            depth_dims,
-            mvec_dims,
-            upscale: upscale_dims,
-            jitter,
-            mv_scale: (1.0, 1.0),
-            mv_jittered: false,
-            pre_exposure: 1.0,
-            hdr,
-            reset,
-        });
+        let ok = if is_dlss {
+            crate::streamline::evaluate_dlss(&crate::streamline::DlssInputs {
+                command_list: cl_raw,
+                color: crate::streamline::Texture {
+                    resource: color_res,
+                    state: D3D12_STATE_PIXEL_NON_PIXEL_SR,
+                },
+                depth: crate::streamline::Texture {
+                    resource: depth_res,
+                    state: D3D12_STATE_PIXEL_NON_PIXEL_SR,
+                },
+                motion_vectors: crate::streamline::Texture {
+                    resource: mvec_res,
+                    state: D3D12_STATE_PIXEL_NON_PIXEL_SR,
+                },
+                exposure,
+                output: crate::streamline::Texture {
+                    resource: output_res,
+                    state: D3D12_STATE_UAV,
+                },
+                render: render_dims,
+                depth_dims,
+                mvec_dims,
+                upscale: upscale_dims,
+                jitter,
+                mv_scale: (1.0, 1.0),
+                mv_jittered: false,
+                pre_exposure: 1.0,
+                hdr,
+                reset,
+            })
+        } else {
+            crate::xess::evaluate_sr(&crate::xess::XeSrInputs {
+                command_list: cl_raw,
+                color: color_res,
+                depth: depth_res,
+                motion_vectors: mvec_res,
+                output: output_res,
+                render: render_dims,
+                jitter,
+                reset,
+            })
+        };
         if ok {
             DISPATCH_OK.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -1481,19 +1569,26 @@ pub unsafe fn dlss_try_dispatch(
     1
 }
 
-/// Build-time hook at `FSR::GetGpuMemoryUsage` (`0x028f061f`): reports `slDLSSGetState` VRAM
-/// usage cleanly (never leaving RAGE's `[rsp+0x28]` uninitialized). Returns `1` if handled, `0` for FSR.
+/// Build-time hook at `FSR::GetGpuMemoryUsage` (`0x028f061f`): reports `slDLSSGetState` or
+/// `xessGetProperties` VRAM usage cleanly (never leaving RAGE's `[rsp+0x28]` uninitialized).
 pub unsafe fn dlss_try_gpu_mem(fsr_obj: *const u8, out_bytes: *mut u64) -> u32 {
     if fsr_obj.is_null() {
         return 0;
     }
-    if !unsafe { is_dlss_context_ptr(*(fsr_obj.add(0x128) as *const *mut c_void)) } {
-        return 0;
+    let ctx_ptr = unsafe { *(fsr_obj.add(0x128) as *const *mut c_void) };
+    if unsafe { is_dlss_context_ptr(ctx_ptr) } {
+        if !out_bytes.is_null() {
+            unsafe { *out_bytes = crate::streamline::dlss_vram_bytes() };
+        }
+        return 1;
     }
-    if !out_bytes.is_null() {
-        unsafe { *out_bytes = crate::streamline::dlss_vram_bytes() };
+    if unsafe { is_xess_context_ptr(ctx_ptr) } {
+        if !out_bytes.is_null() {
+            unsafe { *out_bytes = crate::xess::sr_vram_bytes() };
+        }
+        return 1;
     }
-    1
+    0
 }
 
 #[cfg(test)]
@@ -1511,8 +1606,10 @@ mod tests {
         assert_eq!(parse_upscale_mode_str("fsr4"), Some(UpscaleMode::Fsr));
         assert_eq!(parse_upscale_mode_str("dlss"), Some(UpscaleMode::Dlss));
         assert_eq!(parse_upscale_mode_str("dlaa"), Some(UpscaleMode::Dlss));
-        assert_eq!(parse_upscale_mode_str("xess"), None);
-        for v in 0..=2 {
+        assert_eq!(parse_upscale_mode_str("xess"), Some(UpscaleMode::Xess));
+        assert_eq!(parse_upscale_mode_str("xess3"), Some(UpscaleMode::Xess));
+        assert_eq!(parse_upscale_mode_str("bogus_up"), None);
+        for v in 0..=3 {
             let m = UpscaleMode::from_u32(v);
             assert_eq!(m as u32, v);
         }

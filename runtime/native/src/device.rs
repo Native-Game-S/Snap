@@ -229,8 +229,10 @@ pub fn init_native_gpu() -> Option<&'static NativeGpu> {
             };
 
             let device2: Option<ID3D12Device2> = created.device.cast().ok();
-            // Strict no-op (0 DLL loads, 0 proxies) when all NVIDIA features are OFF at boot.
+            // Strict no-op (0 DLL loads, 0 proxies) when vendor upscaling/FG/latency features are OFF at boot.
             crate::streamline::boot(&created.device, created.caps.vendor_id, created.caps.is_warp);
+            crate::xess::boot(&created.device, created.caps.vendor_id, created.caps.is_warp);
+            crate::antilag2::boot(&created.device, created.caps.vendor_id, created.caps.is_warp);
             let direct_queue = make_present_queue(&created.device)?;
             let upload_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let tex_copy_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_COPY)?;

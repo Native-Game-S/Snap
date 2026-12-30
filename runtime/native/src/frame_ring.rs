@@ -638,10 +638,25 @@ pub fn dynbuf_adjust_flags(flags: u32) -> u32 {
     if exp_inflight_2() { flags | 2 } else { flags }
 }
 
+thread_local! {
+    /// Set by `dynbuf_update_fence_guard` (Update-thread branch `0x05121597` of
+    /// `sga::DynamicBuffer::Map`) immediately before `sga::Buffer::Map` (`0x05121690`), so
+    /// `buffer::res_map` knows with 100% precision that a `BufClass::StagedDefault` buffer is
+    /// written 1 frame ahead on the Update thread (consumed at `Present #(prev + 2)`).
+    static TLS_UPDATE_DYNBUF_MAP_HINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Consumes the one-shot TLS hint set by `dynbuf_update_fence_guard` right before `res_map`.
+#[inline]
+pub(crate) fn take_update_thread_dynbuf_map_hint() -> bool {
+    TLS_UPDATE_DYNBUF_MAP_HINT.with(|c| c.replace(false))
+}
+
 /// Called ONLY on the Update Thread path (`0x05121597`) of `sga::DynamicBuffer::Map` (`0x05121550`):
 /// when `INFLIGHT_2=1`, ensures GPU Frame `R-1` (slot `(R-1)%3 == (R+2)%3`) has completed before
 /// Update writes to its 3-slot `DynamicBuffer`, then returns `&[0x0abce29c]`.
 pub unsafe fn dynbuf_update_fence_guard() -> *const u32 {
+    TLS_UPDATE_DYNBUF_MAP_HINT.with(|c| c.set(true));
     if exp_inflight_2() {
         let oldest = INFLIGHT_OLDEST_FENCE.swap(u64::MAX, Ordering::AcqRel);
         if oldest != u64::MAX {

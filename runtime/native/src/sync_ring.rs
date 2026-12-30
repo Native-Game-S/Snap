@@ -61,6 +61,7 @@ pub const TAG_OUTDOOR_CAP_SIG: u8 = 15;
 pub const TAG_VID_REC_SIG: u8 = 16;
 pub const TAG_PROBE_SIG: u8 = 17;
 pub const TAG_UPLOAD_EPOCH_WAIT: u8 = 18;
+pub const TAG_BUF_DMA_READER_WAIT: u8 = 19;
 
 // Submission / wait thread states
 pub const THR_IDLE: u32 = 0;
@@ -307,6 +308,7 @@ fn tag_str(tag: u8) -> &'static str {
         TAG_VID_REC_SIG => "vid_rec_sig",
         TAG_PROBE_SIG => "probe_sig",
         TAG_UPLOAD_EPOCH_WAIT => "upload_epoch_wait",
+        TAG_BUF_DMA_READER_WAIT => "buf_dma_rdr_wait",
         _ => "unknown",
     }
 }

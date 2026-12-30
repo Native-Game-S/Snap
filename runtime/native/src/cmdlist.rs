@@ -791,6 +791,17 @@ struct DrawState {
     comp: RootState,
     dirty_gfx_root: bool,
     dirty_comp_root: bool,
+    /// Last bound PC `ID3D12RootSignature*`, root constants, and root SRV VAs per pipeline so
+    /// `flush_bindings` emits only changed constant spans and changed SRV VAs (100% invalidated
+    /// whenever RS changes, `Set*RootSignature` runs, internal native draws run, or `reset_fast`).
+    gfx_bound_rs: usize,
+    comp_bound_rs: usize,
+    gfx_bound_valid: bool,
+    comp_bound_valid: bool,
+    gfx_bound_words: [u32; pipeline::PC_ROOT_WORDS],
+    comp_bound_words: [u32; pipeline::PC_ROOT_WORDS],
+    gfx_bound_srv_va: [u64; crate::g6pr::G6PR_MAX_ROOT_SRVS],
+    comp_bound_srv_va: [u64; crate::g6pr::G6PR_MAX_ROOT_SRVS],
     /// Last compute dispatch's `(cb0[0] = GLOBAL, cb0[1] = LOCAL)` `HEAP0` byte offsets recorded
     /// in `flush_bindings(l, true)` so `PS_T1MaterialDepth` reuses Pass 1B's exact live tables.
     last_comp_cb0_words: [u32; 2],
@@ -860,6 +871,14 @@ impl Default for DrawState {
             comp: RootState::default(),
             dirty_gfx_root: false,
             dirty_comp_root: false,
+            gfx_bound_rs: 0,
+            comp_bound_rs: 0,
+            gfx_bound_valid: false,
+            comp_bound_valid: false,
+            gfx_bound_words: [0; pipeline::PC_ROOT_WORDS],
+            comp_bound_words: [0; pipeline::PC_ROOT_WORDS],
+            gfx_bound_srv_va: [0; crate::g6pr::G6PR_MAX_ROOT_SRVS],
+            comp_bound_srv_va: [0; crate::g6pr::G6PR_MAX_ROOT_SRVS],
             last_comp_cb0_words: [0; 2],
             last_comp_cb0_valid: false,
             ei_arg_slot_va: 0,
@@ -937,6 +956,12 @@ impl DrawState {
         self.comp = RootState::default();
         self.dirty_gfx_root = false;
         self.dirty_comp_root = false;
+        self.gfx_bound_rs = 0;
+        self.comp_bound_rs = 0;
+        self.gfx_bound_valid = false;
+        self.comp_bound_valid = false;
+        self.gfx_bound_srv_va = [0; crate::g6pr::G6PR_MAX_ROOT_SRVS];
+        self.comp_bound_srv_va = [0; crate::g6pr::G6PR_MAX_ROOT_SRVS];
         self.last_comp_cb0_words = [0; 2];
         self.last_comp_cb0_valid = false;
         self.ei_arg_slot_va = 0;
@@ -1420,7 +1445,10 @@ pub fn with_cl4<R>(
     }
     let out = f(cl, cl4);
     unsafe {
-        (*l.state.get()).dirty_comp_root = true;
+        let st = &mut *l.state.get();
+        st.dirty_comp_root = true;
+        st.comp_bound_valid = false;
+        st.comp_bound_rs = 0;
     }
     Some(out)
 }
@@ -1430,6 +1458,16 @@ fn prog_hash_key16(hash: u64) -> [u8; 16] {
     let mut k = [0u8; 16];
     k[0..8].copy_from_slice(&hash.to_le_bytes());
     k
+}
+
+#[inline]
+fn no_root_dedup_enabled() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("GTA6_NO_ROOT_DEDUP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    })
 }
 
 fn flush_bindings(l: &NativeClState, is_compute: bool) {
@@ -1453,23 +1491,71 @@ fn flush_bindings(l: &NativeClState, is_compute: bool) {
             if is_compute {
                 st.comp.words[32] = crate::pc_settings::shader_aa_flags();
             }
-            let (srv_slots, rs) = if is_compute {
-                (&st.comp_srv_slots, &st.comp)
+            let force_full = no_root_dedup_enabled();
+            let ei_va = st.ei_arg_slot_va;
+            let (srv_slots, rs, bound_valid, bound_words, bound_srv_va) = if is_compute {
+                (
+                    &st.comp_srv_slots,
+                    &st.comp,
+                    &mut st.comp_bound_valid,
+                    &mut st.comp_bound_words,
+                    &mut st.comp_bound_srv_va,
+                )
             } else {
-                (&st.gfx_srv_slots, &st.gfx)
+                (
+                    &st.gfx_srv_slots,
+                    &st.gfx,
+                    &mut st.gfx_bound_valid,
+                    &mut st.gfx_bound_words,
+                    &mut st.gfx_bound_srv_va,
+                )
             };
-            let n = pipeline::PC_ROOT_WORDS as u32;
-            if is_compute {
-                cl.SetComputeRoot32BitConstants(0, n, rs.words.as_ptr().cast(), 0);
+            let full_upload = force_full || !*bound_valid;
+            if full_upload {
+                let n = pipeline::PC_ROOT_WORDS as u32;
+                if is_compute {
+                    cl.SetComputeRoot32BitConstants(0, n, rs.words.as_ptr().cast(), 0);
+                } else {
+                    cl.SetGraphicsRoot32BitConstants(0, n, rs.words.as_ptr().cast(), 0);
+                }
+                *bound_words = rs.words;
             } else {
-                cl.SetGraphicsRoot32BitConstants(0, n, rs.words.as_ptr().cast(), 0);
+                let mut first = pipeline::PC_ROOT_WORDS;
+                let mut last = 0usize;
+                for k in 0..pipeline::PC_ROOT_WORDS {
+                    if rs.words[k] != bound_words[k] {
+                        if first == pipeline::PC_ROOT_WORDS {
+                            first = k;
+                        }
+                        last = k;
+                    }
+                }
+                if first <= last {
+                    let cnt = (last - first + 1) as u32;
+                    if is_compute {
+                        cl.SetComputeRoot32BitConstants(
+                            0,
+                            cnt,
+                            rs.words.as_ptr().add(first).cast(),
+                            first as u32,
+                        );
+                    } else {
+                        cl.SetGraphicsRoot32BitConstants(
+                            0,
+                            cnt,
+                            rs.words.as_ptr().add(first).cast(),
+                            first as u32,
+                        );
+                    }
+                    bound_words[first..=last].copy_from_slice(&rs.words[first..=last]);
+                }
             }
             for (i, &slot) in srv_slots.iter().enumerate() {
                 if slot == 0xFF {
                     break;
                 }
                 let va = match slot {
-                    244 => st.ei_arg_slot_va,
+                    244 => ei_va,
                     243 => crate::dxr::blas_geom_meta_gpu_va(),
                     208..=223 => crate::dxr::tlas_inst_meta_gpu_va(rs.tlas[usize::from(slot - 208)]),
                     224..=239 => {
@@ -1482,13 +1568,18 @@ fn flush_bindings(l: &NativeClState, is_compute: bool) {
                 if va == 0 {
                     continue;
                 }
+                if !full_upload && bound_srv_va[i] == va {
+                    continue;
+                }
                 let param_index = 1 + i as u32;
                 if is_compute {
                     cl.SetComputeRootShaderResourceView(param_index, va);
                 } else {
                     cl.SetGraphicsRootShaderResourceView(param_index, va);
                 }
+                bound_srv_va[i] = va;
             }
+            *bound_valid = !force_full;
 
             if is_compute {
                 st.dirty_comp_root = false;
@@ -2101,7 +2192,7 @@ unsafe fn rage_lazy_open_cl(cl_wrap: *mut u8, is_comp: bool) -> *mut c_void {
 /// `ExecuteCommandLists` returns on `sga::SubmissionThread` (per-allocator GPU completion is
 /// tracked on `AllocFvs` and enforced in `gta6_native_alloc_reset` at `0x04e9b578`).
 pub fn cl_reset_rage(cl_ptr: *mut c_void, alloc_ptr: *mut c_void) {
-    let Some(l) = lookup_cl(cl_ptr) else { return };
+    promote_render_thread_priority_once("cl_reset"); let Some(l) = lookup_cl(cl_ptr) else { return };
     let st = unsafe { &mut *l.state.get() };
     st.reset_fast();
     l.needed_tex_seq.store(0, Ordering::Relaxed);
@@ -2546,7 +2637,8 @@ pub unsafe extern "system" fn gta6_native_record_graphics_roots(
     unsafe {
         let prog_hash = program.add(0x68).cast::<u64>().read();
         let slot6 = crate::pipeline::decode_rts0_slot6(program.add(0x7c).cast::<u32>().read());
-        record_roots(ctx, cl, program.add(0x30), dirty, 0x32160, 0x32180, 0xda40, 0x47a48, false, 0, prog_hash, slot6);
+        let cur_rs = program.add(0x80).cast::<usize>().read();
+        record_roots(ctx, cl, program.add(0x30), dirty, 0x32160, 0x32180, 0xda40, 0x47a48, false, 0, prog_hash, slot6, cur_rs);
     }
 }
 
@@ -2563,7 +2655,8 @@ pub unsafe extern "system" fn gta6_native_record_compute_roots(
         let dirty = ctx.add(flags).cast::<u64>().read();
         let prog_hash = program.add(0x18).cast::<u64>().read();
         let slot6 = crate::pipeline::decode_rts0_slot6(program.add(0xe4).cast::<u32>().read());
-        record_roots(ctx, cl, program.add(0xe8), dirty, globals, cache, 0xdac0, constants, true, path_kind, prog_hash, slot6);
+        let cur_rs = program.add(0x118).cast::<usize>().read();
+        record_roots(ctx, cl, program.add(0xe8), dirty, globals, cache, 0xdac0, constants, true, path_kind, prog_hash, slot6, cur_rs);
         let list = lookup_cl(cl).unwrap_or_else(|| panic!("record comp roots: ctx={ctx:p} cl={cl:p}"));
         let state = &mut *list.state.get();
         if asynchronous == 0 {
@@ -2580,7 +2673,7 @@ pub unsafe extern "system" fn gta6_native_record_compute_roots(
 // A group update writes the final PC b0 image directly, shared by every stage.
 #[allow(clippy::too_many_arguments)]
 unsafe fn record_roots(ctx: *mut u8, cl: *mut c_void, groups: *const u8, dirty: u64,
-    globals: usize, cache: usize, views: usize, constants: usize, compute: bool, path_kind: usize, prog_hash: u64, slot6: u8) {
+    globals: usize, cache: usize, views: usize, constants: usize, compute: bool, path_kind: usize, prog_hash: u64, slot6: u8, cur_rs: usize) {
     let audit_on = crate::diag_desc_audit::active();
     if audit_on {
         crate::diag_desc_audit::on_record_roots_enter(path_kind);
@@ -2588,6 +2681,21 @@ unsafe fn record_roots(ctx: *mut u8, cl: *mut c_void, groups: *const u8, dirty: 
     let list = lookup_cl(cl).unwrap_or_else(|| panic!("record roots: ctx={ctx:p} cl={cl:p}"));
     unsafe {
         let state = &mut *list.state.get();
+        if compute {
+            // Compute SetComputeRootSignature (`0x248c373`/`0x248c74a`) sets bits `0x70 << 32` in `dirty`.
+            if cur_rs != state.comp_bound_rs || (dirty & (0x70u64 << 32)) != 0 {
+                state.comp_bound_valid = false;
+                state.comp_bound_rs = cur_rs;
+                state.comp_bound_srv_va = [0; crate::g6pr::G6PR_MAX_ROOT_SRVS];
+            }
+        } else {
+            // Graphics SetGraphicsRootSignature (`0x327c5`) sets bits `0x0f01` in `dirty`.
+            if cur_rs != state.gfx_bound_rs || (dirty & 0x0f00) != 0 {
+                state.gfx_bound_valid = false;
+                state.gfx_bound_rs = cur_rs;
+                state.gfx_bound_srv_va = [0; crate::g6pr::G6PR_MAX_ROOT_SRVS];
+            }
+        }
         let (roots, desc_prof) = if compute {
             (&mut state.comp, &mut state.desc_prof)
         } else {
@@ -3196,6 +3304,10 @@ pub unsafe fn t1_write_material_depth_ps(
     let st = unsafe { &mut *l.state.get() };
     st.dirty_gfx_root = true;
     st.dirty_comp_root = true;
+    st.gfx_bound_valid = false;
+    st.gfx_bound_rs = 0;
+    st.comp_bound_valid = false;
+    st.comp_bound_rs = 0;
     if prof_t1 {
         crate::profile::pass_ts_end_special(cl, &mut st.prof_pass);
     }
@@ -3548,6 +3660,8 @@ pub unsafe fn t2_depth_upscale_ps(src_img: *mut u8, dst_rt: *mut u8, gfx_ctx: *m
     }
     let st = unsafe { &mut *l.state.get() };
     st.dirty_gfx_root = true;
+    st.gfx_bound_valid = false;
+    st.gfx_bound_rs = 0;
     TOTAL_DRAWS.fetch_add(1, Ordering::Relaxed);
     crate::profile::note_d3d_draw();
 
@@ -3773,7 +3887,7 @@ pub extern "system" fn gta6_native_bind_graphics(cl_raw: *mut c_void, mesh: u32)
         if let Some(cap) = st.diag_gfx_cap.take() {
             crate::diag_shader_capture::after_gfx_draw(cl, unsafe { l.cl7() }, cap);
         }
-        if mesh == 0 {
+        if mesh == 0 || crate::diag_shader_capture::gfx_mesh_enabled() {
             st.diag_gfx_cap = crate::diag_shader_capture::before_gfx_draw(
                 cl,
                 unsafe { l.cl7() },
@@ -3907,7 +4021,10 @@ pub extern "system" fn gta6_native_cl_dispatch(cl_raw: *mut c_void, x: u32, y: u
                     *ctx.add(0x32148).cast::<u64>() = 0;
                     *ctx.add(0x32150).cast::<u64>() = 0;
                 }
-                (*l.state.get()).dirty_comp_root = true;
+                let st = &mut *l.state.get();
+                st.dirty_comp_root = true;
+                st.comp_bound_valid = false;
+                st.comp_bound_rs = 0;
             }
         }
     }
@@ -4000,8 +4117,11 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
     if arg_off.saturating_add(stride as u64) > arg_cap {
         return;
     }
-    let safe_max_cnt =
-        max_cnt.min(((arg_cap - arg_off) / (stride as u64)).min(u32::MAX as u64) as u32);
+    let safe_max_cnt = if max_cnt == 1 {
+        1
+    } else {
+        max_cnt.min(((arg_cap - arg_off) / (stride as u64)).min(u32::MAX as u64) as u32)
+    };
     if safe_max_cnt == 0 {
         return;
     }
@@ -4038,13 +4158,15 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
     flush_bindings(l, is_compute);
     let Some(cl) = (unsafe { l.cl() }) else { return };
     if is_compute && ei_arg_slot_va != 0 && !was_dirty_comp {
-        let st = unsafe { &*l.state.get() };
+        let st = unsafe { &mut *l.state.get() };
+        let force_full = no_root_dedup_enabled();
         for (i, &slot) in st.comp_srv_slots.iter().enumerate() {
             if slot == 0xFF {
                 break;
             }
-            if slot == 244 {
+            if slot == 244 && (force_full || !st.comp_bound_valid || st.comp_bound_srv_va[i] != ei_arg_slot_va) {
                 unsafe { cl.SetComputeRootShaderResourceView(1 + i as u32, ei_arg_slot_va) };
+                st.comp_bound_srv_va[i] = ei_arg_slot_va;
             }
         }
     }
@@ -5165,5 +5287,52 @@ mod tests {
         assert_eq!(&raw[0x28..0x2a], &[2, 0]);
         // root_srv_slots must remain untouched.
         assert_eq!(&raw[PC_PROG_SRV_SLOTS_OFF..48], &[244, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+}
+
+/// One-shot per-thread promotion for render-pipeline critical-path threads (Render Workers,
+/// RenderThread, SubmissionThread, MainThread) from `THREAD_PRIORITY_NORMAL (0)` to
+/// `THREAD_PRIORITY_ABOVE_NORMAL (1)` so they are never starved behind RAGE's 14 NORMAL job
+/// workers or BELOW_NORMAL background decompressors while staying strictly below HIGHEST /
+/// TIME_CRITICAL audio threads. Diagnostic kill-switch: `GTA6_NO_RENDER_PRIO=1`.
+#[inline(always)]
+pub(crate) fn promote_render_thread_priority_once(tag: &'static str) {
+    thread_local! {
+        static RENDER_PRIO_CHECKED: Cell<bool> = const { Cell::new(false) };
+    }
+    if RENDER_PRIO_CHECKED.with(|c| c.get()) {
+        return;
+    }
+    promote_render_thread_priority_slow(tag);
+    RENDER_PRIO_CHECKED.with(|c| c.set(true));
+}
+
+#[cold]
+fn promote_render_thread_priority_slow(tag: &'static str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    static LOG_CNT: AtomicU32 = AtomicU32::new(0);
+    if *DISABLED.get_or_init(|| {
+        std::env::var("GTA6_NO_RENDER_PRIO")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    }) {
+        return;
+    }
+    unsafe {
+        let h = GetCurrentThread();
+        let cur = GetThreadPriority(h);
+        if cur == THREAD_PRIORITY_NORMAL {
+            let ok = SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
+            let tid = GetCurrentThreadId();
+            if LOG_CNT.fetch_add(1, Ordering::Relaxed) < 16 {
+                safety::log_line(&format!(
+                    "[RENDER_PRIO] tid={tid} tag={tag} prio={cur}->{THREAD_PRIORITY_ABOVE_NORMAL} ok={ok}"
+                ));
+            }
+        }
     }
 }

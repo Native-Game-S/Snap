@@ -54,11 +54,32 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// Compact boolean operation that constructed a [`Bool`] node.
+///
+/// Every operand strictly precedes the node in creation order (`arg.0 < node.0`)
+/// and has support contained in the node's ROBDD support, so traversing `expr`
+/// is strictly acyclic, SSA-dominance-safe, and semantically identical to the
+/// canonical ROBDD on every truth assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolOp {
+    And(Bool, Bool),
+    Or(Bool, Bool),
+    Not(Bool),
+    Xor(Bool, Bool),
+    Ite(Bool, Bool, Bool),
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
+    /// Optional compact DAG expression for each node, parallel to `nodes`.
+    expr: Vec<Option<BoolOp>>,
+    /// Bitmask of atoms (`v < 128`) in each node's exact ROBDD support.
+    support_lo: Vec<u128>,
+    /// True when every atom in each node's ROBDD support has `v < 128`.
+    support_exact: Vec<bool>,
     unique: Map<(u32, Bool, Bool), Bool>,
     memo: Map<(Bool, Bool, Bool), Bool>,
     atoms: Vec<Atom>,
@@ -120,6 +141,9 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
+            expr: vec![None, None],
+            support_lo: vec![0, 0],
+            support_exact: vec![true, true],
             unique: Map::default(),
             memo: Map::default(),
             atoms: Vec::new(),
@@ -134,6 +158,11 @@ impl Bools {
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+    }
+
+    /// Compact boolean operation that built `b`, if one was recorded.
+    pub fn expr(&self, b: Bool) -> Option<BoolOp> {
+        self.expr[b.0 as usize]
     }
 
     /// The atoms `b` depends on, in variable order.
@@ -180,10 +209,62 @@ impl Bools {
             self.overflow = true;
             return Bool::FALSE;
         }
+        let exact = v < 128
+            && self.support_exact[lo.0 as usize]
+            && self.support_exact[hi.0 as usize];
+        let mask = if exact {
+            (1u128 << v) | self.support_lo[lo.0 as usize] | self.support_lo[hi.0 as usize]
+        } else {
+            0
+        };
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
+        self.expr.push(None);
+        self.support_lo.push(mask);
+        self.support_exact.push(exact);
         self.unique.insert((v, lo, hi), b);
         b
+    }
+
+    fn is_literal(&self, b: Bool) -> bool {
+        matches!(
+            self.nodes[b.0 as usize],
+            (TERMINAL, _, _) | (_, Bool::FALSE, Bool::TRUE) | (_, Bool::TRUE, Bool::FALSE)
+        )
+    }
+
+    fn support_subset(&self, sub: Bool, sup: Bool) -> bool {
+        if sub == sup || sub == Bool::FALSE || sub == Bool::TRUE {
+            return true;
+        }
+        if self.support_exact[sub.0 as usize] && self.support_exact[sup.0 as usize] {
+            return (self.support_lo[sub.0 as usize] & !self.support_lo[sup.0 as usize]) == 0;
+        }
+        let mut sup_vars = self.vars(sup);
+        sup_vars.sort_unstable();
+        self.vars(sub)
+            .into_iter()
+            .all(|v| sup_vars.binary_search(&v).is_ok())
+    }
+
+    fn record_expr(&mut self, r: Bool, op: BoolOp) {
+        if self.expr[r.0 as usize].is_some() || self.is_literal(r) {
+            return;
+        }
+        let ok = |arg: Bool| {
+            arg != Bool::FALSE
+                && arg != Bool::TRUE
+                && arg.0 < r.0
+                && self.support_subset(arg, r)
+        };
+        let valid = match op {
+            BoolOp::Not(a) => ok(a),
+            BoolOp::And(a, b) | BoolOp::Or(a, b) | BoolOp::Xor(a, b) => ok(a) && ok(b),
+            BoolOp::Ite(f, g, h) => ok(f) && ok(g) && ok(h),
+        };
+        if valid {
+            self.expr[r.0 as usize] = Some(op);
+        }
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -218,20 +299,48 @@ impl Bools {
     }
 
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        let r = self.ite(a, b, Bool::FALSE);
+        self.record_expr(r, BoolOp::And(a, b));
+        r
     }
 
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        let r = self.ite(a, Bool::TRUE, b);
+        self.record_expr(r, BoolOp::Or(a, b));
+        r
     }
 
     fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        let r = self.ite(a, Bool::FALSE, Bool::TRUE);
+        self.record_expr(r, BoolOp::Not(a));
+        r
     }
 
     fn xor(&mut self, a: Bool, b: Bool) -> Bool {
         let nb = self.not(b);
-        self.ite(a, nb, b)
+        let r = self.ite(a, nb, b);
+        self.record_expr(r, BoolOp::Xor(a, b));
+        r
+    }
+
+    fn cselect(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        match (g, h) {
+            (Bool::TRUE, _) => self.or(f, h),
+            (_, Bool::FALSE) => self.and(f, g),
+            (Bool::FALSE, _) => {
+                let nf = self.not(f);
+                self.and(nf, h)
+            }
+            (_, Bool::TRUE) => {
+                let nf = self.not(f);
+                self.or(nf, g)
+            }
+            _ => {
+                let r = self.ite(f, g, h);
+                self.record_expr(r, BoolOp::Ite(f, g, h));
+                r
+            }
+        }
     }
 
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
@@ -337,9 +446,74 @@ impl Bools {
         found
     }
 
-    fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+    /// Read-only ROBDD implication check (`a & !b == FALSE`) without creating nodes.
+    fn implies_ro(
+        &self,
+        a: Bool,
+        b: Bool,
+        memo: &mut Map<(Bool, Bool), bool>,
+        budget: &mut usize,
+    ) -> Option<bool> {
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return Some(true);
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return Some(false);
+        }
+        if let Some(&r) = memo.get(&(a, b)) {
+            return Some(r);
+        }
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let v = top(a).min(top(b));
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        let r = match self.implies_ro(a0, b0, memo, budget)? {
+            false => false,
+            true => self.implies_ro(a1, b1, memo, budget)?,
+        };
+        memo.insert((a, b), r);
+        Some(r)
+    }
+
+    /// Read-only ROBDD disjointness check (`a & b == FALSE`) without creating nodes.
+    fn disjoint_ro(
+        &self,
+        a: Bool,
+        b: Bool,
+        memo: &mut Map<(Bool, Bool), bool>,
+        budget: &mut usize,
+    ) -> Option<bool> {
+        if a == Bool::FALSE || b == Bool::FALSE {
+            return Some(true);
+        }
+        if a == Bool::TRUE || b == Bool::TRUE || a == b {
+            return Some(false);
+        }
+        if let Some(&r) = memo.get(&(a, b)) {
+            return Some(r);
+        }
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let v = top(a).min(top(b));
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        let r = match self.disjoint_ro(a0, b0, memo, budget)? {
+            false => false,
+            true => self.disjoint_ro(a1, b1, memo, budget)?,
+        };
+        memo.insert((a, b), r);
+        Some(r)
+    }
+
+    fn implies(&self, a: Bool, b: Bool) -> bool {
+        let mut budget = usize::MAX;
+        self.implies_ro(a, b, &mut Map::default(), &mut budget)
+            .expect("unbounded implies_ro")
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -381,18 +555,215 @@ impl Bools {
         r
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
-            } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
-            }
+    /// `b` simplified assuming `known` holds in every active lane.
+    ///
+    /// Preserves exact equivalence with `b` whenever `known` holds, never
+    /// introduces atoms outside `support(b)`, and preserves compact [`BoolOp`]
+    /// DAGs through simplification.
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
         }
-        b
+        let mut imp_memo = Map::default();
+        let mut disj_memo = Map::default();
+        let mut simp_memo = Map::default();
+        let mut atom_forced = Map::default();
+        self.simplify_under(
+            b,
+            known,
+            &mut imp_memo,
+            &mut disj_memo,
+            &mut simp_memo,
+            &mut atom_forced,
+        )
+    }
+
+    fn simplify_under(
+        &mut self,
+        b: Bool,
+        known: Bool,
+        imp_memo: &mut Map<(Bool, Bool), bool>,
+        disj_memo: &mut Map<(Bool, Bool), bool>,
+        simp_memo: &mut Map<Bool, Bool>,
+        atom_forced: &mut Map<u32, Option<bool>>,
+    ) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE {
+            return b;
+        }
+        if let Some(&r) = simp_memo.get(&b) {
+            return r;
+        }
+        const STEP_BUDGET: usize = 4096;
+        let mut budget = STEP_BUDGET;
+        if self.implies_ro(known, b, imp_memo, &mut budget) == Some(true) {
+            simp_memo.insert(b, Bool::TRUE);
+            return Bool::TRUE;
+        }
+        let mut budget = STEP_BUDGET;
+        if self.disjoint_ro(known, b, disj_memo, &mut budget) == Some(true) {
+            simp_memo.insert(b, Bool::FALSE);
+            return Bool::FALSE;
+        }
+        let r = if let Some(op) = self.expr[b.0 as usize] {
+            match op {
+                BoolOp::Not(x) => {
+                    let x2 = self.simplify_under(
+                        x,
+                        known,
+                        imp_memo,
+                        disj_memo,
+                        simp_memo,
+                        atom_forced,
+                    );
+                    if x2 == x { b } else { self.not(x2) }
+                }
+                BoolOp::And(x, y) => {
+                    let x2 = self.simplify_under(
+                        x,
+                        known,
+                        imp_memo,
+                        disj_memo,
+                        simp_memo,
+                        atom_forced,
+                    );
+                    if x2 == Bool::FALSE {
+                        Bool::FALSE
+                    } else {
+                        let y2 = self.simplify_under(
+                            y,
+                            known,
+                            imp_memo,
+                            disj_memo,
+                            simp_memo,
+                            atom_forced,
+                        );
+                        if x2 == x && y2 == y {
+                            b
+                        } else {
+                            self.and(x2, y2)
+                        }
+                    }
+                }
+                BoolOp::Or(x, y) => {
+                    let x2 = self.simplify_under(
+                        x,
+                        known,
+                        imp_memo,
+                        disj_memo,
+                        simp_memo,
+                        atom_forced,
+                    );
+                    if x2 == Bool::TRUE {
+                        Bool::TRUE
+                    } else {
+                        let y2 = self.simplify_under(
+                            y,
+                            known,
+                            imp_memo,
+                            disj_memo,
+                            simp_memo,
+                            atom_forced,
+                        );
+                        if x2 == x && y2 == y {
+                            b
+                        } else {
+                            self.or(x2, y2)
+                        }
+                    }
+                }
+                BoolOp::Xor(x, y) => {
+                    let x2 = self.simplify_under(
+                        x,
+                        known,
+                        imp_memo,
+                        disj_memo,
+                        simp_memo,
+                        atom_forced,
+                    );
+                    let y2 = self.simplify_under(
+                        y,
+                        known,
+                        imp_memo,
+                        disj_memo,
+                        simp_memo,
+                        atom_forced,
+                    );
+                    if x2 == x && y2 == y {
+                        b
+                    } else {
+                        self.xor(x2, y2)
+                    }
+                }
+                BoolOp::Ite(f, g, h) => {
+                    let f2 = self.simplify_under(
+                        f,
+                        known,
+                        imp_memo,
+                        disj_memo,
+                        simp_memo,
+                        atom_forced,
+                    );
+                    if f2 == Bool::TRUE {
+                        self.simplify_under(g, known, imp_memo, disj_memo, simp_memo, atom_forced)
+                    } else if f2 == Bool::FALSE {
+                        self.simplify_under(h, known, imp_memo, disj_memo, simp_memo, atom_forced)
+                    } else {
+                        let g2 = self.simplify_under(
+                            g,
+                            known,
+                            imp_memo,
+                            disj_memo,
+                            simp_memo,
+                            atom_forced,
+                        );
+                        let h2 = self.simplify_under(
+                            h,
+                            known,
+                            imp_memo,
+                            disj_memo,
+                            simp_memo,
+                            atom_forced,
+                        );
+                        if f2 == f && g2 == g && h2 == h {
+                            b
+                        } else {
+                            self.cselect(f2, g2, h2)
+                        }
+                    }
+                }
+            }
+        } else if self.is_literal(b) {
+            b
+        } else {
+            // Node built without a `BoolOp` (e.g. from `forget`): restrict atoms forced by `known`.
+            let mut cur = b;
+            for v in self.vars(b) {
+                let forced = if let Some(&f) = atom_forced.get(&v) {
+                    f
+                } else {
+                    let x = self.mk(v, Bool::FALSE, Bool::TRUE);
+                    let mut b1 = STEP_BUDGET;
+                    let f = if self.implies_ro(known, x, imp_memo, &mut b1) == Some(true) {
+                        Some(true)
+                    } else {
+                        let mut b2 = STEP_BUDGET;
+                        if self.disjoint_ro(known, x, disj_memo, &mut b2) == Some(true) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    };
+                    atom_forced.insert(v, f);
+                    f
+                };
+                if let Some(val) = forced {
+                    cur = self.restrict(cur, v, val, &mut Map::default());
+                }
+            }
+            cur
+        };
+        simp_memo.insert(b, r);
+        r
     }
 }
 
@@ -427,6 +798,10 @@ pub struct Structured {
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: HashMap<Value, Bool>,
+    /// Per `(block, inst_index)` simplified lane mask for mask-reading VALU
+    /// instructions (`v_cndmask_b32`, `v_div_fmas_*`, `v_*_co_ci_*`), simplified
+    /// under the instruction's active-lane condition (`execs[n][i]` and `cond[n]`).
+    pub inst_masks: HashMap<(usize, usize), Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
@@ -840,9 +1215,6 @@ impl<'a> Lanes<'a> {
                 },
             })
             .collect();
-        if self.b.overflow {
-            return Err(TOO_LARGE);
-        }
         // Exports go by low dword. A low dword read with two high dwords
         // (one rewritten alone) names no one mask: it is left out, so
         // lowering refuses what reads it instead of taking the other
@@ -857,8 +1229,45 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        let masks: HashMap<Value, Bool> = self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect();
+        let mut inst_masks = HashMap::new();
+        for (n, block) in blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let Fields::Valu(v) = &inst.fields else {
+                    continue;
+                };
+                let name = inst.name();
+                let mv = if name == "v_cndmask_b32" || name.contains("_co_ci_") {
+                    match v.src.get(2) {
+                        Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                            inst.read(Reg::S(code))
+                        }
+                        _ => None,
+                    }
+                } else if matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64") {
+                    inst.read(Reg::S(VCC))
+                } else {
+                    None
+                };
+                let Some(&m) = mv.and_then(|val| masks.get(&val)) else {
+                    continue;
+                };
+                let mut simp = m;
+                if let Some(e) = execs[n][i] {
+                    simp = self.b.given(simp, e);
+                }
+                simp = self.b.given(simp, cond[n]);
+                if simp != m {
+                    inst_masks.insert((n, i), simp);
+                }
+            }
+        }
+        if self.b.overflow {
+            return Err(TOO_LARGE);
+        }
         Ok(Structured {
-            masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            masks,
+            inst_masks,
             highs: self
                 .masks
                 .keys()
@@ -1235,7 +1644,7 @@ impl<'a> Lanes<'a> {
                 } else {
                     let born = self.born(scc);
                     let u = self.b.atom(Atom::Uniform(scc), born);
-                    (self.b.ite(u, a, c), None)
+                    (self.b.cselect(u, a, c), None)
                 }
             }
             "andn2"
@@ -2064,5 +2473,223 @@ mod tests {
             Bool::FALSE,
             "after s_and(exec, entry_exec) clears helpers, s_andn2(exec, entry_exec) must fold to FALSE"
         );
+    }
+
+    fn eval_bdd(b: &Bools, node: Bool, assign: u32) -> bool {
+        let mut cur = node;
+        while let Some((atom, lo, hi)) = b.node(cur) {
+            let idx = match atom {
+                Atom::Constant(k) => (k - 2) as u32,
+                _ => panic!("unexpected atom {atom:?}"),
+            };
+            cur = if (assign >> idx) & 1 != 0 { hi } else { lo };
+        }
+        cur == Bool::TRUE
+    }
+
+    fn eval_dag(b: &Bools, node: Bool, assign: u32) -> bool {
+        if node == Bool::FALSE {
+            return false;
+        }
+        if node == Bool::TRUE {
+            return true;
+        }
+        if let Some(op) = b.expr(node) {
+            match op {
+                BoolOp::Not(x) => !eval_dag(b, x, assign),
+                BoolOp::And(x, y) => eval_dag(b, x, assign) && eval_dag(b, y, assign),
+                BoolOp::Or(x, y) => eval_dag(b, x, assign) || eval_dag(b, y, assign),
+                BoolOp::Xor(x, y) => eval_dag(b, x, assign) ^ eval_dag(b, y, assign),
+                BoolOp::Ite(f, g, h) => {
+                    if eval_dag(b, f, assign) {
+                        eval_dag(b, g, assign)
+                    } else {
+                        eval_dag(b, h, assign)
+                    }
+                }
+            }
+        } else {
+            let (atom, lo, hi) = b.node(node).expect("non-constant");
+            let idx = match atom {
+                Atom::Constant(k) => (k - 2) as u32,
+                _ => panic!("unexpected atom {atom:?}"),
+            };
+            if (assign >> idx) & 1 != 0 {
+                eval_dag(b, hi, assign)
+            } else {
+                eval_dag(b, lo, assign)
+            }
+        }
+    }
+
+    fn count_dag_nodes(b: &Bools, root: Bool) -> usize {
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        let mut ops = 0usize;
+        while let Some(x) = stack.pop() {
+            if x == Bool::FALSE || x == Bool::TRUE || !seen.insert(x) {
+                continue;
+            }
+            if let Some(op) = b.expr(x) {
+                ops += 1;
+                match op {
+                    BoolOp::Not(a) => stack.push(a),
+                    BoolOp::And(a, c) | BoolOp::Or(a, c) | BoolOp::Xor(a, c) => {
+                        stack.push(a);
+                        stack.push(c);
+                    }
+                    BoolOp::Ite(f, g, h) => {
+                        stack.push(f);
+                        stack.push(g);
+                        stack.push(h);
+                    }
+                }
+            } else if let Some((_, lo, hi)) = b.node(x) {
+                if (lo, hi) != (Bool::FALSE, Bool::TRUE) {
+                    ops += 1;
+                    if (lo, hi) != (Bool::TRUE, Bool::FALSE) {
+                        stack.push(lo);
+                        stack.push(hi);
+                    }
+                }
+            }
+        }
+        ops
+    }
+
+    fn count_bdd_nodes(b: &Bools, root: Bool) -> usize {
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        let mut ops = 0usize;
+        while let Some(x) = stack.pop() {
+            if x == Bool::FALSE || x == Bool::TRUE || !seen.insert(x) {
+                continue;
+            }
+            if let Some((_, lo, hi)) = b.node(x) {
+                if (lo, hi) != (Bool::FALSE, Bool::TRUE) {
+                    ops += 1;
+                    if (lo, hi) != (Bool::TRUE, Bool::FALSE) {
+                        stack.push(lo);
+                        stack.push(hi);
+                    }
+                }
+            }
+        }
+        ops
+    }
+
+    #[test]
+    fn bool_op_dag_collapses_cube_face_explosion_and_given_eliminates_exec() {
+        // Non-interleaved variable order (`a0..a5` then `b0..b5`) blows up
+        // `!((a0 & b0) | ... | (a5 & b5))` to O(2^6) ROBDD nodes, while the
+        // compact `BoolOp` DAG stays O(6) and `given(exec & cmp, exec)` -> `cmp`.
+        let mut b = Bools::new();
+        let a: Vec<Bool> = (0..6).map(|i| b.atom(Atom::Constant(i + 2), 0)).collect();
+        let c: Vec<Bool> = (6..12).map(|i| b.atom(Atom::Constant(i + 2), 0)).collect();
+        let mut acc = Bool::FALSE;
+        for i in 0..6 {
+            let p = b.and(a[i], c[i]);
+            acc = b.or(acc, p);
+        }
+        let exec = b.not(acc);
+        let cmp = b.atom(Atom::Constant(14), 0);
+        let masked = b.and(exec, cmp);
+
+        let bdd_exec = count_bdd_nodes(&b, exec);
+        let dag_exec = count_dag_nodes(&b, exec);
+        assert!(bdd_exec >= 60, "expected ROBDD blowup, got {bdd_exec}");
+        assert!(dag_exec <= 13, "expected compact DAG, got {dag_exec}");
+
+        let bdd_masked = count_bdd_nodes(&b, masked);
+        let dag_masked = count_dag_nodes(&b, masked);
+        assert!(bdd_masked >= 60, "expected masked ROBDD blowup, got {bdd_masked}");
+        assert!(dag_masked <= 14, "expected compact masked DAG, got {dag_masked}");
+
+        // Exhaustive truth-table equivalence across all 2^13 = 8192 assignments.
+        for assign in 0..(1u32 << 13) {
+            assert_eq!(eval_dag(&b, exec, assign), eval_bdd(&b, exec, assign));
+            assert_eq!(eval_dag(&b, masked, assign), eval_bdd(&b, masked, assign));
+        }
+
+        // `given(exec & cmp, exec)` must collapse to just `cmp`!
+        let simp = b.given(masked, exec);
+        assert_eq!(simp, cmp, "expected exec & cmp given exec to simplify to cmp");
+        assert_eq!(b.given(acc, exec), Bool::FALSE);
+    }
+
+    #[test]
+    fn bool_op_random_equivalence_acyclicity_dominance_and_given() {
+        let mut b = Bools::new();
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut f: Vec<Bool> = (0..10).map(|i| b.atom(Atom::Constant(i + 2), 0)).collect();
+        f.extend([Bool::FALSE, Bool::TRUE]);
+
+        // Cancellation test: `(x | y) & (!x | y) == y` must never reference `x`.
+        let nx = b.not(f[0]);
+        let p1 = b.or(f[0], f[1]);
+        let p2 = b.or(nx, f[1]);
+        let cancelled = b.and(p1, p2);
+        assert_eq!(cancelled, f[1]);
+        assert!(b.expr(cancelled).is_none());
+
+        for _ in 0..140 {
+            let x = f[next(f.len())];
+            let y = f[next(f.len())];
+            let z = f[next(f.len())];
+            let made = match next(5) {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.xor(x, y),
+                3 => b.not(x),
+                _ => b.cselect(x, y, z),
+            };
+            f.push(made);
+        }
+
+        // Verify strict acyclicity and support containment for every recorded expr.
+        for id in 0..b.nodes.len() {
+            let node = Bool(id as u32);
+            if let Some(op) = b.expr(node) {
+                let args: Vec<Bool> = match op {
+                    BoolOp::Not(a) => vec![a],
+                    BoolOp::And(a, c) | BoolOp::Or(a, c) | BoolOp::Xor(a, c) => vec![a, c],
+                    BoolOp::Ite(c, t, e) => vec![c, t, e],
+                };
+                for arg in args {
+                    assert!(arg.0 < node.0, "cycle or non-decreasing edge {arg:?} -> {node:?}");
+                    assert!(b.support_subset(arg, node), "support leak {arg:?} -> {node:?}");
+                }
+            }
+        }
+
+        // Verify exact truth-table equality across all 2^10 = 1024 assignments.
+        for &node in &f {
+            for assign in 0..(1u32 << 10) {
+                assert_eq!(eval_dag(&b, node, assign), eval_bdd(&b, node, assign));
+            }
+        }
+
+        // Verify `given(node, known)` soundness and support containment on random pairs.
+        for _ in 0..200 {
+            let node = f[next(f.len())];
+            let known = f[next(f.len())];
+            let simp = b.given(node, known);
+            assert!(
+                b.support_subset(simp, node),
+                "given introduced atom outside support"
+            );
+            for assign in 0..(1u32 << 10) {
+                if eval_bdd(&b, known, assign) {
+                    assert_eq!(eval_dag(&b, simp, assign), eval_bdd(&b, node, assign));
+                    assert_eq!(eval_bdd(&b, simp, assign), eval_bdd(&b, node, assign));
+                }
+            }
+        }
     }
 }

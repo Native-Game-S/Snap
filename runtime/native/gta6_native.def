@@ -252,3 +252,7 @@ EXPORTS
     gta6_native_dlss_try_dispatch
     gta6_native_dlss_try_gpu_mem
     gta6_native_heat_haze_check
+    gta6_native_sysdep_signal
+    gta6_native_sysdep_wait
+    gta6_native_sysdep_shutdown_wake
+    gta6_native_job1_drain_bucket

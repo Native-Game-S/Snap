@@ -22,7 +22,7 @@ use crate::pc_kbm::{
 };
 use crate::pc_log;
 
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 pub const DEFAULT_SENS_WALK: f32 = 0.07;
 pub const DEFAULT_SENS_AIM: f32 = 0.05;
 pub const DEFAULT_SENS_DRIVE: f32 = 0.07;
@@ -436,7 +436,7 @@ pub fn default_digital_bindings() -> Vec<LiveDigitalBinding> {
         d(205, "INPUT_VEHICLE_MENU_RDOWN", "Veh Menu Accept", Vehicle, false, KeyNoAlt(KEY_ENTER), None, World3DVehicle),
         d(207, "INPUT_VEHICLE_MENU_RRIGHT", "Veh Menu Back", Vehicle, false, Key(KEY_BACKSPACE), None, World3DVehicle),
         d(208, "INPUT_VEHICLE_MELEE", "Vehicle Melee", Vehicle, true, Key(b'Q' as u16), None, World3DVehicle),
-        d(211, "INPUT_VEH_SMASH_WINDOW", "Smash Car Window", Vehicle, true, Key(b'R' as u16), None, World3D),
+        d(211, "INPUT_VEH_SMASH_WINDOW", "Smash Car Window", Vehicle, true, Key(b'F' as u16), None, World3D),
         d(297, "INPUT_VEH_CAR_BOOST", "Vehicle Boost", Vehicle, true, Key(KEY_LSHIFT), Key(KEY_RSHIFT), World3DVehicle),
         d(765, "INPUT_VEH_RESET", "Reset Vehicle", Vehicle, false, Key(b'R' as u16), None, World3DVehicle),
         // Pushbike (GTA VI default bike scheme reads `_ALT` actions 256/258 -> primary W/LShift;
@@ -1538,7 +1538,19 @@ pub fn parse_config_json(text: &str, cfg: &mut KbmConfig) -> Result<(), &'static
             }
         }
     }
-    // Migrate v1/v2 configs in place: bumping `version` to `CONFIG_VERSION` (3) preserves all
+    // Migrate v1..v3 configs that saved the old untouched default `211: ["R", "NONE"]`
+    // (`INPUT_VEH_SMASH_WINDOW`) so Smash Window moves cleanly to `F` (pairing with Hold-`R`
+    // vehicle Slim Jim / Key Cloner) while preserving any custom non-`R` user rebind on `211`.
+    if loaded_version < 4 {
+        if let Some(&idx211) = cfg.action_index.get(&211) {
+            if cfg.digital[idx211].primary == InputCond::Key(b'R' as u16)
+                && cfg.digital[idx211].secondary == InputCond::None
+            {
+                cfg.digital[idx211].primary = InputCond::Key(b'F' as u16);
+            }
+        }
+    }
+    // Migrate v1..v3 configs in place: bumping `version` to `CONFIG_VERSION` (4) preserves all
     // custom user bindings while `sync_derived_bindings()` below automatically re-mirrors `87`
     // (`INPUT_COVER_AIM`) from `86` (`INPUT_COVER`) instead of any stale `"87": ["RMB", ...]`.
     if loaded_version < CONFIG_VERSION {

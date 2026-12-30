@@ -262,6 +262,31 @@ fn raw_load_2_f32(s: &mut Shader, b: usize, base: V, tbl_off: u32, byte_off: u32
     (s.m.extract(b, r, 0), s.m.extract(b, r, 1))
 }
 
+fn cbv_load_row(s: &mut Shader, b: usize, base: V, tbl_off: u32, row: V) -> V {
+    let slot = heap_slot(s, b, base, tbl_off);
+    let h = s.heap_handle(b, slot, false, false, (13, 0x1_0000));
+    s.op(
+        b,
+        "cbufferLoadLegacy.i32",
+        Attr::ReadOnly,
+        s.t.cbuf_ret,
+        59,
+        &[h, row],
+    )
+}
+
+fn cbv_load_i32(s: &mut Shader, b: usize, base: V, tbl_off: u32, byte_off: u32) -> V {
+    debug_assert_eq!(byte_off & 3, 0);
+    let row = s.m.i32(byte_off >> 4);
+    let r = cbv_load_row(s, b, base, tbl_off, row);
+    s.m.extract(b, r, (byte_off >> 2) & 3)
+}
+
+fn cbv_load_f32(s: &mut Shader, b: usize, base: V, tbl_off: u32, byte_off: u32) -> V {
+    let i = cbv_load_i32(s, b, base, tbl_off, byte_off);
+    s.m.cast(b, Cast::Bitcast, i, s.t.f32)
+}
+
 fn tex2d_load_ch(s: &mut Shader, b: usize, base: V, tbl_off: u32, cx: V, cy: V, ch: u32) -> V {
     let slot = heap_slot(s, b, base, tbl_off);
     let h = s.heap_handle(b, slot, false, false, (2, 1033));
@@ -430,7 +455,7 @@ pub fn build_t1_material_depth_ps() -> HostShader {
     let tile_x16 = s.m.bin(b_entry, Bin::LShr, x, c_four_i32);
     let tile_y16 = s.m.bin(b_entry, Bin::LShr, y, c_four_i32);
 
-    let cull_en = raw_load_i32(&mut s, b_entry, g_off, 5664, 2520);
+    let cull_en = cbv_load_i32(&mut s, b_entry, g_off, 5664, 2520);
     let cull_en_nz = s.m.cmp(b_entry, pred::NE, cull_en, c_zero_i32);
     s.m.terminate(b_entry, Term::CondBr(cull_en_nz, b_cull_load, b_after_cull));
 
@@ -562,7 +587,7 @@ pub fn build_t1_material_depth_ps() -> HostShader {
     // -------------------------------------------------------------------------
     let (c0, c1) = raw_load_2_f32(&mut s, b_bit12, l_off, 32, 52);
     let (w_f, h_f) = raw_load_2_f32(&mut s, b_bit12, l_off, 32, 68);
-    let s84 = raw_load_f32(&mut s, b_bit12, l_off, 384, 84);
+    let s84 = cbv_load_f32(&mut s, b_bit12, l_off, 384, 84);
     let num = s.m.bin(b_bit12, Bin::Mul, c1, c0);
     let diff = s.m.bin(b_bit12, Bin::Sub, c1, c0);
     let lin_t = s.op(
@@ -600,11 +625,8 @@ pub fn build_t1_material_depth_ps() -> HostShader {
     let p_x2 = s.m.bin(b_sss_check, Bin::Shl, p_idx, c_one_i32);
     let p_x3 = s.m.bin(b_sss_check, Bin::Add, p_x2, p_idx);
     let p_p2 = s.m.bin(b_sss_check, Bin::Add, p_x3, c_two_i32);
-    let p_sh4 = s.m.bin(b_sss_check, Bin::Shl, p_p2, c_four_i32);
-    let p_boff = s.m.bin(b_sss_check, Bin::Add, p_sh4, c_four_i32);
-    let prof_ret = raw_buf_load(&mut s, b_sss_check, g_off, 5792, p_boff, 1);
-    let prof_f = s.m.extract(b_sss_check, prof_ret, 0);
-    let prof_i = s.m.cast(b_sss_check, Cast::Bitcast, prof_f, s.t.i32);
+    let prof_ret = cbv_load_row(&mut s, b_sss_check, g_off, 5792, p_p2);
+    let prof_i = s.m.extract(b_sss_check, prof_ret, 1);
     let is_prof_1 = s.m.cmp(b_sss_check, pred::EQ, prof_i, c_one_i32);
     let wet_gt_03 = s.m.cmp(b_sss_check, pred::OLT, c_fwet_03, wet_sat);
     let wet_prof = s.m.bin(b_sss_check, Bin::And, wet_gt_03, is_prof_1);
@@ -634,7 +656,7 @@ pub fn build_t1_material_depth_ps() -> HostShader {
     let c_1624 = s.m.cmp(b_gsimp_a, pred::OEQ, f1624, c_fone);
     s.m.terminate(b_gsimp_a, Term::CondBr(c_1624, b_gsimp_b, b_gsimp_140));
 
-    let f140 = raw_load_f32(&mut s, b_gsimp_140, l_off, 352, 140);
+    let f140 = cbv_load_f32(&mut s, b_gsimp_140, l_off, 352, 140);
     let i140 = s.m.cast(b_gsimp_140, Cast::FpToSi, f140, s.t.i32);
     let c_140 = s.m.cmp(b_gsimp_140, pred::EQ, i140, c_zero_i32);
     s.m.terminate(b_gsimp_140, Term::CondBr(c_140, b_gsimp_b, b_gsimp_300));
@@ -660,7 +682,7 @@ pub fn build_t1_material_depth_ps() -> HostShader {
             (c_300, b_gsimp_300),
         ],
     );
-    let v280 = raw_load_i32(&mut s, b_gsimp_b, l_off, 416, 280);
+    let v280 = cbv_load_i32(&mut s, b_gsimp_b, l_off, 416, 280);
     let v280_bit0 = s.m.bin(b_gsimp_b, Bin::And, v280, c_one_i32);
     let v280_nz = s.m.cmp(b_gsimp_b, pred::NE, v280_bit0, c_zero_i32);
     let not_cond_a = s.m.bin(b_gsimp_b, Bin::Xor, cond_a, c_true);
@@ -722,7 +744,7 @@ pub fn build_t1_material_depth_ps() -> HostShader {
     // -------------------------------------------------------------------------
     s.m.terminate(b_out_1a, Term::CondBr(is_sky_1a, b_out_sky, b_out_1a_mat));
 
-    let v5696 = raw_load_i32(&mut s, b_out_1a_mat, g_off, 5696, 60);
+    let v5696 = cbv_load_i32(&mut s, b_out_1a_mat, g_off, 5696, 60);
     let var_bit = s.m.bin(b_out_1a_mat, Bin::And, v5696, c_two_i32);
     let var_en = s.m.cmp(b_out_1a_mat, pred::NE, var_bit, c_zero_i32);
     let mat_plus_var = s.m.bin(b_out_1a_mat, Bin::Add, mat_id, variant_offset);
@@ -1336,19 +1358,32 @@ mod tests {
                 srv_handle(slot),
             );
         };
+        let bind_cbv = |slot: u32, buf: &ID3D12Resource, bytes: u32| unsafe {
+            dev.CreateConstantBufferView(
+                Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: buf.GetGPUVirtualAddress(),
+                    SizeInBytes: (bytes + 255) & !255,
+                }),
+                srv_handle(slot),
+            );
+        };
         for &(slot, buf) in &[
             (G_SLOT + 704 / 32, &buf_g704),
             (G_SLOT + 768 / 32, &buf_g768),
+            (L_SLOT + 0 / 32, &buf_l0),
+            (L_SLOT + 32 / 32, &buf_l32),
+        ] {
+            bind_raw_srv(slot, buf, 4096);
+        }
+        for &(slot, buf) in &[
             (G_SLOT + 5664 / 32, &buf_g5664),
             (G_SLOT + 5696 / 32, &buf_g5696),
             (G_SLOT + 5792 / 32, &buf_g5792),
-            (L_SLOT + 0 / 32, &buf_l0),
-            (L_SLOT + 32 / 32, &buf_l32),
             (L_SLOT + 352 / 32, &buf_l352),
             (L_SLOT + 384 / 32, &buf_l384),
             (L_SLOT + 416 / 32, &buf_l416),
         ] {
-            bind_raw_srv(slot, buf, 4096);
+            bind_cbv(slot, buf, 4096);
         }
         // Typed buffer SRV for GLOBAL+128 (`R32_FLOAT` raw-bit-loaded via `bufferLoad.f32`).
         unsafe {

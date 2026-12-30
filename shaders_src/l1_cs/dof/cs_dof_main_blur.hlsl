@@ -214,7 +214,7 @@ void CS_MainBlur(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint tile_xy = WaveReadLaneFirst(u_tile_list[gid.x]);
     const uint2 px = uint2((tile_xy & 0xFFFFu) + gtid.x, (tile_xy >> 16) + gtid.y);
 
-    ByteAddressBuffer cb_res = rage_raw_srv(ud1, 8u);
+    RageCBV cb_res = rage_cbv(ud1, 8u);
     const float2 inv_out = asfloat(cb_res.Load2(24u));
     const float2 center_uv = float2(inv_out.x * (float(px.x) + 0.5f), inv_out.y * (float(px.y) + 0.5f));
 
@@ -223,7 +223,7 @@ void CS_MainBlur(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const float4 center_rgba = t_src.SampleLevel(g_sampler0, center_uv, 0.0f);
     const float  center_coc  = center_rgba.w;
 
-    ByteAddressBuffer cb_dof = rage_raw_srv(ud1, 7u);
+    RageCBV cb_dof = rage_cbv(ud1, 7u);
     const int4   tile_info = asint(cb_dof.Load4(184u));
     const float3 dof_flags = asfloat(cb_dof.Load4(240u)).xyz; // (mode_sel, rel_flag, jitter_scale)
 

@@ -18,9 +18,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows_core::Interface;
 
-use crate::{device, present, safety};
+use crate::{device, diag_capture_inputs, diag_foliage_ms_capture, present, safety};
 
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GFX_MESH_CAPTURE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 struct TargetSpec {
@@ -29,6 +30,11 @@ struct TargetSpec {
     /// Per table word (0..4) optional explicit relative slot indices to capture.
     explicit_slots: [Vec<u32>; 4],
     has_explicit_slots: bool,
+    /// Optional selective `pool0` profile (Contract C Cascades / Contract A ShadowMask), active
+    /// only when `GTA6_CAPTURE_SELECTIVE_POOL0=1`.
+    selective_pool0_profile: Option<diag_capture_inputs::SelectivePool0Profile>,
+    /// Optional explicit selective `pool0` allowlist (`GTA6_CAPTURE_POOL0_SLOTS`).
+    explicit_pool0_slots: Vec<diag_capture_inputs::Pool0SlotReq>,
     occ_counter: std::sync::Arc<AtomicU32>,
     captured: std::sync::Arc<AtomicBool>,
 }
@@ -49,6 +55,8 @@ struct CaptureConfig {
     by_prog_hash: FxHashMap<u64, TargetSpec>,
     by_gfx_prog_hash: FxHashMap<u64, GfxTargetSpec>,
     capture_bindless_pool0: bool,
+    selective_pool0_enabled: bool,
+    foliage_ms_opt_in: bool,
     exit_when_done: bool,
 }
 
@@ -59,17 +67,29 @@ pub fn enabled() -> bool {
     CAPTURE_ACTIVE.load(Ordering::Relaxed)
 }
 
+#[inline]
+pub fn gfx_mesh_enabled() -> bool {
+    GFX_MESH_CAPTURE.load(Ordering::Relaxed)
+}
+
 pub fn init_once() {
     let cfg = CONFIG.get_or_init(|| {
-        let raw_keys = std::env::var("GTA6_CAPTURE_SHADER_KEY").ok()?;
+        let raw_keys = std::env::var("GTA6_CAPTURE_SHADER_KEY").unwrap_or_default();
         let keys: Vec<String> = raw_keys
             .split(',')
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| s.len() == 32)
             .collect();
-        if keys.is_empty() {
+        let raw_gfx_hashes = std::env::var("GTA6_CAPTURE_GFX_HASHES").unwrap_or_default();
+        let gfx_hashes: Vec<String> = raw_gfx_hashes
+            .split(',')
+            .map(|s| s.trim().trim_start_matches("0x").to_ascii_lowercase())
+            .filter(|s| s.len() == 16 && u64::from_str_radix(s, 16).is_ok())
+            .collect();
+        if keys.is_empty() && gfx_hashes.is_empty() {
             return None;
         }
+        let gfx_mesh = std::env::var("GTA6_CAPTURE_GFX_MESH").is_ok_and(|v| v.trim() == "1");
         let out_dir = PathBuf::from(
             std::env::var("GTA6_CAPTURE_OUT").unwrap_or_else(|_| "build/shader_captures".into()),
         );
@@ -78,11 +98,16 @@ pub fn init_once() {
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(30)
             .max(1);
-        let capture_count = std::env::var("GTA6_CAPTURE_COUNT")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(1)
-            .clamp(1, 64);
+        let capture_count = if let Ok(v) = std::env::var("GTA6_CAPTURE_COUNT") {
+            v.trim().parse::<u32>().unwrap_or(1).clamp(1, 64)
+        } else if let Ok(v) = std::env::var("GTA6_CAPTURE_MAX_COUNT") {
+            v.trim()
+                .parse::<u32>()
+                .unwrap_or(1)
+                .clamp(1, diag_capture_inputs::MAX_CAPTURES_PER_KEY_HARD_CAP)
+        } else {
+            1
+        };
         let after_settle_sec = std::env::var("GTA6_CAPTURE_AFTER_SETTLE_SEC")
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
@@ -91,6 +116,24 @@ pub fn init_once() {
             std::env::var("GTA6_CAPTURE_SKIP_UAV_TEX_PRE").is_ok_and(|v| v.trim() == "1");
         let capture_bindless_pool0 =
             std::env::var("GTA6_CAPTURE_BINDLESS").is_ok_and(|v| v.trim() == "1");
+        let selective_pool0_enabled =
+            std::env::var("GTA6_CAPTURE_SELECTIVE_POOL0").is_ok_and(|v| v.trim() == "1");
+        let foliage_ms_opt_in =
+            std::env::var("GTA6_CAPTURE_FOLIAGE_MS").is_ok_and(|v| v.trim() == "1");
+        let explicit_pool0_map = match std::env::var("GTA6_CAPTURE_POOL0_SLOTS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                match diag_capture_inputs::parse_explicit_pool0_allowlist(&raw) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        safety::log_line(&format!(
+                            "[SHADER_CAPTURE] WARN: invalid GTA6_CAPTURE_POOL0_SLOTS ignored: {e}"
+                        ));
+                        std::collections::BTreeMap::new()
+                    }
+                }
+            }
+            _ => std::collections::BTreeMap::new(),
+        };
         let exit_when_done =
             std::env::var("GTA6_CAPTURE_EXIT_WHEN_DONE").is_ok_and(|v| v.trim() == "1");
 
@@ -144,11 +187,23 @@ pub fn init_once() {
                 .cloned()
                 .unwrap_or_default();
             let has_exp = explicit.iter().any(|v| !v.is_empty());
+            let explicit_pool0_slots = explicit_pool0_map
+                .get(&khex[..12])
+                .or_else(|| explicit_pool0_map.get(khex))
+                .cloned()
+                .unwrap_or_default();
+            let selective_pool0_profile = if selective_pool0_enabled {
+                diag_capture_inputs::SelectivePool0Profile::from_key_hex(khex)
+            } else {
+                None
+            };
             let spec = TargetSpec {
                 key_hex: khex.clone(),
                 name: name.to_string(),
                 explicit_slots: explicit,
                 has_explicit_slots: has_exp,
+                selective_pool0_profile,
+                explicit_pool0_slots,
                 occ_counter: std::sync::Arc::new(AtomicU32::new(0)),
                 captured: std::sync::Arc::new(AtomicBool::new(false)),
             };
@@ -195,9 +250,43 @@ pub fn init_once() {
                 "[SHADER_CAPTURE] WARN: shader {name} ({khex}) not found in comp_names or gfx_names"
             ));
         }
+        for gh_hex in &gfx_hashes {
+            let Ok(gh) = u64::from_str_radix(gh_hex, 16) else { continue };
+            let explicit = slot_specs
+                .get(&gh_hex[..12])
+                .or_else(|| slot_specs.get(gh_hex))
+                .cloned()
+                .unwrap_or_default();
+            let has_exp = explicit.iter().any(|v| !v.is_empty());
+            let name = crate::shaders::lookup_gfx_name(gh)
+                .unwrap_or("gfx_prog")
+                .to_string();
+            let spec = TargetSpec {
+                key_hex: gh_hex.clone(),
+                name: name.clone(),
+                explicit_slots: explicit,
+                has_explicit_slots: has_exp,
+                selective_pool0_profile: None,
+                explicit_pool0_slots: Vec::new(),
+                occ_counter: std::sync::Arc::new(AtomicU32::new(0)),
+                captured: std::sync::Arc::new(AtomicBool::new(false)),
+            };
+            by_gfx_prog_hash.insert(
+                gh,
+                GfxTargetSpec {
+                    base: spec,
+                    vs_key_hex: String::new(),
+                    has_rect_gs: false,
+                },
+            );
+            safety::log_line(&format!(
+                "[SHADER_CAPTURE] Armed direct GFX hash={gh:#018x} name={name} occ={target_occurrence} cnt={capture_count} mesh={gfx_mesh}"
+            ));
+        }
         if by_prog_hash.is_empty() && by_gfx_prog_hash.is_empty() {
             return None;
         }
+        GFX_MESH_CAPTURE.store(gfx_mesh, Ordering::Release);
         CAPTURE_ACTIVE.store(true, Ordering::Release);
         Some(CaptureConfig {
             out_dir,
@@ -208,6 +297,8 @@ pub fn init_once() {
             by_prog_hash,
             by_gfx_prog_hash,
             capture_bindless_pool0,
+            selective_pool0_enabled,
+            foliage_ms_opt_in,
             exit_when_done,
         })
     });
@@ -566,8 +657,341 @@ pub struct PendingCapture {
     root_srv_slots: [u8; crate::g6pr::G6PR_MAX_ROOT_SRVS],
     slots: Vec<CapturedSlotWork>,
     samplers: Vec<(u32, D3D12_SAMPLER_DESC)>,
+    selective_pool0_profile: Option<diag_capture_inputs::SelectivePool0Profile>,
+    pre_pool0_issues: Vec<diag_capture_inputs::CaptureInputError>,
 }
 unsafe impl Send for PendingCapture {}
+
+fn extract_srv_tex_view(sd: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> (u32, u32, u32, u32, u32) {
+    let vd = sd.ViewDimension.0 as u32;
+    let vf = sd.Format.0 as u32;
+    match sd.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE1D => {
+            let t = unsafe { sd.Anonymous.Texture1D };
+            (vd, vf, t.MostDetailedMip, 0, 0)
+        }
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+            let t = unsafe { sd.Anonymous.Texture1DArray };
+            (vd, vf, t.MostDetailedMip, t.FirstArraySlice, 0)
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2D => {
+            let t = unsafe { sd.Anonymous.Texture2D };
+            (vd, vf, t.MostDetailedMip, 0, t.PlaneSlice)
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            let t = unsafe { sd.Anonymous.Texture2DArray };
+            (vd, vf, t.MostDetailedMip, t.FirstArraySlice, t.PlaneSlice)
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2DMS => (vd, vf, 0, 0, 0),
+        D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+            let t = unsafe { sd.Anonymous.Texture2DMSArray };
+            (vd, vf, 0, t.FirstArraySlice, 0)
+        }
+        D3D12_SRV_DIMENSION_TEXTURE3D => {
+            let t = unsafe { sd.Anonymous.Texture3D };
+            (vd, vf, t.MostDetailedMip, 0, 0)
+        }
+        D3D12_SRV_DIMENSION_TEXTURECUBE => {
+            let t = unsafe { sd.Anonymous.TextureCube };
+            (vd, vf, t.MostDetailedMip, 0, 0)
+        }
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+            let t = unsafe { sd.Anonymous.TextureCubeArray };
+            (vd, vf, t.MostDetailedMip, t.First2DArrayFace, 0)
+        }
+        _ => (vd, vf, 0, 0, 0),
+    }
+}
+
+/// Zero-stall CPU-visible slice read for buffers residing inside unified persistent-mapped `BIG0`.
+/// Returns `None` for non-BIG0 (`DEFAULT` VRAM) buffers so capture never stalls the GPU or calls
+/// `Map()` on a `DEFAULT` heap resource.
+fn try_read_big0_cpu_slice(res_raw: usize, src_byte_offset: u64, copy_bytes: u64) -> Option<Vec<u8>> {
+    const MAX_TABLE_CPU_PEEK: u64 = 16 * 1024 * 1024;
+    if copy_bytes == 0 || copy_bytes > MAX_TABLE_CPU_PEEK {
+        return None;
+    }
+    let b0 = crate::big0::state()?;
+    let rel_off = diag_capture_inputs::resolve_big0_cpu_offset(
+        res_raw,
+        b0.gpu_res_raw,
+        b0.gpu_res_mod4_raw,
+        b0.gpu_res_mod8_raw,
+        b0.gpu_total_sz,
+        src_byte_offset,
+        copy_bytes,
+    )?;
+    let cpu_addr = b0.big0_vbase.checked_add(rel_off)?;
+    let mut out = vec![0u8; copy_bytes as usize];
+    unsafe {
+        ptr::copy_nonoverlapping(cpu_addr as *const u8, out.as_mut_ptr(), out.len());
+    }
+    Some(out)
+}
+
+fn slot_work_to_meta(s: &CapturedSlotWork) -> diag_capture_inputs::SlotDescriptorMeta {
+    diag_capture_inputs::SlotDescriptorMeta {
+        heap_slot: s.heap_slot,
+        live: true,
+        is_uav: s.is_uav,
+        res_dim: s.res_dim,
+        res_fmt: s.res_fmt,
+        view_dim: s.view_dim,
+        view_fmt: s.view_fmt,
+        width: s.width,
+        height: s.height,
+        depth_or_array: s.depth_or_array,
+        mip_levels: s.mip_levels,
+        first_elem: s.first_elem,
+        num_elems: s.num_elems,
+        stride: s.stride,
+        raw_flags: s.raw_flags,
+        mip_slice: s.mip_slice,
+        first_slice: s.first_slice,
+        plane_slice: s.plane_slice,
+        row_pitch: s.row_pitch,
+        slice_pitch: s.slice_pitch,
+        copy_bytes: s.copy_bytes,
+    }
+}
+
+fn inspect_live_slot_meta(
+    dev: &ID3D12Device,
+    heap_slot: u32,
+    gm: &FxHashMap<u32, CapturedDesc>,
+    live: &FxHashMap<usize, u64>,
+) -> Option<diag_capture_inputs::SlotDescriptorMeta> {
+    let &desc = gm.get(&heap_slot)?;
+    if desc.res_raw == 0 {
+        return None;
+    }
+    let is_live = live.get(&desc.res_raw) == Some(&desc.res_gen);
+    if !is_live {
+        return Some(diag_capture_inputs::SlotDescriptorMeta {
+            heap_slot,
+            live: false,
+            is_uav: desc.is_uav,
+            res_dim: 3,
+            res_fmt: 0,
+            view_dim: 0,
+            view_fmt: 0,
+            width: 0,
+            height: 0,
+            depth_or_array: 0,
+            mip_levels: 0,
+            first_elem: 0,
+            num_elems: 0,
+            stride: 0,
+            raw_flags: 0,
+            mip_slice: 0,
+            first_slice: 0,
+            plane_slice: 0,
+            row_pitch: 0,
+            slice_pitch: 0,
+            copy_bytes: 0,
+        });
+    }
+    let res_ptr = desc.res_raw as *mut std::ffi::c_void;
+    let res_ref = unsafe { <ID3D12Resource as Interface>::from_raw_borrowed(&res_ptr) }?;
+    let rdesc = unsafe { res_ref.GetDesc() };
+    let res_dim = rdesc.Dimension.0 as u32;
+    if res_dim == 1 {
+        let (vd, vf, fe, ne, st, rf, is_raw) = if desc.is_uav {
+            if let Some(ud) = desc.uav_desc {
+                let b = unsafe { ud.Anonymous.Buffer };
+                let ir = (b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0) != 0;
+                (
+                    ud.ViewDimension.0 as u32,
+                    ud.Format.0 as u32,
+                    b.FirstElement,
+                    b.NumElements,
+                    b.StructureByteStride,
+                    b.Flags.0 as u32,
+                    ir,
+                )
+            } else {
+                (1, 0, 0, (rdesc.Width / 4) as u32, 0, 1, true)
+            }
+        } else if let Some(sd) = desc.srv_desc {
+            let b = unsafe { sd.Anonymous.Buffer };
+            let ir = (b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) != 0;
+            (
+                sd.ViewDimension.0 as u32,
+                sd.Format.0 as u32,
+                b.FirstElement,
+                b.NumElements,
+                b.StructureByteStride,
+                b.Flags.0 as u32,
+                ir,
+            )
+        } else {
+            (1, 0, 0, (rdesc.Width / 4) as u32, 0, 1, true)
+        };
+        let eb = buf_elem_bytes(vf, st, is_raw);
+        let off = fe.saturating_mul(eb).min(rdesc.Width);
+        let len = u64::from(ne.max(1))
+            .saturating_mul(eb)
+            .min(rdesc.Width.saturating_sub(off))
+            .min(diag_capture_inputs::MAX_BUFFER_CAPTURE_BYTES);
+        Some(diag_capture_inputs::SlotDescriptorMeta {
+            heap_slot,
+            live: true,
+            is_uav: desc.is_uav,
+            res_dim: 1,
+            res_fmt: rdesc.Format.0 as u32,
+            view_dim: vd,
+            view_fmt: vf,
+            width: len,
+            height: 1,
+            depth_or_array: 1,
+            mip_levels: 1,
+            first_elem: 0,
+            num_elems: (len / eb).max(1) as u32,
+            stride: st,
+            raw_flags: rf,
+            mip_slice: 0,
+            first_slice: 0,
+            plane_slice: 0,
+            row_pitch: len as u32,
+            slice_pitch: len as u32,
+            copy_bytes: len,
+        })
+    } else {
+        let (vd, vf, ms, fs, ps) = if desc.is_uav {
+            if let Some(ud) = desc.uav_desc {
+                match ud.ViewDimension {
+                    D3D12_UAV_DIMENSION_TEXTURE3D => {
+                        let t = unsafe { ud.Anonymous.Texture3D };
+                        (ud.ViewDimension.0 as u32, ud.Format.0 as u32, t.MipSlice, t.FirstWSlice, 0)
+                    }
+                    _ => {
+                        let t = unsafe { ud.Anonymous.Texture2D };
+                        (ud.ViewDimension.0 as u32, ud.Format.0 as u32, t.MipSlice, 0, t.PlaneSlice)
+                    }
+                }
+            } else {
+                (4, rdesc.Format.0 as u32, 0, 0, 0)
+            }
+        } else if let Some(ref sd) = desc.srv_desc {
+            extract_srv_tex_view(sd)
+        } else {
+            (4, rdesc.Format.0 as u32, 0, 0, 0)
+        };
+        let n_sub = if res_dim == 4 {
+            u32::from(rdesc.MipLevels.max(1))
+        } else {
+            u32::from(rdesc.MipLevels.max(1))
+                * u32::from(rdesc.DepthOrArraySize.max(1))
+                * tex_plane_count(rdesc.Format.0 as u32)
+        };
+        let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n_sub as usize];
+        let mut num_rows = vec![0u32; n_sub as usize];
+        let mut total_bytes = 0u64;
+        unsafe {
+            dev.GetCopyableFootprints(
+                &rdesc,
+                0,
+                n_sub,
+                0,
+                Some(fps.as_mut_ptr()),
+                Some(num_rows.as_mut_ptr()),
+                None,
+                Some(&mut total_bytes),
+            );
+        }
+        let rp = fps.first().map_or(0, |f| f.Footprint.RowPitch);
+        let sp = rp.saturating_mul(num_rows.first().copied().unwrap_or(0));
+        Some(diag_capture_inputs::SlotDescriptorMeta {
+            heap_slot,
+            live: true,
+            is_uav: desc.is_uav,
+            res_dim,
+            res_fmt: rdesc.Format.0 as u32,
+            view_dim: vd,
+            view_fmt: vf,
+            width: rdesc.Width,
+            height: rdesc.Height,
+            depth_or_array: rdesc.DepthOrArraySize,
+            mip_levels: rdesc.MipLevels.max(1),
+            first_elem: 0,
+            num_elems: 0,
+            stride: 0,
+            raw_flags: 0,
+            mip_slice: ms,
+            first_slice: fs,
+            plane_slice: ps,
+            row_pitch: rp,
+            slice_pitch: sp,
+            copy_bytes: total_bytes,
+        })
+    }
+}
+
+fn try_read_table_buf_cpu(
+    table0_base: u32,
+    rel: u32,
+    label: &str,
+    gm: &FxHashMap<u32, CapturedDesc>,
+    live: &FxHashMap<usize, u64>,
+) -> Result<Vec<u8>, diag_capture_inputs::CaptureInputError> {
+    let slot = table0_base.saturating_add(rel);
+    let Some(&desc) = gm.get(&slot) else {
+        return Err(diag_capture_inputs::CaptureInputError::new(
+            "missing_table_buffer",
+            format!("table0+{rel} ({label}, heap_slot={slot}) not present in GPU descriptor meta"),
+        ));
+    };
+    if desc.res_raw == 0 || live.get(&desc.res_raw) != Some(&desc.res_gen) {
+        return Err(diag_capture_inputs::CaptureInputError::new(
+            "stale_table_buffer",
+            format!("table0+{rel} ({label}, heap_slot={slot}) resource retired/stale"),
+        ));
+    }
+    if desc.is_uav {
+        return Err(diag_capture_inputs::CaptureInputError::new(
+            "invalid_slot_resource_kind",
+            format!("table0+{rel} ({label}, heap_slot={slot}) expected SRV buffer, got UAV"),
+        ));
+    }
+    let res_ptr = desc.res_raw as *mut std::ffi::c_void;
+    let Some(res_ref) = (unsafe { <ID3D12Resource as Interface>::from_raw_borrowed(&res_ptr) }) else {
+        return Err(diag_capture_inputs::CaptureInputError::new(
+            "stale_table_buffer",
+            format!("table0+{rel} ({label}, heap_slot={slot}) null COM resource"),
+        ));
+    };
+    let rdesc = unsafe { res_ref.GetDesc() };
+    if rdesc.Dimension.0 as u32 != 1 {
+        return Err(diag_capture_inputs::CaptureInputError::new(
+            "invalid_slot_resource_kind",
+            format!(
+                "table0+{rel} ({label}, heap_slot={slot}) expected buffer (res_dim=1), got res_dim={}",
+                rdesc.Dimension.0
+            ),
+        ));
+    }
+    let (vf, fe, ne, st, is_raw) = if let Some(sd) = desc.srv_desc {
+        let b = unsafe { sd.Anonymous.Buffer };
+        let ir = (b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) != 0;
+        (sd.Format.0 as u32, b.FirstElement, b.NumElements, b.StructureByteStride, ir)
+    } else {
+        (0, 0, (rdesc.Width / 4) as u32, 0, true)
+    };
+    let eb = buf_elem_bytes(vf, st, is_raw);
+    let off = fe.saturating_mul(eb).min(rdesc.Width);
+    let len = u64::from(ne.max(1))
+        .saturating_mul(eb)
+        .min(rdesc.Width.saturating_sub(off))
+        .min(diag_capture_inputs::MAX_BUFFER_CAPTURE_BYTES);
+    try_read_big0_cpu_slice(desc.res_raw, off, len).ok_or_else(|| {
+        diag_capture_inputs::CaptureInputError::new(
+            "unreadable_default_table_buffer",
+            format!(
+                "table0+{rel} ({label}, heap_slot={slot}, {len} B) is not in CPU-mapped BIG0 (likely DEFAULT VRAM); refusing mid-frame GPU stall or full-heap pool0 dump — pass explicit GTA6_CAPTURE_POOL0_SLOTS after discovery capture"
+            ),
+        )
+    })
+}
 
 fn create_readback_buf(dev: &ID3D12Device, bytes: u64) -> Option<ID3D12Resource> {
     let hp = D3D12_HEAP_PROPERTIES {
@@ -984,18 +1408,113 @@ pub fn before_compute_dispatch(
             }
         }
     }
-    if cfg.capture_bindless_pool0 {
-        let gm = gpu_meta().read();
+    let gm = gpu_meta().read();
+    let live = live_res_gen().read();
+    let tl = tex_layouts().read();
+
+    let mut pre_pool0_issues: Vec<diag_capture_inputs::CaptureInputError> = Vec::new();
+    let selective_active =
+        cfg.selective_pool0_enabled && (spec.selective_pool0_profile.is_some() || !spec.explicit_pool0_slots.is_empty());
+    if selective_active {
+        let table0_base = root_words[0] >> 5;
+        let mut reqs: Vec<diag_capture_inputs::Pool0SlotReq> = Vec::new();
+        let mut profile_tag = "explicit_pool0";
+        if let Some(prof) = spec.selective_pool0_profile {
+            profile_tag = prof.as_str();
+            if table0_base == 0 {
+                pre_pool0_issues.push(diag_capture_inputs::CaptureInputError::new(
+                    "missing_table0_base",
+                    "root_words[0] (table0 base) is 0; cannot resolve selective pool0 slots",
+                ));
+            } else {
+                match prof {
+                    diag_capture_inputs::SelectivePool0Profile::CascadesSingleSlot => {
+                        match try_read_table_buf_cpu(table0_base, 68, "cascades_params", &gm, &live) {
+                            Ok(t68) => match diag_capture_inputs::resolve_cascades_pool0_from_table0_68(&t68) {
+                                Ok(diag_capture_inputs::CascadesPool0Resolution::DisabledTypedNull) => {
+                                    safety::log_line(&format!(
+                                        "[SHADER_CAPTURE] SELECTIVE_POOL0 key={} profile={profile_tag} slot=0 (contact shadow disabled -> Typed NULL)",
+                                        &spec.key_hex[..12]
+                                    ));
+                                }
+                                Ok(diag_capture_inputs::CascadesPool0Resolution::SingleSlot(r)) => {
+                                    reqs.push(r);
+                                }
+                                Err(e) => pre_pool0_issues.push(e),
+                            },
+                            Err(e) => pre_pool0_issues.push(e),
+                        }
+                    }
+                    diag_capture_inputs::SelectivePool0Profile::SMaskAtlas => {
+                        let r_cas = try_read_table_buf_cpu(table0_base, 0, "caster_table", &gm, &live);
+                        let r_lgt = try_read_table_buf_cpu(table0_base, 27, "light_table", &gm, &live);
+                        let r_prm = try_read_table_buf_cpu(table0_base, 178, "shadow_params", &gm, &live);
+                        match (r_cas, r_lgt, r_prm) {
+                            (Ok(cas), Ok(lgt), Ok(prm)) => {
+                                match diag_capture_inputs::resolve_smask_pool0_from_tables(&cas, &lgt, &prm) {
+                                    Ok(plan) => reqs.extend(plan.required_slots),
+                                    Err(e) => pre_pool0_issues.push(e),
+                                }
+                            }
+                            (a, b, c) => {
+                                if let Err(e) = a {
+                                    pre_pool0_issues.push(e);
+                                }
+                                if let Err(e) = b {
+                                    pre_pool0_issues.push(e);
+                                }
+                                if let Err(e) = c {
+                                    pre_pool0_issues.push(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Only fall back to explicit allowlist if caller provided one (never full-heap scan!)
+        if reqs.is_empty() && !spec.explicit_pool0_slots.is_empty() {
+            reqs.extend(spec.explicit_pool0_slots.iter().cloned());
+        }
+        if !reqs.is_empty() {
+            let report = diag_capture_inputs::filter_and_validate_pool0_requests(
+                profile_tag,
+                &reqs,
+                |slot| inspect_live_slot_meta(&g.device, slot, &gm, &live),
+            );
+            for slot in &report.accepted_slots {
+                want_slots.insert(*slot);
+            }
+            if !report.issues.is_empty() {
+                for err in &report.issues {
+                    safety::log_line(&format!(
+                        "[SHADER_CAPTURE] SELECTIVE_POOL0 ISSUE key={} profile={profile_tag} {err}",
+                        &spec.key_hex[..12]
+                    ));
+                }
+                pre_pool0_issues.extend(report.issues);
+            } else {
+                safety::log_line(&format!(
+                    "[SHADER_CAPTURE] SELECTIVE_POOL0 key={} profile={profile_tag} selected {} pool0 slot(s)",
+                    &spec.key_hex[..12],
+                    report.accepted_slots.len()
+                ));
+            }
+        } else if !pre_pool0_issues.is_empty() {
+            for err in &pre_pool0_issues {
+                safety::log_line(&format!(
+                    "[SHADER_CAPTURE] SELECTIVE_POOL0 ISSUE key={} profile={profile_tag} {err}",
+                    &spec.key_hex[..12]
+                ));
+            }
+        }
+    } else if cfg.capture_bindless_pool0 {
         for &s in gm.keys() {
-            if s < 327_680 {
+            if s < diag_capture_inputs::POOL0_SLOT_LIMIT {
                 want_slots.insert(s);
             }
         }
     }
-
-    let gm = gpu_meta().read();
-    let live = live_res_gen().read();
-    let tl = tex_layouts().read();
 
     // Pre-scan textures sharing the same live `ID3D12Resource` pointer so aliased multi-mip/SRV+UAV
     // views preserve the full underlying texture dimensions and mip chain.
@@ -1113,31 +1632,8 @@ pub fn before_compute_dispatch(
                 } else {
                     (4, rdesc.Format.0 as u32, 0, 0, 0)
                 }
-            } else if let Some(sd) = desc.srv_desc {
-                match sd.ViewDimension {
-                    D3D12_SRV_DIMENSION_TEXTURE3D => {
-                        let t = unsafe { sd.Anonymous.Texture3D };
-                        (sd.ViewDimension.0 as u32, sd.Format.0 as u32, t.MostDetailedMip, 0, 0)
-                    }
-                    D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
-                        let t = unsafe { sd.Anonymous.Texture2DArray };
-                        (
-                            sd.ViewDimension.0 as u32,
-                            sd.Format.0 as u32,
-                            t.MostDetailedMip,
-                            t.FirstArraySlice,
-                            t.PlaneSlice,
-                        )
-                    }
-                    D3D12_SRV_DIMENSION_TEXTURE1D => {
-                        let t = unsafe { sd.Anonymous.Texture1D };
-                        (sd.ViewDimension.0 as u32, sd.Format.0 as u32, t.MostDetailedMip, 0, 0)
-                    }
-                    _ => {
-                        let t = unsafe { sd.Anonymous.Texture2D };
-                        (sd.ViewDimension.0 as u32, sd.Format.0 as u32, t.MostDetailedMip, 0, t.PlaneSlice)
-                    }
-                }
+            } else if let Some(ref sd) = desc.srv_desc {
+                extract_srv_tex_view(sd)
             } else {
                 (4, rdesc.Format.0 as u32, 0, 0, 0)
             };
@@ -1377,6 +1873,8 @@ pub fn before_compute_dispatch(
         root_srv_slots: *root_srv_slots,
         slots: work,
         samplers,
+        selective_pool0_profile: spec.selective_pool0_profile,
+        pre_pool0_issues,
     })
 }
 
@@ -1545,16 +2043,25 @@ pub fn before_gfx_draw(
         return None;
     }
     let cfg = CONFIG.get()?.as_ref()?;
+    if let Some(min_settle) = cfg.after_settle_sec {
+        if !present::secs_since_teleport_settled().is_some_and(|s| s >= min_settle) {
+            return None;
+        }
+    }
     let gspec = cfg.by_gfx_prog_hash.get(&gfx_prog_hash)?;
     let spec = &gspec.base;
     if spec.captured.load(Ordering::Relaxed) {
         return None;
     }
     let occ = spec.occ_counter.fetch_add(1, Ordering::Relaxed) + 1;
-    if occ != cfg.target_occurrence {
+    let end_occ = cfg
+        .target_occurrence
+        .saturating_add(cfg.capture_count)
+        .saturating_sub(1);
+    if occ < cfg.target_occurrence || occ > end_occ {
         return None;
     }
-    if spec.captured.swap(true, Ordering::AcqRel) {
+    if occ >= end_occ && spec.captured.swap(true, Ordering::AcqRel) {
         return None;
     }
     let cl7 = cl7?;
@@ -1784,31 +2291,8 @@ pub fn before_gfx_draw(
             }
             (vd, vf, 0u64, (len / eb).max(1) as u32, st, rf, 0, 0, 0, off, len, len as u32, len as u32)
         } else {
-            let (vd, vf, ms, fs, ps) = if let Some(sd) = desc.srv_desc {
-                match sd.ViewDimension {
-                    D3D12_SRV_DIMENSION_TEXTURE3D => {
-                        let t = unsafe { sd.Anonymous.Texture3D };
-                        (sd.ViewDimension.0 as u32, sd.Format.0 as u32, t.MostDetailedMip, 0, 0)
-                    }
-                    D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
-                        let t = unsafe { sd.Anonymous.Texture2DArray };
-                        (
-                            sd.ViewDimension.0 as u32,
-                            sd.Format.0 as u32,
-                            t.MostDetailedMip,
-                            t.FirstArraySlice,
-                            t.PlaneSlice,
-                        )
-                    }
-                    D3D12_SRV_DIMENSION_TEXTURE1D => {
-                        let t = unsafe { sd.Anonymous.Texture1D };
-                        (sd.ViewDimension.0 as u32, sd.Format.0 as u32, t.MostDetailedMip, 0, 0)
-                    }
-                    _ => {
-                        let t = unsafe { sd.Anonymous.Texture2D };
-                        (sd.ViewDimension.0 as u32, sd.Format.0 as u32, t.MostDetailedMip, 0, t.PlaneSlice)
-                    }
-                }
+            let (vd, vf, ms, fs, ps) = if let Some(ref sd) = desc.srv_desc {
+                extract_srv_tex_view(sd)
             } else {
                 (4, rdesc.Format.0 as u32, 0, 0, 0)
             };
@@ -1936,10 +2420,15 @@ pub fn before_gfx_draw(
         viewport[3]
     ));
 
+    let out_dir = if cfg.capture_count > 1 {
+        cfg.out_dir.join(format!("{}_occ{:04}", &spec.key_hex[..12], occ))
+    } else {
+        cfg.out_dir.join(&spec.key_hex[..12])
+    };
     Some(PendingCapture {
         key_hex: spec.key_hex.clone(),
         name: spec.name.clone(),
-        out_dir: cfg.out_dir.join(&spec.key_hex[..12]),
+        out_dir,
         occ,
         wave: crate::shaders::selected_wave(),
         queue_kind: 0,
@@ -1961,6 +2450,8 @@ pub fn before_gfx_draw(
         root_srv_slots: *root_srv_slots,
         slots: work,
         samplers,
+        selective_pool0_profile: None,
+        pre_pool0_issues: Vec::new(),
     })
 }
 
@@ -2157,16 +2648,37 @@ fn flush_one(cap: &PendingCapture) -> std::io::Result<()> {
     }
 
     let mut saved_uavs = 0usize;
+    let mut verified_slots: std::collections::BTreeMap<
+        u32,
+        (diag_capture_inputs::SlotDescriptorMeta, Vec<u8>),
+    > = std::collections::BTreeMap::new();
+    let mut flush_issues: Vec<diag_capture_inputs::CaptureInputError> = cap.pre_pool0_issues.clone();
     for s in &cap.slots {
-        let pre_name = if let Some(ref prb) = s.pre_rb {
+        let meta = slot_work_to_meta(s);
+        let (pre_name, pre_bytes_opt) = if let Some(ref prb) = s.pre_rb {
             let Some(pre_bytes) = read_rb_bytes(prb, s.copy_bytes as usize) else {
+                flush_issues.push(diag_capture_inputs::CaptureInputError::new(
+                    "readback_map_failed",
+                    format!("slot {} pre readback Map() failed; refusing to zero-pad", s.heap_slot),
+                ));
                 continue;
             };
+            if let Err(e) =
+                diag_capture_inputs::validate_slot_meta_and_byte_len(&meta, pre_bytes.len() as u64)
+            {
+                safety::log_line(&format!(
+                    "[SHADER_CAPTURE] WARN: skipping invalid/truncated slot {} in {}: {e}",
+                    s.heap_slot,
+                    &cap.key_hex[..12]
+                ));
+                flush_issues.push(e);
+                continue;
+            }
             let pn = format!("slot_{}_pre.bin", s.heap_slot);
             std::fs::write(cap.out_dir.join(&pn), &pre_bytes)?;
-            pn
+            (pn, Some(pre_bytes))
         } else {
-            "-".to_string()
+            ("-".to_string(), None)
         };
         let post_name = if let Some(ref prb) = s.post_rb {
             if let Some(post_bytes) = read_rb_bytes(prb, s.copy_bytes as usize) {
@@ -2180,33 +2692,19 @@ fn flush_one(cap: &PendingCapture) -> std::io::Result<()> {
         } else {
             "-".to_string()
         };
-        let _ = writeln!(
-            man,
-            "slot={},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-            s.heap_slot,
-            u8::from(s.is_uav),
-            s.res_dim,
-            s.res_fmt,
-            s.view_dim,
-            s.view_fmt,
-            s.width,
-            s.height,
-            s.depth_or_array,
-            s.mip_levels,
-            s.first_elem,
-            s.num_elems,
-            s.stride,
-            s.raw_flags,
-            if s.is_uav && s.mip_levels == 1 { 0 } else { s.mip_slice },
-            s.first_slice,
-            s.plane_slice,
-            s.row_pitch,
-            s.slice_pitch,
-            pre_name,
-            post_name,
+        let line = diag_capture_inputs::format_g6cap1_slot_line(
+            &meta,
+            &pre_name,
+            &post_name,
             s.srv_swizzle,
             s.res_id,
         );
+        let _ = writeln!(man, "{line}");
+        if cap.selective_pool0_profile.is_some() {
+            if let Some(pre_bytes) = pre_bytes_opt {
+                verified_slots.insert(s.heap_slot, (meta, pre_bytes));
+            }
+        }
     }
 
     for r in &cap.rtvs {
@@ -2252,6 +2750,33 @@ fn flush_one(cap: &PendingCapture) -> std::io::Result<()> {
     }
 
     std::fs::write(cap.out_dir.join("manifest.txt"), man.as_bytes())?;
+    if let Some(prof) = cap.selective_pool0_profile {
+        let mut post_rep = diag_capture_inputs::verify_captured_selective_pool0(
+            prof,
+            &cap.root_words,
+            &verified_slots,
+        );
+        for err in flush_issues {
+            if !post_rep.issues.contains(&err) {
+                post_rep.issues.push(err);
+            }
+        }
+        if !post_rep.issues.is_empty() {
+            post_rep.status = "INCOMPLETE";
+        }
+        std::fs::write(
+            cap.out_dir.join("capture_diagnostics.txt"),
+            post_rep.format_diagnostics().as_bytes(),
+        )?;
+        safety::log_line(&format!(
+            "[SHADER_CAPTURE] SELECTIVE_POOL0_POST key={} profile={} status={} accepted={} issues={}",
+            &cap.key_hex[..12],
+            post_rep.profile,
+            post_rep.status,
+            post_rep.accepted_slots.len(),
+            post_rep.issues.len()
+        ));
+    }
     safety::log_line(&format!(
         "[SHADER_CAPTURE] SAVED {} (key={} slots={} uavs={saved_uavs} rtvs={} indirect={})",
         cap.out_dir.display(),
@@ -2261,4 +2786,49 @@ fn flush_one(cap: &PendingCapture) -> std::io::Result<()> {
         cap.is_indirect
     ));
     Ok(())
+}
+
+/// Default-OFF gated diagnostic pre-check for the single 06 §9B vegetation `MS + PS` pair
+/// (`fea815e9d5c0` + `09c00fcc9019`).
+///
+/// Intentionally NOT wired into `cmdlist.rs` / `tools/pe_relinker` yet because `mesh_bind_0x555e778`
+/// does not forward `DispatchMesh(ESI, 1, 1)` into `gta6_native_bind_graphics`. Calling this with
+/// `dispatch_mesh = None` cleanly logs and returns `unwired_dispatch_mesh_args` instead of
+/// fabricating `[1, 1, 1]`.
+#[allow(dead_code)]
+pub fn validate_foliage_ms_dispatch_gate(
+    ms_key_hex: &str,
+    ps_key_hex: &str,
+    dispatch_mesh: Option<[u32; 3]>,
+    occurrence_1based: u32,
+    captured_so_far: u32,
+) -> Result<diag_capture_inputs::CaptureGateDecision, diag_capture_inputs::CaptureInputError> {
+    if !CAPTURE_ACTIVE.load(Ordering::Relaxed) {
+        return Ok(diag_capture_inputs::CaptureGateDecision::Disabled);
+    }
+    let Some(Some(cfg)) = CONFIG.get() else {
+        return Ok(diag_capture_inputs::CaptureGateDecision::Disabled);
+    };
+    let decision = diag_foliage_ms_capture::evaluate_foliage_ms_capture_gate(
+        true,
+        cfg.foliage_ms_opt_in,
+        ms_key_hex,
+        ps_key_hex,
+        occurrence_1based,
+        cfg.target_occurrence,
+        captured_so_far,
+        cfg.capture_count
+            .min(diag_capture_inputs::MAX_CAPTURES_PER_KEY_HARD_CAP),
+    );
+    if matches!(decision, diag_capture_inputs::CaptureGateDecision::Capture { .. })
+        && dispatch_mesh.is_none()
+    {
+        let err = diag_capture_inputs::CaptureInputError::new(
+            "unwired_dispatch_mesh_args",
+            "mesh_bind_0x555e778 does not forward DispatchMesh(ESI,1,1) to gta6_native_bind_graphics; refusing to fabricate dispatch dims",
+        );
+        safety::log_line(&format!("[SHADER_CAPTURE] FOLIAGE_MS BLOCKED: {err}"));
+        return Err(err);
+    }
+    Ok(decision)
 }

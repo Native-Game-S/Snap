@@ -216,39 +216,58 @@ fn is_blurred_sample_phi(m: &Module, val: V, expected_chan: u32) -> bool {
     args.len() >= 4 && args[3] == center
 }
 
-/// Finds the entry-block `ByteAddressBuffer` (`ResourceProperties.kind == 11`) handle that has
-/// both a constant `rawBufferLoad` at offset `0` (`mask=15`) and a constant `rawBufferLoad` at
-/// offset `40` (`mask=1`), returning `(handle_v, insert_after_load_id)`.
-fn find_entry_param_cb(m: &Module) -> Option<(V, u32)> {
+/// Finds the entry-block CBV (`kind == 13`, `cbufferLoadLegacy.i32` rows 0 & 2) or legacy
+/// `ByteAddressBuffer` (`kind == 11`, `rawBufferLoad.f32` offsets 0 & 40) handle, returning
+/// `(handle_v, insert_after_load_id, is_cbv)`.
+fn find_entry_param_cb(m: &Module) -> Option<(V, u32, bool)> {
     let entry_body = &m.blocks().first()?.body;
-    let mut has_off0: Vec<V> = Vec::new();
-    let mut off40_loads: Vec<(V, u32)> = Vec::new();
+    let mut has_off0_raw: Vec<V> = Vec::new();
+    let mut off40_raw: Vec<(V, u32)> = Vec::new();
+    let mut has_row0_cbv: Vec<V> = Vec::new();
+    let mut row2_cbv: Vec<(V, u32)> = Vec::new();
     for &id in entry_body {
         let Some((suf, code, args)) = call_dxop(m, id) else {
             continue;
         };
-        if suf != "rawBufferLoad.f32" || code != 139 || args.len() < 6 {
-            continue;
-        }
-        let h = args[1];
-        if !is_handle_kind(m, h, 11) {
-            continue;
-        }
-        let Some(off) = m.int_value(args[2]) else {
-            continue;
-        };
-        let Some(mask) = m.int_value(args[4]) else {
-            continue;
-        };
-        if off == 0 && mask == 15 {
-            has_off0.push(h);
-        } else if off == 40 && mask == 1 {
-            off40_loads.push((h, id));
+        if suf == "rawBufferLoad.f32" && code == 139 && args.len() >= 6 {
+            let h = args[1];
+            if !is_handle_kind(m, h, 11) {
+                continue;
+            }
+            let (Some(off), Some(mask)) = (m.int_value(args[2]), m.int_value(args[4])) else {
+                continue;
+            };
+            if off == 0 && mask == 15 {
+                has_off0_raw.push(h);
+            } else if off == 40 && mask == 1 {
+                off40_raw.push((h, id));
+            }
+        } else if (suf == "cbufferLoadLegacy.i32" || suf == "cbufferLoadLegacy.f32")
+            && code == 59
+            && args.len() >= 3
+        {
+            let h = args[1];
+            if !is_handle_kind(m, h, 13) {
+                continue;
+            }
+            let Some(row) = m.int_value(args[2]) else {
+                continue;
+            };
+            if row == 0 {
+                has_row0_cbv.push(h);
+            } else if row == 2 {
+                row2_cbv.push((h, id));
+            }
         }
     }
-    for (h, ld40_id) in off40_loads {
-        if has_off0.contains(&h) {
-            return Some((h, ld40_id));
+    for (h, ld_id) in row2_cbv {
+        if has_row0_cbv.contains(&h) {
+            return Some((h, ld_id, true));
+        }
+    }
+    for (h, ld40_id) in off40_raw {
+        if has_off0_raw.contains(&h) {
+            return Some((h, ld40_id, false));
         }
     }
     None
@@ -418,7 +437,7 @@ fn declare_dxop_tertiary_f32(m: &mut Module) -> u32 {
 /// rounding to 2D blurred-decay trailmap stores while preserving bit-exact output for `decay >= 1.0`.
 pub(crate) fn rewrite_trailmap_unorm8_decay(m: &mut Module) -> TrailMapStochasticStats {
     let mut stats = TrailMapStochasticStats::default();
-    let Some((cb_handle, cb_ld40_id)) = find_entry_param_cb(m) else {
+    let Some((cb_handle, cb_ld40_id, cb_is_cbv)) = find_entry_param_cb(m) else {
         return stats;
     };
 
@@ -487,22 +506,38 @@ pub(crate) fn rewrite_trailmap_unorm8_decay(m: &mut Module) -> TrailMapStochasti
     let tertiary_fn = declare_dxop_tertiary_f32(m);
 
     // Load the per-frame u32 seed once in entry block from unused cb_params tail offset 44 (+0x2c)
-    let op_raw_ld = m.i32(139);
-    let off_44 = m.i32(44);
-    let undef_i32 = m.undef(i32t);
-    let mask_1 = m.i8(1);
-    let align_4 = m.i32(4);
+    let seed_i32 = if cb_is_cbv {
+        // Row 2 of `cbufferLoadLegacy` already loaded bytes 32..47; offset 44 is lane 3!
+        let is_f32_cb = matches!(call_dxop(m, cb_ld40_id), Some(("cbufferLoadLegacy.f32", 59, _)));
+        if is_f32_cb {
+            let sf = m.push_detached(f32t, Op::Extract(V::Inst(cb_ld40_id), 3));
+            let si = m.push_detached(i32t, Op::Cast(Cast::Bitcast, V::Inst(sf)));
+            insert_after(m, 0, cb_ld40_id, &[sf, si]);
+            si
+        } else {
+            let si = m.push_detached(i32t, Op::Extract(V::Inst(cb_ld40_id), 3));
+            insert_after(m, 0, cb_ld40_id, &[si]);
+            si
+        }
+    } else {
+        let op_raw_ld = m.i32(139);
+        let off_44 = m.i32(44);
+        let undef_i32 = m.undef(i32t);
+        let mask_1 = m.i8(1);
+        let align_4 = m.i32(4);
 
-    let ld_seed = m.push_detached(
-        res_ret_t,
-        Op::Call(
-            raw_load_fn,
-            vec![op_raw_ld, cb_handle, off_44, undef_i32, mask_1, align_4],
-        ),
-    );
-    let seed_f = m.push_detached(f32t, Op::Extract(V::Inst(ld_seed), 0));
-    let seed_i32 = m.push_detached(i32t, Op::Cast(Cast::Bitcast, V::Inst(seed_f)));
-    insert_after(m, 0, cb_ld40_id, &[ld_seed, seed_f, seed_i32]);
+        let ld_seed = m.push_detached(
+            res_ret_t,
+            Op::Call(
+                raw_load_fn,
+                vec![op_raw_ld, cb_handle, off_44, undef_i32, mask_1, align_4],
+            ),
+        );
+        let seed_f = m.push_detached(f32t, Op::Extract(V::Inst(ld_seed), 0));
+        let si = m.push_detached(i32t, Op::Cast(Cast::Bitcast, V::Inst(seed_f)));
+        insert_after(m, 0, cb_ld40_id, &[ld_seed, seed_f, si]);
+        si
+    };
 
     let op_fmad = m.i32(46);
     let op_frc = m.i32(22);

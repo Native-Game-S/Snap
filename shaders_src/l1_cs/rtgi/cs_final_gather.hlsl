@@ -29,14 +29,10 @@ float3 decode_oct_12bit(float3 rgb_unorm)
     float t = saturate(-z);
     float2 xy = oct + float2(oct.x >= 0.0f ? -t : t, oct.y >= 0.0f ? -t : t);
     float inv_l = rsqrt(mad(z, z, mad(xy.x, xy.x, xy.y * xy.y)));
-    return float3(
-        (xy.x == 0.0f) ? 0.0f : (xy.x * inv_l),
-        (xy.y == 0.0f) ? 0.0f : (xy.y * inv_l),
-        (z    == 0.0f) ? 0.0f : (z    * inv_l)
-    );
+    return float3(xy.x, xy.y, z) * inv_l;
 }
 
-// Unpack 8-bit xyz normal stored in 24 bits of a uint
+// Unpack 8-bit xyz normal stored in 24 bits of a uint (2*k/255 - 1 is never 0)
 float3 decode_probe_normal8(uint packed24)
 {
     float3 v = mad(float3(
@@ -45,12 +41,7 @@ float3 decode_probe_normal8(uint packed24)
         float((packed24 >> 16) & 255u)
     ), 2.0f / 255.0f, -1.0f);
     float inv_l = rsqrt(mad(v.z, v.z, mad(v.x, v.x, v.y * v.y)));
-    float3 n = float3(
-        (v.x == 0.0f) ? 0.0f : (v.x * inv_l),
-        (v.y == 0.0f) ? 0.0f : (v.y * inv_l),
-        (v.z == 0.0f) ? 0.0f : (v.z * inv_l)
-    );
-    return n;
+    return v * inv_l;
 }
 
 // Unpack RGB9E5 shared-exponent color from uint (R9G9B9E5)
@@ -130,23 +121,23 @@ float3 world_to_probe_local(float3 dir_w, float3 probe_n)
 {
     float s = (probe_n.z >= 0.0f) ? 1.0f : -1.0f;
     float a_pos = rcp(s + probe_n.z);
-    float py_a = (probe_n.y == 0.0f || a_pos == 0.0f) ? 0.0f : (probe_n.y * a_pos);
-    float px_a = (probe_n.x == 0.0f || a_pos == 0.0f) ? 0.0f : (probe_n.x * a_pos);
+    float py_a = probe_n.y * a_pos;
+    float px_a = probe_n.x * a_pos;
     float sx = s * probe_n.x;
-    float neg_b = (py_a == 0.0f || probe_n.x == 0.0f) ? 0.0f : (py_a * probe_n.x);
+    float neg_b = py_a * probe_n.x;
     float neg_b2y = mad(py_a, probe_n.y, -s);
     float neg_b1x = mad(px_a, sx, -1.0f);
     float neg_b1y = s * neg_b;
     float lx = mad(sx, dir_w.z, mad(neg_b1y, dir_w.y, neg_b1x * dir_w.x));
     float ly = mad(probe_n.y, dir_w.z, mad(neg_b2y, dir_w.y, neg_b * dir_w.x));
-    float lz = mad(probe_n.z, dir_w.z, mad(probe_n.y, dir_w.y, (dir_w.x == 0.0f) ? 0.0f : (probe_n.x * dir_w.x)));
+    float lz = mad(probe_n.z, dir_w.z, mad(probe_n.y, dir_w.y, probe_n.x * dir_w.x));
     return float3(lx, ly, lz);
 }
 
 // Exact reflection matching Oracle y,x,z dot + FMad order (lines 2870-2885)
 float3 reflect_exact(float3 v, float3 n)
 {
-    float d_vn = mad(v.z, n.z, mad(v.x, n.x, (v.y == 0.0f || n.y == 0.0f) ? 0.0f : (v.y * n.y)));
+    float d_vn = mad(v.z, n.z, mad(v.x, n.x, v.y * n.y));
     float neg_2d = -(d_vn * 2.0f);
     return mad(neg_2d, n, v);
 }
@@ -166,22 +157,14 @@ float3 sample_probe_atlas_trilinear(
     uint m0 = uint(m0_f);
     uint m1 = uint(m1_f);
 
-    float tile_x = float((probe_id << 3) & 2040u);
-    float tile_y = float((probe_id >> 5) & 134217720u);
+    float2 tile = float2(float((probe_id << 3) & 2040u), float((probe_id >> 5) & 134217720u));
+    float2 oct8 = oct_uv * 8.0f;
 
-    float res0 = float(8u >> (m0 & 31u));
-    float hi0 = max(0.5f, res0 - 0.5f);
-    float lo0 = min(0.5f, res0 - 0.5f);
-    float inv_res0 = rcp(res0);
-    float2 c0 = clamp(oct_uv * res0, lo0, hi0) * 8.0f;
-    float2 uv0 = mad(c0, inv_res0, float2(tile_x, tile_y)) * inv_atlas_size;
+    float half0 = 0.5f * float(1u << (m0 & 3u));
+    float2 uv0 = (clamp(oct8, half0, 8.0f - half0) + tile) * inv_atlas_size;
 
-    float res1 = float(8u >> (m1 & 31u));
-    float hi1 = max(0.5f, res1 - 0.5f);
-    float lo1 = min(0.5f, res1 - 0.5f);
-    float inv_res1 = rcp(res1);
-    float2 c1 = clamp(oct_uv * res1, lo1, hi1) * 8.0f;
-    float2 uv1 = mad(c1, inv_res1, float2(tile_x, tile_y)) * inv_atlas_size;
+    float half1 = 0.5f * float(1u << (m1 & 3u));
+    float2 uv1 = (clamp(oct8, half1, 8.0f - half1) + tile) * inv_atlas_size;
 
     float3 s0 = atlas_tex.SampleLevel(g_linear_clamp, uv0, m0_f).rgb;
     float3 s1 = atlas_tex.SampleLevel(g_linear_clamp, uv1, m1_f).rgb;
@@ -239,15 +222,15 @@ struct ProbeQueryCtx
     uint   grid_w;
     uint   grid_h;
     int    max_layers;
-    float2 cell_pos;       // (cell_x, cell_y) in probe-grid coordinates
-    float2 inv_full_size;  // (1/W, 1/H) of full GBuffer
-    float3 cam_col0;       // ray basis X
-    float3 cam_col1;       // ray basis Y
-    float3 cam_col2;       // ray basis origin/Z
+    float2 cell_pos;        // (cell_x, cell_y) in probe-grid coordinates
+    float2 grid_scale;      // (grid_w * inv_full_w, grid_h * inv_full_h)
+    float  plane_nx;        // dot(cam_col0, N) * (2 * inv_full_w * inv_lin_depth)
+    float  plane_ny;        // -dot(cam_col1, N) * (2 * inv_full_h * inv_lin_depth)
+    float  plane_nc;        // dot(cam_col2 - cam_col0 + cam_col1, N) * inv_lin_depth
+    float  plane_d_rel;     // plane_d * inv_lin_depth
     float  lin_depth;
-    float  inv_lin_depth;
+    float  neg_inv_depth_4_3; // -1.33333337f * rcp(max(1e-5f, lin_depth))
     float3 surf_normal;
-    float  plane_d;        // -dot(surf_pos_cam, surf_normal)
     uint   rng_seed_base;
 };
 
@@ -276,51 +259,33 @@ void evaluate_probe_cell(
 
         float px = float(packed_xy & 8191u) + 0.5f;
         float py = float((packed_xy >> 13) & 8191u) + 0.5f;
-        // Guard p_uv with max(0.0f, ...) so backend rounds p_uv before p_ndc (matches Oracle v_mul + v_add mul:2)
-        float2 p_uv = max(float2(0.0f, 0.0f), float2(px, py) * ctx.inv_full_size);
-        float2 p_ndc = float2(mad(p_uv.x, 2.0f, -1.0f), mad(p_uv.y, -2.0f, 1.0f));
-        float3 p_ray = mad(ctx.cam_col0, p_ndc.x, mad(ctx.cam_col1, p_ndc.y, ctx.cam_col2));
-        float3 p_pos = p_ray * p_depth;
         float3 p_n = decode_probe_normal8(packed_n);
 
-        // Spatial Gaussian weight in probe-grid coordinates (exp(-2 * d^2))
-        float dx_g = abs(mad(float(ctx.grid_w), p_uv.x, -ctx.cell_pos.x));
-        float dy_g = abs(mad(float(ctx.grid_h), p_uv.y, -ctx.cell_pos.y));
-        float w_spatial = exp2(-2.88539004f * mad(dx_g, dx_g, dy_g * dy_g));
+        // Spatial Gaussian & plane-distance weights merged into a single exp2(A + B)
+        float dx_g = abs(mad(px, ctx.grid_scale.x, -ctx.cell_pos.x));
+        float dy_g = abs(mad(py, ctx.grid_scale.y, -ctx.cell_pos.y));
+        float d2_g = mad(dx_g, dx_g, dy_g * dy_g);
 
         // Normal similarity weight
         float ndot = mad(p_n.z, ctx.surf_normal.z, mad(p_n.x, ctx.surf_normal.x, p_n.y * ctx.surf_normal.y));
         float w_norm = max(0.0f, ndot);
         w_norm *= w_norm;
 
-        // Plane-distance weight (exp(-5e5 * (plane_dist / depth)^2))
-        float plane_dist = abs(mad(p_pos.x, ctx.surf_normal.x, mad(p_pos.y, ctx.surf_normal.y, mad(p_pos.z, ctx.surf_normal.z, ctx.plane_d))));
-        float rel_plane = plane_dist * ctx.inv_lin_depth;
-        float w_plane = exp2(-500000.0f * (rel_plane * rel_plane));
+        // Plane-distance weight using pre-projected normal-ray coefficients (0 cam_col VGPRs)
+        float rel_plane = abs(mad(p_depth, mad(px, ctx.plane_nx, mad(py, ctx.plane_ny, ctx.plane_nc)), ctx.plane_d_rel));
+        float w_sp_pl = exp2(mad(-2.88539004f, d2_g, -500000.0f * (rel_plane * rel_plane)));
 
-        // Relative depth discontinuity weight
+        // Relative depth discontinuity weight (precomputed -4/(3*max(1e-5, lin_depth)))
         float d_depth = abs(p_depth - ctx.lin_depth);
-        float w_depth = saturate(mad(1.33333337f, -(d_depth * rcp(max(1e-5f, ctx.lin_depth))), 1.0f));
+        float w_depth = saturate(mad(d_depth, ctx.neg_inv_depth_4_3, 1.0f));
 
-        float w = ((w_norm * w_spatial) * w_plane) * w_depth;
-
-        // Fallback best-probe score: strongly prefer same-hemisphere probes (avoiding back-facing
-        // probes whose SH back hemisphere evaluates to 0) and closer depth/screen distance.
-        float ndot_pos = max(0.0f, ndot);
-        float score = mad(ndot_pos, ndot_pos, 0.001f) * rcp((d_depth + 0.25f) * mad(dx_g, dx_g, mad(dy_g, dy_g, 1.0f)));
-        if (score > res.best_score)
-        {
-            res.best_score = score;
-            res.best_id = int(probe_id);
-        }
+        float w = (w_norm * w_sp_pl) * w_depth;
 
         if (w > 0.0f)
         {
             res.w_sum += w;
             float r = probe_hash_01(probe_id + ctx.rng_seed_base);
-            float inv_wsum = rcp(res.w_sum);
-            float wrs_prob = w * inv_wsum;
-            if (r < wrs_prob)
+            if (r * res.w_sum < w)
             {
                 res.wrs_id = int(probe_id);
             }
@@ -331,15 +296,35 @@ void evaluate_probe_cell(
             if (res.weights.z < min_w) { min_idx = 2u; min_w = res.weights.z; }
             if (res.weights.w < min_w) { min_idx = 3u; min_w = res.weights.w; }
 
-            float inv_w = rcp(w);
-            float log_r = log2(r);
-            float key = exp2((log_r == 0.0f || inv_w == 0.0f) ? 0.0f : (log_r * inv_w));
-            if (key > min_w)
+            // Exact algebraic equivalence to exp2(log2(r) / w) > min_w (0 rcp, 0 exp2; 0 SFU for 90% common case)
+            bool accept = false;
+            if (r > 0.0f)
+            {
+                if (min_w == 0.0f)
+                {
+                    accept = (w >= 0.2f) || (log2(r) > -126.0f * w);
+                }
+                else
+                {
+                    accept = (log2(r) > w * log2(min_w));
+                }
+            }
+            if (accept)
             {
                 if (min_idx == 0u)      { res.ids.x = int(probe_id); res.weights.x = w; }
                 else if (min_idx == 1u) { res.ids.y = int(probe_id); res.weights.y = w; }
                 else if (min_idx == 2u) { res.ids.z = int(probe_id); res.weights.z = w; }
                 else                    { res.ids.w = int(probe_id); res.weights.w = w; }
+            }
+        }
+        else if (res.w_sum == 0.0f)
+        {
+            // Fallback best-probe score only needed if NO valid probe (w > 0) is ever found
+            float score = (w_norm + 0.001f) * rcp((d_depth + 0.25f) * (d2_g + 1.0f));
+            if (score > res.best_score)
+            {
+                res.best_score = score;
+                res.best_id = int(probe_id);
             }
         }
 
@@ -392,7 +377,7 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint t0 = g_rage_table_base_bytes.x;
     const uint t1 = g_rage_table_base_bytes.y;
 
-    ByteAddressBuffer fg_cb = rage_raw_srv(t1, 18u);
+    RageCBV fg_cb = rage_cbv(t1, 18u);
     uint2 dispatch_cfg = fg_cb.Load2(500u);
     int max_layers = int(dispatch_cfg.x);
     uint checkerboard = dispatch_cfg.y;
@@ -443,7 +428,7 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 screen_uv = saturate((float2(px, py) + 0.5f) * rt_dims.zw);
 
     // Optional 16x16 tile mask early-out (ud[0][123]@2520 + ud[0][56])
-    ByteAddressBuffer world_cb = rage_raw_srv(t0, 123u);
+    RageCBV world_cb = rage_cbv(t0, 123u);
     uint2 mask_en = world_cb.Load2(2520u);
     if (mask_en.x != 0u && mask_en.y != 0u)
     {
@@ -511,7 +496,7 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         (cam_ray.z == 0.0f) ? 0.0f : (cam_ray.z * vd_rsq)
     );
 
-    ByteAddressBuffer cam_cb = rage_raw_srv(t1, 17u);
+    RageCBV cam_cb = rage_cbv(t1, 17u);
 
     // Load GBuffer normal + roughness (ud[1][5]) and stencil/flags (ud[0][58])
     Texture2D<float4> gbuf_norm_tex = ResourceDescriptorHeap[rage_table_view_slot(t1, 5u, RAGE_NULL_SRV_TEX2D)];
@@ -545,14 +530,21 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 bn = (float3(bn_raw & 255u, (bn_raw >> 8) & 255u, (bn_raw >> 16) & 255u) + 0.5f) * (1.0f / 256.0f);
     float2 jitter_dir = (bn.xy * 2.0f - 1.0f) * jitter_amp;
 
+    // Pre-project camera ray basis against surf_normal once so cam_col0/1/2 die before probe loop
+    float plane_d = mad(-cam_pos.z, surf_normal.z, -mad(cam_pos.x, surf_normal.x, cam_pos.y * surf_normal.y));
+    float inv_lin_depth = rcp(lin_depth);
+    float cn0 = mad(cam_col0.z, surf_normal.z, mad(cam_col0.x, surf_normal.x, cam_col0.y * surf_normal.y));
+    float cn1 = mad(cam_col1.z, surf_normal.z, mad(cam_col1.x, surf_normal.x, cam_col1.y * surf_normal.y));
+    float cn2 = mad(cam_col2.z, surf_normal.z, mad(cam_col2.x, surf_normal.x, cam_col2.y * surf_normal.y));
+    float inv_d_2 = 2.0f * inv_lin_depth;
+    float plane_nx = (cn0 * full_dims.z) * inv_d_2;
+    float plane_ny = -(cn1 * full_dims.w) * inv_d_2;
+    float plane_nc = ((cn2 - cn0) + cn1) * inv_lin_depth;
+    float plane_d_rel = plane_d * inv_lin_depth;
+
     // Sample jittered depth to damp jitter across geometric edges
     uint jit_x = uint(mad(cell_px, jitter_dir.x, full_dims.x * screen_uv.x));
     uint jit_y = uint(mad(cell_px, jitter_dir.y, full_dims.y * screen_uv.y));
-    float2 jit_ndc = float2(
-        mad(WaveReadLaneFirst(full_dims.z * 2.0f), float(jit_x) + 0.5f, -1.0f),
-        mad(-(full_dims.w * 2.0f),                 float(jit_y) + 0.5f,  1.0f)
-    );
-    float3 jit_ray = mad(cam_col0, jit_ndc.x, mad(cam_col1, jit_ndc.y, cam_col2));
     float jit_depth_raw;
     if ((fg_flags & 1u) != 0u)
     {
@@ -565,14 +557,7 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
     float jit_inv_d = rcp((vc8.y + 1.0f) - jit_depth_raw);
     float jit_lin_depth = (vc8.x == 0.0f) ? 0.0f : (vc8.x * jit_inv_d);
-    float3 jit_pos = float3(
-        (jit_ray.x == 0.0f) ? 0.0f : (jit_ray.x * jit_lin_depth),
-        (jit_ray.y == 0.0f) ? 0.0f : (jit_ray.y * jit_lin_depth),
-        (jit_ray.z == 0.0f) ? 0.0f : (jit_ray.z * jit_lin_depth)
-    );
-    float plane_d = mad(-cam_pos.z, surf_normal.z, -mad(cam_pos.x, surf_normal.x, cam_pos.y * surf_normal.y));
-    float inv_lin_depth = rcp(lin_depth);
-    float jit_plane_err = abs(mad(jit_pos.x, surf_normal.x, mad(jit_pos.y, surf_normal.y, mad(jit_pos.z, surf_normal.z, plane_d)))) * inv_lin_depth;
+    float jit_plane_err = abs(mad(jit_lin_depth, mad(float(jit_x) + 0.5f, plane_nx, mad(float(jit_y) + 0.5f, plane_ny, plane_nc)), plane_d_rel));
     float jit_weight = mad(exp2(-10000.0f * (jit_plane_err * jit_plane_err)), 0.75f, 0.25f);
 
     float inv_cell_px = rcp(cell_px);
@@ -586,19 +571,19 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // -----------------------------------------------------------------------
     ByteAddressBuffer probe_buf = rage_raw_srv(t0, 35u);
     ProbeQueryCtx qctx;
-    qctx.grid_w        = grid_w;
-    qctx.grid_h        = grid_h;
-    qctx.max_layers    = max_layers;
-    qctx.cell_pos      = cell_pos;
-    qctx.inv_full_size = full_dims.zw;
-    qctx.cam_col0      = cam_col0;
-    qctx.cam_col1      = cam_col1;
-    qctx.cam_col2      = cam_col2;
-    qctx.lin_depth     = lin_depth;
-    qctx.inv_lin_depth = inv_lin_depth;
-    qctx.surf_normal   = surf_normal;
-    qctx.plane_d       = plane_d;
-    qctx.rng_seed_base = asuint(bn.z);
+    qctx.grid_w            = grid_w;
+    qctx.grid_h            = grid_h;
+    qctx.max_layers        = max_layers;
+    qctx.cell_pos          = cell_pos;
+    qctx.grid_scale        = float2(float(grid_w), float(grid_h)) * full_dims.zw;
+    qctx.plane_nx          = plane_nx;
+    qctx.plane_ny          = plane_ny;
+    qctx.plane_nc          = plane_nc;
+    qctx.plane_d_rel       = plane_d_rel;
+    qctx.lin_depth         = lin_depth;
+    qctx.neg_inv_depth_4_3 = -1.33333337f * rcp(max(1e-5f, lin_depth));
+    qctx.surf_normal       = surf_normal;
+    qctx.rng_seed_base     = asuint(bn.z);
 
     ProbeReservoir res;
     res.ids        = int4(-1, -1, -1, -1);
@@ -681,31 +666,19 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     float inv_bw = rcp((((1.0f + wr) + wl) + wd) + wu);
     float3 b_sum = mad(wu, b_u, mad(wd, b_d, mad(wl, b_l, mad(wr, b_r, b_c))));
-    float3 b_avg = float3(
-        (b_sum.x == 0.0f) ? 0.0f : (b_sum.x * inv_bw),
-        (b_sum.y == 0.0f) ? 0.0f : (b_sum.y * inv_bw),
-        (b_sum.z == 0.0f) ? 0.0f : (b_sum.z * inv_bw)
-    );
+    float3 b_avg = b_sum * inv_bw;
     float lc = sqrt(mad(b_c.z, b_c.z, mad(b_c.x, b_c.x, b_c.y * b_c.y)));
     float lr = sqrt(mad(b_r.z, b_r.z, mad(b_r.x, b_r.x, b_r.y * b_r.y)));
     float ll = sqrt(mad(b_l.z, b_l.z, mad(b_l.x, b_l.x, b_l.y * b_l.y)));
     float ld = sqrt(mad(b_d.z, b_d.z, mad(b_d.x, b_d.x, b_d.y * b_d.y)));
     float lu = sqrt(mad(b_u.z, b_u.z, mad(b_u.x, b_u.x, b_u.y * b_u.y)));
     float ao_len_sum = mad(wu, lu, mad(wd, ld, mad(wl, ll, mad(wr, lr, lc))));
-    float ao_len_avg = (ao_len_sum == 0.0f) ? 0.0f : (ao_len_sum * inv_bw);
+    float ao_len_avg = ao_len_sum * inv_bw;
 
-    float  b_rsq = rsqrt(mad(b_avg.z, b_avg.z, mad(b_avg.x, b_avg.x, b_avg.y * b_avg.y)));
-    float3 bv_scaled = float3(
-        (b_avg.x == 0.0f || ao_len_avg == 0.0f) ? 0.0f : (b_avg.x * ao_len_avg),
-        (b_avg.y == 0.0f || ao_len_avg == 0.0f) ? 0.0f : (b_avg.y * ao_len_avg),
-        (b_avg.z == 0.0f || ao_len_avg == 0.0f) ? 0.0f : (b_avg.z * ao_len_avg)
-    );
-    float3 bent_vec = float3(
-        (bv_scaled.x == 0.0f) ? 0.0f : (bv_scaled.x * b_rsq),
-        (bv_scaled.y == 0.0f) ? 0.0f : (bv_scaled.y * b_rsq),
-        (bv_scaled.z == 0.0f) ? 0.0f : (bv_scaled.z * b_rsq)
-    );
-    float  bent_len = sqrt(mad(bent_vec.z, bent_vec.z, mad(bent_vec.x, bent_vec.x, bent_vec.y * bent_vec.y)));
+    float  b_len_sq = mad(b_avg.z, b_avg.z, mad(b_avg.x, b_avg.x, b_avg.y * b_avg.y));
+    float  b_scale  = (b_len_sq > 0.0f) ? (ao_len_avg * rsqrt(b_len_sq)) : 0.0f;
+    float3 bent_vec = b_avg * b_scale;
+    float  bent_len = (b_len_sq > 0.0f) ? ao_len_avg : 0.0f;
 
 #if FG_ENABLE_SSS
     // Deferred Subsurface / Foliage decode (past 2x2 probe reservoir + bent-normal peak VGPR region).
@@ -925,14 +898,9 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float occ = mad(ao_str, ao_vis - 1.0f, 1.0f);
         if (occ > 0.0f)
         {
-            float inv_ao_vis = rcp(ao_vis);
-            float3 sh_raw = mad(mad(inv_ao_vis, -bent_vec, surf_normal), occ, bent_vec * inv_ao_vis);
+            float3 sh_raw = mad(surf_normal, occ, bent_vec * ((1.0f - occ) * rcp(ao_vis)));
             float sh_rsq = rsqrt(mad(sh_raw.z, sh_raw.z, mad(sh_raw.x, sh_raw.x, sh_raw.y * sh_raw.y)));
-            sh_dir = float3(
-                (sh_raw.x == 0.0f) ? 0.0f : (sh_raw.x * sh_rsq),
-                (sh_raw.y == 0.0f) ? 0.0f : (sh_raw.y * sh_rsq),
-                (sh_raw.z == 0.0f) ? 0.0f : (sh_raw.z * sh_rsq)
-            );
+            sh_dir = sh_raw * sh_rsq;
         }
         cos_cap = saturate(1.0f - occ);
     }
@@ -1141,11 +1109,10 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float2 inv_atlas_size = gi_cb.Load<float2>(1812u);
         float3 spec_col = sample_probe_atlas_trilinear(probe_atlas, uint(chosen_probe), oct_uv, mip_f, inv_atlas_size);
 
-        // Specular occlusion attenuation (tanh(min(10, 0.02 * depth))^2)
+        // Specular occlusion attenuation (tanh(min(10, 0.02 * depth))^2 = ((1 - e^-2x)/(1 + e^-2x))^2)
         float x_tanh = min(10.0f, 0.02f * lin_depth);
-        float ep = exp2(1.44269502f * x_tanh);
-        float em = exp2(-1.44269502f * x_tanh);
-        float th = saturate((ep - em) * rcp(ep + em));
+        float em2 = exp2(-2.88539004f * x_tanh);
+        float th = saturate((1.0f - em2) * rcp(1.0f + em2));
         float th2 = th * th;
 
 #if FG_ENABLE_SSS
@@ -1187,7 +1154,8 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             mad(WaveReadLaneFirst(full_dims.z * 2.0f), float(p_xy_d.x & 8191u) + 0.5f, -1.0f),
             mad(-(full_dims.w * 2.0f),                 float((p_xy_d.x >> 13) & 8191u) + 0.5f, 1.0f)
         );
-        float p_ray_z = mad(cam_col0.z, p_ndc.x, mad(cam_col1.z, p_ndc.y, cam_col2.z));
+        float3 vc40_half = view_cb.Load<float3>(40u);
+        float p_ray_z = mad(vc40_half.x, p_ndc.x, mad(vc40_half.y, p_ndc.y, vc40_half.z));
         float dz = mad(-p_ray_z, p_depth, cam_pos.z);
 
         Buffer<uint> hist_buf = ResourceDescriptorHeap[rage_table_view_slot(t1, 0u, RAGE_NULL_SRV_TYPED_BUF)];

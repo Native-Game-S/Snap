@@ -86,8 +86,8 @@ PSOutput PS_DeferredTextured_GrassBatch(PSInput inp)
     ByteAddressBuffer cb_grass_cfg = rage_raw_srv(t0, 79u); // +2528
     ByteAddressBuffer cb_mat_desc  = rage_raw_srv(t0, 86u); // +2752
     ByteAddressBuffer cb_cam       = rage_raw_srv(t1, 4u);  // +128
-    ByteAddressBuffer cb_world     = rage_raw_srv(t1, GRASS_WORLD_SLOT); // +320 (or +288)
-    ByteAddressBuffer cb_mat       = rage_raw_srv(t2, 0u);  // +0
+    RageCBV cb_world     = rage_cbv(t1, GRASS_WORLD_SLOT); // +320 (or +288)
+    RageCBV cb_mat       = rage_cbv(t2, 0u);  // +0
 
     // Stage 1: Early temporal IGN blade-fade stipple discard
     uint  frame_idx = cb_frame.Load<uint>(1520u);

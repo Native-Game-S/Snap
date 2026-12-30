@@ -149,7 +149,7 @@ struct PrevReprojParams
 
 static inline PrevReprojParams rtdir_load_prev_reproj(uint ud0_bytes)
 {
-    ByteAddressBuffer rt_cb = rage_raw_srv(ud0_bytes, 70u);
+    RageCBV rt_cb = rage_cbv(ud0_bytes, 70u);
     PrevReprojParams pr;
     pr.pm0       = asfloat(rt_cb.Load3(0u));
     pr.pm1       = asfloat(rt_cb.Load3(16u));
@@ -302,7 +302,7 @@ static inline TraceResult rtdir_trace_sun_ray(
 // Evaluate cloud shadow attenuation at world-relative position P.
 static inline float rtdir_eval_cloud_shadow(uint ud0_bytes, uint ud1_bytes, float3 pos_rel)
 {
-    ByteAddressBuffer sun_cloud  = rage_raw_srv(ud1_bytes, SLOT_UD1_SUN_CLOUD);
+    RageCBV sun_cloud  = rage_cbv(ud1_bytes, SLOT_UD1_SUN_CLOUD);
     ByteAddressBuffer cloud_edge = rage_raw_srv(ud0_bytes, 9u);
 
     float4 m0 = asfloat(sun_cloud.Load4(528u));
@@ -500,7 +500,7 @@ static inline void rtdir_decode_surface_for_trace(
 
                         if (det_v.z < 1.0f)
                         {
-                            ByteAddressBuffer det_cb = rage_raw_srv(ud0_bytes, 66u);
+                            RageCBV det_cb = rage_cbv(ud0_bytes, 66u);
                             float2 det_p = asfloat(det_cb.Load2(56u));
                             Texture2D<float4> det_tex = rtdir_tex2d_f4(ud0_bytes, 22u);
                             float2 dn = mad(det_tex.SampleLevel(g_s2_lin_wrap, sp_v.yz * det_p.y, 0.0f).xy, 2.0f, -1.0f) * det_p.x;
@@ -515,7 +515,7 @@ static inline void rtdir_decode_surface_for_trace(
                     float extra_w = ((det1 & 8u) == 0u) ? det_v.z : 0.0f;
                     if (frame_slot != 2047u && extra_w > 0.019607844f)
                     {
-                        ByteAddressBuffer det_cb = rage_raw_srv(ud0_bytes, 66u);
+                        RageCBV det_cb = rage_cbv(ud0_bytes, 66u);
                         float3 cparams = asfloat(det_cb.Load3(80u));
                         float2 dir2 = mad(sp_v.yz, 2.0f, -1.0f);
                         float3 tang_dir = normalize(t_axis * dir2.x + b_axis * dir2.y);
@@ -664,8 +664,8 @@ static inline float3 rtdir_sample_sun_ray(
     float dy = disk_r * s_th;
     float dz = sqrt(max(0.0f, 1.0f - dx * dx - dy * dy));
 
-    ByteAddressBuffer sun_cloud = rage_raw_srv(ud1_bytes, SLOT_UD1_SUN_CLOUD);
-    ByteAddressBuffer sun_basis = rage_raw_srv(ud1_bytes, SLOT_UD1_SUN_BASIS);
+    RageCBV sun_cloud = rage_cbv(ud1_bytes, SLOT_UD1_SUN_CLOUD);
+    RageCBV sun_basis = rage_cbv(ud1_bytes, SLOT_UD1_SUN_BASIS);
 
     float3 sun_dir_in = float3(
         asfloat(sun_cloud.Load(8u)),
@@ -845,7 +845,7 @@ static inline PixelEval rtdir_eval_traced_pixel(
     }
 
     float abs_z = abs(signed_z);
-    ByteAddressBuffer rt_cb = rage_raw_srv(ud0_bytes, 70u);
+    RageCBV rt_cb = rage_cbv(ud0_bytes, 70u);
     float texel_bias_2z = asfloat(rt_cb.Load(208u)) * (2.0f * abs_z);
 
     float3 fdir    = rtdir_frustum_dir(vp, uv);
@@ -990,7 +990,7 @@ void CS_RTShadowTraceHQ(
     uint tile_info = 8u; // _0c84 always evaluates cloud shadow
 
 #if RTDIR_TILED
-    ByteAddressBuffer bucket_cb = rage_raw_srv(ud1, SLOT_UD1_TILE_BUCKET);
+    RageCBV bucket_cb = rage_cbv(ud1, SLOT_UD1_TILE_BUCKET);
     ByteAddressBuffer off_cb    = rage_raw_srv(ud1, SLOT_UD1_TILE_OFFSETS);
     RWBuffer<uint>    tile_list = rtdir_rwtbuf_u1(ud0, 60u);
 

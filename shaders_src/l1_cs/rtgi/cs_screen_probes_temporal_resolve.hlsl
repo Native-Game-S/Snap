@@ -197,7 +197,7 @@ void CS_ScreenProbes_TemporalResolve(
     uint2 pix = uint2((gid.x << 3) + gtid.x, (gid.y << 2) + gtid.y);
     float2 pix_f = float2(pix);
 
-    ByteAddressBuffer cb_tr = rage_raw_srv(t1_base, 28u);
+    RageCBV cb_tr = rage_cbv(t1_base, 28u);
     float4 dims = cb_tr.Load<float4>(16u); // (w, h, inv_w, inv_h)
     float2 max_coord_f = dims.xy - 1.0f;
     if (pix_f.x > max_coord_f.x || pix_f.y > max_coord_f.y)
@@ -219,7 +219,7 @@ void CS_ScreenProbes_TemporalResolve(
 
     float2 uv = saturate((pix_f + 0.5f) * dims.zw);
 
-    ByteAddressBuffer cb_flags = rage_raw_srv(t0_base, 123u);
+    RageCBV cb_flags = rage_cbv(t0_base, 123u);
     uint2 skip_en = cb_flags.Load<uint2>(2520u);
     if (skip_en.x != 0u && skip_en.y != 0u)
     {
@@ -333,7 +333,7 @@ void CS_ScreenProbes_TemporalResolve(
             uint4  prev_meta  = asuint(prev_meta_tex.GatherRed(g_sampler_point, gather_uv));
 
             // Compare actual motion vector against camera-only reprojection to detect dynamic motion.
-            ByteAddressBuffer cb_prev_vp = rage_raw_srv(t1_base, 27u);
+            RageCBV cb_prev_vp = rage_cbv(t1_base, 27u);
             float4 pvp0 = cb_prev_vp.Load<float4>(416u);
             float4 pvp1 = cb_prev_vp.Load<float4>(432u);
             float4 pvp2 = cb_prev_vp.Load<float4>(448u);
@@ -579,7 +579,7 @@ void CS_ScreenProbes_TemporalResolve(
     {
         Texture2D<float4> curr_refl_tex = ResourceDescriptorHeap[rage_table_view_slot(t1_base, 11u, RAGE_NULL_SRV_TEX2D)];
         Texture2D<float4> exposure_tex  = ResourceDescriptorHeap[rage_table_view_slot(t0_base, 80u, RAGE_NULL_SRV_TEX2D)];
-        ByteAddressBuffer cb_gi_tm      = rage_raw_srv(t0_base, 120u);
+        RageCBV cb_gi_tm      = rage_cbv(t0_base, 120u);
 
         float3 curr_refl = curr_refl_tex.Load(int3(pix, 0)).xyz * exp_pair.x;
         float exp0 = exposure_tex.Load(int3(0, 0, 0)).x;
@@ -640,7 +640,7 @@ void CS_ScreenProbes_TemporalResolve(
     }
 
     // Temporal resolve for reflective caustics (when mask bit 3 is set).
-    ByteAddressBuffer cb_gi_tm_c = rage_raw_srv(t0_base, 120u);
+    RageCBV cb_gi_tm_c = rage_cbv(t0_base, 120u);
     uint pack_cau_r9e5 = cb_gi_tm_c.Load<uint>(672u);
     if (!has_caustics)
     {

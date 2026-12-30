@@ -92,8 +92,8 @@ PSOutput PS_DeferredTextured_Prop2Lyr(PSInput inp)
     ByteAddressBuffer cb_fade     = rage_raw_srv(t1, 0u);  // +0
     ByteAddressBuffer cb_inst     = rage_raw_srv(t1, 2u);  // +64
     ByteAddressBuffer cb_cam      = rage_raw_srv(t1, 5u);  // +160
-    ByteAddressBuffer cb_world    = rage_raw_srv(t1, 8u);  // +256
-    ByteAddressBuffer cb_mat      = rage_raw_srv(t2, 0u);  // +0
+    RageCBV cb_world    = rage_cbv(t1, 8u);  // +256
+    RageCBV cb_mat      = rage_cbv(t2, 0u);  // +0
 
     // Stage 1: Early temporal IGN stipple crossfade discard
     uint  frame_idx   = cb_frame.Load<uint>(1520u);

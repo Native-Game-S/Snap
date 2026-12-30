@@ -171,10 +171,11 @@ void CS_TAA2_Resolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
     const uint px = (gid.x << 3) + lx;
     const uint py = (gid.y << 3) + ly;
 
-    ByteAddressBuffer cb_taa = rage_raw_srv(t1, 22u);
+    RageCBV cb_taa = rage_cbv(t1, 22u);
     const float auto_exp = rage_tex2d_f4(t1, 9u).Load(int3(0, 0, 0)).x;
     const float3 exp_p   = cb_taa.Load<float3>(176u); // .x = reactive_max, .y = exp_mul, .z = exp_add
     const float tm_scale = mad(exp_p.y, auto_exp, exp_p.z);
+    const uint  flick_en = cb_taa.Load<uint>(164u);
 
     // 1. Cooperative 10x10 neighborhood prefetch into LDS
     {
@@ -194,11 +195,11 @@ void CS_TAA2_Resolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
             float  d_raw = depth_tex.Load(int3(sc, 0)).x;
 
             float3 ycocg_tm = rgb_to_ycocg_tm(c_raw.rgb, tm_scale);
-            float  hk_luma  = compute_hk_luma(c_raw.rgb, tm_scale);
 
             gs_depth[tx][ty]   = d_raw;
             gs_ycocg_a[tx][ty] = float4(ycocg_tm, c_raw.a);
-            gs_luma[tx][ty]    = hk_luma;
+            if (flick_en != 0u)
+                gs_luma[tx][ty] = compute_hk_luma(c_raw.rgb, tm_scale);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -213,7 +214,6 @@ void CS_TAA2_Resolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
     const float4 w58      = cb_taa.Load<float4>(128u);
     const float4 clip_p   = cb_taa.Load<float4>(144u); // blend_min, blend_max, var_gamma, base_blend
     const float  vel_thr  = cb_taa.Load<float>(160u);
-    const uint   flick_en = cb_taa.Load<uint>(164u);
 
     const uint   z_op_linz = (out_dim.x == 0.0f) ? 1u : 0u;
     const float2 curr_uv = asfloat(asuint(float2(float(px) + 0.5f, float(py) + 0.5f) * out_dim.zw) | z_op_linz);
@@ -287,7 +287,7 @@ void CS_TAA2_Resolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
     float  hist_w_tex = rage_tex2d_f4(t1, 13u).SampleLevel(g_samp0, float2(chosen_c) * in_dim.zw, 0.0f).x;
 
     // 4. 5-tap Catmull-Rom bicubic history lookup + YCoCg tone-map
-    float4 hist_raw = sample_history_bicubic(rage_tex2d_f4(t1, 14u), hist_uv, out_dim.xy, rcp(out_dim.xy));
+    float4 hist_raw = sample_history_bicubic(rage_tex2d_f4(t1, 14u), hist_uv, out_dim.xy, out_dim.zw);
     float  hist_exp = rage_raw_srv(t0, 7u).Load<float>(0u);
     float3 hist_ycocg = rgb_to_ycocg_tm(hist_raw.rgb * hist_exp, tm_scale);
 
@@ -315,7 +315,7 @@ void CS_TAA2_Resolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
     float3 rel_pos = asfloat(asuint(ray * lin_z) | z_op_linz);
     float3 w_pos   = mad(ray, lin_z, cam_pos.xyz);
 
-    ByteAddressBuffer cb_pvp = rage_raw_srv(t1, 21u);
+    RageCBV cb_pvp = rage_cbv(t1, 21u);
     float4 svp0 = cb_pvp.Load<float4>(416u);
     float4 svp1 = cb_pvp.Load<float4>(432u);
     float4 svp2 = cb_pvp.Load<float4>(448u);

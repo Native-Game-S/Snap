@@ -43,7 +43,7 @@ struct PSInput
     float4 col0   : COLOR0;
     float4 col1   : COLOR1;
     float4 uv01   : TEXCOORD0; // .xy = base UV, .zw = dirt UV
-    float4 nrm_w  : TEXCOORD1; // .xyz used only (prevents DXC from packing TEXCOORD9 into r4.w)
+    linear centroid float3 nrm_w : TEXCOORD1; // linear centroid keeps r4 mask=0x7 & TEXCOORD9 at r6.w (0-ULP identical on non-MSAA)
     float4 tan_w  : TEXCOORD4;
     float3 pos_w  : TEXCOORD3;
     float  det_sc : TEXCOORD9;
@@ -74,8 +74,8 @@ PSOutput PS_DeferredTextured_StandardDirt(PSInput inp)
     ByteAddressBuffer cb_frame     = rage_raw_srv(t0, 55u); // +1760
     ByteAddressBuffer cb_inst      = rage_raw_srv(t1, 1u);  // +32
     ByteAddressBuffer cb_cam       = rage_raw_srv(t1, 3u);  // +96
-    ByteAddressBuffer cb_world     = rage_raw_srv(t1, 5u);  // +160
-    ByteAddressBuffer cb_mat       = rage_raw_srv(t2, 0u);  // +0
+    RageCBV cb_world     = rage_cbv(t1, 5u);  // +160
+    RageCBV cb_mat       = rage_cbv(t2, 0u);  // +0
 
     // Stage 1: Fetch 6 bindless material texture heap slots (draw-uniform via ud[23])
 #if NV_GBUF_SIMPLIFY_DIRT

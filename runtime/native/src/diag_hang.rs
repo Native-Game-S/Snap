@@ -193,6 +193,21 @@ static PLACED_BUF_KEEPALIVE_LEAK: AtomicU64 = AtomicU64::new(0);
 static DIRECT_CL_SPLITS: AtomicU64 = AtomicU64::new(0);
 static DIRECT_SPLIT_MISSING_VB: AtomicU64 = AtomicU64::new(0);
 static DIRECT_SPLIT_MISSING_IB: AtomicU64 = AtomicU64::new(0);
+static CBV_DIAG_PERS: AtomicU64 = AtomicU64::new(0);
+static CBV_DIAG_BIG0: AtomicU64 = AtomicU64::new(0);
+static CBV_DIAG_NULL: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn note_cbv_create(kind: u8) {
+    if !enabled() {
+        return;
+    }
+    match kind {
+        0 => { CBV_DIAG_PERS.fetch_add(1, Ordering::Relaxed); }
+        1 => { CBV_DIAG_BIG0.fetch_add(1, Ordering::Relaxed); }
+        _ => { CBV_DIAG_NULL.fetch_add(1, Ordering::Relaxed); }
+    }
+}
 
 // Per-heap taint bitset for up to 256 PlacedTexPool heaps (set when any resource in hidx had left>0 on free)
 static TAINTED_PLACED_TEX_HEAPS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
@@ -1141,7 +1156,7 @@ pub fn note_sparse_tex_release(raw: usize, left: u32, tile_cnt: usize) {
 
 pub fn format_summary() -> String {
     format!(
-        "placed_tex_free={}/alive={} heap_drop={}/tainted={} | sparse_free={}/alive={} | buf_ka_leak={} | rtas_null_ib={} rtas_null_vb={} rtas_bad_va={} | dir_splits={} miss_vb={} miss_ib={}",
+        "placed_tex_free={}/alive={} heap_drop={}/tainted={} | sparse_free={}/alive={} | buf_ka_leak={} | rtas_null_ib={} rtas_null_vb={} rtas_bad_va={} | dir_splits={} miss_vb={} miss_ib={} | cbv=(pers={},big0={},null={})",
         PLACED_TEX_FREE_TOTAL.load(Ordering::Relaxed),
         PLACED_TEX_FREE_ALIVE.load(Ordering::Relaxed),
         PLACED_TEX_HEAP_DROP_TOTAL.load(Ordering::Relaxed),
@@ -1155,6 +1170,9 @@ pub fn format_summary() -> String {
         DIRECT_CL_SPLITS.load(Ordering::Relaxed),
         DIRECT_SPLIT_MISSING_VB.load(Ordering::Relaxed),
         DIRECT_SPLIT_MISSING_IB.load(Ordering::Relaxed),
+        CBV_DIAG_PERS.load(Ordering::Relaxed),
+        CBV_DIAG_BIG0.load(Ordering::Relaxed),
+        CBV_DIAG_NULL.load(Ordering::Relaxed),
     )
 }
 
@@ -1262,6 +1280,11 @@ pub fn dump_on_device_removed() {
                 m.split_missing_ia.load(Ordering::Relaxed),
             ));
             push_op_context(&mut active_lines, id, w1, w2, "");
+            if w2 == 0 && first_op != 0 && first_op != last_op {
+                if let Some(d) = format_diag_op(first_op) {
+                    active_lines.push(format!("    CPU_FIRST_RECORDED_OP: {d}"));
+                }
+            }
             if last_op != 0 && last_op != w2 {
                 if let Some(d) = format_diag_op(last_op) {
                     active_lines.push(format!("    CPU_LAST_RECORDED_OP: {d}"));

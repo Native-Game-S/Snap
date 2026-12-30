@@ -30,7 +30,7 @@ float4 PS_UpSampleBloomFilterBlend(PSInput inp) : SV_Target0
     const uint t1 = g_rage_table_base_bytes.y;
 
     Texture2D<float4> src_tex = rage_tex2d_f4(t1, 0u);
-    float3 params = rage_raw_srv(t1, 1u).Load<float3>(16u);
+    float3 params = rage_cbv(t1, 1u).Load<float3>(16u);
     const float dx = params.x;
     const float dy = params.y;
     const float alpha = params.z;

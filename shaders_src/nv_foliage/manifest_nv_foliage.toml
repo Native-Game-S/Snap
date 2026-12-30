@@ -1,0 +1,570 @@
+# GTA VI Native PC — Local Isolated Manifest for NV Foliage Mesh Shaders (Parallel 04)
+# NOTE: This manifest is strictly local to shaders_src/nv_foliage/ for offline dual-wave
+# compilation & ABI/OSG1/PSV0/SFI0 verification plus isolated RTX 4060 Ti A/B runs.
+# Global shaders_src/manifest.toml remains untouched until S02 + AMD RX 9070 (w64) pass.
+#
+# RTX 4060 Ti 16 GB (w32) real-GPU verification (2026-12-30, 0.1.3b Src24 vs Src24+Fol20):
+# - All 20 keys cooked (override_hits=44, VerifyShaders OK) & Step 8 prewarmed (new=22 mesh, 0 err, PASS_FAST).
+# - r18_veg_walk (2560x1440 native 1.0 XSX default, 6/6 EXIT=0, d3d12_err=0, fg_fresh_pso=0, visual 3/3 clean):
+#   clean ABBA 48.73 -> 47.28 ms/f (-1.44 ms / -2.96%); GBuffer 3RTV+DSV 8.669 -> 7.654 ms/f (-1.015 ms / -11.71%);
+#   all 5 Top-hotspot keys (6 [3G] PSOs) individually faster (-0.972 ms / -12.3%, identical draw counts).
+
+schema_version = 1
+
+[compiler]
+preferred_dxc_version = "1.8.2502.11"
+extra_include_dirs = ["include"]
+default_flags = ["-O3", "-HV", "2021", "-enable-16bit-types", "-WX"]
+
+[families.nv_foliage_prop_deferred]
+enabled = true
+tier = "L2_MS_NV_COOK_PREWARM_VERIFIED"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_octa_slod]
+enabled = true
+tier = "L2_MS_NV_VEG_VERIFIED"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_tree_wind]
+enabled = true
+tier = "L2_MS_NV_VEG_VERIFIED"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_skin_deferred]
+enabled = true
+tier = "L2_MS_NV_VEG_VERIFIED"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_grass_batch]
+enabled = true
+tier = "L2_MS_NV_VEG_VERIFIED"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_tree_cs]
+enabled = true
+tier = "L2_MS_NV_VEG_PENDING"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_trunk_deferred]
+enabled = true
+tier = "L2_MS_NV_VEG_PENDING"
+owner_subsystem = "foliage_ms"
+
+# --- Unit 1: Base PropFoliageDeferred (4 keys: 1 HOT + 3 reusable siblings incl. 1 alias) ---
+
+[[shaders]]
+key = "f3736f0570336d2b7a31c874c1421e77"
+name = "trees:MS_VS_PropFoliageDeferred_7cf79608_Wrapped"
+family = "nv_foliage_prop_deferred"
+enabled = true
+source = "ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=1", "NV_FOLIAGE_HAS_TEXCOORD5=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "b1ef3d9cc32a41c4eb872a0dc832caec"
+name = "trees:MS_VS_PropFoliageDeferred_7cf79608_noTC5_Wrapped"
+family = "nv_foliage_prop_deferred"
+enabled = true
+source = "ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=1", "NV_FOLIAGE_HAS_TEXCOORD5=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "bc54e20034ab7aa5ab7922cdb2a9f2c9"
+name = "trees:MS_VS_PropFoliageDeferred_7cf79608_noTC5_alias_Wrapped"
+family = "nv_foliage_prop_deferred"
+enabled = true
+source = "ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=1", "NV_FOLIAGE_HAS_TEXCOORD5=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "a1354373e8ed0031e4f386f8c6c02a36"
+name = "trees:MS_VS_PropFoliageDeferred_fec46121_Wrapped"
+family = "nv_foliage_prop_deferred"
+enabled = true
+source = "ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=0", "NV_FOLIAGE_HAS_TEXCOORD5=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+# --- Unit 2: OctaSLOD Imposter MS (ALL 4 HOT keys incl. #4 S05 0.183 ms) ---
+
+[[shaders]]
+key = "2398d65169826b853492ab7c8a876bce"
+name = "grass_imposter_slod:MS_VS_OctaSLOD_5fd19871_Wrapped"
+family = "nv_foliage_octa_slod"
+enabled = true
+source = "ms_octa_slod.hlsl"
+entry = "MS_VS_OctaSLOD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_OCTA_HAS_WIND=0", "NV_OCTA_HAS_FIRE=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "91814e4f837d2f64e4c5d5fbb9840d7f"
+name = "grass_imposter_slod:MS_VS_OctaSLODWind_5fd19871_Wrapped"
+family = "nv_foliage_octa_slod"
+enabled = true
+source = "ms_octa_slod.hlsl"
+entry = "MS_VS_OctaSLOD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_OCTA_HAS_WIND=1", "NV_OCTA_HAS_FIRE=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass_pending_s02_w64"
+
+[[shaders]]
+key = "062541d10b7ef6deea9b9739ec4ec12d"
+name = "grass_imposter_slod:MS_VS_OctaSLODFire_5fd19871_Wrapped"
+family = "nv_foliage_octa_slod"
+enabled = true
+source = "ms_octa_slod.hlsl"
+entry = "MS_VS_OctaSLOD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_OCTA_HAS_WIND=0", "NV_OCTA_HAS_FIRE=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "d3cbf6e04c982ccedf5952b9baecb30f"
+name = "grass_imposter_slod:MS_VS_OctaSLODWindFire_5fd19871_Wrapped"
+family = "nv_foliage_octa_slod"
+enabled = true
+source = "ms_octa_slod.hlsl"
+entry = "MS_VS_OctaSLOD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_OCTA_HAS_WIND=1", "NV_OCTA_HAS_FIRE=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+# --- Unit 3: Tree Hierarchical Wind Deferred (4 keys incl. #1 3RTV hotspot fea815e9d5c0) ---
+
+[[shaders]]
+key = "fea815e9d5c02b2e6ea411d06b48078d"
+name = "trees:MS_VS_TreeWindDeferred_Dynamic_Wrapped"
+family = "nv_foliage_tree_wind"
+enabled = true
+source = "ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass_pending_s02_w64"
+
+[[shaders]]
+key = "2683a6cf7947c7a9b0fc5c8277c032bf"
+name = "trees:MS_VS_TreeWindDeferred_Static_Wrapped"
+family = "nv_foliage_tree_wind"
+enabled = true
+source = "ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=0", "NV_TREE_BILLBOARD_MODE=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "41a8ec10e19f9c05e351cc1a5f684e5d"
+name = "trees:MS_VS_TreeWindDeferred_BillboardCyl_Wrapped"
+family = "nv_foliage_tree_wind"
+enabled = true
+source = "ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "a680ea5a7776ab16d0a546b4cab0fba0"
+name = "trees:MS_VS_TreeWindDeferred_BillboardSph_Wrapped"
+family = "nv_foliage_tree_wind"
+enabled = true
+source = "ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=2"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+# --- Unit 4: Skinned Foliage Deferred MSNC (3 keys incl. #3 3RTV hotspot 472dc0d47412) ---
+
+[[shaders]]
+key = "472dc0d47412d41188a464ae19f6b7a1"
+name = "trees:MSNC_VS_TreeWindSkinDeferred_Dynamic_Wrapped"
+family = "nv_foliage_skin_deferred"
+enabled = true
+source = "ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=0", "NV_TREE_HAS_SKINNING=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass_pending_s02_w64"
+
+[[shaders]]
+key = "4c03ec808f0973066b7a2f23f4d0f29d"
+name = "trees:MSNC_VS_TreeWindSkinDeferred_BillboardSph_Wrapped"
+family = "nv_foliage_skin_deferred"
+enabled = true
+source = "ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=2", "NV_TREE_HAS_SKINNING=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "623534af5b462cab53723bfbcba36814"
+name = "trees:MSNC_VS_PropFoliageSkinDeferred_Wrapped"
+family = "nv_foliage_skin_deferred"
+enabled = true
+source = "ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=1", "NV_FOLIAGE_HAS_TEXCOORD5=1", "NV_FOLIAGE_HAS_SKINNING=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+# --- Unit 5: Grass Batch Deferred MS (5 keys incl. #2 S02 / #1 S05 hotspot 25631bb47653 & #5 S06 09a644b69369) ---
+
+[[shaders]]
+key = "0a2843cebe7e068266aeb272f23d18a5"
+name = "grass_batch:MS_VS_GrassBatch_Minimal_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=0", "NV_GRASS_HAS_TRAMPLE=0", "NV_GRASS_HAS_FLUTTER=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "068d14cfd88b7d17db5420aa315731d5"
+name = "grass_batch:MS_VS_GrassBatch_StaticWindTrample_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=1", "NV_GRASS_HAS_TRAMPLE=1", "NV_GRASS_HAS_FLUTTER=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "09a644b693691cd694361a8c5c4fd5f2"
+name = "grass_batch:MS_VS_GrassBatch_DynWindNoTrample_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=3", "NV_GRASS_HAS_TRAMPLE=0", "NV_GRASS_HAS_FLUTTER=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass_pending_s02_w64"
+
+[[shaders]]
+key = "0a3418f14723342d19c0037512ff76c9"
+name = "grass_batch:MS_VS_GrassBatch_ProcWindTrample_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=2", "NV_GRASS_HAS_TRAMPLE=1", "NV_GRASS_HAS_FLUTTER=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "25631bb4765317b4ee9f25a79ab621a6"
+name = "grass_batch:MS_VS_GrassBatch_FullDynWindTrample_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=3", "NV_GRASS_HAS_TRAMPLE=1", "NV_GRASS_HAS_FLUTTER=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass_pending_s02_w64"
+
+# --- Unit 6: Tree/Trunk CascadeShadows Skinned MSNC (2 keys = 0.80 ms veg) ---
+
+[[shaders]]
+key = "839a4b0e8e4cbe0582eb32e1c44b6cf8"
+name = "trees:MSNC_VS_CascadeShadows_drawskinnedTexture_a14f0f80_Wrapped"
+family = "nv_foliage_tree_cs"
+enabled = true
+source = "ms_tree_wind_cascade_shadows.hlsl"
+entry = "MS_VS_TreeWindCascadeShadows"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_CS_HAS_FLUTTER=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "54b302b5bfc3967f63a62f97455a7280"
+name = "trunk:MSNC_VS_CascadeShadows_drawskinnedTexture_a14f0f80_Wrapped"
+family = "nv_foliage_tree_cs"
+enabled = true
+source = "ms_tree_wind_cascade_shadows.hlsl"
+entry = "MS_VS_TreeWindCascadeShadows"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_CS_HAS_FLUTTER=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+# --- Unit 7: Trunk Wind Deferred MS / Skinned MSNC (2 keys = 1.07 ms veg) ---
+
+[[shaders]]
+key = "a410298d402051238645e76da533a160"
+name = "trunk:MS_VS_TransformD_c5fd36bb_Wrapped"
+family = "nv_foliage_trunk_deferred"
+enabled = true
+source = "ms_trunk_wind_deferred.hlsl"
+entry = "MS_VS_TrunkWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TRUNK_HAS_SKINNING=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"
+
+[[shaders]]
+key = "728311fabccf6f6b454c72e7d7e08cdd"
+name = "trunk:MSNC_VS_TransformSkinD_9e3a1555_Wrapped"
+family = "nv_foliage_trunk_deferred"
+enabled = true
+source = "ms_trunk_wind_deferred.hlsl"
+entry = "MS_VS_TrunkWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TRUNK_HAS_SKINNING=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "pending_ms_replay"

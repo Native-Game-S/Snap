@@ -105,7 +105,7 @@ struct DistReprojParams
 
 static inline DistReprojParams dist_load_reproj(uint ud0_bytes)
 {
-    ByteAddressBuffer rt_cb = rage_raw_srv(ud0_bytes, 70u);
+    RageCBV rt_cb = rage_cbv(ud0_bytes, 70u);
     DistReprojParams pr;
     pr.pm0       = asfloat(rt_cb.Load3(0u));
     pr.pm1       = asfloat(rt_cb.Load3(16u));
@@ -122,7 +122,7 @@ static inline bool dist_needs_trace(uint ud1_bytes, uint tile_info, float3 pos_r
         return (((tile_info >> 2) & 1u) != 0u);
     }
 
-    ByteAddressBuffer csm_cb = rage_raw_srv(ud1_bytes, SLOT_UD1_SUN_CASCADE);
+    RageCBV csm_cb = rage_cbv(ud1_bytes, SLOT_UD1_SUN_CASCADE);
     float2 m0 = asfloat(csm_cb.Load2(0u));
     float2 m1 = asfloat(csm_cb.Load2(16u));
     float2 m2 = asfloat(csm_cb.Load2(32u));
@@ -222,7 +222,7 @@ static inline float dist_trace_pixel(
         return 1.0f;
     }
 
-    ByteAddressBuffer csm_cb = rage_raw_srv(ud1_bytes, SLOT_UD1_SUN_CASCADE);
+    RageCBV csm_cb = rage_cbv(ud1_bytes, SLOT_UD1_SUN_CASCADE);
     float3 sun_dir_in = float3(
         asfloat(csm_cb.Load(8u)),
         asfloat(csm_cb.Load(24u)),
@@ -246,7 +246,7 @@ static inline float dist_trace_pixel(
         return 0.0f;
     }
 
-    ByteAddressBuffer rt_cb = rage_raw_srv(ud0_bytes, 70u);
+    RageCBV rt_cb = rage_cbv(ud0_bytes, 70u);
     float texel_scale = max(1e-4f, 8.0f * asfloat(rt_cb.Load(208u)) * abs_z);
 
 #if RTDIR_LEAK_PLUG
@@ -465,14 +465,14 @@ void CS_RTDistantShadowTrace(
 
     DistViewParams vp = dist_load_view(ud1);
 
-    ByteAddressBuffer bucket_cb = rage_raw_srv(ud1, SLOT_UD1_TILE_BUCKET);
+    RageCBV bucket_cb = rage_cbv(ud1, SLOT_UD1_TILE_BUCKET);
     ByteAddressBuffer off_cb    = rage_raw_srv(ud1, SLOT_UD1_TILE_OFFSETS);
     RWBuffer<uint>    tile_list = rtdir_rwtbuf_u1(ud0, 60u);
     Texture2D<float4> depth_tex = rtdir_tex2d_f4(ud1, SLOT_UD1_DEPTH);
     RWTexture2D<uint> uav_out   = rtdir_rwtex2d_u1(ud1, SLOT_UD1_UAV_OUT);
     ByteAddressBuffer global_cb = rage_raw_srv(ud0, 10u);
-    ByteAddressBuffer rt_cb     = rage_raw_srv(ud0, 70u);
-    ByteAddressBuffer dist_cb   = rage_raw_srv(ud1, SLOT_UD1_DIST_PARAMS);
+    RageCBV rt_cb     = rage_cbv(ud0, 70u);
+    RageCBV dist_cb   = rage_cbv(ud1, SLOT_UD1_DIST_PARAMS);
 
     uint  bucket      = bucket_cb.Load(0u) & 31u;
     uint2 bucket_info = off_cb.Load2(bucket << 3); // x = base_off, y = tile_count

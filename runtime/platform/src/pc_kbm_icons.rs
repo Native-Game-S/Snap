@@ -33,9 +33,11 @@ use crate::pc_kbm::{
     HASH_ACTION_CELLPHONE_ZOOM, HASH_ACTION_PHONE_CAMERA, HASH_ACTION_WHEEL_SIBLING_LB, InputCond,
     KEY_DOWN, KEY_LEFT, KEY_NUMPAD4, KEY_NUMPAD5, KEY_NUMPAD6, KEY_NUMPAD8, KEY_RIGHT, KEY_UP,
     MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT, MOUSE_BTN_X1, MOUSE_BTN_X2, MouseAxisMode,
-    is_kick_door_prompt_active, is_partner_emergency_switch_703, is_partner_menu_active,
+    VEH_BREAKIN_TOOL_50_BIT, VEH_BREAKIN_TOOL_694_BIT, is_kick_door_prompt_active,
+    is_partner_emergency_switch_703, is_partner_menu_active, is_veh_breakin_lockpick_kbm_active,
     kbm_diag_enabled, kbm_diag_verbose_enabled, lookup_unnamed_analog_fallback,
     lookup_unnamed_fallback_cond, resolve_action_hash_from_handle, resolve_action_id_from_handle,
+    veh_breakin_tool_prompt_mask,
 };
 use crate::pc_kbm_config::{
     KbmConfig, PromptIconMode, bump_config_generation, live_config, token_to_input_cond,
@@ -283,13 +285,17 @@ pub fn pc_icon_for_axis_spec(
 }
 
 /// Single-source-of-truth resolver mapping a RAGE `action_id` to its PC icon ID (`100..=200`)
-/// against `cfg` + live Partner Menu & `KICK_DOOR` (`0xbec87661`) prompt state + unnamed fallbacks.
-pub fn resolve_pc_icon_for_action_id_with_cfg_full(
+/// against `cfg` + live Partner Menu, `KICK_DOOR` (`0xbec87661`), Vehicle Break-In tool prompt
+/// (`0x3d2c2c78` / `0xe2a02fc1` / `0x0e90df14`), and active Vehicle Break-In Lockpick (`ltype 1..=3`)
+/// state + unnamed fallbacks.
+pub fn resolve_pc_icon_for_action_id_with_cfg_ext(
     cfg: &KbmConfig,
     action_id: u32,
     partner_menu_active: bool,
     emergency_switch_703: bool,
     kick_door_active: bool,
+    veh_breakin_tool_mask: u8,
+    veh_breakin_lp_active: bool,
 ) -> Option<u32> {
     // 0. Context-aware Left-Alt Character Switch & Partner Menu (`ctx[480]`) icons:
     //    - `41` (`INPUT_SWITCH_CHARACTER`) is driven by Mouse L/R select while holding Left Alt.
@@ -328,14 +334,32 @@ pub fn resolve_pc_icon_for_action_id_with_cfg_full(
     if action_id == 308 && kick_door_active && !partner_menu_active {
         return Some(PC_ICON_KEY_R);
     }
+    // 0c. Scoped Vehicle Break-In tool prompts (`0x3d2c2c78` Slim Jim / `0xe2a02fc1` Key Cloner on
+    //     `aid 50`; `0x0e90df14` Scripted Key Cloner on `aid 694`): display `[R]` strictly while
+    //     those vehicle break-in tool prompts are active, leaving normal Enter Vehicle (`50`) and
+    //     non-vehicle `694` prompts on `[F]` and Smash Window (`211`) on `[F]`.
+    if !partner_menu_active
+        && ((action_id == 50 && (veh_breakin_tool_mask & VEH_BREAKIN_TOOL_50_BIT) != 0)
+            || (action_id == 694 && (veh_breakin_tool_mask & VEH_BREAKIN_TOOL_694_BIT) != 0))
+    {
+        return Some(PC_ICON_KEY_R);
+    }
     // 1. Direct camera / wheel / lockpick / shared-key actions:
     match action_id {
         6 | 7 | 512 | 513 => return Some(PC_ICON_MOUSE_MOVE),
         13 | 14 | 773 | 774 => return Some(PC_ICON_MOUSE_MOVE),
         390 => return Some(PC_ICON_MOUSE_WHEEL),
-        // Car Hotwire native Hold-R (`351..=354`); single-stick door/safe/key-cloner lockpick (`840..=841`) -> Mouse 2D
+        // Car Hotwire & Vehicle Break-In native Hold-R (`351..=354` -> `[R]`);
+        // single-stick `840..=841` -> `[R]` strictly during vehicle `ltype 1..=3`, else Mouse 2D
+        // (keeping non-vehicle world doors & safes `ltype 7/9` untouched).
         351 | 352 | 353 | 354 => return Some(PC_ICON_KEY_R),
-        840 | 841 => return Some(PC_ICON_MOUSE_MOVE),
+        840 | 841 => {
+            return Some(if veh_breakin_lp_active {
+                PC_ICON_KEY_R
+            } else {
+                PC_ICON_MOUSE_MOVE
+            });
+        }
         // 2. Shared keys dispatched by `SharedKeyLogic` (`special` fields synced from visible actions):
         91 | 102 | 106 | 109 | 784 | 832 => {
             return Some(pc_icon_for_input_cond(cfg.special.g_action));
@@ -374,31 +398,56 @@ pub fn resolve_pc_icon_for_action_id_with_cfg_full(
         .map(|(neg, pos, ma)| pc_icon_for_axis_spec(neg, pos, ma))
 }
 
+/// Backward-compatible context wrapper (with vehicle break-in flags `0 / false`).
+#[allow(dead_code)]
+pub fn resolve_pc_icon_for_action_id_with_cfg_full(
+    cfg: &KbmConfig,
+    action_id: u32,
+    partner_menu_active: bool,
+    emergency_switch_703: bool,
+    kick_door_active: bool,
+) -> Option<u32> {
+    resolve_pc_icon_for_action_id_with_cfg_ext(
+        cfg,
+        action_id,
+        partner_menu_active,
+        emergency_switch_703,
+        kick_door_active,
+        0,
+        false,
+    )
+}
+
 /// Backward-compatible context wrapper (with `kick_door_active = false`).
+#[allow(dead_code)]
 pub fn resolve_pc_icon_for_action_id_with_cfg_and_ctx(
     cfg: &KbmConfig,
     action_id: u32,
     partner_menu_active: bool,
     emergency_switch_703: bool,
 ) -> Option<u32> {
-    resolve_pc_icon_for_action_id_with_cfg_full(
+    resolve_pc_icon_for_action_id_with_cfg_ext(
         cfg,
         action_id,
         partner_menu_active,
         emergency_switch_703,
         false,
+        0,
+        false,
     )
 }
 
 /// Single-source-of-truth resolver mapping a RAGE `action_id` to its PC icon ID (`100..=200`)
-/// using the live Partner Menu & `KICK_DOOR` atomic context state.
+/// using live Partner Menu, `KICK_DOOR`, and Vehicle Break-In atomic context state.
 pub fn resolve_pc_icon_for_action_id_with_cfg(cfg: &KbmConfig, action_id: u32) -> Option<u32> {
-    resolve_pc_icon_for_action_id_with_cfg_full(
+    resolve_pc_icon_for_action_id_with_cfg_ext(
         cfg,
         action_id,
         is_partner_menu_active(),
         is_partner_emergency_switch_703(),
         is_kick_door_prompt_active(),
+        veh_breakin_tool_prompt_mask(),
+        is_veh_breakin_lockpick_kbm_active(),
     )
 }
 
@@ -417,7 +466,11 @@ pub fn resolve_pc_icon_for_group_name(name: &str) -> Option<u32> {
         return None;
     }
     if up.contains("LOCKPICK_SINGLE") {
-        return Some(PC_ICON_MOUSE_MOVE);
+        return Some(if is_veh_breakin_lockpick_kbm_active() {
+            PC_ICON_KEY_R
+        } else {
+            PC_ICON_MOUSE_MOVE
+        });
     }
     if up.contains("LOCKPICK") {
         return Some(PC_ICON_KEY_R);
@@ -507,6 +560,20 @@ fn group_hash_map() -> &'static HashMap<u32, u32> {
     })
 }
 
+/// Resolves a RAGE ActionGroup JOAAT hash to its PC icon ID, dynamically switching
+/// `INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL` (`0x54be5b81`) to `[R]` strictly during Vehicle Break-In
+/// Lockpick (`ltype 1..=3`) while leaving non-vehicle world doors/safes (`ltype 7/9`) on `[Mouse]`.
+pub fn resolve_pc_icon_for_group_hash_val(hash: u32) -> Option<u32> {
+    if is_veh_breakin_lockpick_kbm_active()
+        && (hash == 0x54be_5b81
+            || hash == joaat_lower_bytes(b"INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL")
+            || hash == joaat_exact_bytes(b"INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL"))
+    {
+        return Some(PC_ICON_KEY_R);
+    }
+    group_hash_map().get(&hash).copied()
+}
+
 pub fn resolve_pc_icon_for_action_hash_val_with_cfg(cfg: &KbmConfig, hash: u32) -> Option<u32> {
     // Non-enum `data.rpf` hash-only actions (live `ActionNode`s outside the static 0..857 table):
     // single-source-of-truth parity with their parent rebindable actions (`56` Phone / `74` Wheel).
@@ -580,7 +647,7 @@ pub fn resolve_pc_icon_for_token(raw_token: &str) -> Option<u32> {
     }
     if let Some(hex) = strip_prefix_ci(t, "INPUTGROUPHC_0x") {
         if let Ok(hash) = u32::from_str_radix(hex, 16) {
-            if let Some(&icon) = group_hash_map().get(&hash) {
+            if let Some(icon) = resolve_pc_icon_for_group_hash_val(hash) {
                 return Some(icon);
             }
         }
@@ -1024,7 +1091,7 @@ pub unsafe extern "system" fn gta6_pc_kbm_resolve_group_hash_icon(
     } else {
         Vec::new()
     };
-    if let Some(&pc_id) = group_hash_map().get(&group_hash) {
+    if let Some(pc_id) = resolve_pc_icon_for_group_hash_val(group_hash) {
         PC_ICON_RESOLVES.fetch_add(1, Ordering::Relaxed);
         if kbm_diag_verbose_enabled() {
             let sym = pc_icon_symbol_name(pc_id).unwrap_or("?");
@@ -1185,7 +1252,11 @@ pub unsafe extern "system" fn gta6_pc_kbm_resolve_handle_list_icon(
             } else if slice.iter().any(|&a| matches!(a, 351..=354)) {
                 Some(PC_ICON_KEY_R)
             } else if slice.iter().any(|&a| matches!(a, 840 | 841)) {
-                Some(PC_ICON_MOUSE_LMB)
+                Some(if is_veh_breakin_lockpick_kbm_active() {
+                    PC_ICON_KEY_R
+                } else {
+                    PC_ICON_MOUSE_MOVE
+                })
             } else {
                 None
             };

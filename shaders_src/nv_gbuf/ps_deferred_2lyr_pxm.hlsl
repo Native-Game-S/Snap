@@ -121,8 +121,8 @@ PSOutput PS_DeferredTextured_2LyrPxm(PSInput inp)
     ByteAddressBuffer cb_obj_meta = rage_raw_srv(t0, 89u); // +2848
     ByteAddressBuffer cb_inst     = rage_raw_srv(t1, 1u);  // +32
     ByteAddressBuffer cb_cam      = rage_raw_srv(t1, 3u);  // +96
-    ByteAddressBuffer cb_world    = rage_raw_srv(t1, 5u);  // +160
-    ByteAddressBuffer cb_mat      = rage_raw_srv(t2, 0u);  // +0
+    RageCBV cb_world    = rage_cbv(t1, 5u);  // +160
+    RageCBV cb_mat      = rage_cbv(t2, 0u);  // +0
 
     // Stage 1: Fetch 11 bindless material texture slots (t0[86] + ud[23])
 #if NV_GBUF_R2_SIMPLIFY_2LPXM

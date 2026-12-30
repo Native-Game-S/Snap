@@ -145,7 +145,7 @@ inline float2 water_caustic_hash2(uint s)
 }
 
 inline void apply_profile_overrides(
-    ByteAddressBuffer water_glob_cb,
+    RageCBV water_glob_cb,
     uint flags796,
     float3 base_scat,
     float3 base_ext,
@@ -194,7 +194,7 @@ void CS_TransmissionVolumetrics_Tiled(uint3 gid : SV_GroupID, uint gidx : SV_Gro
     Buffer<uint> tile_list = ResourceDescriptorHeap[rage_table_view_slot(t1, 2u, RAGE_NULL_SRV_TYPED_BUF)];
     uint tile_packed = WaveReadLaneFirst(tile_list[gid.x]);
 
-    ByteAddressBuffer water_cb = rage_raw_srv(t1, 23u);
+    RageCBV water_cb = rage_cbv(t1, 23u);
     float4 rt_dims = water_cb.Load<float4>(16u); // (w, h, inv_w, inv_h)
     uint rt_w = uint(rt_dims.x);
     uint rt_h = uint(rt_dims.y);
@@ -253,7 +253,7 @@ void CS_TransmissionVolumetrics_Tiled(uint3 gid : SV_GroupID, uint gidx : SV_Gro
     // Per-pixel front/back depth decode + LDS min/max tile range
     ByteAddressBuffer view_cb       = rage_raw_srv(t1, 3u);
     ByteAddressBuffer frox_cb       = rage_raw_srv(t0, 12u);
-    ByteAddressBuffer water_glob_cb = rage_raw_srv(t0, 76u);
+    RageCBV water_glob_cb = rage_cbv(t0, 76u);
 
     float2 uv_sub     = uv;
     float  front_z    = 0.0f;
@@ -408,8 +408,8 @@ void CS_TransmissionVolumetrics_Tiled(uint3 gid : SV_GroupID, uint gidx : SV_Gro
     bool   csm_use_3cas   = false;
     float  csm_half_guard = 0.5f;
 
-    ByteAddressBuffer cam_cb   = rage_raw_srv(t1, 22u);
-    ByteAddressBuffer csm_cb   = rage_raw_srv(t1, 21u);
+    RageCBV cam_cb   = rage_cbv(t1, 22u);
+    RageCBV csm_cb   = rage_cbv(t1, 21u);
     ByteAddressBuffer env_cb   = rage_raw_srv(t0, 15u);
     ByteAddressBuffer sky_cb   = rage_raw_srv(t0, 9u);
 
@@ -569,7 +569,7 @@ void CS_TransmissionVolumetrics_Tiled(uint3 gid : SV_GroupID, uint gidx : SV_Gro
                 float j_amp = j_cfg.x * saturate((cam_dist_0 - j_cfg.y) * inv_jc);
                 float2 wxy = mad(j_amp, j2.yx, surf_pos.xy);
 
-                ByteAddressBuffer map_cb = rage_raw_srv(t0, 78u);
+                RageCBV map_cb = rage_cbv(t0, 78u);
                 float4 m0 = map_cb.Load<float4>(0u);
                 float4 m1 = map_cb.Load<float4>(16u);
                 float2 uv0 = float2(
@@ -605,7 +605,7 @@ void CS_TransmissionVolumetrics_Tiled(uint3 gid : SV_GroupID, uint gidx : SV_Gro
             }
             apply_profile_overrides(water_glob_cb, flags796, def_scat, def_ext, s0, e0);
 
-            ByteAddressBuffer murk_cb = rage_raw_srv(t0, 77u);
+            RageCBV murk_cb = rage_cbv(t0, 77u);
             float4 mk_uv_p = murk_cb.Load<float4>(400u);
             float2 mk_p    = water_cb.Load<float2>(384u);
             Texture2D<float4> murk_tex = ResourceDescriptorHeap[rage_table_view_slot(t0, 73u, RAGE_NULL_SRV_TEX2D)];
@@ -671,7 +671,7 @@ void CS_TransmissionVolumetrics_Tiled(uint3 gid : SV_GroupID, uint gidx : SV_Gro
         // NOTE: Oracle L1887-L2296 heightmap raymarch yields saturate(avg^2 + 1.0f) == 1.0f unconditionally.
 
         // Optional screen-space shadow mask (t0[79]@228 + t0[69], L2306-L2345)
-        ByteAddressBuffer ss_cb = rage_raw_srv(t0, 79u);
+        RageCBV ss_cb = rage_cbv(t0, 79u);
         uint ss_flg = ss_cb.Load(228u);
         if ((ss_flg & 1u) != 0u)
         {

@@ -11,7 +11,7 @@ if ([Environment]::ProcessorCount -ge 16) { $p.ProcessorAffinity = 0x3f00 }
 $env:RAYON_NUM_THREADS = '4'
 $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
 $env:CARGO_PROFILE_RELEASE_STRIP = 'symbols'
-$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=home$([char]31)--remap-path-prefix=$root=source$([char]31)-C$([char]31)link-arg=/Brepro"
+$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=home$([char]31)--remap-path-prefix=$root=source$([char]31)-C$([char]31)target-cpu=x86-64-v3$([char]31)-C$([char]31)link-arg=/Brepro"
 $rev = git rev-parse --short HEAD
 if ($LASTEXITCODE -or (git status --porcelain -- VERSION runtime tools scripts redist Cargo.toml Cargo.lock)) { throw 'Commit package inputs before packaging.' }
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -112,7 +112,7 @@ foreach ($sub in 'include','l1_cs','l1_gfx') {
         Copy-Item -LiteralPath "shaders_src/$sub" -Destination "$srcShaderDst/$sub" -Recurse -Force
     }
 }
-foreach ($sub in 'nv_gbuf','nv_lighting') {
+foreach ($sub in 'nv_gbuf','nv_lighting','nv_foliage','nv_cs') {
     if (Test-Path -LiteralPath "shaders_src/$sub") {
         $subDst = Join-Path $srcShaderDst $sub
         [IO.Directory]::CreateDirectory($subDst) | Out-Null
@@ -135,6 +135,10 @@ foreach ($ffxDll in 'amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx
 [IO.Directory]::CreateDirectory((Join-Path $stage 'assets/streamline')) | Out-Null
 foreach ($slFile in 'sl.interposer.dll','sl.common.dll','sl.dlss.dll','sl.dlss_g.dll','sl.pcl.dll','sl.reflex.dll','nvngx_dlss.dll','nvngx_dlssg.dll','LICENSE_MIT.txt','nvngx_dlss.license.txt','reflex.license.txt','3rd-party-licenses.txt') {
     Copy-Item -LiteralPath "redist/streamline/$slFile" -Destination "$stage/assets/streamline/$slFile"
+}
+[IO.Directory]::CreateDirectory((Join-Path $stage 'assets/xess')) | Out-Null
+foreach ($xeFile in 'libxess.dll','libxess_fg.dll','libxell.dll','LICENSE.txt') {
+    Copy-Item -LiteralPath "redist/xess/$xeFile" -Destination "$stage/assets/xess/$xeFile"
 }
 
 # Build single-EXE bilingual (ZH/EN) High-DPI GUI installer & launcher (.NET Framework 4.8 WPF Direction H, no console window)

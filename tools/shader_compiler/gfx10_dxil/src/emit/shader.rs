@@ -204,6 +204,7 @@ impl Shader {
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
         m.pixel = pixel;
+        m.wave32_uniform_handles = super::lower::host_max_wave() == 32;
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -1186,18 +1187,22 @@ mod tests {
         let x = m.call(b, f_load, vec![op4, c0, c0, c0_8, c0]);
         let uv_mul = m.bin(b, Bin::Mul, x, c1);
         let uv_mad = m.call(b, f_mad, vec![op46, uv_mul, c1, c1]);
+        m.mark_unfused_mad_candidate(uv_mad);
         m.call(b, f_store, vec![op5, c1_i32, c0, c0_8, uv_mad]);
         let rcp_v = m.fdiv_arcp(b, c1, x);
         let mul_v = m.bin_strict(b, Bin::Mul, rcp_v, c1);
         let add_v = m.bin_strict(b, Bin::Add, mul_v, c1);
         let mad_v = m.call(b, f_mad, vec![op46, add_v, c1, c1]);
-        m.call(b, f_store, vec![op5, c0, c0, c0_8, mad_v]);
+        let pos_unfused_v = m.call(b, f_mad, vec![op46, mad_v, c1, c1]);
+        m.mark_unfused_mad_candidate(pos_unfused_v);
+        m.call(b, f_store, vec![op5, c0, c0, c0_8, pos_unfused_v]);
         m.terminate(b, Term::Ret);
         m.mark_sv_position_precise(&[0]);
         let V::Inst(rcp_id) = rcp_v else { unreachable!() };
         let V::Inst(mul_id) = mul_v else { unreachable!() };
         let V::Inst(add_id) = add_v else { unreachable!() };
         let V::Inst(mad_id) = mad_v else { unreachable!() };
+        let V::Inst(pos_unfused_id) = pos_unfused_v else { unreachable!() };
         let V::Inst(uv_mul_id) = uv_mul else { unreachable!() };
         let V::Inst(uv_id) = uv_mad else { unreachable!() };
         assert!(
@@ -1207,8 +1212,83 @@ mod tests {
         assert!(m.is_precise(rcp_id), "SV_Position fdiv must be marked !dx.precise");
         assert!(m.is_precise(mul_id), "SV_Position fmul must be marked !dx.precise");
         assert!(m.is_precise(add_id), "SV_Position fadd must be marked !dx.precise");
-        assert!(m.is_precise(mad_id), "SV_Position FMad must be marked !dx.precise");
+        assert!(m.is_precise(mad_id), "SV_Position true FMad must stay FMad and be marked !dx.precise");
+        assert!(
+            matches!(m.insts()[mad_id as usize].op, Op::Call(..)),
+            "SV_Position true v_fmac_f32 must remain FMad call"
+        );
+        let Op::BinStrict(Bin::Add, V::Inst(split_mul_id), _) = m.insts()[pos_unfused_id as usize].op else {
+            panic!("SV_Position unfused_mad candidate must split into BinStrict(Add, split_mul, c)");
+        };
+        assert!(
+            matches!(m.insts()[split_mul_id as usize].op, Op::BinStrict(Bin::Mul, _, _)),
+            "SV_Position unfused_mad split predecessor must be BinStrict(Mul)"
+        );
+        assert!(m.is_precise(split_mul_id), "split mul must be marked !dx.precise");
+        assert!(m.is_precise(pos_unfused_id), "split add must be marked !dx.precise");
+        assert!(
+            matches!(m.insts()[uv_id as usize].op, Op::Call(..)),
+            "non-SV_Position unfused_mad candidate must remain fused FMad"
+        );
         assert!(!m.is_precise(uv_mul_id), "non-SV_Position fmul must NOT be marked !dx.precise");
         assert!(!m.is_precise(uv_id), "non-SV_Position FMad must NOT be marked !dx.precise");
+        // Verify bitcode writer accepts the inserted split_mul_id in topological block order.
+        let bc = m.write();
+        assert!(bc.starts_with(b"BC\xC0\xDE"));
+
+        // PositionOnly VS where ALL `dx.op.tertiary.f32` calls are unfused_mad
+        // candidates feeding SV_Position: after splitting, `dx.op.tertiary.f32`
+        // must be dropped so `dxil.dll` does not fail with "External function is unused".
+        let mut s2 = Shader::new(false);
+        s2.inputs.push(SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        s2.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        });
+        let e2 = s2.entry;
+        let z0 = s2.m.i32(0);
+        let z0_8 = s2.m.i8(0);
+        let u0 = s2.m.undef(s2.t.i32);
+        let vid2 = s2.op(e2, "loadInput.i32", Attr::ReadNone, s2.t.i32, 4, &[z0, z0, z0_8, u0]);
+        let vf2 = s2.m.cast(e2, Cast::UiToFp, vid2, s2.t.f32);
+        let f1 = s2.m.f32(1.0f32.to_bits());
+        let f2 = s2.m.f32(2.0f32.to_bits());
+        let only_mad = s2.op(e2, "tertiary.f32", Attr::ReadNone, s2.t.f32, 46, &[vf2, f2, f1]);
+        s2.m.mark_unfused_mad_candidate(only_mad);
+        for col in 0u8..4 {
+            let col_v = s2.m.i8(col);
+            let val = if col == 3 { f1 } else { only_mad };
+            s2.op(e2, "storeOutput.f32", Attr::NoUnwind, s2.t.void, 5, &[z0, z0, col_v, val]);
+        }
+        s2.m.terminate(e2, Term::Ret);
+        let mut dxil2 = s2.finish();
+        #[cfg(windows)]
+        {
+            let mut v = super::super::validator::Validator::load(
+                super::super::validator::Validator::default_path().as_deref(),
+            )
+            .expect("dxil.dll must be available to validate PositionOnly split");
+            v.validate(&mut dxil2)
+                .expect("dxil.dll must validate PositionOnly shader after splitting all tertiary.f32 calls");
+        }
     }
 }

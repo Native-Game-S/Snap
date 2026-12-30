@@ -4283,6 +4283,7 @@ pub fn on_present_frame(frame: u64) {
         let mut entered = false;
         if !LITE_WINDOW.swap(true, Ordering::AcqRel) {
             big0::set_prof_active(true);
+            crate::sysdep::reset_prof_stats();
             if full_enabled() {
                 IN_WINDOW.store(true, Ordering::Release);
             }
@@ -6083,6 +6084,8 @@ pub fn finalize_and_write_report(reason: &str) {
     let mut cull_3261fd0_other = (0u128, 0u128, 0usize);
     let mut phase_16ef290_inc = (0u128, 0u128, 0usize);
     let mut writer_4f13a50_self = (0u128, 0u128, 0usize);
+    let mut sysdep_jobs: FxHashMap<String, (u128, usize)> = FxHashMap::default();
+    let mut sysdep_job_total_cyc = 0u128;
 
     let add_cyc = |slot: &mut (u128, u128, usize), is_pres: bool, dc: u128| {
         if is_pres {
@@ -6273,6 +6276,60 @@ pub fn finalize_and_write_report(reason: &str) {
         }
         if has_16ef290 {
             add_cyc(&mut phase_16ef290_inc, s.is_present, dc);
+        }
+        // [6C] Identify exact RAGE `sysDependency` job callback callee under `0x0221c29c` (`call [rbx]`),
+        // unwrapping up to 3 generic RAGE dispatcher trampolines (`0x2570310` fwTask/sysTask parallel-for,
+        // `0x4eaa040`/`0x63cd0` RenderPhase task runner, `0x256fa70` task-graph/ECS runner) so the report
+        // shows the concrete inner RAGE job functions burning CPU.
+        if !s.is_present && !s.is_main && dc > 0 {
+            const GENERIC_TRAMPOLINES: &[u64] =
+                &[0x0257_0310, 0x04ea_a040, 0x0006_3cd0, 0x0256_fa70];
+            for (fi, &addr) in fslice.iter().enumerate() {
+                if let Some(rs) = syms.get(&addr) {
+                    if rs.kind == 0 && (0x0221_c297..=0x0221_c2a6).contains(&rs.rva) {
+                        if fi > 0 {
+                            let mut idx = fi - 1;
+                            let mut prefix = String::new();
+                            let mut depth = 0usize;
+                            while idx > 0 && depth < 3 {
+                                let Some(cur) = syms.get(&fslice[idx]) else {
+                                    break;
+                                };
+                                if cur.kind == 0 && GENERIC_TRAMPOLINES.contains(&cur.fn_start_rva)
+                                {
+                                    if !prefix.is_empty() {
+                                        prefix.push_str("->");
+                                    }
+                                    let _ = write!(prefix, "fn_{:#x}", cur.fn_start_rva);
+                                    idx -= 1;
+                                    depth += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some(callee) = syms.get(&fslice[idx]) {
+                                let leaf = if callee.kind == 0 {
+                                    format!("{}!fn_{:#x}", callee.module, callee.fn_start_rva)
+                                } else if !callee.raw_func.is_empty() {
+                                    format!("{}!{}", callee.module, callee.raw_func)
+                                } else {
+                                    callee.symbol.clone()
+                                };
+                                let ckey = if prefix.is_empty() {
+                                    leaf
+                                } else {
+                                    format!("{prefix}->{leaf}")
+                                };
+                                let e = sysdep_jobs.entry(ckey).or_insert((0, 0));
+                                e.0 += dc;
+                                e.1 += 1;
+                                sysdep_job_total_cyc += dc;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
         }
         if in_sanitize || (in_is_valid && (in_batched || in_get_prebuild) && (1280..=1414).contains(&dxr_line)) {
             add_cyc(&mut all_sanitize_inc, s.is_present, dc);
@@ -6696,6 +6753,25 @@ pub fn finalize_and_write_report(reason: &str) {
             tid,
             cyc_to_ms_f(*cyc),
             smps,
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\n  [6C] sysDependency NATIVE SYNC & TOP-25 JOB CALLBACKS (job_total={:.2} CPU-ms/f):",
+        cyc_to_ms_f(sysdep_job_total_cyc),
+    );
+    let _ = write!(out, "{}", crate::sysdep::format_prof_summary(nf));
+    let mut job_sorted: Vec<_> = sysdep_jobs.into_iter().collect();
+    job_sorted.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    for (i, (jname, (jcyc, jsmp))) in job_sorted.iter().take(25).enumerate() {
+        let _ = writeln!(
+            out,
+            "    Job#{:2}: {:7.2} CPU-ms/f ({:4} smp, {:5.1}% of jobs) {jname}",
+            i + 1,
+            cyc_to_ms_f(*jcyc),
+            jsmp,
+            100.0 * (*jcyc as f64) / (sysdep_job_total_cyc.max(1) as f64),
         );
     }
 

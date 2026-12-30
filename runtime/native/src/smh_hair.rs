@@ -8,14 +8,16 @@
 //! - Build-time EXE patch `smh_exp_damping_0x4ed93fa` replaces CPU linear damping
 //!   `clamp(1 - k*dt, 1e-6, 1)` in `0x04ed92d0` with exact `dt_0 = 1/30`-anchored continuous
 //!   exponential damping `clamp(1 - k/30, 1e-6, 1)^(30 * dt)`.
-//! - Every active render frame steps using real `dt_game` (`[0x0abbef4c]`, clamped `[1/3000, 1/15]`):
-//!   - When `dt <= 1/30 s` (`>= 30 fps`): runs `k = 1` step directly on slot 0 (`inst_idx`) with
-//!     step size `dt` in `g_inst_buf[+0x3c]` (IEEE-754 binary16, `< 0.05%` relative error across
-//!     `15..3000 fps`).
-//!   - When `dt > 1/30 s` (`< 30 fps`): splits intra-frame into `k = ceil(dt / (1/30))` equal steps
-//!     (capped at `MAX_SUBSTEPS = 4`), each with `dt_step = dt / k` (`k * dt_step == dt` exact) and
-//!     equal `1/k` SE(3) splits of `M_frame`, using stock `1x g_sim_buf` (`Step 0: prev -> cur` with
-//!     original `shader_key`, `Steps 1..k-1: cur -> cur` in-place with `shader_key & 3`).
+//! - Build-time EXE patches `cped_hair_dt_direct_0x429d505`, `cped_hair_f16_rne_0x51ee352`, and
+//!   `smh_path_b_dt_sync_0x2bd3b5b` eliminate Xbox's 30 Hz 33-frame `dt` EMA & `50 ms` clamp in
+//!   `CPedHair::Update` (`0x0429d220`) and synchronize `smh_inst[+0x3c]` (`f16(dt)`) with
+//!   `M_frame` (`smh_inst[+0x00..+0x2f]`) across both Path A (`0x053d94f0 -> 0x051ee350`) and
+//!   Path B (`0x02bd39a9..0x02bd3b60` raw render-bone fallback), preserving exact Galilean
+//!   head-velocity cancellation (`R_n * v_{n-1} + t_n / dt_n == 0`) at high vehicle speed under
+//!   arbitrary frame-time swings.
+//! - Every active render frame runs `k = 1` single-step directly on stock `1x` `g_inst_buf` slot 0
+//!   (`inst_idx`) across `[1/3000, 1/15] s`, keeping `M_frame` strictly in the same `t = 1.0`
+//!   coordinate frame as `CS_UpdatePosePosition`'s `g_pose_buf` (`0x02bd5348`).
 //! - Preserves stock RAGE's exact `1x g_sim_buf` hazard-free phase order (`0x02bd65c4..0x02bd6fbd`):
 //!   all `prev`-reading passes (`CS_CachePrevPosition`, `CS_SolvePerVertConstraint`, paused
 //!   `CS_CachePrevVelocity`) complete behind UAV barriers BEFORE `CS_InitSimBuffer` /
@@ -57,14 +59,12 @@ const RVA_FN_PACK_CB0: usize = 0x055b_5d70;
 const TASK_STRIDE: usize = 0xf0;
 const INST_STRIDE: usize = 0x150;
 
-/// Maximum per-step duration for substeps when splitting `< 28 fps` frames (`dt_step <= 1/30 s`).
-const DT_SUBSTEP_MAX: f64 = 1.0 / 30.0;
-/// Single-step hysteresis ceiling (`1/28 s = 35.714 ms`, +7.1% above 33.333 ms): absorbs normal
-/// 30.00 fps PresentPacer jitter (`±1.5 ms`) so locked 30 fps stays cleanly at `k = 1` instead of
-/// oscillating 50/50 between `k = 1` and `k = 2`. True `< 28 fps` slowdowns still split into
-/// `k = ceil(dt / (1/30)).clamp(2, MAX_SUBSTEPS)` equal substeps (each `<= 1/30 s`).
-const DT_SINGLE_STEP_MAX: f64 = 1.0 / 28.0;
-const MAX_SUBSTEPS: usize = 4;
+/// Default fallback `dt = 1/30 s` when both `dt_inst_raw` and `dt_game` are unavailable.
+const DT_DEFAULT: f64 = 1.0 / 30.0;
+/// Single-step `k = 1` across the full legal `[1/3000, 1/15] s` range: keeps `M_frame` strictly
+/// aligned with `CS_UpdatePosePosition`'s single `t = 1.0` `g_pose_buf` on `< 28 fps` turning
+/// frames while continuous exponential damping + XPBD projections remain unconditionally stable.
+const MAX_SUBSTEPS: usize = 1;
 
 /// Console-30 `dt = 1/30` in binary16 (`0.033325195`), used ONLY for off-screen Cut-Preroll
 /// (`flags_e8 & 1`) so camera-cut settling duration stays FPS-invariant.
@@ -172,282 +172,56 @@ pub fn compute_exp_damping_factor(k: f32, dt: f32) -> f32 {
     (factor as f32).clamp(1.0e-6, 1.0)
 }
 
-/// Resolves per-frame simulation `dt_frame` in seconds:
-/// Uses authoritative `dt_game` (`[0x0abbef4c]`, `fwTimer::sm_fTimeStep` — exact scaled gameplay
-/// frame delta matching `M_frame`), falling back to `dt_inst_raw` only if `dt_game` is unavailable.
-/// Avoids injecting RAGE's EMA-lagged `smh_inst[+0x3c]` (`dt_inst_raw`) on frame-time jitter,
-/// which previously caused `±35%` `M_frame_trans / dt` velocity-impulse mismatches on `13–22%` of
-/// unlocked frames.
+/// Resolves per-frame simulation `dt_frame` in seconds, strictly matched to `M_frame`:
+/// - Both Path A (`cped_hair_dt_direct_0x429d505` + `cped_hair_f16_rne_0x51ee352`) and Path B
+///   (`smh_path_b_dt_sync_0x2bd3b5b`) write the exact binary16 `dt` that constructed `M_frame.t`
+///   into `smh_inst[+0x3c]` (`dt_inst_f16_orig` / `dt_inst_raw`).
+/// - When `dt_inst_raw > 1e-4`:
+///   - If `dt_game > 1e-4` and `dt_inst_f16_orig` matches `f32_to_f16(dt_game.min(1/15))` within
+///     1 `f16` ULP (same-frame tick), returns full-precision `dt_game` clamped to `[1/3000, 1/15]`.
+///   - Otherwise (e.g. multi-frame-ticked NPCs where `M_frame.t` spans `dt_ped != dt_game`, or
+///     `[rdi+0x1f0]` step override), returns `dt_inst_raw` so `t_n / dt_n == -R_curr^T * V_eff`
+///     holds without Galilean velocity mismatch.
+/// - Falls back to `dt_game` (or `1/30 s`) only if `dt_inst_raw <= 1e-4`.
 #[inline]
-pub fn resolve_dt_frame(dt_inst_raw: f32, dt_game: f32) -> f64 {
-    let dt_src = if dt_game > 1e-4 {
+pub fn resolve_dt_frame_with_f16(dt_inst_f16_orig: u16, dt_inst_raw: f32, dt_game: f32) -> f64 {
+    let dt_src = if dt_inst_raw > 1e-4 {
+        if dt_game > 1e-4 {
+            let dt_game_clamped = dt_game.clamp(1.0 / 3000.0, 1.0 / 15.0);
+            if dt_inst_f16_orig.abs_diff(f32_to_f16(dt_game_clamped)) <= 1 {
+                dt_game_clamped as f64
+            } else {
+                dt_inst_raw as f64
+            }
+        } else {
+            dt_inst_raw as f64
+        }
+    } else if dt_game > 1e-4 {
         dt_game as f64
-    } else if dt_inst_raw > 1e-4 {
-        dt_inst_raw as f64
     } else {
-        DT_SUBSTEP_MAX
+        DT_DEFAULT
     };
     dt_src.clamp(1.0 / 3000.0, 1.0 / 15.0)
 }
 
-/// Per-frame real-`dt` substep planner (NO cross-frame accumulator, NO hold frames):
-/// - `dt <= 1/28 s` (`>= 28 fps`, including jittered 30.00 fps): `(1, dt)`
-/// - `dt > 1/28 s` (`< 28 fps`): `(k, dt / k)` where `k = ceil(dt / (1/30)).clamp(2, MAX_SUBSTEPS)`
-/// Strictly conserves total time `k * dt_step == dt` every single render frame.
+#[cfg(test)]
+#[inline]
+pub fn resolve_dt_frame(dt_inst_raw: f32, dt_game: f32) -> f64 {
+    let f16_orig = if dt_inst_raw > 0.0 && dt_inst_raw.is_finite() {
+        f32_to_f16(dt_inst_raw)
+    } else {
+        0
+    };
+    resolve_dt_frame_with_f16(f16_orig, dt_inst_raw, dt_game)
+}
+
+/// Per-frame real-`dt` single-step planner (NO cross-frame accumulator, NO hold frames, NO
+/// intermediate `t < 1.0` `M_step` splits against `t = 1.0` `g_pose_buf`):
+/// Always returns `(1, dt.clamp(1/3000, 1/15))`.
 #[inline]
 pub fn plan_time_steps(dt_frame: f64) -> (usize, f64) {
     let dt = dt_frame.clamp(1.0 / 3000.0, 1.0 / 15.0);
-    if dt <= DT_SINGLE_STEP_MAX {
-        (1, dt)
-    } else {
-        let k = (dt / DT_SUBSTEP_MAX)
-            .ceil()
-            .clamp(2.0, MAX_SUBSTEPS as f64) as usize;
-        (k, dt / (k as f64))
-    }
-}
-
-// =============================================================================
-// SE(3) Row-Major 3x4 Affine Transform Helpers (for `k >= 2` Equal Splits)
-// =============================================================================
-
-#[derive(Clone, Copy, Debug)]
-struct Affine34 {
-    r: [[f64; 3]; 3],
-    t: [f64; 3],
-}
-
-impl Affine34 {
-    const IDENTITY: Self = Self {
-        r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        t: [0.0, 0.0, 0.0],
-    };
-
-    unsafe fn read_from_inst(smh_inst: *const u8) -> Self {
-        let f = unsafe { std::slice::from_raw_parts(smh_inst as *const f32, 12) };
-        let m = Self {
-            r: [
-                [f[0] as f64, f[1] as f64, f[2] as f64],
-                [f[4] as f64, f[5] as f64, f[6] as f64],
-                [f[8] as f64, f[9] as f64, f[10] as f64],
-            ],
-            t: [f[3] as f64, f[7] as f64, f[11] as f64],
-        };
-        if m.is_finite() { m } else { Self::IDENTITY }
-    }
-
-    unsafe fn write_to_inst(&self, dst: *mut u8) {
-        let f = unsafe { std::slice::from_raw_parts_mut(dst as *mut f32, 12) };
-        f[0] = self.r[0][0] as f32;
-        f[1] = self.r[0][1] as f32;
-        f[2] = self.r[0][2] as f32;
-        f[3] = self.t[0] as f32;
-        f[4] = self.r[1][0] as f32;
-        f[5] = self.r[1][1] as f32;
-        f[6] = self.r[1][2] as f32;
-        f[7] = self.t[1] as f32;
-        f[8] = self.r[2][0] as f32;
-        f[9] = self.r[2][1] as f32;
-        f[10] = self.r[2][2] as f32;
-        f[11] = self.t[2] as f32;
-    }
-
-    fn is_finite(&self) -> bool {
-        self.r.iter().flatten().all(|v| v.is_finite()) && self.t.iter().all(|v| v.is_finite())
-    }
-}
-
-fn mat3_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut out = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-        }
-    }
-    out
-}
-
-fn mat3_mul_vec(a: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [
-        a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
-        a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
-        a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2],
-    ]
-}
-
-fn mat3_det(m: &[[f64; 3]; 3]) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-}
-
-fn mat3_inv(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let det = mat3_det(m);
-    if det.abs() < 1e-10 {
-        return Affine34::IDENTITY.r;
-    }
-    let inv_d = 1.0 / det;
-    [
-        [
-            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_d,
-            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_d,
-            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_d,
-        ],
-        [
-            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv_d,
-            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_d,
-            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_d,
-        ],
-        [
-            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_d,
-            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_d,
-            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_d,
-        ],
-    ]
-}
-
-fn affine_mul(a: &Affine34, b: &Affine34) -> Affine34 {
-    let r = mat3_mul(&a.r, &b.r);
-    let rt = mat3_mul_vec(&a.r, b.t);
-    Affine34 {
-        r,
-        t: [rt[0] + a.t[0], rt[1] + a.t[1], rt[2] + a.t[2]],
-    }
-}
-
-fn affine_inv(a: &Affine34) -> Affine34 {
-    let ri = mat3_inv(&a.r);
-    let nt = mat3_mul_vec(&ri, [-a.t[0], -a.t[1], -a.t[2]]);
-    Affine34 { r: ri, t: nt }
-}
-
-fn mat3_is_proper_rotation(m: &[[f64; 3]; 3]) -> bool {
-    let det = mat3_det(m);
-    if (det - 1.0).abs() > 0.05 {
-        return false;
-    }
-    let mut max_err = 0.0f64;
-    for i in 0..3 {
-        for j in 0..3 {
-            let dot = m[0][i] * m[0][j] + m[1][i] * m[1][j] + m[2][i] * m[2][j];
-            let target = if i == j { 1.0 } else { 0.0 };
-            max_err = max_err.max((dot - target).abs());
-        }
-    }
-    max_err < 0.05
-}
-
-fn mat3_to_quat(m: &[[f64; 3]; 3]) -> [f64; 4] {
-    let tr = m[0][0] + m[1][1] + m[2][2];
-    let (mut w, mut x, mut y, mut z) = if tr > 0.0 {
-        let s = (tr + 1.0).sqrt() * 2.0;
-        (
-            0.25 * s,
-            (m[2][1] - m[1][2]) / s,
-            (m[0][2] - m[2][0]) / s,
-            (m[1][0] - m[0][1]) / s,
-        )
-    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
-        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).max(1e-12).sqrt() * 2.0;
-        (
-            (m[2][1] - m[1][2]) / s,
-            0.25 * s,
-            (m[0][1] + m[1][0]) / s,
-            (m[0][2] + m[2][0]) / s,
-        )
-    } else if m[1][1] > m[2][2] {
-        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).max(1e-12).sqrt() * 2.0;
-        (
-            (m[0][2] - m[2][0]) / s,
-            (m[0][1] + m[1][0]) / s,
-            0.25 * s,
-            (m[1][2] + m[2][1]) / s,
-        )
-    } else {
-        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).max(1e-12).sqrt() * 2.0;
-        (
-            (m[1][0] - m[0][1]) / s,
-            (m[0][2] + m[2][0]) / s,
-            (m[1][2] + m[2][1]) / s,
-            0.25 * s,
-        )
-    };
-    let n = (w * w + x * x + y * y + z * z).sqrt().max(1e-12);
-    w /= n;
-    x /= n;
-    y /= n;
-    z /= n;
-    if w < 0.0 {
-        w = -w;
-        x = -x;
-        y = -y;
-        z = -z;
-    }
-    [w, x, y, z]
-}
-
-fn axis_angle_to_mat3(axis: [f64; 3], angle: f64) -> [[f64; 3]; 3] {
-    let half = 0.5 * angle;
-    let s = half.sin();
-    let w = half.cos();
-    let x = axis[0] * s;
-    let y = axis[1] * s;
-    let z = axis[2] * s;
-    let xx = x * x;
-    let yy = y * y;
-    let zz = z * z;
-    let xy = x * y;
-    let xz = x * z;
-    let yz = y * z;
-    let wx = w * x;
-    let wy = w * y;
-    let wz = w * z;
-    [
-        [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
-        [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
-        [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
-    ]
-}
-
-/// Exact world-space SLERP rotation + linear world translation expressed in local relative form:
-/// Given `M_frame = inv(M_curr) * M_prev = (R_f, t_f)`, returns `M_{prev -> s} = (R_f^s, s * R_f^{s-1} * t_f)`.
-fn se3_interp(m_frame: &Affine34, s: f64) -> Affine34 {
-    if s <= 1e-9 {
-        return Affine34::IDENTITY;
-    }
-    if s >= 1.0 - 1e-9 {
-        return *m_frame;
-    }
-    if mat3_is_proper_rotation(&m_frame.r) {
-        let q = mat3_to_quat(&m_frame.r);
-        let sin_h = (q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-        if sin_h < 1e-8 {
-            return Affine34 {
-                r: Affine34::IDENTITY.r,
-                t: [m_frame.t[0] * s, m_frame.t[1] * s, m_frame.t[2] * s],
-            };
-        }
-        let axis = [q[1] / sin_h, q[2] / sin_h, q[3] / sin_h];
-        let theta = 2.0 * sin_h.atan2(q[0]);
-        let r_s = axis_angle_to_mat3(axis, s * theta);
-        let r_sm1 = axis_angle_to_mat3(axis, (s - 1.0) * theta);
-        let t_rot = mat3_mul_vec(&r_sm1, m_frame.t);
-        Affine34 {
-            r: r_s,
-            t: [t_rot[0] * s, t_rot[1] * s, t_rot[2] * s],
-        }
-    } else {
-        let mut r = Affine34::IDENTITY.r;
-        for i in 0..3 {
-            for j in 0..3 {
-                r[i][j] = (1.0 - s) * r[i][j] + s * m_frame.r[i][j];
-            }
-        }
-        Affine34 {
-            r,
-            t: [m_frame.t[0] * s, m_frame.t[1] * s, m_frame.t[2] * s],
-        }
-    }
+    (1, dt)
 }
 
 // =============================================================================
@@ -552,8 +326,7 @@ pub unsafe fn exp_damping(smh_inst: *mut u8, dt: f32) {
 }
 
 /// Called once per frame from `0x00c1e9c5` (before worker jobs): prepares per-frame `TaskPlan`
-/// buffer and returns `5 * inst_count * 0x150` bytes for `g_inst_buf` (slot 0 + up to 4
-/// intra-frame equal-split substep slots when `dt_frame > 1/30 s`).
+/// buffer and returns stock `1x` (`inst_count * 0x150`) bytes for `g_inst_buf`.
 pub fn begin_frame(inst_count: u32) -> u32 {
     let mut st = smh_state().lock();
     st.frame_seq = st.frame_seq.wrapping_add(1);
@@ -564,15 +337,14 @@ pub fn begin_frame(inst_count: u32) -> u32 {
     }
     st.plans.clear();
     st.plans.resize(inst_count as usize, TaskPlan::default());
-    inst_count.saturating_mul((INST_STRIDE * 5) as u32)
+    inst_count.saturating_mul(INST_STRIDE as u32)
 }
 
 /// Replaces `0x04ed8d15..0x04ed8d4d` inside worker job `0x04ed8b80`:
-/// - Feeds real per-step `dt_step` (`dt_frame` when `dt <= 1/30 s`, `dt_frame / k` when `dt > 1/30 s`)
-///   into `smh_inst[+0x3c]` before invoking stock `0x04ed92d0` (with our `exp_damping` & `fps_ratio=1`)
-///   and stock `0x04ed9070` (native `1x g_sim_buf` ping-pong `[+0xf0]`/`[+0xf4]`).
-/// - Writes slot 0 (`inst_idx`), and if `k >= 2` writes equal `1/k` SE(3) substep entries into
-///   slots `1..=k` (`Step 0: prev -> cur`, `Steps 1..k-1: cur -> cur` in-place).
+/// - Resolves per-frame `dt_step` strictly synchronized with `M_frame` (`smh_inst[+0x3c]`)
+///   before invoking stock `0x04ed92d0` (with our `exp_damping` & `fps_ratio=1`) and stock
+///   `0x04ed9070` (native `1x g_sim_buf` ping-pong `[+0xf0]`/`[+0xf4]`).
+/// - Writes slot 0 (`inst_idx`) directly into stock `1x` `g_inst_buf`.
 pub unsafe fn prep_instance(smh_inst: *mut u8, task: *mut u8) {
     let base = big0::exe_base();
     if base == 0 || smh_inst.is_null() || task.is_null() {
@@ -588,8 +360,8 @@ pub unsafe fn prep_instance(smh_inst: *mut u8, task: *mut u8) {
     let mut n_steps = 1usize;
     let mut dt_step = 0.0f64;
 
-    if is_sim && dt_game > 1e-4 {
-        dt_frame = resolve_dt_frame(dt_inst_raw, dt_game);
+    if is_sim && (dt_inst_raw > 1e-4 || dt_game > 1e-4) {
+        dt_frame = resolve_dt_frame_with_f16(dt_inst_f16_orig, dt_inst_raw, dt_game);
         let (k, step_dt) = plan_time_steps(dt_frame);
         n_steps = k;
         dt_step = step_dt;
@@ -630,6 +402,8 @@ pub unsafe fn prep_instance(smh_inst: *mut u8, task: *mut u8) {
     let flags_e8 = unsafe { *task.add(0xe8) };
     let cur_slot = unsafe { *(smh_inst.add(0xf0) as *const u32) };
     let prev_slot = unsafe { *(smh_inst.add(0xf4) as *const u32) };
+
+    let _ = prev_slot;
 
     // Off-screen Cut-Preroll (`flags_e8 & 1`): keep slot 0 at exact Console-30 `dt_0 = 1/30` so
     // the preroll settling loop (`Phase C`) runs for identical physical time across all FPS.
@@ -713,32 +487,8 @@ pub unsafe fn prep_instance(smh_inst: *mut u8, task: *mut u8) {
         return;
     }
 
-    // Normal 3D active simulation: EVERY render frame executes `n_steps >= 1` (ZERO hold frames).
-    let mut step_slots = [inst_idx; MAX_SUBSTEPS];
-    if n_steps >= 2 {
-        let m_frame = unsafe { Affine34::read_from_inst(smh_inst) };
-        let mut prev_m_s = Affine34::IDENTITY;
-        for s in 0..n_steps {
-            let frac = ((s + 1) as f64) / (n_steps as f64);
-            let m_s = se3_interp(&m_frame, frac);
-            let m_step = if s == 0 {
-                m_s
-            } else {
-                affine_mul(&m_s, &affine_inv(&prev_m_s))
-            };
-            prev_m_s = m_s;
-
-            let slot_s = inst_idx + ((s as u32) + 1) * inst_buf_cnt;
-            step_slots[s] = slot_s;
-            unsafe {
-                let dst = inst_buf_ptr.add((slot_s as usize) * INST_STRIDE);
-                std::ptr::copy_nonoverlapping(smh_inst, dst, INST_STRIDE);
-                m_step.write_to_inst(dst);
-                *(dst.add(0xf0) as *mut u32) = cur_slot;
-                *(dst.add(0xf4) as *mut u32) = if s == 0 { prev_slot } else { cur_slot };
-            }
-        }
-    }
+    // Normal 3D active simulation: EVERY render frame executes `n_steps == 1` on slot 0 (ZERO hold frames).
+    let step_slots = [inst_idx; MAX_SUBSTEPS];
 
     let mut st = smh_state().lock();
     if (inst_idx as usize) < st.plans.len() {
@@ -1610,34 +1360,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn se3_equal_k_split_composes_exact_m_frame() {
-        let m = Affine34 {
-            r: axis_angle_to_mat3([0.26726124, 0.53452248, 0.80178373], 0.42),
-            t: [0.15, -0.08, 0.23],
-        };
-        for k in 1..=MAX_SUBSTEPS {
-            let mut acc = Affine34::IDENTITY;
-            let mut prev_m_s = Affine34::IDENTITY;
-            for s in 0..k {
-                let m_s = se3_interp(&m, (s + 1) as f64 / k as f64);
-                let m_step = if s == 0 {
-                    m_s
-                } else {
-                    affine_mul(&m_s, &affine_inv(&prev_m_s))
-                };
-                prev_m_s = m_s;
-                acc = affine_mul(&m_step, &acc);
-            }
-            for i in 0..3 {
-                for j in 0..3 {
-                    assert!(
-                        (acc.r[i][j] - m.r[i][j]).abs() < 1e-9,
-                        "k={k} R[{i}][{j}] diff"
-                    );
-                }
-                assert!((acc.t[i] - m.t[i]).abs() < 1e-9, "k={k} t[{i}] diff");
-            }
+    fn galilean_velocity_cancellation_eliminates_high_speed_jitter_kick() {
+        // Exact GPU recurrence from `SolvePerVertConstraint.ll:807..869` &
+        // `SolvePerSplineConstraint.ll:760..823` at constant scooter velocity V = 12.0 m/s
+        // under `mark_005`'s observed frame-time jitter sequence.
+        let v_scooter = 12.0f32;
+        let d1_k = 4.0f32;
+        let v_max = 35.0f32;
+        let frame_dts_ms: [f32; 12] = [
+            28.11, 8.87, 58.23, 12.72, 77.93, 6.39, 44.19, 13.20, 52.96, 9.10, 46.17, 16.67,
+        ];
+
+        // 1. Verify Path A + Path B + `resolve_dt_frame_with_f16`:
+        //    CPU `0x0429d505` clamps `dt_ped = min(dt_raw, 1/15)` and `0x051ee352` / `0x02bd3b5b`
+        //    encodes `f32_to_f16(dt_ped)` into `smh_inst[+0x3c]`, while `M_frame.t = -V * dt_ped`.
+        let mut v_prev_f16 = f32_to_f16(v_scooter);
+        let mut max_fict_vel = 0.0f32;
+        let mut net_fict_disp = 0.0f32;
+        for &ms in &frame_dts_ms {
+            let dt_game = ms * 1.0e-3;
+            let dt_cpu = dt_game.min(1.0 / 15.0);
+            let t_n = -v_scooter * dt_cpu;
+            let f16_orig = f32_to_f16(dt_cpu);
+            let dt_inst_raw = f16_to_f32(f16_orig);
+
+            let dt_frame = resolve_dt_frame_with_f16(f16_orig, dt_inst_raw, dt_game);
+            let (k, dt_step) = plan_time_steps(dt_frame);
+            assert_eq!(k, 1);
+            let dt_gpu = f16_to_f32(f32_to_f16(dt_step as f32));
+            let d1 = f16_to_f32(f32_to_f16(compute_exp_damping_factor(d1_k, dt_gpu)));
+
+            let v_prev = f16_to_f32(v_prev_f16);
+            let u = v_prev + t_n / dt_gpu;
+            let u_damped = (d1 * u).clamp(-v_max, v_max);
+            let dx_pred = u_damped * dt_gpu;
+            max_fict_vel = max_fict_vel.max(u_damped.abs());
+            net_fict_disp += dx_pred;
+
+            // Strand pinned to steady rest pose `x_solved == x_prev == 0`:
+            // `SolvePerSplineConstraint` stores `(0 - (0 + t_n)) / dt_gpu = -t_n / dt_gpu` in f16.
+            v_prev_f16 = f32_to_f16(-t_n / dt_gpu);
         }
+        assert!(
+            max_fict_vel < 0.015,
+            "expected near-zero f16-ULP residual (<0.015 m/s), got {max_fict_vel} m/s"
+        );
+        assert!(
+            net_fict_disp.abs() < 1.0e-3,
+            "expected zero rectified forward drift (<1 mm), got {net_fict_disp} m"
+        );
+
+        // 2. Multi-frame-ticked NPC (`dt_ped = 2 * dt_game != dt_game`): `resolve_dt_frame_with_f16`
+        //    must preserve `dt_inst_raw` (`2 * dt_game`) rather than forcing `dt_game`!
+        let dt_game = 1.0f32 / 60.0;
+        let dt_npc = 2.0f32 * dt_game;
+        let npc_f16 = f32_to_f16(dt_npc);
+        let resolved_npc = resolve_dt_frame_with_f16(npc_f16, f16_to_f32(npc_f16), dt_game) as f32;
+        let dt_gpu_npc = f16_to_f32(f32_to_f16(resolved_npc));
+        let t_npc = -v_scooter * dt_npc;
+        assert!(
+            ((t_npc / dt_gpu_npc) + v_scooter).abs() < 0.015,
+            "multi-frame NPC Galilean velocity mismatch: got {}",
+            (t_npc / dt_gpu_npc) + v_scooter
+        );
     }
 
     #[test]
@@ -1681,33 +1466,27 @@ mod tests {
 
     #[test]
     fn time_step_planner_zero_hold_and_strict_time_conservation() {
-        // >= 28 fps (including 30.00 fps with ±1.5 ms pacer jitter): always k=1, dt_step == dt
-        for fps in [28.1f64, 29.0, 30.0, 46.0, 60.0, 120.0, 144.0, 240.0, 1000.0] {
+        assert_eq!(begin_frame(10), 10 * (INST_STRIDE as u32));
+        for fps in [15.0f64, 16.0, 20.0, 27.0, 28.1, 29.0, 30.0, 46.0, 60.0, 120.0, 144.0, 240.0, 1000.0] {
             let dt = 1.0 / fps;
             let (k, dt_step) = plan_time_steps(dt);
-            assert_eq!(k, 1, "fps={fps} must run k=1");
+            assert_eq!(k, 1, "fps={fps} must run k=1 single-step");
             assert!((dt_step - dt).abs() < 1e-12);
         }
-        // Exact f32 1/30 and 34.5ms jitter frame stay k=1
-        for dt in [(1.0f32 / 30.0f32) as f64, 0.033531, 0.0345] {
-            let (k, dt_s) = plan_time_steps(dt);
-            assert_eq!(k, 1, "dt={dt} should absorb 30fps jitter as k=1");
-            assert!((dt_s - dt).abs() < 1e-12);
-        }
+        // Extreme < 15 fps stall clamps cleanly to 1/15 s with k=1
+        let (k_slow, dt_slow) = plan_time_steps(0.100);
+        assert_eq!(k_slow, 1);
+        assert!((dt_slow - (1.0 / 15.0)).abs() < 1e-12);
 
-        // < 28 fps: equal intra-frame split k = ceil(dt / (1/30)), strict k * dt_step == dt
-        for &(fps, exp_k) in &[(27.0f64, 2usize), (20.0, 2), (16.0, 2), (15.0, 2)] {
-            let dt = 1.0 / fps;
-            let (k, dt_step) = plan_time_steps(dt);
-            assert_eq!(k, exp_k, "fps={fps} expected k={exp_k}, got {k}");
-            assert!(dt_step <= DT_SUBSTEP_MAX + 1e-9);
-            assert!(((k as f64) * dt_step - dt).abs() < 1e-12);
-        }
-        // Always uses authoritative `dt_game` when valid (eliminating EMA-lagged `dt_inst_raw`
-        // spikes on jitter frames), falling back to `dt_inst_raw` only when `dt_game <= 1e-4`.
-        assert!((resolve_dt_frame(0.021, 0.015) - 0.015).abs() < 1e-6);
-        assert!((resolve_dt_frame(0.021, 0.032) - 0.032).abs() < 1e-6);
-        assert!((resolve_dt_frame((1.0 / 30.0) * 1.11, 1.0 / 30.0) - (1.0 / 30.0)).abs() < 1e-6);
-        assert!((resolve_dt_frame(1.0 / 60.0, 0.0) - (1.0 / 60.0)).abs() < 1e-6);
+        // Same-tick f16 snaps to full-precision dt_game; distinct multi-frame dt_inst_raw is preserved!
+        let dt_g = 0.016_666_668f32;
+        let f16_same = f32_to_f16(dt_g);
+        assert!((resolve_dt_frame_with_f16(f16_same, f16_to_f32(f16_same), dt_g) - (dt_g as f64)).abs() < 1e-9);
+        let dt_npc_f16 = f32_to_f16(0.0333);
+        let dt_npc_raw = f16_to_f32(dt_npc_f16);
+        assert!((resolve_dt_frame_with_f16(dt_npc_f16, dt_npc_raw, 0.0166) - (dt_npc_raw as f64)).abs() < 1e-9);
+        assert!((resolve_dt_frame(0.0333, 0.0166) - (0.0333f32 as f64)).abs() < 1e-9);
+        assert!((resolve_dt_frame(0.0, 0.0166) - (0.0166f32 as f64)).abs() < 1e-9);
+        assert!((resolve_dt_frame(1.0 / 60.0, 0.0) - ((1.0f32 / 60.0) as f64)).abs() < 1e-9);
     }
 }

@@ -2728,6 +2728,7 @@ namespace GTA6Launcher {
                         } else if (low.Equals("snap.exe", StringComparison.Ordinal) ||
                                    low.EndsWith(".dll", StringComparison.Ordinal) ||
                                    low.StartsWith("streamline/", StringComparison.Ordinal) ||
+                                   low.StartsWith("xess/", StringComparison.Ordinal) ||
                                    low.StartsWith("d3d12/", StringComparison.Ordinal)) {
                             existingStepBytes[7] += sz;
                         } else if (cookSet.Contains(rel) || low.Equals("pc_rpf9_signatures.tsv", StringComparison.Ordinal)) {
@@ -2844,6 +2845,7 @@ namespace GTA6Launcher {
                     };
                     var keepDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
                         "streamline",
+                        "xess",
                         "d3d12"
                     };
                     try {
@@ -3197,6 +3199,13 @@ namespace GTA6Launcher {
                 "3rd-party-licenses.txt"
             };
 
+            string[] optionalXessFiles = new string[] {
+                "libxess.dll",
+                "libxess_fg.dll",
+                "libxell.dll",
+                "LICENSE.txt"
+            };
+
             string pkgRoot = Path.GetDirectoryName(srcAssets);
             string agilitySrc = string.IsNullOrEmpty(pkgRoot) ? null : Path.Combine(pkgRoot, "d3d12", "D3D12Core.dll");
             if (string.IsNullOrEmpty(agilitySrc) || !File.Exists(agilitySrc)) {
@@ -3236,6 +3245,21 @@ namespace GTA6Launcher {
                                 dstStreamlineCreated = true;
                             }
                             SyncSingleFileByHashStatic(src, Path.Combine(dstStreamlineDir, name), @"streamline\" + name, logFn);
+                        }
+                    }
+                }
+                string srcXessDir = Path.Combine(srcAssets, "xess");
+                if (Directory.Exists(srcXessDir)) {
+                    string dstXessDir = Path.Combine(dstAssets, "xess");
+                    bool dstXessCreated = false;
+                    foreach (string name in optionalXessFiles) {
+                        string src = Path.Combine(srcXessDir, name);
+                        if (File.Exists(src)) {
+                            if (!dstXessCreated) {
+                                Directory.CreateDirectory(dstXessDir);
+                                dstXessCreated = true;
+                            }
+                            SyncSingleFileByHashStatic(src, Path.Combine(dstXessDir, name), @"xess\" + name, logFn);
                         }
                     }
                 }
@@ -7301,6 +7325,10 @@ namespace GTA6Launcher {
         // Step 2 (~250 GB RPF9), Step 3 (.ttpf v2), and Step 4 (~45 GB G6RG) outputs 100% compatible with 0.1.1-0.1.4c.
         internal const string Snap015Rpf9CookerSha256 =
             "87659A68797CE68B310EDD3CFB95D87C0DA879A8B460924B9C9EB8D914ADB068";
+        // 0.1.6 x86-64-v3 rebuild of rpf9_cooker.exe (zero source changes in tools/rpf9_cooker) keeps Step 2/3/4
+        // outputs 100% byte-identical to 0.1.1-0.1.5a so existing users skip ~290 GB Steps 1-5 cleanly.
+        internal const string Snap016Rpf9CookerSha256 =
+            "F73D8C9D334E25BCD90439722F3EB4832D43EBF8592D78BFB33467F3022C8733";
 
         // Previous bink_cooker.exe (0.0.1-0.0.5) produced compatible PC H.264 MP4 + index.bin outputs;
         // 0.0.6 upgrades only the encoder backend (cross-vendor native D3D12 Video Encoder + Agility SDK
@@ -7321,6 +7349,8 @@ namespace GTA6Launcher {
             "9717E54DD34817D17108F41BCC65CD2789932A5B50F6F99B26CF1D04F67DE49A";
         internal const string Snap015BinkCookerSha256 =
             "23D5EC7C06851439E6C4CF431DC48AD7F16CE5237DDA2A3CC3B4F9D6835B4396";
+        internal const string Snap016BinkCookerSha256 =
+            "0D3B5476826DFDDD23255A6C3586429EDCDFBC8FFEA0FA6C9A8582C344806E3E";
 
         internal static string CanonicalizeToolShaForTokenStatic(string toolName, string actualSha) {
             if (string.Equals(toolName, "rpf9_cooker.exe", StringComparison.OrdinalIgnoreCase)) {
@@ -7331,7 +7361,8 @@ namespace GTA6Launcher {
                     string.Equals(actualSha, InputIconsV2010Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(actualSha, PcNativeV2Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(actualSha, T1MatDepth014Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(actualSha, Snap015Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
+                    string.Equals(actualSha, Snap015Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(actualSha, Snap016Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
                     return Legacy0018Rpf9CookerSha256;
                 }
             }
@@ -7341,7 +7372,8 @@ namespace GTA6Launcher {
                  string.Equals(actualSha, Rebuild010BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(actualSha, Rebuild011BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(actualSha, Rebuild014BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(actualSha, Snap015BinkCookerSha256, StringComparison.OrdinalIgnoreCase))) {
+                 string.Equals(actualSha, Snap015BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(actualSha, Snap016BinkCookerSha256, StringComparison.OrdinalIgnoreCase))) {
                 return LegacyByteIdenticalBinkCookerSha256;
             }
             return actualSha ?? "";
@@ -10168,6 +10200,8 @@ namespace GTA6Launcher {
             setEnv("GTA6_TDR_WAIT_MS", "0");
             setEnv("GTA6_LOG_PSO_COMPILE", "1");
             if (forPrewarm) {
+                setEnv("GTA6_NO_MODS", "1");
+                setEnv("VISE_XINPUT_NO_BOOTSTRAP", "1");
                 setEnv("GTA6_RECORD_PSO_MANIFEST", "0");
                 setEnv("GTA6_STUTTER_LOG", "0");
                 setEnv("GTA6_USER_MARK", "0");
