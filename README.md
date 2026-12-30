@@ -4,7 +4,7 @@
 
 > **项目定位**：`doomsday` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.1.4b`）**：**热修更新（离线修复 NVIDIA RTX 50 系 Blackwell 驱动第 8 步 `0x8007000E` 阻断；完整包含 `0.1.4`/`0.1.4a` 纯原生桥清零 + 59 支双波洁净室着色器 + 可选省 ~57.5 GiB 只读复用）** —— ① **NVIDIA Blackwell（RTX 50 系）Step 8 阻断离线根治**：在离线着色器编译器 `gfx10_dxil` 新增通用 IR 改写，将 LDS（groupshared）上的 `atomicrmw sub` 与带运行时取负操作数的 `atomicrmw add`（`0 - x` / `x * -1` / `~x + 1`）统一改写为无锁 `cmpxchg` 循环（同时修复 `ds_min_f32`/`ds_max_f32` 循环计数整数谓词 `pred::IUGE`）；全包 25,906 支双波着色器逐项比对确认**仅 `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` 1 支变化**、其余 25,905 支逐字节不变（已在 WARP + RX 9070 通过 64 线程并发实测、WARP 75s Debug+GBV `0` 错误与干净 Step 8 `96,507/96,507` 及市中心 30s `15.01 ms / 66.63 fps`；因本机无 RTX 50 系实卡，欢迎 RTX 50 系玩家实测反馈确认）；② **完整包含 `0.1.4` / `0.1.4a` 全部特性**：运行时桥特征标记清零（`5 -> 0`）、59 支双波洁净室着色器、可选 NTFS 原件只读复用（新装省 ~57.50 GiB）、非 16:9 显示/SpecularAA/键鼠/S04 PSO 与启动器跨线程修复；`0.1.1–0.1.4a` 老用户升级自动跳过 Steps 1–5（约 290 GB），第 8 步仅增量重编该 1 支 PSO。
+> **当前状态（`0.1.4c`）**：**小版本更新（洁净室 HLSL 重写 14 支光追太阳阴影着色器，根治路牌杆/铁丝网/护栏等 alpha-cutout 金属杆阴影缺失；累计 73 支洁净室源码着色器 + 完整保留 `0.1.4b` Blackwell 修复与 `0.1.4` 零桥特性）** —— ① **14 支 `rtdirectionalshadows` 洁净室 HLSL 重写（`59 -> 73` 支活跃源码着色器）**：原版 Xbox 14 支非纯不透明光追太阳阴影计算着色器在 `RayQuery::Proceed()` 中直接丢弃全部 `w0 & 0x100` (`cls=0`) alpha-cutout 候选材质（覆盖 3,509/3,514 个在线 cutout 材质，导致开启 `rt_directional_shadows >= 1` 时路牌有阴影而金属杆零阴影）；现已在离线洁净室 HLSL 中通过 `NonUniformResourceIndex` 无绑定 meshlet 索引 + 顶点 UV 重心插值采样漫反射 alpha-cutout（零补丁、零运行时桥），RX 9070 1440p 实测 `rt_dir=1/3` 杆影清晰连续，Trace 合计 `0.828 ms/f`（`+0.082 ms/f`），Wave32 WARP 75s Debug+GBV `0` 错误；② **随包内置 PSO 热集同步补齐 & 极速增量升级**：全部 14 支 `rtdirectionalshadows` 热键与新哈希写入 `pso_heavy_keys.rs`（`hot_cs_dks 1,742 -> 1,752`），RX 9070 干净首局 `rt_dir=1` 与 `city_center` 30s（`15.44 ms / 64.78 fps`）均实现 `fg_fresh_pso = 0`、`cold_compile = 0`、`fg_disk_hit = 0`；`0.1.1–0.1.4b` 老用户升级自动跳过 Steps 1–5（约 290 GB）与 Step 7，仅更新 Step 6 着色器与 Step 8 增量重编这 14 支 PSO（复用 GPL 标签 `shader-compiler-bb08888`）。
 >
 > **开源声明（GNU GPL v3.0）**：本项目的**核心原生运行库源码（`runtime/native/`、`runtime/platform/`）与离线转译工具链源码（`tools/pe_relinker/`、`tools/rpf9_cooker/`、`tools/bink_cooker/`、`tools/pso_prewarm/`、`tools/shader_compiler/`、`tools/arch_guard/` 等）现已全面以 GNU GPL v3.0 开源**，欢迎任何人审阅源码、运行 `bridge_guard.py` 并自行从源码构建，独立验证“零运行时转发、零翻译、纯原生 D3D12”。
 > - GitHub 仓库：https://github.com/Native-Game-S/doomsday
@@ -52,7 +52,21 @@
 
 ---
 
-## 更新公告（`0.1.4b`）
+## 更新公告（`0.1.4c`）
+
+### doomsday 0.1.4c 小版本更新（洁净室 HLSL 重写 14 支光追太阳阴影着色器，根治路牌杆/铁丝网/护栏阴影缺失；活跃源码着色器增至 73 支，老用户跳过第 1–5 步与第 7 步）
+
+- **洁净室 HLSL 重写全部 14 支非纯不透明 `rtdirectionalshadows` 计算着色器（零补丁、零运行时桥）**：
+  - 根因：原版 Xbox `shaders.rpf` 中 14 支非纯不透明光追太阳阴影着色器在 `RayQuery::Proceed()` 候选三角形循环内仅评估平面树卡（`w1 & 0x20`）与植被（`(w0 & 7) == 3`），直接丢弃全部 `w0 & 0x100` (`cls=0`) 的 meshlet alpha-cutout 候选材质（实测覆盖 3,509 / 3,514 个在线 cutout 材质，包括打孔 U 型钢路牌杆、铁丝网、护栏），导致开启 `rt_directional_shadows >= 1` 时路牌板有阴影而金属杆完全无阴影；
+  - 根治方案：新增洁净室源码 `shaders_src/l1_cs/rtdirectionalshadows/{rtdir_common.hlsli, cs_rt_shadow_trace_hq.hlsl, cs_rt_distant_shadow_trace.hlsl}`（近/中距 `_Tiled` 与 `_0c84` 10 支 + 远距/`LeakPlug`/`TemporalUpsample4X` 4 支，总活跃洁净室源码着色器由 **59 支增至 73 支**），通过 `NonUniformResourceIndex` 无绑定 meshlet 索引与 `R32G32F`/`SNORM16x2` 顶点 UV 重心插值采样漫反射纹理 alpha 裁切，双波（W64/W32）离线编译 0 错 0 警，`dxil.dll` 与 ABI 门禁通过；
+  - 实测验证：Wave32 WARP 75s Debug+GBV（`rt_dir=1`）`ExitCode = 0`、`D3D12_DEBUG = 0`；RX 9070 1440p `rt_dir=1` 与 `pc_ultra_rt (rt_dir=3)` 实测路牌杆完整投射清晰连续阴影（带自然距离半影，无自阴影或植被/人物伪影），RT Shadow Trace 合计 `0.828 ms/f`（vs 原版基线 `0.746 ms/f`，`+0.082 ms/f`），`city_center` 30s Series X 默认稳态 `15.44 ms / 64.78 fps`，固定回归帧「是为了我妈才偷的」无画质退化。
+- **随包内置 PSO 热集补齐（干净首局零冷编）**：
+  - 将全部 14 支 `rtdirectionalshadows` 的 `orig_key_hi64`（`+10 -> 1,829`）与新 `comp_prog_hash`（`+14 -> 4,730`）写入 `runtime/native/src/pso_heavy_keys.rs`；
+  - 清空本机缓存/热键/种子重跑 Step 8（`96,507/96,507 failed=0`，`hot_cs_dks = 1,752`，`PASS_FAST 60/60`）后干净首局 `rt_dir=1` 与 `city_center` 实测均为 `fg_fresh_pso = 0`、`cold_compile = 0`、`fg load_miss = 0`、`fg_disk_hit = 0`、含 PSO 的 `>50 ms` 卡顿帧 `= 0`。
+- **增量升级与 GPL 复用**：
+  - 包内 `tools/shader_compiler.exe`、`tools/rpf9_cooker.exe`、`tools/bink_cooker.exe`、`tools/pe_relinker.exe` 与 `0.1.4b` 逐字节一致（复用 GPL-3.0 源码标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888)）；已完成 `0.1.1` ~ `0.1.4b` 转译的老用户升级自动跳过约 290 GB 第 1–5 步与第 7 步，仅执行第 6 步着色器与第 8 步增量重编这 14 支 PSO。
+
+### 历史版本摘要（`0.1.4b`）
 
 ### doomsday 0.1.4b 热修（离线修复 NVIDIA RTX 50 系 Blackwell 驱动第 8 步 `weatherParticle` 误报 `0x8007000E` 阻断；老用户跳过第 1–5 步，第 8 步仅增量重编 1 支 PSO）
 
@@ -605,7 +619,8 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `doomsday-0.1.1`~`0.1.2`（`seq=1083`~`1091`） | `F258E35C53328BD7A116C205C0A7455BF853AE3D9D7BE38E1B16CC18D8D6DF2D` | [`shader-compiler-afe7ad9`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-afe7ad9) | 离线修复 FSR/FG 8×8 暗块与泊松黑斑（BUG #30）及经典 RT 局部阴影，0.1.2 逐字节复用。 |
 | `doomsday-0.1.3`~`0.1.3b`（`seq=1122`~`1126`，[`v0.1.3b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.3b)） | `6345430FBAFF6FF385D2A94D27281383350400BD9D9E3BF0F1313C7035C65322` | [`shader-compiler-249288f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-249288f) | 离线修复车漆闪烁与 `GI=3` 水面反射，0.1.3a/0.1.3b 逐字节复用。 |
 | `doomsday-0.1.4a`（`seq=1201`，[`v0.1.4a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4a)） | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ae1bfb) | 仅修复启动器跨线程崩溃（原 `0.1.4` 已下架），包内 `tools/shader_compiler.exe` 及全部原生 Rust 二进制与 `0.1.4` 逐字节一致；含 `t1_material_depth.rs`（桥特征标记清零 `5 -> 0`）与 59 支洁净室 HLSL 着色器（GPL-3.0）。 |
-| **`doomsday-0.1.4b`**（`seq=1202`，[`v0.1.4b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4b)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888) | 新增通用 LDS 原子减/取负原子加改写无锁 `cmpxchg` 循环 Pass（`opt.rs::rewrite_lds_atomic_sub_to_cmpxchg`，修复 NVIDIA Blackwell 驱动 `0x8007000E`，全包 25,906 支中仅 `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` 1 支变化）并修复 `lower.rs` `pred::IUGE` 整数谓词（GPL-3.0）。 |
+| `doomsday-0.1.4b`（`seq=1202`，[`v0.1.4b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4b)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888) | 新增通用 LDS 原子减/取负原子加改写无锁 `cmpxchg` 循环 Pass（`opt.rs::rewrite_lds_atomic_sub_to_cmpxchg`，修复 NVIDIA Blackwell 驱动 `0x8007000E`，全包 25,906 支中仅 `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` 1 支变化）并修复 `lower.rs` `pred::IUGE` 整数谓词（GPL-3.0）。 |
+| **`doomsday-0.1.4c`**（`seq=1205`，[`v0.1.4c`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4c)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 及全部离线工具与 `0.1.4b` 逐字节一致（复用标签 `shader-compiler-bb08888`）；新增 14 支洁净室 HLSL `rtdirectionalshadows` 着色器（活跃源码着色器 59 -> 73 支，根治金属杆/围栏 alpha-cutout 光追阴影缺失）并补齐随包内置 PSO 热集（GPL-3.0）。 |
 
 ---
 
@@ -615,7 +630,7 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 .
 ├── Cargo.toml                        # 完整 11-crate Rust 工作区（runtime + 全部离线工具）
 ├── Cargo.lock                        # 锁定 Rust 依赖版本，支持离线/可复现构建
-├── VERSION                           # 当前语义化版本号（0.1.4b）
+├── VERSION                           # 当前语义化版本号（0.1.4c）
 ├── COPYING                           # GNU GPL v3.0 完整正文
 ├── LICENSE                           # 组件许可边界总览（核心 GPL-3.0 / 启动器 MIT）
 ├── THIRD_PARTY_NOTICES.txt           # 第三方宽松许可与微软/AMD 可再分发组件声明

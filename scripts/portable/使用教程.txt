@@ -195,6 +195,10 @@
   提交内存降低约 5.8 GiB，按需原生 PSO 驻留上限 4,096）。
 - 新增跨厂商原生 D3D12 硬件视频编码（ID3D12VideoEncoder + Agility SDK 1.621.0，支持 NVIDIA NVENC /
   AMD VCN / Intel QSV 并自动回退 MF HW/SW）、全盘 RPF 扫描提速 ~11x 与按像素帧加权实时进度条。
+- 0.1.4c 小版本更新（洁净室 HLSL 重写 14 支光追太阳阴影着色器，根治开启光追方向阴影时路牌杆/铁丝网/护栏等金属镂空杆阴影缺失；累计 73 支洁净室源码着色器，老用户自动跳过约 290 GB 第 1–5 步）：
+  * 根治开启 rt_directional_shadows >= 1 时路牌牌面有阴影而下方打孔 U 型钢杆零阴影（含同类铁丝网/护栏等 alpha-cutout 金属件阴影缺失）的问题：原版 Xbox shaders.rpf 中 14 支非纯不透明 rtdirectionalshadows 计算着色器在 RayQuery::Proceed() 内仅评估平面树卡（w1 & 0x20）与植被（(w0 & 7) == 3），直接丢弃全部 w0 & 0x100 (cls=0) 的 meshlet alpha-cutout 候选材质（覆盖 3,509/3,514 个在线 cutout 材质）；
+  * 洁净室重写全部 14 支 rtdirectionalshadows 着色器（含近/中距 _Tiled / _0c84 10 支与远距/LeakPlug/4X 4 支，活跃源码编译着色器由 59 支增至 73 支），在 RayQuery 候选循环内通过 NonUniformResourceIndex 无绑定 meshlet 索引与 R32G32F/SNORM16x2 顶点 UV 重心插值采样漫反射 alpha 裁切（零补丁、零运行时桥）；RX 9070 1440p 实测 rt_dir=1/3 路牌杆阴影完整清晰且带自然半影，Trace 合计 0.828 ms/f（+0.082 ms/f），Wave32 WARP 75s Debug+GBV 0 错误；
+  * 同步将全部 14 支 rtdirectionalshadows 的 CS 热键与新程序哈希写入随包内置 PSO 热集（hot_cs_dks 1,742 -> 1,752），干净首局验收 fg_fresh_pso=0 / cold_compile=0 / fg_disk_hit=0 / 含 PSO 的 >50 ms 卡顿帧=0；0.1.1~0.1.4b 老用户升级自动跳过约 290 GB 第 1–5 步与第 7 步，仅更新第 6 步着色器与第 8 步增量重编这 14 支 PSO 即可开玩。
 - 0.1.4b 热修（离线修复 NVIDIA RTX 50 系 Blackwell 驱动第 8 步 weatherParticle 着色器误报 0x8007000E 阻断；老用户自动跳过第 1–5 步，第 8 步仅重编 1 支着色器）：
   * 离线着色器编译器新增通用 IR 改写（不按哈希/显卡厂商分支）：将所有 LDS（groupshared）上的原子减（atomicrmw sub）与带运行时取负操作数的原子加（atomicrmw add 0-x / x*-1 / ~x+1）统一改写为无锁 cmpxchg 循环（同时修复 ds_min_f32/ds_max_f32 循环计数整数谓词 pred::IUGE），根治 RTX 50 系（Blackwell，驱动 617.42–621.40）在第 8 步预热 weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped 时被驱动编译器拒绝并返回假 E_OUTOFMEMORY (0x8007000E) 的安装阻断；
   * 全包 25,906 支双波着色器精确比对确认仅该 1 支着色器发生变化，其余 25,905 支逐字节不变；0.1.1~0.1.4a 老用户升级自动跳过约 290 GB 第 1–5 步，仅需运行第 6 步着色器与第 8 步增量重编该 1 支 PSO 即可。

@@ -99,6 +99,11 @@ enabled = true
 tier = "L1-B"
 owner_subsystem = "tiled_lighting_nv_lighting"
 
+[families.rtdirectionalshadows]
+enabled = true
+tier = "L1"
+owner_subsystem = "rtdirectionalshadows"
+
 # --- Stage B.0 (#0 Pure Dispatch) ---
 [[shaders]]
 key = "aeafbb31c67774f6624689cd4d4fc337"
@@ -1542,3 +1547,305 @@ flags_override = { fold_1d_x4 = false }
 pc_semantic_contract = "none"
 wave_policy = "no_wave_define"
 verify_gate = "nv_lighting_offline"
+
+# --- Clean-Room RT Directional Shadows (14 CS: Near+Far _Tiled/_0c84 + Distant _Tiled) ---
+# Fixes missing shadows on all non-opaque alpha-cutout geometry (mat.w0 & 0x100, cls=0:
+# street sign poles, chain-link fences, railings) with true per-triangle barycentric UV
+# + diffuse alpha-cutout evaluation, plus physically exact LeakPlug (-sun_dir_in).
+
+# Group A: Near (t227) + Far (t225) _Tiled (5 shaders)
+[[shaders]]
+key = "7e9f4d75149c5673624656daa620e24b"
+name = "rtdirectionalshadows:CS_RTShadowTrace32HQ_Tiled_bfd3b062_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=1", "RTDIR_TEMPORAL=0", "RTDIR_RPP_DIV=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [225, 227]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "b0e8dc468c126be7fb590f9351e1eeea"
+name = "rtdirectionalshadows:CS_RTShadowTrace32TemporalHQ_Tiled_bfd3b062_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=1", "RTDIR_TEMPORAL=1", "RTDIR_RPP_DIV=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [225, 227]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "a62d11a6bef57571a1ab8e73e10c470b"
+name = "rtdirectionalshadows:CS_RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled_bfd3b062_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=1", "RTDIR_TEMPORAL=1", "RTDIR_RPP_DIV=2"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [225, 227]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "2b0e7e48c95b73f6783a261cb172ba92"
+name = "rtdirectionalshadows:CS_RTShadowTrace32TemporalHQ_OneOver4RPP_Tiled_bfd3b062_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=1", "RTDIR_TEMPORAL=1", "RTDIR_RPP_DIV=4"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [227, 225]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "9dd5b69273710bd8f0f65c96d3b9e886"
+name = "rtdirectionalshadows:CS_RTShadowTrace32TemporalHQ_OneOver8RPP_Tiled_bfd3b062_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=1", "RTDIR_TEMPORAL=1", "RTDIR_RPP_DIV=8"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [227, 225]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+# Group B: Near (t226) + Far (t225) _0c84 non-tiled (5 shaders)
+[[shaders]]
+key = "0ec392cd8a83f758a25a3c1470b14506"
+name = "rtdirectionalshadows:CS_RTShadowTrace32HQ_0c84ea88_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=0", "RTDIR_TEMPORAL=0", "RTDIR_RPP_DIV=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [225, 226]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "2ad7470b13cdd9d426de18e44f44b268"
+name = "rtdirectionalshadows:CS_RTShadowTrace32TemporalHQ_0c84ea88_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=0", "RTDIR_TEMPORAL=1", "RTDIR_RPP_DIV=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [225, 226]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "778382c7ea6d0871435ffae588954d71"
+name = "rtdirectionalshadows:CS_RTShadowTrace32TemporalHQ_OneOver2RPP_0c84ea88_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=0", "RTDIR_TEMPORAL=1", "RTDIR_RPP_DIV=2"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [225, 226]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "7fbe6e1dfe06a3a5f555fe8fc09ac543"
+name = "rtdirectionalshadows:CS_RTShadowTrace32TemporalHQ_OneOver4RPP_0c84ea88_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=0", "RTDIR_TEMPORAL=1", "RTDIR_RPP_DIV=4"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [226, 225]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "e62c742141f08a759eb5602bca558f9c"
+name = "rtdirectionalshadows:CS_RTShadowTrace32TemporalHQ_OneOver8RPP_0c84ea88_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_shadow_trace_hq.hlsl"
+entry = "CS_RTShadowTraceHQ"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_TILED=0", "RTDIR_TEMPORAL=1", "RTDIR_RPP_DIV=8"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [226, 225]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+# Group C: Distant _Tiled (4 shaders)
+[[shaders]]
+key = "7b523821b80616110b9c4fb87f30359e"
+name = "rtdirectionalshadows:CS_RTDistantShadowTrace32_Tiled_d6296256_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_distant_shadow_trace.hlsl"
+entry = "CS_RTDistantShadowTrace"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_LEAK_PLUG=0", "RTDIR_TEMP_4X=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [227, 225]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "0bd2422c36a7f49aeb5431e75809be59"
+name = "rtdirectionalshadows:CS_RTDistantShadowTraceLeakPlug32_Tiled_d6296256_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_distant_shadow_trace.hlsl"
+entry = "CS_RTDistantShadowTrace"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_LEAK_PLUG=1", "RTDIR_TEMP_4X=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [229, 227, 225]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "b869670766fae914b3f6dc75388a9da9"
+name = "rtdirectionalshadows:CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled_d6296256_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_distant_shadow_trace.hlsl"
+entry = "CS_RTDistantShadowTrace"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_LEAK_PLUG=0", "RTDIR_TEMP_4X=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [227, 225]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
+
+[[shaders]]
+key = "61817dce4fa7f8fa8e16633c4f3b605c"
+name = "rtdirectionalshadows:CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled_d6296256_Wrapped"
+family = "rtdirectionalshadows"
+enabled = true
+source = "l1_cs/rtdirectionalshadows/cs_rt_distant_shadow_trace.hlsl"
+entry = "CS_RTDistantShadowTrace"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["RTDIR_LEAK_PLUG=1", "RTDIR_TEMP_4X=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = [229, 227, 225]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "rtdirectionalshadows"
