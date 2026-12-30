@@ -119,11 +119,11 @@ if ($NoMark) {
 $oldDir = Get-Location
 $code = 0
 $gamePid = 0
-$exePath = Join-Path $env:GTA6_ASSETS_DIR 'doomsday.exe'
+$exePath = Join-Path $env:GTA6_ASSETS_DIR 'snap.exe'
 try {
     Set-Location -LiteralPath $env:GTA6_ASSETS_DIR -ErrorAction Stop
     Write-Host "============================================================"
-    Write-Host "  doomsday (Split-Memory D3D12)"
+    Write-Host "  snap (Split-Memory D3D12)"
     Write-Host "  Mode   : $modeSummary"
     Write-Host "  Safety : 32 GiB Job Object + 250ms RAM/VRAM/DeviceRemoved Breaker"
     Write-Host "  Mark   : $markSummary"
@@ -165,4 +165,4 @@ try {
         Write-Host "[play_gta6] WARN: failed to archive session logs: $_"
     }
 }
-if ($code -ne 0) { throw "doomsday.exe exited with code $code" }
+if ($code -ne 0) { throw "snap.exe exited with code $code" }

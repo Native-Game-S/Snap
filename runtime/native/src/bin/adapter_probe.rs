@@ -1,6 +1,6 @@
 //! Standalone D3D12 capability probe for WARP and Hardware GPU (zero shaders, < 0.5s).
 
-use doomsday_native::adapter::{
+use snap_native::adapter::{
     create_adapter_and_device, format_caps_report, probe_hardware_adapter_raw,
     query_loaded_d3d12_core,
 };

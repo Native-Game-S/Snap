@@ -125,7 +125,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 - **关键提交与类别**：
   1. `6f7e348`（`离线转换`）：[`tools/rpf9_cooker/src/pc_input_icons_def.rs`](../../tools/rpf9_cooker/src/pc_input_icons_def.rs)、[`tools/rpf9_cooker/src/cook_input_icons.rs`](../../tools/rpf9_cooker/src/cook_input_icons.rs)、[`tools/rpf9_cooker/src/rpf9.rs`](../../tools/rpf9_cooker/src/rpf9.rs) — 纯 Rust Scaleform `GFX*` v42 矢量键帽/鼠标图形与 `DoABC` 离线烘焙器（`cook-input-icons` / `verify-input-icons` + `cver=3` 分块扩展），向 `data.rpf` 内 `input_icons.gfx` 嵌入 100 个原创矢量 PC 图标（`100..=199`，双注册 `pc.input_icons.<Sym>` 与 `platform_xbsx.input_icons.Main_Button_100..199`，完整保留 38 个 Xbox 图标，回读验证 `xbox=38, pc=100, sprites=238`，`28,148B -> 92,421B`）。
   2. `3fba206`（`平台服务` / `原生后端` / `EXE 改写`）：
-     - `runtime/platform/src/{pc_kbm_config.rs,pc_kbm_icons.rs,pc_kbm.rs,pc_input.rs,lib.rs}` + `gta6_platform.def`（+10 导出）：8 大板块全玩法输入、载具/船/航空器/潜艇/跳伞/自行车键盘渐进器（`VehicleKeyboardRamp`）、载具鼠标自由观察 + 静止自动回正、`F` 上下车防双触发、`H` 短按大灯(`168`)/长按 ≥350ms 车顶(`191`)、交互/掩体/蹲伏/近战/游泳/角色轮盘/特技/手机、大地图 Win32 光标+左键拖拽平移+滚轮缩放、跳过过场与长按确认、8 处动态 PC↔Xbox 图标解析钩子、原子落盘 `%LocalAppData%\doomsday\kbm_config.json`（含 `kbm_prefs.txt` 镜像）。
+     - `runtime/platform/src/{pc_kbm_config.rs,pc_kbm_icons.rs,pc_kbm.rs,pc_input.rs,lib.rs}` + `gta6_platform.def`（+10 导出）：8 大板块全玩法输入、载具/船/航空器/潜艇/跳伞/自行车键盘渐进器（`VehicleKeyboardRamp`）、载具鼠标自由观察 + 静止自动回正、`F` 上下车防双触发、`H` 短按大灯(`168`)/长按 ≥350ms 车顶(`191`)、交互/掩体/蹲伏/近战/游泳/角色轮盘/特技/手机、大地图 Win32 光标+左键拖拽平移+滚轮缩放、跳过过场与长按确认、8 处动态 PC↔Xbox 图标解析钩子、原子落盘 `%LocalAppData%\snap\kbm_config.json`（含 `kbm_prefs.txt` 镜像）。
      - `runtime/native/src/{kbm_menu.rs,present.rs,lib.rs}`：3D 焦点态 `ClipCursor` + 成对 `ShowCursor` + `WM_SETCURSOR` 鼠标捕获策略，及原生 D3D12 `F8` 控制与键位设置界面 + 暂停菜单 `[F8] PC CONTROLS & KEYBINDS` 提示条。
      - `tools/pe_relinker/src/main.rs`（+11 补丁，共 `1,343` 条）：`0x01736f45`（步行枪械扳机统一读 `ActionNode 51`）、`0x02322ec3`/`0x02323392`（大地图拖拽平移/Win32 指针）、`0x05b6ca64`/`0x02271dad`/`0x02272103`/`0x0227220e`/`0x02271d2d`/`0x02260922`/`0x02271d6d`/`0x02a52f7d`（提示图标动态解析与符号格式化）。
   3. `bdd9cf5`（`平台服务`）：解析 RAGE 预哈希令牌 `INPUTHC_0x<hex>` / `INPUTGROUPHC_0x<hex>` 直查动作表实时改键。
@@ -137,7 +137,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 ### 8.1 门禁、单测、重链接与架构守卫
 - **Rust 单测全绿**：`gta6_platform 24/24`、`rpf9_cooker 46/46`（含 `cver3`、`cook_input_icons`、`r52_pc_v2_e2e`）、`gta6_native`、`pe_relinker`；`run_launcher_tests.ps1` **`233/233 PASS`**（`HIDDEN_DESKTOP_VERIFIED=2/2`）。
 - **离线 PC 图标验证**：`rpf9_cooker verify-input-icons assets\data.rpf` → `xbox_icons=38 pc_icons=100 total_sprites=238`；`data.rpf` 全 6 个关键子包偏移（含全 4 个 `data.g6rg` 键 `0x3532000`/`0x35f2000`/`0x88d4000`/`0x1544d000`）均匹配 `9FPR` 零偏移。
-- **纯净 PSO 预热（重启后 RX 9070）**：`assets\doomsday.exe --prewarm-pso --fresh` 16 s 完成 **`96,373/96,373 failed=0`**，`build\pso_cache_w64_v6.bin` (`13.60 MiB`)，实跑 `WORLD_ANCHOR` `cold_compile=0`。
+- **纯净 PSO 预热（重启后 RX 9070）**：`assets\snap.exe --prewarm-pso --fresh` 16 s 完成 **`96,373/96,373 failed=0`**，`build\pso_cache_w64_v6.bin` (`13.60 MiB`)，实跑 `WORLD_ANCHOR` `cold_compile=0`。
 - **Wave32 WARP 75s Debug+GBV 门禁（`7fa7a0f` 熔断修复后）**：**`ExitCode=0, D3D12_DEBUG_SUMMARY total=0 distinct_ids=0`**，`WinSta0\gta6-bench (HDESK+PEB)`，`INPUTHC_0x7c0162c0 -> Key_Y (138)`、`INPUTHC_0xc7b5340a -> Key_Enter (163)`。
 - **架构守卫**：`python tools/arch_guard/bridge_guard.py --check-inventory` → **`EXIT 0`**；`--report`：`runtime/` 总行数 `103,647`（`minidump.rs=183, native=85,133, platform=18,331`），**桥特征标记总数 = `5`**（`DepthUavBlitter: 5`，零新增），`subst=0`，Xbox 导出 `0`，EXE 补丁 `1,343`，`R2 剩余=2`。
 
@@ -185,7 +185,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
        - `ApplyControlScheme (0x023a5ed0)`：`0x0131d0ff`；`RevertControlScheme (0x023a71c0)`：`0x0131d0d5`；`CommitGeneralSettings (0x023a5a50)`：`0x0131d0f1`/`0x023a59eb`；`RestorePreviousSettings (0x023a7180)`：`0x0131d0c4`；`ApplyDisplaySetting (0x023a7250)`：`0x0131d149`；`DP_Close (0x023a5b90)`：`0x0185d4c4`/`0x02350fc9`。
      - **交互与布局**：在原生 `设置 → 控制方案`（`ControlsSetting = 0x1b243adf`）顶部插入第 0 组原生 `RadioToggle` **输入设备**（`手柄` / `键盘鼠标`）：
        - 选 `手柄`：保留原版 8 套 Xbox 控制方案与右侧 Xbox 手柄键位图（并在 `pc_kbm_icons.rs` 中保持手柄图示数字令牌 `INPUT_<n>` 为真实 Xbox 键帽，同时底栏导航保持 PC 键帽）；
-       - 选 `键盘鼠标`：隐藏手柄图（`ControlConfigVisible=false`）、切标准列表布局（`0xe4df46d5`）并启用原生右侧 `InfoPanel`，按原版 Rockstar 反射结构（`offset_of!` 单测强校验，Rust 自管无锁释放）构造原生 `FloatSlider`×3（步行/瞄准/驾驶灵敏度 `1..=100`）、`Toggle`×1（反转鼠标 Y 轴）、`RadioToggle`×3（按键提示图标：`自动切换` / `始终显示 PC 键鼠图标` / `始终显示 Xbox 手柄图标`）、5 大分组 76 项实时改键行（共 9 组 / 87 项设置 / 105 行，支持键盘/鼠标键/滚轮捕获、120ms 防误触 + 180ms 退出护盾、`ESC` 取消不退设置页、`DEL` 清除、同类别冲突自动交换、原生 `X` 单项恢复默认、原生 `长按 Y` 全部恢复默认）及显式 `应用并保存` / `恢复默认` 行，并与原生未保存修改退出确认弹窗（`更改控制方案?`）无缝衔接，原子落盘 `%LocalAppData%\doomsday\kbm_config.json`（镜像 `kbm_prefs.txt`）。
+       - 选 `键盘鼠标`：隐藏手柄图（`ControlConfigVisible=false`）、切标准列表布局（`0xe4df46d5`）并启用原生右侧 `InfoPanel`，按原版 Rockstar 反射结构（`offset_of!` 单测强校验，Rust 自管无锁释放）构造原生 `FloatSlider`×3（步行/瞄准/驾驶灵敏度 `1..=100`）、`Toggle`×1（反转鼠标 Y 轴）、`RadioToggle`×3（按键提示图标：`自动切换` / `始终显示 PC 键鼠图标` / `始终显示 Xbox 手柄图标`）、5 大分组 76 项实时改键行（共 9 组 / 87 项设置 / 105 行，支持键盘/鼠标键/滚轮捕获、120ms 防误触 + 180ms 退出护盾、`ESC` 取消不退设置页、`DEL` 清除、同类别冲突自动交换、原生 `X` 单项恢复默认、原生 `长按 Y` 全部恢复默认）及显式 `应用并保存` / `恢复默认` 行，并与原生未保存修改退出确认弹窗（`更改控制方案?`）无缝衔接，原子落盘 `%LocalAppData%\snap\kbm_config.json`（镜像 `kbm_prefs.txt`）。
   3. **真卡实测中发现并彻底修复的 4 项引擎级问题**：
      - **重入锁死锁修复**：`gta6_pc_settings_item_src_populate` 先在锁内构造 Rust-owned 条目与 `GroupPlan`，**释放 `SETTINGS_STATE` 锁后再调用 RAGE `fwui` 接口**，彻底消除 `finalize_item_source_counts` 回调 `CText::Get` 时的同线程自死锁；
      - **RAGE 历史环形缓冲长按修复（`pc_kbm.rs`）**：反汇编 `step_tick (0x00a04c00)` → `0x00a04d40` / `0x00a04ed0` 与 `IsHeldForDuration (0x043a2560)` 证实原实现先 `step_tick` 再 `write_val` 会每帧插入 `0.0` 撑爆历史环导致长按进度无法达标；改为在 `step_tick` 前直写 `channel+0x10/+0x14` 待提交槽，使所有原生持续长按进度环（`是 (长按 ENTER)` `670`、`全部还原 (长按 Y)` `399`、`跳过过场 (长按 SPACE)` `39`）100% 正常工作；
@@ -216,7 +216,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 1. 进主菜单或 3D 局内按 `ESC` 打开暂停菜单：确认无任何 `[F8]` 自绘横幅，按 `F8` 无反应；
 2. 进入 `设置 → 控制方案`：确认顶部出现 `输入设备（手柄 / 键盘鼠标）`，选 `手柄` 时右侧 Xbox 手柄键位图完整显示真实 Xbox 图标；
 3. 选 `键盘鼠标`：确认隐藏 Xbox 手柄图、显示原生右侧说明栏；用方向键或鼠标拖动 3 条灵敏度滑条、切换 `反转鼠标Y轴`、切换提示图标模式，点击/回车任一改键项测试实时按键/鼠标侧键/滚轮绑定、`ESC` 取消、`DEL` 清除、`X` 单项还原、长按 `Y` 全部还原；
-4. 按 `ESC` 退离设置页触发原生 `更改控制方案?`：分别测试按 `ESC`（否，放弃修改）与长按 `ENTER`（是，保存至 `%LocalAppData%\doomsday\kbm_config.json`），关闭并重开 `Play_User.bat` 确认改键与灵敏度持久生效；
+4. 按 `ESC` 退离设置页触发原生 `更改控制方案?`：分别测试按 `ESC`（否，放弃修改）与长按 `ENTER`（是，保存至 `%LocalAppData%\snap\kbm_config.json`），关闭并重开 `Play_User.bat` 确认改键与灵敏度持久生效；
 5. 实体 125/1000 Hz 鼠标 3D 捕获锁定、大地图光标/拖拽/缩放、全载具渐进与自由观察、与实体 XInput 手柄交替热切图标。
 
 ---
@@ -247,7 +247,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 
 ## 11. 2026-12-24：玩家 5 项键鼠反馈全量修复（`0.0.10` / 回滚 tag `pre-kbm-fix = 7ff5a97`）
 
-基于玩家在 `0.0.8`/`0.0.9` 实机测试反馈与证据包 `<root>/证据_键鼠反馈_20261224\键鼠反馈.zip`（含 `doomsday_native.log`、F9 截图与录像）及 `game_scarlett_master.exe` / `data.rpf P`（默认预设 `0xf130222b`）只读反汇编，定位并纯原生修复全部 5 项问题（零运行时转发/模拟桥、零新增桥标记、零叠加层 UI）：
+基于玩家在 `0.0.8`/`0.0.9` 实机测试反馈与证据包 `<root>/证据_键鼠反馈_20261224\键鼠反馈.zip`（含 `snap_native.log`、F9 截图与录像）及 `game_scarlett_master.exe` / `data.rpf P`（默认预设 `0xf130222b`）只读反汇编，定位并纯原生修复全部 5 项问题（零运行时转发/模拟桥、零新增桥标记、零叠加层 UI）：
 
 ### 11.1 五项根因与纯原生改动
 1. **家里长按 `Esc` 关电视误触发「休息」冲突**：
@@ -257,7 +257,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
    - **反汇编定位**：小游戏类 vtable `0x064b6000`（`ctor 0x036f12b0`、`Update 0x036f1970`、`ReadSticks 0x036f1e10` @ `0x036f1a1a`、`UpdateSweetSpotAndProgress 0x036f2920`、`0x036f35e0`/`0x036f36b0`），单摇杆（`0x5fb136b9`）与双摇杆（`0x5ae93154`）共用同一入口；IAT 实证角度约定 `x = -mag * sin(angle), y = +mag * cos(angle)`（`mag >= 0.9375`）。此前 `351..354`/`840..841` 键鼠完全未绑定。
    - **纯原生实现**：遵守玩家方案，**仅实现唯一一套「按住涨 / 松开落」单一进度模型**（不做鼠标拖拽模拟摇杆，不做点按切档模式）。新增 `LockpickHoldGauge`（`LOCKPICK_RISE_PER_SEC=0.50`、`LOCKPICK_FALL_PER_SEC=0.38`）与原生导出 `gta6_pc_kbm_lockpick_read_sticks`（`gta6_platform.def:177` + `pe_relinker` `kbm_lockpick_read_sticks_0x36f1a1a` @ `0x036f1a1a`，总补丁 `1,394`）：先调用原 `0x036f1e10`，若实机 Xbox 手柄有输入（`mag > 0.05`）100% 透传原手柄单/双摇杆行为；键鼠下按住 `LMB` / `Space` / `Enter` 进度稳定上涨、松开稳定回落，自动映射至当前阶段有效弧段并驱动 RAGE 原生甜区与 HUD；同步 `pc_kbm_icons.rs` 将 `351..354`/`840..841`/`INPUTGROUP_LOCKPICK_*`（含哈希 `0xc5d72e5d`/`0x4f6b0e92`/`0x54be5b81`）显示为 `[LMB]`，并绑定 `357`/`358`（`A/D`, `W/S`）。
 4. **来电横幅等场景按键失灵**：
-   - **证据与根因**：反馈视频与 `doomsday_native.log`（`L2028..2132`）及 F9 截图实证：驾驶中途弹出 `兰迪 来电......` 通知横幅时，`is_phone_ui_active()` 仅查 `is_ui_component_open(HASH_UI_CELLPHONE)` 触发 `capture=0 cursor=visible reason=phone`，进而被 `EvalCtx::allows()` 拦截全部 `World3D`/`World3DVehicle` 键鼠驾驶与视角长达 `15.8 s`。反汇编 `0x023bf947..0x023bf98d` 证实 RAGE 自身按 `0x006affb0(UI_APP_MGR, HASH_UI_CELLPHONE) != 0x4aa67983` 判定真实交互手机状态。
+   - **证据与根因**：反馈视频与 `snap_native.log`（`L2028..2132`）及 F9 截图实证：驾驶中途弹出 `兰迪 来电......` 通知横幅时，`is_phone_ui_active()` 仅查 `is_ui_component_open(HASH_UI_CELLPHONE)` 触发 `capture=0 cursor=visible reason=phone`，进而被 `EvalCtx::allows()` 拦截全部 `World3D`/`World3DVehicle` 键鼠驾驶与视角长达 `15.8 s`。反汇编 `0x023bf947..0x023bf98d` 证实 RAGE 自身按 `0x006affb0(UI_APP_MGR, HASH_UI_CELLPHONE) != 0x4aa67983` 判定真实交互手机状态。
    - **修复**：`is_phone_ui_active()` 改为双条件 `is_action_enabled(375) && get_ui_component_state(RVA_UI_APP_MGR, HASH_UI_CELLPHONE) != 0x4aa67983`；从 `EvalCtx::allows()` `blocking_ui`、`evaluate_mouse_capture()` 与 `camera_look_update` `look_blocked` 中移除 `phone_open`（仅在交互手机打开时将 LMB/RMB 武器攻击让位给手机确认/取消）；在全部失焦/最小化消息中复位 `SharedKeyLogic` + `LockpickHoldGauge` 状态机，并在 `process_wm_input()` 补齐 `GetForegroundWindow() == hwnd` 焦点自愈；修复 `present.rs` `WM_SIZE` 最小化释放原因码。
 5. **`TAB` 武器转盘把鼠标光标拉到前台**：
    - **根因**：`evaluate_mouse_capture()` 在 `wheel_open` 时返回 `should_capture=false`，导致 `present.rs` 释放 `ClipCursor(NULL)` 并 `ShowCursor(1)` 显示系统箭头；同时 `camera_look_update` 先消费了 Raw Input 鼠标增量。
@@ -397,7 +397,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 
 ### 14.5 第 6 轮全量门禁、1440p 非回归与诚实边界
 - **单测与架构守卫**：`cargo test --release --offline --locked -p gta6_platform` **`52/52 PASS`**（新增 BUG #4/#10/#5 专项单测）；`python tools/arch_guard/bridge_guard.py --report --check-inventory` **`EXIT 0`**（`runtime/ = 125,315` 行 [`minidump.rs=183, native=98,775, platform=26,357`]，桥特征标记总数 **`5`** [`DepthUavBlitter: 5`, 0 新增]，`4B 363 / 5B 1402`，`subst=0`，Xbox 导出 `0`，`R2=2`）。
-- **Wave32 WARP 75s Debug+GBV 门禁（`WinSta0\gta6-bench HDESK+PEB`）**：`build/doomsday_native_warp_kbmr6_75s.log` **`ExitCode = 0`**，`D3D12_DEBUG_SUMMARY total=0`，`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`，`cold_compile=0`、`load_miss=0`、`fg_fresh_pso=0`。
+- **Wave32 WARP 75s Debug+GBV 门禁（`WinSta0\gta6-bench HDESK+PEB`）**：`build/snap_native_warp_kbmr6_75s.log` **`ExitCode = 0`**，`D3D12_DEBUG_SUMMARY total=0`，`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`，`cold_compile=0`、`load_miss=0`、`fg_fresh_pso=0`。
 - **RX 9070 `city_1209` 2560×1440 1:1 30 s 稳态非回归（`build/runs/20261225/r6_city_1209_1440p/`，`GTA6_KBM_DIAG=0, ProfileOn=0`，`WinSta0\gta6-bench HDESK+PEB`，PRE/POST HC `0.02/0.02 ms PASS`）**：
   - `RENDER_1TO1_VERIFY` 100% `2560×1440`（`sub_2_3_targets=0`），`ExitCode=0`，`n=1,689` 帧（`#26418..#28106`, `t_settle=2.0..32.0s`）：均值 **`17.76 ms/f (56.30 fps)`**，`med=17.71 ms`，`p90=23.79 ms`，`p99=27.32 ms`，`1% low = 31.47 ms (31.77 fps)`，`>33.3ms = 5 (0.3%)`，`>50ms = 0`；
   - 搬运与错误全零：`upring=0.0M (w=0/wt=0)`、`big0_cp=0.00M/f`、`reup=0`、`nat_desc=(0,0,unres=0)`、`dc=0`、`d3d12_errors=0`、`cold_compile=0`、`load_miss=0`、`fg_fresh_pso=0`；2 张 1440p 截图目检无瑕疵。
@@ -407,10 +407,10 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 
 ## 15. 第 7 轮键鼠 P0 修复（分支 `fix/kbm-r7`：第一章终局《游客陷阱》反抗 QTE `308`、近战格挡反击 `315/316` 统一与近战武器放行；同步合入 `fix/p0-audio-glyph`）
 
-针对玩家反馈（QQ 群 `"5600xt 9070 32g"`，`doomsday 0.0.14`）：*“第一章最后玩不了一点，R 键反抗不了，近战也打不了”*，基于 `fix/kbm-r6`（`c8cec12`，回滚 tag `pre-kbm-r7 = c8cec12`）在独立工作树 `<worktree>/` 完成 1:1 实机复现、反汇编核查、5 笔独立原子提交（`a95dd10` / `ac5e4e5` / `e75ab50` / `164b361` / `89abc72`），并按用户要求合入音频/字形修复分支 `fix/p0-audio-glyph`（`299eaac`）。
+针对玩家反馈（QQ 群 `"5600xt 9070 32g"`，`snap 0.0.14`）：*“第一章最后玩不了一点，R 键反抗不了，近战也打不了”*，基于 `fix/kbm-r6`（`c8cec12`，回滚 tag `pre-kbm-r7 = c8cec12`）在独立工作树 `<worktree>/` 完成 1:1 实机复现、反汇编核查、5 笔独立原子提交（`a95dd10` / `ac5e4e5` / `e75ab50` / `164b361` / `89abc72`），并按用户要求合入音频/字形修复分支 `fix/p0-audio-glyph`（`299eaac`）。
 
 ### 15.1 第一章终局《游客陷阱》1:1 实机复现与根因拆解
-- **复现存档与确定性触发**：玩家存档 `doomsday存档-0.0.14-20261225.zip`（`SARC0015 (自动保存) 游客陷阱`）部署至 `build/saves/ch1_player_0014/`，传至杰森家前门外 `@raw:jason_door:-2350.500:-5537.500:5.983:0.0:0.0:0` 并步行 `$800:1500:W` 进门即 100% 稳定触发室内埋伏 QTE 与燃烧客厅近战。
+- **复现存档与确定性触发**：玩家存档 `snap存档-0.0.14-20261225.zip`（`SARC0015 (自动保存) 游客陷阱`）部署至 `build/saves/ch1_player_0014/`，传至杰森家前门外 `@raw:jason_door:-2350.500:-5537.500:5.983:0.0:0.0:0` 并步行 `$800:1500:W` 进门即 100% 稳定触发室内埋伏 QTE 与燃烧客厅近战。
 - **核心根因（`0.0.14` 玩家为何看到 `[R]` 却按 `R` 和任何键都反抗不了、且近战打不了）**：
   1. **反抗 QTE 动作 ID 实锤为 `aid = 308`（`hash = 0xc70bfbb8`）**：实机 `r7_ch1_front_door` 捕获 `[70.127s] [KBM_ICONS_V] token="INPUTHC_0xc70bfbb8" orig_xbox=[32]`（查 EXE `.rdata 0x06191240` 精确对应 `aid = 308`）。在 GTA VI 生效的默认 Xbox 方案（`data.rpf P+0x7cb0`）中，`308..312` 位于 Xbox `X`（`orig_xbox=[32]`）；`0.0.14`（`master`）显式排除了 `308/312/322..324` 且完全未绑定，导致 `resolve_pc_icon_for_action_id(308)` 返回 `None` 并回退到 `pc_icon_id_for_xbox_fallback(32) = Key_R`——玩家屏上看到闪烁 `[R]`，狂按 `R` 和 `LMB` 均不写 `308`，第 3 段酒瓶反抗必死；
   2. **近战“打不了”的叠加根因**：`0.0.14` 同时存在 `local_ped_has_weapon_obj` 查组件 `0x33+0x10e8`（空手恒判持枪，`462f4ec` 已修）以及以下 5 项在 `c8cec12` 仍遗留的缺陷：
@@ -437,7 +437,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
   - 第一章终局 155 s 内 Opus 切换密度极高（`open=14,832 / close=14,721 / reset=2,534 / dec=694,295`），合入 `fix/p0-audio-glyph`（`bd089f2`）前缺少 `Reset/Close` 清理 Queue A/B 易在高频切换下诱发队头卡塞；合入后 77 条 `[DIAG_AUDIO]` 心跳全程 `spatial skips=0`（`margin_min=7,396 B`）、`mix rate=0.998–1.002x / clamps=0`、`opus err=0 / late5ms=0 / stuck_ws=0 / orphan_ws=0 / q_stuck=(0/0)`、`dsp late20ms=0`、`pc_xma2 err=0`。
 - **关键回归与门禁**：
   - RX 9070 回归：`r7_reg_melee_weapon_cam`（`@mark_008`：`#4` `LOOK_LEFT/RIGHT` 80/80 对称、`307` 与 `315/316` 解耦、`836/299/683` 走 `R`、手机开时 `LMB` 零近战串扰）、`r7_reg_shop2`（`@shop_counter`：`RMB` 聚焦 `307/528` 彻底消除 R6 的 `315` 误写）、`r7_reg_veh`（`city_drive`：`#5` 载具/自行车 `165/166/170/171/192/255..262` 与 `veh_ramp` 零回归，`>33.3ms=0`）；
-  - Wave32 WARP 75s Debug+GBV 门禁（`build/doomsday_native_warp_kbmr7_75s.log`）：`ExitCode=0`，`D3D12_DEBUG_SUMMARY total=0`，`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`，`cold_compile=0`，`load_miss=0`，`fg_fresh_pso=0`；
+  - Wave32 WARP 75s Debug+GBV 门禁（`build/snap_native_warp_kbmr7_75s.log`）：`ExitCode=0`，`D3D12_DEBUG_SUMMARY total=0`，`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`，`cold_compile=0`，`load_miss=0`，`fg_fresh_pso=0`；
   - RX 9070 `city_1209` 2560×1440 1:1 30 s 纯净稳态非回归（`build/runs/20261226/r7_city_1209_1440p/`，`GTA6_KBM_DIAG=0, GTA6_DIAG_AUDIO=0, ProfileOn=0`，PRE/POST HC `0.02/0.02 ms PASS`）：`RENDER_1TO1_VERIFY 2560×1440 (sub_2_3_targets=0)`，`n=1,906` 帧均值 **`15.74 ms/f (63.55 fps)`**，`med=15.63 ms`，`p90=17.46 ms`，`p99=22.72 ms`，`1% low = 25.38 ms (39.40 fps)`，`>33.3ms = 0 (0.0%)`，`>50ms = 0`，`max = 29.22 ms`；搬运/冷编/错误全 `0`（`upring=0.0M (w=0/wt=0)`、`big0_cp=0.00M/f`、`reup=0/0.0ms`、`nat_desc=(0,0,unres=0)`、`dc=0/0.0ms`、`d3d12_errors=0`、`cold_compile=0`、`load_miss=0`、`fg_fresh_pso=0`）；2 张 1440p 截图目检无瑕疵。
 - **诚实未实测边界**：见 `OPEN_ISSUES.md`（手持近战武器实体槽位切换实机验证、商店打开进四页签在 R7 复跑时因 NPC 招呼时机未二次进页签、第一章终局二阶段打完逃离与实体手柄热切手感待玩家手测）。
 
@@ -449,8 +449,8 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 
 ### 16.1 BUG #12 / #14（P0 同根因）：交互式过场按住 `[LMB] 握手` / `[E] 提起布莱恩要金盆洗手` 无响应
 - **玩家证据（`<bug-evidence>`）**：
-  - `#12`（船长小屋 `mark_001`: `-2260.584:-5247.051:2.249`）：`doomsday.log` L3458→L4166 连续 55.2 s 锁死 `reason=pause`（`cap=0`）；
-  - `#14`（杰森室内雨窗 `mark_005`: `-2351.051:-5525.740:6.474`）：`doomsday.log` L27351→L29052 连续 47.6 s 锁死 `reason=pause`（`cap=0`）。
+  - `#12`（船长小屋 `mark_001`: `-2260.584:-5247.051:2.249`）：`snap.log` L3458→L4166 连续 55.2 s 锁死 `reason=pause`（`cap=0`）；
+  - `#14`（杰森室内雨窗 `mark_005`: `-2351.051:-5525.740:6.474`）：`snap.log` L27351→L29052 连续 47.6 s 锁死 `reason=pause`（`cap=0`）。
 - **EXE 反汇编实锤根因**：
   - 旧 `is_pause_menu_open` 错误调用了 `0x04f862f0`（实际为 **`camInterface::IsScreenFadedOut()`**）与 `0x04da3590` + `0x04da3560`（实际为 **活跃脚本场景 / 交互式过场句柄** `sid != 0 && sact == 1`），而非暂停菜单组件！
   - 因此只要游戏进入任何交互式过场或同步场景（开场过场 `sid=0x3`、安全屋起床 `sid=0x13/0x14`、`#12` 握手、`#14` 雨窗对话），`raw_pause_open` 即恒返回 `true` → `pause_open = true` → `cap=0(pause)` → `EvalCtx::allows(World3D) = false`，整批拦截 `LMB`（`708 INPUT_SCRIPT_RT` / `152` / `51` / `UNNAMED_RT`）与 `E`（`706 INPUT_SCRIPT_RB` / `533/542` / `101/147` / `UNNAMED_RB`）。
@@ -480,7 +480,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
   3. `r8_verify_map_and_freeroam_xy`（大地图 + 自由漫游 `X/Y/Q/E` 零泄漏 + `ESC` 根开关，1080p，`10.67 ms/f [93.75 fps], >25ms=0, >33.3ms=0`）：`M` 打开 3D 大地图（`map=1, cap=0(map)`，`out_f27503_t29.7s.png`）→ `BKSP` 退回 `3d_active`；自由漫游下 `X`/`Y`/`Q`/`E` 对 `398/386/427/399/385/428/400/433/401/434/408/526` 全数 `GATE_BLOCKED`（`m3d=0`，零串扰）；`ESC` 两次完整开关暂停菜单根（`out_f28274_t38.2s.png` → `out_f28535_t40.7s.png`）；
   4. 回归冒烟：`r8_reg_bug10_shop`（`10.35 ms/f [96.63 fps], >33.3ms=0`，查克武器店 `out_f31834..out_f33330` `Q/E` 四页签实机切换 `433/434/453/454` + `BKSP` 退出）、`r8_reg_bug9a_melee`（`12.00 ms/f [83.31 fps]`，近战 `307..320` 零拦截 + 手机开时 `LMB` 仅 `396/425` 无攻击串扰，`out_f29717..out_f30400`）、`r8_reg_bug5_veh`（`13.17 ms/f [75.92 fps], >25ms=0, >33.3ms=0`，说明见 `OPEN_ISSUES.md`）；
   5. **`r8_city_1209_1440p`（2560×1440 1:1 30 s 纯净稳态非回归，`GTA6_KBM_DIAG=0, ProfileOn=0`）**：`RENDER_1TO1_VERIFY 2560×1440 (sub_2_3_targets=0)`，`n=1,822` 帧均值 **`16.46 ms/f (60.74 fps)`**、`med=16.51 ms`、`p90=18.41 ms`、`p99=21.41 ms`、**`1% low = 23.32 ms (42.87 fps)`**、`max=29.47 ms`、**`>33.3ms = 0 (0.0%)`**、`>50ms = 0`；搬运/冷编/错误全 `0`（`upring=0.0M (w=0/wt=0)`、`big0_cp=0.00M/f`、`reup=0/0.0ms`、`nat_desc=(0,0,unres=0)`、`dc=0/0.0ms`、`d3d12_errors=0`、`cold_compile=0`、`load_miss=0`、`fg_fresh_pso=0`、`WORLD_ANCHOR fg_disk_hit=0`、`DxcCache/DxCache/D3DSCache +0.00M,+0f`）；2 张 1440p 截图 `magenta=0` 目检清晰；
-  6. **Wave32 WARP 75 s Debug+GBV 门禁（`build/doomsday_native_warp_kbmr8_75s.log`）**：`ExitCode = 0`，**`D3D12_DEBUG_SUMMARY total=0 distinct_ids=0 warp_id622_wave32_gt4=0`**，**`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`**，`COM_NATIVE_RELEASE_AUDIT plib=(released=1, rc_after=0)`，`D3DSCache +0.00M,+0f`。
+  6. **Wave32 WARP 75 s Debug+GBV 门禁（`build/snap_native_warp_kbmr8_75s.log`）**：`ExitCode = 0`，**`D3D12_DEBUG_SUMMARY total=0 distinct_ids=0 warp_id622_wave32_gt4=0`**，**`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`**，`COM_NATIVE_RELEASE_AUDIT plib=(released=1, rc_after=0)`，`D3DSCache +0.00M,+0f`。
 - **诚实未实测边界**：见 `OPEN_ISSUES.md`（本地无 `a0001` 船长小屋握手 / 杰森雨窗对话 / 唐尼拖车任务线索道具存档，`#16` 为 EXE 反汇编 + 逻辑单测 + 自由漫游零泄漏验证，手持物件实体道具实机闭环待任务存档或玩家手测确认；`r8_reg_bug5_veh` 未停靠路边载具未入 `in_veh=1`，`pc_kbm_config.rs` 0 行改动）。
 
 ---
@@ -525,15 +525,15 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 - **RX 9070 1440p 1:1 稳态非回归 & 固定回归帧 & Wave32 WARP 75 s Debug+GBV**：
   - **`r9_city_1209_1440p`**（2560×1440 1:1，`PROF=0, GTA6_KBM_DIAG=0`）：`RENDER_1TO1_VERIFY 2560×1440 (sub_2_3_targets=0)`，`n=1,826` 帧均 **`16.43 ms/f (60.86 fps)`**、`med=16.22 ms`、`p90=18.92 ms`、`p99=23.69 ms`、`1% low = 25.77 ms (38.81 fps)`（注：独立 worktree 局部 `pso_cache_w64_v6.bin` 仅 `0.35 MiB`，含部分首次按需加载）、`max=30.08 ms`、**`>33.3 ms = 0 (0.0%)`**、`>50 ms = 0`；搬运量全 `0`（`upring=0.0M (w=0/wt=0)`, `reup=0/0.0ms`, `nat_desc=(0,0,unres=0)`, `dc=0/0.0ms`）、`d3d12_errors = 0`、2/2 PNG `magenta = 0`；
   - **`r9_newgame_mom_1440p`**（2560×1440 1:1）：固定回归帧 `"是为了我妈才偷的。"` `out_f25185_t51.0s.png` **`magenta = 0`**，目检清晰无瑕疵、`d3d12_errors = 0`；
-  - **`r9_warp_75s_w32`**（Wave32 WARP 75 s Debug+GBV，`build/doomsday_native_warp_kbmr9_75s.log`）：`ExitCode = 0`、`shaders=shaders.rpf(G6PR,w32)`、**`D3D12_DEBUG_SUMMARY total=0 distinct_ids=0 warp_id622_wave32_gt4=0`**、**`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`**、`COM_NATIVE_RELEASE_AUDIT plib=(released=1, rc_after=0)`、`D3DSCache +0.00M,+0f`。
+  - **`r9_warp_75s_w32`**（Wave32 WARP 75 s Debug+GBV，`build/snap_native_warp_kbmr9_75s.log`）：`ExitCode = 0`、`shaders=shaders.rpf(G6PR,w32)`、**`D3D12_DEBUG_SUMMARY total=0 distinct_ids=0 warp_id622_wave32_gt4=0`**、**`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`**、`COM_NATIVE_RELEASE_AUDIT plib=(released=1, rc_after=0)`、`D3DSCache +0.00M,+0f`。
 - **诚实未证实边界**：见 `OPEN_ISSUES.md`（独立分支未合入 `master`、未发版；未重跑全量 Step 8 `13.60 MiB` 缓存下的 `city_1209` 与远程 N 卡 4060 Ti；辅助选项“长按替代连按”下 `322` `cb2` 的视觉实机未切设置开关单测，仅日志实证 `322:162 cont=1` 派发与反汇编证实）。
 
 
-### 17.5 合入 `master`（`1d73693`）与 `doomsday 0.0.17a`（`v0.0.17a`）发版复验（`10hz_v3` vs `hold_neg_v4` + EXE 原生 `322` 按住兜底实证）
+### 17.5 合入 `master`（`1d73693`）与 `snap 0.0.17a`（`v0.0.17a`）发版复验（`10hz_v3` vs `hold_neg_v4` + EXE 原生 `322` 按住兜底实证）
 - **合并与完整缓存复验（`build/runs/20261226_rel017a_cand/`，完整 `13.60 MiB` Step 8 缓存）**：合并提交 `1d73693`（仅 `pc_kbm.rs` 与 `bridge_inventory_items.md`）后，`gta6_native 118/118 + gta6_platform 65/65 PASS`、`bridge_guard EXIT 0`（桥标记 `5`）、两次 Wave32 WARP 75 s Debug+GBV `total=0`；RX 9070 1440p 1:1 纯净稳态 `city_1209_s1 16.32 ms (61.27 fps, >33.3=0)`、`city_2148 16.44 ms (60.82 fps, >33.3=0)`、`drive_real 17.91 ms (55.84 fps)`、`newgame_mom 13.75 ms (全程 fg_disk_hit=0/0.0 ms, magenta=0)`。
 - **第一章终局 `321` 狂点 vs 持续长按成对对照与 EXE 反汇编核实**：
   - `kbm_ch1_grapple321_10hz_v3`（`11.33 ms/f, >33.3=0`）：黑面罩背后擒抱 `321 (INPUTHC_0xadeaf48c)` 在 10 Hz LMB 狂点下派发 **`321:78 / 322:243`**，+1.0 s（`out_f28398_t87.1s.png`）白环涨至 ~75% 并顺畅拉满挣脱反杀；
-  - `kbm_ch1_grapple321_hold_neg_v4`（`11.27 ms/f, >33.3=0`，与 `10hz_v3` 前 65.5 s 一致后接 0.75 s 释放间隙与 12.2 s 连续按住 LMB）：派发 **`321:2 / 322:538`**——`321 (mode==3)` 在第一段 3 s 持续按住期间 **`0` 次重复上升沿**，+1.9 s（`out_f28136_t87.8s.png`）白环仍为空灰；反汇编 `0x0467405f → 0x046741b0`（检查 `[struggle+0x4c]` flag bit 9 或无障碍连按辅助 `0x22d7690 == 4`）与 `0x04673b10`/`0x04673b70` 证实 RAGE 自身为该段注册了 `cb2 @ 0x046558c0`（`322 mode==6 WHILE_DOWN`）并在无近期 `321` 连点时回落至 `bit 1` 较慢速率 `[struggle+0x14]`，证明 `pc_kbm.rs` 与原版 Xbox RAGE 语义 100% 一致。已随 `doomsday 0.0.17a`（`v0.0.17a`, `seq=910`）三通道上线。
+  - `kbm_ch1_grapple321_hold_neg_v4`（`11.27 ms/f, >33.3=0`，与 `10hz_v3` 前 65.5 s 一致后接 0.75 s 释放间隙与 12.2 s 连续按住 LMB）：派发 **`321:2 / 322:538`**——`321 (mode==3)` 在第一段 3 s 持续按住期间 **`0` 次重复上升沿**，+1.9 s（`out_f28136_t87.8s.png`）白环仍为空灰；反汇编 `0x0467405f → 0x046741b0`（检查 `[struggle+0x4c]` flag bit 9 或无障碍连按辅助 `0x22d7690 == 4`）与 `0x04673b10`/`0x04673b70` 证实 RAGE 自身为该段注册了 `cb2 @ 0x046558c0`（`322 mode==6 WHILE_DOWN`）并在无近期 `321` 连点时回落至 `bit 1` 较慢速率 `[struggle+0x14]`，证明 `pc_kbm.rs` 与原版 Xbox RAGE 语义 100% 一致。已随 `snap 0.0.17a`（`v0.0.17a`, `seq=910`）三通道上线。
 
 ---
 
@@ -572,7 +572,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
 - **单测 / 架构守卫 / Wave32 WARP 75 s Debug+GBV**：
   - `cargo test --release --offline --locked -p gta6_platform --lib`：**`67/67 PASS`（0 warnings）**；
   - `python tools/arch_guard/bridge_guard.py --report --check-inventory`：**`EXIT 0`**（`runtime/ = 134,140` 行 [`minidump.rs=183, native=105,465, platform=28,492`]，桥特征标记总数严格保持 **`5`** [`DepthUavBlitter: 5`, **0 新增**]，`subst=0`，Xbox 导出 `0`，`4B 384 / 5B 1425`，`R2=2`）；
-  - Wave32 WARP 75 s Debug+GBV（`build/doomsday_native_warp_kbmr10_75s.log`）：`ExitCode = 0`、`shaders=shaders.rpf(G6PR,w32)`、**`D3D12_DEBUG_SUMMARY total=0 distinct_ids=0 warp_id622_wave32_gt4=0`**、**`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`**、`COM_NATIVE_RELEASE_AUDIT plib=(released=1, rc_after=0)`、`D3DSCache +0.00M,+0f`。
+  - Wave32 WARP 75 s Debug+GBV（`build/snap_native_warp_kbmr10_75s.log`）：`ExitCode = 0`、`shaders=shaders.rpf(G6PR,w32)`、**`D3D12_DEBUG_SUMMARY total=0 distinct_ids=0 warp_id622_wave32_gt4=0`**、**`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`**、`COM_NATIVE_RELEASE_AUDIT plib=(released=1, rc_after=0)`、`D3DSCache +0.00M,+0f`。
 - **RX 9070 2560×1440 1:1 实机定向对照（全趟 `d3d12_errors=0`、`upring=0.0M (w=0/wt=0)`、`big0_cp=0.00M/f`、`reup=0/0.0ms`、`nat_desc=(0,0,unres=0)`、`dc=0/0.0ms`、`cold_compile=0`、`load_miss=0`、`DxcCache/DxCache/D3DSCache +0.00M,+0f`，62/62 PNG `magenta=0`）**：
   1. **汽车静止 / 低速转向 / 中高速对比（`r10_before_vapid_v2` vs `r10_ab_on_openroad` vs `r10_after_openroad`，`威皮 杰森的'70劲牛`）**：
      - **静止（`0.0 m/s`, `6.1 s`）**：修前与修后均 `0.00°` 漂移（`cam_h=1.54°, cam_p=14.66°`）；
@@ -616,7 +616,7 @@ Windows NT 的 `SendInput` 只能注入当前活动输入桌面（用户正在�
      - 键鼠模式调用 `0x02271f20(351) + 0x02271ff0(hud_mgr, 0) + 0x02271350(hud_mgr + 8, 0, 1)` 显示单中心 360° `[R]` 环，并用 `0x02272390`/`0x02272350` 刷新进度与高亮；手柄模式调用原 `0x036f3660`/`0x036f36b0` 显示原生 `(L►)/(◄R)` 双半圆；运行中实时响应 `KBM <-> Gamepad` 切换自动重建 HUD。
 2. **[`runtime/platform/src/pc_kbm_icons.rs`](../../runtime/platform/src/pc_kbm_icons.rs)**：新增 `PC_ICON_KEY_R = 131`（`Key_R`），将 `351..=354`、`INPUTGROUP_LOCKPICK_LSTICK_ALL`（`0xc5d72e5d`）、`INPUTGROUP_LOCKPICK_RSTICK_ALL`（`0x4f6b0e92`）及 `handle_list` 统一映射到 `Key_R`，单摇杆门锁 `840..=841`（`0x54be5b81`）保留 `Mouse_LMB`。
 3. **[`runtime/platform/src/pc_settings_ui.rs`](../../runtime/platform/src/pc_settings_ui.rs)**：新增 `resolve_hotwire_help_text_override` 与 `gta6_pc_settings_expand_tokens`（在 `LocalizedText::Resolve 0x00c3f4e6` 过滤 `rdi`/`rdx` 文本指针并同步挂接 `CText::Get 0x00b85cf0`），PC 图标模式下将同时含 `INPUTGROUP_LOCKPICK_LSTICK_ALL` 与 `INPUTGROUP_LOCKPICK_RSTICK_ALL` 的双摇杆打火教学文案替换为 `"长按 ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ 搭线启动载具。"`（英文 `"Hold ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ to hotwire the vehicle."`），由 RAGE 原生符号展开为 `[R]`；手柄模式与所有非打火文本（含无钥匙防盗提示等）100% 透传。
-4. **[`tools/pe_relinker/src/main.rs`](../../tools/pe_relinker/src/main.rs)** / **[`runtime/platform/gta6_platform.def`](../../runtime/platform/gta6_platform.def)** / **[`docs/native/bridge_inventory_items.md`](bridge_inventory_items.md)**：新增 4 条平台导出（`4B = 387`）与 5 处构建期补丁（`0x036f1a2d`、`0x036f1a67`、`0x036f1a76`、`0x036f3f8d`、`0x00c3f4e6`，`5B = 1429`）；双遍 `pe_relinker` 逐字节一致（`doomsday.exe SHA-256 = 97A9D9663FAF535A26598055DD6107242E37A317C50017845977844CFC16ED9B`，`doomsday_platform.dll SHA-256 = 084DD75E25F5FAAEB81431C94C6AD351415F854B5CDD5211C73FEB72B9DBC8B1`）。
+4. **[`tools/pe_relinker/src/main.rs`](../../tools/pe_relinker/src/main.rs)** / **[`runtime/platform/gta6_platform.def`](../../runtime/platform/gta6_platform.def)** / **[`docs/native/bridge_inventory_items.md`](bridge_inventory_items.md)**：新增 4 条平台导出（`4B = 387`）与 5 处构建期补丁（`0x036f1a2d`、`0x036f1a67`、`0x036f1a76`、`0x036f3f8d`、`0x00c3f4e6`，`5B = 1429`）；双遍 `pe_relinker` 逐字节一致（`snap.exe SHA-256 = 97A9D9663FAF535A26598055DD6107242E37A317C50017845977844CFC16ED9B`，`snap_platform.dll SHA-256 = 084DD75E25F5FAAEB81431C94C6AD351415F854B5CDD5211C73FEB72B9DBC8B1`）。
 
 ### 18.3 非 GPU 门禁与 RX 9070 定向对照验证（全部 `WinSta0\gta6-bench HDESK+PEB`，PRE/POST HC `0.02–0.03 ms PASS`）
 - **单测与架构守卫**：

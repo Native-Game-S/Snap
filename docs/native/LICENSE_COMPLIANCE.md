@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | `tools/shader_compiler.exe` (`tools/shader_compiler/src/main.rs` + `tools/shader_compiler/gfx10_dxil/`) | **GPL-3.0** | `VIctory` / `larp` (`crates/victory-shader`, GPL-3.0) | 仅作为**独立外部 CLI 子进程**在离线安装/准备阶段执行（通过命令行参数输入只读 `.rpf`/`.exe`，输出标准文件 `shaders.*.dxil.pak`）；不作为库链接、不共享进程地址空间 | **否（0 链接、0 共享内存）** |
 
-其余全部闭源分发产物（`doomsday启动器.exe`、`assets/doomsday_native.dll`、`assets/doomsday_platform.dll`、`tools/pe_relinker.exe`、`tools/rpf9_cooker.exe`、`tools/bink_cooker.exe`、`tools/pso_prewarm.exe`、`tools/adapter_probe.exe`、`tools/xm_c.dll`）与微软可再分发组件（`tools/dxil.dll`、`d3d12/D3D12Core.dll`）均**不含任何 GPL/LGPL/AGPL 衍生源码或第三方 crate**（详见 [LICENSE_AUDIT.md](./LICENSE_AUDIT.md) 与 [AGILITY_SDK.md](./AGILITY_SDK.md)）。
+其余全部闭源分发产物（`SnapLauncher.exe`、`assets/snap_native.dll`、`assets/snap_platform.dll`、`tools/pe_relinker.exe`、`tools/rpf9_cooker.exe`、`tools/bink_cooker.exe`、`tools/pso_prewarm.exe`、`tools/adapter_probe.exe`、`tools/xm_c.dll`）与微软可再分发组件（`tools/dxil.dll`、`d3d12/D3D12Core.dll`）均**不含任何 GPL/LGPL/AGPL 衍生源码或第三方 crate**（详见 [LICENSE_AUDIT.md](./LICENSE_AUDIT.md) 与 [AGILITY_SDK.md](./AGILITY_SDK.md)）。
 
 ---
 
@@ -25,7 +25,7 @@
 - `redist/d3d12/LICENSE.txt` — Microsoft Direct3D 12 Agility SDK（`Microsoft.Direct3D.D3D12 1.621.0`）官方再分发许可正文（`MICROSOFT SOFTWARE LICENSE TERMS — MICROSOFT DIRECTX`，适用于 `d3d12/D3D12Core.dll`）。
 - `THIRD_PARTY_NOTICES.txt` — 仓库根级总第三方声明（涵盖 PART A 独立 GPL 工具指向、PART B Microsoft 可再分发组件 `dxil.dll` 与 Agility SDK `d3d12/D3D12Core.dll` 声明、PART C 全部 MIT/Apache-2.0/Unlicense 完整条款）。
 
-### 2.2 分发包 `doomsday-<rev>.zip` 内（由 `scripts/package_playtest.ps1` 自动打包）
+### 2.2 分发包 `snap-<rev>.zip` 内（由 `scripts/package_playtest.ps1` 自动打包）
 
 全部许可/致谢文本均按白名单放置在受控子目录（`tools/` 与 `d3d12/`）：
 

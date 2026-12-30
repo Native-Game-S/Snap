@@ -40,12 +40,11 @@ static const float3 kKarisLuma = float3(0.21250000596046448f, 0.715399980545044f
 static const float  kWeightEps = 9.999999747378752e-05f;
 
 #if defined(RAGE_HOST_WAVE) && (RAGE_HOST_WAVE == 64)
-groupshared float4 gs_mip4[4]; // .xyz = color, .w = weighted max depth
+groupshared float4 gs_mip4[4]; // .xyz = color, .w = weighted max depth (64 B)
 #else
-groupshared float4 gs_red0[256]; // ping-pong buffer 0: Mip 2 (256->64) & Mip 4 (16->4)
-groupshared float  gs_dep0[256];
-groupshared float4 gs_red1[64];  // ping-pong buffer 1: Mip 3 (64->16) & Mip 5 (4->1)
-groupshared float  gs_dep1[64];
+// Compact 320 B LDS (<= Oracle 512 B, unlocks max CU occupancy on Wave32 & WARP Wave4)
+groupshared float4 gs_red[16];
+groupshared float  gs_dep[16];
 #endif
 
 static inline Texture2D<float4> rage_tex2d_f4(uint table_base_bytes, uint slot)
@@ -86,7 +85,6 @@ static inline float zmul1(float w, float v)
     return (v == 0.0f) ? 0.0f : (w * v);
 }
 
-#if defined(RAGE_HOST_WAVE) && (RAGE_HOST_WAVE == 64)
 static inline void wave_reduce_2x2_xor(
     uint lane,
     uint xor0,
@@ -113,7 +111,6 @@ static inline void wave_reduce_2x2_xor(
     float inv_w = rcp(max(kWeightEps, w_sum));
     out_col = wc_sum * inv_w;
 }
-#endif
 
 RAGE_CS_WAVESIZE_64_ONLY
 [numthreads(256, 1, 1)]
@@ -263,92 +260,105 @@ void CS_AlphTransmissionPrefilterMip(
         }
     }
 #else
-    // Wave-agnostic (Wave32 & WARP Wave4) ping-pong groupshared reduction (zero data races, zero lane_pairs)
-    // Mip 2: 256 -> 64 (write gs_red0[0..255], sync, read gs_red0 -> write gs_red1[0..63])
+    // Compact 320 B LDS path (Wave32 native GPU + WARP Wave4 safe):
+    // Mip 2: 256 -> 64 via zero-LDS 4-lane quad shuffle (legal on Wave4/32/64!)
     float dt1 = depth_thresh_tex.SampleLevel(g_samp0, uv, 1.0f).x;
     float w_m2 = eval_karis_weight(c_mip1, d_mip1, dt1, in_bounds, luma_exp_scale);
-    gs_red0[flat_tid] = float4(zmul3(w_m2, c_mip1), w_m2);
-    gs_dep0[flat_tid] = max(0.0f, zmul1(w_m2, d_mip1));
-    GroupMemoryBarrierWithGroupSync();
-
-    if ((flat_tid & 3u) == 0u)
+    float3 c_mip2;
+    float  d_mip2;
+    wave_reduce_2x2_xor(WaveGetLaneIndex(), 1u, 2u, w_m2, c_mip1, d_mip1, c_mip2, d_mip2);
+    if (in_bounds && ((flat_tid & 3u) == 0u))
     {
-        float4 s01 = gs_red0[flat_tid + 0u] + gs_red0[flat_tid + 1u];
-        float4 s23 = gs_red0[flat_tid + 2u] + gs_red0[flat_tid + 3u];
-        float4 s   = s01 + s23;
-        float  d_mip2 = max(max(gs_dep0[flat_tid + 0u], gs_dep0[flat_tid + 1u]),
-                            max(gs_dep0[flat_tid + 2u], gs_dep0[flat_tid + 3u]));
-        float  inv_w2 = rcp(max(kWeightEps, s.w));
-        float3 c_mip2 = s.xyz * inv_w2;
-        if (in_bounds)
-        {
-            rage_rwtex2d_f4(t1, 4u)[uint2(tx >> 1, ty >> 1)] = float4(inv_exp_scale * c_mip2, 1.0f);
-        }
-        float dt2 = depth_thresh_tex.SampleLevel(g_samp0, uv, 2.0f).x;
-        float w_m3 = eval_karis_weight(c_mip2, d_mip2, dt2, in_bounds, luma_exp_scale);
-        uint q = flat_tid >> 2;
-        gs_red1[q] = float4(zmul3(w_m3, c_mip2), w_m3);
-        gs_dep1[q] = max(0.0f, zmul1(w_m3, d_mip2));
+        rage_rwtex2d_f4(t1, 4u)[uint2(tx >> 1, ty >> 1)] = float4(inv_exp_scale * c_mip2, 1.0f);
     }
-    GroupMemoryBarrierWithGroupSync();
 
-    // Mip 3: 64 -> 16 (read gs_red1[0..63] -> write gs_red0[0..15])
+    // Mip 3: 64 -> 16
+    float dt2 = depth_thresh_tex.SampleLevel(g_samp0, uv, 2.0f).x;
+    float w_m3 = eval_karis_weight(c_mip2, d_mip2, dt2, in_bounds, luma_exp_scale);
+    float3 c_mip3 = float3(0.0f, 0.0f, 0.0f);
+    float  d_mip3 = 0.0f;
+
+    if (WaveGetLaneCount() >= 16u)
+    {
+        // All real GPUs (Wave32/Wave64): zero-LDS, zero-barrier in-wave reduction!
+        wave_reduce_2x2_xor(WaveGetLaneIndex(), 4u, 8u, w_m3, c_mip2, d_mip2, c_mip3, d_mip3);
+    }
+    else
+    {
+        // WARP Wave4 fallback: 4 quadrants sharing gs_red[16] / gs_dep[16] (320 B total)
+        float4 m3_in = float4(zmul3(w_m3, c_mip2), w_m3);
+        float  d3_in = max(0.0f, zmul1(w_m3, d_mip2));
+        for (uint qh = 0u; qh < 4u; ++qh)
+        {
+            if (((flat_tid >> 6) == qh) && ((flat_tid & 3u) == 0u))
+            {
+                uint slot = (flat_tid >> 2) & 15u;
+                gs_red[slot] = m3_in;
+                gs_dep[slot] = d3_in;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (((flat_tid >> 6) == qh) && ((flat_tid & 15u) == 0u))
+            {
+                uint b = (flat_tid >> 2) & 15u;
+                float4 s = (gs_red[b + 0u] + gs_red[b + 1u]) + (gs_red[b + 2u] + gs_red[b + 3u]);
+                d_mip3 = max(max(gs_dep[b + 0u], gs_dep[b + 1u]), max(gs_dep[b + 2u], gs_dep[b + 3u]));
+                c_mip3 = s.xyz * rcp(max(kWeightEps, s.w));
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
     if ((flat_tid & 15u) == 0u)
     {
-        uint b = flat_tid >> 2;
-        float4 s01 = gs_red1[b + 0u] + gs_red1[b + 1u];
-        float4 s23 = gs_red1[b + 2u] + gs_red1[b + 3u];
-        float4 s   = s01 + s23;
-        float  d_mip3 = max(max(gs_dep1[b + 0u], gs_dep1[b + 1u]), max(gs_dep1[b + 2u], gs_dep1[b + 3u]));
-        float  inv_w3 = rcp(max(kWeightEps, s.w));
-        float3 c_mip3 = s.xyz * inv_w3;
         if (in_bounds)
         {
             rage_rwtex2d_f4(t1, 8u)[uint2(tx >> 2, ty >> 2)] = float4(inv_exp_scale * c_mip3, 1.0f);
         }
         float dt3 = depth_thresh_tex.SampleLevel(g_samp0, uv, 3.0f).x;
         float w_m4 = eval_karis_weight(c_mip3, d_mip3, dt3, in_bounds, luma_exp_scale);
-        gs_red0[flat_tid >> 4] = float4(zmul3(w_m4, c_mip3), w_m4);
-        gs_dep0[flat_tid >> 4] = max(0.0f, zmul1(w_m4, d_mip3));
+        uint m4_slot = flat_tid >> 4;
+        gs_red[m4_slot] = float4(zmul3(w_m4, c_mip3), w_m4);
+        gs_dep[m4_slot] = max(0.0f, zmul1(w_m4, d_mip3));
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Mip 4: 16 -> 4 (read gs_red0[0..15] -> write gs_red1[0..3])
+    // Mip 4: 16 -> 4 (read gs_red[0..15] -> write registers, sync, write gs_red[0..3])
+    float3 c_mip4_reg = float3(0.0f, 0.0f, 0.0f);
+    float  d_mip4_reg = 0.0f;
     if ((flat_tid & 63u) == 0u)
     {
         uint b = flat_tid >> 4;
-        float4 s01 = gs_red0[b + 0u] + gs_red0[b + 1u];
-        float4 s23 = gs_red0[b + 2u] + gs_red0[b + 3u];
-        float4 s   = s01 + s23;
-        float  d_mip4 = max(max(gs_dep0[b + 0u], gs_dep0[b + 1u]), max(gs_dep0[b + 2u], gs_dep0[b + 3u]));
-        float  inv_w4 = rcp(max(kWeightEps, s.w));
-        float3 c_mip4 = s.xyz * inv_w4;
+        float4 s = (gs_red[b + 0u] + gs_red[b + 1u]) + (gs_red[b + 2u] + gs_red[b + 3u]);
+        d_mip4_reg = max(max(gs_dep[b + 0u], gs_dep[b + 1u]), max(gs_dep[b + 2u], gs_dep[b + 3u]));
+        c_mip4_reg = s.xyz * rcp(max(kWeightEps, s.w));
         if (in_bounds)
         {
-            rage_rwtex2d_f4(t1, 3u)[uint2(tx >> 3, ty >> 3)] = float4(inv_exp_scale * c_mip4, 1.0f);
+            rage_rwtex2d_f4(t1, 3u)[uint2(tx >> 3, ty >> 3)] = float4(inv_exp_scale * c_mip4_reg, 1.0f);
         }
-        uint q_slot = (lx >> 3) + ((ly >> 3) << 1);
-        gs_red1[q_slot] = float4(c_mip4, d_mip4);
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Mip 5: 4 -> 1 (read gs_red1[0..3] -> write gs_red0[0..3], sync, thread 0 combines)
+    if ((flat_tid & 63u) == 0u)
+    {
+        uint q_slot = (lx >> 3) + ((ly >> 3) << 1);
+        gs_red[q_slot] = float4(c_mip4_reg, d_mip4_reg);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Mip 5: 4 -> 1 (first 4 lanes reuse zero-LDS 4-lane quad shuffle!)
     if (flat_tid < 4u)
     {
         uint q_slot = lx + (ly << 1);
-        float4 m4 = gs_red1[q_slot];
+        float4 m4 = gs_red[q_slot];
         float dt4 = depth_thresh_tex.SampleLevel(g_samp0, uv, 4.0f).x;
         float w_m5 = eval_karis_weight(m4.xyz, m4.w, dt4, in_bounds, luma_exp_scale);
-        gs_red0[flat_tid] = float4(zmul3(w_m5, m4.xyz), w_m5);
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (flat_tid == 0u && in_bounds)
-    {
-        float4 s = (gs_red0[0] + gs_red0[1]) + (gs_red0[2] + gs_red0[3]);
-        float inv_w5 = rcp(max(kWeightEps, s.w));
-        float3 c_mip5 = s.xyz * inv_w5;
-        rage_rwtex2d_f4(t1, 7u)[uint2(tx >> 4, ty >> 4)] = float4(inv_exp_scale * c_mip5, 1.0f);
+        float3 c_mip5;
+        float  d_mip5;
+        wave_reduce_2x2_xor(WaveGetLaneIndex(), 1u, 2u, w_m5, m4.xyz, m4.w, c_mip5, d_mip5);
+        if (flat_tid == 0u && in_bounds)
+        {
+            rage_rwtex2d_f4(t1, 7u)[uint2(tx >> 4, ty >> 4)] = float4(inv_exp_scale * c_mip5, 1.0f);
+        }
     }
 #endif
 }

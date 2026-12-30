@@ -6,8 +6,8 @@
 
 SamplerState g_linear_clamp : register(s0, space0);
 
-// 64 threads x 33 bins (stride-33 avoids 32-way LDS bank conflicts during 64-thread bin reduction)
-groupshared uint s_bins[64][33];
+// 64 threads x 32 bins = exact 8192 B (8 TGs/CU on RDNA4); XOR swizzle (b ^ (tid & 31)) eliminates all LDS bank conflicts
+groupshared uint s_bins[64][32];
 
 [numthreads(8, 8, 1)]
 void CS_ComputeLuminanceBilateralGrid(
@@ -167,15 +167,10 @@ void CS_ComputeLuminanceBilateralGrid(
             const uint w1   = ((uint)(f1 * 512.0f)) & 0xFFFFu;
             const uint v1_q = (uint)(t512 * f1);
 
-            s_bins[tid][b0] += (v0_q << 16) | w0;
-            s_bins[tid][b1] += (v1_q << 16) | w1;
+            const uint swz = tid & 31u;
+            s_bins[tid][b0 ^ swz] += (v0_q << 16) | w0;
+            s_bins[tid][b1 ^ swz] += (v1_q << 16) | w1;
         }
-    }
-
-    // Store inv_range in unused stride-33 padding slot so DXC preserves rcp(inv_range) without algebraic cancellation
-    if (tid == 0u)
-    {
-        s_bins[0][32] = asuint(inv_range);
     }
 
     // Wave32/Wave64/WARP-safe threadgroup sync before 64-thread bin reduction
@@ -185,14 +180,15 @@ void CS_ComputeLuminanceBilateralGrid(
     // Single compact loop matching exact Oracle (s + k) traversal & rcp(inv_range) scaling
     if (gidx < 32u)
     {
-        const float range_r = rcp(asfloat(s_bins[0][32]));
+        // Zero-LDS opaque fence preserving exact rcp(inv_range) without DXC algebraic cancellation
+        const float range_r = rcp(asfloat(asuint(inv_range) | ((gid.x == 0xFFFFFFFFu) ? 1u : 0u)));
         float sum_w_q = 0.0f;
         float sum_log_scaled = 0.0f;
         [loop]
         for (uint i = 0u; i < 64u; ++i)
         {
             const uint  t      = ((i & 7u) << 3) | (i >> 3);
-            const uint  packed = s_bins[t][gidx];
+            const uint  packed = s_bins[t][gidx ^ (t & 31u)];
             const float w_q    = float(packed & 0xFFFFu);
             const float v_q    = float(packed >> 16);
             const float w_t    = w_q * (1.0f / 512.0f);

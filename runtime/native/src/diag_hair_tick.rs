@@ -1115,7 +1115,7 @@ impl WindowEvalStatus {
             Self::InvalidWatchdogAbort(r) => r.clone(),
             Self::InvalidNoSettle => "TELEPORT_SETTLED was never reached".to_string(),
             Self::InvalidTeleportTimeout => {
-                "TELEPORT_SETTLED reported timeout=true in doomsday.log".to_string()
+                "TELEPORT_SETTLED reported timeout=true in snap.log".to_string()
             }
             Self::InvalidIncompleteWindow {
                 got_sec_x100,
@@ -1168,7 +1168,7 @@ pub fn evaluate_window_status(
 
 /// Parses `timeout=true|false` from the latest `[TELEPORT_SETTLED]` line in `gta6pc.log`.
 fn detect_teleport_timeout_from_log(build_dir: &Path) -> Option<bool> {
-    let p = build_dir.join("doomsday.log");
+    let p = build_dir.join("snap.log");
     let txt = std::fs::read_to_string(p).ok()?;
     let mut last: Option<bool> = None;
     for ln in txt.lines() {

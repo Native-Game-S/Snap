@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [lib]
-name = "doomsday_native"
+name = "snap_native"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]

@@ -1,6 +1,6 @@
 // Committed repeatable regression test suite for GTA VI PC Launcher (tools/installer/Program.cs).
 // Compiled directly against tools/installer/Program.cs + scripts/portable/NvProfile.cs with /main:GTA6Launcher.LauncherRegressionTests.
-// Never compiled into doomsday启动器.exe (scripts/package_playtest.ps1 only compiles Program.cs + NvProfile.cs).
+// Never compiled into SnapLauncher.exe (scripts/package_playtest.ps1 only compiles Program.cs + NvProfile.cs).
 //
 // Usage:
 //   LauncherRegressionTests.exe --rpf9-cooker <path> --inputs-csv <path> --work-dir <isolated_dir>
@@ -926,10 +926,10 @@ namespace GTA6Launcher
 
             string reason;
             Assert(LauncherForm.IsRiskyOutputLocation(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), out reason), "core_risky_desktop");
-            Assert(LauncherForm.IsRiskyOutputLocation(@"C:\doomsday", out reason), "core_risky_system_drive");
-            Assert(!LauncherForm.IsRiskyOutputLocation(@"E:\doomsday", out reason), "core_safe_non_system_E_drive");
-            Assert(LauncherForm.IsPathOverlapping(@"E:\doomsday\src", @"E:\doomsday\src\out"), "core_overlap_child_rejected");
-            Assert(!LauncherForm.IsPathOverlapping(@"E:\doomsday\src", @"E:\doomsday\src2"), "core_non_overlap_sibling_allowed");
+            Assert(LauncherForm.IsRiskyOutputLocation(@"C:\snap", out reason), "core_risky_system_drive");
+            Assert(!LauncherForm.IsRiskyOutputLocation(@"E:\Snap", out reason), "core_safe_non_system_E_drive");
+            Assert(LauncherForm.IsPathOverlapping(@"E:\Snap\src", @"E:\Snap\src\out"), "core_overlap_child_rejected");
+            Assert(!LauncherForm.IsPathOverlapping(@"E:\Snap\src", @"E:\Snap\src2"), "core_non_overlap_sibling_allowed");
 
             string pkgRoot = Path.Combine(dir, "pkg_root");
             string pkgAssets = Path.Combine(pkgRoot, "assets");
@@ -938,8 +938,8 @@ namespace GTA6Launcher
             Directory.CreateDirectory(pkgAssets);
             Directory.CreateDirectory(pkgD3d12);
             Directory.CreateDirectory(dstAssets);
-            File.WriteAllText(Path.Combine(pkgAssets, "doomsday_native.dll"), "native_v1");
-            File.WriteAllText(Path.Combine(pkgAssets, "doomsday_platform.dll"), "platform_v1");
+            File.WriteAllText(Path.Combine(pkgAssets, "snap_native.dll"), "native_v1");
+            File.WriteAllText(Path.Combine(pkgAssets, "snap_platform.dll"), "platform_v1");
             File.WriteAllText(Path.Combine(pkgD3d12, "D3D12Core.dll"), "agility_621_v1");
             int logs = 0;
             LauncherForm.SyncRuntimeDllsStatic(pkgAssets, dstAssets, delegate { logs++; });
@@ -994,8 +994,8 @@ namespace GTA6Launcher
             // Missing d3d12\D3D12Core.dll must throw an explicit error
             string pkgMissingAgility = Path.Combine(dir, "pkg_missing_agility", "assets");
             Directory.CreateDirectory(pkgMissingAgility);
-            File.WriteAllText(Path.Combine(pkgMissingAgility, "doomsday_native.dll"), "native_v1");
-            File.WriteAllText(Path.Combine(pkgMissingAgility, "doomsday_platform.dll"), "platform_v1");
+            File.WriteAllText(Path.Combine(pkgMissingAgility, "snap_native.dll"), "native_v1");
+            File.WriteAllText(Path.Combine(pkgMissingAgility, "snap_platform.dll"), "platform_v1");
             bool threwMissingAgility = false;
             try {
                 LauncherForm.SyncRuntimeDllsStatic(pkgMissingAgility, dstAssets, delegate { });
@@ -1188,8 +1188,8 @@ namespace GTA6Launcher
             string fbDir = Path.Combine(dir, "fb_prewarm_logs");
             Directory.CreateDirectory(fbDir);
             File.WriteAllText(Path.Combine(fbDir, "launcher.log"), "launcher\n", new UTF8Encoding(false));
-            File.WriteAllText(Path.Combine(fbDir, "doomsday_native_prewarm.log"), "prewarm native\n", new UTF8Encoding(false));
-            File.WriteAllText(Path.Combine(fbDir, "doomsday_native_selfcheck.log"), "selfcheck native\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(fbDir, "snap_native_prewarm.log"), "prewarm native\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(fbDir, "snap_native_selfcheck.log"), "selfcheck native\n", new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(fbDir, "pso_prewarm.log"), "PREWARM v6 DONE\n", new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(fbDir, "pso_selfcheck_standalone.log"), "PREWARM_SELFCHECK_VERDICT mode=standalone verdict=PASS_FAST\n", new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(fbDir, "env_snapshot_prewarm-20261222-235959-1234.txt"), "Mode : prewarm\n", new UTF8Encoding(false));
@@ -1198,8 +1198,8 @@ namespace GTA6Launcher
             int fbCount = LauncherForm.ExportFeedbackZipFiles(fbDir, fbZip, false, null, null);
             Assert(fbCount == 7 && File.Exists(fbZip), "core_step8_feedback_packs_prewarm_logs_count");
             using (var za = ZipFile.OpenRead(fbZip)) {
-                Assert(za.GetEntry("doomsday_native_prewarm.log") != null
-                    && za.GetEntry("doomsday_native_selfcheck.log") != null
+                Assert(za.GetEntry("snap_native_prewarm.log") != null
+                    && za.GetEntry("snap_native_selfcheck.log") != null
                     && za.GetEntry("pso_prewarm.log") != null
                     && za.GetEntry("pso_selfcheck_standalone.log") != null
                     && za.GetEntry("env_snapshot_prewarm-20261222-235959-1234.txt") != null
@@ -2418,7 +2418,7 @@ namespace GTA6Launcher
                 InvertY = true,
                 DisplayMode = "1920x1080",
                 AutoUpdate = false,
-                UpdateFeed = "https://github.com/Native-Game-S/doomsday/releases/latest/download/latest.json"
+                UpdateFeed = "https://github.com/Native-Game-S/Snap/releases/latest/download/latest.json"
             };
             string prefsTxt = LauncherForm.FormatLauncherPrefsStatic(pCustom);
             var pRt = LauncherForm.ParseLauncherPrefsStatic(prefsTxt);
@@ -2429,9 +2429,9 @@ namespace GTA6Launcher
             Assert(pCorrupt.DisplayMode == "auto" && !pCorrupt.AutoUpdate && pCorrupt.UpdateFeed == "",
                 "prefs_corrupt_display_fallback_and_safe_feed");
 
-            // Legacy %LocalAppData%\{doomsdy,GTA6NativePC} -> %LocalAppData%\doomsday one-time migration (launcher_prefs + kbm_prefs + last_source/output)
+            // Legacy %LocalAppData%\{doomsdy,GTA6NativePC} -> %LocalAppData%\snap one-time migration (launcher_prefs + kbm_prefs + last_source/output)
             {
-                string migWork = Path.Combine(Path.GetTempPath(), "doomsday_mig_test_" + Guid.NewGuid().ToString("N"));
+                string migWork = Path.Combine(Path.GetTempPath(), "snap_mig_test_" + Guid.NewGuid().ToString("N"));
                 try {
                     // Case 1: Only legacy GTA6NativePC\launcher_prefs.txt exists (including retired gta6-update default URL -> cleared)
                     string localApp1 = Path.Combine(migWork, "la1");
@@ -2446,13 +2446,13 @@ namespace GTA6Launcher
 
                     bool mig1;
                     var pMig1 = LauncherForm.LoadLauncherPrefsWithMigrationStatic(root1, build1, localApp1, out mig1, null);
-                    string newPrefsPath = Path.Combine(localApp1, "doomsday", "launcher_prefs.txt");
+                    string newPrefsPath = Path.Combine(localApp1, "snap", "launcher_prefs.txt");
                     Assert(mig1 && Math.Abs(pMig1.MouseSens - 0.23) < 1e-6 && pMig1.InvertY
                         && pMig1.DisplayMode == "1920x1080" && !pMig1.AutoUpdate && pMig1.UpdateFeed == ""
                         && File.Exists(newPrefsPath) && File.ReadAllText(legPrefsPath, Encoding.UTF8) == legPrefsContent,
                         "prefs_migrate_legacy_gta6nativepc_once_and_clear_retired_feed");
 
-                    // Second load reads from doomsday without migrating again
+                    // Second load reads from snap without migrating again
                     bool mig1b;
                     var pMig1b = LauncherForm.LoadLauncherPrefsWithMigrationStatic(root1, build1, localApp1, out mig1b, null);
                     Assert(!mig1b && Math.Abs(pMig1b.MouseSens - 0.23) < 1e-6 && pMig1b.DisplayMode == "1920x1080" && !pMig1b.AutoUpdate,
@@ -2469,7 +2469,7 @@ namespace GTA6Launcher
                     bool mig2;
                     var pMig2 = LauncherForm.LoadLauncherPrefsWithMigrationStatic(root2, build2, localApp2, out mig2, null);
                     Assert(mig2 && Math.Abs(pMig2.MouseSens - 0.19) < 1e-6 && pMig2.InvertY
-                        && File.Exists(Path.Combine(localApp2, "doomsday", "launcher_prefs.txt")),
+                        && File.Exists(Path.Combine(localApp2, "snap", "launcher_prefs.txt")),
                         "prefs_migrate_legacy_gta6nativepc_kbm_prefs_compat");
 
                     // Case 3: Root launcher_prefs.txt takes priority over legacy dirs
@@ -2486,7 +2486,7 @@ namespace GTA6Launcher
                     Assert(!mig3 && Math.Abs(pMig3.MouseSens - 0.09) < 1e-6 && pMig3.DisplayMode == "2560x1440",
                         "prefs_root_dir_takes_precedence_over_legacy");
 
-                    // Case 4: Legacy doomsdy\launcher_prefs.txt -> doomsday (retired doomsdy-update URL cleared) & takes priority over GTA6NativePC
+                    // Case 4: Legacy doomsdy\launcher_prefs.txt -> snap (retired doomsdy-update URL cleared) & takes priority over GTA6NativePC
                     string localApp4 = Path.Combine(migWork, "la4");
                     string root4 = Path.Combine(migWork, "root4");
                     Directory.CreateDirectory(Path.Combine(localApp4, "doomsdy"));
@@ -2498,13 +2498,13 @@ namespace GTA6Launcher
                     File.WriteAllText(Path.Combine(localApp4, "GTA6NativePC", "launcher_prefs.txt"), "sens=0.11\ndisplay_mode=1280x720\n", new UTF8Encoding(false));
                     bool mig4;
                     var pMig4 = LauncherForm.LoadLauncherPrefsWithMigrationStatic(root4, "", localApp4, out mig4, null);
-                    string newPrefs4 = Path.Combine(localApp4, "doomsday", "launcher_prefs.txt");
+                    string newPrefs4 = Path.Combine(localApp4, "snap", "launcher_prefs.txt");
                     Assert(mig4 && Math.Abs(pMig4.MouseSens - 0.27) < 1e-6 && pMig4.InvertY
                         && pMig4.DisplayMode == "1600x900" && pMig4.AutoUpdate && pMig4.UpdateFeed == ""
                         && File.Exists(newPrefs4) && File.ReadAllText(doomsdyPrefsPath, Encoding.UTF8) == doomsdyPrefsTxt,
                         "prefs_migrate_doomsdy_over_gta6nativepc_and_clear_retired_doomsdy_feed");
 
-                    // Case 5: Legacy doomsdy\kbm_prefs.txt -> doomsday\launcher_prefs.txt
+                    // Case 5: Legacy doomsdy\kbm_prefs.txt -> snap\launcher_prefs.txt
                     string localApp5 = Path.Combine(migWork, "la5");
                     string root5 = Path.Combine(migWork, "root5");
                     Directory.CreateDirectory(Path.Combine(localApp5, "doomsdy"));
@@ -2513,19 +2513,19 @@ namespace GTA6Launcher
                     bool mig5;
                     var pMig5 = LauncherForm.LoadLauncherPrefsWithMigrationStatic(root5, "", localApp5, out mig5, null);
                     Assert(mig5 && Math.Abs(pMig5.MouseSens - 0.17) < 1e-6 && pMig5.InvertY
-                        && File.Exists(Path.Combine(localApp5, "doomsday", "launcher_prefs.txt")),
+                        && File.Exists(Path.Combine(localApp5, "snap", "launcher_prefs.txt")),
                         "prefs_migrate_doomsdy_kbm_prefs_compat");
 
                     // Case 6: Legacy last_output.txt migrates once (GTA6NativePC fallback & doomsdy priority)
-                    File.WriteAllText(Path.Combine(localApp1, "GTA6NativePC", "last_output.txt"), @"E:\doomsday", new UTF8Encoding(false));
+                    File.WriteAllText(Path.Combine(localApp1, "GTA6NativePC", "last_output.txt"), @"E:\Snap", new UTF8Encoding(false));
                     string outMigrated = LauncherForm.ReadUserConfigWithLegacyMigrationStatic(localApp1, "last_output.txt", null);
-                    Assert(outMigrated == @"E:\doomsday" && File.Exists(Path.Combine(localApp1, "doomsday", "last_output.txt")),
+                    Assert(outMigrated == @"E:\Snap" && File.Exists(Path.Combine(localApp1, "snap", "last_output.txt")),
                         "prefs_migrate_legacy_gta6nativepc_last_output");
 
-                    File.WriteAllText(Path.Combine(localApp4, "doomsdy", "last_output.txt"), @"F:\doomsday_from_doomsdy", new UTF8Encoding(false));
+                    File.WriteAllText(Path.Combine(localApp4, "doomsdy", "last_output.txt"), @"F:\snap_from_doomsdy", new UTF8Encoding(false));
                     File.WriteAllText(Path.Combine(localApp4, "GTA6NativePC", "last_output.txt"), @"G:\old_gta6", new UTF8Encoding(false));
                     string outMigrated4 = LauncherForm.ReadUserConfigWithLegacyMigrationStatic(localApp4, "last_output.txt", null);
-                    Assert(outMigrated4 == @"F:\doomsday_from_doomsdy" && File.Exists(Path.Combine(localApp4, "doomsday", "last_output.txt")),
+                    Assert(outMigrated4 == @"F:\snap_from_doomsdy" && File.Exists(Path.Combine(localApp4, "snap", "last_output.txt")),
                         "prefs_migrate_doomsdy_last_output_priority");
                 } finally {
                     try { if (Directory.Exists(migWork)) Directory.Delete(migWork, true); } catch { }
@@ -2534,11 +2534,11 @@ namespace GTA6Launcher
         }
 
         private static readonly string[] SyntheticRequiredFiles = new string[] {
-            "doomsday启动器.exe",
+            "SnapLauncher.exe",
             "version.txt",
             "使用教程.txt",
-            "assets/doomsday_native.dll",
-            "assets/doomsday_platform.dll",
+            "assets/snap_native.dll",
+            "assets/snap_platform.dll",
             "d3d12/D3D12Core.dll",
             "scripts/inputs.csv",
             "scripts/gfx_pso_manifest.tsv.gz",
@@ -2688,8 +2688,8 @@ namespace GTA6Launcher
                 + "  \"version\": \"abc1234\",\n"
                 + "  \"commit_ts\": 1766390000,\n"
                 + "  \"published\": \"2026-12-22T09:00:00Z\",\n"
-                + "  \"filename\": \"doomsday-abc1234.zip\",\n"
-                + "  \"url\": \"https://github.com/Native-Game-S/doomsday/releases/latest/download/doomsday-abc1234.zip\",\n"
+                + "  \"filename\": \"snap-abc1234.zip\",\n"
+                + "  \"url\": \"https://github.com/Native-Game-S/Snap/releases/latest/download/snap-abc1234.zip\",\n"
                 + "  \"sha256\": \"" + dummySha.ToLowerInvariant() + "\",\n"
                 + "  \"size\": 11106685,\n"
                 + "  \"notes\": \"分辨率选择 + 自动更新\",\n"
@@ -2891,7 +2891,7 @@ namespace GTA6Launcher
                 Assert(!LauncherForm.ExtractAndValidatePackageStatic(goodZipPath, wrongVerStage, "other88", out err) && !Directory.Exists(wrongVerStage),
                     "upd_extract_rejects_version_mismatch", err);
 
-                Assert(LauncherForm.IsAllowedPackageMemberStatic("doomsday启动器.exe"), "upd_allowlist_accepts_doomsday_launcher");
+                Assert(LauncherForm.IsAllowedPackageMemberStatic("SnapLauncher.exe"), "upd_allowlist_accepts_snap_launcher");
                 Assert(!LauncherForm.IsAllowedPackageMemberStatic("GTA6启动器.exe"), "upd_allowlist_rejects_legacy_gta6_launcher");
                 Assert(!LauncherForm.IsAllowedPackageMemberStatic("doomsdy启动器.exe"), "upd_allowlist_rejects_legacy_doomsdy_launcher");
                 Assert(!LauncherForm.IsAllowedPackageMemberStatic("assets/levels.rpf"), "upd_allowlist_rejects_rpf_ext");
@@ -2959,13 +2959,13 @@ namespace GTA6Launcher
                     && bakDir == null && File.ReadAllText(Path.Combine(liveRoot, "version.txt")).Trim() == "33ea277",
                     "upd_apply_blocked_when_busy", err);
 
-                // B. Mid-replace fault right after doomsday启动器.exe -> automatic full rollback restores every original file
+                // B. Mid-replace fault right after SnapLauncher.exe -> automatic full rollback restores every original file
                 string stageFault = Path.Combine(updWork, "stage_fault");
                 Assert(LauncherForm.ExtractAndValidatePackageStatic(goodZipPath, stageFault, "new9999", out err), "upd_prep_stage_fault");
                 bool faultOk = LauncherForm.ApplyStagedUpdateStatic(
                     liveRoot, stageFault, "33ea277", "new9999", false, null, out bakDir, out err,
                     delegate(string rel) {
-                        if (string.Equals(rel, "doomsday启动器.exe", StringComparison.OrdinalIgnoreCase)) {
+                        if (string.Equals(rel, "SnapLauncher.exe", StringComparison.OrdinalIgnoreCase)) {
                             throw new IOException("simulated disk fault after launcher exe");
                         }
                     });
@@ -3025,13 +3025,16 @@ namespace GTA6Launcher
 
                         // Branding & zero legacy/forbidden leak in visible UI tree
                         string allText = form.CollectAllUiVisibleTextForAudit();
-                        Assert(form.Title.StartsWith("doomsday — 安装与启动器 (", StringComparison.Ordinal),
-                            "ui_h_window_title_lowercase_doomsday", form.Title);
+                        Assert(form.Title.StartsWith("Snap — 安装与启动器 (", StringComparison.Ordinal),
+                            "ui_h_window_title_lowercase_snap", form.Title);
                         Assert(allText.IndexOf("GTA VI", StringComparison.OrdinalIgnoreCase) < 0
                             && allText.IndexOf("GTA6", StringComparison.OrdinalIgnoreCase) < 0
                             && allText.IndexOf("Rockstar", StringComparison.OrdinalIgnoreCase) < 0
+                            && allText.IndexOf("dooms" + "day", StringComparison.OrdinalIgnoreCase) < 0
                             && allText.IndexOf("doomsdy", StringComparison.OrdinalIgnoreCase) < 0,
                             "ui_h_zero_forbidden_brand_strings");
+                        Assert(form.HasEmbeddedSnapAssets && form.IsSnapCenterButtonVisible,
+                            "ui_h_snap_unified_hand_and_center_button_present");
 
                         // Ready state & tab transitions keep fixed 960x580
                         form.InjectDemoUiStateForVerification("ready");
@@ -3060,7 +3063,7 @@ namespace GTA6Launcher
                         Assert(Math.Abs(form.MouseSensValue - 0.18) < 1e-6 && form.MouseInvertYValue && !form.AutoUpdateValue,
                             "ui_h_kbm_and_autoupdate_controls_update_state");
 
-                        string savedPrefs = Path.Combine(isoLocalApp, "doomsday", "launcher_prefs.txt");
+                        string savedPrefs = Path.Combine(isoLocalApp, "snap", "launcher_prefs.txt");
                         Assert(File.Exists(savedPrefs) && File.ReadAllText(savedPrefs, Encoding.UTF8).Contains("display_mode=2048x1152")
                             && File.ReadAllText(savedPrefs, Encoding.UTF8).Contains("sens=0.18")
                             && File.ReadAllText(savedPrefs, Encoding.UTF8).Contains("invert_y=1")
@@ -3072,6 +3075,12 @@ namespace GTA6Launcher
                         Assert(form.IsHelpModalOpen, "ui_h_help_modal_opens");
                         form.SetHelpModalVisible(false, false);
                         Assert(!form.IsHelpModalOpen, "ui_h_help_modal_closes");
+
+                        // Shatter FX state (mid-disintegration frame + progress arc + hidden idle snap overlay)
+                        form.InjectDemoUiStateForVerification("shatter");
+                        Assert(form.CurrentTab == LauncherTab.Home && form.IsInlineLogVisible
+                            && Math.Abs(form.CurrentProgressPermille - 380.0) < 0.1,
+                            "ui_h_state_snap_shatter_fx");
 
                         // Converting state (62.4% + inline 3-line log + eclipse arc)
                         form.InjectDemoUiStateForVerification("converting");
@@ -3245,7 +3254,7 @@ namespace GTA6Launcher
                         try {
                             Assert(fEn.EffectiveLanguage == LauncherLanguage.EnUs
                                 && fEn.LanguagePrefValue == LauncherLanguagePref.Auto
-                                && fEn.Title.StartsWith("doomsday — Installer & Launcher (", StringComparison.Ordinal)
+                                && fEn.Title.StartsWith("Snap — Installer & Launcher (", StringComparison.Ordinal)
                                 && fEn.LanguageToggleButtonText == "ZH"
                                 && fEn.ConvertButtonText == "Start Convert"
                                 && fEn.PlayButtonText == "Launch Game",
@@ -3286,18 +3295,18 @@ namespace GTA6Launcher
                             fZh.ClickLanguageToggleForTest();
                             Assert(fZh.EffectiveLanguage == LauncherLanguage.EnUs
                                 && fZh.LanguagePrefValue == LauncherLanguagePref.EnUs
-                                && fZh.Title.StartsWith("doomsday — Installer & Launcher (", StringComparison.Ordinal)
+                                && fZh.Title.StartsWith("Snap — Installer & Launcher (", StringComparison.Ordinal)
                                 && fZh.LanguageToggleButtonText == "ZH"
                                 && fZh.ConvertButtonText == "Start Convert"
                                 && fZh.PlayButtonText == "Launch Game",
                                 "i18n_sta_live_toggle_zh_to_en_instant", fZh.ConvertButtonText + "|" + fZh.PlayButtonText);
 
-                            string prefsFile = Path.Combine(laZh, "doomsday", "launcher_prefs.txt");
+                            string prefsFile = Path.Combine(laZh, "snap", "launcher_prefs.txt");
                             Assert(File.Exists(prefsFile) && File.ReadAllText(prefsFile, Encoding.UTF8).Contains("language=en"),
                                 "i18n_sta_live_toggle_persisted_en");
 
-                            // Exhaustive zero-CJK + zero-forbidden-brand audit across all 7 UI states in English mode
-                            string[] demoStates = new string[] { "ready", "converting", "config", "log", "alert", "complete" };
+                            // Exhaustive zero-CJK + zero-forbidden-brand audit across all 8 UI states in English mode
+                            string[] demoStates = new string[] { "ready", "shatter", "converting", "config", "log", "alert", "complete" };
                             for (int si = 0; si < demoStates.Length; si++) {
                                 fZh.InjectDemoUiStateForVerification(demoStates[si]);
                                 string vis = fZh.CollectAllUiVisibleTextForAudit();
@@ -3306,6 +3315,7 @@ namespace GTA6Launcher
                                 bool hasForbidden = vis.IndexOf("GTA VI", StringComparison.OrdinalIgnoreCase) >= 0
                                     || vis.IndexOf("GTA6", StringComparison.OrdinalIgnoreCase) >= 0
                                     || vis.IndexOf("Rockstar", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || vis.IndexOf("dooms" + "day", StringComparison.OrdinalIgnoreCase) >= 0
                                     || vis.IndexOf("doomsdy", StringComparison.OrdinalIgnoreCase) >= 0;
                                 Assert(!hasCjk && !hasForbidden && Math.Abs(fZh.Width - 960.0) < 0.1 && Math.Abs(fZh.Height - 580.0) < 0.1,
                                     "i18n_sta_en_zero_cjk_state_" + demoStates[si],
@@ -3349,7 +3359,7 @@ namespace GTA6Launcher
                                 && fReload.ConvertButtonText == "开始转译"
                                 && fReload.LanguageToggleButtonText == "EN",
                                 "i18n_sta_live_toggle_en_to_zh_instant");
-                            string prefsFile = Path.Combine(laZh, "doomsday", "launcher_prefs.txt");
+                            string prefsFile = Path.Combine(laZh, "snap", "launcher_prefs.txt");
                             Assert(File.ReadAllText(prefsFile, Encoding.UTF8).Contains("language=zh"),
                                 "i18n_sta_live_toggle_persisted_zh");
                         } finally {
@@ -3393,16 +3403,16 @@ namespace GTA6Launcher
             File.WriteAllText(Path.Combine(partialRpfDir, "assets", "levels.rpf"), "partial", new UTF8Encoding(false));
             Assert(LauncherForm.HasExistingCookedDataStatic(partialRpfDir), "cleanup_has_cooked_true_on_levels_rpf");
 
-            string fullDir = Path.Combine(dir, "doomsday-0.1.3");
+            string fullDir = Path.Combine(dir, "snap-0.1.3");
             Directory.CreateDirectory(Path.Combine(fullDir, "assets"));
             Directory.CreateDirectory(Path.Combine(fullDir, "build", "checkpoints"));
-            File.WriteAllText(Path.Combine(fullDir, "assets", "doomsday.exe"), "exe", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(fullDir, "assets", "snap.exe"), "exe", new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(fullDir, "assets", "pc_rpf9_signatures.tsv"), "sig", new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(fullDir, "build", "checkpoints", "step7.done"), "tok", new UTF8Encoding(false));
             Assert(LauncherForm.HasExistingCookedDataStatic(fullDir), "cleanup_has_cooked_true_on_full");
 
             // 2. TryAutoDetectExistingCookedDirStatic finds sibling highest-scored cooked install & respects exclusions
-            string newLauncherDir = Path.Combine(dir, "doomsday-0.1.3a");
+            string newLauncherDir = Path.Combine(dir, "snap-0.1.3a");
             Directory.CreateDirectory(newLauncherDir);
             string detected = LauncherForm.TryAutoDetectExistingCookedDirStatic(newLauncherDir, "", "", null, false);
             Assert(string.Equals(detected, fullDir, StringComparison.OrdinalIgnoreCase),
@@ -3518,8 +3528,8 @@ namespace GTA6Launcher
             Directory.CreateDirectory(Path.Combine(oldPkgDir, "build", "checkpoints"));
             Directory.CreateDirectory(Path.Combine(oldPkgDir, "build", "saves"));
             Directory.CreateDirectory(Path.Combine(oldPkgDir, "build", "playtests"));
-            File.WriteAllText(Path.Combine(oldPkgDir, "doomsday启动器.exe"), "launcher", new UTF8Encoding(false));
-            File.WriteAllText(Path.Combine(oldPkgDir, "assets", "doomsday_native.dll"), "KEEP_NATIVE_DLL", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(oldPkgDir, "SnapLauncher.exe"), "launcher", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(oldPkgDir, "assets", "snap_native.dll"), "KEEP_NATIVE_DLL", new UTF8Encoding(false));
             File.WriteAllText(Path.Combine(oldPkgDir, "assets", "streamline", "sl.interposer.dll"), "KEEP_SL", new UTF8Encoding(false));
             File.WriteAllBytes(Path.Combine(oldPkgDir, "assets", "levels.rpf"), new byte[8192]);
             File.WriteAllBytes(Path.Combine(oldPkgDir, "assets", "movies_pc", "intro.mp4"), new byte[4096]);
@@ -3534,7 +3544,7 @@ namespace GTA6Launcher
                 && !Directory.Exists(Path.Combine(oldPkgDir, "assets", "movies_pc"))
                 && !Directory.Exists(Path.Combine(oldPkgDir, "build", "checkpoints"))
                 && !File.Exists(Path.Combine(oldPkgDir, "build", "pso_cache_w64_v6.bin"))
-                && File.Exists(Path.Combine(oldPkgDir, "assets", "doomsday_native.dll"))
+                && File.Exists(Path.Combine(oldPkgDir, "assets", "snap_native.dll"))
                 && File.Exists(Path.Combine(oldPkgDir, "assets", "streamline", "sl.interposer.dll"))
                 && File.ReadAllText(Path.Combine(oldPkgDir, "build", "saves", "save0.dat")) == "MY_SAVE"
                 && File.ReadAllText(Path.Combine(oldPkgDir, "build", "playtests", "clip.mp4")) == "MY_CLIP",
@@ -3613,13 +3623,13 @@ namespace GTA6Launcher
             // 1. Fresh install on same-volume ReFS/Dev Drive: Candidate saves 57.50 GiB via independent CoW (zero source dependency)
             bool[] allPending = new bool[] { false, true, true, true, true, true, true, true, true };
             var freshRefsDef = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"D:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"D:\launcher",
+                SourceDir = @"D:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"D:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.FreshInstall, SpaceSavingMode = false, PendingSteps = allPending,
                 VolumeProvider = makeRefsSameVolProvider
             });
             var freshRefsCand = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"D:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"D:\launcher",
+                SourceDir = @"D:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"D:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.FreshInstall, SpaceSavingMode = true, PendingSteps = allPending,
                 VolumeProvider = makeRefsSameVolProvider
@@ -3654,7 +3664,7 @@ namespace GTA6Launcher
 
             // 2. Fresh install on same-volume NTFS: Candidate MUST NOT fake CoW savings (0 GiB CoW, honest fallback)
             var freshNtfsCand = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"D:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"D:\launcher",
+                SourceDir = @"D:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"D:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.FreshInstall, SpaceSavingMode = true, PendingSteps = allPending,
                 VolumeProvider = makeNtfsSameVolProvider
@@ -3668,7 +3678,7 @@ namespace GTA6Launcher
 
             // 3. Cross-volume (even ReFS->ReFS) + 3rd volume C: (TEMP+LocalAppData) + 4th volume F: (Launcher)
             var cross4Cand = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.FreshInstall, SpaceSavingMode = true, PendingSteps = allPending,
                 VolumeProvider = makeCrossVol4Provider
@@ -3683,7 +3693,7 @@ namespace GTA6Launcher
 
             // 4. Independent low-space failure on 3rd volume (C:\ LocalAppData/TEMP) even when D:\ has 500 GiB free
             var lowC = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.FreshInstall, SpaceSavingMode = true, PendingSteps = allPending,
                 VolumeProvider = delegate(string p) {
@@ -3701,7 +3711,7 @@ namespace GTA6Launcher
 
             // 5. Boundary check on Launcher 4th volume (F:\) exact -1 byte vs exact 0 deficit
             var launcherOnlyPlan = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.ManualLauncherUpdateOnly, SpaceSavingMode = true,
                 PendingSteps = new bool[9],
@@ -3712,7 +3722,7 @@ namespace GTA6Launcher
                 if (vb.RootPath == @"F:\") fExactReq = vb.MinRequiredFreeBeforeStartBytes;
             }
             var lowFMinus1 = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.ManualLauncherUpdateOnly, SpaceSavingMode = true,
                 PendingSteps = new bool[9],
@@ -3723,7 +3733,7 @@ namespace GTA6Launcher
                 }
             });
             var okFExact = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.ManualLauncherUpdateOnly, SpaceSavingMode = true,
                 PendingSteps = new bool[9],
@@ -3749,7 +3759,7 @@ namespace GTA6Launcher
             fullExisting[8] = DiskSpaceBudgeter.Step8BuildPsoFinalBytes;
 
             var upd678 = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.InPlaceUpdate, SpaceSavingMode = true,
                 PendingSteps = new bool[] { false, false, false, false, false, false, true, true, true },
@@ -3766,7 +3776,7 @@ namespace GTA6Launcher
             long[] v1Existing = (long[])fullExisting.Clone();
             v1Existing[3] = DiskSpaceBudgeter.LegacyV1TtpfTotalBytes;
             var updV1ToV2 = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.InPlaceUpdate, SpaceSavingMode = true,
                 PendingSteps = new bool[] { false, false, false, true, false, false, false, true, true },
@@ -3782,7 +3792,7 @@ namespace GTA6Launcher
                     updV1ToV2.LegacyLauncherGateBytes / (double)GiB));
 
             var repairDef = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.Repair, SpaceSavingMode = false,
                 PendingSteps = new bool[] { false, true, true, false, true, false, false, false, false },
@@ -3790,7 +3800,7 @@ namespace GTA6Launcher
                 VolumeProvider = makeCrossVol4Provider
             });
             var repairCand = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.Repair, SpaceSavingMode = true,
                 PendingSteps = new bool[] { false, true, true, false, true, false, false, false, false },
@@ -3807,7 +3817,7 @@ namespace GTA6Launcher
 
             // 7. Volume change re-budgeting: same-vol ReFS -> cross-vol drops CoW and increases required free by 57.5 GiB
             var movedCross = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"D:\Xbox1021", OutputDir = @"E:\doomsday", LauncherRootDir = @"F:\launcher",
+                SourceDir = @"D:\Xbox1021", OutputDir = @"E:\Snap", LauncherRootDir = @"F:\launcher",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.FreshInstall, SpaceSavingMode = true, PendingSteps = allPending,
                 VolumeProvider = delegate(string p) {
@@ -4014,7 +4024,7 @@ namespace GTA6Launcher
                     Path.Combine(crAssets, "movies_pc", "clip.tmp.mp4"),
                     Path.Combine(crAssets, "movies_pc", "clip.alpha.tmp.mp4"),
                     Path.Combine(crAssets, "audio.rpf.cow_tmp"),
-                    Path.Combine(crAssets, "doomsday.exe.pc_bak"),
+                    Path.Combine(crAssets, "snap.exe.pc_bak"),
                     Path.Combine(crAssets, "data", "ttdb", "pack0.ttpf.v2_tmp"),
                     Path.Combine(crBuild, "tools_tmp", "shader_src_cache_w64", "entry.dxil")
                 };
@@ -4236,13 +4246,13 @@ namespace GTA6Launcher
                 return new VolumeDescriptor { RootPath = @"D:\", VolumeKey = "VOL_D_SRC", FileSystemName = "NTFS", ClusterBytes = 4096u, SupportsBlockCloning = false, FreeBytes = 100L * GiB, TotalBytes = 1000L * GiB, IsReady = true };
             };
             var opt1Def = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"D:\Xbox1021", OutputDir = @"E:\doomsday", LauncherRootDir = @"E:\doomsday",
+                SourceDir = @"D:\Xbox1021", OutputDir = @"E:\Snap", LauncherRootDir = @"E:\Snap",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.FreshInstall, SpaceSavingMode = false, RoReuseMode = false,
                 PendingSteps = allPending, OutputSharesLauncherDir = false, VolumeProvider = makeNtfsCrossProvider
             });
             var opt2Ro = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
-                SourceDir = @"D:\Xbox1021", OutputDir = @"E:\doomsday", LauncherRootDir = @"E:\doomsday",
+                SourceDir = @"D:\Xbox1021", OutputDir = @"E:\Snap", LauncherRootDir = @"E:\Snap",
                 SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
                 Scenario = InstallScenarioKind.FreshInstall, SpaceSavingMode = false, RoReuseMode = true,
                 PendingSteps = allPending, OutputSharesLauncherDir = false, VolumeProvider = makeNtfsCrossProvider
@@ -4263,7 +4273,7 @@ namespace GTA6Launcher
                 "r4_two_option_cross_vol_ntfs_budget_math_exact",
                 string.Format(CultureInfo.InvariantCulture, "defPC={0:F2}G roPC={1:F2}G save={2:F2}G roNeed={3:F2}G rev={4:F2}G", defPcGiB, roPcGiB, savedGiB, roNeedGiB, revertNeedGiB));
 
-            string prevReport = DiskSpaceBudgeter.FormatPreviewReport(opt1Def, opt2Ro, @"D:\Xbox1021", @"E:\doomsday");
+            string prevReport = DiskSpaceBudgeter.FormatPreviewReport(opt1Def, opt2Ro, @"D:\Xbox1021", @"E:\Snap");
             Assert(prevReport.Contains("PERMANENT IN-PLACE READ-ONLY")
                 && prevReport.Contains("Option 1 (Default Independent)")
                 && prevReport.Contains("Option 2 (Candidate Opt-In NTFS RO Reuse)")
@@ -4320,7 +4330,7 @@ namespace GTA6Launcher
                 "r4_default_independent_mode_copies_all_locally_zero_source_dep");
 
             // 5. Mode 2 (Opt-In RO Reuse) on BOTH same-volume (D: -> D:) AND real cross-volume (D: -> %TEMP% on C:)
-            string crossTempRoot = Path.Combine(Path.GetTempPath(), "doomsday_r4_crossvol_" + Process.GetCurrentProcess().Id + "_" + DateTime.UtcNow.Ticks);
+            string crossTempRoot = Path.Combine(Path.GetTempPath(), "snap_r4_crossvol_" + Process.GetCurrentProcess().Id + "_" + DateTime.UtcNow.Ticks);
             try {
                 Directory.CreateDirectory(crossTempRoot);
                 VolumeDescriptor srcVolReal = NativeWin32.TryGetVolumeDescriptor(goldenSrc);
@@ -4423,7 +4433,7 @@ namespace GTA6Launcher
             string existBuild = Path.Combine(existOut, "build");
             Directory.CreateDirectory(existAssets);
             Directory.CreateDirectory(existBuild);
-            File.WriteAllText(Path.Combine(existAssets, "doomsday.exe"), "EXISTING_EXE", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(existAssets, "snap.exe"), "EXISTING_EXE", new UTF8Encoding(false));
             File.WriteAllBytes(Path.Combine(existAssets, "audio.rpf"), audioData);
             string existReason;
             bool existAllowed = LauncherForm.CanActivateRoReuseForInstallStatic(true, existOut, existBuild, out existReason);
@@ -4575,13 +4585,19 @@ namespace GTA6Launcher
 
         private static void TestWorkerThreadBudgetPlanAnd014CanonicalSha(string workDir) {
             Console.WriteLine("=== Regression: 0.1.4a Worker-Thread BuildCurrentBudgetPlan WPF Safety + 0.1.4 Cooker SHA ===");
-            // 1. 0.1.4 / 0.1.4a workspace rpf9_cooker & bink_cooker canonical SHA mapping (Steps 2-5 skip)
+            // 1. 0.1.4 / 0.1.4a & 0.1.5 Snap workspace rpf9_cooker & bink_cooker canonical SHA mapping (Steps 2-5 skip)
             Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.T1MatDepth014Rpf9CookerSha256)
                 == LauncherForm.Legacy0018Rpf9CookerSha256,
                 "v014a_rpf9_cooker_sha_canonicalizes_to_legacy0018");
             Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Rebuild014BinkCookerSha256)
                 == LauncherForm.LegacyByteIdenticalBinkCookerSha256,
                 "v014a_bink_cooker_sha_canonicalizes_to_legacy_bink");
+            Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.Snap015Rpf9CookerSha256)
+                == LauncherForm.Legacy0018Rpf9CookerSha256,
+                "v015_snap_rpf9_cooker_sha_canonicalizes_to_legacy0018");
+            Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Snap015BinkCookerSha256)
+                == LauncherForm.LegacyByteIdenticalBinkCookerSha256,
+                "v015_snap_bink_cooker_sha_canonicalizes_to_legacy_bink");
 
             // 2. Real STA WPF LauncherForm + real non-UI background thread calling BuildCurrentBudgetPlan
             string xtDir = Path.Combine(workDir, "v014a_xthread");

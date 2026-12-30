@@ -25,7 +25,7 @@ MakeDir $build
 Start-Transcript -Path (Join-Path $build 'launcher.log') -Force | Out-Null
 try {
     $version = Get-Content -LiteralPath (Join-Path $root 'version.txt') -Raw
-    Write-Host "doomsday $version"
+    Write-Host "snap $version"
     Copy-Item -LiteralPath (Join-Path $root 'version.txt') -Destination $build
     if (!$VerifyOnly) {
         $caps = & (Join-Path $bin 'adapter_probe.exe') --launch-check
@@ -86,7 +86,7 @@ try {
         }
         Tool rpf9_cooker --exe $exe build-geom-signature-manifest $geom (Join-Path $assets 'pc_rt_geom_signatures.tsv')
         Tool bink_cooker --exe $exe --movies-rpf (Join-Path $src 'movies.rpf') --bink-dll (Join-Path $src 'Bink2Scarlett.dll') cook --out-dir (Join-Path $assets 'movies_pc') --tmp-dir (Join-Path $build 'tools_tmp')
-        Tool pe_relinker --src $exe --dst (Join-Path $assets 'doomsday.exe')
+        Tool pe_relinker --src $exe --dst (Join-Path $assets 'snap.exe')
         Tool shader_compiler --shaders-rpf (Join-Path $src 'shaders.rpf') --exe $exe --host-max-wave $wave --dxil-dll (Join-Path $bin 'dxil.dll') --out (Join-Path $assets "shaders.w$wave.dxil.pak")
         Tool pso_prewarm --assets-dir $assets --wave $wave --dump-names --exe $exe --shaders-rpf (Join-Path $src 'shaders.rpf')
         Set-Content -LiteralPath $stamp -Value $install -Encoding ASCII

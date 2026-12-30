@@ -3,7 +3,7 @@
 //! SEH-guarded C ABI host, and `pe_relinker` protected-RVA denylist).
 //!
 //! Architecture boundaries:
-//! - Hosted entirely inside `doomsday_platform.dll` (`doomsday_native.dll` remains 100% pure graphics).
+//! - Hosted entirely inside `snap_platform.dll` (`snap_native.dll` remains 100% pure graphics).
 //! - Zero Xbox / D3D12X / XMem / UMA forwarding or Darner compatibility bridge.
 //! - Bypassed completely during `--prewarm-pso`, `--prewarm-selfcheck`, `--no-mods`, or `GTA6_NO_MODS=1`.
 //! - When no mods are present, steady-state per-frame cost is a single relaxed atomic check (~1 ns)
@@ -65,7 +65,7 @@ const INVALID_HANDLE_VALUE_USIZE: usize = usize::MAX;
 const RESERVED_MOD_IDS: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "_staging",
-    "_trash", "_disabled", "core", "doomsday",
+    "_trash", "_disabled", "core", "snap",
 ];
 
 unsafe extern "system" {
@@ -127,7 +127,7 @@ unsafe extern "C" {
 }
 
 // ============================================================================
-// C ABI Types (exact match with `mods_sdk/doomsday_mod_api.h`)
+// C ABI Types (exact match with `mods_sdk/snap_mod_api.h`)
 // ============================================================================
 
 pub const GTA6_MOD_OK: i32 = 0;
@@ -173,7 +173,7 @@ pub struct Gta6ModHostApiV1 {
     pub game_base: usize,
     pub game_image_size: usize,
     pub game_build: *const c_char,
-    pub doomsday_version: *const c_char,
+    pub snap_version: *const c_char,
     pub log_utf8: unsafe extern "C" fn(*mut c_void, i32, *const c_char),
     pub get_mod_dir_utf8: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> i32,
     pub get_mod_config_dir_utf8: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> i32,
@@ -1930,7 +1930,7 @@ pub fn resolve_dependency_plan(
 }
 
 // ============================================================================
-// Persistent State (`%LOCALAPPDATA%\doomsday\mods_state.json`)
+// Persistent State (`%LOCALAPPDATA%\snap\mods_state.json`)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2944,7 +2944,7 @@ pub fn enable_frame_poll_for_diag() {
     MODS_NEEDS_FRAME_POLL.store(true, Ordering::Release);
 }
 
-fn doomsday_version_cstr() -> &'static CStr {
+fn snap_version_cstr() -> &'static CStr {
     static VER: OnceLock<CString> = OnceLock::new();
     VER.get_or_init(|| {
         let raw = include_str!("../../../VERSION").trim();
@@ -3475,7 +3475,7 @@ fn load_single_mod(
     let world_ready_raw = unsafe { GetProcAddress(hmod, b"Gta6ModOnWorldReady\0".as_ptr()) };
 
     // Native standalone lifecycle export pair (`ws_start(LPCWSTR data_dir) -> u8` + `ws_stop()`)
-    // when primary Doomsday Mod SDK exports are absent. Zero bridge, direct in-process invocation.
+    // when primary Snap Mod SDK exports are absent. Zero bridge, direct in-process invocation.
     if get_info_raw.is_none() && start_raw.is_none() && stop_raw.is_none() {
         let ws_start_raw = unsafe { GetProcAddress(hmod, b"ws_start\0".as_ptr()) };
         let ws_stop_raw = unsafe { GetProcAddress(hmod, b"ws_stop\0".as_ptr()) };
@@ -3656,7 +3656,7 @@ fn load_single_mod(
         game_base,
         game_image_size,
         game_build: c"1.0.2.1".as_ptr(),
-        doomsday_version: doomsday_version_cstr().as_ptr(),
+        snap_version: snap_version_cstr().as_ptr(),
         log_utf8: host_log_utf8,
         get_mod_dir_utf8: host_get_mod_dir_utf8,
         get_mod_config_dir_utf8: host_get_mod_config_dir_utf8,
@@ -5984,7 +5984,7 @@ fn unquarantine_mod_on(
 // Native Exported Entrypoints (`gta6_platform.def`)
 // ============================================================================
 
-/// Called from `doomsday.exe` `.gta6pc` entry trampoline BEFORE `gta6_pc_early_init`.
+/// Called from `snap.exe` `.gta6pc` entry trampoline BEFORE `gta6_pc_early_init`.
 /// Registers the sorted, merged table of `pe_relinker`-protected RVA spans.
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_pc_mods_register_protected_rvas(
@@ -5998,7 +5998,7 @@ pub extern "C" fn gta6_pc_mods_register_protected_rvas(
     PROTECTED_RVAS_LEN.store(count as usize, Ordering::Release);
 }
 
-/// Edge-triggered notification from `doomsday_native.dll` after the first `Present` completes
+/// Edge-triggered notification from `snap_native.dll` after the first `Present` completes
 /// (title screen / D3D12 device / Win32 window / `fwui` singletons ready).
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_pc_mods_on_post_init() {
@@ -6021,7 +6021,7 @@ pub extern "C" fn gta6_pc_mods_on_post_init() {
     load_planned_for_stages(&[ModLoadStage::Early, ModLoadStage::PostInit], "post_init");
 }
 
-/// Edge-triggered notification from `doomsday_native.dll` when 3D world rendering becomes active.
+/// Edge-triggered notification from `snap_native.dll` when 3D world rendering becomes active.
 /// Dispatches `Gta6ModOnWorldReady` once the local player ped pointer (`0x0ab56e38`) is non-null.
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_pc_mods_on_world_ready() {
@@ -6047,7 +6047,7 @@ pub extern "C" fn gta6_pc_mods_on_world_ready() {
     }
 }
 
-/// Per-frame notification from `doomsday_native.dll` after `Present`.
+/// Per-frame notification from `snap_native.dll` after `Present`.
 /// Fast path returns immediately on a single relaxed atomic check when no mods or diag probes require polling.
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_pc_mods_on_frame_tick(delta_sec: f64) {
@@ -6104,7 +6104,7 @@ mod tests {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("doomsday_mods_ut_{pid}_{n}_{label}"));
+        let dir = std::env::temp_dir().join(format!("snap_mods_ut_{pid}_{n}_{label}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -6344,7 +6344,7 @@ mod tests {
         let st_path = root.join("mods_state.json");
 
         let mut st = ModsStateFile::default();
-        let prof = st.profiles.entry(r"C:\Games\doomsday\Mods".to_owned()).or_default();
+        let prof = st.profiles.entry(r"C:\Games\snap\Mods".to_owned()).or_default();
         prof.safe_mode_notice_ack = true;
         let mut e = ModStateEntry::default();
         e.enabled = false;
@@ -6422,22 +6422,22 @@ mod tests {
             Some("GTA6_NO_MODS=1")
         );
         assert_eq!(
-            should_bypass_mods_from_inputs(None, &["doomsday.exe".into(), "--prewarm-pso".into()]),
+            should_bypass_mods_from_inputs(None, &["snap.exe".into(), "--prewarm-pso".into()]),
             Some("--prewarm-pso")
         );
         assert_eq!(
             should_bypass_mods_from_inputs(
                 None,
-                &["doomsday.exe".into(), "--prewarm-selfcheck".into()]
+                &["snap.exe".into(), "--prewarm-selfcheck".into()]
             ),
             Some("--prewarm-selfcheck")
         );
         assert_eq!(
-            should_bypass_mods_from_inputs(None, &["doomsday.exe".into(), "--no-mods".into()]),
+            should_bypass_mods_from_inputs(None, &["snap.exe".into(), "--no-mods".into()]),
             Some("--no-mods")
         );
         assert_eq!(
-            should_bypass_mods_from_inputs(Some("0"), &["doomsday.exe".into()]),
+            should_bypass_mods_from_inputs(Some("0"), &["snap.exe".into()]),
             None
         );
     }

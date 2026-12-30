@@ -20,7 +20,7 @@
 | 维度 | 方案 A：离线转码为 PCM/Opus + 重打包 `audio.rpf` | **方案 B（采用）：构建期替换 `audDecoderXma2` + Windows 原生 `WMADMOD.DLL`** |
 |---|---|---|
 | 运行时 Xbox 桥接 | 0 | **0**（无 `AcpHal`、无 `ApuMap*`、无 `APU_HEAP`、无 `SubmitCommandList`） |
-| 许可合规（闭源 `doomsday_platform.dll`） | 0 GPL/LGPL | **0 GPL/LGPL**（仅调用 Windows 操作系统自带标准 COM/DMO 组件 `WMADMOD.DLL`） |
+| 许可合规（闭源 `snap_platform.dll`） | 0 GPL/LGPL | **0 GPL/LGPL**（仅调用 Windows 操作系统自带标准 COM/DMO 组件 `WMADMOD.DLL`） |
 | 磁盘与安装期开销 | 需复制/重打包 28.54 GB `audio.rpf`（额外 +715 MiB PCM 或重编 Opus + 破坏颗粒采样偏移精度） | **`+0 B` 磁盘增量、`0 ms` 安装期转码**，完全兼容启动器自动更新 |
 | 颗粒合成 `playBegin`/`loopBegin` 精度 | 重编 Opus 会引入帧边界/预滚漂移，破坏 RPM 颗粒同步 | **0-LSB 逐采样位级一致**（实测随机跳转至 Frame 10 后 `maxAbsDiff = 0`） |
 | 解码性能 | PCM 0 CPU / Opus 约 1% CPU | 实测单核解码 1.82 s 引擎音耗时 `15.29 ms`（**119.1× 实时**），按需流式解码 |
@@ -29,7 +29,7 @@
 
 ## 4. 实现架构（零桥接、零 GPL）
 1. **构建期 EXE 替换（`tools/pe_relinker/src/main.rs`）**：
-   - 将 `audDecoderXma2` 的 6 个入口静态 `JumpToExport` 替换到 `doomsday_platform.dll`：
+   - 将 `audDecoderXma2` 的 6 个入口静态 `JumpToExport` 替换到 `snap_platform.dll`：
      - `0x00078f00` (`Init`) → `gta6_pc_xma2_init`
      - `0x00092580` (`Shutdown`) → `gta6_pc_xma2_shutdown`
      - `0x000785d0` (`SubmitPacket`) → `gta6_pc_xma2_submit_packet`
@@ -46,9 +46,9 @@
 
 ## 5. 许可与开源边界
 - `runtime/platform/src/pc_xma2.rs` 全部自研编写，仅依赖 `windows-sys`（MIT/Apache-2.0）、`parking_lot`（MIT/Apache-2.0）与 Windows 系统自带 `ole32.dll`/`WMADMOD.DLL`。
-- 未打开、未参考、未复制 `<reference-larp-repo>\crates\larp-formats\src\xma.rs` 或任何 GPL/LGPL 代码（经代码重叠度扫描验证 0% 重叠）；`doomsday_platform.dll` 闭源产物保持 0 GPL / 0 LGPL。
+- 未打开、未参考、未复制 `<reference-larp-repo>\crates\larp-formats\src\xma.rs` 或任何 GPL/LGPL 代码（经代码重叠度扫描验证 0% 重叠）；`snap_platform.dll` 闭源产物保持 0 GPL / 0 LGPL。
 
 ## 6. 包体与启动影响
-- 发布包体积增量：仅 `doomsday_platform.dll` 内新增 ~20 KB 代码，无需额外随包分发任何第三方 DLL 或重打包音频资源（`+0 B` 资产增量）。
+- 发布包体积增量：仅 `snap_platform.dll` 内新增 ~20 KB 代码，无需额外随包分发任何第三方 DLL 或重打包音频资源（`+0 B` 资产增量）。
 - 启动耗时增量：`0 ms`（DMO 仅在载具颗粒声源首次触发 `Update` 时按需懒创建）。
-- 自动更新兼容：仅更新 `doomsday.exe` 与 `doomsday_platform.dll`，用户点击“检查更新”即可无缝生效。
+- 自动更新兼容：仅更新 `snap.exe` 与 `snap_platform.dll`，用户点击“检查更新”即可无缝生效。

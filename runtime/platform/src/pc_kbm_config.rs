@@ -1330,20 +1330,20 @@ pub fn token_to_input_cond(tok: &str, preserve_no_alt: bool, preserve_no_shift: 
 }
 
 // ============================================================================
-// Persistence Paths (`%LocalAppData%\doomsday\kbm_config.json` + `kbm_prefs.txt`)
+// Persistence Paths (`%LocalAppData%\snap\kbm_config.json` + `kbm_prefs.txt`)
 // ============================================================================
 
 pub fn config_dir_path() -> PathBuf {
     if let Ok(test_dir) = std::env::var("GTA6_TEST_LOCALAPPDATA") {
         let t = test_dir.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join("doomsday");
+            return PathBuf::from(t).join("snap");
         }
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let t = local.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join("doomsday");
+            return PathBuf::from(t).join("snap");
         }
     }
     PathBuf::from("build")

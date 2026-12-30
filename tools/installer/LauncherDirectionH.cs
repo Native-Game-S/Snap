@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
@@ -35,19 +36,32 @@ namespace GTA6Launcher {
         internal const int WindowLogicalWidth = 960;
         internal const int WindowLogicalHeight = 580;
 
-        // Direction H — Doomsday Eclipse Palette (strictly restrained obsidian + emerald + brushed titanium)
-        private static readonly Color ColVoid = Color.FromRgb(4, 7, 6);
-        private static readonly Color ColEclipseDisc = Color.FromRgb(3, 6, 5);
-        private static readonly Color ColEmeraldDeep = Color.FromRgb(11, 61, 44);
-        private static readonly Color ColEmeraldMid = Color.FromRgb(20, 140, 94);
-        private static readonly Color ColEmeraldBright = Color.FromRgb(44, 230, 155);
-        private static readonly Color ColEmeraldPale = Color.FromRgb(184, 245, 220);
-        private static readonly Color ColPlat1 = Color.FromRgb(237, 243, 240);
-        private static readonly Color ColPlat2 = Color.FromRgb(154, 169, 162);
-        private static readonly Color ColPlat3 = Color.FromRgb(91, 105, 99);
+        // Snap — Obsidian × Brushed Titanium Gold × Cosmic Violet Palette
+        private static readonly Color ColVoid = Color.FromRgb(6, 7, 10);
+        private static readonly Color ColEclipseDisc = Color.FromRgb(5, 6, 9);
+        private static readonly Color ColGoldDeep = Color.FromRgb(120, 85, 27);
+        private static readonly Color ColGoldMid = Color.FromRgb(201, 150, 58);
+        private static readonly Color ColGoldBright = Color.FromRgb(245, 196, 81);
+        private static readonly Color ColGoldPale = Color.FromRgb(252, 231, 174);
+        private static readonly Color ColVioletMid = Color.FromRgb(124, 58, 237);
+        private static readonly Color ColVioletBright = Color.FromRgb(168, 85, 247);
+        // Semantic aliases kept for Program.cs color calls (zero green remnants)
+        private static readonly Color ColEmeraldDeep = ColGoldDeep;
+        private static readonly Color ColEmeraldMid = ColGoldMid;
+        private static readonly Color ColEmeraldBright = ColGoldBright;
+        private static readonly Color ColEmeraldPale = ColGoldPale;
+        private static readonly Color ColPlat1 = Color.FromRgb(243, 240, 235);
+        private static readonly Color ColPlat2 = Color.FromRgb(166, 162, 175);
+        private static readonly Color ColPlat3 = Color.FromRgb(106, 102, 118);
         private static readonly Color ColWarn = Color.FromRgb(245, 176, 20);
         private static readonly Color ColErr = Color.FromRgb(248, 113, 113);
-        private static readonly Color ColInfo = Color.FromRgb(125, 211, 252);
+        private static readonly Color ColInfo = Color.FromRgb(192, 132, 252);
+
+        // Exact Eclipse / Center Snap Medallion geometry inside 960x580 logical canvas
+        private const double EclipseCenterX = 480.0;
+        private const double EclipseCenterY = 228.0;
+        private const double SnapButtonDiameter = 196.0;
+        private const double SnapButtonRadius = 98.0;
 
         private static readonly FontFamily FontUiZh = new FontFamily("Microsoft YaHei UI, Segoe UI Variable, Segoe UI");
         private static readonly FontFamily FontUiEn = new FontFamily("Segoe UI Variable, Segoe UI, Microsoft YaHei UI");
@@ -70,8 +84,13 @@ namespace GTA6Launcher {
         private Grid _eclipseLayer;
         private BlurEffect _eclipseBlur;
         private ScaleTransform _eclipseScale;
+        private Rectangle _goldWashRect;
+        private Rectangle _violetWashRect;
         private Ellipse _coronaOuter;
         private ScaleTransform _coronaScale;
+        private Ellipse _fineGlow;
+        private Ellipse _snapCenterBreathAura;
+        private ScaleTransform _snapCenterBreathScale;
         private Ellipse _rimEllipse;
         private RotateTransform _rimRotate;
         private System.Windows.Shapes.Path _eclipseProgArc;
@@ -111,7 +130,17 @@ namespace GTA6Launcher {
         private Border _helpModalCard;
         private ScaleTransform _helpModalScale;
 
-        // Home stage monument elements
+        // Home stage monument elements + Unified Snap Centerpiece & Shatter Particle FX
+        private BitmapImage _snapIconBmp;
+        private BitmapImage _snapHandBmp;
+        private SnapDisintegrationHost _snapFxHost;
+        private Button _btnSnapCenter;
+        private Border _snapCenterOuterRing;
+        private ScaleTransform _snapCenterScale;
+        private Ellipse _snapHandFlareGlow;
+        private ScaleTransform _snapHandFlareScale;
+        private TextBlock _lblSnapCenterTitle;
+        private TextBlock _lblSnapCenterSub;
         private TextBlock _lblHomeEyebrow;
         private FrameworkElement _titleHeroLarge;
         private FrameworkElement _titleHeroCompact;
@@ -240,6 +269,9 @@ namespace GTA6Launcher {
         private bool _hasActiveError;
         private string _activeErrorText = "";
         private string _activeDemoMode;
+        private bool _demoFxInteractiveMode;
+        private System.Windows.Threading.DispatcherTimer _demoFxTimer;
+        private long _demoFxStartTick;
         private bool _isApplyingLanguage;
         private UiSemanticTone _gpuTone = UiSemanticTone.Neutral;
         private UiSemanticTone _cpuTone = UiSemanticTone.Neutral;
@@ -293,6 +325,26 @@ namespace GTA6Launcher {
         internal LauncherLanguage EffectiveLanguage { get { return LauncherStrings.Current; } }
         internal LauncherLanguagePref LanguagePrefValue { get { return _languagePref; } }
         internal string LanguageToggleButtonText { get { return _btnLangToggle != null ? Convert.ToString(_btnLangToggle.Content) : ""; } }
+        internal bool HasEmbeddedSnapAssets { get { return _snapIconBmp != null && _snapHandBmp != null; } }
+        internal bool IsSnapCenterButtonVisible { get { return _btnSnapCenter != null && _btnSnapCenter.Visibility == Visibility.Visible; } }
+
+        private static BitmapImage LoadEmbeddedPng(string resourceName) {
+            try {
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (Stream st = asm.GetManifestResourceStream(resourceName)) {
+                    if (st == null) return null;
+                    var bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = st;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    return bmp;
+                }
+            } catch {
+                return null;
+            }
+        }
 
         internal static bool ShouldRunAmbientAnimationStatic(bool isWindowActive, bool isMinimized, bool isGameRunning, bool uiAnimationsAllowed) {
             return isWindowActive && !isMinimized && !isGameRunning && uiAnimationsAllowed;
@@ -334,6 +386,13 @@ namespace GTA6Launcher {
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
 
+            // Load unified static Snap gauntlet icon & centerpiece hand from single-EXE manifest resources
+            _snapIconBmp = LoadEmbeddedPng("snap_icon_128.png");
+            _snapHandBmp = LoadEmbeddedPng("snap_hand.png");
+            if (_snapIconBmp != null) {
+                this.Icon = _snapIconBmp;
+            }
+
             try {
                 _uiAnimationsAllowed = SystemParameters.ClientAreaAnimation;
             } catch {
@@ -347,7 +406,7 @@ namespace GTA6Launcher {
                 ClipToBounds = true
             };
 
-            // Layer 0: Monumental Doomsday Emerald Eclipse backdrop
+            // Layer 0: Monumental Snap Emerald Eclipse backdrop
             _eclipseLayer = BuildEclipseLayer();
             _rootGrid.Children.Add(_eclipseLayer);
 
@@ -376,13 +435,21 @@ namespace GTA6Launcher {
             chromeDock.Children.Add(viewHost);
             _rootGrid.Children.Add(chromeDock);
 
+            // Layer 2.5: Hardware-composited Thanos-Snap Shatter & Cosmic Dust Disintegration Particle Host
+            _snapFxHost = new SnapDisintegrationHost {
+                Width = WindowLogicalWidth,
+                Height = WindowLogicalHeight,
+                IsHitTestVisible = false
+            };
+            _rootGrid.Children.Add(_snapFxHost);
+
             // Layer 3: Frosted Modal Overlay (操作表与配置要求)
             _helpModalOverlay = BuildHelpModalOverlay();
             _rootGrid.Children.Add(_helpModalOverlay);
 
-            // Subtle 1px outer obsidian platinum frame
+            // Subtle 1px outer obsidian-gold platinum frame
             var outerFrame = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(42, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(46, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
                 IsHitTestVisible = false
             };
@@ -432,160 +499,197 @@ namespace GTA6Launcher {
         }
 
         // =========================================================================
-        // Layer 0: Monumental Doomsday Emerald Eclipse
+        // Layer 0: Monumental Snap Gold-Violet Cosmic Eclipse
         // =========================================================================
         private Grid BuildEclipseLayer() {
             var layer = new Grid {
                 Width = WindowLogicalWidth,
                 Height = WindowLogicalHeight,
                 IsHitTestVisible = false,
-                RenderTransformOrigin = new Point(0.5, 0.44)
+                RenderTransformOrigin = new Point(0.5, EclipseCenterY / WindowLogicalHeight)
             };
             _eclipseScale = new ScaleTransform(1.0, 1.0);
             layer.RenderTransform = _eclipseScale;
             _eclipseBlur = new BlurEffect { Radius = 0.0, RenderingBias = RenderingBias.Performance };
             layer.Effect = _eclipseBlur;
 
-            // Deep abyssal background with centered emerald corona radial wash
+            // Deep obsidian abyssal backdrop with centered subtle warm charcoal vignette
             var coronaBg = new RadialGradientBrush {
-                GradientOrigin = new Point(0.5, 0.435),
-                Center = new Point(0.5, 0.435),
-                RadiusX = 0.48,
-                RadiusY = 0.56
+                GradientOrigin = new Point(0.5, 0.39),
+                Center = new Point(0.5, 0.39),
+                RadiusX = 0.52,
+                RadiusY = 0.58
             };
-            coronaBg.GradientStops.Add(new GradientStop(Color.FromRgb(11, 38, 28), 0.0));
-            coronaBg.GradientStops.Add(new GradientStop(Color.FromRgb(7, 24, 18), 0.34));
-            coronaBg.GradientStops.Add(new GradientStop(Color.FromRgb(5, 10, 8), 0.58));
-            coronaBg.GradientStops.Add(new GradientStop(Color.FromRgb(2, 4, 3), 1.0));
+            coronaBg.GradientStops.Add(new GradientStop(Color.FromRgb(22, 18, 28), 0.0));
+            coronaBg.GradientStops.Add(new GradientStop(Color.FromRgb(13, 12, 19), 0.36));
+            coronaBg.GradientStops.Add(new GradientStop(Color.FromRgb(8, 8, 12), 0.64));
+            coronaBg.GradientStops.Add(new GradientStop(Color.FromRgb(4, 4, 7), 1.0));
             coronaBg.Freeze();
             layer.Children.Add(new Rectangle { Fill = coronaBg });
 
-            // Atmospheric emerald aura ring gradient
-            var auraGrad = new RadialGradientBrush {
-                GradientOrigin = new Point(0.5, 0.435),
-                Center = new Point(0.5, 0.435),
-                RadiusX = 0.32,
-                RadiusY = 0.42
+            // Left warm metallic gold atmospheric glow
+            var goldWash = new RadialGradientBrush {
+                GradientOrigin = new Point(0.36, 0.38),
+                Center = new Point(0.36, 0.38),
+                RadiusX = 0.34,
+                RadiusY = 0.44
             };
-            auraGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 0.0));
-            auraGrad.GradientStops.Add(new GradientStop(Color.FromArgb(148, 13, 89, 61), 0.42));
-            auraGrad.GradientStops.Add(new GradientStop(Color.FromArgb(84, 44, 230, 155), 0.54));
-            auraGrad.GradientStops.Add(new GradientStop(Color.FromArgb(46, 8, 54, 36), 0.68));
-            auraGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 2, 4, 3), 1.0));
-            auraGrad.Freeze();
-            layer.Children.Add(new Rectangle { Fill = auraGrad });
+            goldWash.GradientStops.Add(new GradientStop(Color.FromArgb(78, 245, 196, 81), 0.0));
+            goldWash.GradientStops.Add(new GradientStop(Color.FromArgb(32, 201, 150, 58), 0.46));
+            goldWash.GradientStops.Add(new GradientStop(Color.FromArgb(0, 6, 7, 10), 1.0));
+            goldWash.Freeze();
+            _goldWashRect = new Rectangle { Fill = goldWash, Opacity = 0.72 };
+            layer.Children.Add(_goldWashRect);
 
-            // Canvas for exact 960x580 architectural geometry centered at (480, 252)
+            // Right cosmic infinity-violet atmospheric glow
+            var violetWash = new RadialGradientBrush {
+                GradientOrigin = new Point(0.64, 0.40),
+                Center = new Point(0.64, 0.40),
+                RadiusX = 0.36,
+                RadiusY = 0.46
+            };
+            violetWash.GradientStops.Add(new GradientStop(Color.FromArgb(88, 147, 51, 234), 0.0));
+            violetWash.GradientStops.Add(new GradientStop(Color.FromArgb(34, 124, 58, 237), 0.48));
+            violetWash.GradientStops.Add(new GradientStop(Color.FromArgb(0, 6, 7, 10), 1.0));
+            violetWash.Freeze();
+            _violetWashRect = new Rectangle { Fill = violetWash, Opacity = 0.72 };
+            layer.Children.Add(_violetWashRect);
+
+            // Canvas for exact 960x580 architectural geometry centered at (480, 228)
             var canvas = new Canvas { Width = WindowLogicalWidth, Height = WindowLogicalHeight };
 
-            // Architectural subtle axis hairlines
-            var axisBrush = FreezeBrush(Color.FromArgb(12, 184, 245, 220));
-            canvas.Children.Add(new Line { X1 = 480, Y1 = 0, X2 = 480, Y2 = 580, Stroke = axisBrush, StrokeThickness = 1 });
-            canvas.Children.Add(new Line { X1 = 0, Y1 = 252, X2 = 960, Y2 = 252, Stroke = axisBrush, StrokeThickness = 1 });
+            // Architectural subtle gold-pewter axis hairlines
+            var axisBrush = FreezeBrush(Color.FromArgb(14, 245, 212, 148));
+            canvas.Children.Add(new Line { X1 = EclipseCenterX, Y1 = 0, X2 = EclipseCenterX, Y2 = WindowLogicalHeight, Stroke = axisBrush, StrokeThickness = 1 });
+            canvas.Children.Add(new Line { X1 = 0, Y1 = EclipseCenterY, X2 = WindowLogicalWidth, Y2 = EclipseCenterY, Stroke = axisBrush, StrokeThickness = 1 });
 
-            // Horizon light bleed beneath eclipse
+            // Horizon dual gold-to-violet light bleed beneath eclipse
+            var bleedGrad = new LinearGradientBrush { StartPoint = new Point(0, 0.5), EndPoint = new Point(1, 0.5) };
+            bleedGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 245, 196, 81), 0.0));
+            bleedGrad.GradientStops.Add(new GradientStop(Color.FromArgb(30, 245, 196, 81), 0.36));
+            bleedGrad.GradientStops.Add(new GradientStop(Color.FromArgb(34, 168, 85, 247), 0.66));
+            bleedGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 124, 58, 237), 1.0));
+            bleedGrad.Freeze();
             var bleed = new Ellipse {
                 Width = 680,
-                Height = 52,
-                Fill = FreezeBrush(Color.FromArgb(20, 44, 230, 155)),
+                Height = 56,
+                Fill = bleedGrad,
                 Effect = new BlurEffect { Radius = 30, RenderingBias = RenderingBias.Performance }
             };
-            Canvas.SetLeft(bleed, 480 - 340);
-            Canvas.SetTop(bleed, 252 - 26);
+            Canvas.SetLeft(bleed, EclipseCenterX - 340);
+            Canvas.SetTop(bleed, EclipseCenterY - 28);
             canvas.Children.Add(bleed);
 
-            // Outer breathing soft corona halo
+            // Outer breathing soft gold->violet corona halo
+            var coronaStroke = CreateLinearBrush(ColGoldBright, ColVioletBright, 25);
             _coronaScale = new ScaleTransform(1.0, 1.0);
             _coronaOuter = new Ellipse {
-                Width = 288,
-                Height = 288,
-                Stroke = FreezeBrush(Color.FromRgb(30, 215, 138)),
+                Width = 278,
+                Height = 278,
+                Stroke = coronaStroke,
                 StrokeThickness = 18,
-                Opacity = 0.25,
+                Opacity = 0.28,
                 RenderTransformOrigin = new Point(0.5, 0.5),
                 RenderTransform = _coronaScale,
                 Effect = new BlurEffect { Radius = 28, RenderingBias = RenderingBias.Performance }
             };
-            Canvas.SetLeft(_coronaOuter, 480 - 144);
-            Canvas.SetTop(_coronaOuter, 252 - 144);
+            Canvas.SetLeft(_coronaOuter, EclipseCenterX - 139);
+            Canvas.SetTop(_coronaOuter, EclipseCenterY - 139);
             canvas.Children.Add(_coronaOuter);
 
-            // Fine inner glow ring
-            var fineGlow = new Ellipse {
-                Width = 284,
-                Height = 284,
-                Stroke = FreezeBrush(ColEmeraldBright),
+            // Fine inner dual gold->violet glow ring
+            _fineGlow = new Ellipse {
+                Width = 266,
+                Height = 266,
+                Stroke = CreateLinearBrush(ColGoldBright, ColVioletBright, 35),
                 StrokeThickness = 3.2,
                 Opacity = 0.56,
-                Effect = new BlurEffect { Radius = 8, RenderingBias = RenderingBias.Performance }
+                Effect = new BlurEffect { Radius = 10, RenderingBias = RenderingBias.Performance }
             };
-            Canvas.SetLeft(fineGlow, 480 - 142);
-            Canvas.SetTop(fineGlow, 252 - 142);
-            canvas.Children.Add(fineGlow);
+            Canvas.SetLeft(_fineGlow, EclipseCenterX - 133);
+            Canvas.SetTop(_fineGlow, EclipseCenterY - 133);
+            canvas.Children.Add(_fineGlow);
 
             // Pitch-black obsidian eclipse inner disc
             var disc = new Ellipse {
-                Width = 278,
-                Height = 278,
+                Width = 260,
+                Height = 260,
                 Fill = FreezeBrush(ColEclipseDisc)
             };
-            Canvas.SetLeft(disc, 480 - 139);
-            Canvas.SetTop(disc, 252 - 139);
+            Canvas.SetLeft(disc, EclipseCenterX - 130);
+            Canvas.SetTop(disc, EclipseCenterY - 130);
             canvas.Children.Add(disc);
 
-            // Razor-crisp rotating platinum/emerald rim
+            // Dedicated concentric breathing halo immediately framing the 196x196 center SNAP button
+            _snapCenterBreathScale = new ScaleTransform(1.0, 1.0);
+            _snapCenterBreathAura = new Ellipse {
+                Width = 208,
+                Height = 208,
+                Stroke = CreateLinearBrush(ColGoldBright, ColVioletBright, 35),
+                StrokeThickness = 11,
+                Opacity = 0.34,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = _snapCenterBreathScale,
+                Effect = new BlurEffect { Radius = 18, RenderingBias = RenderingBias.Performance }
+            };
+            Canvas.SetLeft(_snapCenterBreathAura, EclipseCenterX - 104);
+            Canvas.SetTop(_snapCenterBreathAura, EclipseCenterY - 104);
+            canvas.Children.Add(_snapCenterBreathAura);
+
+            // Razor-crisp rotating gold / champagne / violet specular rim
             var rimBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
-            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(238, 216, 255, 240), 0.0));
-            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(205, 44, 230, 155), 0.35));
-            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(115, 12, 74, 51), 0.72));
-            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(24, 4, 7, 6), 1.0));
+            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(245, 255, 240, 194), 0.0));
+            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(215, 245, 196, 81), 0.34));
+            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(195, 168, 85, 247), 0.70));
+            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(30, 16, 12, 26), 1.0));
             rimBrush.Freeze();
             _rimRotate = new RotateTransform(0);
             _rimEllipse = new Ellipse {
-                Width = 280,
-                Height = 280,
+                Width = 264,
+                Height = 264,
                 Stroke = rimBrush,
-                StrokeThickness = 1.5,
-                Opacity = 0.92,
+                StrokeThickness = 1.6,
+                Opacity = 0.94,
                 RenderTransformOrigin = new Point(0.5, 0.5),
                 RenderTransform = _rimRotate
             };
-            Canvas.SetLeft(_rimEllipse, 480 - 140);
-            Canvas.SetTop(_rimEllipse, 252 - 140);
+            Canvas.SetLeft(_rimEllipse, EclipseCenterX - 132);
+            Canvas.SetTop(_rimEllipse, EclipseCenterY - 132);
             canvas.Children.Add(_rimEllipse);
 
-            // Converting perimeter reactor progress arc (radius 146 around 480,252)
+            // Converting perimeter reactor progress arc (radius 138 around 480,228) in Gold -> Violet
+            var progStroke = CreateLinearBrush(ColGoldBright, ColVioletBright, 40);
             _eclipseProgArc = new System.Windows.Shapes.Path {
-                Stroke = FreezeBrush(ColEmeraldBright),
-                StrokeThickness = 2.8,
+                Stroke = progStroke,
+                StrokeThickness = 3.4,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
                 Opacity = 0.0,
                 Effect = new DropShadowEffect {
-                    Color = ColEmeraldBright,
-                    BlurRadius = 14,
+                    Color = ColGoldBright,
+                    BlurRadius = 16,
                     ShadowDepth = 0,
-                    Opacity = 0.72
+                    Opacity = 0.78
                 }
             };
             canvas.Children.Add(_eclipseProgArc);
 
             // Closed ring used at 100% completion (avoids degenerate 360-deg ArcSegment)
             _eclipseFullRing = new Ellipse {
-                Width = 292,
-                Height = 292,
-                Stroke = FreezeBrush(ColEmeraldBright),
-                StrokeThickness = 2.6,
+                Width = 276,
+                Height = 276,
+                Stroke = progStroke,
+                StrokeThickness = 3.0,
                 Opacity = 0.0,
                 Effect = new DropShadowEffect {
-                    Color = ColEmeraldBright,
-                    BlurRadius = 14,
+                    Color = ColGoldBright,
+                    BlurRadius = 16,
                     ShadowDepth = 0,
-                    Opacity = 0.65
+                    Opacity = 0.72
                 }
             };
-            Canvas.SetLeft(_eclipseFullRing, 480 - 146);
-            Canvas.SetTop(_eclipseFullRing, 252 - 146);
+            Canvas.SetLeft(_eclipseFullRing, EclipseCenterX - 138);
+            Canvas.SetTop(_eclipseFullRing, EclipseCenterY - 138);
             canvas.Children.Add(_eclipseFullRing);
 
             layer.Children.Add(canvas);
@@ -604,13 +708,13 @@ namespace GTA6Launcher {
             if (frac >= 0.998) {
                 _eclipseProgArc.Data = null;
                 _eclipseProgArc.Opacity = 0.0;
-                _eclipseFullRing.Opacity = 0.88;
+                _eclipseFullRing.Opacity = 0.92;
                 return;
             }
             _eclipseFullRing.Opacity = 0.0;
-            const double cx = 480.0;
-            const double cy = 252.0;
-            const double r = 146.0;
+            const double cx = EclipseCenterX;
+            const double cy = EclipseCenterY;
+            const double r = 138.0;
             double angleRad = (frac * 360.0 - 90.0) * Math.PI / 180.0;
             Point startPt = new Point(cx, cy - r);
             Point endPt = new Point(cx + r * Math.Cos(angleRad), cy + r * Math.Sin(angleRad));
@@ -621,7 +725,7 @@ namespace GTA6Launcher {
             geo.Figures.Add(fig);
             geo.Freeze();
             _eclipseProgArc.Data = geo;
-            _eclipseProgArc.Opacity = 0.95;
+            _eclipseProgArc.Opacity = 0.98;
         }
 
         // =========================================================================
@@ -638,41 +742,53 @@ namespace GTA6Launcher {
                 }
             };
 
-            // Left: Forged Titanium D Seal + Title
+            // Left: Unified Static Snap Gauntlet Icon + Title
             var leftStack = new StackPanel {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Left,
-                Margin = new Thickness(22, 0, 0, 0)
+                Margin = new Thickness(20, 0, 0, 0)
             };
 
-            var sealBorder = new Border {
-                Width = 24,
-                Height = 24,
-                CornerRadius = new CornerRadius(7),
-                BorderBrush = FreezeBrush(Color.FromArgb(72, 184, 245, 220)),
-                BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 10, 0),
-                Background = CreateLinearBrush(Color.FromRgb(37, 51, 45), Color.FromRgb(10, 17, 14), 145)
-            };
-            sealBorder.Child = new TextBlock {
-                Text = "D",
-                FontFamily = FontDisp,
-                FontSize = 13,
-                FontWeight = FontWeights.Bold,
-                Foreground = FreezeBrush(Color.FromRgb(221, 245, 235)),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            };
+            if (_snapIconBmp != null) {
+                var badgeImg = new Image {
+                    Source = _snapIconBmp,
+                    Width = 26,
+                    Height = 26,
+                    Margin = new Thickness(0, 0, 10, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                RenderOptions.SetBitmapScalingMode(badgeImg, BitmapScalingMode.HighQuality);
+                leftStack.Children.Add(badgeImg);
+            } else {
+                var sealBorder = new Border {
+                    Width = 24,
+                    Height = 24,
+                    CornerRadius = new CornerRadius(7),
+                    BorderBrush = FreezeBrush(Color.FromArgb(115, 245, 196, 81)),
+                    BorderThickness = new Thickness(1),
+                    Margin = new Thickness(0, 0, 10, 0),
+                    Background = CreateLinearBrush(Color.FromRgb(42, 34, 22), Color.FromRgb(12, 11, 16), 145)
+                };
+                sealBorder.Child = new TextBlock {
+                    Text = "S",
+                    FontFamily = FontDisp,
+                    FontSize = 13,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = FreezeBrush(ColGoldPale),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                leftStack.Children.Add(sealBorder);
+            }
 
             _lblWinTitle = new TextBlock {
                 Text = LauncherStrings.F("win.title", _version),
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = FreezeBrush(Color.FromArgb(220, 237, 243, 240)),
+                Foreground = FreezeBrush(Color.FromArgb(228, 243, 240, 235)),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            leftStack.Children.Add(sealBorder);
             leftStack.Children.Add(_lblWinTitle);
             bar.Children.Add(leftStack);
 
@@ -683,8 +799,8 @@ namespace GTA6Launcher {
                 Padding = new Thickness(3),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
-                Background = FreezeBrush(Color.FromArgb(190, 6, 10, 8)),
-                BorderBrush = FreezeBrush(Color.FromArgb(42, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(196, 10, 10, 16)),
+                BorderBrush = FreezeBrush(Color.FromArgb(46, 245, 212, 148)),
                 BorderThickness = new Thickness(1)
             };
             var segPanel = new StackPanel { Orientation = Orientation.Horizontal };
@@ -780,72 +896,85 @@ namespace GTA6Launcher {
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Alert / Telemetry / Inline Log
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Bottom Action Dock
 
-            // Row 0: Center Monument over Eclipse
-            var monument = new StackPanel {
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 6)
+            // Row 0: Center Monument Stage (Exact alignment over Gold-Violet Eclipse at 480, 228)
+            var monumentHost = new Grid {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch
             };
 
             _lblHomeEyebrow = new TextBlock {
                 Text = "LOCAL NATIVE BUILD · CHECKING HARDWARE",
                 FontFamily = FontMono,
                 FontSize = 10.5,
-                Foreground = FreezeBrush(Color.FromArgb(190, 184, 245, 220)),
+                Foreground = FreezeBrush(Color.FromArgb(204, 252, 231, 174)),
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 8)
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 18, 0, 0)
             };
 
-            _titleHeroLarge = CreateTrackedTitaniumWordmark("doomsday", 58, 10.5);
-            _titleHeroCompact = CreateTrackedTitaniumWordmark("doomsday", 26, 6.5);
-            _titleHeroCompact.Opacity = 0.78;
+            // Center circular SNAP button (same golden gauntlet snapping hand as the app icon)
+            _btnSnapCenter = BuildSnapCenterButton();
+            _btnSnapCenter.HorizontalAlignment = HorizontalAlignment.Center;
+            _btnSnapCenter.VerticalAlignment = VerticalAlignment.Top;
+            // TopBar height = 54, EclipseCenterY = 228 -> center in Row 0 is y = 174 -> top = 174 - 98 = 76
+            _btnSnapCenter.Margin = new Thickness(0, EclipseCenterY - 54.0 - SnapButtonRadius, 0, 0);
+
+            // Hidden legacy wordmark ref (kept compact for converting readout above percentage)
+            _titleHeroLarge = CreateTrackedTitaniumWordmark("SNAP", 20, 4.0);
+            _titleHeroLarge.Visibility = Visibility.Collapsed;
+
+            _titleHeroCompact = CreateTrackedTitaniumWordmark("SNAP", 24, 7.0);
+            _titleHeroCompact.Opacity = 0.88;
             _titleHeroCompact.Visibility = Visibility.Collapsed;
 
             _pnlConvertingReadout = new StackPanel {
                 HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
                 Visibility = Visibility.Collapsed,
-                Margin = new Thickness(0, 4, 0, 0)
+                Margin = new Thickness(0, EclipseCenterY - 54.0 - 52.0, 0, 0)
             };
             _lblConvertingPct = new TextBlock {
                 Text = "0.0%",
                 FontFamily = FontDisp,
-                FontSize = 44,
+                FontSize = 46,
                 FontWeight = FontWeights.Light,
                 Foreground = FreezeBrush(Colors.White),
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Effect = new DropShadowEffect { Color = ColEmeraldBright, BlurRadius = 26, ShadowDepth = 0, Opacity = 0.35 }
+                Margin = new Thickness(0, 2, 0, 0),
+                Effect = new DropShadowEffect { Color = ColGoldBright, BlurRadius = 26, ShadowDepth = 0, Opacity = 0.48 }
             };
             _lblStepStatus = new TextBlock {
                 Text = LauncherStrings.T("home.step.init"),
-                FontSize = 12,
-                Foreground = FreezeBrush(ColEmeraldPale),
+                FontSize = 11.5,
+                Foreground = FreezeBrush(ColGoldPale),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 MaxWidth = 680,
-                Margin = new Thickness(0, 4, 0, 0)
+                Margin = new Thickness(0, 26, 0, 0)
             };
+            _pnlConvertingReadout.Children.Add(_titleHeroCompact);
             _pnlConvertingReadout.Children.Add(_lblConvertingPct);
             _pnlConvertingReadout.Children.Add(_lblStepStatus);
 
             _lblHomeSubtitle = new TextBlock {
                 Text = LauncherStrings.T("home.subtitle.default"),
-                FontSize = 12.5,
+                FontSize = 12,
                 Foreground = FreezeBrush(ColPlat2),
                 HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Bottom,
                 TextAlignment = TextAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 MaxWidth = 820,
-                Margin = new Thickness(0, 10, 0, 0)
+                Margin = new Thickness(0, 0, 0, 14)
             };
 
-            monument.Children.Add(_lblHomeEyebrow);
-            monument.Children.Add(_titleHeroLarge);
-            monument.Children.Add(_titleHeroCompact);
-            monument.Children.Add(_pnlConvertingReadout);
-            monument.Children.Add(_lblHomeSubtitle);
-            Grid.SetRow(monument, 0);
-            root.Children.Add(monument);
+            monumentHost.Children.Add(_lblHomeEyebrow);
+            monumentHost.Children.Add(_btnSnapCenter);
+            monumentHost.Children.Add(_pnlConvertingReadout);
+            monumentHost.Children.Add(_lblHomeSubtitle);
+            Grid.SetRow(monumentHost, 0);
+            root.Children.Add(monumentHost);
 
             // Row 1: Slot holding Error Banner / Telemetry Strip / Inline 3-Line Log
             var midSlot = new StackPanel {
@@ -886,8 +1015,8 @@ namespace GTA6Launcher {
                 MaxWidth = 900,
                 CornerRadius = new CornerRadius(99),
                 Padding = new Thickness(14, 7, 14, 7),
-                Background = FreezeBrush(Color.FromArgb(156, 8, 13, 11)),
-                BorderBrush = FreezeBrush(Color.FromArgb(36, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(166, 11, 11, 17)),
+                BorderBrush = FreezeBrush(Color.FromArgb(42, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
                 ToolTip = LauncherStrings.T("home.tel.tooltip")
@@ -928,8 +1057,8 @@ namespace GTA6Launcher {
                 Visibility = Visibility.Collapsed,
                 CornerRadius = new CornerRadius(14),
                 Padding = new Thickness(14, 8, 14, 8),
-                Background = FreezeBrush(Color.FromArgb(196, 4, 7, 6)),
-                BorderBrush = FreezeBrush(Color.FromArgb(34, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(202, 7, 7, 12)),
+                BorderBrush = FreezeBrush(Color.FromArgb(42, 245, 212, 148)),
                 BorderThickness = new Thickness(1)
             };
             var ilStack = new StackPanel();
@@ -968,7 +1097,7 @@ namespace GTA6Launcher {
                 var track = new Border {
                     Height = 3.5,
                     CornerRadius = new CornerRadius(2),
-                    Background = FreezeBrush(Color.FromArgb(30, 210, 240, 228)),
+                    Background = FreezeBrush(Color.FromArgb(34, 245, 212, 148)),
                     ClipToBounds = true,
                     Margin = new Thickness(0, 0, 0, 4)
                 };
@@ -980,7 +1109,7 @@ namespace GTA6Launcher {
                 var fill = new Border {
                     Height = 3.5,
                     CornerRadius = new CornerRadius(2),
-                    Background = CreateLinearBrush(ColEmeraldMid, ColEmeraldBright, 0)
+                    Background = CreateLinearBrush(ColGoldBright, ColVioletBright, 0)
                 };
                 Grid.SetColumn(fill, 0);
                 fillGrid.Children.Add(fill);
@@ -1062,6 +1191,338 @@ namespace GTA6Launcher {
             Grid.SetRow(dock, 2);
             root.Children.Add(dock);
             return root;
+        }
+
+        private Button BuildSnapCenterButton() {
+            var ringBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+            ringBrush.GradientStops.Add(new GradientStop(Color.FromRgb(255, 236, 178), 0.0));
+            ringBrush.GradientStops.Add(new GradientStop(ColGoldBright, 0.42));
+            ringBrush.GradientStops.Add(new GradientStop(ColVioletBright, 0.82));
+            ringBrush.GradientStops.Add(new GradientStop(ColGoldMid, 1.0));
+            ringBrush.Freeze();
+
+            var discBg = new RadialGradientBrush {
+                GradientOrigin = new Point(0.36, 0.28),
+                Center = new Point(0.5, 0.5),
+                RadiusX = 0.62,
+                RadiusY = 0.62
+            };
+            discBg.GradientStops.Add(new GradientStop(Color.FromRgb(42, 39, 48), 0.0));
+            discBg.GradientStops.Add(new GradientStop(Color.FromRgb(22, 21, 28), 0.54));
+            discBg.GradientStops.Add(new GradientStop(Color.FromRgb(11, 11, 16), 0.86));
+            discBg.GradientStops.Add(new GradientStop(Color.FromRgb(7, 7, 11), 1.0));
+            discBg.Freeze();
+
+            var innerContent = new StackPanel {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            if (_snapHandBmp != null) {
+                var handHost = new Grid {
+                    Width = 104,
+                    Height = 98,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, -4, 0, -2)
+                };
+
+                // Living breathing golden star-flare aura behind the snapping gauntlet fingertips
+                var flareGrad = new RadialGradientBrush {
+                    GradientOrigin = new Point(0.5, 0.5),
+                    Center = new Point(0.5, 0.5),
+                    RadiusX = 0.5,
+                    RadiusY = 0.5
+                };
+                flareGrad.GradientStops.Add(new GradientStop(Color.FromArgb(220, 255, 248, 212), 0.0));
+                flareGrad.GradientStops.Add(new GradientStop(Color.FromArgb(145, 245, 196, 81), 0.36));
+                flareGrad.GradientStops.Add(new GradientStop(Color.FromArgb(56, 168, 85, 247), 0.68));
+                flareGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 10, 10, 16), 1.0));
+                flareGrad.Freeze();
+
+                _snapHandFlareScale = new ScaleTransform(1.0, 1.0);
+                _snapHandFlareGlow = new Ellipse {
+                    Width = 54,
+                    Height = 54,
+                    Fill = flareGrad,
+                    Opacity = 0.55,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(0, 2, 10, 0),
+                    IsHitTestVisible = false,
+                    RenderTransformOrigin = new Point(0.5, 0.5),
+                    RenderTransform = _snapHandFlareScale
+                };
+                handHost.Children.Add(_snapHandFlareGlow);
+
+                var handImg = new Image {
+                    Source = _snapHandBmp,
+                    Width = 98,
+                    Height = 98,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Effect = new DropShadowEffect {
+                        Color = ColGoldBright,
+                        BlurRadius = 18,
+                        ShadowDepth = 0,
+                        Opacity = 0.52
+                    }
+                };
+                RenderOptions.SetBitmapScalingMode(handImg, BitmapScalingMode.HighQuality);
+                handHost.Children.Add(handImg);
+                innerContent.Children.Add(handHost);
+            }
+
+            var titleGrad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            titleGrad.GradientStops.Add(new GradientStop(Color.FromRgb(255, 248, 224), 0.0));
+            titleGrad.GradientStops.Add(new GradientStop(ColGoldBright, 0.58));
+            titleGrad.GradientStops.Add(new GradientStop(ColGoldMid, 1.0));
+            titleGrad.Freeze();
+
+            _lblSnapCenterTitle = new TextBlock {
+                Text = "S N A P",
+                FontFamily = FontDisp,
+                FontSize = 18.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = titleGrad,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 1, 0, 2)
+            };
+            innerContent.Children.Add(_lblSnapCenterTitle);
+
+            _lblSnapCenterSub = new TextBlock {
+                Text = LauncherStrings.T("home.snap.sub.convert"),
+                FontSize = 11.5,
+                FontWeight = FontWeights.Normal,
+                Foreground = FreezeBrush(Color.FromArgb(232, 252, 231, 174)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 1, 0, 0)
+            };
+            innerContent.Children.Add(_lblSnapCenterSub);
+
+            var innerBevel = new Border {
+                CornerRadius = new CornerRadius(SnapButtonRadius - 2),
+                Background = discBg,
+                BorderBrush = FreezeBrush(Color.FromArgb(52, 255, 240, 198)),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(2),
+                Child = innerContent
+            };
+
+            _snapCenterOuterRing = new Border {
+                Width = SnapButtonDiameter,
+                Height = SnapButtonDiameter,
+                CornerRadius = new CornerRadius(SnapButtonRadius),
+                Background = FreezeBrush(Color.FromRgb(9, 9, 14)),
+                BorderBrush = ringBrush,
+                BorderThickness = new Thickness(2.2),
+                Child = innerBevel,
+                Effect = new DropShadowEffect {
+                    Color = ColGoldBright,
+                    BlurRadius = 26,
+                    ShadowDepth = 0,
+                    Opacity = 0.42
+                }
+            };
+
+            // Minimal transparent Button wrapping our custom circular medallion
+            var tmpl = new ControlTemplate(typeof(Button));
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+            tmpl.VisualTree = cp;
+
+            _snapCenterScale = new ScaleTransform(1.0, 1.0);
+            var btn = new Button {
+                Width = SnapButtonDiameter,
+                Height = SnapButtonDiameter,
+                Content = _snapCenterOuterRing,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Template = tmpl,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = _snapCenterScale,
+                ToolTip = LauncherStrings.T("home.snap.tooltip")
+            };
+
+            btn.MouseEnter += delegate {
+                if (!_uiAnimationsAllowed || _isConvertingVisualMode) return;
+                _snapCenterScale.BeginAnimation(ScaleTransform.ScaleXProperty, MakeCinemaAnim(1.045, 200));
+                _snapCenterScale.BeginAnimation(ScaleTransform.ScaleYProperty, MakeCinemaAnim(1.045, 200));
+                if (_snapCenterOuterRing != null) {
+                    _snapCenterOuterRing.Effect = new DropShadowEffect {
+                        Color = ColGoldBright,
+                        BlurRadius = 34,
+                        ShadowDepth = 0,
+                        Opacity = 0.68
+                    };
+                }
+            };
+            btn.MouseLeave += delegate {
+                if (!_uiAnimationsAllowed) return;
+                _snapCenterScale.BeginAnimation(ScaleTransform.ScaleXProperty, MakeCinemaAnim(1.0, 240));
+                _snapCenterScale.BeginAnimation(ScaleTransform.ScaleYProperty, MakeCinemaAnim(1.0, 240));
+                if (_snapCenterOuterRing != null) {
+                    _snapCenterOuterRing.Effect = new DropShadowEffect {
+                        Color = ColGoldBright,
+                        BlurRadius = 26,
+                        ShadowDepth = 0,
+                        Opacity = 0.42
+                    };
+                }
+            };
+            btn.PreviewMouseLeftButtonDown += delegate {
+                if (!_uiAnimationsAllowed || _isConvertingVisualMode) return;
+                _snapCenterScale.BeginAnimation(ScaleTransform.ScaleXProperty, MakeCinemaAnim(0.96, 90));
+                _snapCenterScale.BeginAnimation(ScaleTransform.ScaleYProperty, MakeCinemaAnim(0.96, 90));
+            };
+            btn.Click += OnSnapCenterClicked;
+            return btn;
+        }
+
+        private void OnSnapCenterClicked(object sender, RoutedEventArgs e) {
+            if (_demoFxInteractiveMode) {
+                if (_demoFxTimer != null && _demoFxTimer.IsEnabled) return;
+                StartInteractiveSnapFxDemo();
+                return;
+            }
+            if (_busy) return;
+            if (_btnConvert != null && _btnConvert.IsEnabled) {
+                OnConvertClicked(sender, EventArgs.Empty);
+                return;
+            }
+            if (_btnPlay != null && _btnPlay.IsEnabled) {
+                OnPlayClicked(sender, EventArgs.Empty);
+                return;
+            }
+            SwitchTab(LauncherTab.Config, true);
+        }
+
+        internal void EnableInteractiveSnapFxDemoMode() {
+            _demoFxInteractiveMode = true;
+            InjectDemoUiStateForVerification("ready");
+            if (_btnConvert != null) {
+                _btnConvert.Click -= OnConvertClicked;
+                _btnConvert.Click += delegate {
+                    if (_demoFxTimer != null && _demoFxTimer.IsEnabled) return;
+                    StartInteractiveSnapFxDemo();
+                };
+            }
+            if (_btnPlay != null) {
+                _btnPlay.Click -= OnPlayClicked;
+                _btnPlay.Click += delegate {
+                    if (_demoFxTimer != null && _demoFxTimer.IsEnabled) return;
+                    StartInteractiveSnapFxDemo();
+                };
+            }
+        }
+
+        private void StartInteractiveSnapFxDemo() {
+            if (_demoFxTimer != null) {
+                _demoFxTimer.Stop();
+            }
+            SwitchTab(LauncherTab.Home, false);
+            InjectDemoUiStateForVerification("ready");
+            TriggerSnapDisintegration();
+            _busy = true;
+            SetConvertingVisualMode(true);
+            _lblHomeEyebrow.Text = "SNAP DISINTEGRATION · DAG PARALLEL PIPELINE DEMO";
+            _lblStepStatus.Text = LauncherStrings.T("demo.conv.status");
+            _lblDockMeta.Text = LauncherStrings.T("home.dock.meta.resumable");
+            _btnConvert.IsEnabled = false;
+            _btnPlay.IsEnabled = false;
+            StylePrimaryActionButtons(false, false, false, true);
+            _recentLogs.Clear();
+            _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log1"));
+            _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log2"));
+            _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log3"));
+            RefreshInlineLogPreview();
+
+            _demoFxStartTick = Stopwatch.GetTimestamp();
+            _demoFxTimer = new System.Windows.Threading.DispatcherTimer();
+            _demoFxTimer.Interval = TimeSpan.FromMilliseconds(24);
+            _demoFxTimer.Tick += delegate {
+                if (_isClosingOrClosed) {
+                    _demoFxTimer.Stop();
+                    return;
+                }
+                double elapsed = (double)(Stopwatch.GetTimestamp() - _demoFxStartTick) / (double)Stopwatch.Frequency;
+                const double totalSec = 3.8;
+                double frac = Math.Max(0.0, Math.Min(1.0, elapsed / totalSec));
+                double eased = 1.0 - Math.Pow(1.0 - frac, 1.45);
+                double pct = eased * 100.0;
+                _currentProgressPermille = eased * 1000.0;
+                if (_lblConvertingPct != null) _lblConvertingPct.Text = string.Format(CultureInfo.InvariantCulture, "{0:F1}%", pct);
+                if (_btnConvert != null) _btnConvert.Content = LauncherStrings.F("home.btn.converting_pct", string.Format(CultureInfo.InvariantCulture, "{0:F1}%", pct));
+                UpdateEclipseProgressArc(_currentProgressPermille, true);
+
+                double[] st = new double[TotalSteps + 1];
+                string[] act = new string[TotalSteps + 1];
+                double scaled = eased * TotalSteps;
+                for (int s = 1; s <= TotalSteps; s++) {
+                    double local = Math.Max(0.0, Math.Min(1.0, scaled - (s - 1)));
+                    st[s] = local;
+                    if (local > 0.0 && local < 1.0) act[s] = "RUN";
+                }
+                UpdateStepFilamentsUi(st, act);
+                if (_lblTiming != null) {
+                    int remSec = Math.Max(0, (int)Math.Ceiling((1.0 - frac) * totalSec));
+                    _lblTiming.Text = string.Format(CultureInfo.InvariantCulture, "DEMO {0:F1}s · ETA 00:0{1}", elapsed, remSec);
+                }
+
+                if (frac >= 1.0) {
+                    _demoFxTimer.Stop();
+                    _busy = false;
+                    InjectDemoUiStateForVerification("complete");
+                }
+            };
+            _demoFxTimer.Start();
+        }
+
+        internal void TriggerSnapDisintegration() {
+            if (_snapFxHost == null) return;
+            double cx = EclipseCenterX;
+            double cy = EclipseCenterY;
+            try {
+                if (_btnSnapCenter != null && _btnSnapCenter.IsVisible && _btnSnapCenter.ActualWidth > 10.0) {
+                    Point pt = _btnSnapCenter.TranslatePoint(new Point(_btnSnapCenter.ActualWidth * 0.5, _btnSnapCenter.ActualHeight * 0.5), _rootGrid);
+                    if (pt.X > 40.0 && pt.X < WindowLogicalWidth - 40.0 && pt.Y > 40.0 && pt.Y < WindowLogicalHeight - 40.0) {
+                        cx = pt.X;
+                        cy = pt.Y;
+                    }
+                }
+            } catch { }
+            _snapFxHost.Play(cx, cy, SnapButtonRadius);
+        }
+
+        private void UpdateSnapCenterButtonVisual(bool convertEnabled, bool playReady, bool allDone, bool busy) {
+            if (_btnSnapCenter == null || _lblSnapCenterSub == null || _lblSnapCenterTitle == null) return;
+            if (busy) {
+                _lblSnapCenterTitle.Text = "S N A P";
+                _lblSnapCenterSub.Text = LauncherStrings.T("home.snap.sub.busy");
+                return;
+            }
+            if (playReady) {
+                _lblSnapCenterTitle.Text = "S N A P";
+                _lblSnapCenterSub.Text = LauncherStrings.T("home.snap.sub.play");
+                _lblSnapCenterSub.Foreground = FreezeBrush(Colors.White);
+                return;
+            }
+            _lblSnapCenterTitle.Text = "S N A P";
+            if (convertEnabled) {
+                string cText = _btnConvert != null ? (Convert.ToString(_btnConvert.Content) ?? "") : "";
+                if (string.Equals(cText, LauncherStrings.T("home.btn.resume"), StringComparison.Ordinal)) {
+                    _lblSnapCenterSub.Text = LauncherStrings.T("home.snap.sub.resume");
+                } else if (string.Equals(cText, LauncherStrings.T("home.btn.update_pso"), StringComparison.Ordinal)) {
+                    _lblSnapCenterSub.Text = LauncherStrings.T("home.snap.sub.pso");
+                } else {
+                    _lblSnapCenterSub.Text = LauncherStrings.T("home.snap.sub.convert");
+                }
+                _lblSnapCenterSub.Foreground = FreezeBrush(ColGoldPale);
+            } else {
+                _lblSnapCenterSub.Text = LauncherStrings.T("home.snap.sub.setup");
+                _lblSnapCenterSub.Foreground = FreezeBrush(ColPlat2);
+            }
         }
 
         // =========================================================================
@@ -1188,8 +1649,8 @@ namespace GTA6Launcher {
             // Custom resolution inline input + apply button (shown when "Custom..." active)
             var customRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
             _btnApplyCustomRes = CreateObsidianRectButton(LauncherStrings.T("cfg.disp.apply"), 28, 12);
-            _btnApplyCustomRes.Background = CreateLinearBrush(ColEmeraldMid, ColEmeraldDeep, 90);
-            _btnApplyCustomRes.BorderBrush = FreezeBrush(Color.FromArgb(110, 130, 245, 198));
+            _btnApplyCustomRes.Background = CreateLinearBrush(ColGoldMid, ColGoldDeep, 90);
+            _btnApplyCustomRes.BorderBrush = FreezeBrush(Color.FromArgb(145, 252, 231, 174));
             _btnApplyCustomRes.Margin = new Thickness(6, 0, 0, 0);
             _btnApplyCustomRes.Visibility = Visibility.Collapsed;
             _btnApplyCustomRes.Click += OnApplyCustomResClicked;
@@ -1199,8 +1660,8 @@ namespace GTA6Launcher {
             var customResWrap = new Border {
                 Height = 28,
                 CornerRadius = new CornerRadius(8),
-                Background = FreezeBrush(Color.FromArgb(164, 3, 6, 5)),
-                BorderBrush = FreezeBrush(Color.FromArgb(100, 44, 230, 155)),
+                Background = FreezeBrush(Color.FromArgb(164, 8, 8, 13)),
+                BorderBrush = FreezeBrush(Color.FromArgb(115, 245, 196, 81)),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(8, 0, 8, 0),
                 Visibility = Visibility.Collapsed
@@ -1211,8 +1672,8 @@ namespace GTA6Launcher {
                 Foreground = FreezeBrush(ColPlat1),
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                CaretBrush = FreezeBrush(ColEmeraldBright),
-                SelectionBrush = FreezeBrush(Color.FromArgb(120, 20, 140, 94)),
+                CaretBrush = FreezeBrush(ColGoldBright),
+                SelectionBrush = FreezeBrush(Color.FromArgb(120, 201, 150, 58)),
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Text = _deskWidth + "x" + _deskHeight
             };
@@ -1288,7 +1749,7 @@ namespace GTA6Launcher {
 
             // Right sub-col: Native KBM
             var kbmWrap = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(26, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(26, 245, 212, 148)),
                 BorderThickness = new Thickness(1, 0, 0, 0),
                 Padding = new Thickness(14, 0, 0, 0)
             };
@@ -1308,8 +1769,8 @@ namespace GTA6Launcher {
                 Width = 52,
                 Height = 24,
                 CornerRadius = new CornerRadius(7),
-                Background = FreezeBrush(Color.FromArgb(164, 3, 6, 5)),
-                BorderBrush = FreezeBrush(Color.FromArgb(46, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(164, 8, 8, 13)),
+                BorderBrush = FreezeBrush(Color.FromArgb(52, 245, 212, 148)),
                 BorderThickness = new Thickness(1)
             };
             _txtMouseSens = new TextBox {
@@ -1318,8 +1779,8 @@ namespace GTA6Launcher {
                 Foreground = FreezeBrush(ColPlat1),
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                CaretBrush = FreezeBrush(ColEmeraldBright),
-                SelectionBrush = FreezeBrush(Color.FromArgb(120, 20, 140, 94)),
+                CaretBrush = FreezeBrush(ColGoldBright),
+                SelectionBrush = FreezeBrush(Color.FromArgb(120, 201, 150, 58)),
                 TextAlignment = TextAlignment.Center,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Text = "0.07"
@@ -1389,7 +1850,7 @@ namespace GTA6Launcher {
 
             // Bottom Auto-Update Strip
             var updWrap = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(26, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(26, 245, 212, 148)),
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(0, 11, 0, 0)
             };
@@ -1397,8 +1858,8 @@ namespace GTA6Launcher {
 
             var updBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             _btnApplyUpdate = CreateObsidianRectButton(LauncherStrings.T("cfg.upd.apply"), 28, 11);
-            _btnApplyUpdate.Background = CreateLinearBrush(ColEmeraldMid, ColEmeraldDeep, 90);
-            _btnApplyUpdate.BorderBrush = FreezeBrush(Color.FromArgb(140, 130, 245, 198));
+            _btnApplyUpdate.Background = CreateLinearBrush(ColGoldMid, ColGoldDeep, 90);
+            _btnApplyUpdate.BorderBrush = FreezeBrush(Color.FromArgb(150, 252, 231, 174));
             _btnApplyUpdate.Foreground = FreezeBrush(Colors.White);
             _btnApplyUpdate.Margin = new Thickness(0, 0, 6, 0);
             _btnApplyUpdate.Visibility = Visibility.Collapsed;
@@ -1450,9 +1911,9 @@ namespace GTA6Launcher {
 
             // RIGHT COLUMN: 4-Row Hardware Diagnostics + Config Error Banner + Footer
             var rightBorder = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(26, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(30, 245, 212, 148)),
                 BorderThickness = new Thickness(1, 0, 0, 0),
-                Background = FreezeBrush(Color.FromArgb(72, 4, 7, 6)),
+                Background = FreezeBrush(Color.FromArgb(78, 8, 8, 13)),
                 Padding = new Thickness(22, 18, 22, 16)
             };
             var rightDock = new DockPanel { LastChildFill = false };
@@ -1501,7 +1962,7 @@ namespace GTA6Launcher {
 
             // Right Footer
             var rFoot = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(26, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(26, 245, 212, 148)),
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(0, 11, 0, 0)
             };
@@ -1597,8 +2058,8 @@ namespace GTA6Launcher {
             // Monospace read-only scrollable log box
             var logFrame = new Border {
                 CornerRadius = new CornerRadius(12),
-                Background = FreezeBrush(Color.FromArgb(196, 2, 5, 4)),
-                BorderBrush = FreezeBrush(Color.FromArgb(30, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(204, 6, 6, 10)),
+                BorderBrush = FreezeBrush(Color.FromArgb(34, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(4)
             };
@@ -1612,9 +2073,9 @@ namespace GTA6Launcher {
                 FontSize = 11.5,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Foreground = FreezeBrush(Color.FromRgb(220, 236, 228)),
-                CaretBrush = FreezeBrush(ColEmeraldBright),
-                SelectionBrush = FreezeBrush(Color.FromArgb(120, 20, 140, 94)),
+                Foreground = FreezeBrush(Color.FromRgb(234, 230, 222)),
+                CaretBrush = FreezeBrush(ColGoldBright),
+                SelectionBrush = FreezeBrush(Color.FromArgb(120, 201, 150, 58)),
                 Padding = new Thickness(10, 8, 10, 8)
             };
             ApplyDarkScrollBarResources(_txtLog);
@@ -1633,7 +2094,7 @@ namespace GTA6Launcher {
             var backdrop = new Grid {
                 Visibility = Visibility.Collapsed,
                 Opacity = 0.0,
-                Background = FreezeBrush(Color.FromArgb(196, 2, 5, 4))
+                Background = FreezeBrush(Color.FromArgb(204, 5, 5, 9))
             };
             backdrop.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) {
                 if (e.OriginalSource == backdrop) {
@@ -1647,8 +2108,8 @@ namespace GTA6Launcher {
                 Height = 492,
                 CornerRadius = new CornerRadius(20),
                 Padding = new Thickness(24, 18, 24, 16),
-                Background = CreateLinearBrush(Color.FromArgb(242, 16, 26, 22), Color.FromArgb(248, 6, 10, 8), 160),
-                BorderBrush = FreezeBrush(Color.FromArgb(60, 210, 240, 228)),
+                Background = CreateLinearBrush(Color.FromArgb(244, 21, 19, 29), Color.FromArgb(250, 9, 9, 14), 160),
+                BorderBrush = FreezeBrush(Color.FromArgb(66, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
                 RenderTransformOrigin = new Point(0.5, 0.5),
                 RenderTransform = _helpModalScale,
@@ -1686,7 +2147,7 @@ namespace GTA6Launcher {
 
             // Footer note
             var foot = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(26, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(26, 245, 212, 148)),
                 BorderThickness = new Thickness(0, 1, 0, 0),
                 Padding = new Thickness(0, 9, 0, 0),
                 Margin = new Thickness(0, 10, 0, 0)
@@ -1719,7 +2180,7 @@ namespace GTA6Launcher {
             body.Children.Add(leftCol);
 
             var rightWrap = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(26, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(26, 245, 212, 148)),
                 BorderThickness = new Thickness(1, 0, 0, 0),
                 Padding = new Thickness(16, 0, 0, 0)
             };
@@ -1753,35 +2214,98 @@ namespace GTA6Launcher {
         // Cinema-Grade Heavy-Damped Animations & Pause Controller
         // =========================================================================
         private void BuildAmbientStoryboards() {
-            // 1. 8-second gentle corona breathing (capped at 30 fps for negligible idle CPU/GPU)
+            // 1. 5.2-second synchronized cosmic idle breathing glow (30fps capped, auto-paused at 0% idle CPU when unfocused/minimized/in-game)
             _sbAmbientBreath = new Storyboard { RepeatBehavior = RepeatBehavior.Forever, AutoReverse = true };
             Timeline.SetDesiredFrameRate(_sbAmbientBreath, 30);
+            var breathDur = new Duration(TimeSpan.FromSeconds(2.6));
+            var sineEase = new SineEase { EasingMode = EasingMode.EaseInOut };
 
-            var opAnim = new DoubleAnimation(0.20, 0.36, new Duration(TimeSpan.FromSeconds(4.0))) {
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-            };
+            // Outer gold->violet cosmic corona halo
+            var opAnim = new DoubleAnimation(0.20, 0.72, breathDur) { EasingFunction = sineEase };
             Storyboard.SetTarget(opAnim, _coronaOuter);
             Storyboard.SetTargetProperty(opAnim, new PropertyPath(UIElement.OpacityProperty));
             _sbAmbientBreath.Children.Add(opAnim);
 
-            var sxAnim = new DoubleAnimation(0.985, 1.03, new Duration(TimeSpan.FromSeconds(4.0))) {
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-            };
+            var sxAnim = new DoubleAnimation(0.955, 1.095, breathDur) { EasingFunction = sineEase };
             Storyboard.SetTarget(sxAnim, _coronaOuter);
             Storyboard.SetTargetProperty(sxAnim, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleX)"));
             _sbAmbientBreath.Children.Add(sxAnim);
 
-            var syAnim = new DoubleAnimation(0.985, 1.03, new Duration(TimeSpan.FromSeconds(4.0))) {
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-            };
+            var syAnim = new DoubleAnimation(0.955, 1.095, breathDur) { EasingFunction = sineEase };
             Storyboard.SetTarget(syAnim, _coronaOuter);
             Storyboard.SetTargetProperty(syAnim, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleY)"));
             _sbAmbientBreath.Children.Add(syAnim);
 
-            // 2. 38-second ultra-slow rim rotation
+            // Fine inner halo ring pulse
+            if (_fineGlow != null) {
+                var fineOp = new DoubleAnimation(0.32, 0.96, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(fineOp, _fineGlow);
+                Storyboard.SetTargetProperty(fineOp, new PropertyPath(UIElement.OpacityProperty));
+                _sbAmbientBreath.Children.Add(fineOp);
+            }
+
+            // Left gold & right violet atmospheric backdrop glow swell
+            if (_goldWashRect != null) {
+                var gOp = new DoubleAnimation(0.55, 1.00, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(gOp, _goldWashRect);
+                Storyboard.SetTargetProperty(gOp, new PropertyPath(UIElement.OpacityProperty));
+                _sbAmbientBreath.Children.Add(gOp);
+            }
+            if (_violetWashRect != null) {
+                var vOp = new DoubleAnimation(0.55, 1.00, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(vOp, _violetWashRect);
+                Storyboard.SetTargetProperty(vOp, new PropertyPath(UIElement.OpacityProperty));
+                _sbAmbientBreath.Children.Add(vOp);
+            }
+
+            // Dedicated concentric breathing aura framing the 196x196 center SNAP button
+            if (_snapCenterBreathAura != null) {
+                var auraOp = new DoubleAnimation(0.16, 0.86, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(auraOp, _snapCenterBreathAura);
+                Storyboard.SetTargetProperty(auraOp, new PropertyPath(UIElement.OpacityProperty));
+                _sbAmbientBreath.Children.Add(auraOp);
+
+                var auraSx = new DoubleAnimation(0.975, 1.07, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(auraSx, _snapCenterBreathAura);
+                Storyboard.SetTargetProperty(auraSx, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleX)"));
+                _sbAmbientBreath.Children.Add(auraSx);
+
+                var auraSy = new DoubleAnimation(0.975, 1.07, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(auraSy, _snapCenterBreathAura);
+                Storyboard.SetTargetProperty(auraSy, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleY)"));
+                _sbAmbientBreath.Children.Add(auraSy);
+            }
+
+            // Snapping gauntlet fingertip star-flare golden pulse
+            if (_snapHandFlareGlow != null) {
+                var flareOp = new DoubleAnimation(0.24, 0.98, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(flareOp, _snapHandFlareGlow);
+                Storyboard.SetTargetProperty(flareOp, new PropertyPath(UIElement.OpacityProperty));
+                _sbAmbientBreath.Children.Add(flareOp);
+
+                var flareSx = new DoubleAnimation(0.80, 1.28, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(flareSx, _snapHandFlareGlow);
+                Storyboard.SetTargetProperty(flareSx, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleX)"));
+                _sbAmbientBreath.Children.Add(flareSx);
+
+                var flareSy = new DoubleAnimation(0.80, 1.28, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(flareSy, _snapHandFlareGlow);
+                Storyboard.SetTargetProperty(flareSy, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleY)"));
+                _sbAmbientBreath.Children.Add(flareSy);
+            }
+
+            // Subtle idle pulse on center CTA subtitle
+            if (_lblSnapCenterSub != null) {
+                var subOp = new DoubleAnimation(0.70, 1.00, breathDur) { EasingFunction = sineEase };
+                Storyboard.SetTarget(subOp, _lblSnapCenterSub);
+                Storyboard.SetTargetProperty(subOp, new PropertyPath(UIElement.OpacityProperty));
+                _sbAmbientBreath.Children.Add(subOp);
+            }
+
+            // 2. 28-second smooth specular gold->violet rim rotation
             _sbAmbientSpin = new Storyboard { RepeatBehavior = RepeatBehavior.Forever };
             Timeline.SetDesiredFrameRate(_sbAmbientSpin, 30);
-            var spinAnim = new DoubleAnimation(0.0, 360.0, new Duration(TimeSpan.FromSeconds(38.0)));
+            var spinAnim = new DoubleAnimation(0.0, 360.0, new Duration(TimeSpan.FromSeconds(28.0)));
             Storyboard.SetTarget(spinAnim, _rimEllipse);
             Storyboard.SetTargetProperty(spinAnim, new PropertyPath("(UIElement.RenderTransform).(RotateTransform.Angle)"));
             _sbAmbientSpin.Children.Add(spinAnim);
@@ -1916,7 +2440,17 @@ namespace GTA6Launcher {
         // =========================================================================
         private void SetConvertingVisualMode(bool active) {
             _isConvertingVisualMode = active;
-            if (_titleHeroLarge != null) _titleHeroLarge.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
+            if (_btnSnapCenter != null) {
+                _btnSnapCenter.OpacityMask = null;
+                _btnSnapCenter.Opacity = 1.0;
+                _btnSnapCenter.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
+            }
+            if (_snapCenterBreathAura != null) {
+                _snapCenterBreathAura.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
+            }
+            if (_lblSnapCenterTitle != null) _lblSnapCenterTitle.Visibility = Visibility.Visible;
+            if (_lblSnapCenterSub != null) _lblSnapCenterSub.Visibility = Visibility.Visible;
+            if (_titleHeroLarge != null) _titleHeroLarge.Visibility = Visibility.Collapsed;
             if (_titleHeroCompact != null) _titleHeroCompact.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
             if (_pnlConvertingReadout != null) _pnlConvertingReadout.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
             if (_lblHomeSubtitle != null) _lblHomeSubtitle.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
@@ -1943,15 +2477,15 @@ namespace GTA6Launcher {
                 cRest.Width = new GridLength(Math.Max(0.0, 1.0 - frac), GridUnitType.Star);
 
                 if (done) {
-                    lbl.Foreground = FreezeBrush(Color.FromArgb(204, 184, 245, 220));
+                    lbl.Foreground = FreezeBrush(Color.FromArgb(215, 252, 231, 174));
                     lbl.FontWeight = FontWeights.Normal;
                     tag.Text = "✓";
-                    tag.Foreground = FreezeBrush(ColEmeraldBright);
+                    tag.Foreground = FreezeBrush(ColGoldBright);
                 } else if (active || frac > 0.005) {
-                    lbl.Foreground = FreezeBrush(ColEmeraldBright);
+                    lbl.Foreground = FreezeBrush(ColGoldBright);
                     lbl.FontWeight = FontWeights.Bold;
                     tag.Text = string.Format(CultureInfo.InvariantCulture, "{0:F0}%", frac * 100.0);
-                    tag.Foreground = FreezeBrush(ColEmeraldBright);
+                    tag.Foreground = FreezeBrush(ColVioletBright);
                 } else {
                     lbl.Foreground = FreezeBrush(ColPlat3);
                     lbl.FontWeight = FontWeights.Normal;
@@ -2094,7 +2628,7 @@ namespace GTA6Launcher {
             }
             if (idx < line.Length) {
                 tb.Inlines.Add(new System.Windows.Documents.Run(line.Substring(idx)) {
-                    Foreground = FreezeBrush(Color.FromArgb(228, 224, 238, 231))
+                    Foreground = FreezeBrush(Color.FromArgb(232, 236, 231, 224))
                 });
             }
         }
@@ -2118,51 +2652,52 @@ namespace GTA6Launcher {
 
         private void StylePrimaryActionButtons(bool convertEnabled, bool playReady, bool allDone, bool busy) {
             if (_btnConvert == null || _btnPlay == null) return;
+            UpdateSnapCenterButtonVisual(convertEnabled, playReady, allDone, busy);
             if (busy) {
                 ApplyButtonPalette(_btnConvert,
-                    FreezeBrush(Color.FromArgb(196, 18, 28, 24)),
-                    FreezeBrush(Color.FromArgb(92, 44, 230, 155)),
-                    FreezeBrush(ColEmeraldPale), false);
+                    FreezeBrush(Color.FromArgb(204, 24, 21, 32)),
+                    FreezeBrush(Color.FromArgb(115, 245, 196, 81)),
+                    FreezeBrush(ColGoldPale), false);
                 ApplyButtonPalette(_btnPlay,
-                    FreezeBrush(Color.FromArgb(12, 255, 255, 255)),
-                    FreezeBrush(Color.FromArgb(36, 210, 240, 228)),
-                    FreezeBrush(Color.FromArgb(90, 210, 240, 228)), false);
+                    FreezeBrush(Color.FromArgb(14, 255, 255, 255)),
+                    FreezeBrush(Color.FromArgb(40, 245, 212, 148)),
+                    FreezeBrush(Color.FromArgb(95, 245, 212, 148)), false);
                 return;
             }
             if (playReady) {
-                // Hero flips to Brushed Cold Platinum-White "▶ 开始游戏"!
+                // Hero flips to Brushed Champagne-Platinum "▶ 开始游戏"!
                 ApplyButtonPalette(_btnPlay,
-                    CreateLinearBrush(Color.FromRgb(238, 245, 241), Color.FromRgb(198, 214, 206), 90),
-                    FreezeBrush(Colors.White),
-                    FreezeBrush(Color.FromRgb(4, 8, 6)), true);
+                    CreateLinearBrush(Color.FromRgb(255, 243, 212), Color.FromRgb(226, 189, 108), 90),
+                    FreezeBrush(Color.FromRgb(255, 249, 232)),
+                    FreezeBrush(Color.FromRgb(12, 10, 8)), true);
                 if (convertEnabled) {
                     ApplyButtonPalette(_btnConvert,
-                        CreateLinearBrush(Color.FromRgb(26, 110, 78), Color.FromRgb(12, 59, 41), 90),
-                        FreezeBrush(Color.FromArgb(115, 130, 245, 198)),
-                        FreezeBrush(Color.FromRgb(242, 255, 249)), false);
+                        CreateLinearBrush(Color.FromRgb(158, 112, 36), Color.FromRgb(88, 59, 16), 90),
+                        FreezeBrush(Color.FromArgb(145, 252, 231, 174)),
+                        FreezeBrush(Color.FromRgb(255, 248, 232)), false);
                 } else {
                     ApplyButtonPalette(_btnConvert,
                         FreezeBrush(Color.FromArgb(14, 255, 255, 255)),
-                        FreezeBrush(Color.FromArgb(36, 210, 240, 228)),
-                        FreezeBrush(Color.FromArgb(130, 210, 240, 228)), false);
+                        FreezeBrush(Color.FromArgb(40, 245, 212, 148)),
+                        FreezeBrush(Color.FromArgb(135, 245, 212, 148)), false);
                 }
             } else {
-                // Primary is Forged Obsidian-Emerald "开始转译" / "继续转译"
+                // Primary is Forged Obsidian-Gold "开始转译" / "继续转译"
                 if (convertEnabled) {
                     ApplyButtonPalette(_btnConvert,
-                        CreateLinearBrush(Color.FromRgb(26, 110, 78), Color.FromRgb(12, 59, 41), 90),
-                        FreezeBrush(Color.FromArgb(120, 130, 245, 198)),
-                        FreezeBrush(Color.FromRgb(242, 255, 249)), true);
+                        CreateLinearBrush(Color.FromRgb(166, 118, 38), Color.FromRgb(92, 62, 18), 90),
+                        FreezeBrush(Color.FromArgb(155, 252, 231, 174)),
+                        FreezeBrush(Color.FromRgb(255, 250, 238)), true);
                 } else {
                     ApplyButtonPalette(_btnConvert,
                         FreezeBrush(Color.FromArgb(14, 255, 255, 255)),
-                        FreezeBrush(Color.FromArgb(34, 210, 240, 228)),
-                        FreezeBrush(Color.FromArgb(92, 210, 240, 228)), false);
+                        FreezeBrush(Color.FromArgb(38, 245, 212, 148)),
+                        FreezeBrush(Color.FromArgb(95, 245, 212, 148)), false);
                 }
                 ApplyButtonPalette(_btnPlay,
-                    FreezeBrush(Color.FromArgb(12, 255, 255, 255)),
-                    FreezeBrush(Color.FromArgb(34, 210, 240, 228)),
-                    FreezeBrush(Color.FromArgb(90, 210, 240, 228)), false);
+                    FreezeBrush(Color.FromArgb(14, 255, 255, 255)),
+                    FreezeBrush(Color.FromArgb(38, 245, 212, 148)),
+                    FreezeBrush(Color.FromArgb(92, 245, 212, 148)), false);
             }
         }
 
@@ -2178,9 +2713,9 @@ namespace GTA6Launcher {
                 _btnTopUpdatePill.Content = string.IsNullOrEmpty(ver)
                     ? LauncherStrings.T("top.upd.restart")
                     : LauncherStrings.F("top.upd.restart_ver", ver);
-                _btnTopUpdatePill.Background = FreezeBrush(Color.FromArgb(156, 14, 62, 44));
-                _btnTopUpdatePill.BorderBrush = FreezeBrush(Color.FromArgb(115, 44, 230, 155));
-                _btnTopUpdatePill.Foreground = FreezeBrush(ColEmeraldPale);
+                _btnTopUpdatePill.Background = FreezeBrush(Color.FromArgb(172, 66, 46, 16));
+                _btnTopUpdatePill.BorderBrush = FreezeBrush(Color.FromArgb(145, 245, 196, 81));
+                _btnTopUpdatePill.Foreground = FreezeBrush(ColGoldPale);
             } else {
                 string shortText;
                 switch (kind) {
@@ -2211,9 +2746,9 @@ namespace GTA6Launcher {
                         break;
                 }
                 _btnTopUpdatePill.Content = shortText;
-                _btnTopUpdatePill.Background = FreezeBrush(Color.FromArgb(148, 14, 22, 18));
-                _btnTopUpdatePill.BorderBrush = FreezeBrush(Color.FromArgb(36, 210, 240, 228));
-                _btnTopUpdatePill.Foreground = FreezeBrush(tone == UiSemanticTone.Success ? ColEmeraldPale : ColPlat2);
+                _btnTopUpdatePill.Background = FreezeBrush(Color.FromArgb(158, 16, 15, 24));
+                _btnTopUpdatePill.BorderBrush = FreezeBrush(Color.FromArgb(42, 245, 212, 148));
+                _btnTopUpdatePill.Foreground = FreezeBrush(tone == UiSemanticTone.Success ? ColGoldPale : ColPlat2);
             }
         }
 
@@ -2319,6 +2854,7 @@ namespace GTA6Launcher {
                 if (_btnClose != null) _btnClose.ToolTip = LauncherStrings.T("top.close.tooltip");
 
                 // Home stage static elements & filaments
+                if (_btnSnapCenter != null) _btnSnapCenter.ToolTip = LauncherStrings.T("home.snap.tooltip");
                 if (_btnErrFix != null) _btnErrFix.Content = LauncherStrings.T("home.err.fix_btn");
                 if (_telemetryStrip != null) _telemetryStrip.ToolTip = LauncherStrings.T("home.tel.tooltip");
                 for (int s = 1; s <= TotalSteps; s++) {
@@ -2465,32 +3001,32 @@ namespace GTA6Launcher {
         private Border CreateObsidianGlassCard(double radius, Thickness padding) {
             var outer = new Border {
                 CornerRadius = new CornerRadius(radius),
-                BorderBrush = FreezeBrush(Color.FromArgb(38, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(44, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
-                Background = CreateLinearBrush(Color.FromArgb(166, 20, 32, 27), Color.FromArgb(196, 8, 13, 11), 160),
+                Background = CreateLinearBrush(Color.FromArgb(178, 22, 20, 31), Color.FromArgb(208, 10, 10, 16), 160),
                 ClipToBounds = true,
-                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 36, ShadowDepth = 12, Opacity = 0.56 }
+                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 36, ShadowDepth = 12, Opacity = 0.60 }
             };
 
             var host = new Grid();
-            // Subtle cursor-tracked specular sheen overlay
+            // Subtle cursor-tracked warm gold specular sheen overlay
             var sheenBrush = new RadialGradientBrush {
                 RadiusX = 0.32,
                 RadiusY = 0.60,
                 Center = new Point(-1, -1),
                 GradientOrigin = new Point(-1, -1)
             };
-            sheenBrush.GradientStops.Add(new GradientStop(Color.FromArgb(30, 184, 245, 220), 0.0));
-            sheenBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 184, 245, 220), 1.0));
+            sheenBrush.GradientStops.Add(new GradientStop(Color.FromArgb(32, 252, 231, 174), 0.0));
+            sheenBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 252, 231, 174), 1.0));
             var sheenRect = new Rectangle { Fill = sheenBrush, IsHitTestVisible = false, Opacity = 0.0 };
             host.Children.Add(sheenRect);
 
-            // Top 1px inner specular highlight rim with faded edges (signature iOS glass detail, zero corner overhang)
+            // Top 1px inner champagne-gold specular highlight rim with faded edges
             var specGrad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
-            specGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 235, 255, 246), 0.0));
-            specGrad.GradientStops.Add(new GradientStop(Color.FromArgb(76, 235, 255, 246), 0.14));
-            specGrad.GradientStops.Add(new GradientStop(Color.FromArgb(76, 235, 255, 246), 0.86));
-            specGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 235, 255, 246), 1.0));
+            specGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 240, 200), 0.0));
+            specGrad.GradientStops.Add(new GradientStop(Color.FromArgb(84, 255, 240, 200), 0.14));
+            specGrad.GradientStops.Add(new GradientStop(Color.FromArgb(84, 212, 168, 255), 0.86));
+            specGrad.GradientStops.Add(new GradientStop(Color.FromArgb(0, 212, 168, 255), 1.0));
             specGrad.Freeze();
             var topSpec = new Border {
                 Height = 1,
@@ -2526,9 +3062,9 @@ namespace GTA6Launcher {
         private static FrameworkElement CreateTrackedTitaniumWordmark(string text, double fontSize, double trackingPx) {
             var sp = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
             var brush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
-            brush.GradientStops.Add(new GradientStop(Colors.White, 0.0));
-            brush.GradientStops.Add(new GradientStop(Color.FromRgb(217, 229, 223), 0.52));
-            brush.GradientStops.Add(new GradientStop(Color.FromRgb(124, 146, 137), 1.0));
+            brush.GradientStops.Add(new GradientStop(Color.FromRgb(255, 248, 226), 0.0));
+            brush.GradientStops.Add(new GradientStop(ColGoldBright, 0.54));
+            brush.GradientStops.Add(new GradientStop(ColGoldMid, 1.0));
             brush.Freeze();
 
             var shadow = new DropShadowEffect { Color = Colors.Black, BlurRadius = 24, ShadowDepth = 8, Opacity = 0.85 };
@@ -2555,8 +3091,8 @@ namespace GTA6Launcher {
 
         private static LinearGradientBrush CreateFadeHairline() {
             var b = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
-            b.GradientStops.Add(new GradientStop(Color.FromArgb(38, 210, 240, 228), 0.0));
-            b.GradientStops.Add(new GradientStop(Color.FromArgb(10, 210, 240, 228), 1.0));
+            b.GradientStops.Add(new GradientStop(Color.FromArgb(44, 245, 212, 148), 0.0));
+            b.GradientStops.Add(new GradientStop(Color.FromArgb(12, 168, 85, 247), 1.0));
             b.Freeze();
             return b;
         }
@@ -2566,7 +3102,7 @@ namespace GTA6Launcher {
                 Text = text,
                 FontFamily = FontMono,
                 FontSize = 10.5,
-                Foreground = FreezeBrush(Color.FromArgb(152, 184, 245, 220)),
+                Foreground = FreezeBrush(Color.FromArgb(182, 252, 231, 174)),
                 Margin = new Thickness(0, 0, 0, bottomMargin)
             };
         }
@@ -2584,7 +3120,7 @@ namespace GTA6Launcher {
             return new Border {
                 Width = 1,
                 Height = 11,
-                Background = FreezeBrush(Color.FromArgb(44, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(48, 245, 212, 148)),
                 Margin = new Thickness(9, 0, 9, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -2595,7 +3131,7 @@ namespace GTA6Launcher {
                 Text = "",
                 FontFamily = FontMono,
                 FontSize = 11,
-                Foreground = FreezeBrush(Color.FromArgb(222, 220, 235, 228)),
+                Foreground = FreezeBrush(Color.FromArgb(228, 236, 230, 222)),
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(0, 1, 0, 1)
             };
@@ -2610,8 +3146,8 @@ namespace GTA6Launcher {
             var wrap = new Border {
                 Height = 33,
                 CornerRadius = new CornerRadius(9),
-                Background = FreezeBrush(Color.FromArgb(156, 3, 6, 5)),
-                BorderBrush = FreezeBrush(Color.FromArgb(38, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(164, 8, 8, 13)),
+                BorderBrush = FreezeBrush(Color.FromArgb(44, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(10, 0, 10, 0)
             };
@@ -2619,7 +3155,7 @@ namespace GTA6Launcher {
             badgeLabel = new TextBlock {
                 Text = tagText,
                 FontSize = 10,
-                Foreground = FreezeBrush(Color.FromArgb(205, 184, 245, 220)),
+                Foreground = FreezeBrush(Color.FromArgb(215, 252, 231, 174)),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 0, 0, 0)
             };
@@ -2632,8 +3168,8 @@ namespace GTA6Launcher {
                 Foreground = FreezeBrush(ColPlat1),
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                CaretBrush = FreezeBrush(ColEmeraldBright),
-                SelectionBrush = FreezeBrush(Color.FromArgb(120, 20, 140, 94)),
+                CaretBrush = FreezeBrush(ColGoldBright),
+                SelectionBrush = FreezeBrush(Color.FromArgb(120, 201, 150, 58)),
                 VerticalContentAlignment = VerticalAlignment.Center
             };
             dock.Children.Add(box);
@@ -2643,7 +3179,7 @@ namespace GTA6Launcher {
 
         private static Border CreateHardwareRow(string keyLabel, string initInfo, out TextBlock lblKey, out TextBlock lblTitle, out TextBlock lblSub, out TextBlock lblBadge, bool bottomLine) {
             var row = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(bottomLine ? (byte)24 : (byte)0, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(bottomLine ? (byte)24 : (byte)0, 245, 212, 148)),
                 BorderThickness = new Thickness(0, 0, 0, bottomLine ? 1 : 0),
                 Padding = new Thickness(0, 9, 0, 9)
             };
@@ -2697,7 +3233,7 @@ namespace GTA6Launcher {
 
         private static Border CreateReqRow(string key, string val, out TextBlock tk, out TextBlock tv) {
             var b = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(20, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(20, 245, 212, 148)),
                 BorderThickness = new Thickness(0, 0, 0, 1),
                 Padding = new Thickness(0, 5, 0, 5)
             };
@@ -2721,7 +3257,7 @@ namespace GTA6Launcher {
 
         private static Border CreateKeycapRow(string[] keys, string desc, out TextBlock descBlock, out TextBlock[] capBlocks) {
             var b = new Border {
-                BorderBrush = FreezeBrush(Color.FromArgb(20, 210, 240, 228)),
+                BorderBrush = FreezeBrush(Color.FromArgb(20, 245, 212, 148)),
                 BorderThickness = new Thickness(0, 0, 0, 1),
                 Padding = new Thickness(0, 5, 0, 5)
             };
@@ -2734,7 +3270,7 @@ namespace GTA6Launcher {
                     Padding = new Thickness(6, 2, 6, 2),
                     Margin = new Thickness(0, 0, 4, 0),
                     Background = FreezeBrush(Color.FromArgb(24, 255, 255, 255)),
-                    BorderBrush = FreezeBrush(Color.FromArgb(52, 210, 240, 228)),
+                    BorderBrush = FreezeBrush(Color.FromArgb(52, 245, 212, 148)),
                     BorderThickness = new Thickness(1)
                 };
                 var capTb = new TextBlock {
@@ -2814,8 +3350,8 @@ namespace GTA6Launcher {
         private static void StyleSegButton(Button b, bool active) {
             if (b == null) return;
             if (active) {
-                b.Background = CreateLinearBrush(Color.FromArgb(48, 220, 245, 235), Color.FromArgb(20, 220, 245, 235), 90);
-                b.BorderBrush = FreezeBrush(Color.FromArgb(66, 220, 245, 235));
+                b.Background = CreateLinearBrush(Color.FromArgb(56, 245, 196, 81), Color.FromArgb(24, 168, 85, 247), 90);
+                b.BorderBrush = FreezeBrush(Color.FromArgb(84, 252, 231, 174));
                 b.Foreground = FreezeBrush(Colors.White);
             } else {
                 b.Background = Brushes.Transparent;
@@ -2832,8 +3368,8 @@ namespace GTA6Launcher {
                 FontSize = fontSize,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = FreezeBrush(ColPlat2),
-                Background = FreezeBrush(Color.FromArgb(148, 14, 22, 18)),
-                BorderBrush = FreezeBrush(Color.FromArgb(38, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(158, 16, 15, 24)),
+                BorderBrush = FreezeBrush(Color.FromArgb(44, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
                 Template = CreateRoundedButtonTemplate(height * 0.5)
@@ -2868,8 +3404,8 @@ namespace GTA6Launcher {
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = FreezeBrush(ColPlat1),
-                Background = FreezeBrush(Color.FromArgb(20, 255, 255, 255)),
-                BorderBrush = FreezeBrush(Color.FromArgb(46, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(22, 255, 255, 255)),
+                BorderBrush = FreezeBrush(Color.FromArgb(52, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
                 Template = CreateRoundedButtonTemplate(9)
@@ -2883,15 +3419,15 @@ namespace GTA6Launcher {
                 Padding = new Thickness(28, 0, 28, 0),
                 FontSize = 13.5,
                 FontWeight = FontWeights.Bold,
-                Foreground = FreezeBrush(Color.FromRgb(242, 255, 249)),
-                Background = CreateLinearBrush(Color.FromRgb(26, 110, 78), Color.FromRgb(12, 59, 41), 90),
-                BorderBrush = FreezeBrush(Color.FromArgb(120, 130, 245, 198)),
+                Foreground = FreezeBrush(Color.FromRgb(255, 250, 238)),
+                Background = CreateLinearBrush(Color.FromRgb(166, 118, 38), Color.FromRgb(92, 62, 18), 90),
+                BorderBrush = FreezeBrush(Color.FromArgb(155, 252, 231, 174)),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
                 Template = CreateRoundedButtonTemplate(20)
             };
             if (glow) {
-                b.Effect = new DropShadowEffect { Color = Color.FromRgb(16, 120, 80), BlurRadius = 22, ShadowDepth = 4, Opacity = 0.55 };
+                b.Effect = new DropShadowEffect { Color = Color.FromRgb(215, 160, 56), BlurRadius = 22, ShadowDepth = 4, Opacity = 0.52 };
             }
             return b;
         }
@@ -2903,9 +3439,9 @@ namespace GTA6Launcher {
                 Padding = new Thickness(22, 0, 22, 0),
                 FontSize = 13,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = FreezeBrush(Color.FromArgb(95, 210, 240, 228)),
-                Background = FreezeBrush(Color.FromArgb(12, 255, 255, 255)),
-                BorderBrush = FreezeBrush(Color.FromArgb(36, 210, 240, 228)),
+                Foreground = FreezeBrush(Color.FromArgb(100, 245, 212, 148)),
+                Background = FreezeBrush(Color.FromArgb(14, 255, 255, 255)),
+                BorderBrush = FreezeBrush(Color.FromArgb(40, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
                 Template = CreateRoundedButtonTemplate(20)
@@ -2918,7 +3454,7 @@ namespace GTA6Launcher {
             b.BorderBrush = border;
             b.Foreground = fg;
             b.Effect = glow
-                ? new DropShadowEffect { Color = Color.FromRgb(20, 140, 94), BlurRadius = 22, ShadowDepth = 4, Opacity = 0.45 }
+                ? new DropShadowEffect { Color = ColGoldMid, BlurRadius = 22, ShadowDepth = 4, Opacity = 0.48 }
                 : null;
         }
 
@@ -2930,7 +3466,7 @@ namespace GTA6Launcher {
             track.SetValue(Border.HeightProperty, 20.0);
             track.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
             track.SetValue(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(36, 255, 255, 255)));
-            track.SetValue(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(44, 210, 240, 228)));
+            track.SetValue(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(52, 245, 212, 148)));
             track.SetValue(Border.BorderThicknessProperty, new Thickness(1));
 
             var thumb = new FrameworkElementFactory(typeof(Border));
@@ -2938,7 +3474,7 @@ namespace GTA6Launcher {
             thumb.SetValue(Border.WidthProperty, 14.0);
             thumb.SetValue(Border.HeightProperty, 14.0);
             thumb.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
-            thumb.SetValue(Border.BackgroundProperty, FreezeBrush(Color.FromRgb(232, 240, 236)));
+            thumb.SetValue(Border.BackgroundProperty, FreezeBrush(Color.FromRgb(245, 240, 232)));
             thumb.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
             thumb.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
             thumb.SetValue(FrameworkElement.MarginProperty, new Thickness(2, 0, 0, 0));
@@ -2946,8 +3482,8 @@ namespace GTA6Launcher {
             tmpl.VisualTree = track;
 
             var chkTrig = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
-            chkTrig.Setters.Add(new Setter(Border.BackgroundProperty, FreezeBrush(ColEmeraldMid), "trk"));
-            chkTrig.Setters.Add(new Setter(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(145, 44, 230, 155)), "trk"));
+            chkTrig.Setters.Add(new Setter(Border.BackgroundProperty, FreezeBrush(ColGoldMid), "trk"));
+            chkTrig.Setters.Add(new Setter(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(165, 245, 196, 81)), "trk"));
             chkTrig.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(20, 0, 0, 0), "th"));
             tmpl.Triggers.Add(chkTrig);
 
@@ -2976,7 +3512,7 @@ namespace GTA6Launcher {
             const string xaml =
                 "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Slider'>" +
                 "  <Grid VerticalAlignment='Center'>" +
-                "    <Border Height='4' CornerRadius='2' Background='#2E D2F0E4' VerticalAlignment='Center'/>" +
+                "    <Border Height='4' CornerRadius='2' Background='#2EF5D494' VerticalAlignment='Center'/>" +
                 "    <Track x:Name='PART_Track' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>" +
                 "      <Track.DecreaseRepeatButton>" +
                 "        <RepeatButton Command='Slider.DecreaseLarge' Focusable='False'>" +
@@ -2985,8 +3521,9 @@ namespace GTA6Launcher {
                 "              <Border Height='4' CornerRadius='2' VerticalAlignment='Center'>" +
                 "                <Border.Background>" +
                 "                  <LinearGradientBrush StartPoint='0,0' EndPoint='1,0'>" +
-                "                    <GradientStop Color='#148C5E' Offset='0'/>" +
-                "                    <GradientStop Color='#2CE69B' Offset='1'/>" +
+                "                    <GradientStop Color='#C9963A' Offset='0'/>" +
+                "                    <GradientStop Color='#F5C451' Offset='0.65'/>" +
+                "                    <GradientStop Color='#A855F7' Offset='1'/>" +
                 "                  </LinearGradientBrush>" +
                 "                </Border.Background>" +
                 "              </Border>" +
@@ -3007,7 +3544,7 @@ namespace GTA6Launcher {
                 "        <Thumb Width='14' Height='14' Focusable='False'>" +
                 "          <Thumb.Template>" +
                 "            <ControlTemplate TargetType='Thumb'>" +
-                "              <Border Width='14' Height='14' CornerRadius='7' Background='#EDF3F0' BorderBrush='#2CE69B' BorderThickness='2'/>" +
+                "              <Border Width='14' Height='14' CornerRadius='7' Background='#FFF6DE' BorderBrush='#F5C451' BorderThickness='2'/>" +
                 "            </ControlTemplate>" +
                 "          </Thumb.Template>" +
                 "        </Thumb>" +
@@ -3015,7 +3552,7 @@ namespace GTA6Launcher {
                 "    </Track>" +
                 "  </Grid>" +
                 "</ControlTemplate>";
-            sld.Template = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(xaml.Replace("#2E D2F0E4", "#2ED2F0E4"));
+            sld.Template = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(xaml);
             return sld;
         }
 
@@ -3034,7 +3571,7 @@ namespace GTA6Launcher {
                     "              <Thumb>" +
                     "                <Thumb.Template>" +
                     "                  <ControlTemplate TargetType='Thumb'>" +
-                    "                    <Border CornerRadius='4' Margin='1,2,1,2' Background='#3AD2F0E4'/>" +
+                    "                    <Border CornerRadius='4' Margin='1,2,1,2' Background='#40F5D494'/>" +
                     "                  </ControlTemplate>" +
                     "                </Thumb.Template>" +
                     "              </Thumb>" +
@@ -3062,8 +3599,8 @@ namespace GTA6Launcher {
                 Height = 32,
                 FontSize = 12,
                 Foreground = FreezeBrush(ColPlat1),
-                Background = FreezeBrush(Color.FromArgb(164, 3, 6, 5)),
-                BorderBrush = FreezeBrush(Color.FromArgb(42, 210, 240, 228)),
+                Background = FreezeBrush(Color.FromArgb(164, 8, 8, 13)),
+                BorderBrush = FreezeBrush(Color.FromArgb(48, 245, 212, 148)),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand
             };
@@ -3084,8 +3621,8 @@ namespace GTA6Launcher {
             var tgTmpl = new ControlTemplate(typeof(ToggleButton));
             var tgBd = new FrameworkElementFactory(typeof(Border));
             tgBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(9));
-            tgBd.SetValue(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(164, 3, 6, 5)));
-            tgBd.SetValue(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(42, 210, 240, 228)));
+            tgBd.SetValue(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(164, 8, 8, 13)));
+            tgBd.SetValue(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(48, 245, 212, 148)));
             tgBd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
             var arrow = new FrameworkElementFactory(typeof(TextBlock));
             arrow.SetValue(TextBlock.TextProperty, "▼");
@@ -3119,8 +3656,8 @@ namespace GTA6Launcher {
             dropBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
             dropBd.SetValue(Border.MarginProperty, new Thickness(0, 4, 0, 0));
             dropBd.SetValue(Border.PaddingProperty, new Thickness(4));
-            dropBd.SetValue(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(245, 9, 16, 13)));
-            dropBd.SetValue(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(62, 210, 240, 228)));
+            dropBd.SetValue(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(248, 13, 12, 20)));
+            dropBd.SetValue(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(68, 245, 212, 148)));
             dropBd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
             dropBd.SetBinding(FrameworkElement.MinWidthProperty, new System.Windows.Data.Binding("ActualWidth") { RelativeSource = System.Windows.Data.RelativeSource.TemplatedParent });
 
@@ -3147,11 +3684,11 @@ namespace GTA6Launcher {
             itemTmpl.VisualTree = ibd;
 
             var hi = new Trigger { Property = ComboBoxItem.IsHighlightedProperty, Value = true };
-            hi.Setters.Add(new Setter(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(44, 44, 230, 155)), "ibd"));
+            hi.Setters.Add(new Setter(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(48, 245, 196, 81)), "ibd"));
             itemTmpl.Triggers.Add(hi);
 
             var sel = new Trigger { Property = ComboBoxItem.IsSelectedProperty, Value = true };
-            sel.Setters.Add(new Setter(Control.ForegroundProperty, FreezeBrush(ColEmeraldBright)));
+            sel.Setters.Add(new Setter(Control.ForegroundProperty, FreezeBrush(ColGoldBright)));
             itemStyle.Triggers.Add(sel);
 
             itemStyle.Setters.Add(new Setter(Control.ForegroundProperty, FreezeBrush(ColPlat1)));
@@ -3166,6 +3703,7 @@ namespace GTA6Launcher {
         // =========================================================================
         internal void InjectDemoUiStateForVerification(string mode) {
             _activeDemoMode = mode;
+            if (_snapFxHost != null) _snapFxHost.Clear();
             if (string.Equals(mode, "ready", StringComparison.OrdinalIgnoreCase)) {
                 _hasActiveError = false;
                 _activeErrorText = "";
@@ -3187,7 +3725,7 @@ namespace GTA6Launcher {
                 _diskTone = UiSemanticTone.Success;
                 _updatingPaths = true;
                 _txtSource.Text = @"D:\Games\Origin_1.0.2.1";
-                _txtOutput.Text = @"E:\doomsday";
+                _txtOutput.Text = @"E:\Snap";
                 _updatingPaths = false;
                 _lblSourceStatus.Text = LauncherStrings.T("demo.src.ok");
                 _lblSourceStatus.Foreground = FreezeBrush(ColEmeraldBright);
@@ -3223,6 +3761,48 @@ namespace GTA6Launcher {
                 _lblTelRam.Text = "32 GB RAM";
                 _lblTelDisk.Text = @"E:\ NVMe 642.8 GB";
                 SwitchTab(LauncherTab.Home, false);
+            } else if (string.Equals(mode, "shatter", StringComparison.OrdinalIgnoreCase)) {
+                InjectDemoUiStateForVerification("ready");
+                _activeDemoMode = "shatter";
+                _busy = true;
+                SetConvertingVisualMode(true);
+                // Show right-to-left fracturing medallion dissolving into shards as the glowing progress ring emerges
+                if (_btnSnapCenter != null) {
+                    _btnSnapCenter.Visibility = Visibility.Visible;
+                    _btnSnapCenter.Opacity = 0.56;
+                    var dissolveMask = new LinearGradientBrush { StartPoint = new Point(0.0, 0.72), EndPoint = new Point(0.88, 0.22) };
+                    dissolveMask.GradientStops.Add(new GradientStop(Color.FromArgb(215, 255, 255, 255), 0.0));
+                    dissolveMask.GradientStops.Add(new GradientStop(Color.FromArgb(135, 255, 255, 255), 0.42));
+                    dissolveMask.GradientStops.Add(new GradientStop(Color.FromArgb(16, 255, 255, 255), 0.70));
+                    dissolveMask.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 1.0));
+                    dissolveMask.Freeze();
+                    _btnSnapCenter.OpacityMask = dissolveMask;
+                }
+                if (_lblSnapCenterTitle != null) _lblSnapCenterTitle.Visibility = Visibility.Hidden;
+                if (_lblSnapCenterSub != null) _lblSnapCenterSub.Visibility = Visibility.Hidden;
+                _lblHomeEyebrow.Text = "SNAP DISINTEGRATION · DAG PARALLEL PIPELINE ACTIVE";
+                _lblConvertingPct.Text = "38.0%";
+                _lblStepStatus.Text = LauncherStrings.T("demo.conv.status");
+                _lblTiming.Text = LauncherStrings.T("demo.conv.timing");
+                _lblDockMeta.Text = LauncherStrings.T("home.dock.meta.resumable");
+                _btnConvert.Content = LauncherStrings.F("home.btn.converting_pct", "38.0%");
+                _btnConvert.IsEnabled = false;
+                _btnPlay.IsEnabled = false;
+                StylePrimaryActionButtons(false, false, false, true);
+                double[] prog = new double[] { 0, 1.0, 0.48, 0.65, 0.18, 0.0, 0.0, 0.0, 0.0 };
+                string[] act = new string[] { null, null, "RPF9", "TTPF", "G6RG", null, null, null, null };
+                _currentProgressPermille = 380;
+                UpdateStepFilamentsUi(prog, act);
+                UpdateEclipseProgressArc(380, true);
+                _recentLogs.Clear();
+                _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log1"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log2"));
+                _recentLogs.Enqueue(LauncherStrings.T("demo.conv.log3"));
+                RefreshInlineLogPreview();
+                SwitchTab(LauncherTab.Home, false);
+                if (_snapFxHost != null) {
+                    _snapFxHost.RenderStaticFrame(EclipseCenterX, EclipseCenterY, SnapButtonRadius, 0.34);
+                }
             } else if (string.Equals(mode, "converting", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("ready");
                 _activeDemoMode = "converting";

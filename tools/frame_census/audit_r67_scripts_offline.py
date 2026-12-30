@@ -635,7 +635,7 @@ def inspect_native_handler_timers(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--xbox-exe", default=os.environ.get("GTA6_XBOX_ORIG_EXE", "game_scarlett_master.exe"))
-    ap.add_argument("--pc-exe", default=r"assets\doomsday.exe")
+    ap.add_argument("--pc-exe", default=r"assets\snap.exe")
     ap.add_argument("--live-natives", default=None, help="Optional probe_r67_all4_live.py summary JSON with live native RVA table")
     ap.add_argument("--out-json", default=r"<repo>\build\runs\r67_f14_f16_f17_f18\analysis\r67_scripts_inventory.json")
     args = ap.parse_args()

@@ -122,7 +122,7 @@
 - **`pe_relinker` 2-pass 逐字节确定性**：
   - `auto`：`83C74B0719F4F91FE17119170FAC5DC5F2B81C43565F63B46C0F76A15262DCCE`（pass1 == pass2）
   - `compat`（Intel i5-12490F 用）：`9BD9BDE2593384B5B8970CC271AD0E147D8D5C8CA7CE70A5D79BE275070407C4`（pass1 == pass2）
-- **Wave32 WARP 75 s Debug + GBV 门禁**（`build/doomsday_native_warp_perf_sprint_final_75s.log`，`WinSta0\gta6-bench HDESK+PEB`）：`ExitCode=0`、`D3D12_DEBUG_SUMMARY: total=0 distinct_ids=0`、`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`（已恢复 Wave64 `assets/shaders.rpf`）。
+- **Wave32 WARP 75 s Debug + GBV 门禁**（`build/snap_native_warp_perf_sprint_final_75s.log`，`WinSta0\gta6-bench HDESK+PEB`）：`ExitCode=0`、`D3D12_DEBUG_SUMMARY: total=0 distinct_ids=0`、`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`（已恢复 Wave64 `assets/shaders.rpf`）。
 - **`python tools/arch_guard/bridge_guard.py --report --check-inventory`（`exit 0`）**：
   - `runtime/ 总行数: 121124`（`minidump.rs=183, native=95983, platform=24958`）
   - `桥特征标记总数: 5`（`DepthUavBlitter: 5`，0 新增）
@@ -159,7 +159,7 @@
 
 ### 6.3 RTX 4060 Ti 16 GB + i5-12490F（租机 `nvgpu`，Win10，1440p 1:1，全量预热零冷编）
 
-- **全量 PSO 预热（非 `--hot-only`）**：部署 `doomsday_compat.exe` + Wave32 `shaders.w32.rpf`（仅 `ActivateRays` 变更）后执行 `--prewarm-pso --fresh`，全量 **`96,376 / 96,376`**（CS `2,566` + Mesh `23,458` + Gfx `70,352`）`failed=0`，耗时 `671.9 s`，`pso_cache_w32_v6.bin = 687.12 MiB`（`720,498,940 B`），`NV_PerDriver_DXCache 489.34M → 681.34M (+192.00M)`，`PREWARM_SELFCHECK_VERDICT = PASS_FAST (60/60 hits, 0 miss, +0.00M)`，`remaining_device_refs=0`。
+- **全量 PSO 预热（非 `--hot-only`）**：部署 `snap_compat.exe` + Wave32 `shaders.w32.rpf`（仅 `ActivateRays` 变更）后执行 `--prewarm-pso --fresh`，全量 **`96,376 / 96,376`**（CS `2,566` + Mesh `23,458` + Gfx `70,352`）`failed=0`，耗时 `671.9 s`，`pso_cache_w32_v6.bin = 687.12 MiB`（`720,498,940 B`），`NV_PerDriver_DXCache 489.34M → 681.34M (+192.00M)`，`PREWARM_SELFCHECK_VERDICT = PASS_FAST (60/60 hits, 0 miss, +0.00M)`，`remaining_device_refs=0`。
 - **全部 6/6 趟 1440p 1:1 跑测（`WinSta0\gta6-bench`，PRE/POST HC `0`、`fg_fresh_pso = 0 (0/0/0)`、`d3d12_errors = 0`）**：
 
 | 场景（RTX 4060 Ti 1440p 1:1） | 对照基线（`lowframe_20261224` 原始 / 去冷编） | **本轮终态（`7b4eff7`，全 0 冷编）** | `p50` / `p99` | **1% low (`ms`, 倍率)** | `max` | 备注 |

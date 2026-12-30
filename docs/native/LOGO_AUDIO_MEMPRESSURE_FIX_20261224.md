@@ -1,12 +1,12 @@
 # R 星 Logo 开场加速 / 音频撕裂根治 / `MEM_PRESSURE` 高频震荡修复报告（2026-12-24）
 
-> **目标与边界**：基于 `doomsday 0.0.11`（`83b1c12`）实机手玩归档 `build/playtests/session_20261224_223231`（27.5 分钟）中用户确认的 3 项问题（① 开场 R 星 Logo 5.75× 加速；② 44.1 kHz / 48 kHz 音频撕裂；③ `MEM_PRESSURE` `NORMAL ↔ MODERATE` 高频震荡），实施纯 Windows / D3D12 原生修复。坚持**零新增运行时桥、零伪造音频/静音补帧、零画质/采样率/混响降级、不要求用户修改系统音频采样率**。本轮**仅提交本地 `master`、未推 GitHub、未发版**。
+> **目标与边界**：基于 `snap 0.0.11`（`83b1c12`）实机手玩归档 `build/playtests/session_20261224_223231`（27.5 分钟）中用户确认的 3 项问题（① 开场 R 星 Logo 5.75× 加速；② 44.1 kHz / 48 kHz 音频撕裂；③ `MEM_PRESSURE` `NORMAL ↔ MODERATE` 高频震荡），实施纯 Windows / D3D12 原生修复。坚持**零新增运行时桥、零伪造音频/静音补帧、零画质/采样率/混响降级、不要求用户修改系统音频采样率**。本轮**仅提交本地 `master`、未推 GitHub、未发版**。
 
 ---
 
 ## 1. 基线、回滚标签与提交链
 
-- **回滚标签**：`pre-0.0.12-fixes` = `83b1c12`（`doomsday 0.0.11` 洁净基线）
+- **回滚标签**：`pre-0.0.12-fixes` = `83b1c12`（`snap 0.0.11` 洁净基线）
 - **提交链（小步分类提交，全部在 `<repo>` `master`）**：
   1. **`8612b82`**（`平台服务 / 测试`）：修复 `BinkHandle +0x11c` 越界读与 `gta6_pc_video_pause(bink, 0)` 无条件清零帧时钟导致的开场 Logo 5.75× 加速，改用无漂移单调截止时钟 `BinkPacing`，补 2 项单测。
   2. **`fa2a08e`**（`平台服务 / EXE 改写 / 诊断 / 测试`）：`pe_relinker` 空间音频环由 4 块扩至 12 块（`4,096 → 12,288 B`，`21.33 → 64.00 ms`）并挂接第二路径 `audSpatialFill` P2 诊断探针（`0x043ae49d`）；`pc_audio.rs` 补齐 P1/P2/合计数/混音 CPU%/`retire_async` 诊断、将 Opus 槽退役改为非阻塞异步释放、使多核工作池亲和掩码避开音频 `TIME_CRITICAL` 独占核（16 线程下排除 CPU 13 `0x2000` → `0xdfff`）；同步 `gta6_platform.def` 与 `bridge_inventory_items.md`，补 3 项单测。
@@ -57,7 +57,7 @@
 
 ### 2.4 顺带修复：SEH 写转储期间看门狗误报 `0xDEAD6902`（`87df76d`）
 
-- 首次 RX 9070 Run 1 在 `t=72.2s` 偶遇既有间歇性 RAGE 崩溃（`0xc0000005 @ doomsday.exe+0x247480c`，RAGE 4096 槽延迟退役环 `[0x075d5b50]` 空虚表，已记录于 [`A2_AUDIO_MIXER_FIX_20261224.md`](A2_AUDIO_MIXER_FIX_20261224.md) §7）。`MiniDumpWriteDump` 挂起游戏全部线程约 4 秒写转储时，`gpu_watchdog` 按常规 3 秒阈误报为 `gpu_wd_thread_blocked (0xDEAD6902)` 熔断（POST `gpu_healthcheck 0.05 ms PASS`，GPU 本身未卡死）。
+- 首次 RX 9070 Run 1 在 `t=72.2s` 偶遇既有间歇性 RAGE 崩溃（`0xc0000005 @ snap.exe+0x247480c`，RAGE 4096 槽延迟退役环 `[0x075d5b50]` 空虚表，已记录于 [`A2_AUDIO_MIXER_FIX_20261224.md`](A2_AUDIO_MIXER_FIX_20261224.md) §7）。`MiniDumpWriteDump` 挂起游戏全部线程约 4 秒写转储时，`gpu_watchdog` 按常规 3 秒阈误报为 `gpu_wd_thread_blocked (0xDEAD6902)` 熔断（POST `gpu_healthcheck 0.05 ms PASS`，GPU 本身未卡死）。
 - 按 `AGENTS.md §6.4` 先修代码再复测：[safety.rs](runtime/native/src/safety.rs#L1724-L1740) 在 `handle_platform_blackbox_capture(kind == 1)` 进入转储前设置 `WATCHDOG_EXITING = true` 与 `SUBMISSION_FROZEN = true`，让 `MiniDumpWriteDump` 走已有的 8 秒退场兜底（正常运行时 3 秒 GPU/Present/`DeviceRemoved` 熔断规则零改动），随后先过 Wave32 WARP 75s Debug+GBV 与全量单测，再完成 8/8 趟 RX 9070 实测（0 崩溃、0 熔断）。
 
 ---
@@ -67,10 +67,10 @@
 | 门禁项 | 结果 | 关键证据 |
 |---|---|---|
 | Rust 5-crate 单测 | **225 / 225 PASS** | `gta6_native --lib` **91/91**、`gta6_platform` **47/47**（含 2 项新 `pc_bink` + 3 项新/改 `pc_audio` 单测）、`pe_relinker` **33/33**、`rpf9_cooker --release` **46/46**、`bink_cooker` **8/8** |
-| `pe_relinker` 2-pass 确定性 | **逐字节一致** | `--cpu-profile auto`: `83C74B0719F4F91FE17119170FAC5DC5F2B81C43565F63B46C0F76A15262DCCE`（与 `assets/doomsday.exe` 一致）；`--cpu-profile compat`: `9BD9BDE2593384B5B8970CC271AD0E147D8D5C8CA7CE70A5D79BE275070407C4` |
-| `doomsday_platform.dll` `fmaf` 审计 | **0 命中** | `total_imports=148, fma_hits=0 []` |
+| `pe_relinker` 2-pass 确定性 | **逐字节一致** | `--cpu-profile auto`: `83C74B0719F4F91FE17119170FAC5DC5F2B81C43565F63B46C0F76A15262DCCE`（与 `assets/snap.exe` 一致）；`--cpu-profile compat`: `9BD9BDE2593384B5B8970CC271AD0E147D8D5C8CA7CE70A5D79BE275070407C4` |
+| `snap_platform.dll` `fmaf` 审计 | **0 命中** | `total_imports=148, fma_hits=0 []` |
 | `bridge_guard.py --report --check-inventory` | **PASS (`exit 0`)** | `runtime/` 总行数 **`120,422`**（`minidump=183, native=95,297, platform=24,942`）；**桥特征标记总数 `5`**（`DepthUavBlitter: 5`，**0 新增**）；`虚拟盘符桥=0`；`Xbox 风格导出=0`；EXE 补丁 **`1,399`**（`4B 358 / 5B 1399`）；`R2 剩余=2 (R2-07, R2-09)` |
-| Wave32 WARP 75s Debug+GBV（隐藏桌面） | **PASS (`ExitCode=0`)** | 日志 `build/doomsday_native_warp_fix_logo_audio_memp_r2_75s.log`；`WinSta0\gta6-bench (verified=HDESK+PEB)`；`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`；`D3D12_DEBUG_SUMMARY: total=0 distinct_ids=0 warp_id622_wave32_gt4=0`；测试后已恢复 Wave64 `assets/shaders.rpf` 与 `pc_rpf9_signatures.tsv`、删除 `build/WARP_ONLY` |
+| Wave32 WARP 75s Debug+GBV（隐藏桌面） | **PASS (`ExitCode=0`)** | 日志 `build/snap_native_warp_fix_logo_audio_memp_r2_75s.log`；`WinSta0\gta6-bench (verified=HDESK+PEB)`；`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`；`D3D12_DEBUG_SUMMARY: total=0 distinct_ids=0 warp_id622_wave32_gt4=0`；测试后已恢复 Wave64 `assets/shaders.rpf` 与 `pc_rpf9_signatures.tsv`、删除 `build/WARP_ONLY` |
 
 ---
 
@@ -131,9 +131,9 @@
 
 ## 5. 给用户的手测清单
 
-1. **开场 R 星 Logo**：正常启动游戏，目测 R 星 Logo 动画完整播放 **~15 秒**（不再 2–3 秒快进播完），随后主菜单与新开局/读档过场流畅衔接；可在 `doomsday.log` 中搜索 `BinkClose(3759b798a55e` 核对 `last_frame=450/450, dur=14.9xxs`。
-2. **声音撕裂复测（无需修改系统 44.1 kHz 设置）**：保持 UR22mkII 默认 44.1 kHz，分别在①新开局/对话过场、②市中心密集行人/车流步行、③高速驾车切换电台与引擎轰鸣中听感复核是否还有偶发“咔哒/撕裂”爆音；如需量化复查可临时带 `GTA6_DIAG_AUDIO=1` 启动，查 `doomsday.log` 中 `spatial=(... skips=0 margin_min_b=...)` 确认 `skips=0` 且 `margin_min_b` 保持在 `6,000+ B` 区间。
-3. **长时间游玩 `MEM_PRESSURE` 无震荡**：连续游玩 15–30 分钟（跨区驾车/进出室内），打开 `doomsday_native.log` 搜索 `MEM_PRESSURE`，在 16 GB 显存 + 充裕系统内存下应为 **0 次**或仅在真实显存/内存吃紧时偶发，不再出现每 3–7 秒 `NORMAL ↔ MODERATE` 来回横跳。
+1. **开场 R 星 Logo**：正常启动游戏，目测 R 星 Logo 动画完整播放 **~15 秒**（不再 2–3 秒快进播完），随后主菜单与新开局/读档过场流畅衔接；可在 `snap.log` 中搜索 `BinkClose(3759b798a55e` 核对 `last_frame=450/450, dur=14.9xxs`。
+2. **声音撕裂复测（无需修改系统 44.1 kHz 设置）**：保持 UR22mkII 默认 44.1 kHz，分别在①新开局/对话过场、②市中心密集行人/车流步行、③高速驾车切换电台与引擎轰鸣中听感复核是否还有偶发“咔哒/撕裂”爆音；如需量化复查可临时带 `GTA6_DIAG_AUDIO=1` 启动，查 `snap.log` 中 `spatial=(... skips=0 margin_min_b=...)` 确认 `skips=0` 且 `margin_min_b` 保持在 `6,000+ B` 区间。
+3. **长时间游玩 `MEM_PRESSURE` 无震荡**：连续游玩 15–30 分钟（跨区驾车/进出室内），打开 `snap_native.log` 搜索 `MEM_PRESSURE`，在 16 GB 显存 + 充裕系统内存下应为 **0 次**或仅在真实显存/内存吃紧时偶发，不再出现每 3–7 秒 `NORMAL ↔ MODERATE` 来回横跳。
 
 ---
 
@@ -142,4 +142,4 @@
 1. **1440p §4 三线性能目标尚未全面达标**：RX 9070 1440p 1:1 最高画质下，`city_1209` / `drive` 平均耗时（`18.32–19.24 ms`，GPU Busy `~17.27 ms`）与 1% low 倍率（`1.397×–1.684×`）尚未全面达到 `≤16.67 ms` 与 `≤1.25×` 目标（本轮为三项 Bug 修复轮，非性能冲刺轮）。
 2. **跨环境真机复验范围**：本轮未租用 Win10 / RTX 4060 Ti 机器，也未在真实 8 GB 显存或 16 GB 物理内存低配机上实机跑 `MEM_PRESSURE` 压力触发（低显存/紧内存保护分支目前由 `mem_pressure.rs` 单元测试覆盖，8/12 GB 真机长跑保护与 48 kHz 端点真机复核待后续发版前/反馈包实证）。
 3. **16 核独占 1 核对满载 CPU 场景的微小权衡**：将多核工作池从 16 逻辑核收窄至 15 核以保障音频零欠载，在宿主机后台无额外重负载时影响极小，但当宿主机同时跑高 CPU 前台程序（如本轮测试期 `msedge+todesk` 占 29%）时，`city_1209` CPU 侧 1% low 仍有波动；后续若再做低帧专项可在洁净桌面下对比 15 核与 16 核差值。
-4. **既有偶发 RAGE `0x0247480c` 崩溃未在本轮根治**：首次 Run 1 偶遇一次既有的 RAGE 延迟退役环空虚表崩溃（`doomsday.exe+0x247480c`，见 `A2_AUDIO_MIXER_FIX_20261224.md` §7），本轮修复了崩溃写转储误报看门狗的问题（`87df76d`），随后 8/8 趟真卡均未复现（0 崩溃），但该 RAGE 引擎侧偶发竞态本身仍列为既有待查项。
+4. **既有偶发 RAGE `0x0247480c` 崩溃未在本轮根治**：首次 Run 1 偶遇一次既有的 RAGE 延迟退役环空虚表崩溃（`snap.exe+0x247480c`，见 `A2_AUDIO_MIXER_FIX_20261224.md` §7），本轮修复了崩溃写转储误报看门狗的问题（`87df76d`），随后 8/8 趟真卡均未复现（0 崩溃），但该 RAGE 引擎侧偶发竞态本身仍列为既有待查项。

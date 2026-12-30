@@ -5,9 +5,14 @@
 //   RTDIR_TEMPORAL = 1 (TemporalHQ)        | 0 (HQ)
 //   RTDIR_RPP_DIV  = 1 | 2 | 4 | 8
 //
-// Root-cause fix: replaces Xbox binary shaders that ignored non-opaque meshlet
-// alpha-cutout candidates (mat.w0 & 0x100, cls=0: sign poles, fences, railings)
-// with true per-triangle barycentric UV + diffuse alpha-cutout evaluation.
+// Root-cause fix & RDNA4/Wave32 optimizations:
+//   - Replaces Xbox binary shaders that ignored non-opaque meshlet alpha-cutout
+//     candidates (mat.w0 & 0x100, cls=0: sign poles, fences, railings) with true
+//     per-triangle barycentric UV + diffuse alpha-cutout evaluation.
+//   - Single unified Near RayQuery pass loop (1x inline cutout, lower VGPRs).
+//   - Zero extra LDS (2048 B RT stack only -> 32 waves/CU), zero .rodata LUT.
+//   - Deferred surface/normal decode (skipped for back-facing non-SSS pixels).
+//   - Lane-local min/max uniformity tracking + 1 writer per 8x8 tile UAV.
 // ============================================================================
 
 #include "rtdir_common.hlsli"
@@ -67,27 +72,27 @@ static const uint SLOT_UD1_SUN_CLOUD     = 13u;
 static const uint SLOT_UD1_SUN_BASIS     = 15u;
 #endif
 
-// 29-entry GBuffer material ID -> feature flags LUT (ud0[30].a * 255 & 31)
-static const uint kMatFlagsLut[32] =
+// Zero-.rodata subpixel traversal offsets inside each thread's block
+static inline uint2 rtdir_sub_offset(uint idx)
 {
-    0u, 1u, 4u, 2u, 64u, 16u, 128u, 8u,
-    4096u, 512u, 16384u, 32768u, 98304u, 5u, 32769u, 98305u,
-    3u, 4097u, 12u, 44u, 10u, 1058u, 1570u, 576u,
-    32832u, 33280u, 135168u, 135184u, 262144u, 8224u, 0u, 0u
-};
-
-// Subpixel traversal offsets inside each thread's block
 #if RTDIR_RPP_DIV == 2
-static const uint2 kSubOffsets2[2] = { uint2(0u, 0u), uint2(0u, 1u) };
+    return uint2(0u, idx & 1u);
 #elif RTDIR_RPP_DIV == 4
-static const uint2 kSubOffsets4[4] = { uint2(0u, 0u), uint2(1u, 1u), uint2(0u, 1u), uint2(1u, 0u) };
+    // (0,0), (1,1), (0,1), (1,0)
+    uint i = idx & 3u;
+    uint x = (i == 1u || i == 3u) ? 1u : 0u;
+    uint y = (i == 1u || i == 2u) ? 1u : 0u;
+    return uint2(x, y);
 #elif RTDIR_RPP_DIV == 8
-static const uint2 kSubOffsets8[8] =
-{
-    uint2(0u, 0u), uint2(0u, 2u), uint2(1u, 1u), uint2(1u, 3u),
-    uint2(0u, 1u), uint2(0u, 3u), uint2(1u, 0u), uint2(1u, 2u)
-};
+    // (0,0), (0,2), (1,1), (1,3), (0,1), (0,3), (1,0), (1,2)
+    uint i = idx & 7u;
+    uint x = ((i >> 1) & 1u);
+    uint y = ((i & 1u) << 1) | (((i >> 1) ^ (i >> 2)) & 1u);
+    return uint2(x, y);
+#else
+    return uint2(0u, 0u);
 #endif
+}
 
 struct ViewParams
 {
@@ -134,6 +139,25 @@ static inline float3 rtdir_frustum_dir(ViewParams vp, float2 uv)
         mad(vp.row_z.x, ndc_x, mad(vp.row_z.y, ndc_y, vp.row_z.z)));
 }
 
+struct PrevReprojParams
+{
+    float3 pm0;
+    float3 pm1;
+    float3 pm2;
+    float3 cam_delta;
+};
+
+static inline PrevReprojParams rtdir_load_prev_reproj(uint ud0_bytes)
+{
+    ByteAddressBuffer rt_cb = rage_raw_srv(ud0_bytes, 70u);
+    PrevReprojParams pr;
+    pr.pm0       = asfloat(rt_cb.Load3(0u));
+    pr.pm1       = asfloat(rt_cb.Load3(16u));
+    pr.pm2       = asfloat(rt_cb.Load3(32u));
+    pr.cam_delta = asfloat(rt_cb.Load3(48u));
+    return pr;
+}
+
 struct TraceResult
 {
     float vis;
@@ -142,8 +166,8 @@ struct TraceResult
     bool  is_foliage_hit;
 };
 
-// Trace a single directional shadow ray through Near (with backface self-shadow
-// pass-through re-trace) and Far TLASes, with full alpha-cutout evaluation.
+// Trace a single directional shadow ray through Near (unified 2-pass loop for
+// backface self-shadow pass-through) and Far TLASes, with full alpha-cutout.
 static inline TraceResult rtdir_trace_sun_ray(
     uint   ud0_bytes,
     float3 origin,
@@ -163,122 +187,83 @@ static inline TraceResult rtdir_trace_sun_ray(
         return res;
     }
 
-    bool   hit_any   = false;
-    float  hit_t     = 4096.0f;
-    float2 hit_bary  = float2(0.0f, 0.0f);
-    uint   hit_mat   = 0u;
-    uint   hit_prim  = 0u;
-    bool   hit_front = true;
+    bool   hit_any  = false;
+    float  hit_t    = 4096.0f;
+    float2 hit_bary = float2(0.0f, 0.0f);
+    uint   hit_mat  = 0u;
+    uint   hit_prim = 0u;
 
-    // 1) Primary Near TLAS trace (mask 229 = 0xE5, non-opaque evaluated)
-    RayDesc ray;
-    ray.Origin    = origin;
-    ray.Direction = ray_dir;
-    ray.TMin      = safe_tmin;
-    ray.TMax      = 4096.0f;
-
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq_near;
-    rq_near.TraceRayInline(g_tlas_near, RAY_FLAG_NONE, 229u, ray);
-    uint cutout_misses = 0u;
-    uint iter = 0u;
-    while (rq_near.Proceed())
+    // 1) Unified Near TLAS trace (pass 0 = primary, pass 1 = optional backface pass-through)
+    float3 cur_origin = origin;
+    [loop]
+    for (uint pass = 0u; pass < 2u; ++pass)
     {
-        if (iter >= 128u)
+        RayDesc ray;
+        ray.Origin    = cur_origin;
+        ray.Direction = ray_dir;
+        ray.TMin      = safe_tmin;
+        ray.TMax      = 4096.0f;
+
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq_near;
+        rq_near.TraceRayInline(g_tlas_near, RAY_FLAG_NONE, 229u, ray);
+        uint cutout_misses = 0u;
+        uint iter = 0u;
+        while (rq_near.Proceed())
         {
-            rq_near.Abort();
+            if (iter >= 128u)
+            {
+                rq_near.Abort();
+                break;
+            }
+            iter += 1u;
+            float cand_t = rq_near.CandidateTriangleRayT();
+            float3 hit_p = mad(cand_t, ray_dir, cur_origin);
+            if (rtdir_eval_non_opaque_candidate(
+                    ud0_bytes,
+                    rq_near.CandidateInstanceContributionToHitGroupIndex(),
+                    rq_near.CandidateGeometryIndex(),
+                    rq_near.CandidatePrimitiveIndex(),
+                    hit_p,
+                    rq_near.CandidateTriangleBarycentrics(),
+                    g_s3_lin_clamp,
+                    g_s2_lin_wrap,
+                    false,
+                    cutout_misses))
+            {
+                rq_near.CommitNonOpaqueTriangleHit();
+            }
+        }
+
+        if (rq_near.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        {
+            hit_any = false;
             break;
         }
-        iter += 1u;
-        float cand_t = rq_near.CandidateTriangleRayT();
-        float3 hit_p = mad(cand_t, ray_dir, origin);
-        if (rtdir_eval_non_opaque_candidate(
-                ud0_bytes,
-                rq_near.CandidateInstanceContributionToHitGroupIndex(),
-                rq_near.CandidateGeometryIndex(),
-                rq_near.CandidatePrimitiveIndex(),
-                hit_p,
-                rq_near.CandidateTriangleBarycentrics(),
-                g_s3_lin_clamp,
-                g_s2_lin_wrap,
-                false,
-                cutout_misses))
-        {
-            rq_near.CommitNonOpaqueTriangleHit();
-        }
-    }
 
-    if (rq_near.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        hit_any   = true;
-        hit_t     = rq_near.CommittedRayT();
-        hit_bary  = rq_near.CommittedTriangleBarycentrics();
-        hit_front = rq_near.CommittedTriangleFrontFace();
-        hit_mat   = (rq_near.CommittedInstanceContributionToHitGroupIndex() & 0x3FFFu)
-                  + (rq_near.CommittedGeometryIndex() & 0xFFFFFFu);
-        hit_prim  = rq_near.CommittedPrimitiveIndex();
+        hit_t    = rq_near.CommittedRayT();
+        hit_bary = rq_near.CommittedTriangleBarycentrics();
+        hit_mat  = (rq_near.CommittedInstanceContributionToHitGroupIndex() & 0x3FFFu)
+                 + (rq_near.CommittedGeometryIndex() & 0xFFFFFFu);
+        hit_prim = rq_near.CommittedPrimitiveIndex();
 
-        // 2) Back-face self-shadow pass-through re-trace when hit_t < 0.4m & (mat.w0 & 0x2000)
-        if (!hit_front && (hit_t < 0.4f))
+        // Back-face self-shadow pass-through re-trace when hit_t < 0.4m & (mat.w0 & 0x2000)
+        if ((pass == 0u) && !rq_near.CommittedTriangleFrontFace() && (hit_t < 0.4f))
         {
             ByteAddressBuffer mat_buf = rage_raw_srv(ud0_bytes, 8u);
             uint w0 = mat_buf.Load(hit_mat * 116u);
             if (((w0 >> 13) & 1u) != 0u)
             {
-                float3 origin2 = mad(hit_t + 0.001f, ray_dir, origin);
-                RayDesc ray2;
-                ray2.Origin    = origin2;
-                ray2.Direction = ray_dir;
-                ray2.TMin      = safe_tmin;
-                ray2.TMax      = 4096.0f;
-
-                RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq_near2;
-                rq_near2.TraceRayInline(g_tlas_near, RAY_FLAG_NONE, 229u, ray2);
-                uint cutout_misses2 = 0u;
-                uint iter2 = 0u;
-                while (rq_near2.Proceed())
-                {
-                    if (iter2 >= 128u)
-                    {
-                        rq_near2.Abort();
-                        break;
-                    }
-                    iter2 += 1u;
-                    float cand_t2 = rq_near2.CandidateTriangleRayT();
-                    float3 hit_p2 = mad(cand_t2, ray_dir, origin2);
-                    if (rtdir_eval_non_opaque_candidate(
-                            ud0_bytes,
-                            rq_near2.CandidateInstanceContributionToHitGroupIndex(),
-                            rq_near2.CandidateGeometryIndex(),
-                            rq_near2.CandidatePrimitiveIndex(),
-                            hit_p2,
-                            rq_near2.CandidateTriangleBarycentrics(),
-                            g_s3_lin_clamp,
-                            g_s2_lin_wrap,
-                            false,
-                            cutout_misses2))
-                    {
-                        rq_near2.CommitNonOpaqueTriangleHit();
-                    }
-                }
-
-                if (rq_near2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                {
-                    hit_any  = true;
-                    hit_t    = rq_near2.CommittedRayT();
-                    hit_bary = rq_near2.CommittedTriangleBarycentrics();
-                    hit_mat  = (rq_near2.CommittedInstanceContributionToHitGroupIndex() & 0x3FFFu)
-                             + (rq_near2.CommittedGeometryIndex() & 0xFFFFFFu);
-                    hit_prim = rq_near2.CommittedPrimitiveIndex();
-                }
-                else
-                {
-                    hit_any = false;
-                }
+                cur_origin = mad(hit_t + 0.001f, ray_dir, origin);
+                hit_any = false;
+                continue;
             }
         }
+
+        hit_any = true;
+        break;
     }
 
-    // 3) Far TLAS opaque trace (mask 160 = 0xA0, CULL_NON_OPAQUE) if Near missed
+    // 2) Far TLAS opaque trace (mask 160 = 0xA0, CULL_NON_OPAQUE) if Near missed
     if (!hit_any)
     {
         float safe_far_tmin = max(far_t_min, 0.0f);
@@ -348,39 +333,86 @@ static inline float rtdir_eval_cloud_shadow(uint ud0_bytes, uint ud1_bytes, floa
     return lerp(tr, edge_params.x, edge_fade);
 }
 
-// Compute pixel shading normal (with detail normal & clearcoat normal blending),
-// SSS amount, SSS profile index, material flags, and geometric normal from ud0[42].
-static inline void rtdir_decode_surface(
-    uint ud0_bytes,
-    ViewParams vp,
+// Fast SSS presence test using only gbuf0.w + gbuf_sp.w (plus gbuf_det.w only for mflags & 8192).
+// Allows skipping geometric normal finite differences & clearcoat/detail blending on back-facing non-SSS pixels.
+static inline float rtdir_quick_sss_amount(
+    uint  ud0_bytes,
     uint2 pix,
-    float2 uv,
-    float3 fdir,
-    float3 base_n,
+    uint  mat_id,
+    uint  mflags,
+    float sp_w,
+    out uint out_mflags)
+{
+    out_mflags = mflags;
+    if ((mflags & 128u) != 0u)
+    {
+        return sp_w;
+    }
+    if ((mflags & 9216u) == 0u)
+    {
+        if ((mflags & 5u) == 5u
+            || (mflags & 32769u) == 32769u
+            || (mflags & 3u) == 3u
+            || (mflags & 4097u) == 4097u
+            || (mflags & 32832u) == 32832u)
+        {
+            return 0.0f;
+        }
+        if ((mflags & 12u) == 12u || (mflags & 10u) == 10u)
+        {
+            if (sp_w > 0.0f) { out_mflags |= 16u; }
+            return sp_w;
+        }
+        if ((mflags & 4096u) != 0u)
+        {
+            return ((mflags & 131088u) == 131088u)
+                ? (float((uint(sp_w * 255.0f) >> 4) & 15u) * (1.0f / 15.0f))
+                : 0.0f;
+        }
+        if ((mflags & 16u) != 0u)
+        {
+            return (mat_id == 27u)
+                ? (float((uint(sp_w * 255.0f) >> 4) & 15u) * (1.0f / 15.0f))
+                : sp_w;
+        }
+        if ((mflags & 16897u) == 0u && mflags != 0u && sp_w > 0.0f)
+        {
+            out_mflags |= 16u;
+            return sp_w;
+        }
+        return 0.0f;
+    }
+    if ((mflags & 8192u) != 0u)
+    {
+        Texture2D<float4> gbuf_det = rtdir_tex2d_f4(ud0_bytes, 58u);
+        out_mflags |= 16u;
+        return gbuf_det.Load(int3(pix, 0)).w;
+    }
+    return 0.0f;
+}
+
+// Deferred full surface decode (called ONLY for pixels that will actually trace a ray).
+// Computes geometric normal (3 depth loads), shading normal (detail/clearcoat), sss_prof, entity_id.
+static inline void rtdir_decode_surface_for_trace(
+    uint       ud0_bytes,
+    ViewParams vp,
+    uint2      pix,
+    float2     uv,
+    float3     fdir,
+    float3     base_n,
+    float4     off_v,
+    float4     sp_v,
+    inout uint mflags,
     out float3 out_shad_n,
     out float3 out_geom_n,
-    out uint   out_mat_flags,
-    out float  out_sss_amount,
     out uint   out_sss_prof,
     out uint   out_entity_id)
 {
-    Texture2D<float4> gbuf0    = rtdir_tex2d_f4(ud0_bytes, 30u);
-    Texture2D<float4> gbuf_off = rtdir_tex2d_f4(ud0_bytes, 43u);
-    Texture2D<float4> gbuf_gz  = rtdir_tex2d_f4(ud0_bytes, 42u);
-    Texture2D<float4> gbuf_sp  = rtdir_tex2d_f4(ud0_bytes, 34u);
-    Texture2D<float4> gbuf_cn  = rtdir_tex2d_f4(ud0_bytes, 36u);
-
-    float  mat_w   = gbuf0.Load(int3(pix, 0)).w;
-    float4 off_v   = gbuf_off.Load(int3(pix, 0));
-    float  gz_raw  = abs(gbuf_gz.Load(int3(pix, 0)).x);
-    float4 sp_v    = gbuf_sp.Load(int3(pix, 0));
-    float4 cn_v    = gbuf_cn.Load(int3(pix, 0));
-
-    uint mat_id = uint(mat_w * 255.0f) & 31u;
-    uint mflags = kMatFlagsLut[mat_id];
+    Texture2D<float4> gbuf_gz = rtdir_tex2d_f4(ud0_bytes, 42u);
     out_entity_id = uint(off_v.z * 255.0f) | (uint(off_v.w * 255.0f) << 8);
 
     // Geometric normal from finite-difference depth (ud0[42])
+    float gz_raw = abs(gbuf_gz.Load(int3(pix, 0)).x);
     float gz_lin = vp.z_num * rcp(vp.z_den_p1 - gz_raw);
     float3 p0 = fdir * gz_lin;
 
@@ -404,75 +436,33 @@ static inline void rtdir_decode_surface(
     float gn_sq = dot(gn, gn);
     out_geom_n  = (gn_sq > 0.0f) ? (gn * rsqrt(gn_sq)) : base_n;
 
-    float3 coat_n  = rtdir_decode_oct12(cn_v.xyz);
-    float  coat_w  = 1.0f - cn_v.w;
-
     float3 shad_n  = base_n;
-    float  sss_amt = sp_v.w;
     uint   sss_prf = 0u;
 
     if ((mflags & 128u) == 0u)
     {
-        Texture2D<float4> gbuf_det = rtdir_tex2d_f4(ud0_bytes, 58u);
-        float4 det_v = gbuf_det.Load(int3(pix, 0));
-
         if ((mflags & 9216u) == 0u)
         {
-            if ((mflags & 5u) == 5u)
+            if (((mflags & 12u) == 12u) && (((mflags >> 5) & 1u) != 0u))
             {
-                sss_amt = 0.0f;
-            }
-            else if ((mflags & 32769u) == 32769u || (mflags & 3u) == 3u || (mflags & 4097u) == 4097u)
-            {
-                sss_amt = 0.0f;
-            }
-            else if ((mflags & 12u) == 12u)
-            {
-                if (((mflags >> 5) & 1u) != 0u)
-                {
-                    uint det_u16 = uint(det_v.z * 255.0f) + (uint(det_v.w * 255.0f) << 8);
-                    ByteAddressBuffer global_cb = rage_raw_srv(ud0_bytes, 10u);
-                    sss_prf = global_cb.Load((det_u16 > 32767u) ? 1504u : 1508u);
-                }
-                if (sp_v.w > 0.0f)
-                {
-                    mflags |= 16u;
-                }
-                sss_amt = sp_v.w;
-            }
-            else if ((mflags & 10u) == 10u)
-            {
-                if (sp_v.w > 0.0f)
-                {
-                    mflags |= 16u;
-                }
-                sss_amt = sp_v.w;
-            }
-            else if ((mflags & 32832u) == 32832u)
-            {
-                sss_amt = 0.0f;
-            }
-            else if ((mflags & 4096u) != 0u)
-            {
-                sss_amt = ((mflags & 131088u) == 131088u) ? (float((uint(sp_v.w * 255.0f) >> 4) & 15u) * (1.0f / 15.0f)) : 0.0f;
-            }
-            else if ((mflags & 16u) != 0u)
-            {
-                sss_amt = (mat_id == 27u) ? (float((uint(sp_v.w * 255.0f) >> 4) & 15u) * (1.0f / 15.0f)) : sp_v.w;
-            }
-            else if ((mflags & 16897u) == 0u && mflags != 0u && sp_v.w > 0.0f)
-            {
-                mflags |= 16u;
-                sss_amt = sp_v.w;
-            }
-            else
-            {
-                sss_amt = 0.0f;
+                Texture2D<float4> gbuf_det = rtdir_tex2d_f4(ud0_bytes, 58u);
+                float4 det_v = gbuf_det.Load(int3(pix, 0));
+                uint det_u16 = uint(det_v.z * 255.0f) + (uint(det_v.w * 255.0f) << 8);
+                ByteAddressBuffer global_cb = rage_raw_srv(ud0_bytes, 10u);
+                sss_prf = global_cb.Load((det_u16 > 32767u) ? 1504u : 1508u);
             }
         }
         else
         {
-            // Detail / clearcoat / wet surface normal blending
+            // Detail / clearcoat / wet surface normal blending (only for coat/wet/skin materials)
+            Texture2D<float4> gbuf_cn  = rtdir_tex2d_f4(ud0_bytes, 36u);
+            Texture2D<float4> gbuf_det = rtdir_tex2d_f4(ud0_bytes, 58u);
+            float4 cn_v  = gbuf_cn.Load(int3(pix, 0));
+            float4 det_v = gbuf_det.Load(int3(pix, 0));
+
+            float3 coat_n = rtdir_decode_oct12(cn_v.xyz);
+            float  coat_w = 1.0f - cn_v.w;
+
             Buffer<uint> coat_mask_buf = rtdir_tbuf_u1(ud0_bytes, 5u);
             uint lin_idx = uint(mad(vp.dims.x, float(pix.y), float(pix.x)));
             bool has_coat_bit = ((coat_mask_buf.Load(lin_idx >> 5) >> (lin_idx & 31u)) & 1u) != 0u;
@@ -493,7 +483,6 @@ static inline void rtdir_decode_surface(
 
                     ByteAddressBuffer global_cb = rage_raw_srv(ud0_bytes, 10u);
                     sss_prf = global_cb.Load(1500u);
-                    sss_amt = 0.0f;
 
                     float3 t_axis = float3(1.0f, 0.0f, 0.0f);
                     float3 b_axis = float3(0.0f, 1.0f, 0.0f);
@@ -540,8 +529,6 @@ static inline void rtdir_decode_surface(
             else
             {
                 uint det_u8 = uint(det_v.x * 255.0f);
-                mflags |= 16u;
-                sss_amt = det_v.w;
                 sss_prf = det_u8 & 127u;
                 use_blend = (((det_u8 & 128u) != 0u) || has_coat_bit) ? ((uint(off_v.x * 255.0f) >> 6) & 1u) : 0u;
                 if (has_coat_bit)
@@ -562,10 +549,8 @@ static inline void rtdir_decode_surface(
         }
     }
 
-    out_shad_n     = shad_n;
-    out_mat_flags  = mflags;
-    out_sss_amount = sss_amt;
-    out_sss_prof   = sss_prf;
+    out_shad_n   = shad_n;
+    out_sss_prof = sss_prf;
 }
 
 // Compute ray origin (with normal offset and optional SSS push-in) and tMin / farTMin.
@@ -620,11 +605,9 @@ static inline void rtdir_build_ray_origin_and_tmins(
             {
                 ByteAddressBuffer sss_buf = rage_raw_srv(ud0_bytes, 20u);
                 uint po = sss_prof * 48u;
-                float s_pow = asfloat(sss_buf.Load(po + 36u));
-                float s_min = asfloat(sss_buf.Load(po + 40u));
-                float s_max = asfloat(sss_buf.Load(po + 44u));
-                float t_s   = (s_pow == 0.0f) ? 1.0f : pow(max(1.0f - sss_amount, 0.0f), s_pow);
-                push = lerp(s_min, s_max, t_s);
+                float3 sp3 = asfloat(sss_buf.Load3(po + 36u));
+                float t_s  = (sp3.x == 0.0f) ? 1.0f : pow(max(1.0f - sss_amount, 0.0f), sp3.x);
+                push = lerp(sp3.y, sp3.z, t_s);
             }
             origin = mad(-push, base_n, pos_rel);
         }
@@ -675,9 +658,11 @@ static inline float3 rtdir_sample_sun_ray(
 
     float sin_angle = sqrt(max(0.0f, 1.0f - cos_sun_angle * cos_sun_angle));
     float disk_r    = r * sin_angle;
-    float dx        = disk_r * cos(theta);
-    float dy        = disk_r * sin(theta);
-    float dz        = sqrt(max(0.0f, 1.0f - dx * dx - dy * dy));
+    float s_th, c_th;
+    sincos(theta, s_th, c_th);
+    float dx = disk_r * c_th;
+    float dy = disk_r * s_th;
+    float dz = sqrt(max(0.0f, 1.0f - dx * dx - dy * dy));
 
     ByteAddressBuffer sun_cloud = rage_raw_srv(ud1_bytes, SLOT_UD1_SUN_CLOUD);
     ByteAddressBuffer sun_basis = rage_raw_srv(ud1_bytes, SLOT_UD1_SUN_BASIS);
@@ -694,14 +679,14 @@ static inline float3 rtdir_sample_sun_ray(
 
 // Reproject pixel into previous frame PrevShadow (ud1[PREV_SHADOW]) using PrevDepth (ud1[PREV_DEPTH]).
 static inline bool rtdir_reproject_history(
-    uint       ud0_bytes,
-    uint       ud1_bytes,
-    ViewParams vp,
-    uint2      pix,
-    float      signed_lin_z,
-    float      z_scale,
-    out float  out_hist_vis,
-    out float  out_hist_cnt)
+    uint             ud1_bytes,
+    ViewParams       vp,
+    PrevReprojParams pr,
+    uint2            pix,
+    float            signed_lin_z,
+    float            z_scale,
+    out float        out_hist_vis,
+    out float        out_hist_cnt)
 {
     out_hist_vis = 0.0f;
     out_hist_cnt = 0.0f;
@@ -709,9 +694,8 @@ static inline bool rtdir_reproject_history(
     Texture2D<float4> mv_tex = rtdir_tex2d_f4(ud1_bytes, SLOT_UD1_MOTION_VEC);
     float2 mv = mv_tex.Load(int3(pix, 0)).xy;
 
-    float2 cur_px  = float2(pix) + 0.5f;
-    float2 prev_px = cur_px + mv;
-    float2 prev_uv = prev_px * vp.dims.zw;
+    float2 cur_px   = float2(pix) + 0.5f;
+    float2 prev_uv  = (cur_px + mv) * vp.dims.zw;
     float2 prev_ndc = mad(prev_uv, 2.0f, -1.0f);
 
     if (!(abs(prev_ndc.x) < 1.0f && abs(prev_ndc.y) < 1.0f))
@@ -730,7 +714,6 @@ static inline bool rtdir_reproject_history(
     uint4  ps_raw = prev_sh_tex.GatherRed(g_s0_pt_clamp, g_uv);
     float4 pd_raw = prev_dp_tex.GatherRed(g_s0_pt_clamp, g_uv);
 
-    // GatherRed order: .x=(0,1) BL, .y=(1,1) BR, .z=(1,0) TR, .w=(0,0) TL
     float4 bw = float4(
         (1.0f - g_frac.x) * g_frac.y,
         g_frac.x          * g_frac.y,
@@ -741,23 +724,17 @@ static inline bool rtdir_reproject_history(
     float4 vis_s = float4(ps_raw & 255u) * (1.0f / 255.0f);
     float4 vis_l = vis_s * vis_s;
 
-    // Perpendicular world-space reprojection error against previous frame camera basis
-    ByteAddressBuffer rt_cb = rage_raw_srv(ud0_bytes, 70u);
-    float3 pm0 = asfloat(rt_cb.Load3(0u));
-    float3 pm1 = asfloat(rt_cb.Load3(16u));
-    float3 pm2 = asfloat(rt_cb.Load3(32u));
-    float3 cam_delta = asfloat(rt_cb.Load3(48u));
-
     float prev_ndc_y = 1.0f - 2.0f * prev_uv.y;
     float3 prev_dir = float3(
-        mad(pm0.x, prev_ndc.x, mad(pm0.y, prev_ndc_y, pm0.z)),
-        mad(pm1.x, prev_ndc.x, mad(pm1.y, prev_ndc_y, pm1.z)),
-        mad(pm2.x, prev_ndc.x, mad(pm2.y, prev_ndc_y, pm2.z)));
+        mad(pr.pm0.x, prev_ndc.x, mad(pr.pm0.y, prev_ndc_y, pr.pm0.z)),
+        mad(pr.pm1.x, prev_ndc.x, mad(pr.pm1.y, prev_ndc_y, pr.pm1.z)),
+        mad(pr.pm2.x, prev_ndc.x, mad(pr.pm2.y, prev_ndc_y, pr.pm2.z)));
 
     float3 cur_pos = rtdir_frustum_dir(vp, cur_px * vp.dims.zw) * abs(signed_lin_z);
 
     float mult = (signed_lin_z < 0.0f) ? 3.0f : 18.0f;
     float err_thresh = max(1.0f, z_scale) * mult * (2.0f * vp.tan_x * abs(signed_lin_z) * vp.dims.w);
+    float err_thresh_sq = err_thresh * err_thresh;
 
     float4 w_valid = float4(0.0f, 0.0f, 0.0f, 0.0f);
     [unroll]
@@ -765,10 +742,10 @@ static inline bool rtdir_reproject_history(
     {
         if (cnt_u[k] != 0u)
         {
-            float3 diff = (cur_pos - prev_dir * abs(pd_raw[k])) + cam_delta;
+            float3 diff = (cur_pos - prev_dir * abs(pd_raw[k])) + pr.cam_delta;
             float  proj = dot(diff, -vp.cam_fwd);
             float  perp_sq = max(0.0f, dot(diff, diff) - proj * proj);
-            if (sqrt(perp_sq) < err_thresh)
+            if (perp_sq < err_thresh_sq)
             {
                 w_valid[k] = bw[k];
             }
@@ -787,16 +764,15 @@ static inline bool rtdir_reproject_history(
     return true;
 }
 
-// Evaluate one traced pixel completely: slope bias, cloud shadow, normal/SSS, ray trace.
+// Evaluate one traced pixel completely with deferred surface decode.
 struct PixelEval
 {
     bool  valid_geom;
     float signed_lin_z;
     float texel_bias_2z;
     float sun_angle_rad;
-    float3 base_n;
-    float3 fdir;
-    uint   stencil;
+    float depth_tol;
+    float z_scale;
     TraceResult tr;
 };
 
@@ -806,17 +782,15 @@ static inline PixelEval rtdir_eval_traced_pixel(
     ViewParams vp,
     uint2      pix,
     uint       tile_info,
-    uint       bn_slice_sh14,
-    uint       tid)
+    uint       bn_slice_sh14)
 {
     PixelEval ev;
     ev.valid_geom    = false;
     ev.signed_lin_z  = 0.0f;
     ev.texel_bias_2z = 0.0f;
     ev.sun_angle_rad = 0.0f;
-    ev.base_n        = float3(0.0f, 0.0f, 1.0f);
-    ev.fdir          = float3(0.0f, 0.0f, 1.0f);
-    ev.stencil       = 0u;
+    ev.depth_tol     = 0.02f;
+    ev.z_scale       = 1.0f;
     ev.tr.vis        = 1.0f;
     ev.tr.hit_t      = -1.0f;
     ev.tr.blocker_speed  = 0.0f;
@@ -874,44 +848,29 @@ static inline PixelEval rtdir_eval_traced_pixel(
     ByteAddressBuffer rt_cb = rage_raw_srv(ud0_bytes, 70u);
     float texel_bias_2z = asfloat(rt_cb.Load(208u)) * (2.0f * abs_z);
 
-    float3 fdir   = rtdir_frustum_dir(vp, uv);
+    float3 fdir    = rtdir_frustum_dir(vp, uv);
     float3 pos_rel = fdir * abs_z;
 
-    float3 base_n = float3(0.0f, 0.0f, 1.0f);
-    float  slope_bias = 0.0f;
-    float  cloud_sh   = 1.0f;
-    float  sss_mask   = 0.0f;
-    float  cos_sun    = 1.0f;
-    float  sun_angle  = 0.0f;
-    float3 ray_dir    = float3(0.0f, 0.0f, 1.0f);
-    float  bn_z       = 0.0f;
-
-    float3 shad_n   = base_n;
-    float3 geom_n   = base_n;
-    uint   mflags   = 0u;
-    float  sss_amt  = 0.0f;
-    uint   sss_prf  = 0u;
-    uint   ent_id   = 0u;
+    float3 base_n    = float3(0.0f, 0.0f, 1.0f);
+    float  sun_angle = 0.0f;
+    float3 ray_dir   = float3(0.0f, 0.0f, 1.0f);
+    float  bn_z      = 0.0f;
+    uint   mflags    = 0u;
+    float  sss_amt   = 0.0f;
+    float4 sp_v      = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     if (has_geom)
     {
-        Texture2D<float4> gbuf_n = rtdir_tex2d_f4(ud0_bytes, 52u);
-        base_n = rtdir_decode_oct12(gbuf_n.Load(int3(trace_pix, 0)).yzw);
+        Texture2D<float4> gbuf_n  = rtdir_tex2d_f4(ud0_bytes, 52u);
+        Texture2D<float4> gbuf0   = rtdir_tex2d_f4(ud0_bytes, 30u);
+        Texture2D<float4> gbuf_sp = rtdir_tex2d_f4(ud0_bytes, 34u);
 
-        // Slope-based ray offset bias from ud0[43].r & ud0[10][308]
-        if (!is_sec_depth && !(signed_z < 0.0f))
-        {
-            Texture2D<float4> gbuf_off = rtdir_tex2d_f4(ud0_bytes, 43u);
-            ByteAddressBuffer global_cb = rage_raw_srv(ud0_bytes, 10u);
-            float scale_cb = asfloat(global_cb.Load(308u));
-            float s = mad(gbuf_off.Load(int3(trace_pix, 0)).x, 2.0f, -1.0f);
-            float d = 2.8795209f * abs(s) * s * scale_cb;
-            float half_s = 0.5f * scale_cb;
-            float proj = clamp(dot(-base_n, fdir) * d, -half_s, half_s);
-            slope_bias = mad(0.5f, min(abs(d), half_s), 1.5f * abs(proj));
-        }
+        base_n = rtdir_decode_oct12(gbuf_n.Load(int3(trace_pix, 0)).yzw);
+        uint mat_id = uint(gbuf0.Load(int3(trace_pix, 0)).w * 255.0f) & 31u;
+        sp_v = gbuf_sp.Load(int3(trace_pix, 0));
 
         // Cloud shadow attenuation
+        float cloud_sh = 1.0f;
 #if RTDIR_TILED
         if ((tile_info & 8u) != 0u)
 #endif
@@ -922,39 +881,44 @@ static inline PixelEval rtdir_eval_traced_pixel(
         // SSS / soft penumbra mask from stencil bit 3 and ud0[59].r
         Texture2D<float4> sss_tex = rtdir_tex2d_f4(ud0_bytes, 59u);
         float st_sss = (((stencil >> 3) & 1u) != 0u) ? 1.0f : 0.0f;
-        sss_mask = max(st_sss, sss_tex.Load(int3(trace_pix, 0)).x);
+        float sss_mask = max(st_sss, sss_tex.Load(int3(trace_pix, 0)).x);
 
+        float cos_sun = 1.0f;
         if (!is_sec_depth)
         {
-            float2 c_ang = asfloat(rt_cb.Load2(184u)); // x = clear, y = cloudy
+            float2 c_ang = asfloat(rt_cb.Load2(184u));
             cos_sun = lerp(c_ang.y, c_ang.x, cloud_sh);
         }
         if (sss_mask > 0.0f)
         {
             float2 s_ang = asfloat(rt_cb.Load2(200u));
-            float  sss_cos = lerp(s_ang.y, s_ang.x, cloud_sh);
-            cos_sun = lerp(cos_sun, sss_cos, sss_mask);
+            cos_sun = lerp(cos_sun, lerp(s_ang.y, s_ang.x, cloud_sh), sss_mask);
         }
 
         ray_dir = rtdir_sample_sun_ray(ud0_bytes, ud1_bytes, trace_pix, bn_slice_sh14, cos_sun, bn_z);
 
-        rtdir_decode_surface(
-            ud0_bytes, vp, trace_pix, uv, fdir, base_n,
-            shad_n, geom_n, mflags, sss_amt, sss_prf, ent_id);
+        // Quick SSS check (skips 6-9 GBuffer/normal loads for back-facing non-SSS pixels)
+        uint raw_mf = rtdir_mat_flags(mat_id);
+        sss_amt = rtdir_quick_sss_amount(ud0_bytes, trace_pix, mat_id, raw_mf, sp_v.w, mflags);
 
         float2 r_ang = asfloat(rt_cb.Load2(176u));
         sun_angle = lerp(r_ang.y, r_ang.x, cloud_sh);
         if (sss_mask > 0.0f)
         {
             float2 rs_ang = asfloat(rt_cb.Load2(192u));
-            float  sss_rad = lerp(rs_ang.y, rs_ang.x, cloud_sh);
-            sun_angle = lerp(sun_angle, sss_rad, sss_mask);
+            sun_angle = lerp(sun_angle, lerp(rs_ang.y, rs_ang.x, cloud_sh), sss_mask);
         }
     }
 
-    // Wave-coherent front-facing check (skip ray query if whole TG is back-facing without SSS)
+    // Compute grazing-angle reprojection scalars BEFORE ray trace (frees 7 VGPRs: base_n, fdir, stencil across BVH!)
+    float ndotv_abs = abs(dot(fdir, base_n));
+    float graze_sq  = (1.0f - ndotv_abs) * (1.0f - ndotv_abs);
+    bool  is_st3    = ((stencil & 7u) == 3u);
+    ev.depth_tol    = is_st3 ? 0.035f : mad(graze_sq, 0.015f, 0.02f);
+    ev.z_scale      = is_st3 ? 10.0f  : mad(5.0f, graze_sq, 1.0f);
+
+    // Wave-coherent front-facing check (skip ray query + surface decode if back-facing without SSS)
     bool want_trace = has_geom && (is_sec_depth || (sss_amt > 0.0f) || (dot(base_n, ray_dir) > 0.0f));
-    bool any_trace  = rtdir_tg_any(want_trace, tid);
 
     TraceResult tr;
     tr.vis            = has_geom ? 0.0f : 1.0f;
@@ -962,8 +926,29 @@ static inline PixelEval rtdir_eval_traced_pixel(
     tr.blocker_speed  = 0.0f;
     tr.is_foliage_hit = false;
 
-    if (any_trace && want_trace)
+    if (WaveActiveAnyTrue(want_trace) && want_trace)
     {
+        Texture2D<float4> gbuf_off = rtdir_tex2d_f4(ud0_bytes, 43u);
+        float4 off_v = gbuf_off.Load(int3(trace_pix, 0));
+
+        float slope_bias = 0.0f;
+        if (!is_sec_depth && !(signed_z < 0.0f))
+        {
+            ByteAddressBuffer global_cb = rage_raw_srv(ud0_bytes, 10u);
+            float scale_cb = asfloat(global_cb.Load(308u));
+            float s = mad(off_v.x, 2.0f, -1.0f);
+            float d = 2.8795209f * abs(s) * s * scale_cb;
+            float half_s = 0.5f * scale_cb;
+            float proj = clamp(dot(-base_n, fdir) * d, -half_s, half_s);
+            slope_bias = mad(0.5f, min(abs(d), half_s), 1.5f * abs(proj));
+        }
+
+        float3 shad_n, geom_n;
+        uint   sss_prf, ent_id;
+        rtdir_decode_surface_for_trace(
+            ud0_bytes, vp, trace_pix, uv, fdir, base_n, off_v, sp_v,
+            mflags, shad_n, geom_n, sss_prf, ent_id);
+
         float3 origin;
         float  t_min, far_t_min;
         rtdir_build_ray_origin_and_tmins(
@@ -979,9 +964,6 @@ static inline PixelEval rtdir_eval_traced_pixel(
     ev.signed_lin_z  = signed_z;
     ev.texel_bias_2z = texel_bias_2z;
     ev.sun_angle_rad = sun_angle;
-    ev.base_n        = base_n;
-    ev.fdir          = fdir;
-    ev.stencil       = stencil;
     ev.tr            = tr;
     return ev;
 }
@@ -991,8 +973,8 @@ static inline PixelEval rtdir_eval_traced_pixel(
 // ============================================================================
 [numthreads(8, 4, 1)]
 void CS_RTShadowTraceHQ(
-    uint3 gid  : SV_GroupID,
-    uint  tid  : SV_GroupIndex)
+    uint3 gid : SV_GroupID,
+    uint  tid : SV_GroupIndex)
 {
     const uint ud0 = g_rage_table_base_bytes.x;
     const uint ud1 = g_rage_table_base_bytes.y;
@@ -1002,33 +984,28 @@ void CS_RTShadowTraceHQ(
 
     ViewParams vp = rtdir_load_view_params(ud1);
 
-    // 1) Resolve block origin (base_x, base_y) and tile_info
+    // 1) Resolve block origin (base_x, base_y) and tile_info via uniform scalar loads
     uint base_x = 0u;
     uint base_y = 0u;
     uint tile_info = 8u; // _0c84 always evaluates cloud shadow
 
 #if RTDIR_TILED
-    uint packed_tile = 0u;
-    if (tid == 0u)
-    {
-        ByteAddressBuffer bucket_cb = rage_raw_srv(ud1, SLOT_UD1_TILE_BUCKET);
-        ByteAddressBuffer off_cb    = rage_raw_srv(ud1, SLOT_UD1_TILE_OFFSETS);
-        RWBuffer<uint>    tile_list = rtdir_rwtbuf_u1(ud0, 60u);
+    ByteAddressBuffer bucket_cb = rage_raw_srv(ud1, SLOT_UD1_TILE_BUCKET);
+    ByteAddressBuffer off_cb    = rage_raw_srv(ud1, SLOT_UD1_TILE_OFFSETS);
+    RWBuffer<uint>    tile_list = rtdir_rwtbuf_u1(ud0, 60u);
 
-        uint bucket = bucket_cb.Load(0u) & 31u;
-        uint t_off  = off_cb.Load(bucket << 3);
+    uint bucket = bucket_cb.Load(0u) & 31u;
+    uint t_off  = off_cb.Load(bucket << 3);
 #if RTDIR_RPP_DIV == 1
-        uint t_idx  = gid.x >> 3;
+    uint t_idx  = gid.x >> 3;
 #elif RTDIR_RPP_DIV == 2
-        uint t_idx  = gid.x >> 2;
+    uint t_idx  = gid.x >> 2;
 #elif RTDIR_RPP_DIV == 4
-        uint t_idx  = gid.x >> 1;
+    uint t_idx  = gid.x >> 1;
 #else
-        uint t_idx  = gid.x;
+    uint t_idx  = gid.x;
 #endif
-        packed_tile = tile_list.Load(t_off + t_idx);
-    }
-    packed_tile = rtdir_tg_read_first_active_u32(packed_tile, (tid == 0u), tid);
+    uint packed_tile = tile_list.Load(t_off + t_idx);
 
     uint tile_px_x = (packed_tile & 255u) << 4;
     uint tile_px_y = ((packed_tile >> 8) & 255u) << 4;
@@ -1067,6 +1044,15 @@ void CS_RTShadowTraceHQ(
     bool in_bounds = (float(base_x) < vp.dims.x) && (float(base_y) < vp.dims.y);
     uint2 tile8 = uint2(base_x >> 3, base_y >> 3);
 
+    // One writer lane per 8x8 tile UAV (eliminates 8-32x redundant UAV stores)
+#if RTDIR_RPP_DIV <= 2
+    bool is_tile8_leader = (tid == 0u);
+#elif RTDIR_RPP_DIV == 4
+    bool is_tile8_leader = ((tid & 27u) == 0u); // lanes 0, 4 (2 tile8s per TG)
+#else
+    bool is_tile8_leader = ((tid & 11u) == 0u); // lanes 0, 4, 16, 20 (4 tile8s per TG)
+#endif
+
     RWTexture2D<uint>   uav_flags  = rtdir_rwtex2d_u1(ud1, SLOT_UD1_UAV_TILEFLAGS);
     RWTexture2D<float4> uav_radius = rtdir_rwtex2d_f4(ud1, SLOT_UD1_UAV_RADIUS);
     RWTexture2D<uint>   uav_shadow = rtdir_rwtex2d_u1(ud1, SLOT_UD1_UAV_SHADOWOUT);
@@ -1079,22 +1065,17 @@ void CS_RTShadowTraceHQ(
     uint eff_frame   = prev_reset ? 0u : frame_cnt;
 
     // Determine primary traced pixel & blue noise slice
-    uint phase = eff_frame + tid;
+    uint  phase = eff_frame + tid;
+    uint2 off0  = rtdir_sub_offset(phase);
+    uint2 pix0  = uint2(base_x + off0.x, base_y + off0.y);
 #if RTDIR_RPP_DIV == 1
-    uint2 pix0 = uint2(base_x, base_y);
-    uint  bn_slice_sh14 = (eff_frame & 7u) << 14;
+    uint bn_slice_sh14 = (eff_frame & 7u) << 14;
 #elif RTDIR_RPP_DIV == 2
-    uint2 off0 = kSubOffsets2[phase & 1u];
-    uint2 pix0 = uint2(base_x + off0.x, base_y + off0.y);
-    uint  bn_slice_sh14 = ((eff_frame >> 1) & 7u) << 14;
+    uint bn_slice_sh14 = ((eff_frame >> 1) & 7u) << 14;
 #elif RTDIR_RPP_DIV == 4
-    uint2 off0 = kSubOffsets4[phase & 3u];
-    uint2 pix0 = uint2(base_x + off0.x, base_y + off0.y);
-    uint  bn_slice_sh14 = ((eff_frame >> 2) & 7u) << 14;
+    uint bn_slice_sh14 = ((eff_frame >> 2) & 7u) << 14;
 #else
-    uint2 off0 = kSubOffsets8[phase & 7u];
-    uint2 pix0 = uint2(base_x + off0.x, base_y + off0.y);
-    uint  bn_slice_sh14 = ((eff_frame >> 3) & 7u) << 14;
+    uint bn_slice_sh14 = ((eff_frame >> 3) & 7u) << 14;
 #endif
 
     bool lane_active = in_bounds && (float(pix0.x) < vp.dims.x) && (float(pix0.y) < vp.dims.y);
@@ -1103,19 +1084,16 @@ void CS_RTShadowTraceHQ(
     PixelEval ev0;
     if (lane_active)
     {
-        ev0 = rtdir_eval_traced_pixel(ud0, ud1, vp, pix0, tile_info, bn_slice_sh14, tid);
+        ev0 = rtdir_eval_traced_pixel(ud0, ud1, vp, pix0, tile_info, bn_slice_sh14);
     }
     else
     {
-        // Keep all 32 lanes synchronized through rtdir_tg_any inside rtdir_eval_traced_pixel
-        rtdir_tg_any(false, tid);
         ev0.valid_geom    = false;
         ev0.signed_lin_z  = 0.0f;
         ev0.texel_bias_2z = 0.0f;
         ev0.sun_angle_rad = 0.0f;
-        ev0.base_n        = float3(0.0f, 0.0f, 1.0f);
-        ev0.fdir          = float3(0.0f, 0.0f, 1.0f);
-        ev0.stencil       = 0u;
+        ev0.depth_tol     = 0.02f;
+        ev0.z_scale       = 1.0f;
         ev0.tr.vis        = 1.0f;
         ev0.tr.hit_t      = -1.0f;
         ev0.tr.blocker_speed  = 0.0f;
@@ -1123,12 +1101,9 @@ void CS_RTShadowTraceHQ(
     }
 
     bool active_geom = lane_active && ev0.valid_geom;
-    bool any_geom    = rtdir_tg_any(active_geom, tid);
-
-    // If entire tile is pure sky, clear tile flags & return (safe: all 32 lanes agree on any_geom!)
-    if (!any_geom)
+    if (!WaveActiveAnyTrue(active_geom))
     {
-        if (in_bounds && ((tid & 3u) == 0u))
+        if (in_bounds && is_tile8_leader)
         {
             uav_flags[tile8] = 0u;
         }
@@ -1136,28 +1111,28 @@ void CS_RTShadowTraceHQ(
     }
 
     // 3) Moving-blocker reset test & per-tile harmonic filter radius
-    float penumbra_w = (ev0.tr.hit_t >= 0.0f) ? (tan(ev0.sun_angle_rad) * ev0.tr.hit_t) : 0.0f;
-    float pen_thresh = max(0.05f, penumbra_w);
+    float penumbra_w  = (ev0.tr.hit_t >= 0.0f) ? (tan(ev0.sun_angle_rad) * ev0.tr.hit_t) : 0.0f;
+    float pen_thresh  = max(0.05f, penumbra_w);
     bool  force_reset = (rt_cb.Load(212u) != 0u);
     bool  reset_hist  = force_reset || (ev0.tr.blocker_speed > pen_thresh);
 
     bool  has_hit   = active_geom && (ev0.tr.hit_t >= 0.0f);
-    uint  hit_cnt   = rtdir_tg_countbits(has_hit, tid);
+    uint  hit_cnt   = WaveActiveCountBits(has_hit);
     float inv_px_r  = 0.0f;
     if (has_hit && (penumbra_w > 0.0f) && (ev0.texel_bias_2z > 0.0f))
     {
         float px_r = penumbra_w * rcp(ev0.texel_bias_2z);
         inv_px_r = (px_r > 0.0f) ? rcp(px_r) : 0.0f;
     }
-    float sum_inv_r = rtdir_tg_sum_f32(inv_px_r, tid);
+    float sum_inv_r      = WaveActiveSum(inv_px_r);
     float tile_radius_px = (hit_cnt > 0u && sum_inv_r > 0.0f) ? (float(hit_cnt) * rcp(sum_inv_r)) : 0.0f;
 
-    // Grazing-angle sensitivity for reprojection tolerance
-    float ndotv_abs = abs(dot(ev0.fdir, ev0.base_n));
-    float graze_sq  = (1.0f - ndotv_abs) * (1.0f - ndotv_abs);
-    bool  is_st3    = ((ev0.stencil & 7u) == 3u);
-    float depth_tol = is_st3 ? 0.035f : mad(graze_sq, 0.015f, 0.02f);
-    float z_scale   = is_st3 ? 10.0f  : mad(5.0f, graze_sq, 1.0f);
+    float depth_tol = ev0.depth_tol;
+    float z_scale   = ev0.z_scale;
+
+#if (RTDIR_TEMPORAL != 0) || (RTDIR_RPP_DIV > 1)
+    PrevReprojParams pr = rtdir_load_prev_reproj(ud0);
+#endif
 
     // 4) Temporal blend for traced pixel pix0
     float out_vis0 = ev0.tr.vis;
@@ -1168,7 +1143,7 @@ void CS_RTShadowTraceHQ(
     {
         float max_samples = ((ev0.signed_lin_z < 0.0f) || ev0.tr.is_foliage_hit) ? 1.0f : 4.0f;
         float h_vis, h_cnt;
-        if (rtdir_reproject_history(ud0, ud1, vp, pix0, ev0.signed_lin_z, z_scale, h_vis, h_cnt))
+        if (rtdir_reproject_history(ud1, vp, pr, pix0, ev0.signed_lin_z, z_scale, h_vis, h_cnt))
         {
             float new_cnt = min(h_cnt + 1.0f, max_samples);
             float blend_a = rcp(max(1.0f, new_cnt));
@@ -1188,25 +1163,26 @@ void CS_RTShadowTraceHQ(
         out_vis0 = 0.0f;
     }
 
-    // Store traced pixel pix0
     if (active_geom)
     {
         uav_shadow[pix0] = rtdir_pack_shadow_u16(out_vis0, out_cnt0, (RTDIR_TEMPORAL != 0));
     }
 
-    // Track uniformity across all written pixels in this 32-lane TG
-    uint  first_v_u32 = rtdir_tg_read_first_active_u32(asuint(out_vis0), active_geom, tid);
-    float first_v     = asfloat(first_v_u32);
-    bool  tile_uniform = !rtdir_tg_any(active_geom && (out_vis0 != first_v), tid);
-    bool  all_zero     = tile_uniform && (first_v == 0.0f);
-    bool  all_one      = tile_uniform && (first_v == 1.0f);
+    // Scale spatial denoise radius by wave-minimum temporal sample count (matches Oracle:
+    // steady-state 4-sample temporal accumulation shrinks spatial denoise radius 4x)
+    float min_cnt = WaveActiveMin(active_geom ? out_cnt0 : 1e30f);
+    bool  any_reset = WaveActiveAnyTrue(active_geom && reset_hist);
+    float eff_radius_px = max(2.0f, any_reset ? (tile_radius_px * 2.0f) : tile_radius_px) * rcp(max(min_cnt, 1.0f));
+
+    // Track lane-local min/max visibility across all written pixels (single wave reduction after loop!)
+    float lane_min_v = active_geom ? out_vis0 :  2.0f;
+    float lane_max_v = active_geom ? out_vis0 : -1.0f;
 
     // 5) Subpixel reconstruction for RPP_DIV > 1 (1/2, 1/4, 1/8 RPP)
 #if RTDIR_RPP_DIV > 1
-    // Share traced pixel (signed_lin_z, tr.vis, valid_weight) across 4-lane horizontal quad
-    uint4 q_z_u32 = rtdir_quad_gather_u32(asuint(ev0.signed_lin_z), tid);
-    uint4 q_v_u32 = rtdir_quad_gather_u32(asuint(ev0.tr.vis), tid);
-    uint4 q_c_u32 = rtdir_quad_gather_u32(asuint(reset_hist ? 0.0f : 1.0f), tid);
+    uint4 q_z_u32 = rtdir_quad_gather_u32(asuint(ev0.signed_lin_z));
+    uint4 q_v_u32 = rtdir_quad_gather_u32(asuint(ev0.tr.vis));
+    uint4 q_c_u32 = rtdir_quad_gather_u32(asuint(reset_hist ? 0.0f : 1.0f));
 
     float4 q_z = float4(asfloat(q_z_u32.x), asfloat(q_z_u32.y), asfloat(q_z_u32.z), asfloat(q_z_u32.w));
     float4 q_v = float4(asfloat(q_v_u32.x), asfloat(q_v_u32.y), asfloat(q_v_u32.z), asfloat(q_v_u32.w));
@@ -1215,32 +1191,23 @@ void CS_RTShadowTraceHQ(
     Texture2D<float4> depth_tex   = rtdir_tex2d_f4(ud1, SLOT_UD1_DEPTH);
     Texture2D<uint4>  stencil_tex = rtdir_tex2d_u4(ud0, 25u);
 
-    [unroll]
+    [loop]
     for (uint s = 1u; s < uint(RTDIR_RPP_DIV); ++s)
     {
-#if RTDIR_RPP_DIV == 2
-        uint2 s_off = kSubOffsets2[(phase + s) & 1u];
-#elif RTDIR_RPP_DIV == 4
-        uint2 s_off = kSubOffsets4[(phase + s) & 3u];
-#else
-        uint2 s_off = kSubOffsets8[(phase + s) & 7u];
-#endif
-        uint2 spix = uint2(base_x + s_off.x, base_y + s_off.y);
+        uint2 s_off  = rtdir_sub_offset(phase + s);
+        uint2 spix   = uint2(base_x + s_off.x, base_y + s_off.y);
         bool  spix_in = in_bounds && (float(spix.x) < vp.dims.x) && (float(spix.y) < vp.dims.y);
-
-        float s_vis = out_vis0;
-        float s_cnt = out_cnt0;
-        bool  s_valid = false;
 
         if (spix_in)
         {
             float s_raw_d = depth_tex.Load(int3(spix, 0)).x;
             if (s_raw_d != 0.0f)
             {
-                s_valid = true;
                 uint  s_st   = stencil_tex.Load(int3(spix, 0)).y;
                 float s_linz = rtdir_linearize_depth_signed(s_raw_d, s_st, vp.z_num, vp.z_den_p1);
 
+                float s_vis = out_vis0;
+                float s_cnt = out_cnt0;
                 bool need_quad_fallback = false;
                 if (reset_hist)
                 {
@@ -1259,7 +1226,7 @@ void CS_RTShadowTraceHQ(
                 else
                 {
                     float h_vis, h_cnt;
-                    if (rtdir_reproject_history(ud0, ud1, vp, spix, s_linz, z_scale, h_vis, h_cnt))
+                    if (rtdir_reproject_history(ud1, vp, pr, spix, s_linz, z_scale, h_vis, h_cnt))
                     {
                         s_vis = h_vis;
                         s_cnt = h_cnt;
@@ -1311,32 +1278,32 @@ void CS_RTShadowTraceHQ(
                     s_vis = 0.0f;
                 }
                 uav_shadow[spix] = rtdir_pack_shadow_u16(s_vis, s_cnt, (RTDIR_TEMPORAL != 0));
+                lane_min_v = min(lane_min_v, s_vis);
+                lane_max_v = max(lane_max_v, s_vis);
             }
         }
-
-        uint  sv_first_u32 = rtdir_tg_read_first_active_u32(asuint(s_vis), s_valid, tid);
-        float sv_first     = asfloat(sv_first_u32);
-        bool  s_unif       = !rtdir_tg_any(s_valid && (s_vis != sv_first), tid);
-        tile_uniform = tile_uniform && s_unif;
-        all_zero     = all_zero && s_unif && (sv_first == 0.0f);
-        all_one      = all_one  && s_unif && (sv_first == 1.0f);
     }
 #endif
 
-    // 6) Tile flags & filter radius UAV outputs (8x8 tile granularity)
-    bool any_hit_non_fol = rtdir_tg_any(has_hit && !ev0.tr.is_foliage_hit, tid);
-    bool all_hits_fol    = (!reset_hist) && (hit_cnt > 0u) && (!any_hit_non_fol);
-    bool any_reset       = rtdir_tg_any(active_geom && reset_hist, tid);
+    // 6) Tile flags & filter radius UAV outputs (single wave reduction + 1 writer per 8x8 tile)
+    float tile_min_v   = WaveActiveMin(lane_min_v);
+    float tile_max_v   = WaveActiveMax(lane_max_v);
+    bool  tile_uniform = (tile_min_v == tile_max_v);
+    bool  all_zero     = tile_uniform && (tile_min_v == 0.0f);
+    bool  all_one      = tile_uniform && (tile_min_v == 1.0f);
+
+    bool any_hit_non_fol = WaveActiveAnyTrue(has_hit && !ev0.tr.is_foliage_hit);
+    bool all_hits_fol    = (!any_reset) && (hit_cnt > 0u) && (!any_hit_non_fol);
 
     uint out_flags = (any_reset ? 2u : 0u)
                    | (all_hits_fol ? 16u : 0u)
                    | (all_one ? 32u : 0u)
                    | (all_zero ? 128u : 0u);
 
-    float out_r = tile_uniform ? 0.0f : (tile_radius_px * (1.0f / 48.0f));
+    float out_r = tile_uniform ? 0.0f : (eff_radius_px * (1.0f / 48.0f));
     float out_v = tile_uniform ? 0.0f : 1.0f;
 
-    if (in_bounds)
+    if (in_bounds && is_tile8_leader)
     {
         uav_flags[tile8]  = out_flags;
         uav_radius[tile8] = float4(out_r, out_v, out_r, out_r);

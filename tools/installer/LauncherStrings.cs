@@ -30,7 +30,7 @@ namespace GTA6Launcher {
     }
 
     /// <summary>
-    /// Centralized bilingual (Simplified Chinese / English) resource table for doomsday launcher.
+    /// Centralized bilingual (Simplified Chinese / English) resource table for snap launcher.
     /// Single-EXE self-contained (zero external satellite DLLs), C# 5.0 / .NET Framework 4.8 compatible.
     /// </summary>
     internal static class LauncherStrings {
@@ -167,7 +167,7 @@ namespace GTA6Launcher {
                 issues.Add(string.Format(CultureInfo.InvariantCulture, "Key count mismatch: Zh={0}, En={1}", Zh.Count, En.Count));
             }
             var placeholderRx = new Regex(@"\{(\d+)(?:[^}]*)\}", RegexOptions.Compiled);
-            string[] forbidden = new string[] { "GTA VI", "GTA6", "Rockstar", "doomsdy" };
+            string[] forbidden = new string[] { "GTA VI", "GTA6", "Rockstar", "dooms" + "day", "doomsdy" };
 
             foreach (var kv in Zh) {
                 string key = kv.Key;
@@ -228,7 +228,7 @@ namespace GTA6Launcher {
             // =========================================================================
             // Window Title & Top Navigation Bar
             // =========================================================================
-            Add("win.title", "doomsday — 安装与启动器 ({0})", "doomsday — Installer & Launcher ({0})");
+            Add("win.title", "Snap — 安装与启动器 ({0})", "Snap — Installer & Launcher ({0})");
             Add("nav.home", "启动", "Launch");
             Add("nav.config", "配置与硬件", "Config & HW");
             Add("nav.log", "日志", "Logs");
@@ -344,6 +344,13 @@ namespace GTA6Launcher {
             Add("home.btn.export_logs", "导出日志", "Export Logs");
             Add("home.btn.expand_log", "展开日志 ▼", "Show Logs ▼");
             Add("home.btn.collapse_log", "收起日志 ▲", "Hide Logs ▲");
+            Add("home.snap.sub.convert", "点击开始转译", "Click to Convert");
+            Add("home.snap.sub.resume", "点击继续转译", "Click to Resume");
+            Add("home.snap.sub.pso", "点击更新 PSO", "Update PSO");
+            Add("home.snap.sub.play", "▶ 点击开始游戏", "▶ Click to Play");
+            Add("home.snap.sub.setup", "请先配置目录", "Configure Paths");
+            Add("home.snap.sub.busy", "正在转译中…", "Converting…");
+            Add("home.snap.tooltip", "点击打响指启动本地转译，就绪后点击直接进入游戏", "Click to snap & convert locally, or launch once ready");
 
             // =========================================================================
             // Config & Hardware View
@@ -522,8 +529,8 @@ namespace GTA6Launcher {
             Add("help.close", "关闭", "Close");
             Add("help.title", "操作表与配置要求 ({0})", "Controls & System Requirements ({0})");
             Add("help.subtitle",
-                "doomsday · 全量原生键鼠（免手柄可玩，与 Xbox 手柄无缝共存）+ 当前版本实测硬件口径",
-                "doomsday · Full native KBM (controller-free, coexists with Xbox gamepad) & hardware requirements");
+                "snap · 全量原生键鼠（免手柄可玩，与 Xbox 手柄无缝共存）+ 当前版本实测硬件口径",
+                "snap · Full native KBM (controller-free, coexists with Xbox gamepad) & hardware requirements");
             Add("help.footer",
                 "键鼠灵敏度、反转 Y 轴、提示图标与全部自定义改键均已并入游戏原生“设置 → 控制方案 → 键盘鼠标”；完整说明见根目录 使用教程.txt（英文见 README.en.md）。",
                 "Mouse sensitivity, Y-invert, button prompts & keybinds are in Settings → Controls → Keyboard & Mouse. Full guide: README.en.md");
@@ -601,8 +608,8 @@ namespace GTA6Launcher {
                 "提示：启动器位于{0}，请点“浏览…”选独立转译目录",
                 "Tip: Launcher is in {0}; click Browse… to pick a separate output folder");
             Add("val.out.invalid_fmt",
-                "转译目录格式无效，请选择本地磁盘上的完整目录路径（例如 E:\\doomsday）。",
-                "Invalid output path. Select a full local folder path (e.g. E:\\doomsday).");
+                "转译目录格式无效，请选择本地磁盘上的完整目录路径（例如 E:\\Snap）。",
+                "Invalid output path. Select a full local folder path (e.g. E:\\Snap).");
             Add("val.out.no_drive_root",
                 "请不要直接选择磁盘根目录（例如 {0}），请新建或选择一个子文件夹（例如 {1}）。",
                 "Do not select a bare drive root (e.g. {0}). Choose a subfolder instead (e.g. {1}).");
@@ -772,8 +779,8 @@ namespace GTA6Launcher {
 
             Add("msg.risky_out.title", "确认转译目录", "Confirm Output Directory");
             Add("msg.risky_out.body",
-                "当前游戏转译目录位于{0}：\n{1}\n\n完整转译将写入约 290 GB 文件，强烈建议先点“浏览…”换到其他空间充足的固态硬盘（例如 E:\\doomsday）。\n\n确定仍要转译到当前目录吗？",
-                "Output directory is on {0}:\n{1}\n\nFull conversion writes ~290 GB. A secondary SSD with plenty of free space (e.g. E:\\doomsday) is strongly recommended.\n\nContinue converting to this folder anyway?");
+                "当前游戏转译目录位于{0}：\n{1}\n\n完整转译将写入约 290 GB 文件，强烈建议先点“浏览…”换到其他空间充足的固态硬盘（例如 E:\\Snap）。\n\n确定仍要转译到当前目录吗？",
+                "Output directory is on {0}:\n{1}\n\nFull conversion writes ~290 GB. A secondary SSD with plenty of free space (e.g. E:\\Snap) is strongly recommended.\n\nContinue converting to this folder anyway?");
 
             Add("msg.dup_cooked.title", "检测到本机已有旧转译目录", "Existing Converted Folder Detected");
             Add("msg.dup_cooked.body",
@@ -834,18 +841,18 @@ namespace GTA6Launcher {
                 "游戏进程内 PSO v6 预编译失败（退出码 0x{0:X8}）。{1}",
                 "In-process PSO v6 prewarm failed (exit code 0x{0:X8}).{1}");
             Add("err.reason_line", "\n原因：{0}", "\nReason: {0}");
-            Add("err.missing_doomsday_exe_s7",
-                "未找到 assets\\doomsday.exe，请先完成第 7 步生成原生执行文件。",
-                "Missing assets\\doomsday.exe. Please complete Step 7 first.");
+            Add("err.missing_snap_exe_s7",
+                "未找到 assets\\snap.exe，请先完成第 7 步生成原生执行文件。",
+                "Missing assets\\snap.exe. Please complete Step 7 first.");
             Add("err.missing_cooked_shaders_s6",
                 "缺少已烘焙的 G6PR assets\\shaders.rpf，请先完成第 6 步。",
                 "Missing cooked G6PR assets\\shaders.rpf. Please complete Step 6 first.");
             Add("err.pso_readonly_src",
                 "更新 PSO v6 缓存需要只读访问 1.0.2.1 原件中的 shaders.rpf 与 game_scarlett_master.exe(.bak)。",
                 "Updating PSO v6 cache requires read-only access to shaders.rpf and game_scarlett_master.exe(.bak) in your 1.0.2.1 source folder.");
-            Add("err.missing_doomsday_exe",
-                "未找到 assets\\doomsday.exe，请先完成转译。",
-                "Missing assets\\doomsday.exe. Please complete conversion first.");
+            Add("err.missing_snap_exe",
+                "未找到 assets\\snap.exe，请先完成转译。",
+                "Missing assets\\snap.exe. Please complete conversion first.");
             Add("err.missing_tool",
                 "缺少工具文件：tools\\{0}，请重新解压测试包。",
                 "Missing tool: tools\\{0}. Please re-extract the package.");
@@ -949,11 +956,11 @@ namespace GTA6Launcher {
             Add("step.7.relink", "生成 PC 原生执行文件（{0}）", "Relinking native PC executable ({0})");
             Add("step.7.driver", "配置显卡驱动参数", "Configuring GPU driver profile");
             Add("step.7.done", "生成 PC 原生执行文件与驱动配置", "Native PC executable & driver profile");
-            Add("step.8.prewarm", "PSO v6 预编译（真 exe）", "Prewarming PSO v6 (doomsday.exe)");
+            Add("step.8.prewarm", "PSO v6 预编译（真 exe）", "Prewarming PSO v6 (snap.exe)");
             Add("step.8.selfcheck", "校验 PSO 跨进程缓存（独立进程）", "Verifying PSO cross-process cache");
 
             // Runtime log messages
-            Add("log.startup.banner", "=== doomsday 安装与启动器启动 (版本 {0}) ===", "=== doomsday Installer & Launcher started (version {0}) ===");
+            Add("log.startup.banner", "=== snap 安装与启动器启动 (版本 {0}) ===", "=== snap Installer & Launcher started (version {0}) ===");
             Add("log.startup.root", "启动器目录: {0}", "Launcher dir: {0}");
             Add("log.prefs.migrated_file", "[PREFS] 已从旧偏好目录迁移 {0} -> {1}", "[PREFS] Migrated {0} from legacy prefs folder -> {1}");
             Add("log.prefs.migrated_dir", "[PREFS] 已从旧偏好目录一次性迁移配置到 {0} (来源={1})", "[PREFS] Migrated legacy preferences to {0} (source={1})");
@@ -1036,7 +1043,7 @@ namespace GTA6Launcher {
             Add("log.s7.icons_skip", "[INPUT_ICONS_V2] assets\\data.rpf 已包含键帽图标 v2（含独立 LALT/RALT），跳过秒级增量烘焙", "[INPUT_ICONS_V2] assets\\data.rpf already has v2 keycap icons (LALT/RALT); skipping fast cook");
             Add("log.s7.icons_cook", "[INPUT_ICONS_V2] 检测到旧版 assets\\data.rpf（v1 键帽），正在秒级原位升级键帽图标 v2（~0.8s，不重跑 250 GB 大文件）...", "[INPUT_ICONS_V2] Legacy assets\\data.rpf (v1 icons) detected; fast in-place upgrading to v2 icons (~0.8s)...");
             Add("log.s7.icons_done", "[INPUT_ICONS_V2] assets\\data.rpf 与 pc_rpf9_signatures.tsv 键帽图标 v2 秒级增量更新完成", "[INPUT_ICONS_V2] assets\\data.rpf & pc_rpf9_signatures.tsv upgraded to v2 keycap icons");
-            Add("log.s7.nv_start", "检测到 NVIDIA 显卡与 nvapi64.dll，正在写入并读回 doomsday.exe 专属 DRS 配置 (0x001ABC0F = 0x80000000)...", "NVIDIA GPU & nvapi64.dll detected; writing & verifying per-app DRS profile for doomsday.exe (0x001ABC0F = 0x80000000)...");
+            Add("log.s7.nv_start", "检测到 NVIDIA 显卡与 nvapi64.dll，正在写入并读回 snap.exe 专属 DRS 配置 (0x001ABC0F = 0x80000000)...", "NVIDIA GPU & nvapi64.dll detected; writing & verifying per-app DRS profile for snap.exe (0x001ABC0F = 0x80000000)...");
             Add("log.s7.nv_elev", "非管理员模式写入 NVAPI DRS 失败 ({0})，尝试仅对此步骤请求管理员权限…", "Non-admin NVAPI DRS write failed ({0}); requesting elevation for this step only…");
             Add("log.s8.start", "=== [第 8/8 步] 开始预编译 Wave{0} PSO v6 管线缓存 ===", "=== [Step 8/8] Prewarming Wave{0} PSO v6 pipeline cache ===");
             Add("log.s8.start_threads", "=== [第 8/8 步] 开始预编译 Wave{0} PSO v6 管线缓存（{1} 线程） ===", "=== [Step 8/8] Prewarming Wave{0} PSO v6 pipeline cache ({1} threads) ===");

@@ -873,7 +873,7 @@ fn cook_ttpf_v2_file_core(
 
     // Pass 0 (pure metadata, <5 ms, zero pixel reads): deterministically compute exact v2
     // descriptors, `uncomp_off`, level-aligned output chunk spans, and total chunk count using
-    // the single global `PC_V2_GLOBAL_LUT32` shared with `doomsday.exe` (`.rdata 0x065352f0`).
+    // the single global `PC_V2_GLOBAL_LUT32` shared with `snap.exe` (`.rdata 0x065352f0`).
     let pc_lut32 = PC_V2_GLOBAL_LUT32;
     let mut cur_uncomp = hdr_uncomp_len;
     let mut tex_descs: Vec<(u64, u64)> = Vec::with_capacity(tex_count);

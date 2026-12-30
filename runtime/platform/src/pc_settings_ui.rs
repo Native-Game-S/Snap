@@ -2025,15 +2025,15 @@ impl NativeSettingsState {
                     if self.has_unapplied() {
                         tr_lang(
                             lang,
-                            "当前有未保存的键鼠修改。按 Enter 立即生效并原子保存到 %LocalAppData%\\doomsday\\kbm_config.json（退出设置页也会弹出原生应用确认框）。",
-                            "You have unsaved KBM changes. Press Enter to apply now and save atomically to %LocalAppData%\\doomsday\\kbm_config.json (exiting Settings also prompts to apply).",
+                            "当前有未保存的键鼠修改。按 Enter 立即生效并原子保存到 %LocalAppData%\\snap\\kbm_config.json（退出设置页也会弹出原生应用确认框）。",
+                            "You have unsaved KBM changes. Press Enter to apply now and save atomically to %LocalAppData%\\snap\\kbm_config.json (exiting Settings also prompts to apply).",
                         )
                         .to_string()
                     } else {
                         tr_lang(
                             lang,
-                            "所有键鼠设置已应用并同步至 %LocalAppData%\\doomsday\\kbm_config.json。",
-                            "All KBM settings are applied and saved to %LocalAppData%\\doomsday\\kbm_config.json.",
+                            "所有键鼠设置已应用并同步至 %LocalAppData%\\snap\\kbm_config.json。",
+                            "All KBM settings are applied and saved to %LocalAppData%\\snap\\kbm_config.json.",
                         )
                         .to_string()
                     }
@@ -4951,15 +4951,15 @@ mod tests {
         st.mods.snapshot = ModManagerSnapshot {
             bypassed: false,
             bypass_reason: String::new(),
-            mods_dir: r"C:\Games\doomsday\Mods".to_owned(),
+            mods_dir: r"C:\Games\snap\Mods".to_owned(),
             pending_restart_count: 1,
             unloaded_new_count: 1,
             items: vec![
                 ModUiSnapshotItem {
                     id: "mod_hello".to_owned(),
-                    name: "doomsday 示例 Mod".to_owned(),
+                    name: "snap 示例 Mod".to_owned(),
                     version: "1.0.0".to_owned(),
-                    author: "doomsday".to_owned(),
+                    author: "snap".to_owned(),
                     description: "示例说明".to_owned(),
                     license: "MIT".to_owned(),
                     load_stage: "post_init".to_owned(),
@@ -4984,7 +4984,7 @@ mod tests {
                     id: "mod_fault_test".to_owned(),
                     name: "SEH 故障测试".to_owned(),
                     version: "1.0.0".to_owned(),
-                    author: "doomsday".to_owned(),
+                    author: "snap".to_owned(),
                     description: "崩溃测试".to_owned(),
                     license: "MIT".to_owned(),
                     load_stage: "post_init".to_owned(),
@@ -5019,7 +5019,7 @@ mod tests {
 
         // Verify item formatting includes name, version, author, status, and ZERO missing glyphs 「」
         let row0 = st.format_text_for_hash_lang(st.mods.item_name_hash(0), UiLang::ZhHans).unwrap();
-        assert!(row0.contains("doomsday 示例 Mod") && row0.contains("1.0.0") && row0.contains("已装载/已开启"), "got {row0}");
+        assert!(row0.contains("snap 示例 Mod") && row0.contains("1.0.0") && row0.contains("已装载/已开启"), "got {row0}");
         let row1 = st.format_text_for_hash_lang(st.mods.item_name_hash(1), UiLang::ZhHans).unwrap();
         assert!(row1.contains("SEH 故障测试") && row1.contains("已隔离"), "got {row1}");
         let desc1 = st.format_text_for_hash_lang(st.mods.item_desc_hash(1), UiLang::ZhHans).unwrap();

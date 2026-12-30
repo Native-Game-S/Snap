@@ -71,9 +71,9 @@ static inline float3 zmul3(float s, float3 v)
 
 static inline float eval_dof_coc_flag(
     Texture2D<float4> depth_tex,
-    ByteAddressBuffer cb_dof_lens,
     float2 sample_uv,
     float f_val,
+    float coc_scale,
     float focus_dist,
     float2 depth_proj,
     uint simple_mode,
@@ -110,7 +110,6 @@ static inline float eval_dof_coc_flag(
     }
     else
     {
-        float coc_scale = cb_dof_lens.Load<float>(8u);
         float z_mm = 1000.0f * lin_z;
         float num = mad(1000.0f, lin_z, -focus_dist);
         float q1 = (num == 0.0f) ? 0.0f : (num * rcp(z_mm));
@@ -194,32 +193,33 @@ void CS_SceneColorTemporalResolveDualOutputWithLumaDOFAware(
 
         ByteAddressBuffer cb_exp      = rage_raw_srv(t0, 4u);
         ByteAddressBuffer cb_dof_lens = rage_raw_srv(t1, 0u);
-        float curr_exp_scale = cb_exp.Load<float>(0u);
-        float f_val      = cb_dof_lens.Load<float>(4u);
-        float focus_dist = cb_dof_lens.Load<float>(12u);
+        float  curr_exp_scale = cb_exp.Load<float>(0u);
+        float3 lens3          = cb_dof_lens.Load<float3>(4u);
+        float  f_val          = lens3.x;
+        float  coc_scale      = lens3.y;
+        float  focus_dist     = lens3.z;
 
         Texture2D<float4> curr_color_tex = rage_tex2d_f4(t1, 6u);
         Texture2D<float4> depth_tex      = rage_tex2d_f4(t1, 2u);
 
-        [unroll]
-        for (uint pass_i = 0u; pass_i < 2u; ++pass_i)
+        // Uniform runtime loop bound (always 100 when res.x > 0) keeps LLVM from
+        // force-unrolling the 2-pass halo loop and duplicating eval_dof_coc_flag.
+        const uint halo_end = (res.x > 0.0f) ? 100u : 0u;
+        [loop]
+        for (uint idx = flat_tid; idx < halo_end; idx += 64u)
         {
-            uint idx = flat_tid + pass_i * 64u;
-            if (idx < 100u)
-            {
-                uint row = idx / 10u;
-                uint col = idx - row * 10u;
-                int px = clamp(group_origin.x - 1 + int(col), 0, max_x);
-                int py = clamp(group_origin.y - 1 + int(row), 0, max_y);
-                float2 suv = (float2(uint(px), uint(py)) + 0.5f) * inv_res;
+            uint row = idx / 10u;
+            uint col = idx - row * 10u;
+            int px = clamp(group_origin.x - 1 + int(col), 0, max_x);
+            int py = clamp(group_origin.y - 1 + int(row), 0, max_y);
+            float2 suv = (float2(uint(px), uint(py)) + 0.5f) * inv_res;
 
-                float3 c = curr_color_tex.SampleLevel(g_samp0, suv, 0.0f).rgb * curr_exp_scale;
-                float dof_flag = eval_dof_coc_flag(
-                    depth_tex, cb_dof_lens, suv, f_val, focus_dist, depth_proj,
-                    simple_mode, coc_ranges, coc_radii, inv_near_span, inv_far_span,
-                    sensor_scale, max_coc_px, coc_res_scale);
-                gs_halo[row][col] = float4(c, dof_flag);
-            }
+            float3 c = curr_color_tex.SampleLevel(g_samp0, suv, 0.0f).rgb * curr_exp_scale;
+            float dof_flag = eval_dof_coc_flag(
+                depth_tex, suv, f_val, coc_scale, focus_dist, depth_proj,
+                simple_mode, coc_ranges, coc_radii, inv_near_span, inv_far_span,
+                sensor_scale, max_coc_px, coc_res_scale);
+            gs_halo[row][col] = float4(c, dof_flag);
         }
     }
     GroupMemoryBarrierWithGroupSync();

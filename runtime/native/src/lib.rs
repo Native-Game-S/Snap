@@ -1178,7 +1178,7 @@ mod framegen;
 mod streamline;
 
 // =============================================================================
-// Shared UI Language Query Helpers (`doomsday_platform.dll` single source of truth)
+// Shared UI Language Query Helpers (`snap_platform.dll` single source of truth)
 // =============================================================================
 
 #[link(name = "kernel32")]
@@ -1215,14 +1215,14 @@ fn fallback_is_zh_hans_locale() -> bool {
         || norm.starts_with("zh-sg-")
 }
 
-/// Queries `doomsday_platform.dll!gta6_pc_ui_active_lang` (Scaleform-safe UI language:
+/// Queries `snap_platform.dll!gta6_pc_ui_active_lang` (Scaleform-safe UI language:
 /// `true` ONLY when RAGE loaded `gfxfontlib_chinese_simplified`, `false` for English).
 pub(crate) fn ui_is_zh_hans() -> bool {
     type FnQueryLang = unsafe extern "system" fn() -> u8;
     static FN: std::sync::OnceLock<Option<FnQueryLang>> = std::sync::OnceLock::new();
     let f = *FN.get_or_init(|| unsafe {
         let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
-            b"doomsday_platform.dll\0".as_ptr(),
+            b"snap_platform.dll\0".as_ptr(),
         );
         if h.is_null() {
             return None;
@@ -1239,13 +1239,13 @@ pub(crate) fn ui_is_zh_hans() -> bool {
     }
 }
 
-/// Queries `doomsday_platform.dll!gta6_pc_ui_overlay_lang` (Keybind HUD / window title language).
+/// Queries `snap_platform.dll!gta6_pc_ui_overlay_lang` (Keybind HUD / window title language).
 pub(crate) fn overlay_is_zh_hans() -> bool {
     type FnQueryLang = unsafe extern "system" fn() -> u8;
     static FN: std::sync::OnceLock<Option<FnQueryLang>> = std::sync::OnceLock::new();
     let f = *FN.get_or_init(|| unsafe {
         let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
-            b"doomsday_platform.dll\0".as_ptr(),
+            b"snap_platform.dll\0".as_ptr(),
         );
         if h.is_null() {
             return None;
@@ -1268,7 +1268,7 @@ pub(crate) fn notify_platform_hud_cjk_font_ok(ok: bool) {
     static FN: std::sync::OnceLock<Option<FnSetOk>> = std::sync::OnceLock::new();
     let f = *FN.get_or_init(|| unsafe {
         let h = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
-            b"doomsday_platform.dll\0".as_ptr(),
+            b"snap_platform.dll\0".as_ptr(),
         );
         if h.is_null() {
             return None;

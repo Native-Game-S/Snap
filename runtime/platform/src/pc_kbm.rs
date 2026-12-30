@@ -1921,7 +1921,7 @@ const RVA_HUD_SET_FULL_CIRCLE: usize = 0x0227_1350;
 const RVA_HUD_UPDATE_RING: usize = 0x0227_2390;
 const RVA_HUD_SET_ACTIVE_HIGHLIGHT: usize = 0x0227_2350;
 
-// Big Map native camera, cursor & zoom RVAs (verified in `doomsday.exe` v1.0.2.1):
+// Big Map native camera, cursor & zoom RVAs (verified in `snap.exe` v1.0.2.1):
 const RVA_MAP_MGR: usize = 0x074f_c260;
 const RVA_MAP_INPUT_HANDLER_VTBL: usize = 0x061b_ae50;
 const RVA_MAP_GET_CAM_ORIG: usize = 0x0232_4020;

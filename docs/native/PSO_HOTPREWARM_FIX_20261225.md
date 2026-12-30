@@ -2,7 +2,7 @@
 
 > **分支与回滚基线**：第 1+2 轮 `fix/pso-hotprewarm`（已合入 `master 0.0.15`，回滚 tag **`pre-pso-hotfix = 03e1f5f`** / **`pre-pso-hotfix-r2 = 9b2895f`**）；第 3+4+5 轮 **`fix/pso-hotprewarm2`**（独立 worktree `<worktree-repo>`，基于 `master 23e7526`，回滚 tag **`pre-pso-hotfix-r3 = 23e7526`** / **`pre-pso-hotfix-r4 = 5589e60`** / **`pre-pso-hotfix-r5 = 6bea83f`**）  
 > **提交链**：第 1 轮 `a2bc3dd`（原生后端 / 诊断）→ `a01919f`（离线转换 / 原生后端）→ `5c5bc04`（诊断 / 注释）→ `9b2895f`（文档）；第 2 轮 `5ab2df7`（离线转换 / 原生后端 / 单测）→ `83201aa`（文档）；第 3 轮 `38316f0`（离线转换 / 原生后端 / 单测）→ `5589e60`（文档）；第 4 轮 `1af5303`（原生后端 / 随包预热清单 / 诊断 / 单测）→ `b78478b` / `6bea83f`（文档）；**第 5 轮 `14404c5`（原生后端 / 离线预热 / 单测）→ `cdb7f7f`（原生后端 / 单测）→ `ead4806`（原生后端 / 单测）→ 本文档提交**  
-> **取证原始日志**：玩家 BUG #1 反馈（RTX 4070, 24T CPU, 32 GiB, `0.0.11 → 0.0.13`, `pso_cache_w32_v6.bin 693.87 MiB`）+ **玩家 BUG #13 反馈**（`a0001`, RX 9070, `0.0.14`, `<local-workspace>/证据_BUG单_20261225\13_a0001\extracted\doomsday_native.log`）  
+> **取证原始日志**：玩家 BUG #1 反馈（RTX 4070, 24T CPU, 32 GiB, `0.0.11 → 0.0.13`, `pso_cache_w32_v6.bin 693.87 MiB`）+ **玩家 BUG #13 反馈**（`a0001`, RX 9070, `0.0.14`, `<local-workspace>/证据_BUG单_20261225\13_a0001\extracted\snap_native.log`）  
 > **本地/双卡验证证据目录**：
 > - 第 1 轮 Wave32 WARP 75 s Debug+GBV：`<worktree-repo>\build\gta6_native_warp_psohotfix_c2_75s.log`；第 2 轮：`<worktree-repo>\build\gta6_native_warp_psohotfix_r2_75s.log`；第 3 轮：`<worktree-repo>\build\gta6_native_warp_psohotfix_r3_75s.log`；第 4 轮：`<worktree-repo>\build\gta6_native_warp_psohotfix_r4_75s.log`；**第 5 轮**：`<worktree-repo>\build\gta6_native_warp_psohotfix_r5_75s.log`
 > - 第 1 轮 RX 9070 A/B & 稳态/视觉：`<worktree-repo>\build\runs\20261225_psohotfix_rx9070_{ab,steady}\`
@@ -91,7 +91,7 @@
 - **PSO 专项诚实边界**：
   1. 本次 NVIDIA 实机验证在租机 **RTX 4060 Ti 16 GB（`i5-12490F`, 12T, Win10）** 上执行，并非玩家反馈原机 RTX 4070（24T CPU, Win11）；12T 机 `workers=2` 下 3,071 个 PSO 预热约需 `62.5 s` 线程总耗时（双线程约 `31 s` 墙钟，在 `51.6 s` 读档期内已完整排空 `drained=true`）。
   2. `NV_PerDriver_DXCache` / `D3DSCache` `+0.00 MiB, +0 files` 审计证实：**未命中热集的单个大体积 Mesh PSO 在 NVIDIA 上仍存在约 `11–39 ms` 的驱动反序列化/重定位物理地板**（无法通过软件归零，只能靠 Session 1 种子 + Session 2 写回尽量提前至加载期完成；开放世界动态刷新出从未见过的新车辆/行人材质变体时，首次遇见仍会触发 1 次 `~10–39 ms` 加载并自动纳入下局 Tier 1 消除）。
-  3. 仅覆盖 `doomsday_native.dll` 升级（不重跑 Step 8）的老用户，首局即靠 `cap=3584` + `large_cs >= 100 KB` + 膨胀文件自动重置受益（RTX 4060 Ti 实测首局锚点后 `-84.5%`、次局 `-89.3%`）；完整涵盖全部 648 个补齐 `CS_RaytracingResolve`（含 `< 100 KB` 如 `35 KB` `bp_id=52034`）的 Step 8 B3 热尾与 `G6HK0002` 种子需在下次触发 Step 8 重跑（或随着色器升级）后生效。
+  3. 仅覆盖 `snap_native.dll` 升级（不重跑 Step 8）的老用户，首局即靠 `cap=3584` + `large_cs >= 100 KB` + 膨胀文件自动重置受益（RTX 4060 Ti 实测首局锚点后 `-84.5%`、次局 `-89.3%`）；完整涵盖全部 648 个补齐 `CS_RaytracingResolve`（含 `< 100 KB` 如 `35 KB` `bp_id=52034`）的 Step 8 B3 热尾与 `G6HK0002` 种子需在下次触发 Step 8 重跑（或随着色器升级）后生效。
 
 ---
 
@@ -118,7 +118,7 @@
 | `RX9070_FIX_S1_BIN`（第 1 轮 RX 9070 S1 `city_1209`） | W64 | 620 | 620/620 (`0` 未匹配) | 261（`102 comp` + `158` 去重掩盖 GM + 1 旧种子动态） | **359**（`mesh=278, gfx=33, comp=48`） | 涵盖市区读档与移动首次命中全量 |
 | `RX9070_FIX_ROUTES_BIN`（第 1 轮 `city_2148`/`drive_real`/`newgame` 增量） | W64 | 168 | 168/168 (`0` 未匹配) | 31 | **137**（`mesh=103, gfx=23, comp=11`） | 补齐白天/驾驶/新档开场差异热集 |
 | `RX9070_BASE_S1/S2`（第 1 轮 RX 9070 基线重键） | W64 | 13 | 13/13 | 5 | **8**（`mesh=7, comp=1`） | 与上表存在交集 |
-| `NV4060TI_BASE/FIX_S1/S2`（RTX 4060 Ti 第 1 轮 A/B） | W32 | 151 | 现行着色器全命中 | 大部已覆盖 | **27**（去重前：`mesh=24, gfx=3`） | 少数未命中项系 `nvgpu` 旧 `doomsday-0.0.4` 着色器包 `OI-020` 前 `-36 B` PS 差异 |
+| `NV4060TI_BASE/FIX_S1/S2`（RTX 4060 Ti 第 1 轮 A/B） | W32 | 151 | 现行着色器全命中 | 大部已覆盖 | **27**（去重前：`mesh=24, gfx=3`） | 少数未命中项系 `nvgpu` 旧 `snap-0.0.4` 着色器包 `OI-020` 前 `-36 B` PS 差异 |
 | `RX9070_SEED_REF_HEAVY`（开发机历史 `seed_ref` `>=120 KB` 重 CS 等） | W64 | 256 | 256/256 | 243 | **13**（`comp=6, mesh=4, gfx=3`，其中独立新增 `>=120 KB` 重 CS `3` 条） | 过滤后仅收编确认重键 |
 | **去重合并净缺失（写入 `5ab2df7`）** | **双波通用** | **1,272** | — | — | **净增 `503` 条规范键**：**`+441` GM（`385 mesh + 56 gfx`）+ `+62` CS（`59` 实测 + `3` 重 CS）**，并同步补齐 **`+196` `rage_hash`** | 写后复跑离线反查器：双波全部已匹配来源 **`MISSING = 0`** |
 
@@ -187,11 +187,11 @@
 
 ## 7. 第 3 轮专项：BUG #13 玩家重型 PSO 键核查与 `mark_003` Nine1Nine 内置热集补齐（`fix/pso-hotprewarm2`，`pre-pso-hotfix-r3 = 23e7526` → `38316f0`）
 
-> 在 `doomsday 0.0.15`（`master 23e7526`，已合入第 1+2 轮 `fix/pso-hotprewarm`）基础上，针对玩家 BUG #13 反馈包（`a0001`, RX 9070, `0.0.14`, `<local-workspace>/证据_BUG单_20261225\13_a0001\extracted\doomsday_native.log`）中实测捕获的全部重型 PSO 键（`>= 5 ms`）以及真卡同点位 `#13` `mark_003` Nine1Nine 实跑漏出的全部首次按需加载键，逐键离线精确反查并与 `0.0.15` 随包表及真实 `pso_hot_seed_w64_v6.bin` 对账，将全部缺失键收编入 `runtime/native/src/pso_heavy_keys.rs`，补齐 Step 8 随包种子与纯 DLL 升级兜底双路径。
+> 在 `snap 0.0.15`（`master 23e7526`，已合入第 1+2 轮 `fix/pso-hotprewarm`）基础上，针对玩家 BUG #13 反馈包（`a0001`, RX 9070, `0.0.14`, `<local-workspace>/证据_BUG单_20261225\13_a0001\extracted\snap_native.log`）中实测捕获的全部重型 PSO 键（`>= 5 ms`）以及真卡同点位 `#13` `mark_003` Nine1Nine 实跑漏出的全部首次按需加载键，逐键离线精确反查并与 `0.0.15` 随包表及真实 `pso_hot_seed_w64_v6.bin` 对账，将全部缺失键收编入 `runtime/native/src/pso_heavy_keys.rs`，补齐 Step 8 随包种子与纯 DLL 升级兜底双路径。
 
 ### 7.1 BUG #13 全部 10 条重型 PSO 键与 `mark_003` Nine1Nine 24 条实跑漏键核查
 
-1. **反馈包取证核实**：`13_a0001\extracted\` 仅含日志、`marks`（`teleport.txt`/`telemetry_30s.tsv` 整数计数）与转储，不含存档与 `pso_hot_keys*.bin`；`doomsday_native.log` 共记 **10 条** `PSO_ONDEMAND_HEAVY_MAT`（包含 README 所列全部 **8 条** + 同日志 `#3` `bp=60384` 与 `#4` `bp=69656`）。
+1. **反馈包取证核实**：`13_a0001\extracted\` 仅含日志、`marks`（`teleport.txt`/`telemetry_30s.tsv` 整数计数）与转储，不含存档与 `pso_hot_keys*.bin`；`snap_native.log` 共记 **10 条** `PSO_ONDEMAND_HEAVY_MAT`（包含 README 所列全部 **8 条** + 同日志 `#3` `bp=60384` 与 `#4` `bp=69656`）。
 2. **与 `0.0.15`（`23e7526`）逐键反查对账（精确核对 `CookedShaderStore` + `gfx_pso_manifest.tsv.gz` + 实测 `pso_hot_seed_w64_v6.bin`）**：
 
 | # | README 8 键 | 类别 | `bp_id` | 耗时 | 16B `disk_key`（W64） | `rage_hash` | 反查规范键（`orig_hi64` / `col0_hi64`）与着色器名 | `0.0.15` Step 8 种子 | `0.0.15` `HOT_PSO_RAGE` / `HEAVY_W64` | 本轮 `38316f0` 处理 |

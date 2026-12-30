@@ -1635,7 +1635,7 @@ mod tests {
         let _lock = TEST_SERIAL.lock();
         reset_for_test();
 
-        let d_base = std::env::temp_dir().join("doomsday_ro_reuse_tests");
+        let d_base = std::env::temp_dir().join("snap_ro_reuse_tests");
         std::fs::create_dir_all(&d_base).unwrap();
         let src_guard = make_unique_dir(&d_base, "golden_src");
         let src_dir = &src_guard.0;
@@ -1831,7 +1831,7 @@ mod tests {
         let _lock = TEST_SERIAL.lock();
         reset_for_test();
 
-        let d_base = std::env::temp_dir().join("doomsday_ro_reuse_tests");
+        let d_base = std::env::temp_dir().join("snap_ro_reuse_tests");
         std::fs::create_dir_all(&d_base).unwrap();
         let ws = make_unique_dir(&d_base, "fault_cases");
         let good_src = ws.0.join("good_src");

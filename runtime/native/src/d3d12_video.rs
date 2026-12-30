@@ -541,7 +541,7 @@ pub fn write_vfr_h264_mp4_refs(
     hdlr_pay.extend_from_slice(&0u32.to_be_bytes());
     hdlr_pay.extend_from_slice(b"vide");
     hdlr_pay.extend_from_slice(&[0u8; 12]);
-    hdlr_pay.extend_from_slice(b"doomsday Replay\0");
+    hdlr_pay.extend_from_slice(b"snap Replay\0");
 
     // vmhd
     let vmhd_pay = [0u8; 8];

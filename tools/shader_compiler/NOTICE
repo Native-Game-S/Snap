@@ -51,8 +51,8 @@ Process-Isolation Boundary
 `tools/shader_compiler.exe` is an independent standalone offline CLI executable
 invoked solely as a separate OS process during offline installation/preparation
 via command-line arguments and standard filesystem outputs. No other binary in
-the distribution (`doomsday启动器.exe`, `assets/doomsday_native.dll`,
-`assets/doomsday_platform.dll`, `tools/pe_relinker.exe`, `tools/rpf9_cooker.exe`,
+the distribution (`SnapLauncher.exe`, `assets/snap_native.dll`,
+`assets/snap_platform.dll`, `tools/pe_relinker.exe`, `tools/rpf9_cooker.exe`,
 `tools/bink_cooker.exe`, `tools/pso_prewarm.exe`, `tools/adapter_probe.exe`,
 `tools/xm_c.dll`, or `tools/dxil.dll`) links against `gfx10_dxil` or contains
 GPL-licensed code.

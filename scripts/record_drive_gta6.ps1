@@ -86,7 +86,7 @@ if ([string]::IsNullOrWhiteSpace($DisplayMode)) {
 try {
     Set-Location $AssetsDir
     Write-Host "============================================================" -ForegroundColor Cyan
-    Write-Host "  doomsday — 手柄/键盘操作录制模式" -ForegroundColor Cyan
+    Write-Host "  snap — 手柄/键盘操作录制模式" -ForegroundColor Cyan
     Write-Host "  分辨率    : $($env:GTA6_DISPLAY_MODE)"
     Write-Host "  存档快照  : $SnapDir  (只读保留，供后续复现回放)"
     Write-Host "  操作录像  : $RecFile"
@@ -95,7 +95,7 @@ try {
     Write-Host "  提示      : 进 3D 出现角色后自动开始录制；开完 1-2 分钟直接关窗口即可自动落盘。"
     Write-Host "  提示      : 如需同时录屏抓闪烁，可按 Win+Alt+R 开启 Xbox Game Bar 录屏。"
     Write-Host "============================================================" -ForegroundColor Cyan
-    $p = Start-Process -FilePath (Join-Path $AssetsDir "doomsday.exe") -WorkingDirectory $AssetsDir -PassThru
+    $p = Start-Process -FilePath (Join-Path $AssetsDir "snap.exe") -WorkingDirectory $AssetsDir -PassThru
     $p.WaitForExit()
     $code = $p.ExitCode
     Write-Host ("退出码: 0x{0:X8} ({1})" -f ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$code), 0)), $code)
@@ -104,7 +104,7 @@ try {
     Remove-Item -Recurse -Force $TempSaveDir -ErrorAction SilentlyContinue
 
     # Copy session logs & stutter log alongside the recording so everything is bundled cleanly
-    foreach ($fn in @("doomsday_native.log", "doomsday.log", "stutter_frame_times.tsv", "frame_times_3d.tsv")) {
+    foreach ($fn in @("snap_native.log", "snap.log", "stutter_frame_times.tsv", "frame_times_3d.tsv")) {
         $src = Join-Path $BuildDir $fn
         if (Test-Path $src) {
             Copy-Item -Force $src (Join-Path $LogBundleDir $fn)
@@ -124,7 +124,7 @@ try {
         Write-Host "  日志与卡顿表 : $LogBundleDir"
     } else {
         Write-Host "  [警告] 未生成有效操作录像（可能未进入 3D 世界即退出）。" -ForegroundColor Yellow
-        Write-Host "  请查看日志: $LogBundleDir\doomsday.log"
+        Write-Host "  请查看日志: $LogBundleDir\snap.log"
     }
     Write-Host "============================================================" -ForegroundColor Green
 }

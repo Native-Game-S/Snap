@@ -182,7 +182,7 @@ static FN_GET_TP_STATE: OnceLock<Option<FnGetTeleportState>> = OnceLock::new();
 
 fn resolve_tp_state_fn() -> Option<FnGetTeleportState> {
     *FN_GET_TP_STATE.get_or_init(|| unsafe {
-        let hm = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+        let hm = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
         if hm.is_null() {
             return None;
         }
@@ -1550,7 +1550,7 @@ fn query_nvidia_cache_limit_readonly() -> String {
             let _ = writeln!(out, "  profile=GlobalBaseProfile: GetBaseProfile status={bst}");
         }
 
-        for profile_name in ["doomsday", "doomsday.exe"] {
+        for profile_name in ["snap", "snap.exe"] {
             let mut pname = [0u16; 2048];
             for (i, ch) in profile_name.encode_utf16().take(2047).enumerate() {
                 pname[i] = ch;
@@ -1665,7 +1665,7 @@ pub fn write_env_snapshot(caps: &AdapterCaps) {
         } else {
             "game"
         };
-        let _ = writeln!(s, "=== doomsday BlackBox Environment Snapshot ===");
+        let _ = writeln!(s, "=== snap BlackBox Environment Snapshot ===");
         let _ = writeln!(s, "Mode        : {mode_label}");
         let _ = writeln!(s, "CapturedUtc : {now_utc}");
         let _ = writeln!(s, "PID         : {pid}");
@@ -1896,7 +1896,7 @@ fn execute_dump_request(req: &DumpRequest, self_tid: u32) {
     let exc_stage1 = format_exception_section(&[], exc_ptrs, false);
 
     let mut stage1 = String::with_capacity(4096);
-    let _ = writeln!(stage1, "=== doomsday BLACKBOX EXIT REPORT ===");
+    let _ = writeln!(stage1, "=== snap BLACKBOX EXIT REPORT ===");
     let _ = writeln!(stage1, "Stage           : PARTIAL (pre-minidump; updating to COMPLETE...)");
     let _ = writeln!(stage1, "Reason          : {reason}");
     let _ = writeln!(
@@ -1974,7 +1974,7 @@ fn execute_dump_request(req: &DumpRequest, self_tid: u32) {
     };
 
     let mut report = String::with_capacity(16384);
-    let _ = writeln!(report, "=== doomsday BLACKBOX EXIT REPORT ===");
+    let _ = writeln!(report, "=== snap BLACKBOX EXIT REPORT ===");
     let _ = writeln!(report, "Stage           : COMPLETE");
     let _ = writeln!(report, "Reason          : {reason}");
     let _ = writeln!(

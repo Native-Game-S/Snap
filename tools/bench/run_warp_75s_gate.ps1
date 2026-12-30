@@ -22,42 +22,42 @@ if ($PeOnly) {
     Write-Host "=== Building pe_relinker only (release) ==="
     cargo build --release --offline -p pe_relinker
     if ($LASTEXITCODE -ne 0) { throw "cargo build pe_relinker failed ($LASTEXITCODE)" }
-    .\target\release\pe_relinker.exe --src $srcExe --dst build\doomsday.exe
+    .\target\release\pe_relinker.exe --src $srcExe --dst build\snap.exe
     if ($LASTEXITCODE -ne 0) { throw "pe_relinker failed ($LASTEXITCODE)" }
-    Copy-Item -Force (Join-Path $RepoRoot "build\doomsday.exe") (Join-Path $RepoRoot "assets\doomsday.exe")
+    Copy-Item -Force (Join-Path $RepoRoot "build\snap.exe") (Join-Path $RepoRoot "assets\snap.exe")
 } elseif ($RelinkExe) {
     Write-Host "=== Building gta6_native + gta6_platform + pe_relinker (release) ==="
     cargo build --release --offline -p gta6_native -p gta6_platform -p pe_relinker
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
-    .\target\release\pe_relinker.exe --src $srcExe --dst build\doomsday.exe
+    .\target\release\pe_relinker.exe --src $srcExe --dst build\snap.exe
     if ($LASTEXITCODE -ne 0) { throw "pe_relinker failed ($LASTEXITCODE)" }
-    Copy-Item -Force (Join-Path $RepoRoot "build\doomsday.exe") (Join-Path $RepoRoot "assets\doomsday.exe")
-    Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_native.dll") (Join-Path $RepoRoot "assets\doomsday_native.dll")
-    Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_native.dll") (Join-Path $RepoRoot "build\doomsday_native.dll")
-    foreach ($file in @('doomsday_platform.dll', 'doomsday_platform.pdb')) {
+    Copy-Item -Force (Join-Path $RepoRoot "build\snap.exe") (Join-Path $RepoRoot "assets\snap.exe")
+    Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_native.dll") (Join-Path $RepoRoot "assets\snap_native.dll")
+    Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_native.dll") (Join-Path $RepoRoot "build\snap_native.dll")
+    foreach ($file in @('snap_platform.dll', 'snap_platform.pdb')) {
         foreach ($dir in @('assets','build')) {
             Copy-Item -Force (Join-Path $RepoRoot "target\release\$file") (Join-Path $RepoRoot "$dir\$file")
         }
     }
-    if (Test-Path (Join-Path $RepoRoot "target\release\doomsday_native.pdb")) {
-        Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_native.pdb") (Join-Path $RepoRoot "assets\doomsday_native.pdb")
-        Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_native.pdb") (Join-Path $RepoRoot "build\doomsday_native.pdb")
+    if (Test-Path (Join-Path $RepoRoot "target\release\snap_native.pdb")) {
+        Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_native.pdb") (Join-Path $RepoRoot "assets\snap_native.pdb")
+        Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_native.pdb") (Join-Path $RepoRoot "build\snap_native.pdb")
     }
 } else {
     Write-Host "=== Building gta6_native + gta6_platform (release) ==="
     cargo build --release --offline -p gta6_native -p gta6_platform
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
-    Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_native.dll") (Join-Path $RepoRoot "assets\doomsday_native.dll")
-    Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_native.dll") (Join-Path $RepoRoot "build\doomsday_native.dll")
-    if (Test-Path (Join-Path $RepoRoot "target\release\doomsday_native.pdb")) {
-        Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_native.pdb") (Join-Path $RepoRoot "assets\doomsday_native.pdb")
-        Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_native.pdb") (Join-Path $RepoRoot "build\doomsday_native.pdb")
+    Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_native.dll") (Join-Path $RepoRoot "assets\snap_native.dll")
+    Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_native.dll") (Join-Path $RepoRoot "build\snap_native.dll")
+    if (Test-Path (Join-Path $RepoRoot "target\release\snap_native.pdb")) {
+        Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_native.pdb") (Join-Path $RepoRoot "assets\snap_native.pdb")
+        Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_native.pdb") (Join-Path $RepoRoot "build\snap_native.pdb")
     }
-    Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_platform.dll") (Join-Path $RepoRoot "assets\doomsday_platform.dll")
-    Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_platform.dll") (Join-Path $RepoRoot "build\doomsday_platform.dll")
-    if (Test-Path (Join-Path $RepoRoot "target\release\doomsday_platform.pdb")) {
-        Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_platform.pdb") (Join-Path $RepoRoot "assets\doomsday_platform.pdb")
-        Copy-Item -Force (Join-Path $RepoRoot "target\release\doomsday_platform.pdb") (Join-Path $RepoRoot "build\doomsday_platform.pdb")
+    Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_platform.dll") (Join-Path $RepoRoot "assets\snap_platform.dll")
+    Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_platform.dll") (Join-Path $RepoRoot "build\snap_platform.dll")
+    if (Test-Path (Join-Path $RepoRoot "target\release\snap_platform.pdb")) {
+        Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_platform.pdb") (Join-Path $RepoRoot "assets\snap_platform.pdb")
+        Copy-Item -Force (Join-Path $RepoRoot "target\release\snap_platform.pdb") (Join-Path $RepoRoot "build\snap_platform.pdb")
     }
 }
 if (Test-Path (Join-Path $RepoRoot "redist\d3d12\D3D12Core.dll")) {
@@ -110,7 +110,7 @@ $deskLog = Join-Path $RepoRoot "build\gta6_native_warp_${Tag}_75s.desktop.log"
 Remove-Item -LiteralPath $deskLog -Force -ErrorAction SilentlyContinue
 try {
     Set-Location $AssetsDir
-    $p = Start-HiddenDesktopProcess -FilePath (Join-Path $AssetsDir "doomsday.exe") -WorkingDirectory $AssetsDir -LogFile $deskLog
+    $p = Start-HiddenDesktopProcess -FilePath (Join-Path $AssetsDir "snap.exe") -WorkingDirectory $AssetsDir -LogFile $deskLog
     try {
         $ok = $p.WaitForExit(100000)
         if (-not $ok) {
@@ -126,6 +126,6 @@ try {
 } finally {
     Set-Location $RepoRoot
 }
-$logOut = Join-Path $RepoRoot "build\doomsday_native_warp_${Tag}_75s.log"
-Copy-Item -Force (Join-Path $RepoRoot "build\doomsday_native.log") $logOut
+$logOut = Join-Path $RepoRoot "build\snap_native_warp_${Tag}_75s.log"
+Copy-Item -Force (Join-Path $RepoRoot "build\snap_native.log") $logOut
 Select-String -Path $logOut -Pattern "CSettings_ORIG|ApplySettings|NativeDXR|d3d12_errors|WATCHDOG" | Select-Object -Last 8 | ForEach-Object { Write-Host $_.Line }

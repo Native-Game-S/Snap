@@ -73,7 +73,7 @@ struct ThreadEntry32 {
 /// giving Windows time to auto-expand a system-managed pagefile on 16 GiB PCs), sustained severe
 /// physical starvation (pagefile-aware: `< 128 MiB` when `AvailPageFile >= 4 GiB`, else `< 256 MiB`),
 /// or an explicit `GTA6_MIN_FREE_RAM_MB` floor. Always yields a +1.5s head start to
-/// `doomsday_native.dll`'s `host_ram_breaker` so GPU submissions freeze and OOM ballast is released
+/// `snap_native.dll`'s `host_ram_breaker` so GPU submissions freeze and OOM ballast is released
 /// before `MiniDumpWriteDump`.
 const MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES: u64 = 512u64 * 1024 * 1024;
 const MIN_AVAIL_PAGEFILE_CRITICAL_BYTES: u64 = 256u64 * 1024 * 1024;
@@ -81,7 +81,7 @@ const COMFORTABLE_PAGEFILE_BYTES: u64 = 4u64 * 1024 * 1024 * 1024;
 const LOW_PHYS_EMERGENCY_BYTES: u64 = 256u64 * 1024 * 1024;
 const LOW_PHYS_DEEP_EMERGENCY_BYTES: u64 = 128u64 * 1024 * 1024;
 
-/// Pure backup OOM evaluator (250 ms tick cadence). Gives `doomsday_native.dll`'s
+/// Pure backup OOM evaluator (250 ms tick cadence). Gives `snap_native.dll`'s
 /// `host_ram_breaker` a +1.5 s (+6 tick) head start on BOTH commit and physical floors.
 fn eval_platform_ram_breaker(
     avail_phys: u64,
@@ -265,7 +265,7 @@ fn log_panic_and_sync_both(msg: &str) {
     if let Ok(mut nf) = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(build_dir().join("doomsday_native.log"))
+        .open(build_dir().join("snap_native.log"))
     {
         let nat_line = format!("[{t:8.3}s] [platform] {msg}\n");
         let _ = nf.write_all(nat_line.as_bytes());
@@ -438,7 +438,7 @@ struct NativeApi {
 static NATIVE_API: OnceLock<NativeApi> = OnceLock::new();
 fn native_api() -> &'static NativeApi {
     NATIVE_API.get_or_init(|| unsafe {
-        let hm = GetModuleHandleA(b"doomsday_native.dll\0".as_ptr());
+        let hm = GetModuleHandleA(b"snap_native.dll\0".as_ptr());
         macro_rules! sym { ($n:literal, $t:ty) => { if hm.is_null() { None } else { GetProcAddress(hm, $n.as_ptr()).map(|p| std::mem::transmute::<_, $t>(p)) } }; }
         NativeApi {
             chk_dr: sym!(b"gta6_native_check_device_removed_fast\0", extern "C" fn()), poll_dbg: sym!(b"gta6_native_poll_debug_messages\0", extern "C" fn(u32)),
@@ -807,7 +807,7 @@ fn crash_log_both(msg: &str) {
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(build_dir().join("doomsday_native.log"))
+        .open(build_dir().join("snap_native.log"))
     {
         let _ = writeln!(f, "[{t:8.3}s] [CRASH_DIAG] {msg}");
         let _ = f.flush();
@@ -985,7 +985,7 @@ pub extern "C" fn gta6_pc_early_init(temp_path_w: *mut u16) {
         .create(true)
         .write(true)
         .truncate(true)
-        .open(log_dir.join("doomsday.log"))
+        .open(log_dir.join("snap.log"))
     {
         let _ = LOG_FILE.set(Mutex::new(f));
     }
@@ -997,7 +997,7 @@ pub extern "C" fn gta6_pc_early_init(temp_path_w: *mut u16) {
         unsafe { SetUnhandledExceptionFilter(Some(diagnostic_crash_handler)) };
     }
     pc_log!(
-        "=== doomsday Native Windows Platform Services (doomsday_platform.dll) | panic_hook=ON | crash_log={} ===",
+        "=== snap Native Windows Platform Services (snap_platform.dll) | panic_hook=ON | crash_log={} ===",
         if crash_log_on { "ON (unhandled-only)" } else { "OFF" }
     );
     pc_log!("Assets root: {}", assets_dir().display());
@@ -1114,7 +1114,7 @@ unsafe fn unpack_one_emb_shader(
     }
 }
 
-/// Startup-once export invoked from `doomsday.exe` EntryPoint before CRT startup.
+/// Startup-once export invoked from `snap.exe` EntryPoint before CRT startup.
 /// Decompresses the two cooked PC embedded shaders stored in W^X in-image RO caves
 /// and publishes their static buffer addresses into `.xbld` BSS pointer slots.
 #[unsafe(no_mangle)]

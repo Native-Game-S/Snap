@@ -73,7 +73,7 @@ pub const TTPF_4KB_LEVEL_SIZE_LUT: [usize; 32] = [
 ];
 
 /// Global PC Native v2 32-entry streaming-level byte-size LUT shared identically by
-/// `doomsday.exe` (`.rdata 0x065352f0`, patched by `pe_relinker`) and every `.ttpf` `G6T2::pc_lut32`.
+/// `snap.exe` (`.rdata 0x065352f0`, patched by `pe_relinker`) and every `.ttpf` `G6T2::pc_lut32`.
 /// - Slots `0..29`: identical to retail Xbox `TTPF_4KB_LEVEL_SIZE_LUT[0..29]` (every entry `>= 0x18001`
 ///   is strictly 64 KiB aligned, used by Cat B `bit59=1` cubemaps via `pc_v2_bit59_lut_ceil`).
 /// - Slots `29..32`: `[36864, 61440, 126976]` (`36 KiB`, `60 KiB`, `124 KiB`) providing exact matches
@@ -1319,7 +1319,7 @@ pub fn plan_pc_v2_4kb_streaming_levels(
 /// Computes exact PC Native v2 `lo[56..59]` (`small_pool_max_level`) and `hi[53..57]`
 /// (Pool1 4 KiB base slack offset `[entry + 0x30]`) for a Cat D (`bit59=0 has_lut=1`) 4 KiB texture.
 ///
-/// Exact `doomsday.exe` invariants (`0x051fb8c0`, `0x051fb96b`, `0x0221ba07`, `0x043c49df`, `0x043c4e4d`):
+/// Exact `snap.exe` invariants (`0x051fb8c0`, `0x051fb96b`, `0x0221ba07`, `0x043c49df`, `0x043c4e4d`):
 /// 1. If `total_bytes < 0x18001` (<= 96 KiB), `[entry + 0x2c]` is NOT rounded to 64 KiB, so entering
 ///    64 KiB `Pool1_alloc` (`0x0221ba07: shr rax, 16`) would under-allocate! Raise `sw = n_levels`
 ///    so all streaming levels stay in the non-virtual small allocator (`0x04fd2840`) and set `hi[53..57] = 0`.

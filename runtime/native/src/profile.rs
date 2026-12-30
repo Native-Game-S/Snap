@@ -491,7 +491,7 @@ fn finalize_ondemand_pass_capture(cap: OnDemandPassCapture, flush_reason: &str) 
     };
 
     let mut out = String::with_capacity(16 * 1024);
-    let _ = writeln!(out, "=== doomsday Automatic GPU Pass Top Summary ({}) ===", cap.reason);
+    let _ = writeln!(out, "=== snap Automatic GPU Pass Top Summary ({}) ===", cap.reason);
     let _ = writeln!(
         out,
         "Window: frames={} (Frame #{}..#{}, {:.2}s, flush={}) | avg={:.2} ms/f ({:.1} fps)",
@@ -3899,9 +3899,9 @@ fn resolve_all_symbols(addrs: &[u64]) -> FxHashMap<u64, ResolvedSym> {
             }
         }
         let ml = mod_name.to_ascii_lowercase();
-        let kind = if ml == "doomsday.exe" || ml == "gta6pc.exe" || ml == "game_scarlett_master.exe" {
+        let kind = if ml == "snap.exe" || ml == "gta6pc.exe" || ml == "game_scarlett_master.exe" {
             0
-        } else if ml == "doomsday_native.dll" || ml == "doomsday_platform.dll" {
+        } else if ml == "snap_native.dll" || ml == "snap_platform.dll" {
             2
         } else if ml.contains("d3d12")
             || ml.contains("dxgi")
@@ -4070,7 +4070,7 @@ fn attribute_stack(
         }
         2 => {
             let sym_obj = first_our.map_or(leaf.unwrap(), |(_, s)| s);
-            let cat = if sym_obj.module.eq_ignore_ascii_case("doomsday_platform.dll") {
+            let cat = if sym_obj.module.eq_ignore_ascii_case("snap_platform.dll") {
                 "游戏自身"
             } else {
                 "原生 D3D12 本身"
@@ -4089,7 +4089,7 @@ fn attribute_stack(
                 return (format!("[{state}] {leaf_sym}"), "原生 D3D12 本身");
             }
             if let Some((_, our)) = first_our {
-                let cat = if our.module.eq_ignore_ascii_case("doomsday_platform.dll") {
+                let cat = if our.module.eq_ignore_ascii_case("snap_platform.dll") {
                     "游戏自身"
                 } else {
                     "原生 D3D12 本身"
@@ -5099,7 +5099,7 @@ pub fn finalize_and_write_report(reason: &str) {
         out,
         "================================================================================"
     );
-    let _ = writeln!(out, "doomsday WINDOWS NATIVE PROFILER REPORT ({reason})");
+    let _ = writeln!(out, "snap WINDOWS NATIVE PROFILER REPORT ({reason})");
     let upscale_desc = crate::fsr::active_upscaler_summary(disp_w, disp_h);
     let _ = writeln!(
         out,

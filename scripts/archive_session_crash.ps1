@@ -14,7 +14,7 @@ function Invoke-Gta6ArchiveSessionArtifacts {
     [IO.Directory]::CreateDirectory($logOut) | Out-Null
 
     # Copy live rolling logs for this session
-    foreach ($lf in @('doomsday_native.log', 'doomsday.log', 'stutter_frame_times.tsv')) {
+    foreach ($lf in @('snap_native.log', 'snap.log', 'stutter_frame_times.tsv')) {
         $src = Join-Path $BuildDir $lf
         if (Test-Path -LiteralPath $src) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $logOut $lf) -Force -ErrorAction SilentlyContinue

@@ -1,8 +1,8 @@
 /*
- * doomsday_mod_api.h — Native Windows Mod SDK ABI v1 for doomsday (GTA VI PC Native Port)
+ * snap_mod_api.h — Native Windows Mod SDK ABI v1 for snap (GTA VI PC Native Port)
  *
  * Original work. Pure C99/C11 ABI for native in-process Windows x64 mods hosted by
- * doomsday_platform.dll. Provides zero Xbox/D3D12X/XMem/UMA translation or bridge APIs.
+ * snap_platform.dll. Provides zero Xbox/D3D12X/XMem/UMA translation or bridge APIs.
  *
  * Required Mod DLL exports (C linkage, exact unmangled symbol names):
  *   __declspec(dllexport) int32_t Gta6ModGetInfo(Gta6ModInfoV1* out_info);
@@ -13,8 +13,8 @@
  *   __declspec(dllexport) void    Gta6ModOnWorldReady(void);
  *   __declspec(dllexport) void    Gta6ModUnload(void);
  */
-#ifndef DOOMSDAY_MOD_API_H
-#define DOOMSDAY_MOD_API_H
+#ifndef SNAP_MOD_API_H
+#define SNAP_MOD_API_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -71,17 +71,17 @@ typedef struct Gta6ModInfoV1 {
     uint32_t    reserved;    /* Must be 0 */
 } Gta6ModInfoV1;
 
-/* Provided by doomsday_platform.dll to Gta6ModStart(); pointer remains valid until process exit. */
+/* Provided by snap_platform.dll to Gta6ModStart(); pointer remains valid until process exit. */
 typedef struct Gta6ModHostApiV1 {
     uint32_t    struct_size;
     uint32_t    abi_version;         /* GTA6_MOD_ABI_VERSION (1) */
     void*       host_ctx;            /* Opaque per-mod context, pass back as first arg */
 
-    /* Primary game image facts (native doomsday.exe, zero spoofing) */
+    /* Primary game image facts (native snap.exe, zero spoofing) */
     uintptr_t   game_base;           /* GetModuleHandleW(NULL) */
-    size_t      game_image_size;     /* SizeOfImage of doomsday.exe */
+    size_t      game_image_size;     /* SizeOfImage of snap.exe */
     const char* game_build;          /* e.g. "1.0.2.1" */
-    const char* doomsday_version;    /* e.g. "0.1.0" / VERSION file string */
+    const char* snap_version;    /* e.g. "0.1.0" / VERSION file string */
 
     /* Logging & directories (UTF-8; directory getters return byte length excluding NUL, or <0 on error) */
     void        (*log_utf8)(void* host_ctx, Gta6ModLogLevel level, const char* msg);
@@ -129,4 +129,4 @@ typedef void    (*Gta6ModUnloadFn)(void);
 }
 #endif
 
-#endif /* DOOMSDAY_MOD_API_H */
+#endif /* SNAP_MOD_API_H */

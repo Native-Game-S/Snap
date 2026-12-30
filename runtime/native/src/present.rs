@@ -141,7 +141,7 @@ pub fn flush_platform_input_on_exit(reason_code: u32) {
     type FnFlush = extern "system" fn(u32);
     static FN: OnceLock<Option<FnFlush>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
         if h.is_null() {
             return None;
         }
@@ -153,7 +153,7 @@ pub fn flush_platform_input_on_exit(reason_code: u32) {
     }
 }
 
-/// Edge-triggered notification to `doomsday_platform.dll!gta6_pc_set_streaming_3d_active` so
+/// Edge-triggered notification to `snap_platform.dll!gta6_pc_set_streaming_3d_active` so
 /// background `pc-dstorage` workers run at full 4-thread throughput during boot/loading/warps
 /// (`draws_per_frame < 100`) and cap active `zlib` concurrency during live 3D gameplay.
 fn notify_platform_streaming_3d_active(wf_cur: u64, draws_per_frame: u64) {
@@ -176,7 +176,7 @@ fn notify_platform_streaming_3d_active(wf_cur: u64, draws_per_frame: u64) {
     type FnSet3d = extern "C" fn(u32);
     static FN: OnceLock<Option<FnSet3d>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
         if h.is_null() {
             return None;
         }
@@ -2161,7 +2161,7 @@ static TITLE_CUSTOM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Non-blocking window title updater safe to call from watchdog threads:
 /// uses `SendMessageTimeoutW(WM_SETTEXT, SMTO_ABORTIFHUNG, 50ms)` so a busy UI thread can NEVER
-/// stall the watchdog. Passing `None` restores `"doomsday"` with zero Win32 calls in steady state.
+/// stall the watchdog. Passing `None` restores `"snap"` with zero Win32 calls in steady state.
 pub fn set_loading_title(status: Option<&str>) {
     unsafe extern "system" {
         fn SendMessageTimeoutW(
@@ -2190,7 +2190,7 @@ pub fn set_loading_title(status: Option<&str>) {
             if !TITLE_CUSTOM_ACTIVE.swap(false, Ordering::AcqRel) {
                 return;
             }
-            "doomsday".to_string()
+            "snap".to_string()
         }
     };
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -2400,7 +2400,7 @@ pub unsafe extern "system" fn gta6_native_create_engine_window(
             rc.bottom - rc.top,
         )
     };
-    let title = c"doomsday";
+    let title = c"snap";
     let hwnd = unsafe {
         CreateWindowExA(
             dw_ex_style,
@@ -2444,7 +2444,7 @@ fn notify_platform_kbm_register_hwnd(hwnd: windows_sys::Win32::Foundation::HWND)
     type FnReg = unsafe extern "system" fn(*mut c_void);
     static FN: OnceLock<Option<FnReg>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
         if h.is_null() {
             return None;
         }
@@ -2456,7 +2456,7 @@ fn notify_platform_kbm_register_hwnd(hwnd: windows_sys::Win32::Foundation::HWND)
     }
 }
 
-/// Window message posted from `doomsday_platform::pc_kbm` whenever the engine's 3D vs UI mouse
+/// Window message posted from `snap_platform::pc_kbm` whenever the engine's 3D vs UI mouse
 /// capture eligibility transitions (`wparam = 0|1`, `lparam = reason_code`).
 const WM_APP_KBM_CAPTURE_SYNC: u32 = WM_APP + 0x6B;
 const WM_APP_DISPLAY_APPLY: u32 = WM_APP + 0x6C;
@@ -2774,7 +2774,7 @@ fn notify_platform_kbm_wnd_msg(
     type FnMsg = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> i32;
     static FN: OnceLock<Option<FnMsg>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
         if h.is_null() {
             return None;
         }
@@ -2791,7 +2791,7 @@ fn notify_platform_kbm_wnd_msg(
 /// Replaces `0x0247a660` (`sgaWindowClass` `lpfnWndProc`, originally `jmp [DefWindowProcA]`).
 /// Handles window close, minimize/resize (`ResizeBuffers`), `Alt+Enter` borderless toggle,
 /// native 3D mouse capture (`ClipCursor` + paired `ShowCursor` + `WM_SETCURSOR`), F8 PC Controls UI,
-/// and forwards Raw Input / mouse / focus / hotplug messages to `doomsday_platform::pc_kbm`.
+/// and forwards Raw Input / mouse / focus / hotplug messages to `snap_platform::pc_kbm`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_native_wnd_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -3113,7 +3113,7 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
                 }
             }
         }
-        // Raw Input & device hotplug -> doomsday_platform::pc_kbm.
+        // Raw Input & device hotplug -> snap_platform::pc_kbm.
         // Fall through to DefWindowProcA for mandatory WM_INPUT cleanup and Alt+F4/Alt+Tab/IME.
         0x00FF | 0x00FE => {
             let _ = notify_platform_kbm_wnd_msg(hwnd, msg, wparam, lparam);
@@ -6444,7 +6444,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
     );
 }
 
-/// Edge-triggered and per-frame notifications to `doomsday_platform.dll` native Mod Loader.
+/// Edge-triggered and per-frame notifications to `snap_platform.dll` native Mod Loader.
 /// Zero graphics/bridge logic: simply notifies `post_init` (after first Present), `on_world_ready`
 /// (first active 3D frame), and per-frame tick (single relaxed atomic early return when 0 mods active).
 fn notify_platform_mods_lifecycle(frame: u64, wf_cur: u64, draws_per_frame: u64, delta_sec: f64) {
@@ -6455,7 +6455,7 @@ fn notify_platform_mods_lifecycle(frame: u64, wf_cur: u64, draws_per_frame: u64,
         type FnVoid = extern "C" fn();
         static FN_POST: OnceLock<Option<FnVoid>> = OnceLock::new();
         let f_opt = *FN_POST.get_or_init(|| unsafe {
-            let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+            let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
             if h.is_null() {
                 return None;
             }
@@ -6471,7 +6471,7 @@ fn notify_platform_mods_lifecycle(frame: u64, wf_cur: u64, draws_per_frame: u64,
         type FnVoid = extern "C" fn();
         static FN_WORLD: OnceLock<Option<FnVoid>> = OnceLock::new();
         let f_opt = *FN_WORLD.get_or_init(|| unsafe {
-            let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+            let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
             if h.is_null() {
                 return None;
             }
@@ -6486,7 +6486,7 @@ fn notify_platform_mods_lifecycle(frame: u64, wf_cur: u64, draws_per_frame: u64,
     type FnTick = extern "C" fn(f64);
     static FN_TICK: OnceLock<Option<FnTick>> = OnceLock::new();
     let f_opt = *FN_TICK.get_or_init(|| unsafe {
-        let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
         if h.is_null() {
             return None;
         }

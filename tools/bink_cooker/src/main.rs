@@ -126,7 +126,7 @@ struct BinkFrameBuffers {
 #[derive(Parser)]
 #[command(
     name = "bink_cooker",
-    about = "doomsday Offline Bink2 (KB2) -> Native PC H.264 MP4 Cooker (Windows Media Foundation)"
+    about = "snap Offline Bink2 (KB2) -> Native PC H.264 MP4 Cooker (Windows Media Foundation)"
 )]
 struct Cli {
     #[arg(long, default_value = r"game_scarlett_master.exe.bak")]

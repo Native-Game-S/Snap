@@ -126,7 +126,7 @@ Copy-Item -LiteralPath 'tools/shader_compiler/LICENSE' -Destination "$stage/tool
 Copy-Item -LiteralPath 'tools/shader_compiler/NOTICE' -Destination "$stage/tools/shader_compiler_NOTICE.txt"
 Copy-Item -LiteralPath 'redist/d3d12/D3D12Core.dll' -Destination "$stage/d3d12/D3D12Core.dll"
 Copy-Item -LiteralPath 'redist/d3d12/LICENSE.txt' -Destination "$stage/d3d12/LICENSE.txt"
-foreach ($name in 'doomsday_native','doomsday_platform') {
+foreach ($name in 'snap_native','snap_platform') {
     Copy-Item -LiteralPath "build/portable-target/release/$name.dll" -Destination "$stage/assets"
 }
 foreach ($ffxDll in 'amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','amd_fidelityfx_framegeneration_dx12.dll') {
@@ -142,9 +142,12 @@ $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $wpfDir = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
 if (!(Test-Path -LiteralPath $csc)) { throw "Missing .NET Framework 4.8 compiler: $csc" }
 if (!(Test-Path -LiteralPath (Join-Path $wpfDir 'PresentationFramework.dll'))) { throw "Missing .NET Framework 4.8 WPF assemblies: $wpfDir" }
-$guiExe = Join-Path $stage 'doomsday启动器.exe'
+$guiExe = Join-Path $stage 'SnapLauncher.exe'
 & $csc /nologo /warnaserror+ /target:winexe /platform:x64 /optimize+ /debug- /utf8output `
     "/win32manifest:$(Join-Path $root 'tools\installer\app.manifest')" `
+    "/win32icon:$(Join-Path $root 'tools\installer\snap.ico')" `
+    "/resource:$(Join-Path $root 'tools\installer\snap_hand.png'),snap_hand.png" `
+    "/resource:$(Join-Path $root 'tools\installer\snap_icon_128.png'),snap_icon_128.png" `
     "/r:$(Join-Path $wpfDir 'PresentationFramework.dll')" `
     "/r:$(Join-Path $wpfDir 'PresentationCore.dll')" `
     "/r:$(Join-Path $wpfDir 'WindowsBase.dll')" `
@@ -154,6 +157,7 @@ $guiExe = Join-Path $stage 'doomsday启动器.exe'
     "/out:$guiExe" `
     (Join-Path $root 'tools\installer\Program.cs') `
     (Join-Path $root 'tools\installer\LauncherDirectionH.cs') `
+    (Join-Path $root 'tools\installer\SnapDisintegrationFx.cs') `
     (Join-Path $root 'tools\installer\LauncherStrings.cs') `
     (Join-Path $root 'scripts\portable\NvProfile.cs')
 if ($LASTEXITCODE) { throw 'GUI installer C# build failed' }
@@ -198,7 +202,7 @@ function Normalize-ManagedPe([string]$exePath, [long]$unixSec, [string]$seed) {
     }
     [IO.File]::WriteAllBytes($exePath, $bytes)
 }
-Normalize-ManagedPe -exePath $guiExe -unixSec $commitUnix -seed "${Version}:${rev}:doomsdayLauncher"
+Normalize-ManagedPe -exePath $guiExe -unixSec $commitUnix -seed "${Version}:${rev}:SnapLauncher"
 
 Copy-Item -LiteralPath 'scripts/portable/使用教程.txt' -Destination "$stage/使用教程.txt"
 Copy-Item -LiteralPath 'scripts/portable/inputs.csv' -Destination "$stage/scripts/inputs.csv"
@@ -226,7 +230,7 @@ foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) {
 }
 
 # Create deterministic sorted ZIP archive
-$zip = Join-Path $dist "doomsday-$Version.zip"
+$zip = Join-Path $dist "snap-$Version.zip"
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $tmpZip = "$stage.zip"

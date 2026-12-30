@@ -624,17 +624,17 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 1. **[已合入 `ff93564`，待 N 卡实机验证] `e875c3c`（`tools/shader_compiler` 12 文件 + `docs/native/WAVE32_AUDIT.md` + `assets/pc_rpf9_signatures.tsv`）**：
    - **内容**：通用 Wave32 lane-pair 降级（`gfx10_dxil/src/emit/lane_pairs.rs`）、barrier 前 early-out 剥离（`ir.rs`/`lower.rs`/`bitcode.rs`/`opt.rs`/`rayquery.rs`/`resource.rs`）、Wave32 审计与等价单测（`wave32_audit.rs`、`wave32_equiv_tests.rs`、`docs/native/WAVE32_AUDIT.md`）。
-   - **2026-12-22 主线合入与验证进展（`ff93564`，发版 `doomsday-fe9eb24`）**：已基于当前 `master` 对齐合入（无 `spirv`、无本地硬编码路径，保留主线全部 R32/R56/R63/R64/R68 pass），通过 `--audit-wave32` 全量 2,682 CS（风险 `316 → 0`，A1/A2/A3/B/C 全 `0`）、`wave32_equiv` `5/5 PASS`、双波 `25,905/25,905` `dxil.dll` 校验（Wave64 逐字节 `0` 改动）、`verify-shaders` `0` 错 `0` 碰撞、匹配 Wave32 `Sh#1/#2` 的 WARP 75s Debug+GBV（`ExitCode=0, total=0, 0 FATAL`）与 RX 9070 `w64` 零回归。
-   - **未闭环项**：本机无 NVIDIA 显卡，**N 卡实机 3D 稳态尚未验证**；仍不得宣称 NVIDIA 实机已闭环，须待 RTX 实机使用 `doomsday-fe9eb24` 复测（如仍挂死请开启 `GTA6_DRED=1` + `GTA6_DIAG_HANG=1` 抓日志）。
+   - **2026-12-22 主线合入与验证进展（`ff93564`，发版 `snap-fe9eb24`）**：已基于当前 `master` 对齐合入（无 `spirv`、无本地硬编码路径，保留主线全部 R32/R56/R63/R64/R68 pass），通过 `--audit-wave32` 全量 2,682 CS（风险 `316 → 0`，A1/A2/A3/B/C 全 `0`）、`wave32_equiv` `5/5 PASS`、双波 `25,905/25,905` `dxil.dll` 校验（Wave64 逐字节 `0` 改动）、`verify-shaders` `0` 错 `0` 碰撞、匹配 Wave32 `Sh#1/#2` 的 WARP 75s Debug+GBV（`ExitCode=0, total=0, 0 FATAL`）与 RX 9070 `w64` 零回归。
+   - **未闭环项**：本机无 NVIDIA 显卡，**N 卡实机 3D 稳态尚未验证**；仍不得宣称 NVIDIA 实机已闭环，须待 RTX 实机使用 `snap-fe9eb24` 复测（如仍挂死请开启 `GTA6_DRED=1` + `GTA6_DIAG_HANG=1` 抓日志）。
 2. **[已合入并扩展 `f490736`] `92d4d20`（`runtime/native/src/{image.rs,tex_cooked.rs,safety.rs,pipeline.rs}`）**：
    - **内容与进展（2026-12-22）**：已将 `92d4d20` 的冻结/DeviceRemoved 后静默停车思路合入 `master` 并扩展覆盖 `tex_cooked.rs` 全部提交路径（`submit_mapped_texture`/`record_linear_copy`/`submit_direct_linear_copy`/`submit_cooked_copy`/`upload_cooked_texture`）、`image.rs`（`img_map`/`unmap_upload`/`img_write_srv`）与 `safety.rs` RAM breaker 有界无阻塞退场（`flush_disk_cache_bounded_ram_safe(250 ms)`），消除 8 GB 显存 + 16 GB 内存触发 `0xDEAD0001` 时的并发次生 panic（`APPCRASH e06d7363`）；已补 6 线程 WARP 冻结并发提交单测（`gta6_native --lib 53/53 PASS`）并通过 WARP 75s 与 RX 9070 验证。注：8 GB 显存显卡（低于 12 GB 最低配置）仍未做降质/降分辨率专项适配，将在后续专轮评估。
 3. **[已迁移至 `master` `75eced2` / `031afec`；2026-12-23 N 卡暖热假设被证伪，可观测性修复与自检落于分支 `fix/nv-pso` `787f302`，待 4070 实机判定候选 A/B] `e4716ee`（`runtime/native/src/prewarm.rs` + `Program.cs::RunInGamePrewarm` + 管线库命中/失败审计）**：
    - **2026-12-22 迁移与实测进展（回滚 tag `pre-real-exe-prewarm` = `0ee3171`，详文档 [`PSO_PREWARM_REAL_EXE.md`](PSO_PREWARM_REAL_EXE.md)）**：
-     - 针对 RTX 4070 SUPER（`Feedback-20261222-221752.zip`）旧 `pso_prewarm_host\doomsday.exe` 冒充宿主预热完 `96,374` PSO 但首次正式启动仍重编 777 PSO 撞 15s 加载看门狗的问题，已将 Step 8 全量预热迁入真正 `assets\doomsday.exe --prewarm-pso`（按当前 `master` `doomsday.exe`、`G6PR` `assets\shaders.rpf`、`pso_cache_w{wave}_v6.bin`、随包 Agility SDK 1.621 与共享 `ApplyGameDiagEnvStatic` 重新适配，**零厂商分支**），彻底删除 `pso_prewarm_host` 复制/重执行与 `sync_agility_dll_for_host_alias`（无 fallback）。
-     - `--prewarm-pso` 在 `gta6_native_early_init` 顶端运行并严格隔离存档/偏好/OSD/F9/反馈包/网络/窗口/`doomsday_native.log`/`doomsday.log`，使用专用预热看门狗（300s 进度停滞 / 7200s 墙钟），并将全量进度与汇总双写 `stdout`（`launcher.log`）、`pso_prewarm.log` 与 `doomsday_native_prewarm.log`（及 `env_snapshot_prewarm-*.txt`）。
+     - 针对 RTX 4070 SUPER（`Feedback-20261222-221752.zip`）旧 `pso_prewarm_host\snap.exe` 冒充宿主预热完 `96,374` PSO 但首次正式启动仍重编 777 PSO 撞 15s 加载看门狗的问题，已将 Step 8 全量预热迁入真正 `assets\snap.exe --prewarm-pso`（按当前 `master` `snap.exe`、`G6PR` `assets\shaders.rpf`、`pso_cache_w{wave}_v6.bin`、随包 Agility SDK 1.621 与共享 `ApplyGameDiagEnvStatic` 重新适配，**零厂商分支**），彻底删除 `pso_prewarm_host` 复制/重执行与 `sync_agility_dll_for_host_alias`（无 fallback）。
+     - `--prewarm-pso` 在 `gta6_native_early_init` 顶端运行并严格隔离存档/偏好/OSD/F9/反馈包/网络/窗口/`snap_native.log`/`snap.log`，使用专用预热看门狗（300s 进度停滞 / 7200s 墙钟），并将全量进度与汇总双写 `stdout`（`launcher.log`）、`pso_prewarm.log` 与 `snap_native_prewarm.log`（及 `env_snapshot_prewarm-*.txt`）。
      - **已过门禁（AMD / WARP）**：全仓 Rust 单测 + 启动器 `233/233`、WARP `--prewarm-pso` 与 75s Debug+GBV `total=0`、RX 9070 全量预热（`96,373/96,373`, `failed=0`, `--check miss=0`）与紧接 3D 实测（`WORLD_ANCHOR` `1,251/1,251` 100% 命中 `422.7ms`, `cold_compile=0`, 1440p `r18_city_walk` 稳态 `21.04 ms/f` 零退化）。
    - **2026-12-23 N 卡证伪结论与 `fix/nv-pso` 诊断/自检后续（回滚 tag `pre-nv-pso-diag` = `ee69146`，代码提交 `787f302`，详见 [`PSO_PREWARM_REAL_EXE.md`](PSO_PREWARM_REAL_EXE.md) §7）**：
-     - **证伪事实（`Feedback-20261223-014548.zip`, RTX 4070, `bf4b935`）**：Wave32 GPU 挂死在 `bf4b935` 消失（5.5 min 3D `d3d12_errors=0`），真 `doomsday.exe --prewarm-pso`（PID 21844）以 100% 一致环境编完 `96,374/96,374`（`689.4s`, `708.57 MiB` plib + 约 `4.16 GB` 非 plib 写盘），但 7 s 后首开正式游戏（PID 31116）仍因 10 线程在 `Load*Pipeline` 内同步重编 SASS 烧掉 `106.54 CPU-s` 触发 `0xDEAD6903`（15 s 看门狗）；19 s 后二开（PID 31268）虽然 `pso_cache_w32_v6.bin` 管线库描述符命中 `2,486/2,488 (99.92%)`，却仍在 `fg_disk_hit` 耗时 **`56.65 s`**（锚点后 1,296 条 `45.75 s`, `>=20ms` 占 `26.7%`, 首 3D 帧 `6.85 s`, `mark_003` `4.70 s + 2.40 s`）。对照证实：PID 31116（强杀但仅编几百条）暖热了 PID 31268，而完整 Step 8 未暖热 PID 31116/31268。
+     - **证伪事实（`Feedback-20261223-014548.zip`, RTX 4070, `bf4b935`）**：Wave32 GPU 挂死在 `bf4b935` 消失（5.5 min 3D `d3d12_errors=0`），真 `snap.exe --prewarm-pso`（PID 21844）以 100% 一致环境编完 `96,374/96,374`（`689.4s`, `708.57 MiB` plib + 约 `4.16 GB` 非 plib 写盘），但 7 s 后首开正式游戏（PID 31116）仍因 10 线程在 `Load*Pipeline` 内同步重编 SASS 烧掉 `106.54 CPU-s` 触发 `0xDEAD6903`（15 s 看门狗）；19 s 后二开（PID 31268）虽然 `pso_cache_w32_v6.bin` 管线库描述符命中 `2,486/2,488 (99.92%)`，却仍在 `fg_disk_hit` 耗时 **`56.65 s`**（锚点后 1,296 条 `45.75 s`, `>=20ms` 占 `26.7%`, 首 3D 帧 `6.85 s`, `mark_003` `4.70 s + 2.40 s`）。对照证实：PID 31116（强杀但仅编几百条）暖热了 PID 31268，而完整 Step 8 未暖热 PID 31116/31268。
      - **两条待判定候选根因（未定性前不凭猜改预热架构/缓存格式）**：**候选 A**（NVIDIA 默认 4 GB LRU 着色器缓存上限被 Step 8 ~4.16 GB 写盘自淘汰）vs **候选 B**（`--prewarm-pso --fresh` 仅 `CreatePipelineState+StorePipeline+Serialize` 路径与正式 `Load*Pipeline` 在驱动缓存键/路径上结构不复用；PID 31268 锚点前 `63/63` 条重编长尾全为 Compute/Mesh、Gfx 为 0）。
      - **`fix/nv-pso` (`787f302`) 已落地 3 项缺陷修复与可判定实验（待主窗口合入）**：① `--prewarm-pso` 双向隔离 `pso_disk_lib()` 与 `gta6-native-pso-flusher`（不再误读旧缓存）；② 4 处前台 `fg_disk_hit` 接入 `PsoCompileGuard` / `safety::note_pso_fg_compile` / `stutter::note_fg_pso(true, us)` 并新增分类型（`gfx`/`mesh`/`comp`）`PSO_FG_DISK_HIT_DIST`（含 `>=20ms` 占比）；③ 黑匣子 `blackbox_exit-*.txt` Stage 1/2 均附无锁 `[PsoCacheAudit]`，`env_snapshot` 新增 `[DriverShaderCacheDirs]` 与只读 `[DriverShaderCacheLimit (Read-Only)]`（NVIDIA 硬件 adapter 只读 NVAPI DRS 查询）；④ `prewarm.rs` 新增落盘后同进程重开与独立 `--prewarm-selfcheck` 分层（`early`/`late`）20 CS + 20 Mesh + 20 Gfx 计时自检及 `PREWARM_IO_AND_CACHE_DELTA`。
      - **未闭环项**：本机无 NVIDIA 显卡；WARP 与 RX 9070 已全绿通过（`gta6_native 64/64`, RX 9070 同进程/独立自检 `60/60 3.3/4.2ms ge20ms=0%`, 1440p `r18_drive` `18.86 ms/f`, `STUTTER_FRAME` 实证 `disk=1260/494.72ms`），仍须待 RTX 4070 玩家按 [`PSO_PREWARM_REAL_EXE.md`](PSO_PREWARM_REAL_EXE.md) §7.4 清单（检查并改 Shader Cache Size 为无限制/100 GB + 第一/二次启动反馈包）及合入后的自检数据完成候选 A/B 定性后，再立下一轮根因修复。
@@ -675,7 +675,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
      - 新增 `runtime/platform/src/pc_xma2.rs`（纯 Windows 原生 `WMADMOD.DLL` COM/DMO，`WAVE_FORMAT_WMAUDIO3 = 0x0162`，`wEncodeOptions = 0x00D6`，支持 `O(log n)` 2048 B 包索引定位、1 帧 MDCT 预热精确 `playBegin/playEnd/loopBegin/loopEnd`、直写 RAGE `audRingBuffer`、线程本地 DMO 池及默认关闭 `GTA6_DIAG_AUDIO=1` 信号/频带统计；同口径扫描 GPL 重合率 **`0.0000%`**，零 `AcpHal`/零 `APU_HEAP`/零新增 Cargo 依赖）；
      - 在 `tools/pe_relinker/src/main.rs` 构建期静态替换 `audDecoderXma2` 全部 6 入口（`Init 0x78f00` / `Shutdown 0x92580` / `SubmitPacket 0x785d0` / `Update 0x78120` / `Abort 0x50f2ae0` / `ClearBuffer 0x4ee89e0`）；
      - 离线单测：`cargo test -p gta6_platform` **`26/26 PASS`**（含 5 条实盘 GTA VI 引擎 XMA2 样本全解 0 削波 + 0-LSB 位级随机 seek + 多轮无缝循环）；
-     - 终版合体包真卡复验（Gate 4 `build/runs/xma2_4k_20261223/gate4_final_drive_audio/doomsday.log`，RX 9070 `r18_drive`，`GTA6_DIAG_AUDIO=1`，`ExitCode=0`）：全程 32 条 `[DIAG_AUDIO]` 实测 **`gran_dec == pc_xma2.act`** 1:1 精确吻合（`20..36` 路），`xma_in_use=0/350, xma_en=0/350, xma_cur=0`，累计 `init=1,836 / shut=1,812 / sub=17,956 / upd=325,103 / frames=115,034 / smp=39,251,734 / err=0`，有效非零样本 `win_nz=1,162,130/1,162,191`、`rms=0.2480`、`peak=31,030`、`band_lmh=83.6%/11.2%/5.2%`；同期 Opus `dec=238,262 err=0`，`chad` 混响 `k1_sub=19,787`；
+     - 终版合体包真卡复验（Gate 4 `build/runs/xma2_4k_20261223/gate4_final_drive_audio/snap.log`，RX 9070 `r18_drive`，`GTA6_DIAG_AUDIO=1`，`ExitCode=0`）：全程 32 条 `[DIAG_AUDIO]` 实测 **`gran_dec == pc_xma2.act`** 1:1 精确吻合（`20..36` 路），`xma_in_use=0/350, xma_en=0/350, xma_cur=0`，累计 `init=1,836 / shut=1,812 / sub=17,956 / upd=325,103 / frames=115,034 / smp=39,251,734 / err=0`，有效非零样本 `win_nz=1,162,130/1,162,191`、`rms=0.2480`、`peak=31,030`、`band_lmh=83.6%/11.2%/5.2%`；同期 Opus `dec=238,262 err=0`，`chad` 混响 `k1_sub=19,787`；
      - **次因已在 `be6cc11` 修复**：`chad.dll` `kind=1` 卷积混响已用清洁室 2048 点基-2 FFT 重叠保留分块卷积修复（`out_hf/in_hf` 收敛至 `0.197..1.231`，`p50=0.419`）。
      - **待闭环项**：自动化隔离桌面仅可校验解码状态与 PCM/RMS/频带，**尚待用户在可见桌面实机驾驶人耳确认引擎转速、换挡与排气质感及是否存在爆音/断续后再正式关闭本项**。
 
@@ -707,7 +707,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - **开发机实测与待验证边界（证据目录 `build/runs/timer_res_20261223/`）**：
      - 已实锤：单测 `gta6_native 60/60`（+3）、Wave32 WARP 75s Debug+GBV `total=0`、真 exe `--prewarm-pso --check` `miss=0` 且均留存 `TimerRes ACTIVE applied=1ms -> released rc=0`；RX 9070 1440p `r18_city_walk` `18.51 ms/f (54.02 fps, R(63.15Hz)=0.008)`、1080p 窗口化 `borderless=false` `16.07 ms/f (62.23 fps, >33.3=0, R=0.065)`、`r18_drive` WASAPI Loopback 15 s 实测 `active=2,998/3,004 (99.80%)`、`>=10 ms` 断流 `0`、`rms=0.05044`。
      - **偶发单包零间隙观察记录（留档讨论，本轮不凭猜改混音调度）**：在 `r18_drive` 15 s WASAPI Loopback（44.1 kHz, 1,499 包）中检出 `6` 次孤立单包 `9.16–9.75 ms` 零间隙（`0.40%`；`timer0` 约 8.5 s 活跃段检出 `3` 次 `9.55–9.84 ms` = `0.35%`），无 `>=10 ms` 连续断流；后续结合用户可见桌面实听评估是否需升级为 `CreateWaitableTimerExW(HIGH_RESOLUTION)` 或事件驱动。
-     - **待用户干净机器 A/B 实锤**：本开发机因常驻桌面进程（`msedge`/`steam`/`GameViewer`/`Antigravity`/`RadeonSoftware` 等）已将系统全局时钟拉至 `0.500 ms`，故 `GTA6_TIMER_RES_MS=0` 无法在本机复现 `15.625 ms` 下的 `42.00 FPS`（`15.8/31.8 ms`）锯齿与 34% 混音欠载；须待用户在干净系统升级至含 `be6cc11` + `896cf63` + `8bfc01f` 的新包后，在 1440p 窗口化与 `Alt+Enter` 无边框下各测 30 s 实证（并可从 `doomsday_native.log` 的 `TimerRes[game]` 行直接核对 `nt_before/nt_after` 与 `sleep1_probe_ms`）。
+     - **待用户干净机器 A/B 实锤**：本开发机因常驻桌面进程（`msedge`/`steam`/`GameViewer`/`Antigravity`/`RadeonSoftware` 等）已将系统全局时钟拉至 `0.500 ms`，故 `GTA6_TIMER_RES_MS=0` 无法在本机复现 `15.625 ms` 下的 `42.00 FPS`（`15.8/31.8 ms`）锯齿与 34% 混音欠载；须待用户在干净系统升级至含 `be6cc11` + `896cf63` + `8bfc01f` 的新包后，在 1440p 窗口化与 `Alt+Enter` 无边框下各测 30 s 实证（并可从 `snap_native.log` 的 `TimerRes[game]` 行直接核对 `nt_before/nt_after` 与 `sleep1_probe_ms`）。
 2. **[P0 #2 已修复并过全量开发机门禁（回滚 tag `pre-veh-2lyr-fix` = `e4e0f92`），待用户营救唐尼原任务段复测确认] `standard_vehicle_2lyr_compute` 载具计算缓冲池并发损坏崩溃（`0xC0000005` @ `0x0262691d`）**：
    - **独立取证与因果链实证（`crash-20261222-175728-10476.dmp` + 只读反汇编 `game_scarlett_master.exe`）**：
      - 解析崩溃栈帧与寄存器确证：`entry_idx=0x98`、`req_size=0x2f`（`47 B`，`0xdc = nodes[0].offset(0xad) + 0x2f`）、`RAX=R10=&nodes[0]`、`RCX=0`、`R8=nodes[0].free_prev=0x0b47`、`RDX=0x4fffffffb`（`nodes[0].free_next=-1` 零扩展 `mov edx,edx; lea rdx,[rdx+rdx*4]`）、`R11=0x1501`；`standard_vehicle_2lyr_compute`（`0x00cc3eae`）与 `0x026268f0` 均为全 120 MB EXE 唯一实例。
@@ -765,7 +765,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - 本轮在零画质降级、零 XSS 配置红线下，通过 4 KiB 小纹理池、16 MiB 分级纹理/缓冲/RTAS 池、8 MiB 稀疏瓦片池、Sidecar 随 BLAS 淘汰同步驱逐（`[A4]` 实驱逐 `11,561` 条）、R6 稀疏 `.ttpf` 后台 `MEM_DECOMMIT`、`CommandAllocator` 加速轮换及 `mem_pressure.rs` 实时压力裁剪，已将 RX 9070 1440p 1:1 稳态/切区/10 分钟 `DXGI Local VRAM` 压降 **`-1.61 ~ -2.31 GiB`**（`newgame 6.70 GiB`、`veg_walk 6.96 GiB`、`drive 7.14 GiB`、`city_walk 7.70 GiB`、`zone_unload 8.40 GiB`）。
    - 距离 8 GB 显卡 Windows WDDM 真实可用预算（`~6.8–7.1 GiB`），市中心稳态仍超约 `0.6–0.8 GiB`，多区卸载停驻后仍超约 `1.4 GiB`（其中 `Placed16M` + `DefaultSlab16M` 不可直接搬迁的内部碎片空洞占 **`~1,995 MiB`**，`ImgRT_DS_UAV` 占 `1,427 MiB`）。后续若需继续零降质压低，仅可走 D3D12 在线堆重整搬迁（`CopyResource` + 描述符重绑）或由 8 GB 卡在 `1080p` 原生分辨率下带 F9 `mem_ledger.txt` 实机回传复测。
 2. **[反汇编边界留档] RPF9 `grcTexture` 不可盲目执行 R6 `MEM_DECOMMIT`**：
-   - 首趟全量 R6 实测在 `doomsday.exe+0x53b09f4` 触发 `0xC0000005`（读 `Pool1`）；只读反汇编 `game_scarlett_master.exe` 证实 `0x53b09f0` 为 CPU BC1 解码器，由 `0x1f2960` 经 `sga_get_cpu_addr (0x4fd2940)` 懒取纹理 CPU 地址（全 EXE 共 `17` 处 `0x4fd2940` 调用与 `34` 处 `grcTexture::Lock 0x2913410` 调用，因 Xbox UMA 均不设 `cpu_access`）。故 R6 严格限定于 `pgStreamer (0x043c49f0)` 管理的稀疏 `.ttpf` 标准 mip（实省 `55–260 MiB`，零崩溃），RPF9 纹理 `Pool1` 页保留提交以确保 100% 稳定。
+   - 首趟全量 R6 实测在 `snap.exe+0x53b09f4` 触发 `0xC0000005`（读 `Pool1`）；只读反汇编 `game_scarlett_master.exe` 证实 `0x53b09f0` 为 CPU BC1 解码器，由 `0x1f2960` 经 `sga_get_cpu_addr (0x4fd2940)` 懒取纹理 CPU 地址（全 EXE 共 `17` 处 `0x4fd2940` 调用与 `34` 处 `grcTexture::Lock 0x2913410` 调用，因 Xbox UMA 均不设 `cpu_access`）。故 R6 严格限定于 `pgStreamer (0x043c49f0)` 管理的稀疏 `.ttpf` 标准 mip（实省 `55–260 MiB`，零崩溃），RPF9 纹理 `Pool1` 页保留提交以确保 100% 稳定。
 3. **[已修复并通过 RX 9070 `living_room` 实测，待玩家对应存档点可见桌面确认] `部分场景按键无反应.zip` 与电视长按 `Esc` 冲突**：
    - 已在 `runtime/platform/src/{pc_kbm.rs,pc_kbm_config.rs,pc_kbm_icons.rs}` 补全缺失命名/安全未命名 `P` 类脚本动作（含 `677 -> F`、`697..700` 轴与 `Backspace` 副键）、修复 `eval_in_game_pause_open` 固定镜头误判暂停（改用 `fwTimer` `0x0abb_e2e0/e1` + `0x0abb_ef40` 时钟停步判据）并实现 `Esc` `>=250 ms` 长按退出 vs `<250 ms` 短按暂停分离（详证见 [`KBM_IMPL.md`](KBM_IMPL.md) §10）。具体公寓检查箱子/看电视存档点手感待玩家可见桌面手测最终闭环。
 
@@ -825,8 +825,8 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - **`MEM_PRESSURE`（`45def8a`）**：按本地显存占比（`≥75%/≥82%`）或紧内存（`<6/<4 GiB`）门控常规 `NonLocal` 溢出并保留 `4/5 GiB` 硬兜底与宽滞回，RX 9070 8/8 趟（含 90 s 户外驾驶）`MEM_PRESSURE = 0` 次切换。
 2. **[跨配置实机未覆盖边界] Win10 / 48 kHz 端点 / 8–12 GB 低显存与 16 GB 内存真机保护复验**：
    - 本轮未上租机 Win10/N 卡及低显存/紧内存实体机，低显存与紧内存 `MEM_PRESSURE` 触发逻辑目前由 `mem_pressure.rs` 单元测试验证，48 kHz 端点与 8/12 GB 显卡长跑保护待后续跨机复核或反馈包实证。
-3. **[既有偶发引擎竞态留档] `doomsday.exe+0x247480c` RAGE 延迟退役环偶发空虚表崩溃**：
-   - 首趟测试 `newgame_diag_audio` 偶发一次 `0xc0000005 @ doomsday.exe+0x247480c`（与 [`A2_AUDIO_MIXER_FIX_20261224.md`](A2_AUDIO_MIXER_FIX_20261224.md) §7 所记 RAGE 4096 槽延迟退役环 `[0x075d5b50]` 一致）；本轮先修复了 SEH 写转储触发 3 s `0xDEAD6902` 假熔断的看门狗误报（`87df76d`），随后 8/8 趟终态验证均 0 崩溃，但该 RAGE 偶发竞态本身仍待后续专轮定位。
+3. **[既有偶发引擎竞态留档] `snap.exe+0x247480c` RAGE 延迟退役环偶发空虚表崩溃**：
+   - 首趟测试 `newgame_diag_audio` 偶发一次 `0xc0000005 @ snap.exe+0x247480c`（与 [`A2_AUDIO_MIXER_FIX_20261224.md`](A2_AUDIO_MIXER_FIX_20261224.md) §7 所记 RAGE 4096 槽延迟退役环 `[0x075d5b50]` 一致）；本轮先修复了 SEH 写转储触发 3 s `0xDEAD6902` 假熔断的看门狗误报（`87df76d`），随后 8/8 趟终态验证均 0 崩溃，但该 RAGE 偶发竞态本身仍待后续专轮定位。
 
 ---
 
@@ -848,7 +848,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ## OI-019：[已离线修复 `347d0ce` / `fee704c`，已合入 `master`] AMD RDNA2（RX 6000 系列，`32.0.21045` 驱动分支）第 8 步 PSO 预热触发 `amdxc64.dll+0xD5AAB0/+0xD5AE70` SC PBQP 空指针崩溃（`0xC0000005`）与 `--prewarm-pso` SEH 黑匣子补齐
 
-- **发现阶段**：2026-12-25，玩家反馈包 `Feedback-20261224-235339.zip`（`doomsday 0.0.11`，Win10 19045，i5-13400F，**AMD Radeon RX 6750 GRE 10GB** `0x1002:0x73ff`，RDNA2 驱动 `32.0.21045.35002`）第 1–7 步全过，但第 8 步 `--prewarm-pso --wave 64 --threads 12 --fresh` 连续 3/3 次在首条 `[CS] compiled 250/2565` 之前以 `0xC0000005` 崩于 `amdxc64.dll+0xD5AE70`。
+- **发现阶段**：2026-12-25，玩家反馈包 `Feedback-20261224-235339.zip`（`snap 0.0.11`，Win10 19045，i5-13400F，**AMD Radeon RX 6750 GRE 10GB** `0x1002:0x73ff`，RDNA2 驱动 `32.0.21045.35002`）第 1–7 步全过，但第 8 步 `--prewarm-pso --wave 64 --threads 12 --fresh` 连续 3/3 次在首条 `[CS] compiled 250/2565` 之前以 `0xC0000005` 崩于 `amdxc64.dll+0xD5AE70`。
 - **同源复现与反汇编证据**：在本机同源 RDNA2 核显（`DEV_13C0`，驱动 `32.0.21045.29003`，`U0206089.INF` 同覆盖 `DEV_73FF`）1:1 复现于 `amdxc64.dll+0xD5AAB0`（`0xC0000005 WRITE 0x2000000C`，`RDI=R14=0xFFFFFFFF`，`R12=[rbp+8]=0x0`）；反汇编证实与 `OI-006`（RDNA4 `+0xe8f875`）同属 AMD SC PBQP `from_spill`/`pbqp_pre_color`（`0xd59290..0xd5d613`）。基线 `shaders.rpf` 在 RDNA2 上仅扫描前 1,553 个 CS 即触发 **`288` 次崩溃**，且 `288/288` 全部位于 `+0xD5AAB0`（含 `#53`/`#54`/`#146`/`#791 [OI-005]`/`#1218`/`#1219`）；2026-12-13 旧包 `#53` 同样崩（非 `0.0.11` 回归）。
 - **精确 IR 根因（与 `OI-005` / `OI-006` / `OI-008` 同源的显式 waterfall 变体）**：单指令二分锁定显式 waterfall 自循环块（如 `#146` `<label>:20929`）内 `Texture1D` `dx.op.getDimensions`——`lower.rs` 因索引已由该循环 `waveReadLaneFirst.i32` 标量化而发射了 `nonUniformIndex = false`，但 `opt.rs::localize_heap_handles()` 对所有 `b != 0` `getDimensions` 盲目改写为 `nonUniformIndex = true`，令 RDNA2 SC 在已有 waterfall 循环 + 标量 SGPR 索引上构造矛盾非均匀描述符，触发 PBQP 溢出着色返回哨兵 `0xFFFFFFFF` 并写空位图指针。
 - **纯离线通用修复与诊断补齐（零运行时跳过/黑名单/替换桥、零 per-hash 特判）**：
@@ -866,7 +866,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ## OI-020：[已离线修复并通过本机同驱动 `32.0.21045.35002` RDNA2 全量 `96,375/96,375` 验证，待下次发版玩家 RX 6750 GRE 实卡复验] AMD RDNA2 驱动 `32.0.21045.35002` 第 8 步 PSO 预热像素着色器 `amdxc64.dll+0xcdef1c` 空指针崩溃（`0xC0000005`）
 
-- **发现阶段**：2026-12-25，玩家升级 `doomsday 0.0.12` 后回传 `Feedback-20261225-114448.zip`（**AMD Radeon RX 6750 GRE 10GB** `0x1002:0x73ff`，RDNA2 驱动 **`32.0.21045.35002`**）：`OI-019` 全部 `2,565/2,565` CS 已过，但进入 `[GM]` 阶段在 `[GM] compiled 66000/93810...` 附近连续 5/5 次以 `0xC0000005` 崩于 **`amdxc64.dll+0xcdef1c`**（`READ 0x0`，`RCX=0`，`R12=R15=0x24`）。
+- **发现阶段**：2026-12-25，玩家升级 `snap 0.0.12` 后回传 `Feedback-20261225-114448.zip`（**AMD Radeon RX 6750 GRE 10GB** `0x1002:0x73ff`，RDNA2 驱动 **`32.0.21045.35002`**）：`OI-019` 全部 `2,565/2,565` CS 已过，但进入 `[GM]` 阶段在 `[GM] compiled 66000/93810...` 附近连续 5/5 次以 `0xC0000005` 崩于 **`amdxc64.dll+0xcdef1c`**（`READ 0x0`，`RCX=0`，`R12=R15=0x24`）。
 - **本机同驱动 1:1 复现与根因实证（详证见 [`RDNA2_PS_SINK_FIX_20261225.md`](RDNA2_PS_SINK_FIX_20261225.md)）**：
   - 本机 RDNA2 核显 `DEV_13C0` 运行逐字节相同的 `32.0.21045.35002`（`B026884\amdxc64.dll`），1:1 复现 `+0xcdef1c` 并隔离出 16 支 `PS_BreakableGlass_AlphaPrepass*_026ff189_Wrapped` 中唯一崩溃着色器 `c9813e5153d20758e25abdbeff4da54f`；
   - 二进制 PDATA 对比旧版 `.29003`（`B026794`，96,375/96,375 全过）vs 新版 `.35002`（`B026884`）锁定 AMD 在 PS 专属入口块下沉 Pass（`0xa0e110 → 0xa0e320`，`0xa0e59c` 翻转 `jne → je`）开启了 `BB 0` `IL_OP_MOV(INTERP)`（`dx.op.loadInput.f32`）下沉；现场内存 `DUMP_IL=1` 实证 `CRASH_INST`（`IL_OP_MOV` 组装非入口块隐式导数 `dx.op.sample.f32` 的 `.y` 坐标 `%40`）引用的 `SRC_HOP1` 被下沉至晚于 `CRASH_INST` 的位置（`slot[0].def = 0x0` 未降级为 SC-IR），导致 `0xcdd3b0 → 0xcdef1c` 解引用空操作数指针 `RCX = 0`。
@@ -903,7 +903,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - A 包（`fb376ee`）已将鼠标 800°/s 快转 `c3_mouse_fast` 的 Mip 颠簸削减 `82%–98.6%`（`16.84 → 15.68 ms / 63.76 fps`、1% low `37.41 → 24.92 ms [-12.49 ms]`、`>25ms 107 → 5.0`、`>33.3ms 16 → 0.67`），同时将默认 OFF 常规路线推至 `city_1209 16.35 ms (61.16 fps) / 1% low 23.33 ms (1.427×) / >33.3=0`、`city_2148 16.23 ms (61.63 fps) / 1% low 24.42 ms (1.505×) / >33.3=2`、`drive_real 18.07 ms (55.35 fps) / 1% low 24.23 ms (1.341×) / >33.3=0`。
    - **仍未达 §4 全部三线**：① `drive_real` 均帧 `18.03–18.07 ms` 仍高于 `16.67 ms` 线（GPU Busy `17.6–17.8 ms` 地板）；② 四路线 1% low 倍率 `1.341×–1.589×`（ON `1.366×–1.616×`）仍高于 `<= 1.25×` 线（剩余尾帧由 Windows 线程抢占导致单帧 `desc=6–23 ms` 与偶发后台解压/几何突发主导）；③ 默认 OFF 下 `city_2148`（`2/3r`）与 `c3_mouse_fast`（`2/3r`）偶发 `>33.3 ms` 帧。
 3. **[既有偶发传送/退役竞态复现记录]**：
-   - 本轮自动化传送跑测中复现 1 次既有 `OPEN_ISSUES.md`（2026-12-24 §3）已留档的 `0x0247480c`（`[0x075d5b50]` 延迟退役环脏虚表，`city_1209_off_r2` 首跑 `t_anc=16.58s` 传送后 `0.09s`，重跑全绿），另记录 1 次传送瞬间 `0.15s` RAGE 纯 CPU `[0x084063e0]` `sysMemSimpleAllocator::Free` 堆校验 `int3`（`doomsday.exe+0x1884a`，`c3_mouse_fast_ab_r3` 首跑，重跑全绿）；两起均非 GPU 熔断（`PRE/POST HC=0.02 ms PASS`、`d3d12_errors=0`），留待后续引擎传送/卸载竞态专轮追踪。
+   - 本轮自动化传送跑测中复现 1 次既有 `OPEN_ISSUES.md`（2026-12-24 §3）已留档的 `0x0247480c`（`[0x075d5b50]` 延迟退役环脏虚表，`city_1209_off_r2` 首跑 `t_anc=16.58s` 传送后 `0.09s`，重跑全绿），另记录 1 次传送瞬间 `0.15s` RAGE 纯 CPU `[0x084063e0]` `sysMemSimpleAllocator::Free` 堆校验 `int3`（`snap.exe+0x1884a`，`c3_mouse_fast_ab_r3` 首跑，重跑全绿）；两起均非 GPU 熔断（`PRE/POST HC=0.02 ms PASS`、`d3d12_errors=0`），留待后续引擎传送/卸载竞态专轮追踪。
 
 ---
 
@@ -970,11 +970,11 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-26 `doomsday 0.0.15`（`v0.0.15`, `seq=868`）合入与发版后诚实遗留边界（详证见 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md)）
+## 2026-12-26 `snap 0.0.15`（`v0.0.15`, `seq=868`）合入与发版后诚实遗留边界（详证见 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md)）
 
 1. **[AGENTS §4 三线现况]**：RX 9070 2560×1440 1:1 空闲稳态下，`city_1209 16.37 ms (61.09 fps, 1% low 23.70 ms [1.448×], >33.3=0)`、`city_2148 16.17 ms (61.84 fps, 1% low 24.50 ms [1.515×], >33.3=0)`、`drive_real 17.71 ms (56.47 fps, 1% low 23.32 ms [1.317×], >25=0, >33.3=0)`——三路线 `>33.3 ms` 全部归零，但 `drive_real` 均帧仍高出 `16.67 ms` 线 `+1.04 ms` 且三路线 1% low 倍率（`1.317×–1.515×`）仍高于 `1.25×` 目标线；`GTA6_EXP_INFLIGHT_2` 保持默认关闭。
 2. **[合入后 2 项自动化脚本时机未入态说明]**：`rel015_smoke_shop_qe` / `shop_qe_v2` 未在店员台词结束后保持 `RMB` 聚焦进菜单、`rel015_smoke_veh_bike` / `veh_bike_v2` 在 `city_drive` 处交通车辆未停靠身旁未进 `in_veh=1`；因 `git diff fix/kbm-r7..HEAD -- runtime/platform/` 为 0 行差异（平台库与已通过 R6 7/7 商店截图 / R7 `in_veh=1` 的 `fix/kbm-r7` 逐字节一致且单测 `59/59 PASS`），未再加跑额外耗时脚本，实景手玩反馈（洗游艇、真实自行车物理、持近战武器切换、多卡长时稳定性、320 Hz + Adrenalin 叠加层 `Present`）继续跟踪。
-3. **[已于 2026-12-26 经新账号重建闭环] GTA HUB 镜像补齐**：新账号 `doomsday-native`（ID `7287`）已自建公开仓库 `https://git.gtahub.st/doomsday-native/doomsday`（ID `1674`），推送 `main 6425cc0` 与全部 26 个 tag（与 GitHub 100% 吻合），并完整镜像 `v0.0.1`–`v0.0.16` 共 16 个 Release / 48 个资产且完成匿名下载 SHA-256 校验（详证见 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md) 与 [`RELEASE_NAMING.md`](RELEASE_NAMING.md) §2.2）。
+3. **[已于 2026-12-26 经新账号重建闭环] GTA HUB 镜像补齐**：新账号 `snap-native`（ID `7287`）已自建公开仓库 `https://git.gtahub.st/doomsday-native/Snap`（ID `1674`），推送 `main 6425cc0` 与全部 26 个 tag（与 GitHub 100% 吻合），并完整镜像 `v0.0.1`–`v0.0.16` 共 16 个 Release / 48 个资产且完成匿名下载 SHA-256 校验（详证见 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md) 与 [`RELEASE_NAMING.md`](RELEASE_NAMING.md) §2.2）。
 
 ---
 
@@ -1012,11 +1012,11 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-26 `doomsday 0.0.16`（`v0.0.16`, `seq=881`）发版后诚实遗留边界（详证见 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md)）
+## 2026-12-26 `snap 0.0.16`（`v0.0.16`, `seq=881`）发版后诚实遗留边界（详证见 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md)）
 
 1. **[AGENTS §4 三线现况]**：RX 9070 2560×1440 1:1 30 s 稳态最终验收（`0147227`）：`city_1209 15.92 ms (62.80 fps, 1% low 23.49 ms [1.476×], >33.3=0)`、`city_2148 16.41 ms (60.95 fps, 1% low 24.21 ms [1.475×], >33.3=0)`、`drive_real 17.55 ms (56.98 fps, 1% low 23.92 ms [1.363×], >33.3=0)`（候选 `78efd6a`：`16.19 / 15.76 / 17.57 ms`，`1.405×–1.460×`）。三路线 `>33.3 ms` 全归零，但 `drive_real` 均帧与三路线 1% low 倍率仍高于目标线；`GTA6_EXP_INFLIGHT_2` 保持默认关闭。
 2. **[待玩家实机闭环项]**：6C/12T 物理机（如 Ryzen 5 5600XT）高速飙车进城 CPU 曲线与 320 Hz + Adrenalin 叠加层长局需靠 `0.0.16` 新日志反馈；键鼠 `#12/#14/#16`（船长小屋握手、雨窗对话、唐尼拖车手持照片/笔记本检视）原剧情精确节点待玩家实机复测确认。
-3. **[本版未覆盖环境与镜像]**：发版窗口期间远程 RTX 4060 Ti（`nvgpu`）`Connection refused` 不可达，未追加 `0.0.16` N 卡真卡复测（已过 Wave32 WARP 75 s Debug+GBV `total=0`）；GTA HUB 镜像已于 2026-12-26 经新账号 `doomsday-native`（ID `7287`）重建公开仓 `https://git.gtahub.st/doomsday-native/doomsday`（ID `1674`）并补齐 `main` + 26 tag + `v0.0.1`–`v0.0.16` 全 16 个 Release（48 资产）与匿名 SHA-256 校验。
+3. **[本版未覆盖环境与镜像]**：发版窗口期间远程 RTX 4060 Ti（`nvgpu`）`Connection refused` 不可达，未追加 `0.0.16` N 卡真卡复测（已过 Wave32 WARP 75 s Debug+GBV `total=0`）；GTA HUB 镜像已于 2026-12-26 经新账号 `snap-native`（ID `7287`）重建公开仓 `https://git.gtahub.st/doomsday-native/Snap`（ID `1674`）并补齐 `main` + 26 tag + `v0.0.1`–`v0.0.16` 全 16 个 Release（48 资产）与匿名 SHA-256 校验。
 
 ---
 
@@ -1090,7 +1090,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-26 `doomsday 0.0.17`（`v0.0.17`, `seq=904`）三通道发版后诚实遗留边界（详证见 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md)）
+## 2026-12-26 `snap 0.0.17`（`v0.0.17`, `seq=904`）三通道发版后诚实遗留边界（详证见 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md)）
 
 1. **[AGENTS §4 三线现况]**：RX 9070 2560×1440 1:1 30 s 稳态 3 趟均值（`5a97a20`, 宿主机背景 3D `1.03–1.92%`）：`city_1209 16.95 ms (59.01 fps, 1% low 25.11 ms [1.482×], >33.3=0/3r; r2 16.49 ms / 23.66 ms)`、`city_2148 16.53 ms (60.51 fps, 1% low 26.95 ms [1.631×], >33.3=2/3r)`、`drive_real 17.85 ms (56.01 fps, 1% low 26.41 ms [1.479×], >33.3=3/3r)`；BUG #11 专项 `bug11_mark003 15.36 ms (65.09 fps, 1% low 19.45 ms [1.266×], >33.3=0)`、`bug11_mark004 14.98 ms (66.75 fps, 1% low 20.78 ms [1.387×], >33.3=0)`。`drive_real` 均帧与三路线 `1% low` 倍率仍未全线满足 §4 参照线，`GTA6_EXP_INFLIGHT_2` 保持默认关闭，后续由着色器源码化与 0.0.18+ 专项继续推进。
 2. **[待玩家实机闭环项]**：BUG #11 原剧情摩托追逐节点（本地无任务存档，已在 `mark_003`/`mark_004` 同点位与粒子探针验证）、键鼠 `#12/#14/#16` 原剧情点位、6C/12T 物理机高速进城曲线及 320 Hz 高刷 + Adrenalin 叠加层长局表现待玩家 `0.0.17` 实机回传闭环。
@@ -1099,14 +1099,14 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-26 `doomsday 0.0.17a`（`v0.0.17a`, `seq=910`）键鼠狂点 QTE 热修三通道发布与诚实遗留边界（合自 `fix/kbm-r9` `696d9a6`/`eac5ba8`，详证见 [`KBM_IMPL.md`](KBM_IMPL.md) §17 与 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md)）
+## 2026-12-26 `snap 0.0.17a`（`v0.0.17a`, `seq=910`）键鼠狂点 QTE 热修三通道发布与诚实遗留边界（合自 `fix/kbm-r9` `696d9a6`/`eac5ba8`，详证见 [`KBM_IMPL.md`](KBM_IMPL.md) §17 与 [`archive/progress/PROGRESS_2026-12-26.md`](archive/progress/PROGRESS_2026-12-26.md)）
 
 1. **[已合入 `master`、经完整 `13.60 MiB` 缓存与第一章终局成对正/负对照验收并完成三通道发布]**：
-   - 双层根因（`apply_native_kbm_action` 缺失 `[ActionNode+0x34/+0x38]` 原生事件派发 `0x041c6040`；`KbmCollector` 布尔 `held | latch` 吞没快速连点边沿）已由 `696d9a6`（仅改 `pc_kbm.rs` + `bridge_inventory_items.md`）纯原生闭合并随 `doomsday 0.0.17a` 上线国内源 / GitHub `v0.0.17a` / GTA HUB `v0.0.17a`；`16/21` 文件与 `0.0.17` 逐字节一致（`0.0.17 → 0.0.17a` 跳过全部 Steps 1–8）。
+   - 双层根因（`apply_native_kbm_action` 缺失 `[ActionNode+0x34/+0x38]` 原生事件派发 `0x041c6040`；`KbmCollector` 布尔 `held | latch` 吞没快速连点边沿）已由 `696d9a6`（仅改 `pc_kbm.rs` + `bridge_inventory_items.md`）纯原生闭合并随 `snap 0.0.17a` 上线国内源 / GitHub `v0.0.17a` / GTA HUB `v0.0.17a`；`16/21` 文件与 `0.0.17` 逐字节一致（`0.0.17 → 0.0.17a` 跳过全部 Steps 1–8）。
    - **完整 `13.60 MiB` Step 8 缓存复验**：RX 9070 1440p 1:1 30 s 纯净稳态 `city_1209_s1 16.32 ms (61.27 fps, 1% low 24.24 ms [1.485×], >33.3=0, fg_disk_hit=1/0.1 ms)`、`city_2148 16.44 ms (60.82 fps, 1% low 24.48 ms [1.489×], >33.3=0)`、`drive_real 17.91 ms (55.84 fps, 1% low 29.27 ms [1.634×], >33.3=2, WORLD_ANCHOR=0/0.0 ms)`、`newgame_mom 13.75 ms (72.75 fps, >33.3=0, 全程 fg_disk_hit=0/0.0 ms)`，搬运/冷编/错误全 `0`。
    - **第一章终局 `321` 10 Hz vs 持续长按成对对照 + EXE 反汇编实证**：`kbm_ch1_grapple321_10hz_v3`（`321:78 322:243`，+1.0 s 白环即达 ~75% 并顺畅拉满反杀）vs `kbm_ch1_grapple321_hold_neg_v4`（`321:2 322:538`，第一段 3 s 持续按住期间 `321` 严格 `0` 次重复上升沿，+1.9 s 白环仍为空灰）；反汇编 `0x0467405f → 0x046741b0` 与 `0x04673b10`/`0x04673b70` 证实 RAGE 引擎自身为该段注册了 `cb2 @ 0x046558c0`（`322 mode==6 WHILE_DOWN`）并在无近期连点时回落至较慢 `[+0x14]` 速率，证明 `pc_kbm.rs` 与原版 Xbox RAGE 语义 100% 一致。
 2. **[诚实留档的未证实/遗留边界（无隐瞒）]**：
-   - **测试期间未改动 `0.0.17` `doomsday_native.dll` 上观测到的 1 次死亡读检查点淡出 `DeviceRemoved (0x887a0006)`**：在中间脚本 `kbm_ch1_grapple321_hold_neg_v2` 角色死亡按 `SPACE` 重载检查点黑屏淡出瞬间（`124.957s`, `Frame #27720 draws=2 mesh=0`, `Q_DIRECT_0 sub=78681 last=78678 stall=2418ms`），`doomsday_native.dll`（与已发布 `0.0.17` 0 行代码差异）触发 1 次 `0x887a0006` 熔断（`POST gpu_healthcheck 0.03 ms PASS`）；已严格按 AGENTS §6.4 符号化分析 `blackbox_exit-20261226-204236-164.txt`、在 `aa7ba5e` 补齐 `run_teleport_run.ps1` 熔断 `SYNC_RING`/队列栅栏摘要并通过熔断后 Wave32 WARP 75 s Debug+GBV（`total=0`）后继续验收，后续 `v3`/`v4` 均 `0` 熔断。该低概率读检查点淡出 GPU 停滞属既有原生后端偶发问题，暂记入本页待后续复现时凭 `breaker_triage.txt` 抓 `SYNC_RING` 深入定位。
+   - **测试期间未改动 `0.0.17` `snap_native.dll` 上观测到的 1 次死亡读检查点淡出 `DeviceRemoved (0x887a0006)`**：在中间脚本 `kbm_ch1_grapple321_hold_neg_v2` 角色死亡按 `SPACE` 重载检查点黑屏淡出瞬间（`124.957s`, `Frame #27720 draws=2 mesh=0`, `Q_DIRECT_0 sub=78681 last=78678 stall=2418ms`），`snap_native.dll`（与已发布 `0.0.17` 0 行代码差异）触发 1 次 `0x887a0006` 熔断（`POST gpu_healthcheck 0.03 ms PASS`）；已严格按 AGENTS §6.4 符号化分析 `blackbox_exit-20261226-204236-164.txt`、在 `aa7ba5e` 补齐 `run_teleport_run.ps1` 熔断 `SYNC_RING`/队列栅栏摘要并通过熔断后 Wave32 WARP 75 s Debug+GBV（`total=0`）后继续验收，后续 `v3`/`v4` 均 `0` 熔断。该低概率读检查点淡出 GPU 停滞属既有原生后端偶发问题，暂记入本页待后续复现时凭 `breaker_triage.txt` 抓 `SYNC_RING` 深入定位。
    - **其它章节同类狂点 QTE 与玩家人工手测**：实机仅用第一章终局存档 `SARC0015` 闭环验证（其余章节 `313/317/48` 经 EXE 反汇编证实共用同一 `0x04673eb0 → 0x041c6040` 链路）；待玩家群 `"5600xt 9070 32g"` 升级 `0.0.17a` 实机确认手感闭环。
    - **跨卡与 `0.0.17` 既有性能边界**：本热修未改动任何图形/着色器/PSO 代码，未追加远程 NVIDIA RTX 4060 Ti 复测（已两次通过 Wave32 WARP 75 s Debug+GBV `total=0`）；`drive_real` 均帧与三路线 `1% low` 倍率（`1.48×–1.63×`）、BUG #11 原剧情追逐点位、键鼠 `#12/#14/#16` 原剧情点位、6C/12T 与 320 Hz + Adrenalin 叠加层长局边界与 `0.0.17` 相同，继续在后续版本线跟进。
 
@@ -1121,7 +1121,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - **高速长直道与全载具类型覆盖**：本轮自动化实测涵盖汽车（静止 `0.0 m/s`、低速转向 `2.6–10.5 m/s`、中高速 `13.2 m/s` [`48 km/h`]）与两轮自行车（全速 `11.2 m/s` [`40 km/h`]）；未单独在自动化脚本中跑 `>25 m/s`（`>90 km/h`）汽车长直道巡航，也未实测摩托、船只与飞机（静态反汇编已证实 `dl = 1` 分支完全跳过速度相关弹簧更新且 `CPedVehicleComponent` 与 `0x007c5ee1` 为全载具共用，但仍标注为未实机覆验）。
    - **实体 Xbox 手柄硬件与可见桌面主观手测**：本轮通过隐藏桌面 `PAD_ACTIVE` 实机验证了 `KBM ↔ Gamepad` 运行时无缝切换与原生回正恢复（`pad=412`），未接入实体 Xbox 物理手柄及玩家可见桌面直接手玩评估真实弯道手感。
    - **游戏内设置项与可选“延长空闲延迟”档位**：本轮默认采用“键鼠模式关闭”并提供诊断环境变量 `GTA6_KBM_VEH_AUTO_CENTER=on|off`，尚未在游戏内原生设置 UI（`pc_settings_ui.rs`）暴露可视化选项，也未实现“空闲 N 秒后再缓慢回正”中间档；若玩家手玩后提出需要可选项，可在 `gta6_pc_kbm_cam_auto_center_update` 与 `pc_kbm_config.rs` 平滑扩展。
-   - **合入与发版影响（供主窗口决策）**：本轮新增 1 条 `pe_relinker` 补丁（`kbm_cam_auto_center_0x7c5ee1`），升级需要重链接 `doomsday.exe`（区别于 `0.0.17a` 纯 DLL 跳过全部步骤的热修；启动器仅需重跑轻量的 Step 7 重链接，无需重译着色器或重跑 Step 8 PSO 预热）；且本分支当前尚未合入 `master`、未跑 `city_1209`/`city_2148`/`drive_real` 30 s 稳态全量矩阵与远程 RTX 4060 Ti，建议在主窗口合入 `0.0.18` 时一并纳入全量回归验收。
+   - **合入与发版影响（供主窗口决策）**：本轮新增 1 条 `pe_relinker` 补丁（`kbm_cam_auto_center_0x7c5ee1`），升级需要重链接 `snap.exe`（区别于 `0.0.17a` 纯 DLL 跳过全部步骤的热修；启动器仅需重跑轻量的 Step 7 重链接，无需重译着色器或重跑 Step 8 PSO 预热）；且本分支当前尚未合入 `master`、未跑 `city_1209`/`city_2148`/`drive_real` 30 s 稳态全量矩阵与远程 RTX 4060 Ti，建议在主窗口合入 `0.0.18` 时一并纳入全量回归验收。
 
 ---
 
@@ -1164,8 +1164,8 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 ## 2026-12-27 主窗口第 7 轮：BUG #21 剧情途中“闪退”（实为 `0xDEAD6903` 误杀 Win32 模态循环）与 5 小时退出竞态修复（分支 `fix/bug21-watchdog`，`pre-bug21 = 5397e5e`，提交 `874e109`，待 `0.0.18` 合入，详证见 [`archive/progress/PROGRESS_2026-12-27.md`](archive/progress/PROGRESS_2026-12-27.md)）
 
 1. **[已在 `fix/bug21-watchdog` (`874e109`) 以纯原生方式闭环并通过单测 / `bridge_guard` / RX 9070 正负对照验收] 双根因 `0xDEAD6903` 误杀**：
-   - **根因 1（`0.0.17` Dump #1 `crash-20261226-212025-12156.dmp`, `tid=6192`）**：反汇编随包 `doomsday_native.dll+0x368c37` 与栈帧寄存器还原 100% 实锤为左 `Alt` 释放 `WM_SYSKEYUP(0x0105, VK_MENU=0x12, lparam=0xC0380001)` 穿透 `DefWindowProcA` → 重入 `WM_SYSCOMMAND(0x0112, SC_KEYMENU=0xF100)` → Win32 同步模态系统菜单循环把 `sga::Present` 卡死 `15,030 ms`（8 条 GPU 队列全空闲），且 `eval_loading_watchdog` 未感知模态循环/拖拽/最小化状态而强杀 `0xDEAD6903`。
-   - **根因 2（`0.0.16` Dump #2 `crash-20261226-202245-8124.dmp`, `tid=13024`, 5 小时 / `1,768,473` 帧）**：反汇编 `doomsday_native.dll+0x35f227/+0x35ee9c/+0x35f318` 实锤为用户关闭窗口 `WM_SYSCOMMAND(SC_CLOSE=0xF060) → WM_CLOSE → WM_DESTROY` 时，`dump_frame_times_tsv_now()` 无缓冲逐行写 176 万行 `frame_times_3d.tsv` 超 15 s 且未置位 `WATCHDOG_EXITING`，被看门狗在正常退出中途误杀 `0xDEAD6903`。
+   - **根因 1（`0.0.17` Dump #1 `crash-20261226-212025-12156.dmp`, `tid=6192`）**：反汇编随包 `snap_native.dll+0x368c37` 与栈帧寄存器还原 100% 实锤为左 `Alt` 释放 `WM_SYSKEYUP(0x0105, VK_MENU=0x12, lparam=0xC0380001)` 穿透 `DefWindowProcA` → 重入 `WM_SYSCOMMAND(0x0112, SC_KEYMENU=0xF100)` → Win32 同步模态系统菜单循环把 `sga::Present` 卡死 `15,030 ms`（8 条 GPU 队列全空闲），且 `eval_loading_watchdog` 未感知模态循环/拖拽/最小化状态而强杀 `0xDEAD6903`。
+   - **根因 2（`0.0.16` Dump #2 `crash-20261226-202245-8124.dmp`, `tid=13024`, 5 小时 / `1,768,473` 帧）**：反汇编 `snap_native.dll+0x35f227/+0x35ee9c/+0x35f318` 实锤为用户关闭窗口 `WM_SYSCOMMAND(SC_CLOSE=0xF060) → WM_CLOSE → WM_DESTROY` 时，`dump_frame_times_tsv_now()` 无缓冲逐行写 176 万行 `frame_times_3d.tsv` 超 15 s 且未置位 `WATCHDOG_EXITING`，被看门狗在正常退出中途误杀 `0xDEAD6903`。
    - **修复与验收**：`874e109` 在 `present.rs` 吞掉独立 `VK_MENU`/`VK_F10`/OSD 热键 `WM_SYSKEYUP` 与 `SC_KEYMENU`/`SC_MOUSEMENU`（保留 `Alt+F4`/`Alt+Enter`/`Alt+Tab`/`SC_CLOSE`/`SC_MINIMIZE`/`SC_MOVE`/`SC_SIZE`）、新增 `WND_IN_MENU_LOOP` 并联动释放鼠标捕获与看门狗暂停、`WM_CLOSE`/`WM_DESTROY` 置 `WATCHDOG_EXITING` 且 `frame_times_3d.tsv` 改用 256 KiB `BufWriter`；在 `safety.rs` 仅于 `gpu_fences_all_ok && window_pause_reason.is_some()` 时暂停 15 s `no_new_present_loading`（绝不放松 3 s 队列 fence / `inside_present` / `DeviceRemoved` 熔断）。`gta6_native 120/120 (+2)`、`gta6_platform 65/65`、`bridge_guard EXIT 0`（桥标记 `5`）；RX 9070 `WinSta0\gta6-bench` Session A（Dump #1 Alt+21.5 s `16.12 ms/62.05 fps`、真实 `WM_CONTEXTMENU` 22 s、`SC_MOVE` 21.5 s、`SW_MINIMIZE` 21.5 s、Raw Input `LALT` `id=41`、`113.6 MB` MP4）+ Session D（`Alt+Enter`/`Alt+Tab`/`Alt+F4 ExitCode=0`）+ 两条负对照（`between_present 15,002 ms → 0xDEAD6903`、`inside_present 3,006 ms → 0xDEAD6901`）全部通过。
 2. **[诚实留档的未证实项（待 `0.0.18` 合入发版后闭环）]**：
    - **双主角存档中角色轮盘 `40 INPUT_CHARACTER_WHEEL` 实景弹窗**：本机已验证 `LALT` 经 `WM_INPUT (0x00FF)`（与 `WM_SYSKEYUP`/`WM_SYSCOMMAND` 完全解耦）完整进入 `pc_kbm` 并写入同键绑定的 `id=41 INPUT_SELECT_CHARACTER_MICHAEL`（`pc_kbm_config.rs:236-237` 同绑 `40` 与 `41`），但测试用第一章单人存档 `SARC0015` 剧情尚未解锁切人功能，引擎侧 `is_action_enabled(40) == 0`，实际双主角存档按住 `Alt` 弹出角色轮盘 UI 留待双主角存档或 `0.0.18` 玩家实测复核。
@@ -1184,7 +1184,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - **证据**：RX 9070 `build/runs/phase2_ab_rx9070/gi_3/` 实测 GI Pass 从 `2.87 → 7.88 ms`（整帧 GPU `+6.26 ms`，平均帧时 `23.90 ms / 41.8 fps`），新增 `100` 条未在默认清单热集中的 PSO，且截屏 `gi_3/captures/out_f23647_t31.6s.png` 肉眼可见建筑玻璃窗与车身表面出现大面积**霓虹绿色反射错乱**；同机位 `gi=0/1/2` 均 100% 干净无瑕疵。
    - **处置**：已在 `runtime/native/src/pc_settings.rs` 硬夹紧 `global_illumination_quality` 至 `0..=2`（带单测），Phase 3 UI 严禁开放 `3` 档，待后续离线排查 GI 3 档专用着色器后再评估。
 2. **[真卡捕获并已硬锁定 `=2`] `water_surface_wave_sim_quality = 1`（`CSettings+0x608`）进 3D 确定性访问违规崩溃**：
-   - **证据**：RX 9070 `build/runs/phase2_ab_rx9070/wat_wave_1/` 在 `0x608=1` 下进入 3D 瞬间确定性触发 `0xc0000005`（`READ target=0xffffffffffffffff`），黑匣子栈回溯为 `doomsday.exe+0x2f19014 <- 0x2f1581a <- 0x21c2278 <- 0x21c26cd`（`blackbox_exit-20261226-214743-4164.txt`）；Series X 默认值 `2` 全程稳定。
+   - **证据**：RX 9070 `build/runs/phase2_ab_rx9070/wat_wave_1/` 在 `0x608=1` 下进入 3D 瞬间确定性触发 `0xc0000005`（`READ target=0xffffffffffffffff`），黑匣子栈回溯为 `snap.exe+0x2f19014 <- 0x2f1581a <- 0x21c2278 <- 0x21c26cd`（`blackbox_exit-20261226-214743-4164.txt`）；Series X 默认值 `2` 全程稳定。
    - **处置**：已在 `runtime/native/src/pc_settings.rs` 将 `water_surface_wave_sim_quality` 强制锁定为 `2`（带单测），Phase 3 UI 严禁暴露 `=1` 降档。
 3. **[`bridge_guard.py` 静态子串误报说明] `runtime/native/src/pc_settings.rs` 含 `54` 处 `shadow` 键名字面匹配**：
    - `tools/arch_guard/bridge_guard.py` 对 `runtime/**/*.rs` 的 `shadow` 特征标记做字面子串统计。`pc_settings.rs` 内部 Rust 结构体字段均已规避 `shadow` 命名（采用 `csm_quality` / `loc_shad_quality` 等），但 Schema v2 `settings.json` 规范键名（如 `"directional_shadow_quality"`、`"rt_directional_shadows"` 等）与 `GTA6_GFX_OVERRIDE` 解析键必须保持字面可读，产生 `54` 处误报；`runtime/` 真实桥特征标记数仍严格为 **`5`（`DepthUavBlitter: 5`，0 新增，0 UMA 影子拷贝）**，且未改动 `bridge_guard.py`。
@@ -1202,7 +1202,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 1. **[本 Xbox 开发版无独立标题主菜单设置页，仅实测 3D 暂停菜单入口]**：
    - `r3c_main_menu_probe`、`r3c_main_menu_after_signin` 与 `r3b_clean_first_run`（`out_f22925_t17.5s.png`）截屏实证：本 Xbox Series X 开发版（`930.048.020`）在账号登录提示（`选择账户 [Y] <local-user> [ENTER]`）确认后直接载入 3D 剧情，无独立前导主菜单；且暂停菜单 `游戏` 子项仅有 `保存游戏 / 加载游戏 / 新游戏`，无 `"退出至标题界面"`。因此本轮仅在 3D 暂停菜单 `设置 → 显示` 完整实测（底层复接全局 `SettingsMenuDataProvider`，若其他构建含主菜单设置页将天然共用同一套实现）。
 2. **[25 项 `Restart-Only` 运行期边界（遵循 `§D.5.2` 安全阀）]**：
-   - 5 项启动池（`bvh_quality`/`ped_prop_max_texture_quality`/`vehicle_max_texture_quality`/`vehicle_hd_count`/`weapon_max_texture_quality`）+ 2 项光追阴影初始化项（`rt_dir_shad`/`rt_loc_shad`）+ 3 项毛发预算/曲面细分项（`hair_gpu_memory_budget`/`water_tessellation_quality`/`tree_tessellation_enabled`）+ 15 项尚未逐项完成运行期帧重建压测的 `NeedsReset (0x022448c0)` 字段当前统一标记为 `需重启游戏`，运行期由 `IN_LIVE_RUNTIME_APPLY` + `present::current_frame() > 0` 禁止写入活体 `CSettings`（保存 `settings.json` v2 后冷启动 100% 生效）。初版 `r2_gfx_live_debug_v2` 曾暴露在未隔离时运行期直写启动表项导致退暂停于 `doomsday.exe+0x4eab97e` 访问违规，隔离后 `r2_gfx_live_debug_v3` 与 `r3a` 全程 0 崩溃、`D3D12_DEBUG_SUMMARY: total=0`。后续若需将 15 项 `NeedsReset` 逐项开放运行期热切，须逐项通过 `GTA6_D3D12_DEBUG=1` 连续压测后再放宽。
+   - 5 项启动池（`bvh_quality`/`ped_prop_max_texture_quality`/`vehicle_max_texture_quality`/`vehicle_hd_count`/`weapon_max_texture_quality`）+ 2 项光追阴影初始化项（`rt_dir_shad`/`rt_loc_shad`）+ 3 项毛发预算/曲面细分项（`hair_gpu_memory_budget`/`water_tessellation_quality`/`tree_tessellation_enabled`）+ 15 项尚未逐项完成运行期帧重建压测的 `NeedsReset (0x022448c0)` 字段当前统一标记为 `需重启游戏`，运行期由 `IN_LIVE_RUNTIME_APPLY` + `present::current_frame() > 0` 禁止写入活体 `CSettings`（保存 `settings.json` v2 后冷启动 100% 生效）。初版 `r2_gfx_live_debug_v2` 曾暴露在未隔离时运行期直写启动表项导致退暂停于 `snap.exe+0x4eab97e` 访问违规，隔离后 `r2_gfx_live_debug_v3` 与 `r3a` 全程 0 崩溃、`D3D12_DEBUG_SUMMARY: total=0`。后续若需将 15 项 `NeedsReset` 逐项开放运行期热切，须逐项通过 `GTA6_D3D12_DEBUG=1` 连续压测后再放宽。
 3. **[Phase 4 已收口 `129` 条 `Ultra*` 冷编 PSO 入清单与随包热集，干净首局冷编由 `129 → 1 (0.1 ms)`]**：
    - Phase 4 经干净 Step 8 + `GTA6_PSO_CAPTURE_COLD=1` 捕获 `129` 条（`gfx=6, mesh=123`）`Ultra*` 热切冷编至 `G6TC` 并全部回环合入 `tools/pso_prewarm/gfx_pso_manifest.tsv.gz`（`106,567 → 106,696`）与 `runtime/native/src/pso_heavy_keys.rs`（`RAGE 2,406→2,487`, `MANIFEST 3,172→3,573`, `CS_ORIG 1,784→1,799`）。重跑干净 Step 8（`96,505` PSO / `3,594` 键）后，`p4_b4_default_city`、`p4_b4_default_drive`、`p4_b4_fg_on_dbg` 全部达到 **`cold_compile=0 / load_miss(fg)=0 / fg_fresh_pso=0`**；`p4_b4_ultra_clean_v2`（`Ultra*` 热切干净首局）冷编由 `129 (6.1 ms)` 降至 **`1` 条随机车流/场景 mesh（`0.1 ms`，`-99.2%`，0 卡顿帧 `>50 ms`）**，残余 1 条极微小动态变体留待 Phase 5 全路线扫尾一并纳入。
 4. **[实体多显示器 / 真 HDR / N 卡复测 / 30 s 稳态矩阵留待后续阶段]**：
@@ -1241,7 +1241,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 1. **[启动直入 3D 故事模式与共享 `SettingsMenuDataProvider` 入口边界]**：GTA VI Xbox Series `v1.0.2.1` 当前流程在账户选择页（`选择账户 [Y] | <local-user> [ENTER]`）按下确认后直接载入 3D 故事模式，不存在独立于 3D 之外的二级主菜单“设置”落脚页；但全 EXE 仅存在唯一共享的 `SettingsMenuDataProvider`（`0x02350ee0 -> 0x023512b0 -> 0x023a5490 -> 0x023a5590`），任何原版设置入口（含暂停菜单 `设置`）均自动呈现原生 `MOD 管理` 顶栏页签。若用户在进 3D 前即因问题 Mod 崩溃，须使用已实证的 `--no-mods` / `GTA6_NO_MODS=1` 安全模式进入 3D 后打开暂停菜单 `设置 -> MOD 管理` 禁用或卸载（连续 2 次故障亦会自动隔离并跳过）。
 2. **[未处理后台线程硬崩溃归因的真卡实弹边界]**：SEH 边界内故障（`mod_fault_test` `0xC0000005`）的连续 2 次自动隔离、重启跳过与双路径解除隔离均已在 RX 9070 实机全链验证；而 Mod 私有后台线程绕过 SEH 的未处理异常归因（`diagnostic_crash_handler` 查 `MOD_RANGE_SLOTS` 写 `<state_path>.blame` → 下次启动合并并隔离）目前通过 Rust 单测 `pc_mods::tests::test_phase2_crash_blame_auto_quarantine_and_unquarantine` 覆盖，未在真卡上刻意让游戏进程以未处理异常强退实测。
-3. **[非回归 5 趟与最终 3 处 `DoesTextLabelExist*` 补丁的先后关系]**：5 趟 1440p 1:1 稳态非回归（`p2_nomod_*` + `p2_mod_hello_city_1209`）跑于追加 3 处 `CText::LookupInner (0x0375d280)` 补丁之前（`1,427` 补丁版，`protected_rvas=1423`）；追加该 3 处纯 UI 文本查询补丁后的最终 `1,430` 补丁版（`protected_rvas=1426`, `doomsday.exe` `FAF4E0F3...F11A`）已完整通过 2-pass 逐字节一致、`221/221` 单测、`bridge_guard EXIT 0`、最终 Wave32 WARP 75 s Debug+GBV `total=0` 及全部 5 趟 RX 9070 1440p 1:1 UI/生命周期/安全模式 E2E（且 `git diff pre-mods-phase2..HEAD -- runtime/native/` 为 0 行，零渲染管线改动）。非回归单趟录得 `p2_nomod_city_1209` 1 次非 PSO 宿主机毛刺（`max 94.66 ms`）与 `city_2148`/`drive_real` 单趟波动（`16.92 / 18.68 ms`），`master` 既有 §4 `drive_real` 与 1% low 差距未变更。
+3. **[非回归 5 趟与最终 3 处 `DoesTextLabelExist*` 补丁的先后关系]**：5 趟 1440p 1:1 稳态非回归（`p2_nomod_*` + `p2_mod_hello_city_1209`）跑于追加 3 处 `CText::LookupInner (0x0375d280)` 补丁之前（`1,427` 补丁版，`protected_rvas=1423`）；追加该 3 处纯 UI 文本查询补丁后的最终 `1,430` 补丁版（`protected_rvas=1426`, `snap.exe` `FAF4E0F3...F11A`）已完整通过 2-pass 逐字节一致、`221/221` 单测、`bridge_guard EXIT 0`、最终 Wave32 WARP 75 s Debug+GBV `total=0` 及全部 5 趟 RX 9070 1440p 1:1 UI/生命周期/安全模式 E2E（且 `git diff pre-mods-phase2..HEAD -- runtime/native/` 为 0 行，零渲染管线改动）。非回归单趟录得 `p2_nomod_city_1209` 1 次非 PSO 宿主机毛刺（`max 94.66 ms`）与 `city_2148`/`drive_real` 单趟波动（`16.92 / 18.68 ms`），`master` 既有 §4 `drive_real` 与 1% low 差距未变更。
 4. **[Phase 3/4 刻意未实施与跨卡边界]**：
    - `GTA6_DIAG_PHONE_PROBE=1` 只读手机探针按 Phase 2 规则保持默认关闭、未在真卡运行，未改动手机原版图标与 `data.rpf`，留待 Phase 3 启动时单趟真卡采证后实施 C-1b；
    - Phase 4 的 `.zip`/目录导入与启动器入口留待后续阶段；
@@ -1265,7 +1265,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 > **开源致谢与许可声明（GPL-3.0 §7(b)）**：本轮实机定位与验证使用第三方开源修改器 **`WorldSmith`**（原作者 `worldsmithh`，**GPL-3.0-or-later**）未修改发布二进制 `forge_core.dll` 作为外部黑盒验证样本；本仓库零源码复制、零二进制/配置入仓、未修改 `forge_core.dll`、零 Forge/Darner 兼容层、零合成输入。
 
 1. **[已闭环修复并实机证实的两项根因]**：
-   - **P0（ASLR 静默失效导致 `vmhook1..4` 全败）**：Phase 3 `dc9c0b8` 在 `.reloc` 末尾 `.tls (0x0af3e000)` 之后直接追加 `.retplne (0x0af3c000)` 破坏升序页序，致 Windows 内核关闭 ASLR 把 `doomsday.exe` 钉死在 `0x140000000`、`[0x100000000..0x140000000)` 0 个 64 KiB 空闲槽、`vmhook1_ok=0`、`vmhook2_ok=0`、`wallet` 连续 43 次失败。提交 `bd04579` 修复 `.reloc` 严格升序页合并后，RX 9070 `rx9070_ws_after_fix` + `rx9070_ws_hotrestart` 实证 `doomsday.exe = 0x7ff7dd4a0000`（`15,998` 个 64 KiB 空闲槽）、`ws_forge.log` 原声记录 **`gamethread: installed`**、**`scriptthread: 6820 commands bound, hook true`**、**`wallet: cap lifted -> cap restored (ok) -> cap lifted`**，且 `vmhook1/2` 与目标原字节完整通过 `1 -> 0 -> 1` 热停用/热重启闭环。
+   - **P0（ASLR 静默失效导致 `vmhook1..4` 全败）**：Phase 3 `dc9c0b8` 在 `.reloc` 末尾 `.tls (0x0af3e000)` 之后直接追加 `.retplne (0x0af3c000)` 破坏升序页序，致 Windows 内核关闭 ASLR 把 `snap.exe` 钉死在 `0x140000000`、`[0x100000000..0x140000000)` 0 个 64 KiB 空闲槽、`vmhook1_ok=0`、`vmhook2_ok=0`、`wallet` 连续 43 次失败。提交 `bd04579` 修复 `.reloc` 严格升序页合并后，RX 9070 `rx9070_ws_after_fix` + `rx9070_ws_hotrestart` 实证 `snap.exe = 0x7ff7dd4a0000`（`15,998` 个 64 KiB 空闲槽）、`ws_forge.log` 原声记录 **`gamethread: installed`**、**`scriptthread: 6820 commands bound, hook true`**、**`wallet: cap lifted -> cap restored (ok) -> cap lifted`**，且 `vmhook1/2` 与目标原字节完整通过 `1 -> 0 -> 1` 热停用/热重启闭环。
    - **P1（Raw Input 键盘绕过 `WH_KEYBOARD_LL` 致浮层键穿透游戏）**：提交 `bd04579` 将键盘切换至标准 Win32 `WM_KEYDOWN/WM_KEYUP/WM_SYSKEYDOWN/WM_SYSKEYUP` 扫描码路径（鼠标保持 Raw Input `RIDEV_DEVNOTIFY`，保留中文 IME `VK_PROCESSKEY`、自动重复去重与双 Shift 同步），已通过单测、WARP 75 s 及 RX 9070 两趟实机键鼠交互验证，零浮层特判即可原生遵循标准 Win32 `WH_KEYBOARD_LL` 吞键。
 2. **[诚实未证实项与手动验收边界]**：
    - **可见桌面（`Default`）物理键盘按 `Insert` 呼出浮层目检与实操**：因 `AGENTS.md §6.8` 禁止自动化在可见桌面启动窗口，本轮未在 `Default` 桌面自动注入或目检 `Insert`/`F5`/`F7`/`F8`/`F10`/`F11` 物理键盘交互、浮层 DWM 叠加视觉以及 `WH_KEYBOARD_LL` 吞键后的实际游戏手感；同时须注意 `<local-assets>` 启动的是不含 Mod 系统的 `master` 目录 `<workspace>`，用户手测须将未修改 `forge_core.dll` 放至 `<workspace>` 并运行 `<workspace>`。
@@ -1274,7 +1274,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-27 `doomsday 0.0.18` 七支合入发版（`v0.0.18 = fb6c390`，公开仓 `520d97c`）诚实未证实项与遗留边界
+## 2026-12-27 `snap 0.0.18` 七支合入发版（`v0.0.18 = fb6c390`，公开仓 `520d97c`）诚实未证实项与遗留边界
 
 1. **AGENTS §4 参照线现况（默认 1440p 1:1 最高画质、TAA2、FG OFF）**：
    - RX 9070 干净首局 `s1_city_1209_clean` 30 s 稳态 **`16.26 ms (61.49 fps, 1% low 24.23 ms [1.490×], >33.3=1)`**、`steady_drive_real` 30 s 稳态 **`17.78 ms (56.23 fps, 1% low 24.50 ms [1.378×], >33.3=0)`**——默认 1:1 下 `drive_real` 均帧与 `1% low` 倍率（`1.38×–1.49×`）仍高于 `<=16.67 ms` / `<=1.25×` 参照线（玩家可通过本版开放的画质设置页 / FSR 3.1+ / FG 按需调节）；
@@ -1353,7 +1353,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - 全部合入后门禁通过：`gta6_native 153/153`、`gta6_platform 106/106`、`pe_relinker 39/39`、`gfx10_dxil` `sr_fullres 2/2 + ei_fold 5/5`、`bridge_guard EXIT=0`（桥标记 `59` = `5` 真实 + `54` 非桥 `shadow`，`+0` 新增）、Wave32 WARP 75 s Debug+GBV `total=0`、RX 9070 Clean Step 8 + 默认 `city_1209` 30 s（`17.13 ms / 58.39 fps`）+ `gi=3 city_1209` 30 s（`23.73 ms / 42.15 fps`, `>50=0`, `x%8_range=0.210`, 零绿紫/条纹）+ `gi=3 newgame`（`"是为了我妈才偷的。"` `exact_mag=0`）以及 RTX 4060 Ti 16 GB `nvgpu` Clean S1 `gi=3 city_center` 30 s（`r3 ExitCode=0 / 55.25 ms / out_f12996_t85.7s.png gcast40=0 exact_mag=0 x%8_range=0.186`；`r1 NORMAL` 压力 `premat=156/5/151, post_wait=0/0.00 ms`）；分支 `feat/gi3-fullres-sr` 可归档。
 2. **[诚实未证实项与旁路观察]**：
    - **既有 `gfx10_dxil` 全 crate 单测 26 项失败（非本轮回归）**：运行 `cargo test --release --offline --locked -p gfx10_dxil` 报 `240 passed; 26 failed`，全部 26 项均为上游 `dfdc1a3` 既有 `valu_tests`/`wave64_tests`（`"root input outside PC b0"`），与 `sr_fullres`（`2/2 PASS`）和 `ei_fold`（`5/5 PASS`）无关，留待编译器单测清理专项修复。
-   - **启动转场偶发 `doomsday.exe+0x31f50`（`0x80000003`）BIG0 子池 1 游标耗尽（与 `gi=3` 无关，待跟踪）**：合入后 RX 9070 首跑 `s1_city_1209_gi3` 于 `t=2.31 s`（Frame `#2293`，进入 3D 前，`dispatches=0, rt_dispatches=0`）在 `0x4fd1c3e -> 0x12224f -> 0x4d5a53 -> 0x4e310f0 -> 0x4e319c0(0x7fc, 4, 1) -> 0x31e30` 触发 RAGE `int3`（`R12=1, R14=0, R15=0xfffff800`，BIG0 子池 1 顶部游标耗尽归零），当时 4 条 PSO `CreateBg` 后台线程正并发预热且恰逢 `AsyncTexStagingRing` 启动转场；复跑 `s1_city_1209_gi3_r2` 与 `s1_newgame_mom_gi3` 均未复现（`ExitCode=0`），留待后续排查 `CreateBg` 与加载期主线程单帧 `0x4d5a53` 排空的时序竞争。
+   - **启动转场偶发 `snap.exe+0x31f50`（`0x80000003`）BIG0 子池 1 游标耗尽（与 `gi=3` 无关，待跟踪）**：合入后 RX 9070 首跑 `s1_city_1209_gi3` 于 `t=2.31 s`（Frame `#2293`，进入 3D 前，`dispatches=0, rt_dispatches=0`）在 `0x4fd1c3e -> 0x12224f -> 0x4d5a53 -> 0x4e310f0 -> 0x4e319c0(0x7fc, 4, 1) -> 0x31e30` 触发 RAGE `int3`（`R12=1, R14=0, R15=0xfffff800`，BIG0 子池 1 顶部游标耗尽归零），当时 4 条 PSO `CreateBg` 后台线程正并发预热且恰逢 `AsyncTexStagingRing` 启动转场；复跑 `s1_city_1209_gi3_r2` 与 `s1_newgame_mom_gi3` 均未复现（`ExitCode=0`），留待后续排查 `CreateBg` 与加载期主线程单帧 `0x4d5a53` 排空的时序竞争。
    - **RTX 4060 Ti (`nvgpu`) 着色器与压力边界**：远端 `nvgpu` 冒烟采用合入 `master` 二进制 + 远端同源 `gi=3` Wave32 `gi3_stage/shaders.rpf`（仅在 5 支 `CS_TemporalResolve*` 常量池 ID 排序上早于 `fd12205`，指令语义等价）+ 合并二进制现场 `--prewarm-pso --hot-only` 产出匹配 `G6SD0002`/`hot_seed`，未通过公网重传 `698 MiB` `shaders.w32.rpf` 并重跑完整 96,506 条 Step 8；此外 `r3` 期间远端主机外部任务短暂将显存预算压低至 `8,202 MiB` 触发 `HIGH` 压力（`evicts=2,320`，零错，`ExitCode=0`），而 `r1`（`NORMAL` 压力 `premat=156/5/151, post_wait=0/0.00 ms`）在 `SETTLE_AUTO_EXIT` 后 `0.034 s` 再次撞到既有 `pc_bink.rs:297` 退出竞态。
    - **未在本轮重复覆盖项与 `0.0.20` 发版前置项**：合入后未重拍画质设置页 UI 重启提示截图（独立分支 `ui_gi3_final/out_f23468_t19.5s.png` 已核实）及全 7 路线 `gi=3` 矩阵；`gi=3`（全分辨率光追）在 1440p 1:1 属用户手动开启的超规格档位（RX 9070 `23.73 ms / 42.15 fps`，RTX 4060 Ti `55.25 ms / 18.10 fps`），默认 Series X 预设（`gi=1`）仍保持 `17.13 ms / 58.39 fps`；后续发版（`0.0.20`）时须随打包流程同步刷新 `tools/installer/Program.cs` 中锁定的 `shader_compiler` / `rpf9_cooker` SHA。
 
@@ -1414,7 +1414,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-28 主窗口第 16 轮：`doomsday 0.1.0` 合入发布（`e79446b`, `seq=1055`, 公开 `v0.1.0 = 680d629`, GPL tag `shader-compiler-3d13fd6`）诚实未证实项与遗留边界
+## 2026-12-28 主窗口第 16 轮：`snap 0.1.0` 合入发布（`e79446b`, `seq=1055`, 公开 `v0.1.0 = 680d629`, GPL tag `shader-compiler-3d13fd6`）诚实未证实项与遗留边界
 
 1. **[明确未合入 `0.1.0` 的分支与特性]**：
    - `fix/fg-crash-30-32`（`<workspace>`）仍为未提交/未合入状态，不在 `0.1.0` 发布清单中；因此 `0.1.0` 公告已如实写明**帧生成（FG）开启时的崩溃/黑影/荧光绿专项仍在独立分支修复中**（默认帧生成关闭不受影响），未作任何失实宣称。
@@ -1499,7 +1499,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-28 主窗口第 18 轮：`doomsday 0.1.1` 三通道正式发布（`b6336af`, `v0.1.1`, `seq=1084`, 公开 `main=544be6a` / `source=43e5b0d` / GPL tag `shader-compiler-afe7ad9`）诚实未证实项与遗留边界
+## 2026-12-28 主窗口第 18 轮：`snap 0.1.1` 三通道正式发布（`b6336af`, `v0.1.1`, `seq=1084`, 公开 `main=544be6a` / `source=43e5b0d` / GPL tag `shader-compiler-afe7ad9`）诚实未证实项与遗留边界
 
 1. **[本次正式合入关闭的 0.1.0 遗留项]**：
    - `fix/fg-crash-30-32`（BUG `#30` FSR3/4+FG 头发/边缘 `8×8` 暗灰块、BUG `#32②` `TAA2 75%+FG` 凝神荧光绿与接缝、`P0 #33` FG `PrepareV2` 空指针闪退）已正式随 `0.1.1` 发布并通过 RX 9070（`FSR4 4.0.2`）与 RTX 4060 Ti（`FSR3 3.1.6`）双卡实机验证；
@@ -1513,14 +1513,14 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-28 主窗口第 19 轮：`doomsday 0.1.2` 三通道正式发布（`050a5d0`, `v0.1.2`, `seq=1091`, 公开 `main=4c84046` / `source=efaefb8` / 复用 GPL tag `shader-compiler-afe7ad9`）诚实未证实项与遗留边界
+## 2026-12-28 主窗口第 19 轮：`snap 0.1.2` 三通道正式发布（`050a5d0`, `v0.1.2`, `seq=1091`, 公开 `main=4c84046` / `source=efaefb8` / 复用 GPL tag `shader-compiler-afe7ad9`）诚实未证实项与遗留边界
 
 1. **[本次正式合入关闭项]**：
    - **启动器完整英文界面与即时语言切换**（`feat/launcher-i18n`, `7ed4ed8`）：单 EXE 内置 534 条双语键值，默认跟随系统 UI 语言（非中文系统自动英文），顶栏 `EN`/`ZH` 即时切换 + 配置页语言下拉持久化至 `launcher_prefs.txt`（亦支持 `--lang`/`GTA6_LAUNCHER_LANG`），`adapter_probe` 特性文案 C# 侧英文化；
    - **非简体中文 Windows 游戏内文字方块（tofu）热修**（`fix/ingame-font-latin`, `3260067`）：`pc_i18n.rs` Scaleform 字库安全门禁在 `efigs`/日/韩/繁中等字库下为游戏内所有 PC 注入设置页（Display / Graphics / Controls / Mods）强制输出 100% 纯 ASCII 英文，Keybind HUD 与编译窗口标题同步双语化并加入 `Segoe UI` + `GetGlyphIndicesW` 字形实测与自动回退英文兜底；真实 `en-US` 与默认 `zh-CN` 实机截图均验证 0 方块、0 回归。
 2. **[诚实未证实项与遗留边界]**：
    - **第三方中文 Mod 元数据在英文模式下可能缺字**：若玩家在英文 Windows（`gfxfontlib_efigs`，0 个汉字字形）下安装自带中文名称/描述的第三方 Mod，其外部元数据中的中文字符在原版 `efigs` 字库下仍可能显示缺字（所有内置设置页、Mod 管理页固定标签与 Keybind HUD 均已 100% 纯 ASCII 英文化、0 方块）；
-   - **中文 Win11 下打包启动器英文截图的口径说明**：中文 Windows 11 的 `Set-Culture en-US` 仅修改区域格式（`GetUserDefaultLocaleName`，RAGE 游戏用）而不修改 Windows 显示语言包（`CultureInfo.CurrentUICulture`，WPF 启动器默认语言用），因此本机打包版 `doomsday启动器.exe` 英文实截通过 `--lang en` 采集；无 `--lang` 时 `CurrentUICulture=en-US/ja-JP` 默认切英文的逻辑由 `LauncherRegressionTests::i18n_sta_default_en_us_os` / `i18n_sta_default_ja_jp_os_falls_back_en`（私仓 303/303、公开仓 267/267）验证；尚未在原生英文显示语言包 Windows 实机双点启动器复验；
+   - **中文 Win11 下打包启动器英文截图的口径说明**：中文 Windows 11 的 `Set-Culture en-US` 仅修改区域格式（`GetUserDefaultLocaleName`，RAGE 游戏用）而不修改 Windows 显示语言包（`CultureInfo.CurrentUICulture`，WPF 启动器默认语言用），因此本机打包版 `SnapLauncher.exe` 英文实截通过 `--lang en` 采集；无 `--lang` 时 `CurrentUICulture=en-US/ja-JP` 默认切英文的逻辑由 `LauncherRegressionTests::i18n_sta_default_en_us_os` / `i18n_sta_default_ja_jp_os_falls_back_en`（私仓 303/303、公开仓 267/267）验证；尚未在原生英文显示语言包 Windows 实机双点启动器复验；
    - **`city_1209` 宿主机桌面环境 `>33.3 ms` 偶发抖动与 `1% low` 倍率**：本轮测试期间宿主机运行 `ToDesk`/`wemeetapp`，`0.1.2` `city_1209` 测得 `15.72 ms / 63.60 fps`（`1% low 25.54 ms`, `>33.3=3`），同会话背靠背未改动 `0.1.1` 对照 `15.69 ms / 63.72 fps`（`1% low 28.54 ms`, `>33.3=2, max 41.03 ms`），证实 0 回归，但 `1% low` 倍率仍未达 `AGENTS.md §4` `≤1.25×` 终态线，且小步快发版未重跑 NVIDIA 4060 Ti 与全 7 路线矩阵（`0.1.2` 零着色器/EXE/渲染改动）；
    - **既有排期与跟踪项沿用**：F9 存档快照 + 15 s 输入复现（`0.1.3`/`0.1.4`）、长跑显存堆碎片（`Placed16M`/`RtasSlab16M`）、8 GB 显存低于 12 GB 最低配置、Clean S1 1 条非清单后台动态 gfx PSO（`0xe093a5357d25abb8`）、其它 N 卡 SKU、第 15 轮任务中期点位及偶发 `pc_bink.rs:297` 退出竞态均保持登记跟进。
 

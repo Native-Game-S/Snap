@@ -9,7 +9,7 @@
 #       75833c1659e7 (R2-U3 DT_11 standard_dirt_pxm_ground), 95ce9f47e05e (R2-U4 DT_31 standard_dirt_pxm)
 #   - RGA 2.15 gfx1201 (RDNA4): 20/20 PASS, 0 VGPR/SGPR spills, ISA -7.3% to -27.1%
 #   - WARP + D3D12 Debug Layer: 130/130 real Mesh+PS PSOs PASS (both w64 & w32)
-#   - WARP 75s live doomsday.exe w32 + Debug Layer + GBV: ExitCode=0, D3D12_DEBUG total=0, DESC_UNALIGNED srv=0 uav=0
+#   - WARP 75s live snap.exe w32 + Debug Layer + GBV: ExitCode=0, D3D12_DEBUG total=0, DESC_UNALIGNED srv=0 uav=0
 #   - RX 9070 + D3D12 Debug Layer: 130/130 real Mesh+PS PSOs PASS (3.5s)
 #   - RX 9070 Clean Step 8 Prewarm (--prewarm-pso --fresh): 96,505/96,505 PASS (0 fail, PASS_FAST 60/60)
 #   - RX 9070 3D Acceptance (2560x1440 Series X default, WinSta0\gta6-bench):

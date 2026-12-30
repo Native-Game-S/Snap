@@ -17,9 +17,9 @@ use crate::{Section, read_cstr, read_u16, read_u32, rva_to_off, write_u16, write
 
 /// Microsoft.Direct3D.D3D12 1.621.0 (`D3D12Core.dll` exported `D3D12SDKVersion = 621`).
 pub const D3D12_AGILITY_SDK_VERSION: u32 = 621;
-/// Relative UTF-8 path from `assets\doomsday.exe` to `assets\d3d12\D3D12Core.dll` (trailing `\`).
+/// Relative UTF-8 path from `assets\snap.exe` to `assets\d3d12\D3D12Core.dll` (trailing `\`).
 pub const D3D12_AGILITY_SDK_PATH: &[u8] = b".\\d3d12\\\0";
-const EXPORT_MODULE_NAME: &[u8] = b"doomsday.exe\0";
+const EXPORT_MODULE_NAME: &[u8] = b"snap.exe\0";
 
 const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040;
 const IMAGE_REL_BASED_DIR64: u16 = 10;

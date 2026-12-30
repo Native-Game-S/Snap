@@ -395,7 +395,7 @@ def ft_to_u64(ft: FILETIME) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exe", default=r"assets\doomsday.exe")
+    ap.add_argument("--exe", default=r"assets\snap.exe")
     ap.add_argument("--out", required=True)
     ap.add_argument("--summary", required=True)
     ap.add_argument("--wait-sec", type=float, default=120.0)

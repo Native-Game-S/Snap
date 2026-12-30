@@ -1,4 +1,4 @@
-LIBRARY doomsday_platform
+LIBRARY snap_platform
 EXPORTS
     ; Early entry & build-time native platform services called by relinked gta6pc.exe (.gta6pc)
     gta6_pc_early_init

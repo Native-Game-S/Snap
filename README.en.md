@@ -1,23 +1,23 @@
-# doomsday — Native Windows D3D12 Port Public Repository
+# Snap — Native Windows D3D12 Port Public Repository
 
 [简体中文](README.md) | **English**
 
-> **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
+> **What this is**: `Snap` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.1.4c`)**: **Minor Release (14 Clean-Room HLSL `rtdirectionalshadows` Shaders Fixing Missing Alpha-Cutout Metal Pole/Fence RT Shadows — 73 Active Clean-Room HLSL Shaders; Includes Full `0.1.4b` Blackwell Fix & `0.1.4` Zero-Bridge Milestone)** — (1) **14 Clean-Room HLSL `rtdirectionalshadows` Shaders (`59 -> 73` Active)**: the 14 non-opaque original Xbox RT directional shadow compute shaders dropped every `w0 & 0x100` (`cls=0`) alpha-cutout candidate inside `RayQuery::Proceed()` (3,509/3,514 live cutout materials, causing street sign boards to cast shadows while perforated metal poles cast zero shadow under `rt_directional_shadows >= 1`); our clean-room HLSL rewrite evaluates true per-triangle barycentric UV + diffuse alpha-cutout via `NonUniformResourceIndex` bindless meshlet indices/vertices (zero patches, zero runtime bridges; RX 9070 1440p `rt_dir=1/3` verified crisp pole shadows at `0.828 ms/f` total RT trace [`+0.082 ms/f`], Wave32 WARP 75s Debug+GBV `0` errors); (2) **Built-In PSO Hot-Set & Fast Upgrade**: all 14 `rtdirectionalshadows` CS keys and hashes added to `pso_heavy_keys.rs` (`hot_cs_dks 1,742 -> 1,752`), achieving clean first-launch `fg_fresh_pso = 0`, `cold_compile = 0`, `fg_disk_hit = 0` (`city_center` 30s `15.44 ms / 64.78 fps`). Existing `0.1.1–0.1.4b` installs skip Steps 1–5 (~290 GB) and Step 7, updating only Step 6 shaders and Step 8's 14 changed PSOs (reuses GPL tag `shader-compiler-bb08888`).
+> **Status (`0.1.5`)**: **Snap Rebrand Major Release (Full Rename to Snap + Unified Gauntlet Launcher with 5.2s Idle Breathing Glow & 60fps Shatter Particle FX + 73 Clean-Room HLSL 0-RED Ceiling Optimization; Existing Installs Skip ~290 GB Steps 1–5)** — (1) **Complete Rename to Snap & Redesigned Launcher**: repository renamed to [`Native-Game-S/Snap`](https://github.com/Native-Game-S/Snap) with unified binaries (`SnapLauncher.exe`, `snap.exe`, `snap_native.dll`, `snap_platform.dll`); brand-new Obsidian × Titanium Gold × Cosmic Violet launcher featuring a unified static gauntlet icon, centered circular `SNAP` button with the same hand, 5.2s synchronized idle breathing glow, and 60fps 340-particle shatter disintegration FX (`394/394` regression tests + `4/4` hidden-desktop smoke PASS); (2) **73 Clean-Room HLSL 0-RED Ceiling Optimization**: 14 `rtdirectionalshadows` shaders optimized to 14/14 RDNA4 max occupancy + temporal denoise radius fix; all `13/146` RGA `gfx1201` RED items eliminated across 6 HLSL sources (`0 RED / 0 Scratch / 0 .rodata / 0 Errors`; `69/73` tagged `ceiling_sealed` in [`HLSL_73_OPTIMIZATION_LEDGER.md`](docs/native/HLSL_73_OPTIMIZATION_LEDGER.md)); RX 9070 1440p `city_center` 30s A/B **`-0.435 ms/f` (`-12.1%`)** across covered passes; clean first-launch `16.29 ms / 61.39 fps`, `fg_fresh_pso = 0`, `cold_compile = 0`, `d3d12_errors = 0`, Wave32 WARP 75s Debug+GBV `0` errors, `bridge_guard = 0` bridge markers; (3) **Upgrade Notice & GPL Reuse**: because executables and DLLs were renamed to Snap, existing `0.1.1–0.1.4c` users should download and extract `snap-0.1.5.zip` directly and point to their existing cooked directory — Steps 1–5 (~290 GB) are automatically skipped (`tools/shader_compiler.exe` is byte-identical to GPL tag [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)).
 >
 > **Open-Source Release (GNU GPL v3.0)**: The **core native runtime source (`runtime/native/`, `runtime/platform/`) and full offline toolchain (`tools/pe_relinker/`, `tools/rpf9_cooker/`, `tools/bink_cooker/`, `tools/pso_prewarm/`, `tools/shader_compiler/`, `tools/arch_guard/`, etc.) are now open-source under GNU GPL v3.0**. Anyone can inspect the code, run `bridge_guard.py`, and build directly from source to independently verify our zero-forwarding, zero-translation native D3D12 architecture.
-> - GitHub: https://github.com/Native-Game-S/doomsday
-> - GTA HUB Mirror: https://git.gtahub.st/doomsday-native/doomsday
+> - GitHub: https://github.com/Native-Game-S/Snap
+> - GTA HUB Mirror: https://git.gtahub.st/doomsday-native/Snap
 > - **Zero Game Assets**: This repository contains ONLY original source code and documentation — no original game binaries, copyrighted assets, keys, or cooked data.
 >
 > **Notice**: This project is not affiliated with Rockstar Games or Take-Two Interactive and contains **no original game files, copyrighted game assets, or keys**; users must supply their own legally owned Xbox Series original files (version `1.0.2.1`). This repository is for interoperability research and a homegrown port.
 
 
 
-This is the complete open-source repository for `doomsday` (a native Windows / D3D12 port of the Xbox Series edition). It contains four parts:
+This is the complete open-source repository for `Snap` (a native Windows / D3D12 port of the Xbox Series edition). It contains four parts:
 
-1. **Core Native Runtime Source** ([`runtime/native/`](runtime/native/), [`runtime/platform/`](runtime/platform/), **GNU GPL v3.0**): native D3D12 graphics/memory/sync/DXR backend (`doomsday_native.dll`) and Windows platform services (`doomsday_platform.dll`: audio/XMA2/Opus, native Raw Input KBM, DirectStorage, saves, video).
+1. **Core Native Runtime Source** ([`runtime/native/`](runtime/native/), [`runtime/platform/`](runtime/platform/), **GNU GPL v3.0**): native D3D12 graphics/memory/sync/DXR backend (`snap_native.dll`) and Windows platform services (`snap_platform.dll`: audio/XMA2/Opus, native Raw Input KBM, DirectStorage, saves, video).
 2. **Offline Cooking, Relinking & Audit Toolchain** ([`tools/`](tools/), **GNU GPL v3.0**): build-time PE relinker `pe_relinker`, asset/texture cooker `rpf9_cooker`, D3D12 hardware video cooker `bink_cooker`, offline GFX10.3 → SM 6.6 DXIL shader compiler `shader_compiler` (`gfx10_dxil`), PSO prewarmer `pso_prewarm`, architecture guard `arch_guard/bridge_guard.py`, and GPU healthcheck `gpu_healthcheck`.
 3. **Launcher UI Shell** ([`tools/installer/`](tools/installer/), **MIT License**): single-EXE WPF installer/launcher UI, hardware/storage checks, auto-updater, and standalone regression tests.
 4. **Native Architecture & Audit Documentation** ([`docs/`](docs/), **GNU GPL v3.0**): `ABI_BOUNDARY.md`, `BRIDGE_INVENTORY.md`, `OPEN_SOURCE_AUDIT.md`, and subsystem design reports.
@@ -52,9 +52,29 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ---
 
-## Release Notes (`0.1.4c`)
+## Release Notes (`0.1.5`)
 
-### doomsday 0.1.4c Minor Release (14 Clean-Room HLSL `rtdirectionalshadows` Shaders Fixing Missing Alpha-Cutout Metal Pole/Fence RT Shadows; 73 Active HLSL Shaders, Skips Steps 1–5 & 7)
+### Snap 0.1.5 Major Release (Full Rename to Snap + Unified Gauntlet Launcher with Breathing Glow & Shatter Particle FX + 73 Clean-Room HLSL 0-RED Optimization)
+
+- **Full Project Rebrand to Snap**:
+  - Renamed GitHub repository to [`Native-Game-S/Snap`](https://github.com/Native-Game-S/Snap) and GTA HUB mirror to [`Snap`](https://git.gtahub.st/doomsday-native/Snap);
+  - Standardized all binaries, runtime libraries, Mod SDK headers, and user data folders to `SnapLauncher.exe`, `snap.exe`, `snap_native.dll`, `snap_platform.dll`, and `mods_sdk/snap_mod_api.h`;
+  - **Upgrade Notice for `0.1.1–0.1.4c` Users**: Because all executable and DLL filenames changed to Snap, please download and extract `snap-0.1.5.zip` directly (instead of using the legacy launcher's in-app updater) and select your existing cooked folder — `SnapLauncher.exe` automatically skips ~290 GB Steps 1–5 (RPF9/TTPF/G6RG/video) and only runs Step 6 (shaders), Step 7 (`snap.exe` relink), and Step 8 (incremental PSO refresh).
+- **Redesigned Gauntlet Launcher, 5.2s Idle Breathing Glow & 60fps Shatter Particle FX**:
+  - Unified static golden gauntlet icon (`snap.ico` / `snap_icon_128.png` / `snap_hand.png`) paired with a dead-center `196×196` circular `SNAP` main button using the exact same hand across an Obsidian × Titanium Gold × Cosmic Violet UI;
+  - Added a 5-layer synchronized 5.2s idle breathing glow (outer corona, inner halo, dual ambient glow, concentric medallion pulse, fingertip star-flare) that automatically pauses when inactive or busy for 0% idle CPU;
+  - Clicking the center `SNAP` button triggers a hardware-composited 60fps **340-particle shatter & cosmic-dust disintegration effect** (`SnapDisintegrationFx.cs`); verified with `394/394` launcher regression tests and `4/4` hidden-desktop smoke checks.
+- **All 73 Clean-Room HLSL Shaders Optimized to 0-RED Ceiling**:
+  - Optimized all 14 `rtdirectionalshadows` HLSL shaders to 14/14 RDNA4 max occupancy and fixed temporal denoise radius scaling;
+  - Eliminated all `13/146` RGA `gfx1201` RED items across 6 HLSL sources (`0 RED / 0 Scratch / 0 .rodata / 0 Errors`), tagging all 73 active shaders in `shaders_src/manifest.toml` and [`docs/native/HLSL_73_OPTIMIZATION_LEDGER.md`](docs/native/HLSL_73_OPTIMIZATION_LEDGER.md) (`69` `ceiling_sealed`, `4` GI `minor_headroom`);
+  - **Verification**: RX 9070 1440p 1:1 `city_center` 30s A/B reduced covered pass GPU time from `3.597 ms/f` to `3.162 ms/f` (**`-0.435 ms/f`, `-12.1%`**); Wave32 WARP 75s Debug+GBV `0` errors; RX 9070 clean Step 8 (`96,507/96,507 failed=0`) + clean first-launch `city_center` 30s `16.29 ms / 61.39 fps` (`1% low 26.05 ms`, `fg_fresh_pso = 0`, `cold_compile = 0`, `fg_disk_hit = 0`, `d3d12_errors = 0`); `bridge_guard` = `189,154` lines, `0` bridge markers.
+- **GPL-3.0 Tag Reuse & Attribution**:
+  - `tools/shader_compiler.exe` (`4,435,968 B`, `SHA-256 = 553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6`) is byte-identical to `0.1.4b`/`0.1.4c` and reuses GPL-3.0 tag [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888);
+  - Native NVIDIA DLSS / DLAA / DLSS-G / Reflex integration credited to **ENiGMiST4X** (PR `#7`).
+
+### Previous Release Summary (`0.1.4c`)
+
+### Snap 0.1.4c Minor Release (14 Clean-Room HLSL `rtdirectionalshadows` Shaders Fixing Missing Alpha-Cutout Metal Pole/Fence RT Shadows; 73 Active HLSL Shaders, Skips Steps 1–5 & 7)
 
 - **Clean-Room HLSL Rewrite of All 14 Non-Opaque `rtdirectionalshadows` Compute Shaders (Zero Patches, Zero Runtime Bridges)**:
   - Root Cause: All 14 non-opaque original Xbox `rtdirectionalshadows` compute shaders in `shaders.rpf` only evaluated planar tree cards (`w1 & 0x20`) and foliage (`(w0 & 7) == 3`) inside `RayQuery::Proceed()`, silently discarding all `w0 & 0x100` (`cls=0`) meshlet alpha-cutout candidates (3,509 / 3,514 live cutout materials, including perforated U-channel street sign poles, chain-link fences, and railings). Enabling `rt_directional_shadows >= 1` therefore caused sign boards to cast shadows while their metal poles cast zero shadow.
@@ -64,13 +84,13 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
   - Added all 14 `rtdirectionalshadows` `orig_key_hi64` (`+10 -> 1,829`) and new `comp_prog_hash` (`+14 -> 4,730`) values to `runtime/native/src/pso_heavy_keys.rs`.
   - Clean Step 8 (`--prewarm-pso --fresh`, `96,507/96,507 failed=0`, `hot_cs_dks = 1,752`, `PASS_FAST 60/60`) followed by clean first-launch `rt_dir=1` and `city_center` confirmed `fg_fresh_pso = 0`, `cold_compile = 0`, `fg load_miss = 0`, `fg_disk_hit = 0`, and `0` PSO `>50 ms` stutter frames.
 - **Fast Incremental Upgrade & GPL Tag Reuse**:
-  - `tools/shader_compiler.exe`, `tools/rpf9_cooker.exe`, `tools/bink_cooker.exe`, and `tools/pe_relinker.exe` are byte-identical to `0.1.4b` (reusing GPL-3.0 tag [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888)). Existing `0.1.1–0.1.4b` installs automatically skip Steps 1–5 (~290 GB) and Step 7, running only Step 6 (shaders) and Step 8 (incremental recompile of the 14 changed PSOs).
+  - `tools/shader_compiler.exe`, `tools/rpf9_cooker.exe`, `tools/bink_cooker.exe`, and `tools/pe_relinker.exe` are byte-identical to `0.1.4b` (reusing GPL-3.0 tag [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)). Existing `0.1.1–0.1.4b` installs automatically skip Steps 1–5 (~290 GB) and Step 7, running only Step 6 (shaders) and Step 8 (incremental recompile of the 14 changed PSOs).
 
 ### Previous Release Summary (`0.1.4b`)
 
-### doomsday 0.1.4b Hotfix (Offline Fix for NVIDIA RTX 50-Series Blackwell Step 8 `0x8007000E` on `weatherParticle:CS_BeginUpdate`; Skips Steps 1–5 & Recompiles Only 1 PSO in Step 8)
+### Snap 0.1.4b Hotfix (Offline Fix for NVIDIA RTX 50-Series Blackwell Step 8 `0x8007000E` on `weatherParticle:CS_BeginUpdate`; Skips Steps 1–5 & Recompiles Only 1 PSO in Step 8)
 
-- **Offline Shader-Compiler Fix for RTX 50-Series Blackwell `E_OUTOFMEMORY (0x8007000E)` (GH #6-B, new GPL-3.0 tag [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888))**:
+- **Offline Shader-Compiler Fix for RTX 50-Series Blackwell `E_OUTOFMEMORY (0x8007000E)` (GH #6-B, new GPL-3.0 tag [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888))**:
   - Root Cause: Native Windows NVIDIA Blackwell drivers (`617.42–621.40`, RTX 5070 Desktop & Laptop) deterministically reject LDS (`addrspace(3)`) `atomicrmw sub` and `atomicrmw add` with a runtime negated operand (`0 - x`, `x * -1`, `~x + 1`) with bogus `E_OUTOFMEMORY (0x8007000E)`. Across all 25,906 shaders in the game, only `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` (`c0c9e96653b0afb17ad779731d444bf3`) hits this pattern.
   - Fix: Added a generic IR-pattern rewrite in `tools/shader_compiler/gfx10_dxil/src/emit/bitcode/opt.rs` & `shader.rs` (no shader-hash allowlist, no vendor branch) lowering LDS `atomicrmw sub` / negated-operand `atomicrmw add` to a lock-free `cmpxchg` loop (`sub i32 %old, %x`), folding constant `atomicrmw sub k` to `atomicrmw add -k`, and fixing the `pred::IUGE` integer predicate in `lower.rs` (`lds_float_min_max`).
   - Verification: Dual-wave 25,906-shader byte-for-byte diff confirms **only 1 shader changes** (`25,905/25,906` unchanged, `0` `dxil.dll` errors). Verified via 64-thread multi-wave CAS tests on WARP + RX 9070 (`3/3 PASS`), Wave32 WARP 75s Debug+GBV (`D3D12_DEBUG = 0`), and RX 9070 Clean Step 8 (`96,507/96,507 failed=0`) + 1440p 1:1 `city_center` 30s steady-state (`15.01 ms / 66.63 fps`, `fg_fresh_pso = 0`, `d3d12_errors = 0`).
@@ -80,7 +100,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ### Previous Release Summary (`0.1.4a`)
 
-### doomsday 0.1.4a Mandatory Hotfix (Fixes `0.1.4` Launcher Worker-Thread Crash + Full `0.1.4` Native Release)
+### Snap 0.1.4a Mandatory Hotfix (Fixes `0.1.4` Launcher Worker-Thread Crash + Full `0.1.4` Native Release)
 
 - **Urgent Mandatory Hotfix (`0.1.4a` supersedes pulled `0.1.4`)**:
   - Fixed a 100% crash in `0.1.4` when clicking **Start Convert / Upgrade**, caused by the background worker thread accessing a WPF textbox directly (`Dispatcher.VerifyAccess` `InvalidOperationException`). Broken `0.1.4` releases have been pulled across all mirrors — anyone who downloaded `0.1.4` must click **Check Updates** in the launcher or re-download `0.1.4a` immediately.
@@ -104,7 +124,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ### Previous Release Summary (`0.1.3b`)
 
-### doomsday 0.1.3b Hotfix (Auto-Update Off, Manual Check & Update Restored + Stale Cleanup & Duplicate ~290 GB Guard, Zero-Recook Upgrade from `0.1.3` / `0.1.3a`)
+### Snap 0.1.3b Hotfix (Auto-Update Off, Manual Check & Update Restored + Stale Cleanup & Duplicate ~290 GB Guard, Zero-Recook Upgrade from `0.1.3` / `0.1.3a`)
 
 - **Auto-Update Disabled, Manual Update Restored**:
   - Launcher never checks or downloads updates automatically on startup (hides the auto-update toggle and ignores legacy `auto_update=1` settings);
@@ -113,11 +133,11 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
   - Auto-detects and reuses existing (including partial/interrupted) cooked folders on sibling/local drives; prompts before converting into an empty folder to clean the old install (**strictly preserving `build\saves\` and `build\playtests\`**) or switch to it;
   - Automatically cleans leftover `*.pc_tmp / *.v2_tmp / *.v2_bak / *.copy_tmp / *.tmp`, `build\tools_tmp`, and obsolete caches, and deletes obsolete targets before recooking in Steps 2–8.
 - **Zero-Recook Upgrade from `0.1.3` / `0.1.3a`**:
-  - Updates only `doomsday启动器.exe`; existing `0.1.3` / `0.1.3a` installs automatically skip all Steps 1–8 and can launch directly.
+  - Updates only `SnapLauncher.exe`; existing `0.1.3` / `0.1.3a` installs automatically skip all Steps 1–8 and can launch directly.
 
 ### Previous Release Summary (`0.1.3a`)
 
-### doomsday 0.1.3a Urgent Hotfix (Auto-Update Removed + Old/Temp File Cleanup & Duplicate ~290 GB Guard, Zero-Recook Upgrade from `0.1.3`)
+### Snap 0.1.3a Urgent Hotfix (Auto-Update Removed + Old/Temp File Cleanup & Duplicate ~290 GB Guard, Zero-Recook Upgrade from `0.1.3`)
 
 - **Removed Launcher Online Auto-Update**:
   - Disabled startup and interactive update checks, hid the auto-update toggle, top-bar update pill, and check/restart-update buttons, and automatically cleans up leftover `update\` directories on launch; please download future releases manually from Releases.
@@ -128,13 +148,13 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
   - Automatically cleans leftover `*.pc_tmp / *.v2_tmp / *.v2_bak / *.copy_tmp / *.tmp`, `build\tools_tmp`, obsolete legacy binaries, and outdated/wrong-wave PSO caches on folder selection, before conversion, and on completion/cancel;
   - Deletes obsolete target files before rewriting in Steps 2 / 3 / 4 / 6 / 7 / 8 so re-cooking never needs 2× peak disk space.
 - **Zero-Recook Upgrade from `0.1.3`**:
-  - Updates only `doomsday启动器.exe`; existing `0.1.3` installs automatically skip all Steps 1–8 and can launch directly.
+  - Updates only `SnapLauncher.exe`; existing `0.1.3` installs automatically skip all Steps 1–8 and can launch directly.
 
 ### Previous Release Summary (`0.1.3`)
 
-### doomsday 0.1.3 Update (Native NVIDIA DLSS/DLAA/DLSS-G/Reflex + Distant Tree & VRAM-Pressure Fixes + Car-Paint/`GI=3` Fixes + 24 Clean-Room HLSL Shaders + Streaming I/O)
+### Snap 0.1.3 Update (Native NVIDIA DLSS/DLAA/DLSS-G/Reflex + Distant Tree & VRAM-Pressure Fixes + Car-Paint/`GI=3` Fixes + 24 Clean-Room HLSL Shaders + Streaming I/O)
 
-- **Native NVIDIA DLSS / DLAA / DLSS-G Frame Generation & Reflex (Primary Contributor: [@ENiGMiST4X](https://github.com/ENiGMiST4X), PR [#7](https://github.com/Native-Game-S/doomsday/pull/7))**:
+- **Native NVIDIA DLSS / DLAA / DLSS-G Frame Generation & Reflex (Primary Contributor: [@ENiGMiST4X](https://github.com/ENiGMiST4X), PR [#7](https://github.com/Native-Game-S/Snap/pull/7))**:
   - Special thanks to [@ENiGMiST4X](https://github.com/ENiGMiST4X) for the NVIDIA DLSS / DLAA / DLSS-G / Reflex implementation (`Co-authored-by: ENiGMiST4X <365728740+ENiGMiST4X@users.noreply.github.com>`), which we adapted and integrated into the native Graphics settings UI;
   - Bundles official NVIDIA Streamline v2.14.16 runtime (8 DLLs + 4 upstream license notices, synced automatically to `assets/streamline/`), exposing DLSS/DLAA, DLSS Preset, DLSS Frame Generation (with multiplier), and Reflex directly in the native Graphics Settings tab; fixes live DLSS-off in-flight frame race;
   - Non-NVIDIA GPUs (AMD/Intel) hide NVIDIA-only controls cleanly while keeping native AMD FSR 4 / FSR 3.1 and Frame Generation intact.
@@ -154,7 +174,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ### Previous Release Summary (`0.1.2`)
 
-### doomsday 0.1.2 Update (Full English Launcher UI + Non-SC Windows In-Game Font Hotfix, Zero-Recook Upgrade)
+### Snap 0.1.2 Update (Full English Launcher UI + Non-SC Windows In-Game Font Hotfix, Zero-Recook Upgrade)
 
 - **Full English Launcher UI & Live Language Switching**:
   - Single-EXE WPF launcher now embeds a complete 534-key bilingual ZH/EN string table and follows Windows UI language automatically (Chinese on Chinese Windows, English on English and all other locales);
@@ -163,7 +183,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
   - Added a unified language resolver & Scaleform font-library glyph-safety gate (`pc_i18n.rs`): whenever the active `gfxfontlib_*` is not `chinese_simplified` (e.g., `efigs`, Traditional Chinese, Japanese, Korean), all PC-injected in-game Settings tabs (Display / Graphics / Controls / Mods) emit 100% pure ASCII English with zero tofu blocks;
   - Bilingualized the frameless Keybind HUD and shader-compile window title with `Segoe UI` + Win32 `GetGlyphIndicesW` per-glyph verification and automatic English fallback when no CJK font is installed; Simplified Chinese Windows stays 100% unchanged.
 - **Zero-Recook Incremental Upgrade**:
-  - Existing `0.1.1` installs only update the launcher EXE and two runtime DLLs (`doomsday_native.dll`, `doomsday_platform.dll`) and automatically skip all Steps 1–8 (zero 250 GB re-cook, zero `.ttpf` re-cook, zero shader/PSO rebuild).
+  - Existing `0.1.1` installs only update the launcher EXE and two runtime DLLs (`snap_native.dll`, `snap_platform.dll`) and automatically skip all Steps 1–8 (zero 250 GB re-cook, zero `.ttpf` re-cook, zero shader/PSO rebuild).
 - **Honest Known Issues**:
   - **Third-Party Chinese Mod Metadata**: Chinese titles/descriptions supplied by third-party Chinese Mod manifests may still display missing glyphs under English (`efigs`) mode because the stock `gfxfontlib_efigs` SWF contains no CJK glyphs (all built-in Settings tabs, Mods UI labels, and Keybind HUD strings are 100% pure ASCII English with zero tofu);
   - Upgraded F9 feedback bundles with save snapshot + 15 s raw input replay remain scheduled for **`0.1.3`**;
@@ -171,7 +191,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ### Previous Release Summary (`0.1.1`)
 
-### doomsday 0.1.1 Update (FG/Upscaling Visual & Crash Fixes + BUG #34 Long-Run VRAM-Pressure Fix + KBM Avatar Highlight + PC Native v2 `.ttpf`)
+### Snap 0.1.1 Update (FG/Upscaling Visual & Crash Fixes + BUG #34 Long-Run VRAM-Pressure Fix + KBM Avatar Highlight + PC Native v2 `.ttpf`)
 
 - **Frame Generation & Upscaling Visual / Crash Fixes**:
   - **Fixed 8×8 dark/grey hair & shadow-edge blocks under FSR3/4 + FG (BUG `#30`)**: offline shader compiler fixes for Mode-B shadowmask folding, `RayQuery` `tmin_spec`, and single-wavegroup LDS barriers, paired with switching EXE RT local shadows to RAGE's native classic per-pixel linear RT shadowmask pipeline (+4 classic RT shadowmask CS hot keys);
@@ -191,7 +211,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ### Previous Release Summary (`0.1.0`)
 
-### doomsday 0.1.0 Milestone Release (`gi=3` Full-Res RT + PSO Architecture Refactor + First 16 Clean-Room HLSL Shaders + NVIDIA Perf R1 + KBM Redesign Batch 1)
+### Snap 0.1.0 Milestone Release (`gi=3` Full-Res RT + PSO Architecture Refactor + First 16 Clean-Room HLSL Shaders + NVIDIA Perf R1 + KBM Redesign Batch 1)
 
 - **Graphics & PSO Architecture**:
   - **Full-Resolution Ray-Traced Specular Reflections (`gi=3`)**: Added optional Global Illumination "Ultra (Full-Res RT, `gi=3`)" tier fixing the unfinished console `gi=3` path while preserving the Series X default preset (`gi=1`; requires restart after toggling in Graphics Settings);
@@ -221,7 +241,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ### Previous Release Summary (`0.0.18d`)
 
-### doomsday 0.0.18d Runtime FSR / Frame Generation Auto-Detection Update (Based on 0.0.18c, Zero Re-Cook / Zero Prewarm)
+### Snap 0.0.18d Runtime FSR / Frame Generation Auto-Detection Update (Based on 0.0.18c, Zero Re-Cook / Zero Prewarm)
 
 - **Replaced hardcoded "AMD FSR 3.1+" / "FSR3" / "FG x2" labels with genuine runtime version detection**:
   - **Context**: The bundled official signed AMD FidelityFX SDK 2.0 DLLs (`upscaler 4.1.2.4555` + `framegeneration 4.0.2.4555`) already select **FSR 4 (`4.1.2`)** and **ML Frame Generation (`4.0.2`)** on RDNA4 GPUs (e.g., RX 9070), but the settings UI, OSD, and logs previously showed hardcoded `AMD FSR 3.1+` / `FSR3` / `FG x2` strings.
@@ -236,7 +256,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 - **Fixed P0 GPU hang `0xDEADD312` (`0x887A0006 DXGI_ERROR_DEVICE_HUNG`) when disabling AMD FSR 3 Frame Generation or toggling upscalers live**:
   - **Root cause**: `framegen::set_live_mode(Off)` synchronously called `ffxDestroyContext` on the UI thread while Direct command lists were still executing on the GPU, freeing in-use FFX heaps; `dims_changed`, swapchain resize, and `gta6_native_fsr_destroy` also lacked an explicit Direct queue drain.
   - **Fix**: Deferred FFX FG context teardown to `present_resource` (`frame >= F0 + 2`) with a lock-free `Q_DIRECT_0` fence drain, and drained `Q_DIRECT_0` prior to `dims_changed`, swapchain buffer resize, and `gta6_native_fsr_destroy`.
-- **Fixed P0 `0xC0000005` NULL render-target crash (`doomsday.exe+0x7b5799`, `READ 0x8`) when switching graphics presets or toggling FSR/FG in 3D**:
+- **Fixed P0 `0xC0000005` NULL render-target crash (`snap.exe+0x7b5799`, `READ 0x8`) when switching graphics presets or toggling FSR/FG in 3D**:
   - **Root cause**: `pc_settings.rs` called `ApplyPendingSettings (0x022429d0)` directly on the Present thread, racing with render worker threads and bypassing all 48 `ExecuteDeviceReset (0x02473560)` subsystem rebuild callbacks (including `cb#11 0x03292f80 -> 0x00cc38a0` which creates/destroys the CSM alpha/ptfx shadow RT `[0x084dcc18]`); `NeedsReset (0x022448c0)` also omitted fields `0x59c / 0x5a0 / 0x5a9`.
   - **Fix**: Routed live Frame Reset through native `RequestDeviceReset (0x02473670)` so RAGE pauses worker threads at the frame barrier, waits GPU idle, and runs all 48 reset callbacks atomically in order; added explicit detection for the 3 CSM RT fields (verified on RX 9070 across 4 consecutive live 3D cycles with `ExitCode=0`).
 - **Improved Controls "Input Device" selector**: Replaced the two separate radio rows with a single mutually-exclusive `<KBM>/<Gamepad>` native stepper.
@@ -253,7 +273,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 - **Fixed deterministic `0xDEAD0001` startup crash (~5–6 s) on 16 GB RAM PCs (P0)**:
   - **Root cause**: Both `safety.rs` and `pc_platform.rs` tripped `TerminateProcess(0xDEAD0001)` immediately (`streak = 0`) whenever `GlobalMemoryStatusEx().ullAvailPageFile < 2 GiB`, ignoring >5 GiB free physical RAM and killing the game before Windows Memory Manager could auto-expand a system-managed `pagefile.sys`.
-  - **Fix**: Replaced the immediate 2 GiB cut with a two-tier sustained commit-exhaustion breaker (`< 512 MiB` sustained for `4.0 s`, or `< 256 MiB` sustained for `1.5 s`, preserving a `+1.5 s` head start for `doomsday_native.dll` on both commit and physical RAM floors). Added `AvailPageFile` commit-headroom awareness to `mem_pressure.rs` (`< 2.0 / 1.5 / 1.0 GiB` trims idle/warm caches proactively) and `PSO_HOT_PREWARM` (lossless pre-anchor pause while commit is tight, auto-resuming once Windows expands the pagefile).
+  - **Fix**: Replaced the immediate 2 GiB cut with a two-tier sustained commit-exhaustion breaker (`< 512 MiB` sustained for `4.0 s`, or `< 256 MiB` sustained for `1.5 s`, preserving a `+1.5 s` head start for `snap_native.dll` on both commit and physical RAM floors). Added `AvailPageFile` commit-headroom awareness to `mem_pressure.rs` (`< 2.0 / 1.5 / 1.0 GiB` trims idle/warm caches proactively) and `PSO_HOT_PREWARM` (lossless pre-anchor pause while commit is tight, auto-resuming once Windows expands the pagefile).
   - **Actionable Launcher Guidance**: If a host genuinely exhausts RAM or a tiny fixed pagefile (`0xDEAD0001`), the launcher now displays clear guidance to enable Windows automatic paging file management.
 - **Zero-Recook Upgrade**: Users already on `0.0.18` automatically skip all Steps 1–8 and can click Play immediately after updating.
 
@@ -287,7 +307,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
   - **Lossless `DigitalEdgeState` Rapid-Tap Edge Queue**: Prevents 10+ Hz rapid clicks or inter-frame `up+down` cycles from collapsing into a continuous `1.0` without a release tick, while preserving uninterrupted continuous holds (aim/fire/sprint/hold-to-exit);
   - **RX 9070 Chapter 1 Finale Verification**: On the live black-mask behind-grapple `[LMB]` ring (`321 INPUTHC_0xadeaf48c`), 10 Hz / 5 Hz LMB rapid-tapping dispatches 1:1 rising edges (`321:78`), fills the ring to ~75% within +1 s, breaks free, and counters to win (paired continuous-hold control fired `0` repeated `321` edges in segment 1 and left the ring empty at +1.9 s, falling back solely to the engine's slower native hold rate); zero regressions in melee, pause, or free roam.
 - **Zero-Recook Incremental Upgrade**:
-  - Only `assets/doomsday_platform.dll` and the launcher/guide changed (`doomsday_native.dll`, shaders, PSO manifest, and `doomsday.exe` have zero diff vs `0.0.17`). Users upgrading from `0.0.17` automatically skip **all Steps 1–8** (zero recook, zero PSO re-prewarm) and launch immediately.
+  - Only `assets/snap_platform.dll` and the launcher/guide changed (`snap_native.dll`, shaders, PSO manifest, and `snap.exe` have zero diff vs `0.0.17`). Users upgrading from `0.0.17` automatically skip **all Steps 1–8** (zero recook, zero PSO re-prewarm) and launch immediately.
 - **Known Issues (Honest Status, Unchanged from `0.0.17`)**:
   - At 2560×1440 1:1 max settings, RX 9070 steady-state measurements are `city_1209` **`16.32 ms (61.27 fps, 0 >33.3 ms)`**, `city_2148` **`16.44 ms (60.82 fps, 0 >33.3 ms)`**, and `drive_real` **`17.91 ms (55.84 fps, 2 >33.3 ms)`** — **`drive_real` average and 3-route 1% low ratios (`1.48×–1.63×`) remain above target**;
   - Exact story checkpoints for **BUG #11** and **KBM `#12/#14/#16`** plus **320 Hz + driver overlay** environments await player confirmation; remote **RTX 4060 Ti** was not re-tested for `0.0.17a`;
@@ -308,7 +328,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
   - Added recovered dynamic blueprint keys (`bp_id=74204`, etc.) for **`3,251`** built-in seed keys plus a compact zero-DXIL **`G6SD0002`** descriptor pack (`1,600` entries, `110,388 B`) with two-phase gated `DynPreloadRunner` borrowing missing stages on demand from read-only `shaders.rpf` under 5-layer verification (`4` PSOs / `22.3 KiB` / `0.11–0.18 ms`, `fail=0`);
   - **Clean First-Run Results**: **`0/0.0 ms`** `WORLD_ANCHOR fg_disk_hit` and `0` Class-B dynamic Gfx hits across all 12/12 RX 9070 runs (`newgame` `0/0.0 ms` total, `city_1209` clean S1 `gfx=0 / comp=0`), with `cold_compile=0 / load_miss=0 / fg_fresh_pso=0`.
 - **Incremental Upgrade**:
-  - Users upgrading from `0.0.16` automatically skip Steps 1–7 (~280 GB assets, all 789 movies, shaders, and `doomsday.exe` relink), sync updated runtime DLLs, and refresh Step 8 once for the updated PSO manifest to generate the 3,251-key seed and `G6SD0002` descriptor pack.
+  - Users upgrading from `0.0.16` automatically skip Steps 1–7 (~280 GB assets, all 789 movies, shaders, and `snap.exe` relink), sync updated runtime DLLs, and refresh Step 8 once for the updated PSO manifest to generate the 3,251-key seed and `G6SD0002` descriptor pack.
 - **Known Issues (Honest Status)**:
   - At 2560×1440 1:1 max settings, RX 9070 3-run steady means are `city_1209` **`16.95 ms (59.01 fps, 0/3r >33.3 ms; r2 16.49 ms)`**, `city_2148` **`16.53 ms (60.51 fps, 2/3r >33.3 ms)`**, and `drive_real` **`17.85 ms (56.01 fps, 3/3r >33.3 ms)`** — **`drive_real` average and 3-route 1% low ratios (`1.48×–1.63×`) remain above target**;
   - Exact story checkpoints for **BUG #11** and **KBM `#12/#14/#16`** plus **320 Hz + driver overlay** environments await player confirmation; remote **RTX 4060 Ti** was not re-tested for `0.0.17`;
@@ -327,7 +347,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
   - **Interactive Cutscene Hold `LMB`/`E` Unresponsive (`#12/#14`)**: `is_pause_menu_open` now queries native HUD pause/settings menu state instead of mistaking screen fades or active scripted scenes for the pause menu, while preserving normal `Esc` pause/resume;
   - **Handheld Photo / Notebook Inspect `X`/`Y` Unresponsive (`#16`)**: Unblocked inspect-mode actions while keeping freeroam `X`/`Y`/`Q`/`E` free of menu bleed.
 - **Incremental Upgrade**:
-  - Users upgrading from `0.0.15` automatically skip Steps 1–7 (~280 GB assets, all 789 movies, shaders, and `doomsday.exe` relink) and only sync updated runtime DLLs. Existing users may optionally re-run Step 8 once from the launcher to immediately refresh their `pso_hot_seed` to all 3,224 keys (fresh installs get it automatically).
+  - Users upgrading from `0.0.15` automatically skip Steps 1–7 (~280 GB assets, all 789 movies, shaders, and `snap.exe` relink) and only sync updated runtime DLLs. Existing users may optionally re-run Step 8 once from the launcher to immediately refresh their `pso_hot_seed` to all 3,224 keys (fresh installs get it automatically).
 - **Known Issues (Honest Status)**:
   - At 2560×1440 1:1 max settings, **`drive_real` average (`17.55–17.57 ms`) and the 3-route 1% low ratio (`1.36×–1.48×`; candidate regression `1.405×–1.460×`) remain above target**;
   - Not yet verified on physical **6-core / 12-thread CPUs** or **320 Hz + Adrenalin overlay** displays — awaiting player logs/feedback;
@@ -347,7 +367,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
   - **Present Periodic-Stutter Mitigation (`#8`) & Fast-Mouse Mip-Thrash Fix**: Released `direct_queue_lock` before `Present`, removed the default `FRAME_LATENCY_WAITABLE_OBJECT` conflict with `ALLOW_TEARING`, suppressed redundant same-size `ResizeBuffers`, batched direct linear texture uploads, and extended out-of-frustum Mip retention under normal VRAM pressure (`-12.5 ms` 1% low and `-95%` `>25 ms` frames under 800°/s camera whips);
   - **PSO Writeback Fix & Built-in Hot-Seed Closure (`#1`)**: Replaced unbounded legacy `pso_hot_keys` with bounded versioned `G6HK0002`, raised hot-prewarm cap to `3,584`, added all 648 missing `CS_RaytracingResolve` shaders plus 503 dual-wave captured keys to the built-in manifest so clean first runs prewarm upfront (RX 9070 clean S1: `0` `WORLD_ANCHOR` foreground PSO hits, `61.1–61.8 fps` downtown / `56.5 fps` driving with `0` frames `>33.3 ms`; RTX 4060 Ti clean S1: foreground PSO load cut `1,838 → 66.9 ms`, `0` `>=20 ms` spikes, `25.8 fps` downtown at 1440p 1:1).
 - **Incremental Upgrade**:
-  - Users upgrading from `0.0.13` / `0.0.14` skip Steps 1–6 (~280 GB assets, all 789 videos, and shaders) and only re-run Step 7 (`doomsday.exe` relink, a few seconds). Existing users may optionally run Step 8 once from the launcher to immediately refresh their `pso_hot_seed` with all new built-in hot keys (fresh installs get it automatically).
+  - Users upgrading from `0.0.13` / `0.0.14` skip Steps 1–6 (~280 GB assets, all 789 videos, and shaders) and only re-run Step 7 (`snap.exe` relink, a few seconds). Existing users may optionally run Step 8 once from the launcher to immediately refresh their `pso_hot_seed` with all new built-in hot keys (fresh installs get it automatically).
 - **Known Issues (Honest Status)**:
   - At 2560×1440 1:1 max settings, the **1% low frame-time ratio (`1.32×–1.52×` on RX 9070) remains above the `1.25×` target**;
   - Long-session stability on other **NVIDIA / AMD GPUs**, 320 Hz + Adrenalin overlay Present behavior, multi-hour audio endurance, and live yacht/bicycle/armed-melee playtesting await community feedback;
@@ -419,7 +439,7 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 - **Verified Hardware**: End-to-end verified on **NVIDIA GeForce RTX 4060 Ti 16 GB + Intel Core i5-12490F + Windows 10 22H2 (Driver 560.94)**: ped clothing/skin black blotches & face masks are eliminated, clean Step 8 + clean-first-run built-in PSO hot-seed prewarm passes (`PASS_FAST 60/60`, total foreground PSO load `66.9 ms`, zero `>=20 ms` spikes, `cold_compile=0`), cutscenes run at exact `1.00×`, and local VRAM stays at `~6.4–7.9 GiB`.
 - **Honest 1:1 Native Max-Quality Performance**: At 1:1 native render scale (no upscaler, full hardware RTGI + RT reflections, Series X max quality), RTX 4060 Ti 16 GB open-world steady-state measures **~28–32 fps (city) / ~25 fps (driving) at 1080p, 25.3–25.8 fps (`38.81–39.52 ms`, city) / ~20.3 fps (driving) at 1440p, and ~12–14 fps at 4K** (1440p max settings remain primarily bound by 128-bit VRAM bandwidth). Mid-range NVIDIA GPUs are recommended to run 1080p for now; graphics quality options and further optimization remain on the roadmap.
-- **Other Models**: Other GeForce RTX 20 / 30 / 40 / 50 models (driver ≥ 531.18) have not yet been individually tested. Press `F9` in-game if you encounter issues, click **Export Logs**, and share feedback in [Issues](https://github.com/Native-Game-S/doomsday/issues) (review logs for local paths before posting publicly, and **never upload original game files, saves, PSO caches, or translated assets**).
+- **Other Models**: Other GeForce RTX 20 / 30 / 40 / 50 models (driver ≥ 531.18) have not yet been individually tested. Press `F9` in-game if you encounter issues, click **Export Logs**, and share feedback in [Issues](https://github.com/Native-Game-S/Snap/issues) (review logs for local paths before posting publicly, and **never upload original game files, saves, PSO caches, or translated assets**).
 
 ### 3. Intel / Other GPUs
 
@@ -429,14 +449,14 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ## Download & Usage Guide
 
-1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) and download the latest official release archive (currently [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18), including `doomsday-0.0.18.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
-2. Double-click `doomsday启动器.exe` and configure:
+1. Go to [**GitHub Releases**](https://github.com/Native-Game-S/Snap/releases) and download the latest official release archive (currently [`v0.0.18`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.18), including `snap-0.0.18.zip` and `.sha256`). Verify the SHA-256 checksum and extract it into a standalone folder (**do not** extract inside your original game directory).
+2. Double-click `SnapLauncher.exe` and configure:
    - **Original Game Location**: your legally obtained Xbox Series `1.0.2.1` directory (accessed strictly read-only);
-   - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\doomsday`).
+   - **Translated Output Directory**: a standalone, writable SSD folder with **≥ 320 GB** free space (e.g., `E:\Snap`).
 3. Click **Start Translation** (`开始转译`). The launcher runs the bundled 8-step local cooking pipeline (invoking the open-source GPL-3.0 `tools/shader_compiler.exe` alongside the closed-source offline tools) and PSO prewarming; once complete, click **Play** (`开始游戏`).
 4. Detailed controls (native keyboard/mouse, Xbox controller, `F9` issue marker, `F10` performance OSD) and troubleshooting are provided in the bundled `使用教程.txt` and the launcher's built-in Controls & Requirements dialog.
 
-> **Update Channel**: Launcher builds compiled from this repository check GitHub Releases by default (`https://github.com/Native-Game-S/doomsday/releases/latest/download/latest.json`). This can be overridden via `--update-feed <url>` or the `GTA6_UPDATE_FEED` environment variable. Auto-updates replace only the small launcher directory files and never touch the ~290 GB translated game directory or user preferences.
+> **Update Channel**: Launcher builds compiled from this repository check GitHub Releases by default (`https://github.com/Native-Game-S/Snap/releases/latest/download/latest.json`). This can be overridden via `--update-feed <url>` or the `GTA6_UPDATE_FEED` environment variable. Auto-updates replace only the small launcher directory files and never touch the ~290 GB translated game directory or user preferences.
 
 ---
 
@@ -451,7 +471,7 @@ See the root [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NO
   - Full GPL-3.0 text: [`tools/shader_compiler/LICENSE`](tools/shader_compiler/LICENSE); upstream attribution, prominent modifications, and corresponding source notice: [`tools/shader_compiler/NOTICE`](tools/shader_compiler/NOTICE).
   - In binary distributions, `tools/shader_compiler.exe` runs **strictly as an independent external CLI subprocess** and is never statically or dynamically linked into any other binary.
 - **Core Native Runtime & Offline Toolchain (`runtime/`, `tools/*`, `docs/`, `scripts/`) — GNU GPL v3.0**:
-  - Includes full source for `doomsday_native.dll`, `doomsday_platform.dll`, `pe_relinker.exe`, `rpf9_cooker.exe`, `bink_cooker.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `gpu_healthcheck.exe`, `r209_audit.exe`, `xm_c.dll`, and `arch_guard` under GNU GPL v3.0 (full text in [`COPYING`](COPYING)).
+  - Includes full source for `snap_native.dll`, `snap_platform.dll`, `pe_relinker.exe`, `rpf9_cooker.exe`, `bink_cooker.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `gpu_healthcheck.exe`, `r209_audit.exe`, `xm_c.dll`, and `arch_guard` under GNU GPL v3.0 (full text in [`COPYING`](COPYING)).
 - **Third-Party Permissive & Microsoft Redistributable Components**:
   - All permissive upstream notices (MIT / Apache-2.0 / Unlicense) and Microsoft redistributable notices (`tools/dxil.dll`, `d3d12/D3D12Core.dll` Agility SDK `1.621.0`) are listed in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
 
@@ -474,8 +494,8 @@ cargo build --release --locked --workspace
 ```
 
 Output artifacts in `target/release/`:
-- `doomsday_native.dll` — native D3D12 graphics/memory/sync/DXR backend
-- `doomsday_platform.dll` — native Windows platform services (Raw Input KBM, audio/XMA2/Opus, DirectStorage, saves, video)
+- `snap_native.dll` — native D3D12 graphics/memory/sync/DXR backend
+- `snap_platform.dll` — native Windows platform services (Raw Input KBM, audio/XMA2/Opus, DirectStorage, saves, video)
 - `pe_relinker.exe` — build-time PE relinker & engine patcher
 - `rpf9_cooker.exe`, `bink_cooker.exe`, `xm_c.dll`, `shader_compiler.exe`, `shader_src_compiler.exe`, `shader_verify.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `gpu_healthcheck.exe`, `r209_audit.exe` — offline cooking, clean-room HLSL compiler & verification tools
 
@@ -507,7 +527,7 @@ $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=home$([char]31)--remap
 cargo build --release --locked --workspace
 ```
 
-With the same Rust MSVC toolchain, all 10 built release artifacts (`doomsday_native.dll`, `doomsday_platform.dll`, `pe_relinker.exe`, `rpf9_cooker.exe`, `bink_cooker.exe`, `shader_compiler.exe`, `shader_src_compiler.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `xm_c.dll`) match the shipped `doomsday-0.1.0.zip` **bit-for-bit by SHA-256** (see [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6).
+With the same Rust MSVC toolchain, all 10 built release artifacts (`snap_native.dll`, `snap_platform.dll`, `pe_relinker.exe`, `rpf9_cooker.exe`, `bink_cooker.exe`, `shader_compiler.exe`, `shader_src_compiler.exe`, `pso_prewarm.exe`, `adapter_probe.exe`, `xm_c.dll`) match the shipped `snap-0.1.0.zip` **bit-for-bit by SHA-256** (see [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6).
 
 ---
 
@@ -515,7 +535,7 @@ With the same Rust MSVC toolchain, all 10 built release artifacts (`doomsday_nat
 
 Requirements: 64-bit Windows with built-in `.NET Framework 4.8` (`csc.exe` and WPF assemblies; Visual Studio is not required).
 
-#### Build `doomsday启动器.exe` (GitHub Releases update channel)
+#### Build `SnapLauncher.exe` (GitHub Releases update channel)
 
 ```powershell
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -528,7 +548,7 @@ $wpf = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
     /r:System.Xaml.dll `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll `
     /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll `
-    /out:doomsday启动器.exe `
+    /out:SnapLauncher.exe `
     tools\installer\Program.cs `
     tools\installer\LauncherDirectionH.cs `
     tools\installer\NvProfile.cs
@@ -590,37 +610,38 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 
 | Release Package | Bundled `tools/shader_compiler.exe` SHA-256 | Corresponding Source Tag | Notes |
 |---|---|---|---|
-| `doomsday-04b9953` (`seq=670`) | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ee48bd) | Matches `04b9953` compiler source; `7ee48bd` only removed a local test path in `#[cfg(test)]` with zero release-code changes. |
-| `doomsday-ab6962c` (`seq=676`) | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ee48bd) | Byte-identical `tools/shader_compiler.exe`. |
-| `doomsday-fe9a88b` (`seq=680`) | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ee48bd) | Added bundled D3D12 Agility SDK 1.621.0; `tools/shader_compiler.exe` unchanged. |
-| `doomsday-fe9eb24` (`seq=685`) | `46607B6FF56F8969FFECB02117633AD4A8AC22AD214A0EFA1B9F75A809802140` | [`shader-compiler-ff93564`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-ff93564) | Added generic Wave32 lane-pair lowering and pre-barrier early-out stripping (`lane_pairs.rs`, `wave32_audit.rs`, `wave32_equiv_tests.rs`). |
-| `doomsday-bf4b935` (`seq=695`) | `8093F9530B85E85533F7F3C5E4F4D1048E6DC5C8B8D842C160FBB2EADC8074BD` | [`shader-compiler-56d553e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-56d553e) | Added `ei_fold::ProducerMeshTessCalcChunkOffsets` fixing indirect `DispatchMesh` args `(X,0,0) -> (X,1,1)` (black terrain/rock fix). |
-| `doomsday-0.0.1` (`seq=723`, [`v0.0.1`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.1)) | `3F9D44D0E2CA2FBA578504DC78FC750572C679CF4305DFA0CDC12C9499882476` | [`shader-compiler-7fc4f72`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7fc4f72) | Added 4K `>65535` dispatch folding, 9-bit `tileY` widening, and fixed `lane_pairs.rs` Wave32 `apply_ei_fold` invocation (4K bottom bright-spot & dispatch fixes). |
-| `doomsday-0.0.2` (`seq=730`, [`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Added 16-bit integer typed-buffer lowering (`typed_int.rs`), Wave32 PS `nonUniformIndex` & `LKI-05` gating, Wave32 `v_rcp_f32` IEEE refinement, `ds_swizzle_b32` inactive-lane zeroing, and Wave32 redundant `waveReadLaneFirst` folding. |
-| `doomsday-0.0.3` (`seq=735`, [`v0.0.3`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.3)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
-| `doomsday-0.0.4` (`seq=740`, [`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
-| `doomsday-0.0.5` (`seq=743`, [`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
-| `doomsday-0.0.6` (`seq=745`, [`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
-| `doomsday-0.0.7` (`seq=750`, [`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)) | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-857219e) | Preserved unfused two-rounding `v_mad`/`v_mac` in geometry stages and `!dx.precise` across the `SV_Position` backward slice (eliminates NVIDIA ped Early-Z black blotches). |
-| `doomsday-0.0.8` (`seq=766`, [`v0.0.8`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.8)) | `35701B82BA63589A3B4F295EF7BB2B8DC092A51E16D2A57DD5C32B489181B94D` | [`shader-compiler-c76541a`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c76541a) | Cross-vendor offline passes (OPT2–OPT4): Wave32 static-safe `max_min`/`fract` & signed-zero-insensitive pruning, enhanced `lane_pairs` guard sinking / dead-half skip / uniform single-evaluation, and dynamic `setMeshOutputCounts` with redundant prologue `emitIndices` elimination across all 8,765 Mesh Shaders. |
-| `doomsday-0.0.9` (`seq=780`, [`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | General Performance Optimization R2: deep Wave32 `lane_pairs` compiler passes (`mask_bits`/`waveAnyTrue` collapsing, native SM 6.6 `wave_section` lowering, dominator-tree `phi` & partial-use guarded-select sinking `sink_guarded_selects`, `-995,323` Wave32 instructions). |
-| `doomsday-0.0.10` (`seq=783`, [`v0.0.10`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.10)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | Byte-identical `tools/shader_compiler.exe` to `0.0.9`. |
-| `doomsday-0.0.11` (`seq=803`, [`v0.0.11`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.11)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | Byte-identical `tools/shader_compiler.exe` to `0.0.9`. |
-| `doomsday-0.0.12` (`seq=822`, [`v0.0.12`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.12)) | `4F3DD6085ED9F7BF93ABEEE632C7BB5C75339E2136053702AE15B772AD352441` | [`shader-compiler-c0b1781`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c0b1781) | Added generic self-verifying pure-read decision-DAG collapsing pass (`dag_collapse.rs`) and explicit waterfall-loop `getDimensions` uniformity preservation (`opt.rs::localize_heap_handles()`, fixing AMD RX 6000 / RDNA2 driver PBQP prewarm crashes offline). |
-| `doomsday-0.0.13` (`seq=831`, [`v0.0.13`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.13)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Added pixel-shader non-entry-only `loadInput.f32` implicit-derivative sample coordinate guard (`opt.rs::guard_sunk_input_sample_coords()`, IEEE-754 bit-exact `fadd -0.0`), fixing AMD RDNA2 driver `32.0.21045.35002` Step 8 prewarm `amdxc64+0xcdef1c` null-dereference crashes offline. |
-| `doomsday-0.0.14` (`seq=836`, [`v0.0.14`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.14)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
-| `doomsday-0.0.15` (`seq=868`, [`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
-| `doomsday-0.0.16` (`seq=881`, [`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
-| `doomsday-0.0.17` (`seq=904`, [`v0.0.17`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
-| `doomsday-0.0.17a` (`seq=910`, [`v0.0.17a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17a)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full core source now open-source under GPL-3.0. |
-| `doomsday-0.0.18` (`seq=949`, [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full 0.0.18 core source synced on `main`/`source` & `v0.0.18` (GPL-3.0). |
-| `doomsday-0.0.18a`–`0.0.19` (`seq=953`–`967`) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`, reusing `shader-compiler-c3f61d5`. |
-| **`doomsday-0.1.0`** (`seq=1055`, [`v0.1.0`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.0)) | `FB5FEC8BA516A7782FF6021E3F5A1AD321B458C21066439CB1F42522A1012754` | [`shader-compiler-3d13fd6`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-3d13fd6) | Added `sr_fullres.rs` (`gi=3` full-resolution RT specular reflections with deterministic `BTreeSet`), NVIDIA Generic Perf R1 offline `lane_pairs`/DXIL passes, and `split_lds` hardening; full 0.1.0 core source & first 16 clean-room HLSL shaders synced on `main`/`source` & `v0.1.0` (GPL-3.0). |
-| `doomsday-0.1.1`–`0.1.2` (`seq=1083`–`1091`) | `F258E35C53328BD7A116C205C0A7455BF853AE3D9D7BE38E1B16CC18D8D6DF2D` | [`shader-compiler-afe7ad9`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-afe7ad9) | Fixed FSR/FG 8×8 dark blocks & Poisson blotches (BUG #30) and classic RT local shadows offline; byte-identical in `0.1.2`. |
-| `doomsday-0.1.3`–`0.1.3b` (`seq=1122`–`1126`, [`v0.1.3b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.3b)) | `6345430FBAFF6FF385D2A94D27281383350400BD9D9E3BF0F1313C7035C65322` | [`shader-compiler-249288f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-249288f) | Fixed DXR/helper-lane car-paint flicker and `GI=3` water reflections offline; byte-identical in `0.1.3a`/`0.1.3b`. |
-| `doomsday-0.1.4a` (`seq=1201`, [`v0.1.4a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4a)) | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ae1bfb) | Launcher-only hotfix (broken `0.1.4` pulled); `tools/shader_compiler.exe` and all native Rust binaries are byte-identical to `0.1.4`, including `t1_material_depth.rs` (zero bridge markers) and 59 active clean-room HLSL shaders (GPL-3.0). |
-| `doomsday-0.1.4b` (`seq=1202`, [`v0.1.4b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4b)) | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888) | Added generic LDS `atomicrmw sub` / negated-operand `atomicrmw add` -> lock-free `cmpxchg` loop pass (`opt.rs::rewrite_lds_atomic_sub_to_cmpxchg`, fixing NVIDIA Blackwell `0x8007000E`; only `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` changes out of 25,906 shaders) and fixed `lower.rs` `pred::IUGE` integer predicate (GPL-3.0). |
-| **`doomsday-0.1.4c`** (`seq=1205`, [`v0.1.4c`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4c)) | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888) | `tools/shader_compiler.exe` and all offline tools are byte-identical to `0.1.4b` (reuses tag `shader-compiler-bb08888`); added 14 Clean-Room HLSL `rtdirectionalshadows` shaders (`59 -> 73` active, fixing missing alpha-cutout metal pole/fence RT shadows) and updated built-in PSO hot-sets (GPL-3.0). |
+| `snap-04b9953` (`seq=670`) | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7ee48bd) | Matches `04b9953` compiler source; `7ee48bd` only removed a local test path in `#[cfg(test)]` with zero release-code changes. |
+| `snap-ab6962c` (`seq=676`) | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7ee48bd) | Byte-identical `tools/shader_compiler.exe`. |
+| `snap-fe9a88b` (`seq=680`) | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7ee48bd) | Added bundled D3D12 Agility SDK 1.621.0; `tools/shader_compiler.exe` unchanged. |
+| `snap-fe9eb24` (`seq=685`) | `46607B6FF56F8969FFECB02117633AD4A8AC22AD214A0EFA1B9F75A809802140` | [`shader-compiler-ff93564`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-ff93564) | Added generic Wave32 lane-pair lowering and pre-barrier early-out stripping (`lane_pairs.rs`, `wave32_audit.rs`, `wave32_equiv_tests.rs`). |
+| `snap-bf4b935` (`seq=695`) | `8093F9530B85E85533F7F3C5E4F4D1048E6DC5C8B8D842C160FBB2EADC8074BD` | [`shader-compiler-56d553e`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-56d553e) | Added `ei_fold::ProducerMeshTessCalcChunkOffsets` fixing indirect `DispatchMesh` args `(X,0,0) -> (X,1,1)` (black terrain/rock fix). |
+| `snap-0.0.1` (`seq=723`, [`v0.0.1`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.1)) | `3F9D44D0E2CA2FBA578504DC78FC750572C679CF4305DFA0CDC12C9499882476` | [`shader-compiler-7fc4f72`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7fc4f72) | Added 4K `>65535` dispatch folding, 9-bit `tileY` widening, and fixed `lane_pairs.rs` Wave32 `apply_ei_fold` invocation (4K bottom bright-spot & dispatch fixes). |
+| `snap-0.0.2` (`seq=730`, [`v0.0.2`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.2)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | Added 16-bit integer typed-buffer lowering (`typed_int.rs`), Wave32 PS `nonUniformIndex` & `LKI-05` gating, Wave32 `v_rcp_f32` IEEE refinement, `ds_swizzle_b32` inactive-lane zeroing, and Wave32 redundant `waveReadLaneFirst` folding. |
+| `snap-0.0.3` (`seq=735`, [`v0.0.3`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.3)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
+| `snap-0.0.4` (`seq=740`, [`v0.0.4`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.4)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
+| `snap-0.0.5` (`seq=743`, [`v0.0.5`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.5)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
+| `snap-0.0.6` (`seq=745`, [`v0.0.6`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.6)) | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | Byte-identical `tools/shader_compiler.exe` to `0.0.2`. |
+| `snap-0.0.7` (`seq=750`, [`v0.0.7`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.7)) | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-857219e) | Preserved unfused two-rounding `v_mad`/`v_mac` in geometry stages and `!dx.precise` across the `SV_Position` backward slice (eliminates NVIDIA ped Early-Z black blotches). |
+| `snap-0.0.8` (`seq=766`, [`v0.0.8`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.8)) | `35701B82BA63589A3B4F295EF7BB2B8DC092A51E16D2A57DD5C32B489181B94D` | [`shader-compiler-c76541a`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c76541a) | Cross-vendor offline passes (OPT2–OPT4): Wave32 static-safe `max_min`/`fract` & signed-zero-insensitive pruning, enhanced `lane_pairs` guard sinking / dead-half skip / uniform single-evaluation, and dynamic `setMeshOutputCounts` with redundant prologue `emitIndices` elimination across all 8,765 Mesh Shaders. |
+| `snap-0.0.9` (`seq=780`, [`v0.0.9`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.9)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-10ab7fe) | General Performance Optimization R2: deep Wave32 `lane_pairs` compiler passes (`mask_bits`/`waveAnyTrue` collapsing, native SM 6.6 `wave_section` lowering, dominator-tree `phi` & partial-use guarded-select sinking `sink_guarded_selects`, `-995,323` Wave32 instructions). |
+| `snap-0.0.10` (`seq=783`, [`v0.0.10`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.10)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-10ab7fe) | Byte-identical `tools/shader_compiler.exe` to `0.0.9`. |
+| `snap-0.0.11` (`seq=803`, [`v0.0.11`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.11)) | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-10ab7fe) | Byte-identical `tools/shader_compiler.exe` to `0.0.9`. |
+| `snap-0.0.12` (`seq=822`, [`v0.0.12`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.12)) | `4F3DD6085ED9F7BF93ABEEE632C7BB5C75339E2136053702AE15B772AD352441` | [`shader-compiler-c0b1781`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c0b1781) | Added generic self-verifying pure-read decision-DAG collapsing pass (`dag_collapse.rs`) and explicit waterfall-loop `getDimensions` uniformity preservation (`opt.rs::localize_heap_handles()`, fixing AMD RX 6000 / RDNA2 driver PBQP prewarm crashes offline). |
+| `snap-0.0.13` (`seq=831`, [`v0.0.13`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.13)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | Added pixel-shader non-entry-only `loadInput.f32` implicit-derivative sample coordinate guard (`opt.rs::guard_sunk_input_sample_coords()`, IEEE-754 bit-exact `fadd -0.0`), fixing AMD RDNA2 driver `32.0.21045.35002` Step 8 prewarm `amdxc64+0xcdef1c` null-dereference crashes offline. |
+| `snap-0.0.14` (`seq=836`, [`v0.0.14`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.14)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
+| `snap-0.0.15` (`seq=868`, [`v0.0.15`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.15)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
+| `snap-0.0.16` (`seq=881`, [`v0.0.16`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.16)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
+| `snap-0.0.17` (`seq=904`, [`v0.0.17`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.17)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`. |
+| `snap-0.0.17a` (`seq=910`, [`v0.0.17a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.17a)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full core source now open-source under GPL-3.0. |
+| `snap-0.0.18` (`seq=949`, [`v0.0.18`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.18)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full 0.0.18 core source synced on `main`/`source` & `v0.0.18` (GPL-3.0). |
+| `snap-0.0.18a`–`0.0.19` (`seq=953`–`967`) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`, reusing `shader-compiler-c3f61d5`. |
+| **`snap-0.1.0`** (`seq=1055`, [`v0.1.0`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.0)) | `FB5FEC8BA516A7782FF6021E3F5A1AD321B458C21066439CB1F42522A1012754` | [`shader-compiler-3d13fd6`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-3d13fd6) | Added `sr_fullres.rs` (`gi=3` full-resolution RT specular reflections with deterministic `BTreeSet`), NVIDIA Generic Perf R1 offline `lane_pairs`/DXIL passes, and `split_lds` hardening; full 0.1.0 core source & first 16 clean-room HLSL shaders synced on `main`/`source` & `v0.1.0` (GPL-3.0). |
+| `snap-0.1.1`–`0.1.2` (`seq=1083`–`1091`) | `F258E35C53328BD7A116C205C0A7455BF853AE3D9D7BE38E1B16CC18D8D6DF2D` | [`shader-compiler-afe7ad9`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-afe7ad9) | Fixed FSR/FG 8×8 dark blocks & Poisson blotches (BUG #30) and classic RT local shadows offline; byte-identical in `0.1.2`. |
+| `snap-0.1.3`–`0.1.3b` (`seq=1122`–`1126`, [`v0.1.3b`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.3b)) | `6345430FBAFF6FF385D2A94D27281383350400BD9D9E3BF0F1313C7035C65322` | [`shader-compiler-249288f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-249288f) | Fixed DXR/helper-lane car-paint flicker and `GI=3` water reflections offline; byte-identical in `0.1.3a`/`0.1.3b`. |
+| `snap-0.1.4a` (`seq=1201`, [`v0.1.4a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4a)) | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7ae1bfb) | Launcher-only hotfix (broken `0.1.4` pulled); `tools/shader_compiler.exe` and all native Rust binaries are byte-identical to `0.1.4`, including `t1_material_depth.rs` (zero bridge markers) and 59 active clean-room HLSL shaders (GPL-3.0). |
+| `snap-0.1.4b` (`seq=1202`, [`v0.1.4b`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4b)) | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | Added generic LDS `atomicrmw sub` / negated-operand `atomicrmw add` -> lock-free `cmpxchg` loop pass (`opt.rs::rewrite_lds_atomic_sub_to_cmpxchg`, fixing NVIDIA Blackwell `0x8007000E`; only `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` changes out of 25,906 shaders) and fixed `lower.rs` `pred::IUGE` integer predicate (GPL-3.0). |
+| `v0.1.4c` (`seq=1205`, [`v0.1.4c`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4c)) | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | `tools/shader_compiler.exe` and all offline tools are byte-identical to `0.1.4b` (reuses tag `shader-compiler-bb08888`); added 14 Clean-Room HLSL `rtdirectionalshadows` shaders (`59 -> 73` active, fixing missing alpha-cutout metal pole/fence RT shadows) and updated built-in PSO hot-sets (GPL-3.0). |
+| **`snap-0.1.5`** (`seq=1210`, [`v0.1.5`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.5)) | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | `tools/shader_compiler.exe` is byte-identical to `0.1.4b`/`0.1.4c` (reuses tag `shader-compiler-bb08888`); full Snap rebrand, unified gauntlet launcher with 5.2s breathing glow & 60fps shatter FX, and all 73 Clean-Room HLSL shaders optimized to 0-RED ceiling (GPL-3.0). |
 
 ---
 
@@ -630,7 +651,7 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 .
 ├── Cargo.toml                        # Complete 11-crate Rust workspace (runtime + all offline tools)
 ├── Cargo.lock                        # Locked Rust dependencies for offline/reproducible builds
-├── VERSION                           # Current semantic version (0.1.4c)
+├── VERSION                           # Current semantic version (0.1.5)
 ├── COPYING                           # Full GNU GPL v3.0 license text
 ├── LICENSE                           # License overview & component boundaries (GPL-3.0 core / MIT launcher)
 ├── THIRD_PARTY_NOTICES.txt           # Third-party permissive & Microsoft/AMD redistributable notices
@@ -640,8 +661,8 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 ├── shaders_src/                      # GNU GPL v3.0: clean-room HLSL source shaders (59 active + manifest)
 ├── runtime/                          # GNU GPL v3.0: core native runtime libraries
 │   ├── minidump.rs                   # BlackBox crash minidump helper
-│   ├── native/                       # doomsday_native.dll (D3D12 native graphics/memory/sync/DXR/OSD)
-│   └── platform/                     # doomsday_platform.dll (native KBM, audio/XMA2/Opus, storage, saves)
+│   ├── native/                       # snap_native.dll (D3D12 native graphics/memory/sync/DXR/OSD)
+│   └── platform/                     # snap_platform.dll (native KBM, audio/XMA2/Opus, storage, saves)
 ├── tools/                            # Offline cooking, relinking, auditing & launcher toolchain
 │   ├── pe_relinker/                  # GNU GPL v3.0: build-time EXE relinker & patch definitions
 │   ├── rpf9_cooker/                  # GNU GPL v3.0: offline asset/texture/signature cooker

@@ -1,13 +1,13 @@
 /*
- * mod_hello.c — 100% original Phase 1 reference mod for doomsday native Mod SDK (ABI v1).
+ * mod_hello.c — 100% original Phase 1 reference mod for Snap native Mod SDK (ABI v1).
  *
  * Demonstrates:
  *   - Pure C ABI handshake (Gta6ModGetInfo / Gta6ModStart / Gta6ModStop / Gta6ModOnWorldReady)
  *   - Reading build metadata, guarded RVA read (DOS header "MZ" check), and protected-RVA verification
- *   - Logging to host doomsday.log + build/mods_logs/mod_hello.log
+ *   - Logging to host snap.log + build/mods_logs/mod_hello.log
  *   - Clean hot-stop flag (supports_hot_stop = true) with zero background threads or GPU hooks
  */
-#include "../../mods_sdk/doomsday_mod_api.h"
+#include "../../mods_sdk/snap_mod_api.h"
 #include <stdio.h>
 #include <stdint.h>
 
@@ -51,9 +51,9 @@ GTA6_MOD_EXPORT int32_t Gta6ModGetInfo(Gta6ModInfoV1* out_info) {
     out_info->struct_size = (uint32_t)sizeof(Gta6ModInfoV1);
     out_info->abi_version = GTA6_MOD_ABI_VERSION;
     out_info->mod_id      = "mod_hello";
-    out_info->name        = "doomsday 示例 Mod";
+    out_info->name        = "Snap 示例 Mod";
     out_info->version     = "1.0.0";
-    out_info->author      = "doomsday";
+    out_info->author      = "Snap";
     out_info->flags       = GTA6_MOD_FLAG_SUPPORTS_HOT_STOP;
     out_info->reserved    = 0u;
     return GTA6_MOD_OK;
@@ -84,9 +84,9 @@ GTA6_MOD_EXPORT int32_t Gta6ModStart(const Gta6ModHostApiV1* host) {
     snprintf(
         msg,
         sizeof(msg),
-        "post_init started: build=%s doomsday=%s base=0x%llx img_sz=0x%llx rva_read_mz=%d('%c%c') prot(hdr=%u,patch=%u) write_hdr_rc=%d dir=%s",
+        "post_init started: build=%s snap=%s base=0x%llx img_sz=0x%llx rva_read_mz=%d('%c%c') prot(hdr=%u,patch=%u) write_hdr_rc=%d dir=%s",
         host->game_build ? host->game_build : "?",
-        host->doomsday_version ? host->doomsday_version : "?",
+        host->snap_version ? host->snap_version : "?",
         (unsigned long long)host->game_base,
         (unsigned long long)host->game_image_size,
         (int)rd_rc,

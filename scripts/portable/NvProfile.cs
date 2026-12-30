@@ -46,7 +46,7 @@ public static class NvProfile {
     }
     static uint Version<T>() { return 0x10000u | (uint)Marshal.SizeOf(typeof(T)); }
     public static void Apply(Action<string> log) {
-        const string name = "doomsday";
+        const string name = "Snap";
         const uint id = 0x001ABC0F, requested = 0x80000000;
         int status = Api<Init>(0x0150e828)();
         if (status == -6) { log("NVAPI Initialize status=-6: no display device"); return; }
@@ -63,13 +63,13 @@ public static class NvProfile {
             if (created) {
                 var profile = new Profile { version=Version<Profile>(), name=name };
                 Check("CreateProfile", Api<NewProfile>(0xcc176068)(s, ref profile, out p));
-                var app = new Application { version=Version<Application>(), file="doomsday.exe", title=name, launcher="" };
+                var app = new Application { version=Version<Application>(), file="snap.exe", title=name, launcher="" };
                 Check("CreateApplication", Api<AddApp>(0x4347a9de)(s, p, ref app));
             } else Check("FindProfile", status);
             var v = new Setting { version=Version<Setting>(), id=id };
             status = get(s, p, id, ref v);
             if (status != -160) Check("GetSetting", status);
-            log(String.Format("NVAPI doomsday.exe 0x{0:X8} requested=0x{1:X8} get_status={2} previous=0x{3:X8}", id, requested, status, v.value));
+            log(String.Format("NVAPI snap.exe 0x{0:X8} requested=0x{1:X8} get_status={2} previous=0x{3:X8}", id, requested, status, v.value));
             if (created || status != 0 || v.value != requested) {
                 v = new Setting { version=Version<Setting>(), id=id, value=requested };
                 Check("SetSetting", Api<Set>(0x577dd202)(s, p, ref v));

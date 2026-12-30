@@ -4,8 +4,8 @@
 //! (with a 1-frame bright magenta flicker flash on frame #45), muxes to VFR MP4, and reports
 //! hardware encode timing, compressed bitrate, VRAM/RAM footprint, and D3D12 error count.
 
-use doomsday_native::adapter::create_adapter_and_device;
-use doomsday_native::d3d12_video::{
+use snap_native::adapter::create_adapter_and_device;
+use snap_native::d3d12_video::{
     D3d12H264Encoder, DEFAULT_GOP_LEN, DEFAULT_QP_I, DEFAULT_QP_P, EncodedVideoPacket,
     VIDEO_RING_SLOTS, write_vfr_h264_mp4,
 };

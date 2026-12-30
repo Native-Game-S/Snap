@@ -75,8 +75,8 @@ if ([string]::IsNullOrWhiteSpace($OutRoot)) {
 
 $OutDir = Join-Path $OutRoot $RunName
 $CapDir = Join-Path $OutDir "captures"
-$LogDst = Join-Path $OutDir "doomsday_native.log"
-$PlatLogDst = Join-Path $OutDir "doomsday.log"
+$LogDst = Join-Path $OutDir "snap_native.log"
+$PlatLogDst = Join-Path $OutDir "snap.log"
 $ProfOut = Join-Path $OutDir "profile_report.txt"
 $DeskLog = Join-Path $OutDir "hidden_desktop.log"
 if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
@@ -204,7 +204,7 @@ if (-not [string]::IsNullOrWhiteSpace($PedDensity))      { $env:GTA6_PED_DENSITY
 if (-not [string]::IsNullOrWhiteSpace($VehDensity))      { $env:GTA6_VEH_DENSITY = $VehDensity; $anyThFlag = $true }
 if (-not [string]::IsNullOrWhiteSpace($FixedSeed))       { $env:GTA6_FIXED_SEED = $FixedSeed; $anyThFlag = $true }
 if ($anyThFlag -and (-not $TestHarness) -and [string]::IsNullOrWhiteSpace($ExePath)) {
-    Write-Warning "[$RunName] Test-harness env flags set without -TestHarness or -ExePath; release doomsday.exe has no test-harness patches!"
+    Write-Warning "[$RunName] Test-harness env flags set without -TestHarness or -ExePath; release snap.exe has no test-harness patches!"
 }
 if (-not [string]::IsNullOrWhiteSpace($resolvedRecFile)) { $env:GTA6_INPUT_RECORD = $resolvedRecFile }
 if (-not [string]::IsNullOrWhiteSpace($resolvedRepFile)) {
@@ -297,13 +297,13 @@ if ($ExtraEnv -and $ExtraEnv.Count -gt 0) {
 $exeFile = if (-not [string]::IsNullOrWhiteSpace($ExePath)) {
     if ([System.IO.Path]::IsPathRooted($ExePath)) { $ExePath } else { Join-Path $RepoRoot $ExePath }
 } elseif ($TestHarness) {
-    $thCanonical = Join-Path $RepoRoot "build\testharness\doomsday.exe"
-    if (Test-Path $thCanonical) { $thCanonical } else { Join-Path $AssetsDir "doomsday_testharness.exe" }
+    $thCanonical = Join-Path $RepoRoot "build\testharness\snap.exe"
+    if (Test-Path $thCanonical) { $thCanonical } else { Join-Path $AssetsDir "snap_testharness.exe" }
 } else {
-    Join-Path $AssetsDir "doomsday.exe"
+    Join-Path $AssetsDir "snap.exe"
 }
 if (-not (Test-Path $exeFile)) {
-    throw "[$RunName] Target EXE not found: $exeFile (for -TestHarness, build with: pe_relinker --test-harness --dst assets/doomsday_testharness.exe)"
+    throw "[$RunName] Target EXE not found: $exeFile (for -TestHarness, build with: pe_relinker --test-harness --dst assets/snap_testharness.exe)"
 }
 $exeLeaf = Split-Path -Leaf $exeFile
 
@@ -348,11 +348,11 @@ try {
     Set-Location $RepoRoot
     Set-Content -LiteralPath (Join-Path $RepoRoot "build\WARP_ONLY") -Value "1" -Encoding ASCII
     Remove-Item -Recurse -Force $saveDst -ErrorAction SilentlyContinue
-    if (Test-Path (Join-Path $RepoRoot "build\doomsday_native.log")) {
-        Copy-Item -Force (Join-Path $RepoRoot "build\doomsday_native.log") $LogDst
+    if (Test-Path (Join-Path $RepoRoot "build\snap_native.log")) {
+        Copy-Item -Force (Join-Path $RepoRoot "build\snap_native.log") $LogDst
     }
-    if (Test-Path (Join-Path $RepoRoot "build\doomsday.log")) {
-        Copy-Item -Force (Join-Path $RepoRoot "build\doomsday.log") $PlatLogDst
+    if (Test-Path (Join-Path $RepoRoot "build\snap.log")) {
+        Copy-Item -Force (Join-Path $RepoRoot "build\snap.log") $PlatLogDst
     }
     if (Test-Path (Join-Path $RepoRoot "build\frame_times_3d.tsv")) {
         Copy-Item -Force (Join-Path $RepoRoot "build\frame_times_3d.tsv") (Join-Path $OutDir "frame_times_3d.tsv")

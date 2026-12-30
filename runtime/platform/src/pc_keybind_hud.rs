@@ -10,7 +10,7 @@
 //!   or when playing on Xbox Gamepad (`!should_show_pc_icons()`), or when toggled off via `F1`
 //!   or `设置 → 控制方案 → 屏幕按键提示 HUD`.
 //! - Exposes a zero-allocation generation-gated C-ABI snapshot (`gta6_pc_kbm_get_hud_snapshot`)
-//!   consumed by `doomsday_native.dll::keybind_hud` so steady-state frames do ZERO text formatting
+//!   consumed by `snap_native.dll::keybind_hud` so steady-state frames do ZERO text formatting
 //!   and ZERO texture uploads.
 
 use std::sync::OnceLock;
@@ -517,7 +517,7 @@ pub fn build_hud_snapshot_for_mode_lang(
     snap
 }
 
-/// Exported C-ABI query called by `doomsday_native.dll::keybind_hud` once per Present frame.
+/// Exported C-ABI query called by `snap_native.dll::keybind_hud` once per Present frame.
 /// Returns:
 /// - `0`: hidden (caller draws nothing)
 /// - `1`: visible and unchanged (`generation == last_gen`; caller reuses cached VRAM texture)
@@ -560,7 +560,7 @@ pub unsafe extern "system" fn gta6_pc_kbm_get_hud_snapshot(
     2
 }
 
-/// Exported C-ABI hotkey toggle called by `doomsday_native.dll::present` on `F1` press.
+/// Exported C-ABI hotkey toggle called by `snap_native.dll::present` on `F1` press.
 /// Toggles `keybind_hud_enabled`, bumps generation, persists to `kbm_config.json`, and returns:
 /// - `0`: toggled OFF (key handled)
 /// - `1`: toggled ON (key handled)

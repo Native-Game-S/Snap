@@ -60,7 +60,7 @@ foreach ($entry in $jobs.GetEnumerator()) {
     $name = '{0}_{1:00}_{2}' -f $Prefix,$First,$entry.Key
     $command = "& '$PSScriptRoot/run_teleport_run.ps1' -RunName $name -OutRoot $out $($entry.Value)"
     Invoke-Queued $name $command 6
-    $log = Join-Path $out "$name/doomsday_native.log"
+    $log = Join-Path $out "$name/snap_native.log"
     if (!(Select-String -LiteralPath $log -Pattern 'WORLD_ANCHOR: first 3D frame' -Quiet) -or
         (Select-String -LiteralPath $log -Pattern 'd3d12_errors=[1-9]|WATCHDOG TRIPPED|DeviceRemoved|PANIC' -CaseSensitive -Quiet)) {
         throw "Review $log before continuing"

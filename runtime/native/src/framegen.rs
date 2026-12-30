@@ -79,7 +79,7 @@ const FFX_API_RESOURCE_STATE_COMMON: u32 = 1;
 const FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ: u32 = 0x0c;
 const FFX_API_BACKBUFFER_TRANSFER_SRGB: u32 = 0;
 
-// Verified GTA VI (`doomsday.exe`) RVAs:
+// Verified GTA VI (`snap.exe`) RVAs:
 const RVA_UPSCALER_DISPATCH_WRAP: usize = 0x0290_b0a0;
 const RVA_G_UPSCALER_PTR: usize = 0x07b9_8478;
 const RVA_JITTER_IDX_BASE: usize = 0x0a21_0cb8;

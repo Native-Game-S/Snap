@@ -487,7 +487,7 @@ impl StreamingCfrMp4Writer {
         hdlr_pay.extend_from_slice(&0u32.to_be_bytes());
         hdlr_pay.extend_from_slice(b"vide");
         hdlr_pay.extend_from_slice(&[0u8; 12]);
-        hdlr_pay.extend_from_slice(b"doomsday Video\0");
+        hdlr_pay.extend_from_slice(b"snap Video\0");
 
         let vmhd_pay = [0u8; 8];
 

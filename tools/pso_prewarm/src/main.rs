@@ -1317,7 +1317,7 @@ fn run_replay_capture(
 }
 
 /// Microsoft D3D12 Agility SDK 1.621.0 exports for standalone offline `tools/pso_prewarm.exe`
-/// (`..\d3d12\D3D12Core.dll`). Step 8 production prewarm runs inside real `assets\doomsday.exe --prewarm-pso`;
+/// (`..\d3d12\D3D12Core.dll`). Step 8 production prewarm runs inside real `assets\snap.exe --prewarm-pso`;
 /// fake host impersonation (`pso_prewarm_host`) has been permanently removed.
 #[cfg(not(test))]
 mod agility_sdk_exports {
@@ -2555,8 +2555,8 @@ mod r2_03_tests {
         }
 
         // 4. Verify deployed build/gta6pc.exe has zero draw-time topology translation at 0x00032570
-        let exe_path = repo_root().join(r"build\doomsday.exe");
-        let exe = std::fs::read(&exe_path).expect("read build/doomsday.exe");
+        let exe_path = repo_root().join(r"build\snap.exe");
+        let exe = std::fs::read(&exe_path).expect("read build/snap.exe");
         let off_32570 = 0x0003_2570usize - 0x1000 + 0x400; // .text VirtualAddress=0x1000, RawOffset=0x400
         let win = &exe[off_32570..off_32570 + 0x44];
         assert_eq!(&win[0..11], &[0x0f, 0xb6, 0xd1, 0x88, 0x8f, 0xfd, 0x23, 0x01, 0x00, 0xeb, 0x39]);

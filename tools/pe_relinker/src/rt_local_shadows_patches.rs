@@ -1,6 +1,6 @@
 //! BUG #30: Native PC EXE fix for `rt_local_shadows >= 1` (`8x8` tile shadow blocks).
 //!
-//! Root cause (proven by live RX 9070 readback + DXIL + `doomsday.exe` disassembly):
+//! Root cause (proven by live RX 9070 readback + DXIL + `snap.exe` disassembly):
 //! - At `0x05b28127`, when `CSettings.rt_local_shadows != 0`, the original Xbox binary sets
 //!   both `g_bRTLocalShadows` (`0x08d59c28 = 1`) and `g_bRTConstantCostShadows` (`0x08d59c29 = 1`)
 //!   plus `g_bRTHairShadowMask` (`0x08d7aae0 = 1`).

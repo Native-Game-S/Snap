@@ -85,7 +85,7 @@ while ($curGm -le $totalGm) {
     $evs = Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=$attemptStart} -ErrorAction SilentlyContinue
     if ($evs) {
         foreach ($ev in $evs) {
-            if ($ev.Properties.Count -ge 8 -and ("$($ev.Properties[0].Value)" -ieq "doomsday.exe" -or "$($ev.Properties[0].Value)" -ieq "pso_prewarm.exe")) {
+            if ($ev.Properties.Count -ge 8 -and ("$($ev.Properties[0].Value)" -ieq "snap.exe" -or "$($ev.Properties[0].Value)" -ieq "pso_prewarm.exe")) {
                 $faultMod = "$($ev.Properties[3].Value)"
                 $rawOff   = "$($ev.Properties[7].Value)".TrimStart('0').ToLowerInvariant()
                 if ($rawOff -eq "") { $rawOff = "0" }

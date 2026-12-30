@@ -1212,7 +1212,7 @@ fn start_telemetry_thread() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
     let handle = std::thread::Builder::new()
-        .name("doomsday-osd-telemetry".into())
+        .name("snap-osd-telemetry".into())
         .spawn(move || {
             let luid_needle = active_adapter_luid_needle();
             let pid_needle = format!("pid_{}_", unsafe { GetCurrentProcessId() });

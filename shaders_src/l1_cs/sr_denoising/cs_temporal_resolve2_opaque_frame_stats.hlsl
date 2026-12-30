@@ -79,10 +79,12 @@ static float eval_reproj_score(
     float3 refl_origin,
     float3 p432, float3 p448, float3 p464,
     Texture2D<float4> t_hist_norm,
-    Texture2D<float4> t_hist_depth)
+    Texture2D<float4> t_hist_depth,
+    out float out_h_depth_signed)
 {
     const float3 h_norm = decode_oct12_unorm8(t_hist_norm.Load(int3(hpx, 0)).xyz);
-    const float  h_linz = abs(t_hist_depth.Load(int3(hpx, 0)).x);
+    out_h_depth_signed = t_hist_depth.Load(int3(hpx, 0)).x;
+    const float  h_linz = abs(out_h_depth_signed);
 
     const float ndc_x = mad((float(hpx.x) + 0.5f) * 2.0f, full_inv.x, -1.0f);
     const float ndc_y = mad(-((float(hpx.y) + 0.5f) * 2.0f), full_inv.y, 1.0f);
@@ -184,43 +186,40 @@ void CS_TemporalResolve2_Opaque_FrameStatistics(uint3 gid : SV_GroupID, uint gid
     const float max_rt_x = rt_dims.x - 1.0f;
     const float max_rt_y = rt_dims.y - 1.0f;
 
-    [unroll]
-    for (uint pass_i = 0u; pass_i < 3u; ++pass_i)
+    // Uniform runtime loop bound (always 144 when full_dims.x > 0) keeps LLVM from
+    // force-unrolling the 3-pass LDS fill loop and triplicating its VMEM loads.
+    const uint lds_end = (full_dims.x > 0.0f) ? 144u : 0u;
+    [loop]
+    for (uint idx = gidx; idx < lds_end; idx += 64u)
     {
-        const uint idx = gidx + pass_i * 64u;
-        if (idx < 144u)
+        const uint lx = idx % 12u;
+        const uint ly = idx / 12u;
+        const int sx = int(clamp(float(int(lx) + base_rt_x), 0.0f, max_rt_x));
+        const int sy = int(clamp(float(int(ly) + base_rt_y), 0.0f, max_rt_y));
+        const int full_sx = sx * int(scale_i);
+        const int full_sy = sy * int(scale_i);
+
+        const uint rt_flag = asuint(t_rt_flags.Load(int3(sx, sy, 0)).x);
+        int off_x = 0;
+        int off_y = 0;
+        bool load_rad = true;
+        if (rt_flag == 0xFFFFFFFFu)
         {
-            const uint lx = idx % 12u;
-            const uint ly = idx / 12u;
-            const int sx = int(clamp(float(int(lx) + base_rt_x), 0.0f, max_rt_x));
-            const int sy = int(clamp(float(int(ly) + base_rt_y), 0.0f, max_rt_y));
-            const int full_sx = sx * int(scale_i);
-            const int full_sy = sy * int(scale_i);
-
-            const uint rt_flag = asuint(t_rt_flags.Load(int3(sx, sy, 0)).x);
-            float3 rad = float3(0.0f, 0.0f, 0.0f);
-            int off_x = 0;
-            int off_y = 0;
-            if (rt_flag == 0xFFFFFFFFu)
-            {
-                const float d0 = t_cur_depth.Load(int3(full_sx, full_sy, 0)).x;
-                if (d0 != 0.0f)
-                {
-                    rad = t_rt_rad.Load(int3(full_sx, full_sy, 0)).xyz;
-                }
-            }
-            else
-            {
-                off_x = int((rt_flag >> 24) & 1u);
-                off_y = int((rt_flag >> 25) & 1u);
-                rad = t_rt_rad.Load(int3(full_sx + off_x, full_sy + off_y, 0)).xyz;
-            }
-
-            const uint lds_slot = lx * 12u + ly;
-            g_lds_ycocg[lds_slot] = rgb_to_reinhard_ycocg(rad, exp_mul, tonemap_k);
-            g_lds_pos_h2[lds_slot] = f32tof16(float(uint(full_sx + off_x)))
-                                   | (f32tof16(float(uint(full_sy + off_y))) << 16);
+            load_rad = (t_cur_depth.Load(int3(full_sx, full_sy, 0)).x != 0.0f);
         }
+        else
+        {
+            off_x = int((rt_flag >> 24) & 1u);
+            off_y = int((rt_flag >> 25) & 1u);
+        }
+        const float3 rad = load_rad
+            ? t_rt_rad.Load(int3(full_sx + off_x, full_sy + off_y, 0)).xyz
+            : float3(0.0f, 0.0f, 0.0f);
+
+        const uint lds_slot = lx * 12u + ly;
+        g_lds_ycocg[lds_slot] = rgb_to_reinhard_ycocg(rad, exp_mul, tonemap_k);
+        g_lds_pos_h2[lds_slot] = f32tof16(float(uint(full_sx + off_x)))
+                               | (f32tof16(float(uint(full_sy + off_y))) << 16);
     }
 
     // Uniform Barrier #1: all 64 threads synchronize after filling LDS & zeroing g_lds_need_denoise
@@ -450,13 +449,14 @@ void CS_TemporalResolve2_Opaque_FrameStatistics(uint3 gid : SV_GroupID, uint gid
         Texture2D<float4> t_hist_norm = ResourceDescriptorHeap[
             rage_table_view_slot(ud1, 10u, RAGE_NULL_SRV_TEX2D)];
 
-        float best_score = asfloat(0x7F7FFFFFu);
-        int   best_hx    = -1;
-        int   best_hy    = -1;
+        float  best_score   = asfloat(0x7F7FFFFFu);
+        int    best_hx      = -1;
+        int    best_hy      = -1;
+        float  best_h_depth = 0.0f;
 
         if (hpx1.x >= 0 && hpx1.y >= 0 && float(hpx1.x) < full_dims.x && float(hpx1.y) < full_dims.y)
         {
-            best_score = eval_reproj_score(hpx1, full_dims.zw, refl_origin, p432, p448, p464, t_hist_norm, t_hist_depth);
+            best_score = eval_reproj_score(hpx1, full_dims.zw, refl_origin, p432, p448, p464, t_hist_norm, t_hist_depth, best_h_depth);
             best_hx = hpx1.x;
             best_hy = hpx1.y; // positive sign = curved/spec candidate (triggers normal check later)
         }
@@ -471,12 +471,14 @@ void CS_TemporalResolve2_Opaque_FrameStatistics(uint3 gid : SV_GroupID, uint gid
             int(round(mad(mad(mv_scale.y, mv.y, uv_y), full_dims.y, -0.5f))));
         if (hpx2.x >= 0 && hpx2.y >= 0 && float(hpx2.x) < full_dims.x && float(hpx2.y) < full_dims.y)
         {
-            const float s2 = eval_reproj_score(hpx2, full_dims.zw, refl_origin, p432, p448, p464, t_hist_norm, t_hist_depth);
+            float hd2;
+            const float s2 = eval_reproj_score(hpx2, full_dims.zw, refl_origin, p432, p448, p464, t_hist_norm, t_hist_depth, hd2);
             if (s2 < best_score)
             {
-                best_score = s2;
-                best_hx = hpx2.x;
-                best_hy = -hpx2.y; // negated sign skips normal/roughness re-check (surface MV match)
+                best_score   = s2;
+                best_hx      = hpx2.x;
+                best_hy      = -hpx2.y; // negated sign skips normal/roughness re-check (surface MV match)
+                best_h_depth = hd2;
             }
         }
 
@@ -496,12 +498,14 @@ void CS_TemporalResolve2_Opaque_FrameStatistics(uint3 gid : SV_GroupID, uint gid
             int(round(mad(mad(ndc3_y, -0.5f, 0.5f), full_dims.y, -0.5f))));
         if (hpx3.x >= 0 && hpx3.y >= 0 && float(hpx3.x) < full_dims.x && float(hpx3.y) < full_dims.y)
         {
-            const float s3 = eval_reproj_score(hpx3, full_dims.zw, refl_origin, p432, p448, p464, t_hist_norm, t_hist_depth);
+            float hd3;
+            const float s3 = eval_reproj_score(hpx3, full_dims.zw, refl_origin, p432, p448, p464, t_hist_norm, t_hist_depth, hd3);
             if (s3 < best_score)
             {
-                best_score = s3;
-                best_hx = hpx3.x;
-                best_hy = -hpx3.y;
+                best_score   = s3;
+                best_hx      = hpx3.x;
+                best_hy      = -hpx3.y;
+                best_h_depth = hd3;
             }
         }
 
@@ -524,7 +528,8 @@ void CS_TemporalResolve2_Opaque_FrameStatistics(uint3 gid : SV_GroupID, uint gid
             Texture2D<float4> t_hist_meta = ResourceDescriptorHeap[
                 rage_table_view_slot(ud1, 5u, RAGE_NULL_SRV_TEX2D)];
 
-            const float h_depth_signed = t_hist_depth.Load(int3(h_coord, 0)).x;
+            // Reuse already-fetched depth & normal from winning eval_reproj_score (-2 VMEM loads!)
+            const float h_depth_signed = best_h_depth;
             const float k772 = asfloat(cb_sr.Load(772u));
             const float prev_exp_mul = asfloat(cb_exp_prev.Load(0u));
             hist_meta = asuint(t_hist_meta.Load(int3(h_coord, 0)).x);

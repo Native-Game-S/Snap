@@ -1,4 +1,4 @@
-# 真 `doomsday.exe --prewarm-pso` 进程内 PSO 预热与冒充宿主移除
+# 真 `snap.exe --prewarm-pso` 进程内 PSO 预热与冒充宿主移除
 
 > **回滚点**：annotated tag `pre-real-exe-prewarm`（指向 `0ee3171`）；后续 N 卡诊断/自检分支回滚 tag `pre-nv-pso-diag`（指向 `ee69146`）
 > **代码提交**：`75eced2`（原生后端 / 诊断 / 测试）、`031afec`（平台服务 / 测试）；独立分支 `fix/nv-pso` 后续提交 `787f302`（原生后端 / 诊断 / 测试，待主窗口合入）
@@ -8,13 +8,13 @@
 
 ## 1. 背景与事实边界
 
-2026-12-22 晚，测试者在 `NVIDIA GeForce RTX 4070 SUPER`（`0x10de:0x2783`, Driver `32.0.16.2147`, Wave=32, 31.72 GiB RAM）运行 `doomsday-fe9eb24` 并导出 `Feedback-20261222-221752.zip`：
+2026-12-22 晚，测试者在 `NVIDIA GeForce RTX 4070 SUPER`（`0x10de:0x2783`, Driver `32.0.16.2147`, Wave=32, 31.72 GiB RAM）运行 `snap-fe9eb24` 并导出 `Feedback-20261222-221752.zip`：
 
-- 旧版 Step 8 通过独立工具 `tools\pso_prewarm.exe` 将自身复制为 `build\pso_prewarm_host\doomsday.exe` 后 `--no-reexec` 重执行，全程成功完成 `96,374` 条 PSO 预热（`PREWARM v6 DONE in 823.7s -> build\pso_cache_w32_v6.bin (708.56 MiB): CS hit=0/new=2566 GM hit=0/new=93808 failed=0`），但包内 `pso_prewarm.log` 为 `0 B`（旧实现仅失败时写该文件）。
-- 紧接着首次启动正式 `assets\doomsday.exe` 时，加载阶段未能复用该缓存，6 条 `nvgpucomp64.dll` 线程现场重编前 `777` 个 PSO，触发 `15s` 加载看门狗（`blackbox_exit-20261222-221731-5800.txt`: `Reason : hard_watchdog:no_new_present_loading stalled=15007ms`）。
-- 未删除任何文件再次启动正式 `assets\doomsday.exe` 后，第二次直接复用第一趟真 `doomsday.exe` 自己编译的缓存并顺利进入 3D。
+- 旧版 Step 8 通过独立工具 `tools\pso_prewarm.exe` 将自身复制为 `build\pso_prewarm_host\snap.exe` 后 `--no-reexec` 重执行，全程成功完成 `96,374` 条 PSO 预热（`PREWARM v6 DONE in 823.7s -> build\pso_cache_w32_v6.bin (708.56 MiB): CS hit=0/new=2566 GM hit=0/new=93808 failed=0`），但包内 `pso_prewarm.log` 为 `0 B`（旧实现仅失败时写该文件）。
+- 紧接着首次启动正式 `assets\snap.exe` 时，加载阶段未能复用该缓存，6 条 `nvgpucomp64.dll` 线程现场重编前 `777` 个 PSO，触发 `15s` 加载看门狗（`blackbox_exit-20261222-221731-5800.txt`: `Reason : hard_watchdog:no_new_present_loading stalled=15007ms`）。
+- 未删除任何文件再次启动正式 `assets\snap.exe` 后，第二次直接复用第一趟真 `snap.exe` 自己编译的缓存并顺利进入 3D。
 
-**结论边界**：目前确定的是"独立冒充宿主生成的缓存未在正式 `doomsday.exe` 加载阶段复用，而同一真 exe 第二趟可复用"。本轮不臆测驱动内部键控机理，**不添加任何 GPU 厂商分支**，而是直接移除 `pso_prewarm_host` 冒充宿主路径，让 AMD / NVIDIA / Intel 统一由真正的 `assets\doomsday.exe --prewarm-pso` 完成 Step 8 预热，并补齐管线库打开/命中/未命中/冷编译与错误码观测。
+**结论边界**：目前确定的是"独立冒充宿主生成的缓存未在正式 `snap.exe` 加载阶段复用，而同一真 exe 第二趟可复用"。本轮不臆测驱动内部键控机理，**不添加任何 GPU 厂商分支**，而是直接移除 `pso_prewarm_host` 冒充宿主路径，让 AMD / NVIDIA / Intel 统一由真正的 `assets\snap.exe --prewarm-pso` 完成 Step 8 预热，并补齐管线库打开/命中/未命中/冷编译与错误码观测。
 
 ---
 
@@ -24,7 +24,7 @@
 
 | 维度 | `nv/wave32-hang` (`e4716ee`) | 当前 `master` 实现（`75eced2` / `031afec`） | 取舍理由 |
 |---|---|---|---|
-| 可执行体与 DLL | `assets\gta6pc.exe` + 系统 `D3D12Core.dll` | `assets\doomsday.exe` + 随包 Agility SDK 1.621（`assets\d3d12\D3D12Core.dll`） | 与当前改名及 `604f3be` 随包 Agility SDK 完全对齐 |
+| 可执行体与 DLL | `assets\gta6pc.exe` + 系统 `D3D12Core.dll` | `assets\snap.exe` + 随包 Agility SDK 1.621（`assets\d3d12\D3D12Core.dll`） | 与当前改名及 `604f3be` 随包 Agility SDK 完全对齐 |
 | 着色器与缓存格式 | 旧 v5 / 散落 DXIL | `G6PR` `assets\shaders.rpf` + `pso_cache_w{wave}_v6.bin` + 复用 `g6pr`/`mesh_pso_stream`/`pso_stream_key`/`cityhash`/`zlib-rs` | 0 新增 Cargo 依赖，与正式渲染路径共享同一套键哈希与描述符流 |
 | Wave32 着色器修复 | 分支内 `e875c3c` | 已在 `master` `ff93564` 合入 | 不重复引入 |
 | 命中可观测性 | `GTA6_PSO_EVENTS` + `pso_events_*.tsv` 全量逐 PSO 落盘 + `align_pso_events.py` | 常开零额外磁盘 I/O 汇总 `PSO_CACHE_AUDIT[WORLD_ANCHOR/退出/硬看门狗]` + 已加载库未命中日志 `PSO_PLIB_LOAD_MISS`（前 32 条 + 全部非 `E_INVALIDARG` 错误） | 避免每次运行写数 MB TSV，同时可在下一份反馈包中毫秒级直接判定加载阶段复用率与未命中 `HRESULT` |
@@ -34,27 +34,27 @@
 
 ## 3. 架构与实现要点
 
-### 3.1 真 `doomsday.exe --prewarm-pso`（`75eced2`，原生后端 / 诊断 / 测试）
+### 3.1 真 `snap.exe --prewarm-pso`（`75eced2`，原生后端 / 诊断 / 测试）
 
-- **进程入口隔离**：[`runtime/native/src/lib.rs`](../../runtime/native/src/lib.rs) 在 `gta6_native_early_init()` 最顶端调用 `prewarm::maybe_run_and_exit()`——早于 `gta6_pc_early_init()` 与 RAGE CRT/`WinMain`，因此 `--prewarm-pso` 模式不初始化 `doomsday_platform.dll`，不建窗口，不碰存档/偏好/OSD/F9/反馈包/网络，也不打开或截断正式游戏的 `doomsday_native.log` / `doomsday.log`。
-- **完整 v6 `G6PR` 预热与日志双写**：[`runtime/native/src/prewarm.rs`](../../runtime/native/src/prewarm.rs) 复用 `device::gpu()` 与主链完全一致的 `ID3D12Device` / Agility SDK 上下文、波宽与深度边界探测，将 `PREWARM_INIT`、`PREWARM_PLIB_OPEN`、编译里程碑、失败详情、`PREWARM_PLIB_SAVE` 与 `PREWARM v6 DONE ...` 同时写入 `stdout`（由启动器记入 `launcher.log`）、`pso_prewarm.log` 及 `doomsday_native_prewarm.log`，彻底消除 `pso_prewarm.log` 为空问题；失败时打日志并以非零码退出。
-- **专用预热看门狗与日志隔离**：[`runtime/native/src/safety.rs`](../../runtime/native/src/safety.rs) 新增 `early_init_prewarm()`、`touch_prewarm_heartbeat()` 与 `spawn_prewarm_watchdog()`（默认进度停滞 `300s`、总墙钟 `7200s`、`DeviceRemoved` 与紧急 RAM 熔断，绝不套用 15s 加载看门狗或 3s Present 看门狗），并将 `log_line`、`log_fatal_and_sync` 与 `attach_job_object` 的 `OOM_LOG_RAW_HANDLE` 全部经 `native_log_file_name()` 隔离至 `doomsday_native_prewarm.log`；[`runtime/native/src/blackbox.rs`](../../runtime/native/src/blackbox.rs) 在预热模式输出 `Mode : prewarm (--prewarm-pso)`、`D3D12Core` 路径与独立 `env_snapshot_prewarm-{ts}-{pid}.txt`。
+- **进程入口隔离**：[`runtime/native/src/lib.rs`](../../runtime/native/src/lib.rs) 在 `gta6_native_early_init()` 最顶端调用 `prewarm::maybe_run_and_exit()`——早于 `gta6_pc_early_init()` 与 RAGE CRT/`WinMain`，因此 `--prewarm-pso` 模式不初始化 `snap_platform.dll`，不建窗口，不碰存档/偏好/OSD/F9/反馈包/网络，也不打开或截断正式游戏的 `snap_native.log` / `snap.log`。
+- **完整 v6 `G6PR` 预热与日志双写**：[`runtime/native/src/prewarm.rs`](../../runtime/native/src/prewarm.rs) 复用 `device::gpu()` 与主链完全一致的 `ID3D12Device` / Agility SDK 上下文、波宽与深度边界探测，将 `PREWARM_INIT`、`PREWARM_PLIB_OPEN`、编译里程碑、失败详情、`PREWARM_PLIB_SAVE` 与 `PREWARM v6 DONE ...` 同时写入 `stdout`（由启动器记入 `launcher.log`）、`pso_prewarm.log` 及 `snap_native_prewarm.log`，彻底消除 `pso_prewarm.log` 为空问题；失败时打日志并以非零码退出。
+- **专用预热看门狗与日志隔离**：[`runtime/native/src/safety.rs`](../../runtime/native/src/safety.rs) 新增 `early_init_prewarm()`、`touch_prewarm_heartbeat()` 与 `spawn_prewarm_watchdog()`（默认进度停滞 `300s`、总墙钟 `7200s`、`DeviceRemoved` 与紧急 RAM 熔断，绝不套用 15s 加载看门狗或 3s Present 看门狗），并将 `log_line`、`log_fatal_and_sync` 与 `attach_job_object` 的 `OOM_LOG_RAW_HANDLE` 全部经 `native_log_file_name()` 隔离至 `snap_native_prewarm.log`；[`runtime/native/src/blackbox.rs`](../../runtime/native/src/blackbox.rs) 在预热模式输出 `Mode : prewarm (--prewarm-pso)`、`D3D12Core` 路径与独立 `env_snapshot_prewarm-{ts}-{pid}.txt`。
 - **管线库打开与 `Load*Pipeline` 命中/失败审计**：[`runtime/native/src/pipeline.rs`](../../runtime/native/src/pipeline.rs) 在 `pso_disk_lib()` 明确记录 `OPEN_OK` / `INVALIDATED_EMPTY` / `EMPTY` 与 `read_ms` / `open_ms` / `hr`；将全部 6 处 `Load*Pipeline` 调用（OnDemand / Eager / BG 的 Gfx/Mesh 与 Compute）从 `.ok()` 改为显式 `match`，按 `HRESULT` 统计未命中并输出 `PSO_PLIB_LOAD_MISS`，绝不静默吞错；在 `WORLD_ANCHOR`、正常退出与硬看门狗触发点均输出 `PSO_CACHE_AUDIT[...]`（采用无死锁 `try_lock`）。
 
 ### 3.2 删除冒充宿主与启动器 Step 8 迁移（`031afec`，平台服务 / 测试）
 
-- **彻底删除冒充宿主**：[`tools/pso_prewarm/src/main.rs`](../../tools/pso_prewarm/src/main.rs) 删除 `pso_prewarm_host\doomsday.exe` 复制重执行、`sync_agility_dll_for_host_alias` 与 `--no-reexec` 参数；仅保留 `--audit-manifest` / `--diff-keys` / `--replay-capture` / `--check` 离线子命令（且不再生成 `build\pso_prewarm_host\`）。保留 `tools/pso_prewarm.exe` 在发版包清单内以兼容存量 `fe9eb24` 启动器自更新校验，但 Step 8 永远不再调用它。
-- **启动器 Step 8 切至真 exe**：[`tools/installer/Program.cs`](../../tools/installer/Program.cs) 的 `RunStep8PrewarmPso` / `RunInGamePrewarm` 直接启动 `assets\doomsday.exe --prewarm-pso`（`WorkingDirectory = _assetsDir`、同目录 `assets\d3d12\D3D12Core.dll`），通过抽出的共享方法 `ApplyGameDiagEnvStatic` 与正式游戏保持同一 D3D12 / 诊断环境（预热模式显式关闭 `GTA6_USER_MARK=0`、`GTA6_STUTTER_LOG=0`、`GTA6_RECORD_PSO_MANIFEST=0`）；启动前自动清理遗留 `build\pso_prewarm_host\` 目录；Step 8 checkpoint 升级为 `v4-ingame:s8:{adapterId}:{driverHex}:w{wave}:{cookedShadersSha}:{emb0Sha}:{emb1Sha}:{manifestSha}:{d3d12CoreSha}`（自动作废旧冒充宿主 `v3:s8:` 缓存，同时 `IsReadyToPlayWithAutoPso` 保留 `v3:ever:` 兼容，老用户升级仅重跑 Step 8 无需重做 Steps 1–7）；反馈包导出新增收集 `doomsday_native_prewarm.log`。
+- **彻底删除冒充宿主**：[`tools/pso_prewarm/src/main.rs`](../../tools/pso_prewarm/src/main.rs) 删除 `pso_prewarm_host\snap.exe` 复制重执行、`sync_agility_dll_for_host_alias` 与 `--no-reexec` 参数；仅保留 `--audit-manifest` / `--diff-keys` / `--replay-capture` / `--check` 离线子命令（且不再生成 `build\pso_prewarm_host\`）。保留 `tools/pso_prewarm.exe` 在发版包清单内以兼容存量 `fe9eb24` 启动器自更新校验，但 Step 8 永远不再调用它。
+- **启动器 Step 8 切至真 exe**：[`tools/installer/Program.cs`](../../tools/installer/Program.cs) 的 `RunStep8PrewarmPso` / `RunInGamePrewarm` 直接启动 `assets\snap.exe --prewarm-pso`（`WorkingDirectory = _assetsDir`、同目录 `assets\d3d12\D3D12Core.dll`），通过抽出的共享方法 `ApplyGameDiagEnvStatic` 与正式游戏保持同一 D3D12 / 诊断环境（预热模式显式关闭 `GTA6_USER_MARK=0`、`GTA6_STUTTER_LOG=0`、`GTA6_RECORD_PSO_MANIFEST=0`）；启动前自动清理遗留 `build\pso_prewarm_host\` 目录；Step 8 checkpoint 升级为 `v4-ingame:s8:{adapterId}:{driverHex}:w{wave}:{cookedShadersSha}:{emb0Sha}:{emb1Sha}:{manifestSha}:{d3d12CoreSha}`（自动作废旧冒充宿主 `v3:s8:` 缓存，同时 `IsReadyToPlayWithAutoPso` 保留 `v3:ever:` 兼容，老用户升级仅重跑 Step 8 无需重做 Steps 1–7）；反馈包导出新增收集 `snap_native_prewarm.log`。
 - **回归测试**：[`tools/installer/tests/LauncherRegressionTests.cs`](../../tools/installer/tests/LauncherRegressionTests.cs) 新增 15 项（覆盖真 exe Step 8 参数、`ApplyGameDiagEnvStatic` 同口径与隔离、`v4-ingame` token + `D3D12Core` 哈希绑定、预热日志打包），全套 `233/233 PASS`。
 
 ---
 
 ## 4. WARP 行为与门禁验证
 
-- **WARP 下 `--prewarm-pso` 设计说明**：在 `build\assets_warp_w32`（`Microsoft Basic Render Driver`，`WaveLaneCountMax=4`）运行真实 `doomsday.exe --prewarm-pso` 时，显式声明 `[WaveSize(32)]` 的 Compute Shader 会收到 D3D12 `E_INVALIDARG (0x80070057)`。`prewarm.rs` 在 WARP 适配器下将其单列为 `WARP_WAVE_SKIP` / `warp_wave_skip` 跳过（不伪造命中，也不放松真卡硬件失败判定），其余 PSO 正常编译存库并以退出码 `0` 结束。
-- **WARP 实测结果**（`build/runs/r_real_exe_prewarm/warp_prewarm_out/`、`warp_iso_check/`、`build/doomsday_native_warp_real_exe_prewarm_75s.log`，均经 `queue.ps1` 与 `WinSta0\gta6-bench HDESK+PEB`）：
+- **WARP 下 `--prewarm-pso` 设计说明**：在 `build\assets_warp_w32`（`Microsoft Basic Render Driver`，`WaveLaneCountMax=4`）运行真实 `snap.exe --prewarm-pso` 时，显式声明 `[WaveSize(32)]` 的 Compute Shader 会收到 D3D12 `E_INVALIDARG (0x80070057)`。`prewarm.rs` 在 WARP 适配器下将其单列为 `WARP_WAVE_SKIP` / `warp_wave_skip` 跳过（不伪造命中，也不放松真卡硬件失败判定），其余 PSO 正常编译存库并以退出码 `0` 结束。
+- **WARP 实测结果**（`build/runs/r_real_exe_prewarm/warp_prewarm_out/`、`warp_iso_check/`、`build/snap_native_warp_real_exe_prewarm_75s.log`，均经 `queue.ps1` 与 `WinSta0\gta6-bench HDESK+PEB`）：
   - `--max-cs 16 --max-gm 32 --fresh`：`ExitCode=0`，`CS hit=0/new=6 GM hit=0/new=32 store=(ok=38,dup=0,err=0) load_err=0 failed=0 warp_wave_skip=10`，`pso_prewarm.log` 非空；`--check --skip-cs --max-gm 32`：`ExitCode=0`，`GM=32/32 (miss=0)`。
-  - 日志隔离复验（`warp_iso_check`）：仅产出 `doomsday_native_prewarm.log`、`env_snapshot_prewarm-*.txt`、`pso_cache_warp_w32_v6.bin`、`pso_prewarm.log`，**零生成 `doomsday_native.log`、`doomsday.log` 或 `pso_prewarm_host`**。
+  - 日志隔离复验（`warp_iso_check`）：仅产出 `snap_native_prewarm.log`、`env_snapshot_prewarm-*.txt`、`pso_cache_warp_w32_v6.bin`、`pso_prewarm.log`，**零生成 `snap_native.log`、`snap.log` 或 `pso_prewarm_host`**。
   - 75s Debug+GBV 菜单门禁：`ExitCode=0`，`NativePipeline Disk Cache v6: OPEN_OK`，`PSO_CACHE_AUDIT[WATCHDOG_MAX_SECONDS]: load_hit=(fg=6[gfx=3,mesh=0,comp=3,15.4ms]), load_miss=0, cold_compile=0`，`D3D12_DEBUG_SUMMARY: total=0 distinct_ids=0`。
 
 ---
@@ -63,7 +63,7 @@
 
 > 所有真卡跑测均经 `<gpu-queue>/queue.ps1` 排队、隔离桌面 `WinSta0\gta6-bench`（`verified=HDESK+PEB`）、`WARP_ONLY=False`；跑前/跑后 `tools/gpu_healthcheck 100` 均为 `0.02–0.03 ms PASS`。原始证据位于 `build/runs/r_real_exe_prewarm/`。
 
-### 5.1 真 `assets\doomsday.exe --prewarm-pso` 全量预热与校验
+### 5.1 真 `assets\snap.exe --prewarm-pso` 全量预热与校验
 
 - **预热运行**（`rx9070_prewarm/`，`--fresh --threads 8`）：
   - `ExitCode = 0`，输出 `<repo>\build\pso_cache_w64_v6.bin`（`14,264,076 B` = `13.60 MiB`），`build\pso_prewarm_host` 存在=`False`。
@@ -94,12 +94,12 @@
 > 本机无 NVIDIA 显卡，以下需在包含 `75eced2` + `031afec` 的新包部署到 RTX 4070 SUPER 后由实机复测确认，未通过前**不得宣称 N 卡已闭环**：
 
 1. **清旧环境 / 全新安装**：覆盖更新至新包（或手动删掉旧 `build\pso_cache_w32_v6.bin` 与旧 `build\pso_prewarm_host\`，注意新启动器 `v4-ingame` token 会自动作废旧 Step 8 并清理 `build\pso_prewarm_host`）。
-2. **完整跑完 Step 8**：点击“开始”，确认启动器调用 `assets\doomsday.exe --prewarm-pso` 直至 Step 8 完成退出（中途不强杀），确认目录中**不再出现 `build\pso_prewarm_host\`**。
+2. **完整跑完 Step 8**：点击“开始”，确认启动器调用 `assets\snap.exe --prewarm-pso` 直至 Step 8 完成退出（中途不强杀），确认目录中**不再出现 `build\pso_prewarm_host\`**。
 3. **首次正式进 3D 验证**：Step 8 完成后自动/首次启动正式游戏，观察能否**一次性通过加载画面直接进入 3D**（不再触发 15s `no_new_present_loading` 看门狗），进入 3D 后步行与开车 1–2 分钟。
 4. **退出并导出反馈包核对**：
    - `pso_prewarm.log` 与 `launcher.log`：均包含完整 `PREWARM_INIT mode=real_exe`、`PREWARM_PLIB_OPEN`、`PREWARM v6 DONE ... failed=0` 与耗时，**`pso_prewarm.log` 不再为空**；
-   - `doomsday_native_prewarm.log` + `env_snapshot_prewarm-*.txt`：与 `env_snapshot-*.txt` 的 `ExePath` / `PE TimeDateStamp` / `D3D12Core (sdk=621, bundled)` 一致；
-   - `doomsday_native.log`：检查 `NativePipeline Disk Cache v6: OPEN_OK` 与 **`PSO_CACHE_AUDIT[WORLD_ANCHOR]`** 中的 `load_hit`、`load_miss`、`cold_compile` 与总耗时，直接判定真 exe 预热后加载阶段是否已毫秒级复用（若仍有未命中，直接看 `PSO_PLIB_LOAD_MISS` 的 `HRESULT` 与耗时定位）。
+   - `snap_native_prewarm.log` + `env_snapshot_prewarm-*.txt`：与 `env_snapshot-*.txt` 的 `ExePath` / `PE TimeDateStamp` / `D3D12Core (sdk=621, bundled)` 一致；
+   - `snap_native.log`：检查 `NativePipeline Disk Cache v6: OPEN_OK` 与 **`PSO_CACHE_AUDIT[WORLD_ANCHOR]`** 中的 `load_hit`、`load_miss`、`cold_compile` 与总耗时，直接判定真 exe 预热后加载阶段是否已毫秒级复用（若仍有未命中，直接看 `PSO_PLIB_LOAD_MISS` 的 `HRESULT` 与耗时定位）。
 
 ---
 
@@ -107,7 +107,7 @@
 
 ### 7.1 `Feedback-20261223-014548.zip` 实测证伪事实（RTX 4070, `bf4b935`）
 
-2026-12-23 玩家在 `i5-13600KF + NVIDIA GeForce RTX 4070`（`0x10de:0x2786`, 12 GB, Driver `32.0.16.2124`, Wave=32, 31.76 GiB RAM, 目录 `E:\gta6plus`）实跑 `doomsday-bf4b935` 并导出 `Feedback-20261223-014548.zip`（包内 3 份历史崩溃均属 `ab6962c` Wave32 修复前残留；`bf4b935` 上 `0x887A0006`/`0xDEAD6900` 消失，5.5 分钟 3D `d3d12_errors=0`）。直接核对包内日志推翻了“迁入真 `doomsday.exe --prewarm-pso` 就能暖热 N 卡驱动缓存”的假设：
+2026-12-23 玩家在 `i5-13600KF + NVIDIA GeForce RTX 4070`（`0x10de:0x2786`, 12 GB, Driver `32.0.16.2124`, Wave=32, 31.76 GiB RAM, 目录 `E:\gta6plus`）实跑 `snap-bf4b935` 并导出 `Feedback-20261223-014548.zip`（包内 3 份历史崩溃均属 `ab6962c` Wave32 修复前残留；`bf4b935` 上 `0x887A0006`/`0xDEAD6900` 消失，5.5 分钟 3D `d3d12_errors=0`）。直接核对包内日志推翻了“迁入真 `snap.exe --prewarm-pso` 就能暖热 N 卡驱动缓存”的假设：
 
 1. **Step 8 真 exe 预热（PID 21844）完全成功且环境 100% 一致**：
    - `PREWARM v6 DONE in 689.4s -> E:\gta6plus\build\pso_cache_w32_v6.bin (708.57 MiB): CS hit=0/new=2566 GM hit=0/new=93808 store=(ok=96374,dup=0,err=0) failed=0`；
@@ -119,7 +119,7 @@
    - `NativePipeline Disk Cache v6: OPEN_OK loaded=708.57 MiB read_ms=203.9 open_ms=2129.6`；
    - `PSO_CACHE_AUDIT[WINDOW_CLOSED]`：`load_hit=(fg=2486[gfx=615,mesh=774,comp=1097,56648.1ms])`，`load_miss=2 (0x80070057)`，`cold_compile=2 (1.1ms)`；
    - `PSO_ONDEMAND_SUMMARY[WINDOW_CLOSED]`：锚点前 `1,192` 条（大半已被被强杀的 PID 31116 编过）耗时 `11,160.8 ms`，首 3D 帧 `#4381`（`mark_001`）仍卡 **`6,847.76 ms`**；锚点后 `1,296` 条（PID 31116 未碰过、仅 20 分钟前被 `--prewarm-pso` 编过）共耗时 **`45,747.1 ms`**（均 `35.3 ms/PSO`, `p50=8.74 ms`, `p95=132.1 ms`, `p99=471.9 ms`, `max=1,027.0 ms`, `>=20ms` 占 **`26.7%` [346/1296]**）；`mark_003`（Frame `#22340/#22342`）连续冻结 **`4,703.17 ms + 2,396.99 ms`**（对应 `fg_disk_hit +7,135.6 ms / +50 条 = 142.7 ms/PSO`）。
-4. **关键对照**：同一真 `doomsday.exe` 下，`PID 21844 --prewarm-pso` 未暖热 `PID 31116 / 31268`，而被强杀的 `PID 31116` 却暖热了 `PID 31268`。反观 AMD RX 9070：`pso_cache_w64_v6.bin` 仅 `13.60 MiB`，进 3D 命中 `p50=0.27 ms`。
+4. **关键对照**：同一真 `snap.exe` 下，`PID 21844 --prewarm-pso` 未暖热 `PID 31116 / 31268`，而被强杀的 `PID 31116` 却暖热了 `PID 31268`。反观 AMD RX 9070：`pso_cache_w64_v6.bin` 仅 `13.60 MiB`，进 3D 命中 `p50=0.27 ms`。
 
 ### 7.2 两条尚未证实的候选根因与判定矩阵（先实验后动架构）
 
@@ -159,7 +159,7 @@
 >    - 右键桌面打开 **NVIDIA 控制面板** → 左侧 **管理 3D 设置** → **全局设置** → 向下找到 **着色器缓存大小（Shader Cache Size）**；
 >    - 先记下它**当前原来的值**（例如“驱动程序默认 / 4 GB / 10 GB / 无限制”）；
 >    - 把它改成 **无限制**（如果界面最高只有 **100 GB**，就选 **100 GB**），点右下角 **应用**；
->    - 随后**删掉一次**游戏输出目录下的 `build\pso_cache_w32_v6.bin`（让启动器干净重跑一次 Step 8 预热），用 `doomsday-bf4b935`（或后续含自检的新包）点“开始”等 Step 8 完整跑完并进入**首次**正式启动：
+>    - 随后**删掉一次**游戏输出目录下的 `build\pso_cache_w32_v6.bin`（让启动器干净重跑一次 Step 8 预热），用 `snap-bf4b935`（或后续含自检的新包）点“开始”等 Step 8 完整跑完并进入**首次**正式启动：
 >      - 记录：① 原来的“着色器缓存大小”是多少；② 改完后**第一次**启动能不能直接进 3D（还是依然 15 秒超时退出）；③ 进 3D 后步行/开车 1~2 分钟有没有几秒钟的大卡顿；
 >      - 退出后点启动器 **导出反馈包**（标记为“第 1 趟”）。
 > 2. **不删任何文件，紧接着再开第二次**：
@@ -177,7 +177,7 @@
 - **结论**：候选 A（4 GB LRU 自淘汰）已证伪，锁定**候选 B（预热进程写出的驱动缓存未被正式游戏进程复用）**的三条子假说（B1 跨进程不复用/退出截断刷盘、B2 游戏独有设备初始化致编译键不同、B3 单应用缓存 96k 条内部覆写）。**看门狗不是“误杀”，不可把放宽看门狗当修复**。
 
 ### 8.2 P0-1：独立新进程自动自检（`--prewarm-selfcheck`，`mode=standalone`）
-- **机制**：启动器 Step 8 完成后自动拉起独立子进程 `assets\doomsday.exe --prewarm-selfcheck --selfcheck-samples 40 ...`（玩家零感知，不建 SwapChain/DXR/视频编码器，日志独立写入 `build\pso_selfcheck_standalone.log`、`build\doomsday_native_selfcheck.log` 与 `env_snapshot_selfcheck-*.txt`，关键摘要并入 `pso_prewarm.log` 与 `launcher.log`，反馈包自动收录）。
+- **机制**：启动器 Step 8 完成后自动拉起独立子进程 `assets\snap.exe --prewarm-selfcheck --selfcheck-samples 40 ...`（玩家零感知，不建 SwapChain/DXR/视频编码器，日志独立写入 `build\pso_selfcheck_standalone.log`、`build\snap_native_selfcheck.log` 与 `env_snapshot_selfcheck-*.txt`，关键摘要并入 `pso_prewarm.log` 与 `launcher.log`，反馈包自动收录）。
 - **输出格式与自动判定规则（`early 20 + late 20` × CS/Mesh/Gfx = `120` 样本）**：
   - `PREWARM_ENV_ALIGNMENT mode=standalone minimal_device=1 queues=0 desc_heaps=none dxr_probe=no(nvrtum64=...) swapchain=no video_enc=no`
   - `PREWARM_SELFCHECK mode=standalone cache='...' bytes=... plib_reopen_ms=... | cs=(hit=40/40 ...) | mesh=(hit=40/40 ...) | gfx=(hit=40/40 ...) | total=(hit=120/120 miss=0 sum=... ge20ms=... miss_hr=[...])`
@@ -195,7 +195,7 @@
    - 将预热设备从全局永久 `OnceLock` 改为局部作用域 `PrewarmGpuContext`，退出前执行 `teardown_cleanly()`：停止预热看门狗、显式释放所有队列/堆/管线库后同步释放 `ID3D12Device` 并以 `PREWARM_CLEAN_TEARDOWN remaining_device_refs=0 dev_drop_ms=...` 核验驱动后台线程排空与缓存落盘（RX 9070 实测 `dev_drop_ms=45.5–285.8 ms`，清掉 `D3DSCache` 4 个临时文件，证实原 `process::exit` 确实跳过了 `CDevice::~CDevice()`）。
    - `Serialize` 写盘后在同进程以 4 线程对 2,097 条热集跑一轮 `Load*Pipeline`/`LoadComputePipeline`（`PREWARM_HOT_RELOAD_PASS`，RX 9070 `2,097/2,097 miss=0 ge20ms=0 elapsed_ms=246.4`），补齐“只 `Create+Store` 不 `Load`”差异。
 2. **B2（预热环境对齐清单，`PREWARM_ENV_ALIGNMENT`）**：
-   - **已对齐**：① 相同 `assets\doomsday.exe` + 随包 Agility SDK `1.621.0`；② 与游戏一致的 **8 条命令队列**（`2 Direct + 4 Compute + 2 Copy`）；③ **1,000,000 视图描述符堆 + 2,048 采样器堆**；④ 只读 `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo` 探针（在 NVIDIA 驱动上触发 `nvrtum64.dll` 加载并如实打印 `nvrtum64=true/false`）。
+   - **已对齐**：① 相同 `assets\snap.exe` + 随包 Agility SDK `1.621.0`；② 与游戏一致的 **8 条命令队列**（`2 Direct + 4 Compute + 2 Copy`）；③ **1,000,000 视图描述符堆 + 2,048 采样器堆**；④ 只读 `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo` 探针（在 NVIDIA 驱动上触发 `nvrtum64.dll` 加载并如实打印 `nvrtum64=true/false`）。
    - **明确留存差异（日志透明打印）**：`swapchain=no(headless_step8)`（无窗口/SwapChain）、`video_enc=no(f9_only)`（无 H.264 硬件编码器）。
 3. **B3（热集放尾编 + `--hot-only` 对比评估）**：
    - 基于 RX 9070 5 路线（`living_room` / `city_night` / `city_walk` / `drive` / `newgame`）实测并集 `2,097` 条唯一热 PSO（`557 Gfx + 555 Mesh + 985 CS`，100% 离线映射为波宽无关 `u64` 键表入 `runtime/native/src/pso_heavy_keys.rs`），全量预热改为**冷集先行、热集最后编**（`PREWARM_HOT_PARTITION cs=(cold=1580,hot=985) gm=(cold=92698,hot=1112)`），防止 96k 条写满时把首帧热集挤出。
@@ -224,14 +224,14 @@
 - 额外说明：P0-3 在 RX 9070 上 `ram_pauses=0`、`evicts=0`，仅增加约 `131 MiB` 预加载 PSO 对象（峰值 VRAM 仍比 `0.0.3` 低 `5.8 MiB`，稳态帧耗时零退化）；在 N 卡若跨进程缓存仍未复用，加载期将由游戏自身设备并行编完热集并随正常退出落盘，供下次启动直接复用（实际 N 卡并行加速比与驱动锁争用表现待 `0.0.4` 反馈包实测）。
 
 ### 8.5 看门狗配套与 5 项 P1 工程缺陷（非修复主体，配套让首次编译跑完落盘）
-- **看门狗配套（`safety.rs` / `present.rs`）**：仅在 `in_present=false`、GPU 队列零停滞、`pso_busy>0` 且 `PSO_FG_CALLS_SINCE_PRESENT` 持续推进时，以最后一次前台 PSO 完成时间刷新加载窗口，保留总上限 `180 s`（`GTA6_LOADING_PSO_MAX_MS`）；3 s GPU fence 停滞、`DeviceRemoved`、3 s Present 硬规则一字未改；加载期非阻塞更新窗口标题 `"doomsday — 正在编译着色器 (X 条)"` 与日志 `INFO [WATCHDOG-PSO-COMPILE]`。单测覆盖有进度续期、无进度 15 s 必杀、达 180 s 总上限必杀及退场恢复标题。
+- **看门狗配套（`safety.rs` / `present.rs`）**：仅在 `in_present=false`、GPU 队列零停滞、`pso_busy>0` 且 `PSO_FG_CALLS_SINCE_PRESENT` 持续推进时，以最后一次前台 PSO 完成时间刷新加载窗口，保留总上限 `180 s`（`GTA6_LOADING_PSO_MAX_MS`）；3 s GPU fence 停滞、`DeviceRemoved`、3 s Present 硬规则一字未改；加载期非阻塞更新窗口标题 `"snap — 正在编译着色器 (X 条)"` 与日志 `INFO [WATCHDOG-PSO-COMPILE]`。单测覆盖有进度续期、无进度 15 s 必杀、达 180 s 总上限必杀及退场恢复标题。
 - **5 项 P1 工程缺陷**：① 统一 RAM 熔断竞态（`pc_platform.rs` 滞后 1.5 s + `gta6_native_blackbox_capture` 冻结提交、释放 128 MiB 压舱石并低内存刷盘，分页 `>=4 GiB` 时 `128 MiB/4 s`，`<4 GiB` 时 `256 MiB/2 s`，2 GiB 提交底线不变）；② `--prewarm-pso` 与启动器 Step 8 按可用物理内存自动收紧线程数（`<6G→2, <10G→4, <14G→6, >=14G→原上限`）；③ `pipeline.rs` 4 处前台 `Load*Pipeline` 先完成 `pso_disk_lib()` 再起 `t0`；④ 退场有界刷盘跳过 `>=100 MiB && dirty<16 && compile<500ms` 的全量重写并清理遗留 `.bin.tmp`，并加固退出顺序先清 `PSO_SLOTS/LRU` 再释放 `plib`；⑤ 补录 2 条缺失 `db=1` Gfx PSO（`9a2fa73cbee41e96acf8726319894274` / `0xaafbdd01f095c7f4` 与 `973d3089ff208d9b7d8fefa38291865d` / `0x77e68bbcb8cb53d6`）入 `gfx_pso_manifest.tsv.gz`（`106,566` 行，双波 `audit-manifest` 100% 通过，`living_room` `load_miss=0, cold_compile=0`）。
 
 ### 8.6 `0.0.4` N 卡（RTX 4070 SUPER / 4070）自动验证清单（玩家零手动命令/环境变量）
 > **诚实声明**：开发机无 NVIDIA 真卡，本轮为“代码已改 + 静态/WARP/AMD 侧验证”，**严禁宣称 N 卡已修好**；N 卡是否吃上跨进程缓存、首次进 3D 是否可用，待 `0.0.4` 的 4070S/4070 反馈包自动判定：
 1. 升级 `0.0.4` 后启动器因 `gfx_pso_manifest.tsv.gz` 指纹变化自动跳过 Steps 1–7、仅重跑一次 Step 8（含 B1/B2/B3 与 3–10 s 独立 `--prewarm-selfcheck`）；
 2. 首次进游戏若窗口标题显示“正在编译着色器（x 条）”，**耐心等待进入 3D 不要关闭**，正常退出后二次启动；
-3. 导出反馈包后直接查：① `pso_selfcheck_standalone.log` 的 `PREWARM_SELFCHECK_VERDICT`（一键区分 `PASS_FAST` / `B1_CROSS_PROCESS_SLOW` / `B3_EARLY_EVICTED` / `MISS_DETECTED`）；② `pso_prewarm.log` 的 `PREWARM_ENV_ALIGNMENT`（确认 `nvrtum64=true`）与 `PREWARM_CLEAN_TEARDOWN`；③ 首次/二次 `doomsday_native.log` 的 `PSO_HOT_PREWARM_SUMMARY` 与 `PSO_CACHE_AUDIT[WORLD_ANCHOR]`。
+3. 导出反馈包后直接查：① `pso_selfcheck_standalone.log` 的 `PREWARM_SELFCHECK_VERDICT`（一键区分 `PASS_FAST` / `B1_CROSS_PROCESS_SLOW` / `B3_EARLY_EVICTED` / `MISS_DETECTED`）；② `pso_prewarm.log` 的 `PREWARM_ENV_ALIGNMENT`（确认 `nvrtum64=true`）与 `PREWARM_CLEAN_TEARDOWN`；③ 首次/二次 `snap_native.log` 的 `PSO_HOT_PREWARM_SUMMARY` 与 `PSO_CACHE_AUDIT[WORLD_ANCHOR]`。
 
 ---
 

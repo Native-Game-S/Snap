@@ -45,7 +45,7 @@ PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)
 ==============================================================================
 
 1. AMD Mesa addrlib (src/amd/addrlib) — MIT License
-   Used in: `assets/doomsday_native.dll` (`tex_layout`) and `tools/rpf9_cooker.exe` (`addrlib`)
+   Used in: `assets/snap_native.dll` (`tex_layout`) and `tools/rpf9_cooker.exe` (`addrlib`)
    Source: https://gitlab.freedesktop.org/mesa/mesa (src/amd/addrlib)
 
    Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
@@ -165,7 +165,7 @@ PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)
    THE SOFTWARE.
 
 6. AMD FidelityFX SDK 2.0 (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) — MIT License
-   Used by: `assets/doomsday_native.dll` (`fsr`, `framegen`, optional dynamically loaded runtime components)
+   Used by: `assets/snap_native.dll` (`fsr`, `framegen`, optional dynamically loaded runtime components)
    Source: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
    Verified Official Signed Binaries (Authenticode: Advanced Micro Devices, Inc.):
    - `amd_fidelityfx_loader_dx12.dll` (FileVersion 2.3.0.4555, 39,184 B,
@@ -196,7 +196,7 @@ PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)
    THE SOFTWARE.
 
 7. NVIDIA Streamline SDK v2.14.16 (ABI Header Definitions & MIT Framework Plugins) — MIT License
-   Used in: `assets/doomsday_native.dll` (`streamline`) and optional dynamically
+   Used in: `assets/snap_native.dll` (`streamline`) and optional dynamically
    loaded framework plugins under `assets/streamline/` (`sl.interposer.dll`,
    `sl.common.dll`, `sl.dlss.dll`, `sl.pcl.dll`, `sl.reflex.dll`; note that
    `sl.reflex.dll` additionally incorporates the NVIDIA Reflex SDK, see Part D).

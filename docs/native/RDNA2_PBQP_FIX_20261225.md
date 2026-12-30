@@ -12,7 +12,7 @@
 
 ## 1. 玩家反馈背景与本机 RDNA2 1:1 复现证据
 
-- **用户反馈来源**：`Feedback-20261224-235339.zip`（`doomsday 0.0.11`，Win10 19045，i5-13400F，**AMD Radeon RX 6750 GRE 10GB**，`Vendor=0x1002, Device=0x73ff`，RDNA2 / Navi23，Wave64，驱动 **`32.0.21045.35002`**）。第 1–7 步全部通过（离线编译 `25,905/25,905` 全过 `dxil.dll`），但第 8 步 `doomsday.exe --prewarm-pso --wave 64 --threads 12 --fresh` 连续 3/3 次在 Phase 1 冷计算着色器编译刚开始（4–8 s，尚未输出首条 `[CS] compiled 250/2565`）时以 `0xC0000005` 崩溃，WER 3/3 均指向 `amdxc64.dll + 0xD5AE70`。
+- **用户反馈来源**：`Feedback-20261224-235339.zip`（`snap 0.0.11`，Win10 19045，i5-13400F，**AMD Radeon RX 6750 GRE 10GB**，`Vendor=0x1002, Device=0x73ff`，RDNA2 / Navi23，Wave64，驱动 **`32.0.21045.35002`**）。第 1–7 步全部通过（离线编译 `25,905/25,905` 全过 `dxil.dll`），但第 8 步 `snap.exe --prewarm-pso --wave 64 --threads 12 --fresh` 连续 3/3 次在 Phase 1 冷计算着色器编译刚开始（4–8 s，尚未输出首条 `[CS] compiled 250/2565`）时以 `0xC0000005` 崩溃，WER 3/3 均指向 `amdxc64.dll + 0xD5AE70`。
 - **本机 RDNA2 同源复现环境**：
   - 适配器：`Adapter[1] = AMD Radeon(TM) Graphics`（`Vendor=0x1002, Device=0x13c0`，RDNA2 核显，Wave64）；
   - 驱动与编译器：`32.0.21045.29003`（`U0206089.INF`，同一 INF 覆盖 `DEV_73FF` RX 6750 GRE，`C:\WINDOWS\System32\DriverStore\FileRepository\u0206089.inf_amd64_5593d468e2fdf941\B026794\amdxc64.dll`，82.4 MB），与本机独显 RX 9070（`0x7550`，RDNA4 驱动分支 `32.0.32029.2010`，`U0206168.INF`，143.6 MB）分属不同驱动/SC 编译器分支。
@@ -90,7 +90,7 @@
    - `[0..1200)`：`1,200 / 1,200` PASS（`274.2 s`，`err=0, crashes=0`）；
    - `[1200..2648)`：`1,448 / 1,448` PASS（`346.4 s`，`err=0, crashes=0`）；
    - **合计：`2,648 / 2,648 (100.00%)`，`0` 崩溃、`0` 失败**（对比未修复基线前 1,553 个即崩 288 次）。
-3. **本机 RDNA2（`0x13C0`, `32.0.21045.29003`）真实 Step 8 `doomsday.exe --prewarm-pso --fresh --wave 64 --threads 12` 全量跑通**：
+3. **本机 RDNA2（`0x13C0`, `32.0.21045.29003`）真实 Step 8 `snap.exe --prewarm-pso --fresh --wave 64 --threads 12` 全量跑通**：
    - 经默认关闭诊断开关 `GTA6_DIAG_ADAPTER_DEVICE_ID=13c0` 定向选卡至 RDNA2；
    - 顺利推进 `[CS] compiled 250/2565` → `2500/2565` → `[GM] compiled 2000/93810` → `92000/93810` → **`PREWARM v6 DONE in 426.3s`**；
    - **`CS = 2,565 / 2,565`（含全部 2,648 G6PR comp_progs）、`GM = 93,810 / 93,810`（`mesh = 23,458, gfx = 70,352`），总计 `96,375 / 96,375`，`store_ok = 96,375, load_err = 0, failed = 0, crashes = 0`**；
@@ -99,7 +99,7 @@
    - 真实 `--prewarm-pso --fresh --wave 64 --threads 12`：**`96,375 / 96,375`（`248.1 s`），`CS=2565, GM=93810 (mesh=23458, gfx=70352)`，`failed=0`，`PASS_FAST (60/60 hits, 0 miss)`，`ExitCode=0`**；
    - 1440p 1:1 3D `newgame`（锚点后 `t=10..55 s`，45 s 窗口 `n=3,048` 帧）：均值 **`14.77 ms/f (67.72 fps)`**（1% low `29.01 ms`, `>33.3=4/3048`），运行时搬运全 `0`（`upring=0.0M`, `big0_cp=0.00M/f`, `reup=0`, `dc=0`, `nat_desc=(0,0)`），`fg_cold_ok=(0,0,0)`, `fg_fail=(0,0)`, `d3d12_errors=0`；固定回归帧 `"是为了我妈才偷的"`（`out_f27132_t51.0s.png` 等 4/4 张 1440p PNG）全部 **`magenta = 0`**，目检与 Xbox 基线等价。
 5. **Wave32 WARP 75s Debug Layer + GBV 门禁**：
-   - 挂载重编 `shaders.w32.rpf` + 新版 `doomsday_native.dll`，`ExitCode = 0`，推进至 `Frame #5100`（`draws=80,009, dispatches=4,692`），**`D3D12_DEBUG_SUMMARY: total=0, distinct_ids=0, by_id=[]`**，`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`。
+   - 挂载重编 `shaders.w32.rpf` + 新版 `snap_native.dll`，`ExitCode = 0`，推进至 `Frame #5100`（`draws=80,009, dispatches=4,692`），**`D3D12_DEBUG_SUMMARY: total=0, distinct_ids=0, by_id=[]`**，`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`。
 6. **单元测试与架构守卫**：
    - `gfx10_dxil`：`emit::bitcode` `42/42 PASS`（含新增 waterfall `getDimensions` 单测）；
    - `gta6_native`：**`92/92 PASS`**（含隔离子进程 SEH 黑匣子+minidump 端到端单测）；
@@ -109,7 +109,7 @@
 
 ## 5. `early_init_prewarm()` 诊断盲区补齐验证
 
-- **根因**：`--prewarm-pso` 在 `gta6_native_early_init()` 入口直接调用 `prewarm::maybe_run_and_exit() → safety::early_init_prewarm()` 后退出，绕过了 `doomsday_platform.dll!gta6_pc_early_init()` 的 `SetUnhandledExceptionFilter(diagnostic_crash_handler)`。此前 `prewarm.rs` 虽然已在全部 CS/Gfx/Mesh 编译处包裹 `ScopedThreadOp::enter(OP_CREATE_*, name)` 并启动黑匣子转储线程，但缺少顶层未处理 SEH 过滤函数。
+- **根因**：`--prewarm-pso` 在 `gta6_native_early_init()` 入口直接调用 `prewarm::maybe_run_and_exit() → safety::early_init_prewarm()` 后退出，绕过了 `snap_platform.dll!gta6_pc_early_init()` 的 `SetUnhandledExceptionFilter(diagnostic_crash_handler)`。此前 `prewarm.rs` 虽然已在全部 CS/Gfx/Mesh 编译处包裹 `ScopedThreadOp::enter(OP_CREATE_*, name)` 并启动黑匣子转储线程，但缺少顶层未处理 SEH 过滤函数。
 - **修复（提交 `fee704c`）**：在 `safety::early_init_prewarm()` 注册 `SetUnhandledExceptionFilter(Some(prewarm_unhandled_exception_filter))`（默认开启，遵循 `GTA6_CRASH_LOG=0` 退出），忽略与 `pc_platform.rs` 相同的 7 个良性异常码后调用 `handle_platform_blackbox_capture(1, code, info)`（复用 `87df76d` 的 `WATCHDOG_EXITING`/`SUBMISSION_FROZEN` 守卫，无合并冲突），禁用黑匣子时回退 `minidump::capture`，最后返回 `0`（`EXCEPTION_CONTINUE_SEARCH`，纯诊断零恢复）。
 - **验证**：
   - `cargo test --release -p gta6_native` 新增隔离子进程端到端单测 `safety::tests::prewarm_seh_filter_ignores_benign_and_captures_blackbox_with_shader_op`（活跃 `ScopedThreadOp::enter(OP_CREATE_CS, "billboard_nobump:CS_PrewarmSEH_UnitTest", 1)` + 合成 `0xC0000005 WRITE target=0x000000002000000c`）：确认落盘 `blackbox_exit-*-{pid}.txt` 含 `unhandled_seh_exception`、`0xc0000005`、`WRITE target=0x000000002000000c`、`CreateComputePipelineState`、`billboard_nobump:CS_PrewarmSEH_UnitTest` 与 Stage-2 `COMPLETE`，同时落盘非空 `crash-*-{pid}.dmp`；

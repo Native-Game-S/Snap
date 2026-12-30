@@ -497,11 +497,11 @@ pub fn format_effective_config() -> String {
 #[inline]
 fn native_log_file_name() -> &'static str {
     if crate::blackbox::is_selfcheck_mode() {
-        "doomsday_native_selfcheck.log"
+        "snap_native_selfcheck.log"
     } else if crate::blackbox::is_prewarm_mode() {
-        "doomsday_native_prewarm.log"
+        "snap_native_prewarm.log"
     } else {
-        "doomsday_native.log"
+        "snap_native.log"
     }
 }
 
@@ -2315,9 +2315,9 @@ fn spawn_watchdog_thread() {
                                     if is_pso_compiling_notice {
                                         let shown_n = pso_progress_n_now.saturating_add(hot_done);
                                         let title = if crate::overlay_is_zh_hans() {
-                                            format!("doomsday — 正在编译着色器 ({shown_n} 条)")
+                                            format!("snap — 正在编译着色器 ({shown_n} 条)")
                                         } else {
-                                            format!("doomsday - Compiling shaders ({shown_n})")
+                                            format!("snap - Compiling shaders ({shown_n})")
                                         };
                                         crate::present::set_loading_title(Some(&title));
                                         let since_last_pso = if last_pso_ms_now > 0 {
@@ -2914,7 +2914,7 @@ pub(crate) fn is_benign_seh_code(code: u32) -> bool {
 }
 
 /// Unhandled SEH filter registered exclusively by `early_init_prewarm()` (`--prewarm-pso` /
-/// `--prewarm-selfcheck`), where `gta6_pc_early_init()` in `doomsday_platform.dll` is intentionally
+/// `--prewarm-selfcheck`), where `gta6_pc_early_init()` in `snap_platform.dll` is intentionally
 /// bypassed. Routes fatal driver/compiler crashes (e.g. `0xC0000005` inside `amdxc64.dll`) into
 /// `handle_platform_blackbox_capture(1, ...)` so `blackbox_exit-*.txt` (with active shader
 /// `ScopedThreadOp` + faulting module+RVA + all thread stacks) and `crash-*.dmp` are always
@@ -2959,8 +2959,8 @@ unsafe extern "system" fn prewarm_unhandled_exception_filter(
     0 // EXCEPTION_CONTINUE_SEARCH (diagnostic-only — zero interception, zero recovery)
 }
 
-/// Clean early initialization exclusively for `doomsday.exe --prewarm-pso`:
-/// - Writes native backend logs to `build/doomsday_native_prewarm.log` (never overwrites gameplay `doomsday_native.log`).
+/// Clean early initialization exclusively for `snap.exe --prewarm-pso`:
+/// - Writes native backend logs to `build/snap_native_prewarm.log` (never overwrites gameplay `snap_native.log`).
 /// - Installs panic hook, BlackBox dumper thread, unhandled SEH BlackBox/minidump filter, Job Object cap, and dedicated prewarm watchdog.
 /// - Does NOT spawn the 15 s game-loading `no_new_present_loading` or 3 s Present watchdogs.
 pub fn early_init_prewarm() {
@@ -2999,7 +2999,7 @@ pub fn early_init_prewarm() {
         "PREWARM_MODE"
     };
     log_line(&format!(
-        "=== doomsday Native Windows D3D12 Backend (doomsday_native.dll) [{mode_tag}] | adapter={adapter_label} | panic_hook=ON | crash_log={} ===",
+        "=== snap Native Windows D3D12 Backend (snap_native.dll) [{mode_tag}] | adapter={adapter_label} | panic_hook=ON | crash_log={} ===",
         if crash_log_on { "ON (unhandled-only)" } else { "OFF" }
     ));
     log_line(&format!(
@@ -3029,7 +3029,7 @@ pub fn early_init() {
         .create(true)
         .write(true)
         .truncate(true)
-        .open(bdir.join("doomsday_native.log"))
+        .open(bdir.join("snap_native.log"))
     {
         let _ = LOG_FILE.set(Mutex::new(f));
     }
@@ -3043,7 +3043,7 @@ pub fn early_init() {
         "HARDWARE"
     };
     log_line(&format!(
-        "=== doomsday Native Windows D3D12 Backend (doomsday_native.dll) | adapter={adapter_label} | panic_hook=ON ==="
+        "=== snap Native Windows D3D12 Backend (snap_native.dll) | adapter={adapter_label} | panic_hook=ON ==="
     ));
     log_line(&format!("Config: {}", format_effective_config()));
     crate::timer_res::init("game");

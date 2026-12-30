@@ -521,7 +521,7 @@
 ```
 
 #### 2. 持久化路径统一与优先级
-- **统一路径**：**`%LOCALAPPDATA%\doomsday\settings.json`**（与现役 [`pc_kbm_config.rs:1253-1276`](../../runtime/platform/src/pc_kbm_config.rs#L1253-L1276) `kbm_config.json` 同目录）；支持测试隔离环境变量 `GTA6_SETTINGS_PATH` / `GTA6_TEST_LOCALAPPDATA`（自动化跑测严禁污染用户配置）。
+- **统一路径**：**`%LOCALAPPDATA%\snap\settings.json`**（与现役 [`pc_kbm_config.rs:1253-1276`](../../runtime/platform/src/pc_kbm_config.rs#L1253-L1276) `kbm_config.json` 同目录）；支持测试隔离环境变量 `GTA6_SETTINGS_PATH` / `GTA6_TEST_LOCALAPPDATA`（自动化跑测严禁污染用户配置）。
 - **生效优先级**：`显式诊断/覆盖环境变量（默认空）` > `settings.json`（仅覆写 JSON 中显式存在且合法的独立键） > `Series X 原厂默认（platform:/data/settings/presets.zmt 键 0xbeefbabe）`。
 
 #### 3. `settings.json`（Schema v2 · 每个可调项一个独立键）
@@ -643,7 +643,7 @@
   1. 完整读取并快照全量 117 字段 `CSettings_ORIG`（作为“恢复默认”的唯一权威真源，杜绝手工硬编码漂移）；
   2. 写入 PC 显示字段（`0x648/0x654/0x658/0x660/0x664` + 联动 `0x638..0x640`）以及 `settings.json` 中**与原值不同且经 Phase 2 核实有效**的独立画质/超分字段（干净首局无 `settings.json` 时，画质字段 100% 不写入，与 `GAME_SETTINGS_PARITY.md` 逐字节等价）；
   3. 记录 `boot_cfg` 快照（供运行期判定重启提示），再调原 `0x01d70c40`。
-- **运行期**：点击“应用”后经跨 DLL 原子接口把新配置提交至 `doomsday_native.dll`，在渲染线程帧边界按上述三级机制分别执行即时写入、安全 Frame Reset（或标记需重启）与 `present.rs` 交换链状态同步。
+- **运行期**：点击“应用”后经跨 DLL 原子接口把新配置提交至 `snap_native.dll`，在渲染线程帧边界按上述三级机制分别执行即时写入、安全 Frame Reset（或标记需重启）与 `present.rs` 交换链状态同步。
 
 ---
 
@@ -693,7 +693,7 @@
 > **原值标注约定（Phase 2 已全部通过 `[CSettings_ORIG_117]` 真卡实读锁定，零猜测值）**：
 > - **`[XSX实读]`**：来自 Phase 2 在 `apply_settings_rage` 首次写前实时采集的全量 117 字段 `[CSettings_ORIG_117]`（`presets.zmt` 键 `0xbeefbabe`，见 §D.6.1）；其中 **16 项活跃字段**被 `presets.zmt` 覆写了 Ctor 初值（下表与 Schema v2 示例已全部按实读校准）。
 > - **生效时机标注**：`即时` = `ApplyGraphicsSettings (0x022434a0)` 当帧/下帧直生效；`帧边界重建 (0x022429d0 已验证)` = `NeedsReset (0x022448c0)` 触发对应原生回调，**Phase 2 已在 RX 9070 D3D12 Debug Layer 下实测代表项 3× 往返切换 `total=0` / 0 泄漏 / 0 TDR**；`需重启` = 启动期静态分配，改后弹重启提示。
-> - **安全封顶项（Phase 2 真卡捕获拦截）**：`global_illumination_quality=3`（霓虹绿玻璃/车身反射错乱 + `+6.26 ms` + 100 条未入包 PSO → 代码层硬封顶 `0..=2`）；`water_surface_wave_sim_quality=1`（进 3D 确定性 `0xc0000005` 崩溃于 `doomsday.exe+0x2f19014` → 代码层硬锁定 `2`）。详情见 §D.6 与 [`OPEN_ISSUES.md`](OPEN_ISSUES.md)。
+> - **安全封顶项（Phase 2 真卡捕获拦截）**：`global_illumination_quality=3`（霓虹绿玻璃/车身反射错乱 + `+6.26 ms` + 100 条未入包 PSO → 代码层硬封顶 `0..=2`）；`water_surface_wave_sim_quality=1`（进 3D 确定性 `0xc0000005` 崩溃于 `snap.exe+0x2f19014` → 代码层硬锁定 `2`）。详情见 §D.6 与 [`OPEN_ISSUES.md`](OPEN_ISSUES.md)。
 
 #### 表 D-1：画质页主列表逐项可调清单（66 项独立可调项，按页面 9 大功能分区排列）
 
@@ -733,7 +733,7 @@
 | 27 | 水面光照质量 | `waterLightingQuality` (`+0x5ec`, `ENUM`) | **`2`（高）** `[XSX实读]` | 原版 `0..3`（`0x05b830e1` 检 `!=0`，Phase 2 实核各档差异） | 帧边界重建（`cb[19] 0x026204b0` / `NeedsReset 0x02244ab4`） | `cb[19] -> 0x05b82dd0 -> 0x05b83070@0x05b830e1` | `coast_walk` 水面渲染，`待 Phase 2 实测` |
 | 28 | 水面反射分辨率 | `waterReflectionResX` (`+0x5f0`) / `Y` (`+0x5f4`, `INT`) | **`512 × 256`** `[XSX实读]` | 原版各 `0..4096`；UI 步进 `256×128` / `384×192` / `512×256` / `1024×512*`（JSON 独立 X/Y 键） | 帧边界重建（`cb[19] 0x026204b0`） | `0x05b83070@0x05b830cf/d8` | 水面反射 RT 显存与海岸渲染负载，`待 Phase 2 实测` |
 | 29 | 水体物理模拟 | `waterSimulationQuality` (`+0x604`, `ENUM`) | **`2`（高）** `[Ctor基值]` | `低 (0)` / `中 (1)` / `高 (2)` / `极高 (3)*`（原版 `0..3`） | 帧边界重建（`cb[19]` / `NeedsReset 0x02244ae1`） | `0x05b83070@0x05b830ec`（qword 低 32 位写入水体配置） | `待 Phase 2 实测` |
-| 30 | 水面波浪模拟（**已封顶锁定**） | `waterSurfaceWaveSimQuality` (`+0x608`, `ENUM`) | **`2`（高）** `[XSX实读]` | **仅 `2`（Phase 2 实测 `=1` 于 `doomsday.exe+0x2f19014` 确定性 `0xc0000005` 崩溃，已硬锁定禁用）** | 锁定不可调 | `0x05b83070@0x05b830ec`（qword 高 32 位） | 降档崩溃，UI 不暴露（见 `OPEN_ISSUES.md`） |
+| 30 | 水面波浪模拟（**已封顶锁定**） | `waterSurfaceWaveSimQuality` (`+0x608`, `ENUM`) | **`2`（高）** `[XSX实读]` | **仅 `2`（Phase 2 实测 `=1` 于 `snap.exe+0x2f19014` 确定性 `0xc0000005` 崩溃，已硬锁定禁用）** | 锁定不可调 | `0x05b83070@0x05b830ec`（qword 高 32 位） | 降档崩溃，UI 不暴露（见 `OPEN_ISSUES.md`） |
 | 31 | 水面曲面细分 | `waterTessellationQuality` (`+0x60c`, `ENUM`) | **`0`（低: 512 网格）** `[XSX实读]` | `低 (0: 512 网格)` / `中 (1: 768 网格)` / `高 (2: 1024 网格)`（原版 `0..2`） | 帧边界重建（`cb[19]`） | `0x05b83070@0x05b83101..0x05b831f7` | **RX 9070 实测**：`1/2` 均 `Err=0`（Water `1.71→1.83 ms`） |
 | **六、体积雾与天气粒子（5 项）** | | | | | | | |
 | 32 | 体积光照质量 | `volumetricsLightingQuality` (`+0x5e0`, `ENUM`) | **`1`（中）** `[XSX实读]` | `低 (0)` / `中 (1)` / `高 (2)*` / `极高 (3)*`（原版 `0..3`） | 帧边界重建（`cb[28] 0x05b696a0` / `NeedsReset 0x02244a78`） | `0x022436d5 -> 0x05ed7bb0 [0x849ad3c]`、`0x01eed8f0 -> 0x050cd6a0`（4×40B 表 `0x08420d80`） | 基线 `scattering_transmittance_system 0.71–1.05 ms`；`待 Phase 2 实测` |
@@ -871,7 +871,7 @@
 
 #### D.6.1 全量 117 字段 Series X 原值实读锁定（`[CSettings_ORIG_117]`，`0x6f0_presetKey=0xbeefbabe`）
 
-在 `apply_settings_rage` 首次写前对 `CSettings` 全量 117 字段 + `+0x2c8` 执行无副作用快照（实测日志 `p2_final_def_city/doomsday_native_*.log`），实证 `platform:/data/settings/presets.zmt`（键 `0xbeefbabe`）相对 C++ Ctor 覆写了以下 **16 项活跃字段**（加 `0x4a4_fsrQ=2` 及 3 项复合元字段 `0x4d4=2 / 0x4d8=4 / 0x4dc=4`），原生 `DoFManager` 初值为 `mgr+0x1b8=2, imp+0x128=2, imp+0x178=1`：
+在 `apply_settings_rage` 首次写前对 `CSettings` 全量 117 字段 + `+0x2c8` 执行无副作用快照（实测日志 `p2_final_def_city/snap_native_*.log`），实证 `platform:/data/settings/presets.zmt`（键 `0xbeefbabe`）相对 C++ Ctor 覆写了以下 **16 项活跃字段**（加 `0x4a4_fsrQ=2` 及 3 项复合元字段 `0x4d4=2 / 0x4d8=4 / 0x4dc=4`），原生 `DoFManager` 初值为 `mgr+0x1b8=2, imp+0x128=2, imp+0x178=1`：
 
 | 偏移与字段 | Ctor 基值 | **XSX 实读 (`0xbeefbabe`)** | 偏移与字段 | Ctor 基值 | **XSX 实读 (`0xbeefbabe`)** |
 |---|---:|---:|---|---:|---:|
@@ -892,7 +892,7 @@
 
 1. **2 项安全封顶（真卡捕获并在 `pc_settings.rs` 硬拦截，附单元测试）**：
    - **`global_illumination_quality = 3`（硬封顶至 `0..=2`）**：RX 9070 实测 GI Pass 从 `2.87 → 7.88 ms`（整帧 GPU `+6.26 ms`，新增 `100` 条未预热 PSO），且目检 `gi_3/captures/out_f23647_t31.6s.png` 出现**严重霓虹绿玻璃窗与车身反射错乱**；`gi=0`（GPU `15.56 ms`, `-0.61 ms`）、`gi=1`（默认）、`gi=2`（GPU `16.21 ms`, VRAM `+220 MiB`）三档画面 100% 干净。
-   - **`water_surface_wave_sim_quality = 1`（硬锁定至 `2`）**：进 3D 当帧于 `doomsday.exe+0x2f19014 <- 0x2f1581a <- 0x21c2278` 稳定触发 **`0xc0000005`（`READ target=0xffffffffffffffff`）** 崩溃，Phase 3 UI 严禁暴露降档。
+   - **`water_surface_wave_sim_quality = 1`（硬锁定至 `2`）**：进 3D 当帧于 `snap.exe+0x2f19014 <- 0x2f1581a <- 0x21c2278` 稳定触发 **`0xc0000005`（`READ target=0xffffffffffffffff`）** 崩溃，Phase 3 UI 严禁暴露降档。
 2. **高收益性能/显存与高价值 PC 原生升级项（RX 9070 1440p 实测）**：
    - **超分全档位（`city_walk` 基线 `17.71 ms / GPU 16.17 ms / VRAM 8,799 MiB`）**：FSR `100% Native AA` `17.51 ms (GPU 16.00)` → `75%` `15.61 ms (GPU 13.60, -15.9%)` → `67%` `15.77 ms (GPU 12.66, -21.7%)` → `59%` `15.05 ms (GPU 12.33, -23.7%)` → `50%` `14.52 ms (GPU 11.47, -29.1%, VRAM -1,010 MiB)`；`TAA2 75%` `15.30 ms (GPU 13.60)`；`veg_walk` FSR `67%` `18.68 → 15.33 ms (65.2 fps, GPU 17.28→13.97 ms)`。全部 `magenta=0`，无重影。
    - **核心降载 / 显存减负项**：`bvh_0`（RTAS `-30%`, GPU `-0.68 ms`, VRAM `-157 MiB`）、`locshad_0/1/3`（VRAM `-215 / -101 / +287 MiB`）、`csm_1(1280)/0(1536)/2(2048)/3(4096)`（GPU `15.52 / 15.76 / 16.17 / 16.34 ms`, VRAM `-65..+135 MiB`, `3` 档阴影边缘肉眼更锐）、`light_0`（GPU `-0.91 ms`）、`dmg_off`（GPU `-0.90 ms`, Mesh `889→813`）、`veh_lod_1`（GPU `-0.85 ms`）、`lod_050/075`（Mesh `889→847–854`）、`alpha_tr_0`（`veg` GPU `-0.28 ms`）、`imposter_0→2`（VRAM `+358 MiB`）、`terrain_0→2`（VRAM `+206 MiB`）、`tex_stream_0→2`（VRAM `8,750→8,970 MiB, +220 MiB`）、`mirror_0→3`（室内镜子 `14.57→15.61 ms`, VRAM `+246 MiB`, 镜面清晰度显著提升）、`vol_ray_0→2`（VRAM `+251 MiB`）。
@@ -987,7 +987,7 @@
   - 许可证：**MIT License**（Copyright © Advanced Micro Devices, Inc.）。
   - 合规结论：**允许原样随闭源产物分发，无 Copyleft 传染**；已在 [`THIRD_PARTY_NOTICES.txt`](../../THIRD_PARTY_NOTICES.txt) PART C 新增 AMD FidelityFX SDK MIT 版权与许可全文，并在 [`LICENSE_AUDIT.md`](LICENSE_AUDIT.md) 登记来源、版本与 SHA-256。
 - **Intel XeSS / NVIDIA DLSS（Streamline / NGX）**：
-  - 均为厂商专有闭源许可（非 MIT/Apache），存在再分发声明、应用注册或厂商独占约束；首版不随包引入，保持 `doomsday_native.dll` / `doomsday_platform.dll` 100% 宽松许可闭源清洁状态。
+  - 均为厂商专有闭源许可（非 MIT/Apache），存在再分发声明、应用注册或厂商独占约束；首版不随包引入，保持 `snap_native.dll` / `snap_platform.dll` 100% 宽松许可闭源清洁状态。
 - **GPL 边界**：本文所有设计未复制 `<reference-larp-repo>` 任何代码行；唯一 GPL-3.0 组件仍严格隔离于离线独立进程 `tools/shader_compiler.exe`。
 
 ### F.2 待用户拍板决定清单（8 项）
@@ -1000,5 +1000,5 @@
 | **4** | **帧生成（FG）是否做及落地排期** | **推荐：做，但延后至 Phase 4；仅采用显式派发（`NO_SWAPCHAIN_CONTEXT_NOTIFY`），默认关，强制 OSD 双口径且绝不计入 AGENTS §4** | 备选 A：暂不做 FG（专注原生 60 fps + 超分）；备选 B：提至 Phase 2（会拖慢超分/画质页落地，风险高） |
 | **5** | **游戏内设置页顶层分组方式** | **推荐：复用 RAGE 原生 `显示（DisplaySetting）` + `画质（GraphicsSetting）`（内部用 `subheader` 分 10 区承载全部逐项控件 + 尾部可展开专家微调），不新增第 11 个顶层 Tab** | 备选：新增独立“超分与帧生成”或“高级画质”顶层 Tab（需修改 `data.rpf` UI 布局与 `0x0324a230` 枚举，维护成本高） |
 | **6** | **多档枚举控件实现形态（已因逐项列表升级为必选项）** | **必须：Phase 3 逆向并验证 RAGE 原生 `NativeStepperItem`（单行 `< 低 \| 中 \| 高 \| 极高 >`）**；逐项列表含 45+ 个多档枚举项，必须单行步进才能控制在 ~77–92 行流畅滚动 | 备选：全部复用 `NativeRadioItem` 展开子项将使列表暴增至 220+ 行，体验严重恶化，**不再推荐** |
-| **7** | **配置文件持久化路径** | **推荐：统一存放在 `%LOCALAPPDATA%\doomsday\settings.json`**（Schema v2 逐项独立键，与现有 `kbm_config.json` 同目录） | 备选：使用 `%LOCALAPPDATA%\GTA6-PC\settings.json`（与 `RELEASE_NAMING.md` 及现有 `doomsday` 目录割裂） |
+| **7** | **配置文件持久化路径** | **推荐：统一存放在 `%LOCALAPPDATA%\snap\settings.json`**（Schema v2 逐项独立键，与现有 `kbm_config.json` 同目录） | 备选：使用 `%LOCALAPPDATA%\GTA6-PC\settings.json`（与 `RELEASE_NAMING.md` 及现有 `snap` 目录割裂） |
 | **8** | **高于 Series X 档位（如 GI 2/3、CSM 4096、BVH 700M、SSS 全分辨、RT 阴影 `>0`）的开放策略** | **推荐：逐项验证、逐项放开**——Phase 2 对每一项的高于 Series X 档位单独做真卡稳定性/显存/PSO 预热验收，过一项放开一项，未通过或需大额 PSO/显存者先在单项内隐藏并记入 `OPEN_ISSUES.md` | 备选：一期全部锁定不超过 Series X 上限（最稳妥但限制高端 24 GB 卡体验）；或未经逐项 PSO 收口直接全放开（违反 `AGENTS.md §2` 红线，禁止） |

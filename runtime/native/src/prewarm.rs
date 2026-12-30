@@ -1,4 +1,4 @@
-//! In-process v6 G6PR PSO prewarm executed inside the real `assets/doomsday.exe --prewarm-pso`.
+//! In-process v6 G6PR PSO prewarm executed inside the real `assets/snap.exe --prewarm-pso`.
 //!
 //! Runs from `gta6_native_early_init` BEFORE `gta6_pc_early_init` and BEFORE RAGE CRT/WinMain so:
 //! - Executable path, PE image, Agility SDK `assets/d3d12/D3D12Core.dll`, `device::gpu()` creation,
@@ -9,7 +9,7 @@
 //!   instead of the formal 15 s `no_new_present_loading` or 3 s Present watchdogs.
 //! - Writes complete startup identity, `CreatePipelineLibrary` result, progress, failures, and final
 //!   summary to BOTH `stdout` (captured into `launcher.log`), `build/pso_prewarm.log`, and
-//!   `build/doomsday_native_prewarm.log`, then exits cleanly via `std::process::exit(code)`.
+//!   `build/snap_native_prewarm.log`, then exits cleanly via `std::process::exit(code)`.
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -411,7 +411,7 @@ impl PrewarmLogger {
         })
     }
 
-    /// Writes a line to stdout (for launcher.log), pso_prewarm.log, and doomsday_native_prewarm.log.
+    /// Writes a line to stdout (for launcher.log), pso_prewarm.log, and snap_native_prewarm.log.
     fn info(&self, msg: &str) {
         println!("{msg}");
         let _ = stdout().flush();
@@ -422,7 +422,7 @@ impl PrewarmLogger {
         }
     }
 
-    /// Writes a failure/detail line to pso_prewarm.log and doomsday_native_prewarm.log without
+    /// Writes a failure/detail line to pso_prewarm.log and snap_native_prewarm.log without
     /// flooding launcher stdout if thousands fail.
     fn detail(&self, msg: &str, also_stdout: bool) {
         if also_stdout {
@@ -3672,7 +3672,7 @@ mod tests {
     fn parse_args_supports_prewarm_flags_and_bounds() {
         let cli = parse_args_from(
             [
-                "doomsday.exe",
+                "snap.exe",
                 "--prewarm-pso",
                 "--assets-dir",
                 r"E:\game\assets",
@@ -3716,7 +3716,7 @@ mod tests {
         );
 
         let err = parse_args_from(
-            ["doomsday.exe", "--prewarm-pso", "--wave", "16"],
+            ["snap.exe", "--prewarm-pso", "--wave", "16"],
             PathBuf::from("assets"),
             PathBuf::from("build"),
         )
@@ -3724,7 +3724,7 @@ mod tests {
         assert!(err.contains("invalid --wave"));
 
         let err2 = parse_args_from(
-            ["doomsday.exe", "--prewarm-pso", "--no-reexec"],
+            ["snap.exe", "--prewarm-pso", "--no-reexec"],
             PathBuf::from("assets"),
             PathBuf::from("build"),
         )
@@ -3774,7 +3774,7 @@ mod tests {
     fn parse_args_supports_selfcheck_flags() {
         let cli = parse_args_from(
             [
-                "doomsday.exe",
+                "snap.exe",
                 "--prewarm-selfcheck",
                 "--selfcheck-samples",
                 "30",
@@ -3789,7 +3789,7 @@ mod tests {
         assert_eq!(cli.selfcheck_samples, 30);
 
         let cli_clamp = parse_args_from(
-            ["doomsday.exe", "--prewarm-pso", "--selfcheck-samples", "9999"],
+            ["snap.exe", "--prewarm-pso", "--selfcheck-samples", "9999"],
             PathBuf::from("assets"),
             PathBuf::from("build"),
         )
@@ -3842,7 +3842,7 @@ mod tests {
     #[test]
     fn standalone_selfcheck_defaults_to_40_samples_and_verdict_classifies_candidate_b() {
         let cli = parse_args_from(
-            ["doomsday.exe", "--prewarm-selfcheck", "--hot-only", "--append-log", "--force-threads"],
+            ["snap.exe", "--prewarm-selfcheck", "--hot-only", "--append-log", "--force-threads"],
             PathBuf::from("assets"),
             PathBuf::from("build"),
         )

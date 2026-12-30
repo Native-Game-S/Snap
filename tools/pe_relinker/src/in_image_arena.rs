@@ -1,6 +1,6 @@
 //! W^X In-Image PE Cave Allocator & Zero-Dependency LZ77 Codec (`tools/pe_relinker`).
 //!
-//! Eliminates the appended RWX `.gta6pc` section so the relinked `doomsday.exe` natively
+//! Eliminates the appended RWX `.gta6pc` section so the relinked `snap.exe` natively
 //! preserves the exact original `NumberOfSections == 10` and `SizeOfImage == 0x0b06d000`
 //! while enforcing strict W^X separation:
 //! - Executable code (`rx_arena`): verified dead whole-replaced `.text` function bodies (`RX`).

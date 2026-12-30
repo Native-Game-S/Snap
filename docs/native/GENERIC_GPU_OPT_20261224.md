@@ -1,7 +1,7 @@
 # 通用 GPU 性能优化：全 Pass 时间拆解、RX 9070 19 ms 平台根因与 OPT1–OPT4 双卡实测报告
 
 > **日期**：2026-12-24  
-> **基线标签**：`pre-generic-gpu-opt`（`f16fcde`，基于 `doomsday 0.0.7`）  
+> **基线标签**：`pre-generic-gpu-opt`（`f16fcde`，基于 `snap 0.0.7`）  
 > **硬红线**：纯 Windows / D3D12 原生架构（0 运行时 Xbox 桥、0 运行时厂商渲染分支、0 画质/分辨率/RT/XSS 降级、0 强制升采样、0 跳过特效/PSO）；全部本地跑测经 `<gpu-queue>/queue.ps1` + 隐藏隔离桌面 `WinSta0\gta6-bench` + 前后 `gpu_healthcheck 100`。  
 > **证据目录**：
 > - 基线拆解：`build/runs/20261224_generic_opt_base/{rx9070,nv4060ti}/`、`<local-workspace>/证据_租机4060ti_20261224\`
@@ -27,7 +27,7 @@
 **根因确证（非 GPU 频率锁死、非搬运瓶颈）**：
 1. **GPU 工作量严格随分辨率线性下降**：`1440p 18.754 ms → 1080p 14.843 ms → 720p 13.096 ms → 360p 11.220 ms`（360p 时 GPU 仅忙 48.9%、空等 11.71 ms；GPU 频率锁定 3,006–3,073 MHz）。
 2. **`[5C]` 主线程/渲染线程实测锁定 CPU 平台**：启用 `gta6_native_diag_main_sync`/`rt_exec`（`8c947ed`）实测 `city_center_move` 稳态下：
-   - **RAGE CPU Main Thread Update (`upd`) = `17.27–18.18 ms/f`**（p95 `20.14 ms`，其中 89.4% 活跃 CPU 采样位于 `doomsday.exe` 游戏逻辑/AI/交通/流送，运行时拷贝/翻译仅 **`0.1%`**、原生 D3D12 录制 `10.5%`）；
+   - **RAGE CPU Main Thread Update (`upd`) = `17.27–18.18 ms/f`**（p95 `20.14 ms`，其中 89.4% 活跃 CPU 采样位于 `snap.exe` 游戏逻辑/AI/交通/流送，运行时拷贝/翻译仅 **`0.1%`**、原生 D3D12 录制 `10.5%`）；
    - **`Render Thread Record (rec)` = `17.34–19.03 ms/f`**；
    - 因此在 `0.0.7` 纯净测帧中，RX 9070 `1080p city`（`20.11 ms`）甚至慢于 `1440p city`（`19.46 ms`）——**`city_center_move` 存在由 RAGE 主线程更新构成的 ~17.3–19.5 ms CPU 地板**，与分辨率无关。
    - 反之，`1440p drive` 的 `Main Thread Update` 仅 **`12.72 ms/f`**，GPU 占比达 `87.7%–92.3%`，属 **纯 GPU 受限场景**。

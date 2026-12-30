@@ -1,6 +1,6 @@
-# doomsday 核心源码开源前审计报告（`OPEN_SOURCE_AUDIT.md`）
+# snap 核心源码开源前审计报告（`OPEN_SOURCE_AUDIT.md`）
 
-> **审计基线**：私仓 `master`（回滚 tag `pre-opensource = 18898c9`，对应已发布版本 `doomsday 0.0.17a` / `v0.0.17a` / `seq=910`）
+> **审计基线**：私仓 `master`（回滚 tag `pre-opensource = 18898c9`，对应已发布版本 `snap 0.0.17a` / `v0.0.17a` / `seq=910`）
 > **暂存产物**：本地单提交洁净快照仓库 `gta6-pc-opensource-staging`（零远端、未推送，停等审核放行）
 > **目标许可证**：核心运行库、离线工具链、文档与脚本采用 **GNU GPL v3.0**（根目录 `COPYING` 全文 + `LICENSE` 边界总览 + `Cargo.toml` `license = "GPL-3.0-or-later"`）；启动器 UI 壳（`tools/installer/`）保留 **MIT License**；离线着色器编译器（`tools/shader_compiler/`）保持 **GNU GPL v3.0**；第三方宽松组件与微软可再分发组件见 `THIRD_PARTY_NOTICES.txt`。
 
@@ -82,7 +82,7 @@
 | `password` / `secret` / `api_key` 关键字 | **2**（误报） | 仅 FSF GNU GPL v3.0 协议标准正文第 340 行（`COPYING` 与 `tools/shader_compiler/LICENSE`）。 |
 | `token` 关键字 | **59**（全技术术语） | 全为程序逻辑标识符（如构建步骤指纹 `step_token`、键鼠图标标记 `INPUTHC_*`、GFX10 词法 token），逐行核验 **0 凭证**。 |
 | Windows 用户目录前缀 | **2**（良性） | ① `runtime/native/src/blackbox.rs:2257` 单测合成假路径 `Test`；② `scripts/package_playtest.ps1:191` 打包防泄密守卫规则数组；**真实个人路径 = 0**。 |
-| `AppData` 关键字 | **38**（良性） | 均为程序通用 `%LocalAppData%\doomsday` 配置读写代码与文档说明。 |
+| `AppData` 关键字 | **38**（良性） | 均为程序通用 `%LocalAppData%\snap` 配置读写代码与文档说明。 |
 | 私有网段 IP 正则 | **10**（误报） | 全为 Windows SDK 版本号 `10.0.26100.0`（`dxil.dll`/`dxc.exe`），**0 真实内网 IP**。 |
 | 本机 `file://` URI | **1**（良性） | 仅 `tools/installer/tests/LauncherRegressionTests.cs:1866` 安全拦截负面单测 `file:///C:/evil`。 |
 | 二进制/压缩扩展名（`git ls-files`） | **1**（良性） | 仅 `tools/pso_prewarm/gfx_pso_manifest.tsv.gz`（4.48 MiB，纯生成哈希/状态 TSV 清单；**0 个 `.exe`/`.dll`/`.rpf`/`.pak`/`.pdb`/`.lib`**）。 |
@@ -109,12 +109,12 @@
    - `cargo test --release --offline --locked -p bink_cooker`：**`8 passed; 0 failed`**
    - `cargo test --release --offline --locked -p shader_compiler`：**`0 failed`**
 3. **架构守卫**：`python tools/arch_guard/bridge_guard.py --report --check-inventory` — **`EXIT 0`**（`runtime/ = 133,832` 行，`桥特征标记总数 = 5`，`虚拟盘符桥 = 0`，`Xbox 风格导出项 = 0`，`4B = 383`，`5B = 1,424`，`R2 剩余数 = 2`）。
-4. **与已发布 `doomsday-0.0.17a.zip` 全部 9 个二进制产物可复现性比对**（使用与 `scripts/package_playtest.ps1` 相同的 `/Brepro` + `--remap-path-prefix` + `DEBUG=0` + `STRIP=symbols` 参数构建）：
+4. **与已发布 `snap-0.0.17a.zip` 全部 9 个二进制产物可复现性比对**（使用与 `scripts/package_playtest.ps1` 相同的 `/Brepro` + `--remap-path-prefix` + `DEBUG=0` + `STRIP=symbols` 参数构建）：
 
-| 产物 | 字节大小 | 与 `doomsday-0.0.17a.zip` 内建产物 SHA-256 比对 |
+| 产物 | 字节大小 | 与 `snap-0.0.17a.zip` 内建产物 SHA-256 比对 |
 |---|---:|---|
-| `doomsday_native.dll` | `5,484,032 B` | **完全一致（100% 逐字节吻合）** `A98580A5645C2562D6CE36535305C0A1C0640987C6101D34E7082BA5B024318F` |
-| `doomsday_platform.dll` | `1,760,256 B` | **完全一致（100% 逐字节吻合）** `B9BBE02D894AD85D5AAB1D4A18B38016C0661509A7B3EBCE4BD65323CF9A683C` |
+| `snap_native.dll` | `5,484,032 B` | **完全一致（100% 逐字节吻合）** `A98580A5645C2562D6CE36535305C0A1C0640987C6101D34E7082BA5B024318F` |
+| `snap_platform.dll` | `1,760,256 B` | **完全一致（100% 逐字节吻合）** `B9BBE02D894AD85D5AAB1D4A18B38016C0661509A7B3EBCE4BD65323CF9A683C` |
 | `pe_relinker.exe` | `1,312,768 B` | **完全一致（100% 逐字节吻合）** `2E32C1F76E8B479DD7B9BD1E1E3F73DD03B0541AB71E702D8C4275465EABD6D8` |
 | `rpf9_cooker.exe` | `3,054,592 B` | **完全一致（100% 逐字节吻合）** `0B561B8EA13528C9A1AD51BA18D044BFD07328C7626A4CD605493C7E73C986A5` |
 | `bink_cooker.exe` | `1,561,600 B` | **完全一致（100% 逐字节吻合）** `60E9A89F940538C609773F7D4876E15939C2FAB0B00587CA0E53273FB044A1B4` |
@@ -137,6 +137,6 @@
   - 仅剩明确允许的良性/误报项：`pso_heavy_keys.rs:287` 64-bit 十六进制哈希字面量（误报）、`LauncherDirectionH.cs:2836` 模拟 UI 预览裸盘符文字（C# 转义裸盘符，非开发机路径，已在线上公开仓）、`<gpu-queue>` 占位符及 `doomsdy` 旧名兼容迁移代码/文档说明；
   - 复跑离线构建、核心单测、`bridge_guard.py --report --check-inventory`（`EXIT 0`）与 `/Brepro` **9/9 Release 二进制产物 SHA-256 逐字节吻合**，满足放行推送条件；
   - **公开仓放行推送与双平台匿名验证（均 PASS）**：
-    - `source` 分支推送至 GitHub (`Native-Game-S/doomsday`) 与 GTA HUB (`doomsday-native/doomsday`)，HEAD 一致为 **`5b975363b350a3cb67c8941c759573be3c275e2c`**（`184784e -> a797827 -> 5b97536`，未改写历史、未推送私有仓历史）；
-    - `main` 分支（`<local-workspace>/doomsday-public`）常规提交合入全部 387 个洁净源码与文档文件（`29881f7 -> e872e58250ed8ebf09fea46d92c0518ef2f66f8b`，完整保留既有提交历史与全部 28 个历史 tag 及 Release 不动），双推 GitHub 与 GTA HUB `ls-remote` 一致；
+    - `source` 分支推送至 GitHub (`Native-Game-S/snap`) 与 GTA HUB (`snap-native/snap`)，HEAD 一致为 **`5b975363b350a3cb67c8941c759573be3c275e2c`**（`184784e -> a797827 -> 5b97536`，未改写历史、未推送私有仓历史）；
+    - `main` 分支（`<local-workspace>/snap-public`）常规提交合入全部 387 个洁净源码与文档文件（`29881f7 -> e872e58250ed8ebf09fea46d92c0518ef2f66f8b`，完整保留既有提交历史与全部 28 个历史 tag 及 Release 不动），双推 GitHub 与 GTA HUB `ls-remote` 一致；
     - 匿名 clone 验证（`GIT_TERMINAL_PROMPT=0` + `-c credential.helper=`）：GitHub `source`（`5b97536`）0 禁止二进制、0 敏感命中、`cargo build --release --offline --locked --workspace` 成功、`gta6_platform --lib 65/65` + `gta6_native --lib 118/118` 全绿、`bridge_guard.py --report --check-inventory EXIT 0`（`4B 383 / 5B 1424`）；GTA HUB `source`（`5b97536`）与 `main`（`e872e58`, 387 文件）均 0 禁止二进制、0 敏感命中、`bridge_guard.py --init && --report EXIT 0`（`runtime/ 133,832` 行 / 桥标记 `5` / `R2=2`）。

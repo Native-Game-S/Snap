@@ -61,7 +61,7 @@ def rip_refs(image, targets):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('output', type=pathlib.Path)
-    cli.add_argument('--exe', type=pathlib.Path, default=REPO / 'build/doomsday.exe')
+    cli.add_argument('--exe', type=pathlib.Path, default=REPO / 'build/snap.exe')
     opts = cli.parse_args()
     old, candidate = inventory('2169cee'), inventory('3575ef7')
     targets = {a: name for name, (a, kind) in candidate.items()

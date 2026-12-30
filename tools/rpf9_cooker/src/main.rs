@@ -49,7 +49,7 @@ mod agility_sdk_exports {
 #[derive(Parser)]
 #[command(
     name = "rpf9_cooker",
-    about = "doomsday Install-Time PC Asset Cooker"
+    about = "snap Install-Time PC Asset Cooker"
 )]
 struct Cli {
     /// Path to original untouched game_scarlett_master.exe.bak (read-only, for TFIT2 tables)
@@ -1753,7 +1753,7 @@ fn main() -> Result<()> {
             let mut out_f = std::fs::File::create(&out_tsv)?;
             writeln!(
                 out_f,
-                "# doomsday PC Repacked RPF9 TOC SHA-256 Verification Manifest"
+                "# snap PC Repacked RPF9 TOC SHA-256 Verification Manifest"
             )?;
             for (k, h) in &entries_out {
                 writeln!(out_f, "{k}\t{h}")?;

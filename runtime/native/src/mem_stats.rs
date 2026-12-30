@@ -50,7 +50,7 @@ type FnFillPlatformMemStats = unsafe extern "C" fn(*mut PlatformMemStats);
 fn query_platform_stats() -> PlatformMemStats {
     static FN: OnceLock<Option<FnFillPlatformMemStats>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let hm = GetModuleHandleA(c"doomsday_platform.dll".as_ptr().cast());
+        let hm = GetModuleHandleA(c"snap_platform.dll".as_ptr().cast());
         if hm.is_null() {
             return None;
         }

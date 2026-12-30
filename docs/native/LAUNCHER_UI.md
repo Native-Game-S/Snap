@@ -1,6 +1,6 @@
-# `doomsday` 启动器 UI 架构与方向 H（终末日食）实现说明
+# `snap` 启动器 UI 架构与方向 H（终末日食）实现说明
 
-> 本文档对应分支 `feat/launcher-beautify-h`（基于 `b831602`），记录 `doomsday启动器.exe` 方向 H（终末日食 / Doomsday Eclipse）纯界面重制的技术路线、控件映射、动效节能机制、验证结果与合并影响面。
+> 本文档对应分支 `feat/launcher-beautify-h`（基于 `b831602`），记录 `SnapLauncher.exe` 方向 H（终末日食 / Snap Eclipse）纯界面重制的技术路线、控件映射、动效节能机制、验证结果与合并影响面。
 
 ## 1. 技术路线选择：`.NET Framework 4.8 WPF` 单文件自包含
 
@@ -8,7 +8,7 @@
 
 | 候选路线 | 分发形态 | 运行时与更新包影响 | 视觉与动效能力 | 决策 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`.NET Framework 4.8 WPF`（选用）** | 单文件 `doomsday启动器.exe`（246,784 B / 241 KB） | **0 新增文件**；复用 Windows 11 系统自带 `PresentationFramework.dll` / `PresentationCore.dll` / `WindowsBase.dll` / `System.Xaml.dll`；`ExtractAndValidatePackageStatic` 15 文件白名单与 `publish_update.ps1` 零改动 | 原生 DirectX/MIL 矢量化渐变、圆角、阴影、`BlurEffect` 景深模糊、DirectWrite 中文排版、`KeySpline` 重阻尼曲线、自定义暗黑模板（无 Win32 白色控件残留） | **采用** |
+| **`.NET Framework 4.8 WPF`（选用）** | 单文件 `SnapLauncher.exe`（246,784 B / 241 KB） | **0 新增文件**；复用 Windows 11 系统自带 `PresentationFramework.dll` / `PresentationCore.dll` / `WindowsBase.dll` / `System.Xaml.dll`；`ExtractAndValidatePackageStatic` 15 文件白名单与 `publish_update.ps1` 零改动 | 原生 DirectX/MIL 矢量化渐变、圆角、阴影、`BlurEffect` 景深模糊、DirectWrite 中文排版、`KeySpline` 重阻尼曲线、自定义暗黑模板（无 Win32 白色控件残留） | **采用** |
 | WebView2 (`Microsoft.Web.WebView2`) | 需随包附带 `WebView2Loader.dll` 与托管 SDK DLL，运行期拉起 `msedgewebview2.exe` 子进程 | 破坏单 EXE 形态，需扩大自更新白名单并处理多进程 NTFS 文件锁与隔离桌面初始化稳定性 | 完整 CSS `backdrop-filter` | 放弃（分发与更新复杂度收益不匹配） |
 | WinForms + 纯 GDI+ 自绘 | 单文件 EXE | 零新增文件 | 高 DPI 字体抗锯齿、矢量曲线圆环、复杂暗黑下拉框与重阻尼动画维护成本高 | 放弃 |
 
@@ -22,13 +22,13 @@
 
 - **固定画布**：`960×580` 逻辑像素无边框圆角窗口（Win11 `DwmSetWindowAttribute` `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND` + 顶部拖拽区），**所有状态与标签页切换绝不跳变窗口高度**。
 - **克制色板**：深空黑曜石底色 `#040706` + 毁灭绿日冕 `#0B3D2C` / `#148C5E` / `#2CE69B` + 拉丝冷钛白字标 `#EDF3F0`；告警/错误仅用克制琥珀 `#F5B014` 与警示红 `#F87171`。
-- **零外部旧名泄漏**：外部可见标题严格为 `doomsday — 安装与启动器 (<rev>)`，UI 文本审计断言确认零 `GTA` / `Rockstar` / `doomsdy` 字符串；内部环境变量（`GTA6_DISPLAY_MODE`、`GTA6_MOUSE_SENS`、`GTA6_UPDATE_FEED` 等）与 `%LocalAppData%\doomsday` 一次性旧目录迁移逻辑 100% 保留。
+- **零外部旧名泄漏**：外部可见标题严格为 `snap — 安装与启动器 (<rev>)`，UI 文本审计断言确认零 `GTA` / `Rockstar` / `doomsdy` 字符串；内部环境变量（`GTA6_DISPLAY_MODE`、`GTA6_MOUSE_SENS`、`GTA6_UPDATE_FEED` 等）与 `%LocalAppData%\snap` 一次性旧目录迁移逻辑 100% 保留。
 
 ### 原有功能与新界面一一映射表
 
 | 原 WinForms 控件/功能 | 方向 H 归属视图 | 新控件与交互说明 |
 | :--- | :--- | :--- |
-| 窗口标题 / 最小化 / 关闭 | 顶部悬浮栏 | 钛金属 `D` 徽章 + `doomsday — 安装与启动器 (<rev>)` + 拖拽移动 + 圆形最小化/关闭按钮 |
+| 窗口标题 / 最小化 / 关闭 | 顶部悬浮栏 | 钛金属 `D` 徽章 + `snap — 安装与启动器 (<rev>)` + 拖拽移动 + 圆形最小化/关闭按钮 |
 | 顶部导航切换 | 顶部居中胶囊 | iOS 磨砂三段胶囊：`启动` / `配置与硬件` / `日志`（`Esc` 返回主舞台或关闭弹窗） |
 | 游戏本体目录 / 浏览 / 状态 | `配置与硬件` 左列 `01` | `_txtSource` + `_btnBrowse` + `_lblSourceStatus`（保留 88 项 1.0.2.1 预检与重叠拦截） |
 | 游戏转译目录 / 浏览 / 状态 | `配置与硬件` 左列 `01` | `_txtOutput` + `_btnBrowseOutput` + `_lblOutputStatus` + 盘型徽章（NVMe/SSD/HDD/重叠） |
@@ -77,7 +77,7 @@
 
 - 回归脚本：`tools/installer/tests/run_launcher_tests.ps1`
   - `rpf9_cooker` 单元测试：18/18 通过；`bink_cooker` 单元测试：3/3 通过。
-  - `doomsday启动器.exe` 编译：`/warnaserror+` 零警告通过；零本机路径/用户名泄漏检查 3/3 CLEAN。
+  - `SnapLauncher.exe` 编译：`/warnaserror+` 零警告通过；零本机路径/用户名泄漏检查 3/3 CLEAN。
   - `LauncherRegressionTests.exe`：**205/205 通过，0 失败**（保留全部 177 项既有断言，新增 28 项方向 H 界面尺寸/控件/状态/偏好持久化/品牌零泄漏/动效启停断言）。
   - 隔离桌面 `WinSta0\gta6-bench` 实机冒烟：`--export-logs`、`overlap_rejected` 与 7 态截图均记录 `desktop='WinSta0\gta6-bench' ... verified=HDESK+PEB`。
 
@@ -87,7 +87,7 @@
 | :--- | :---: | :--- |
 | `scripts/package_playtest.ps1` | **已更新** | 仅在 `csc.exe` 调用增加 4 个系统自带 WPF DLL 引用、`/warnaserror+` 与 `tools\installer\LauncherDirectionH.cs`；ZIP 内容清单与 `Normalize-ManagedPe` 逻辑完全兼容 |
 | `scripts/publish_update.ps1` | **无变更** | 不受影响，仍发布单 ZIP + `latest.json` |
-| 更新包 15 文件白名单（`RequiredPackageFiles` / `IsAllowedPackageMemberStatic`） | **无变更** | 仍为纯单 EXE `doomsday启动器.exe`，零新增随包 DLL |
-| 偏好配置与迁移（`launcher_prefs.txt` / `%LocalAppData%\doomsday`） | **无变更** | 字段格式与旧目录（`doomsdy`、`GTA6NativePC`）一次性迁移逻辑原样保留 |
+| 更新包 15 文件白名单（`RequiredPackageFiles` / `IsAllowedPackageMemberStatic`） | **无变更** | 仍为纯单 EXE `SnapLauncher.exe`，零新增随包 DLL |
+| 偏好配置与迁移（`launcher_prefs.txt` / `%LocalAppData%\snap`） | **无变更** | 字段格式与旧目录（`doomsdy`、`GTA6NativePC`）一次性迁移逻辑原样保留 |
 | 自更新与重链接/转译后端（Step 1–8 / DAG / PSO / NVAPI / 日志导出） | **无变更** | `Program.cs` 仅替换 UI 层绑定，后端管线零改动 |
 | `tools/installer/tests/run_launcher_tests.ps1` | **已更新** | 同步 WPF 编译引用与 `LauncherDirectionH.cs`，并跑全 205 项测试 |

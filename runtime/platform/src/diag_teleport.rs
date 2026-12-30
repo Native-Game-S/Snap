@@ -365,7 +365,7 @@ fn notify_native_teleport_settled() {
     type FnNotify = extern "C" fn();
     static FN: OnceLock<Option<FnNotify>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let mut name_w: Vec<u16> = "doomsday_native.dll\0".encode_utf16().collect();
+        let mut name_w: Vec<u16> = "snap_native.dll\0".encode_utf16().collect();
         let h = GetModuleHandleW(name_w.as_mut_ptr());
         if h.is_null() {
             return None;
@@ -382,7 +382,7 @@ fn publish_native_user_mark_world(s: &WorldSnapshot) {
     type FnPub = unsafe extern "C" fn(*const UserMarkWorldC);
     static FN: OnceLock<Option<FnPub>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let mut name_w: Vec<u16> = "doomsday_native.dll\0".encode_utf16().collect();
+        let mut name_w: Vec<u16> = "snap_native.dll\0".encode_utf16().collect();
         let h = GetModuleHandleW(name_w.as_mut_ptr());
         if h.is_null() {
             return None;

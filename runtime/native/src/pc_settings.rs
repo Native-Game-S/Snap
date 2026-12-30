@@ -1,4 +1,4 @@
-//! Native PC Graphics & Display Settings Persistence (`%LOCALAPPDATA%\doomsday\settings.json`,
+//! Native PC Graphics & Display Settings Persistence (`%LOCALAPPDATA%\snap\settings.json`,
 //! Schema v2), 117-Field `CSettings_ORIG` Capture, Active-Field Application, and Optional
 //! Default-OFF Live-Switch / Frame-Reset Verification Probe.
 //!
@@ -878,7 +878,7 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
         }
         if let Some(v) = g.get("water_surface_wave_sim_quality") {
             // Phase 2 RX 9070 A/B safety gate: value 1 crashes deterministically with
-            // 0xc0000005 at doomsday.exe+0x2f19014 on 3D entry. Lock to Series X default 2.
+            // 0xc0000005 at snap.exe+0x2f19014 on 3D entry. Lock to Series X default 2.
             let _ = v;
             cfg.graphics.water_surface_wave_sim_quality = Some(2);
         }
@@ -1320,16 +1320,16 @@ pub fn settings_dir_path() -> PathBuf {
     if let Ok(test_dir) = std::env::var("GTA6_TEST_LOCALAPPDATA") {
         let t = test_dir.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join("doomsday");
+            return PathBuf::from(t).join("snap");
         }
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let t = local.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join("doomsday");
+            return PathBuf::from(t).join("snap");
         }
     }
-    PathBuf::from("build").join("doomsday")
+    PathBuf::from("build").join("snap")
 }
 
 pub fn settings_json_path() -> PathBuf {
@@ -1507,7 +1507,7 @@ pub fn apply_env_gfx_overrides(cfg: &mut PcSettingsV2, raw: &str) -> usize {
                 g.water_simulation_quality = v.parse::<i32>().ok().map(|x| x.clamp(0, 3))
             }
             "water_surface_wave_sim_quality" => {
-                // Phase 2 safety gate: value 1 crashes at doomsday.exe+0x2f19014; locked to 2.
+                // Phase 2 safety gate: value 1 crashes at snap.exe+0x2f19014; locked to 2.
                 g.water_surface_wave_sim_quality = v.parse::<i32>().ok().map(|_| 2)
             }
             "water_tessellation_quality" => {

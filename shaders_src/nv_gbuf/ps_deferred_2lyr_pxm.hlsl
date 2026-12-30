@@ -154,42 +154,16 @@ PSOutput PS_DeferredTextured_2LyrPxm(PSInput inp)
     uint blend_mask_s = cb_mat_desc.Load<uint>(mat_desc_off + 44u);
 #endif
 
-    // Instance metadata -> wear/dirt table offset
-    uint mat_ids  = cb_inst.Load<uint>(20u);
-    uint obj_m0   = cb_obj_meta.Load<uint>(mat_ids * 48u + 12u);
-    uint wear_off = (obj_m0 >> 16) << 5;
+    // Minimal early material CB loads (UV selectors for Stage 2 PXM);
+    // all remaining CB parameters are loaded at first use to minimize SGPR/VGPR live ranges.
+    float2 mat_16 = cb_mat.Load<float2>(16u); // .x=l0_vcol_mul, .y=l0_uv_sel
+    float3 mat_80 = cb_mat.Load<float3>(80u); // .x=l1_uv_sel, .y=l1_uv_sx, .z=l1_uv_sy
 
-    // Material CB parameters
-    float2 mat_16  = cb_mat.Load<float2>(16u);  // .x=l0_vcol_mul, .y=l0_uv_sel
-    float3 mat_36  = cb_mat.Load<float3>(36u);  // .x=l0_pxm_scale, .y=l0_pxm_bias, .z=l0_det_ao_sc
-    float4 mat_48  = cb_mat.Load<float4>(48u);  // .x=l0_ao_base, .y=l0_graz, .z=l0_sub_bias, .w=l0_vcol_sel
-    float4 mat_64  = cb_mat.Load<float4>(64u);  // .x=l0_sub_id, .y=l1_f0_scale_p, .z=l1_bump_sc, .w=l1_vcol_mul
-    float3 mat_80  = cb_mat.Load<float3>(80u);  // .x=l1_uv_sel, .y=l1_uv_sx, .z=l1_uv_sy
-    float4 mat_96  = cb_mat.Load<float4>(96u);  // .x=l1_pxm_scale, .y=l1_pxm_bias, .z=l1_det_ao_sc, .w=l1_ao_base
-    float4 mat_112 = cb_mat.Load<float4>(112u); // .x=l1_graz, .y=l1_sub_bias, .z=l1_vcol_sel, .w=l1_sub_id
-    float2 mat_128 = cb_mat.Load<float2>(128u); // .x=bmask_uv_sel, .y=bmask_inv
-    float4 mat_144 = cb_mat.Load<float4>(144u); // blend mask channel weights
-    float4 mat_160 = cb_mat.Load<float4>(160u); // .x=contrast, .y=wear_mode, .z=wear_max, .w=blend_bias
-    float4 mat_256 = cb_mat.Load<float4>(256u); // .x=sub_thresh, .w=spec_aa_str
-    float2 mat_276 = cb_mat.Load<float2>(276u); // .x=l1_alpha_blend_dis, .y=l1_alt_active_mode
-
-    // UV & tangent basis selection for L0, L1, and blend mask
-    bool   l0_uv0 = (asuint(mat_16.y) == 0x3F800000u);
-    float2 uv_l0  = l0_uv0 ? inp.uv01.xy : inp.uv01.zw;
-    float3 t_l0   = l0_uv0 ? inp.tan0    : inp.tan1;
-    float3 b_l0   = l0_uv0 ? inp.bitan0  : inp.bitan1;
-
+    bool   l0_uv0    = (asuint(mat_16.y) == 0x3F800000u);
+    float2 uv_l0     = l0_uv0 ? inp.uv01.xy : inp.uv01.zw;
     bool   l1_uv0    = (asuint(mat_80.x) == 0x3F800000u);
     float2 uv_l1_raw = l1_uv0 ? inp.uv01.xy : inp.uv01.zw;
-    float3 t_l1      = l1_uv0 ? inp.tan0    : inp.tan1;
-    float3 b_l1      = l1_uv0 ? inp.bitan0  : inp.bitan1;
     float2 uv_l1     = float2(mat_80.y * uv_l1_raw.x, mad(-mat_80.z, 1.0f - uv_l1_raw.y, 1.0f));
-
-    bool   bm_uv0 = (asuint(mat_128.x) == 0x3F800000u);
-    float2 uv_bm0 = bm_uv0 ? inp.uv01.xy : inp.uv01.zw;
-
-    uint l0_sub_id = uint(mat_64.x);
-    uint l1_sub_id = uint(mat_112.w);
 
     SamplerState      smp_67    = nv_gbuf_heap_sampler(67u);
     SamplerState      smp_75    = nv_gbuf_heap_sampler(75u);
@@ -221,40 +195,132 @@ PSOutput PS_DeferredTextured_2LyrPxm(PSInput inp)
         float steps_f   = steps_fl + (env_964 * jit_fade) * jit_ign;
         float inv_ndotv = rcp(dot(inp.nrm_g, v_unit));
 
-        float l0_sc_eff = mat_36.x * pxm_att;
-        float l0_bs_eff = mat_36.y * pxm_att;
+        float2 mat_36_xy = cb_mat.Load<float2>(36u); // .x=l0_pxm_scale, .y=l0_pxm_bias
+        float  l0_sc_eff = mat_36_xy.x * pxm_att;
+        float  l0_bs_eff = mat_36_xy.y * pxm_att;
         if (steps_i >= 1 && l0_sc_eff != 0.0f)
         {
+            float3 t_l0 = l0_uv0 ? inp.tan0   : inp.tan1;
+            float3 b_l0 = l0_uv0 ? inp.bitan0 : inp.bitan1;
             l0_pxm_off = pxm2_eval_layer_offset(
                 l0_m_tex, smp_67, uv_l0, t_l0, b_l0, v_unit, inv_ndotv, l0_sc_eff, l0_bs_eff, steps_f);
         }
         uv_l0 += l0_pxm_off;
 
-        float l1_sc_eff = mat_96.x * pxm_att;
-        float l1_bs_eff = mat_96.y * pxm_att;
+        float2 mat_96_xy = cb_mat.Load<float2>(96u); // .x=l1_pxm_scale, .y=l1_pxm_bias
+        float  l1_sc_eff = mat_96_xy.x * pxm_att;
+        float  l1_bs_eff = mat_96_xy.y * pxm_att;
         if (steps_i >= 1 && l1_sc_eff != 0.0f)
         {
+            float3 t_l1 = l1_uv0 ? inp.tan0   : inp.tan1;
+            float3 b_l1 = l1_uv0 ? inp.bitan0 : inp.bitan1;
             l1_pxm_off = pxm2_eval_layer_offset(
                 l1_m_tex, smp_67, uv_l1, t_l1, b_l1, v_unit, inv_ndotv, l1_sc_eff, l1_bs_eff, steps_f);
         }
         uv_l1 += l1_pxm_off;
     }
 
-    // Stage 3: Wear table, pre-pass PXM UV offset for blend mask, and 2-layer blend weight
-    uint  wear_word  = cb_wear.Load<uint>(wear_off);
+    // Stage 3: Layer 0 evaluation (guarded by l0_alb.w != 0).
+    // Evaluated BEFORE blend-mask/L1 albedo so l1_alb, wear_word, w1, and dirt_pxm_off
+    // are NOT held live across L0's detail-array SampleGrad VGPR peak.
+    float4 l0_alb = nv_gbuf_bindless_tex2d(l0_albedo_s).Sample(smp_75, uv_l0);
+    float  sub_thresh = cb_mat.Load<float>(256u); // mat_256.x
+
+    float  l0_met      = 0.0f;
+    float  l0_rough    = 0.0f;
+    float3 l0_alb_col  = float3(0.0f, 0.0f, 0.0f);
+    float  l0_subsurf  = 0.0f;
+    float3 l0_n_w      = float3(0.0f, 0.0f, 0.0f);
+    uint   l0_sid_out  = 0u;
+    float  l0_mask_w   = 0.0f;
+    float  l0_f0_p     = 0.0f;
+    float  l0_ao_raw   = 0.0f;
+    float  l0_det_h    = 0.0f;
+
+    if (l0_alb.w != 0.0f)
+    {
+        float4 mat_48    = cb_mat.Load<float4>(48u); // .x=l0_ao_base, .y=l0_graz, .z=l0_sub_bias, .w=l0_vcol_sel
+        float3 l0_vcol   = ((mat_48.w - 1.0f) < 0.1000000015f) ? inp.col0.xyz : inp.col2.xyz;
+        float4 l0_mask   = l0_m_tex.Sample(smp_67, uv_l0);
+        float3 l0_det_p1 = cb_mat.Load<float3>(340u);
+        float4 l0_det_p2 = cb_mat.Load<float4>(352u);
+
+        float l0_inv_mw = 1.0f - l0_mask.w;
+        float l0_cav_a  = mad(-sub_thresh, l0_inv_mw, 1.0f);
+        l0_subsurf      = saturate(saturate(l0_inv_mw - sub_thresh) + mat_48.z);
+        l0_alb_col      = mad(mat_16.x * l0_cav_a, mad(l0_alb.xyz, l0_vcol, -l0_alb.xyz), l0_alb.xyz);
+
+        float2 l0_duv_base = nv_gbuf_r2_rot_uv(uv_l0, l0_det_p2.w);
+        float2 l0_dn       = float2(0.0f, 0.0f);
+        l0_det_h           = 0.5f;
+        if (!(l0_det_p1.y == 24.0f && l0_det_p1.z == 24.0f))
+        {
+            float  det_w   = (l0_det_p2.x < 0.0f) ? l0_mask.x : l0_det_p2.x;
+            float  slice_f = (l0_det_p2.y >= 0.0f) ? l0_det_p2.y : nv_gbuf_r2_unpack_detail_slice(cb_mat, 400u, l0_mask.y);
+            float2 det_uv  = float2(l0_det_p1.y * inp.det_sc, l0_det_p1.z * inp.det_sc) * l0_duv_base;
+            float3 det_rgb = nv_gbuf_sample_detail_array(t0, detail_arr_s, det_uv, round(trunc(slice_f)), (l0_det_p2.z != 0.0f));
+            l0_dn    = mad(det_rgb.xy, 2.0f, -1.0f) * (l0_det_p1.x * det_w);
+            l0_det_h = mad(det_rgb.z - 0.5f, det_w, 0.5f);
+        }
+
+        // Sample L0 normal/spec and select T/B AFTER detail-array peak to reduce live VGPRs.
+        float2 l0_nrm_tx = nv_gbuf_bindless_tex2d(l0_nrm_s).Sample(smp_75, uv_l0).xy;
+        float2 l0_spec   = nv_gbuf_bindless_tex2d(l0_spec_s).Sample(smp_67, uv_l0).xy;
+
+        float2 l0_bn     = mad(l0_nrm_tx, 2.0f, -1.0f);
+        float  l0_wn2    = 2.0f - dot(l0_bn, l0_dn);
+        float2 l0_cn     = mad(l0_nrm_tx - 0.5f, l0_wn2, l0_dn);
+        float  l0_cz     = sqrt(max(9.999999747e-05f, 1.0f - dot(l0_cn, l0_cn)));
+        float2 l0_m8     = cb_mat.Load<float2>(8u); // .x=f0_scale_p, .y=bump_sc
+        float2 l0_sn     = (l0_m8.y != 1.0f) ? (l0_m8.y * l0_cn) : l0_cn;
+
+        float3 t_l0      = l0_uv0 ? inp.tan0   : inp.tan1;
+        float3 b_l0      = l0_uv0 ? inp.bitan0 : inp.bitan1;
+        float3 l0_nw_raw = mad(inp.nrm_g, l0_cz, mad(t_l0, l0_sn.x, b_l0 * l0_sn.y));
+        l0_n_w = nv_gbuf_normalize_zero_safe(l0_nw_raw);
+
+        float2 l0_dr     = cb_mat.Load<float2>(372u); // .x=r_lo, .y=r_hi
+        float  l0_dao_k  = cb_mat.Load<float4>(384u).w;
+        float  l0_det_ao_sc = cb_mat.Load<float>(44u); // mat_36.z
+
+        float r_lo_w = saturate(mad(l0_det_h, -2.0f, 1.0f));
+        float r_hi_w = saturate(mad(l0_det_h,  2.0f, -1.0f)) * 0.5f;
+        float r0     = saturate(mad(r_hi_w, l0_dr.y, mad(l0_dr.x, r_lo_w, l0_spec.y)));
+
+        l0_rough   = nv_gbuf_r2_grazing_rough(r0, mat_48.y, l0_n_w, -v_unit);
+        float l0_ao_d = mad(l0_det_ao_sc, mad(l0_dao_k, nv_gbuf_r2_overlay_delta(l0_mask.z, l0_det_h), l0_mask.z - 0.4941176474f), mat_48.x);
+        l0_ao_raw  = mad(l0_ao_d, one_m_t1, 0.4941176474f);
+        l0_met     = l0_spec.x;
+        l0_sid_out = uint(cb_mat.Load<float>(64u)); // mat_64.x = l0_sub_id
+        l0_mask_w  = l0_mask.w;
+        l0_f0_p    = l0_m8.x;
+    }
+
+    // Stage 4: Wear table, pre-pass PXM UV offset for blend mask, and 2-layer blend weight
+    uint   mat_ids   = cb_inst.Load<uint>(20u);
+    uint   obj_m0    = cb_obj_meta.Load<uint>(mat_ids * 48u + 12u);
+    uint   wear_off  = (obj_m0 >> 16) << 5;
+    uint   wear_word = cb_wear.Load<uint>(wear_off);
+    float2 mat_128   = cb_mat.Load<float2>(128u); // .x=bmask_uv_sel, .y=bmask_inv
+    float4 mat_144   = cb_mat.Load<float4>(144u); // blend mask channel weights
+    float4 mat_160   = cb_mat.Load<float4>(160u); // .x=contrast, .y=wear_mode, .z=wear_max, .w=blend_bias
+    float2 mat_276   = cb_mat.Load<float2>(276u); // .x=l1_alpha_blend_dis, .y=l1_alt_active_mode
+
     float wear_a     = float(wear_word >> 24) * kNvGbufInv255;
     float wear_b3    = float(wear_word >> 24) * 0.01176470611f;
     float wear_scale = ((wear_a + mat_160.y) < 1.0f) ? wear_a : min(mat_160.z, wear_b3);
 
-    bool  bm_inv   = (mat_128.y != 0.0f);
-    float inv_c2   = rcp(max(0.001000000047f, mat_160.x * mat_160.x));
+    bool   bm_uv0   = (asuint(mat_128.x) == 0x3F800000u);
+    float2 uv_bm0   = bm_uv0 ? inp.uv01.xy : inp.uv01.zw;
+    bool   bm_inv   = (mat_128.y != 0.0f);
+    float  inv_c2   = rcp(max(0.001000000047f, mat_160.x * mat_160.x));
 
     // Pre-pass blend weight (before blend_mask sample) interpolates L0/L1 PXM offset for uv_bm
-    float bm_pre_v = bm_inv ? 1.0f : 0.0f;
-    float h_pre    = saturate(mad(bm_pre_v, inp.col1.x, inp.col1.x));
-    float hs_pre   = saturate(h_pre * rcp(max(0.01f, mad(1.0f - inv_c2, h_pre, inv_c2))));
-    float w1_pre   = saturate(mad(hs_pre, wear_scale, mat_160.w));
-    float2 uv_bm   = uv_bm0 + lerp(l0_pxm_off, l1_pxm_off, w1_pre);
+    float  bm_pre_v = bm_inv ? 1.0f : 0.0f;
+    float  h_pre    = saturate(mad(bm_pre_v, inp.col1.x, inp.col1.x));
+    float  hs_pre   = saturate(h_pre * rcp(max(0.01f, mad(1.0f - inv_c2, h_pre, inv_c2))));
+    float  w1_pre   = saturate(mad(hs_pre, wear_scale, mat_160.w));
+    float2 uv_bm    = uv_bm0 + lerp(l0_pxm_off, l1_pxm_off, w1_pre);
 
     float4 bm_w = mat_144;
     if (asuint(mat_160.y) == 0x3F800000u && wear_a < 1.0f)
@@ -281,75 +347,8 @@ PSOutput PS_DeferredTextured_2LyrPxm(PSInput inp)
     }
 #endif
     float  w1_nrm       = max(0.0f, w1 - inp.col1.y);
-    float2 dirt_pxm_off = (pxm_att > 0.0f) ? lerp(l0_pxm_off, l1_pxm_off, w1_nrm) : float2(0.0f, 0.0f);
-
-    // Stage 4: Layer 0 evaluation (guarded by l0_alb.w != 0)
-    float4 l0_alb    = nv_gbuf_bindless_tex2d(l0_albedo_s).Sample(smp_75, uv_l0);
-    float3 l0_det_p1 = cb_mat.Load<float3>(340u);
-    float3 l1_det_p1 = cb_mat.Load<float3>(420u);
-
-    float  l0_met      = 0.0f;
-    float  l0_rough    = 0.0f;
-    float3 l0_alb_col  = float3(0.0f, 0.0f, 0.0f);
-    float  l0_subsurf  = 0.0f;
-    float3 l0_n_w      = float3(0.0f, 0.0f, 0.0f);
-    uint   l0_sid_out  = 0u;
-    float  l0_mask_w   = 0.0f;
-    float  l0_f0_p     = 0.0f;
-    float  l0_ao_raw   = 0.0f;
-    float  l0_det_h    = 0.0f;
-
-    if (l0_alb.w != 0.0f)
-    {
-        float3 l0_vcol   = ((mat_48.w - 1.0f) < 0.1000000015f) ? inp.col0.xyz : inp.col2.xyz;
-        float4 l0_mask   = l0_m_tex.Sample(smp_67, uv_l0);
-        float2 l0_nrm_tx = nv_gbuf_bindless_tex2d(l0_nrm_s).Sample(smp_75, uv_l0).xy;
-        float2 l0_spec   = nv_gbuf_bindless_tex2d(l0_spec_s).Sample(smp_67, uv_l0).xy;
-        float4 l0_det_p2 = cb_mat.Load<float4>(352u);
-
-        float l0_inv_mw = 1.0f - l0_mask.w;
-        float l0_cav_a  = mad(-mat_256.x, l0_inv_mw, 1.0f);
-        l0_subsurf      = saturate(saturate(l0_inv_mw - mat_256.x) + mat_48.z);
-        l0_alb_col      = mad(mat_16.x * l0_cav_a, mad(l0_alb.xyz, l0_vcol, -l0_alb.xyz), l0_alb.xyz);
-
-        float2 l0_duv_base = nv_gbuf_r2_rot_uv(uv_l0, l0_det_p2.w);
-        float2 l0_dn       = float2(0.0f, 0.0f);
-        l0_det_h           = 0.5f;
-        if (!(l0_det_p1.y == 24.0f && l0_det_p1.z == 24.0f))
-        {
-            float  det_w   = (l0_det_p2.x < 0.0f) ? l0_mask.x : l0_det_p2.x;
-            float  slice_f = (l0_det_p2.y >= 0.0f) ? l0_det_p2.y : nv_gbuf_r2_unpack_detail_slice(cb_mat, 400u, l0_mask.y);
-            float2 det_uv  = float2(l0_det_p1.y * inp.det_sc, l0_det_p1.z * inp.det_sc) * l0_duv_base;
-            float3 det_rgb = nv_gbuf_sample_detail_array(t0, detail_arr_s, det_uv, round(trunc(slice_f)), (l0_det_p2.z != 0.0f));
-            l0_dn    = mad(det_rgb.xy, 2.0f, -1.0f) * (l0_det_p1.x * det_w);
-            l0_det_h = mad(det_rgb.z - 0.5f, det_w, 0.5f);
-        }
-
-        float2 l0_bn     = mad(l0_nrm_tx, 2.0f, -1.0f);
-        float  l0_wn2    = 2.0f - dot(l0_bn, l0_dn);
-        float2 l0_cn     = mad(l0_nrm_tx - 0.5f, l0_wn2, l0_dn);
-        float  l0_cz     = sqrt(max(9.999999747e-05f, 1.0f - dot(l0_cn, l0_cn)));
-        float2 l0_m8     = cb_mat.Load<float2>(8u); // .x=f0_scale_p, .y=bump_sc
-        float2 l0_sn     = (l0_m8.y != 1.0f) ? (l0_m8.y * l0_cn) : l0_cn;
-
-        float3 l0_nw_raw = mad(inp.nrm_g, l0_cz, mad(t_l0, l0_sn.x, b_l0 * l0_sn.y));
-        l0_n_w = nv_gbuf_normalize_zero_safe(l0_nw_raw);
-
-        float2 l0_dr     = cb_mat.Load<float2>(372u); // .x=r_lo, .y=r_hi
-        float  l0_dao_k  = cb_mat.Load<float4>(384u).w;
-
-        float r_lo_w = saturate(mad(l0_det_h, -2.0f, 1.0f));
-        float r_hi_w = saturate(mad(l0_det_h,  2.0f, -1.0f)) * 0.5f;
-        float r0     = saturate(mad(r_hi_w, l0_dr.y, mad(l0_dr.x, r_lo_w, l0_spec.y)));
-
-        l0_rough   = nv_gbuf_r2_grazing_rough(r0, mat_48.y, l0_n_w, -v_unit);
-        float l0_ao_d = mad(mat_36.z, mad(l0_dao_k, nv_gbuf_r2_overlay_delta(l0_mask.z, l0_det_h), l0_mask.z - 0.4941176474f), mat_48.x);
-        l0_ao_raw  = mad(l0_ao_d, one_m_t1, 0.4941176474f);
-        l0_met     = l0_spec.x;
-        l0_sid_out = l0_sub_id;
-        l0_mask_w  = l0_mask.w;
-        l0_f0_p    = l0_m8.x;
-    }
+    // Note: when pxm_att <= 0, both l0_pxm_off and l1_pxm_off are (0,0), so lerp yields (0,0).
+    float2 dirt_pxm_off = lerp(l0_pxm_off, l1_pxm_off, w1_nrm);
 
     // Stage 5: Layer 1 evaluation & blend with Layer 0
 #if !NV_GBUF_R2_SIMPLIFY_2LPXM
@@ -370,17 +369,17 @@ PSOutput PS_DeferredTextured_2LyrPxm(PSInput inp)
 
     if (l1_active_val != 0.0f)
     {
+        float4 mat_64    = cb_mat.Load<float4>(64u);  // .y=l1_f0_scale_p, .z=l1_bump_sc, .w=l1_vcol_mul
+        float4 mat_112   = cb_mat.Load<float4>(112u); // .x=l1_graz, .y=l1_sub_bias, .z=l1_vcol_sel, .w=l1_sub_id
         float3 l1_vcol   = ((mat_112.z - 1.0f) < 0.1000000015f) ? inp.col0.xyz : inp.col2.xyz;
-        float2 l1_nrm_tx = nv_gbuf_bindless_tex2d(l1_nrm_s).Sample(smp_75, uv_l1).xy;
         float4 l1_mask   = l1_m_tex.Sample(smp_67, uv_l1);
-        float2 l1_spec   = nv_gbuf_bindless_tex2d(l1_spec_s).Sample(smp_67, uv_l1).xy;
 
+        float3 l1_det_p1 = cb_mat.Load<float3>(420u);
         float4 l1_det_p2 = cb_mat.Load<float4>(432u);
-        float3 l1_det_p3 = cb_mat.Load<float3>(448u);
 
         float  l1_inv_mw  = 1.0f - l1_mask.w;
-        float  l1_cav_a   = mad(-mat_256.x, l1_inv_mw, 1.0f);
-        float  l1_subsurf = saturate(saturate(l1_inv_mw - mat_256.x) + mat_112.y);
+        float  l1_cav_a   = mad(-sub_thresh, l1_inv_mw, 1.0f);
+        float  l1_subsurf = saturate(saturate(l1_inv_mw - sub_thresh) + mat_112.y);
         float3 l1_alb_col = mad(mat_64.w * l1_cav_a, mad(l1_alb.xyz, l1_vcol, -l1_alb.xyz), l1_alb.xyz);
 
         float2 l1_duv_base = nv_gbuf_r2_rot_uv(uv_l1, l1_det_p2.w);
@@ -396,25 +395,33 @@ PSOutput PS_DeferredTextured_2LyrPxm(PSInput inp)
             l1_det_h = mad(det_rgb.z - 0.5f, det_w, 0.5f);
         }
 
+        // Sample L1 normal/spec and select T/B AFTER detail-array peak to reduce live VGPRs.
+        float2 l1_nrm_tx = nv_gbuf_bindless_tex2d(l1_nrm_s).Sample(smp_75, uv_l1).xy;
+        float2 l1_spec   = nv_gbuf_bindless_tex2d(l1_spec_s).Sample(smp_67, uv_l1).xy;
+
         float2 l1_bn  = mad(l1_nrm_tx, 2.0f, -1.0f);
         float  l1_wn2 = 2.0f - dot(l1_bn, l1_dn);
         float2 l1_cn  = mad(l1_nrm_tx - 0.5f, l1_wn2, l1_dn);
         float  l1_cz  = sqrt(max(9.999999747e-05f, 1.0f - dot(l1_cn, l1_cn)));
         float2 l1_sn  = (mat_64.z != 1.0f) ? (mat_64.z * l1_cn) : l1_cn;
 
+        float3 t_l1      = l1_uv0 ? inp.tan0   : inp.tan1;
+        float3 b_l1      = l1_uv0 ? inp.bitan0 : inp.bitan1;
         float3 l1_nw_raw = mad(inp.nrm_g, l1_cz, mad(t_l1, l1_sn.x, b_l1 * l1_sn.y));
         float3 l1_n_w    = nv_gbuf_normalize_zero_safe(l1_nw_raw);
 
         b_n_w = nv_gbuf_normalize_zero_safe(lerp(l0_n_w, l1_n_w, w1_nrm));
 
-        float l0_alb_sc = cb_mat.Load<float>(368u);
-        float l1_dao_k  = cb_mat.Load<float4>(464u).w;
+        float3 l1_det_p3 = cb_mat.Load<float3>(448u);
+        float2 mat_96_zw = cb_mat.Load<float2>(104u); // .x=l1_det_ao_sc, .y=l1_ao_base
+        float  l0_alb_sc = cb_mat.Load<float>(368u);
+        float  l1_dao_k  = cb_mat.Load<float4>(464u).w;
 
         float r_lo_w   = saturate(mad(l1_det_h, -2.0f, 1.0f));
         float r_hi_w   = saturate(mad(l1_det_h,  2.0f, -1.0f)) * 0.5f;
         float l1_r0    = saturate(mad(r_hi_w, l1_det_p3.z, mad(l1_det_p3.y, r_lo_w, l1_spec.y)));
         float l1_rough = nv_gbuf_r2_grazing_rough(l1_r0, mat_112.x, l1_n_w, -v_unit);
-        float l1_ao_d  = mad(mat_96.z, mad(l1_dao_k, nv_gbuf_r2_overlay_delta(l1_mask.z, l1_det_h), l1_mask.z - 0.4941176474f), mat_96.w);
+        float l1_ao_d  = mad(mat_96_zw.x, mad(l1_dao_k, nv_gbuf_r2_overlay_delta(l1_mask.z, l1_det_h), l1_mask.z - 0.4941176474f), mat_96_zw.y);
         float l1_ao    = mad(l1_ao_d, one_m_t1, 0.4941176474f);
 
         float l0_alb_g = mad(mad(saturate(l0_det_h), 2.0f, -1.0f), l0_alb_sc, 1.0f);
@@ -428,7 +435,7 @@ PSOutput PS_DeferredTextured_2LyrPxm(PSInput inp)
         b_mask_w  = lerp(l0_mask_w, l1_mask.w, w1);
         b_f0_p    = lerp(l0_f0_p, mat_64.y, w1);
         b_ao_raw  = lerp(l0_ao_raw, l1_ao, w1);
-        b_sub_id  = (w1 > 0.5f) ? l1_sub_id : l0_sid_out;
+        b_sub_id  = (w1 > 0.5f) ? uint(mat_112.w) : l0_sid_out;
     }
 
     // Stage 6: Dirt / grunge overlay (no palette pass, PXM height smoothstep from b_ao_raw)
@@ -502,7 +509,8 @@ PSOutput PS_DeferredTextured_2LyrPxm(PSInput inp)
     float gbuf0_a, gbuf2_a;
     nv_gbuf_pack_subtype_tag(b_subsurf, sub_id_eff, dither_ign, gbuf0_a, gbuf2_a);
 
-    float final_rough = nv_gbuf_apply_specular_aa(b_n_w, b_rough, mat_256.w, cb_frame);
+    float spec_aa_str = cb_mat.Load<float>(268u); // mat_256.w
+    float final_rough = nv_gbuf_apply_specular_aa(b_n_w, b_rough, spec_aa_str, cb_frame);
 
     // Stage 8: Pack 5-RTV GBuffer outputs
     float ndotv_g   = mad(-inp.nrm_g.z, v_unit.z, mad(inp.nrm_g.x, -v_unit.x, -nv_gbuf_mul_zero_safe(inp.nrm_g.y, v_unit.y)));

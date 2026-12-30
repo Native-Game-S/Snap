@@ -1,4 +1,4 @@
-//! Native In-Game UI Language & Scaleform Font-Library Safety Gate (`doomsday_platform.dll`).
+//! Native In-Game UI Language & Scaleform Font-Library Safety Gate (`snap_platform.dll`).
 //!
 //! Root cause of tofu/blocks (`▯▯▯▯`) on non-Chinese Windows:
 //! - At startup (`game_scarlett_master.exe` RVA `0x02217550`), RAGE calls `GetUserDefaultLocaleName`
@@ -24,7 +24,7 @@
 //! - Supports optional `GTA6_UI_LANG=auto|en|zh` override (for English UI testing on Chinese Windows
 //!   or explicit user preference, while still honoring the Scaleform Glyph-Safety Gate).
 //! - Exports `gta6_pc_ui_active_lang`, `gta6_pc_ui_overlay_lang`, and `gta6_pc_ui_set_hud_cjk_font_ok`
-//!   for `doomsday_native.dll` (`present.rs`, `keybind_hud.rs`, `safety.rs`) single source of truth.
+//!   for `snap_native.dll` (`present.rs`, `keybind_hud.rs`, `safety.rs`) single source of truth.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
@@ -265,7 +265,7 @@ fn query_rage_font_lib_suffix() -> Option<&'static str> {
     }
 }
 
-/// Reported by `doomsday_native.dll::keybind_hud` after `GetGlyphIndicesW` verifies CJK font
+/// Reported by `snap_native.dll::keybind_hud` after `GetGlyphIndicesW` verifies CJK font
 /// coverage (1 = verified CJK font available, 0 = no CJK font on this Windows machine).
 static HUD_CJK_FONT_OK: AtomicBool = AtomicBool::new(true);
 
@@ -414,7 +414,7 @@ pub fn localize_monitor_name(raw: &str, idx: u32, lang: UiLang) -> String {
 }
 
 // ============================================================================
-// Exported C-ABI Entry Points for `doomsday_native.dll` (`gta6_platform.def`)
+// Exported C-ABI Entry Points for `snap_native.dll` (`gta6_platform.def`)
 // ============================================================================
 
 /// Returns `1` if Scaleform UI is currently Simplified Chinese, `0` for English.
@@ -430,7 +430,7 @@ pub extern "system" fn gta6_pc_ui_overlay_lang() -> u8 {
     active_overlay_lang().as_u8()
 }
 
-/// Called by `doomsday_native.dll::keybind_hud` once `GdiTextEngine` probes font glyph coverage.
+/// Called by `snap_native.dll::keybind_hud` once `GdiTextEngine` probes font glyph coverage.
 /// Passing `0` (no CJK font installed and no bundled TTF loaded) guarantees Keybind HUD switches
 /// cleanly to English instead of ever drawing tofu boxes.
 #[unsafe(no_mangle)]

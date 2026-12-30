@@ -5,11 +5,12 @@
 //   RTDIR_TEMP_4X   = 0 (2 TGs/tile, 1/4 RPP half-res)
 //                   | 1 (2 tiles/TG, 1/16 RPP 4x temporal upsample)
 //
-// Root-cause fixes:
-//   1. True per-triangle alpha-cutout evaluation on both Near (t227) and Far (t225)
-//      TLAS traces (mat.w0 & 0x100 meshlet cutout + planar cards + foliage).
-//   2. Physically exact LeakPlug (t229) ray direction (-sun_dir_in) fixing the
-//      legacy binary translator's broken single-axis leak-plug vector.
+// Root-cause fixes & RDNA4/Wave32 optimizations:
+//   - True per-triangle alpha-cutout evaluation on Near (t227) & Far (t225) TLASes.
+//   - Physically exact LeakPlug (t229) ray direction (-sun_dir_in) with
+//     RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH early termination.
+//   - Zero extra LDS (2048 B RT stack only), unified 2-tap loop (1x dist_trace_pixel),
+//     hoisted PrevReprojParams, and squared-distance reprojection error check.
 // ============================================================================
 
 #include "rtdir_common.hlsli"
@@ -46,10 +47,13 @@ static const uint SLOT_UD1_TILE_BUCKET  = 11u;
 static const uint SLOT_UD1_SUN_CASCADE  = 12u;
 static const uint SLOT_UD1_DIST_PARAMS  = 14u;
 
-static const uint2 kTemp4xOffsets[4] =
+static inline uint2 dist_temp4x_offset(uint idx)
 {
-    uint2(0u, 0u), uint2(1u, 1u), uint2(0u, 1u), uint2(1u, 0u)
-};
+    uint i = idx & 3u;
+    uint x = (i == 1u || i == 3u) ? 1u : 0u;
+    uint y = (i == 1u || i == 2u) ? 1u : 0u;
+    return uint2(x, y);
+}
 
 struct DistViewParams
 {
@@ -91,6 +95,25 @@ static inline float3 dist_frustum_dir(DistViewParams vp, float2 uv)
         mad(vp.row_z.x, ndc_x, mad(vp.row_z.y, ndc_y, vp.row_z.z)));
 }
 
+struct DistReprojParams
+{
+    float3 pm0;
+    float3 pm1;
+    float3 pm2;
+    float3 cam_delta;
+};
+
+static inline DistReprojParams dist_load_reproj(uint ud0_bytes)
+{
+    ByteAddressBuffer rt_cb = rage_raw_srv(ud0_bytes, 70u);
+    DistReprojParams pr;
+    pr.pm0       = asfloat(rt_cb.Load3(0u));
+    pr.pm1       = asfloat(rt_cb.Load3(16u));
+    pr.pm2       = asfloat(rt_cb.Load3(32u));
+    pr.cam_delta = asfloat(rt_cb.Load3(48u));
+    return pr;
+}
+
 // Test whether world-relative position P lies outside the 3 CSM shadow cascades.
 static inline bool dist_needs_trace(uint ud1_bytes, uint tile_info, float3 pos_rel)
 {
@@ -123,9 +146,10 @@ static inline bool dist_needs_trace(uint ud1_bytes, uint tile_info, float3 pos_r
     return (mad(m_dist, 16.666668f, -7.0f) > -1.0f);
 }
 
-// Select representative pixel inside a 2x2 full-res cell (alternating min/max depth).
+// Select representative pixel inside a 2x2 full-res cell using single hardware GatherRed (1 VMEM vs 4 Loads).
 static inline bool dist_pick_2x2_pixel(
     Texture2D<float4> depth_tex,
+    float2 inv_dims,
     uint2  cell_base,
     uint   parity,
     out uint2 out_pix,
@@ -133,10 +157,11 @@ static inline bool dist_pick_2x2_pixel(
 {
     uint x0 = cell_base.x;
     uint y0 = cell_base.y;
-    float d00 = depth_tex.Load(int3(x0,      y0,      0)).x;
-    float d10 = depth_tex.Load(int3(x0 + 1u, y0,      0)).x;
-    float d01 = depth_tex.Load(int3(x0,      y0 + 1u, 0)).x;
-    float d11 = depth_tex.Load(int3(x0 + 1u, y0 + 1u, 0)).x;
+    float4 dg = depth_tex.GatherRed(g_s1_pt_clamp, (float2(cell_base) + 1.0f) * inv_dims);
+    float d00 = dg.w;
+    float d10 = dg.z;
+    float d01 = dg.x;
+    float d11 = dg.y;
 
     float d_max = max(max(d00, d10), max(d01, d11));
     if (d_max == 0.0f)
@@ -150,14 +175,12 @@ static inline bool dist_pick_2x2_pixel(
     uint  best_i = 0u;
     if (parity != 0u)
     {
-        // Pick maximum raw depth (closest surface)
         if (d10 > best_d) { best_d = d10; best_i = 1u; }
         if (d01 > best_d) { best_d = d01; best_i = 2u; }
         if (d11 > best_d) { best_d = d11; best_i = 3u; }
     }
     else
     {
-        // Pick minimum non-zero raw depth (farthest non-sky surface)
         best_d = (d00 > 0.0f) ? d00 : 1e30f;
         if (d10 > 0.0f && d10 < best_d) { best_d = d10; best_i = 1u; }
         if (d01 > 0.0f && d01 < best_d) { best_d = d01; best_i = 2u; }
@@ -205,7 +228,7 @@ static inline float dist_trace_pixel(
         asfloat(csm_cb.Load(24u)),
         asfloat(csm_cb.Load(40u)));
 
-    float3 n_dir = rtdir_decode_oct12(gbuf_n.Load(int3(pix, 0)).yzw);
+    float3 n_dir  = rtdir_decode_oct12(gbuf_n.Load(int3(pix, 0)).yzw);
     uint   mat_id = uint(gbuf0.Load(int3(pix, 0)).w * 255.0f) & 31u;
     uint   st7    = stencil & 7u;
     uint   st3    = stencil & 3u;
@@ -227,7 +250,7 @@ static inline float dist_trace_pixel(
     float texel_scale = max(1e-4f, 8.0f * asfloat(rt_cb.Load(208u)) * abs_z);
 
 #if RTDIR_LEAK_PLUG
-    // Optional opaque leak-plug ray (t229, mask 16) toward sun (-sun_dir_in)
+    // Optional opaque leak-plug ray (t229, mask 16) toward sun (-sun_dir_in), early-out on first hit
     if ((((tile_info >> 13) & 1u) != 0u) && (st7 != 3u)
         && ((mat_id != 5u) || (st3 != 1u && uint(st7 - 3u) > 1u)))
     {
@@ -243,7 +266,7 @@ static inline float dist_trace_pixel(
         lray.TMin      = 0.0f;
         lray.TMax      = 20.0f;
 
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_NON_OPAQUE> rq_leak;
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> rq_leak;
         rq_leak.TraceRayInline(g_tlas_leak, RAY_FLAG_NONE, 16u, lray);
         rq_leak.Proceed();
         if (rq_leak.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -265,95 +288,67 @@ static inline float dist_trace_pixel(
     uint   hit_prim = 0u;
     float2 hit_bary = float2(0.0f, 0.0f);
 
-    if (near_tmin <= near_tmax)
-    {
-        RayDesc r_near;
-        r_near.Origin    = origin;
-        r_near.Direction = sun_dir_in;
-        r_near.TMin      = near_tmin;
-        r_near.TMax      = near_tmax;
+    // Unified Near (pass=0) + Far (pass=1) RayQuery loop (single inline copy of rtdir_eval_non_opaque_candidate!)
+    float s_fade  = smoothstep(140.0f, 200.0f, abs_z);
+    float far_off = bias + (0.2f * rcp(max(0.1f, abs(ndotl)))) + 8.5f - 5.0f * s_fade;
 
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq_n;
-        rq_n.TraceRayInline(g_tlas_near, RAY_FLAG_NONE, 160u, r_near);
+    [loop]
+    for (uint tlas_pass = 0u; tlas_pass < 2u; ++tlas_pass)
+    {
+        float off   = (tlas_pass == 0u) ? bias : far_off;
+        float r_min = max(off, 0.0f);
+        float r_max = 4096.0f - off;
+        if (r_min > r_max)
+        {
+            continue;
+        }
+
+        RayDesc ray_d;
+        ray_d.Origin    = origin;
+        ray_d.Direction = sun_dir_in;
+        ray_d.TMin      = r_min;
+        ray_d.TMax      = r_max;
+
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+        if (tlas_pass == 0u)
+        {
+            rq.TraceRayInline(g_tlas_near, RAY_FLAG_NONE, 160u, ray_d);
+        }
+        else
+        {
+            rq.TraceRayInline(g_tlas_far, RAY_FLAG_NONE, 160u, ray_d);
+        }
+
         uint cm = 0u;
         uint it = 0u;
-        while (rq_n.Proceed())
+        while (rq.Proceed())
         {
-            if (it >= 128u) { rq_n.Abort(); break; }
+            if (it >= 128u) { rq.Abort(); break; }
             it += 1u;
-            float3 hp = mad(rq_n.CandidateTriangleRayT(), sun_dir_in, origin);
+            float3 hp = mad(rq.CandidateTriangleRayT(), sun_dir_in, origin);
             if (rtdir_eval_non_opaque_candidate(
                     ud0_bytes,
-                    rq_n.CandidateInstanceContributionToHitGroupIndex(),
-                    rq_n.CandidateGeometryIndex(),
-                    rq_n.CandidatePrimitiveIndex(),
+                    rq.CandidateInstanceContributionToHitGroupIndex(),
+                    rq.CandidateGeometryIndex(),
+                    rq.CandidatePrimitiveIndex(),
                     hp,
-                    rq_n.CandidateTriangleBarycentrics(),
+                    rq.CandidateTriangleBarycentrics(),
                     g_s0_lin_clamp,
                     g_s0_lin_clamp,
                     true,
                     cm))
             {
-                rq_n.CommitNonOpaqueTriangleHit();
+                rq.CommitNonOpaqueTriangleHit();
             }
         }
-        if (rq_n.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
             hit_any  = true;
-            hit_mat  = (rq_n.CommittedInstanceContributionToHitGroupIndex() & 0x3FFFu)
-                     + (rq_n.CommittedGeometryIndex() & 0xFFFFFFu);
-            hit_prim = rq_n.CommittedPrimitiveIndex();
-            hit_bary = rq_n.CommittedTriangleBarycentrics();
-        }
-    }
-
-    if (!hit_any)
-    {
-        float s_fade  = smoothstep(140.0f, 200.0f, abs_z);
-        float far_off = bias + (0.2f * rcp(max(0.1f, abs(ndotl)))) + 8.5f - 5.0f * s_fade;
-        float far_tmin = max(far_off, 0.0f);
-        float far_tmax = 4096.0f - far_off;
-
-        if (far_tmin <= far_tmax)
-        {
-            RayDesc r_far;
-            r_far.Origin    = origin;
-            r_far.Direction = sun_dir_in;
-            r_far.TMin      = far_tmin;
-            r_far.TMax      = far_tmax;
-
-            RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq_f;
-            rq_f.TraceRayInline(g_tlas_far, RAY_FLAG_NONE, 160u, r_far);
-            uint cm = 0u;
-            uint it = 0u;
-            while (rq_f.Proceed())
-            {
-                if (it >= 128u) { rq_f.Abort(); break; }
-                it += 1u;
-                float3 hp = mad(rq_f.CandidateTriangleRayT(), sun_dir_in, origin);
-                if (rtdir_eval_non_opaque_candidate(
-                        ud0_bytes,
-                        rq_f.CandidateInstanceContributionToHitGroupIndex(),
-                        rq_f.CandidateGeometryIndex(),
-                        rq_f.CandidatePrimitiveIndex(),
-                        hp,
-                        rq_f.CandidateTriangleBarycentrics(),
-                        g_s0_lin_clamp,
-                        g_s0_lin_clamp,
-                        true,
-                        cm))
-                {
-                    rq_f.CommitNonOpaqueTriangleHit();
-                }
-            }
-            if (rq_f.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-            {
-                hit_any  = true;
-                hit_mat  = (rq_f.CommittedInstanceContributionToHitGroupIndex() & 0x3FFFu)
-                         + (rq_f.CommittedGeometryIndex() & 0xFFFFFFu);
-                hit_prim = rq_f.CommittedPrimitiveIndex();
-                hit_bary = rq_f.CommittedTriangleBarycentrics();
-            }
+            hit_mat  = (rq.CommittedInstanceContributionToHitGroupIndex() & 0x3FFFu)
+                     + (rq.CommittedGeometryIndex() & 0xFFFFFFu);
+            hit_prim = rq.CommittedPrimitiveIndex();
+            hit_bary = rq.CommittedTriangleBarycentrics();
+            break;
         }
     }
 
@@ -370,13 +365,13 @@ static inline float dist_trace_pixel(
 
 // Reproject half-res distant shadow history (PrevShadow at half-res, PrevDepth at full-res).
 static inline bool dist_reproject_history(
-    uint           ud0_bytes,
-    uint           ud1_bytes,
-    DistViewParams vp,
-    uint2          full_pix,
-    float          signed_lin_z,
-    out float      out_hvis,
-    out float      out_hcnt)
+    uint             ud1_bytes,
+    DistViewParams   vp,
+    DistReprojParams pr,
+    uint2            full_pix,
+    float            signed_lin_z,
+    out float        out_hvis,
+    out float        out_hcnt)
 {
     out_hvis = 0.0f;
     out_hcnt = 0.0f;
@@ -384,8 +379,8 @@ static inline bool dist_reproject_history(
     Texture2D<float4> mv_tex = rtdir_tex2d_f4(ud1_bytes, SLOT_UD1_MOTION_VEC);
     float2 mv = mv_tex.Load(int3(full_pix, 0)).xy;
 
-    float2 cur_px  = float2(full_pix) + 0.5f;
-    float2 prev_uv = (cur_px + mv) * vp.dims.zw;
+    float2 cur_px   = float2(full_pix) + 0.5f;
+    float2 prev_uv  = (cur_px + mv) * vp.dims.zw;
     float2 prev_ndc = mad(prev_uv, 2.0f, -1.0f);
 
     if (!(abs(prev_ndc.x) < 1.0f && abs(prev_ndc.y) < 1.0f))
@@ -419,20 +414,15 @@ static inline bool dist_reproject_history(
     float4 vis_s = float4(ps_raw & 255u) * (1.0f / 255.0f);
     float4 vis_l = vis_s * vis_s;
 
-    ByteAddressBuffer rt_cb = rage_raw_srv(ud0_bytes, 70u);
-    float3 pm0 = asfloat(rt_cb.Load3(0u));
-    float3 pm1 = asfloat(rt_cb.Load3(16u));
-    float3 pm2 = asfloat(rt_cb.Load3(32u));
-    float3 cam_delta = asfloat(rt_cb.Load3(48u));
-
     float prev_ndc_y = 1.0f - 2.0f * prev_uv.y;
     float3 prev_dir = float3(
-        mad(pm0.x, prev_ndc.x, mad(pm0.y, prev_ndc_y, pm0.z)),
-        mad(pm1.x, prev_ndc.x, mad(pm1.y, prev_ndc_y, pm1.z)),
-        mad(pm2.x, prev_ndc.x, mad(pm2.y, prev_ndc_y, pm2.z)));
+        mad(pr.pm0.x, prev_ndc.x, mad(pr.pm0.y, prev_ndc_y, pr.pm0.z)),
+        mad(pr.pm1.x, prev_ndc.x, mad(pr.pm1.y, prev_ndc_y, pr.pm1.z)),
+        mad(pr.pm2.x, prev_ndc.x, mad(pr.pm2.y, prev_ndc_y, pr.pm2.z)));
 
     float3 cur_pos = dist_frustum_dir(vp, cur_px * vp.dims.zw) * abs(signed_lin_z);
     float  err_thresh = 18.0f * (2.0f * vp.tan_x * abs(signed_lin_z) * vp.dims.w);
+    float  err_thresh_sq = err_thresh * err_thresh;
 
     float4 wv = float4(0.0f, 0.0f, 0.0f, 0.0f);
     [unroll]
@@ -440,10 +430,10 @@ static inline bool dist_reproject_history(
     {
         if (cnt_u[k] != 0u)
         {
-            float3 diff = (cur_pos - prev_dir * abs(pd_raw[k])) + cam_delta;
+            float3 diff = (cur_pos - prev_dir * abs(pd_raw[k])) + pr.cam_delta;
             float  proj = dot(diff, -vp.cam_fwd);
             float  perp_sq = max(0.0f, dot(diff, diff) - proj * proj);
-            if (sqrt(perp_sq) < err_thresh)
+            if (perp_sq < err_thresh_sq)
             {
                 wv[k] = bw[k];
             }
@@ -491,14 +481,9 @@ void CS_RTDistantShadowTrace(
     float inv_z_span  = rcp(max(z_ramp.y - z_ramp.x, 1e-4f));
 
 #if RTDIR_TEMP_4X == 0
-    // 2 TGs per 16x16 full-res tile -> each lane handles one 2x2 full-res cell (= 1 half-res pixel)
-    uint tile_idx = gid.x >> 1;
-    uint packed_tile = 0u;
-    if (tid == 0u)
-    {
-        packed_tile = tile_list.Load(bucket_info.x + tile_idx);
-    }
-    packed_tile = rtdir_tg_read_first_active_u32(packed_tile, (tid == 0u), tid);
+    // 2 TGs per 16x16 full-res tile -> uniform scalar tile load
+    uint tile_idx    = gid.x >> 1;
+    uint packed_tile = tile_list.Load(bucket_info.x + tile_idx);
 
     uint tile_x    = (packed_tile & 255u) << 4;
     uint tile_y    = ((packed_tile >> 8) & 255u) << 4;
@@ -515,35 +500,53 @@ void CS_RTDistantShadowTrace(
 
     uint2 pick_pix = uint2(base_x, base_y);
     float pick_raw_d = 0.0f;
-    bool  has_geom = in_bounds && dist_pick_2x2_pixel(depth_tex, uint2(base_x, base_y), parity, pick_pix, pick_raw_d);
+    bool  has_geom = in_bounds && dist_pick_2x2_pixel(depth_tex, vp.dims.zw, uint2(base_x, base_y), parity, pick_pix, pick_raw_d);
 
     float signed_z = 0.0f;
     bool  moving   = false;
     float vis      = 1.0f;
-
-    if (has_geom)
-    {
-        vis = dist_trace_pixel(ud0, ud1, vp, pick_pix, pick_raw_d, tile_info, signed_z, moving);
-    }
-
-    // Adaptive 2nd pixel inside 2x2 cell when tile is non-uniform & (moving || force_reset || cfg bit 4)
-    uint  first_v_u32 = rtdir_tg_read_first_active_u32(asuint(vis), has_geom, tid);
-    bool  all_same    = !rtdir_tg_any(has_geom && (vis != asfloat(first_v_u32)), tid);
     bool  force_reset = (rt_cb.Load(212u) != 0u);
     bool  extra_2nd   = ((rt_cb.Load(228u) & 16u) != 0u);
-    bool  any_moving  = rtdir_tg_any(has_geom && moving, tid);
 
-    if (has_geom && !all_same && (any_moving || force_reset || extra_2nd))
+    // Unified 2-tap loop (single inline copy of dist_trace_pixel -> 2x smaller ISA!)
+    uint2 cur_pix = pick_pix;
+    float cur_d   = pick_raw_d;
+    bool  cur_run = has_geom;
+
+    [loop]
+    for (uint tap = 0u; tap < 2u; ++tap)
     {
-        uint2 alt_pix = uint2(pick_pix.x ^ 1u, pick_pix.y ^ 1u);
-        float alt_d   = depth_tex.Load(int3(alt_pix, 0)).x;
-        if (alt_d > 0.0f)
+        if (cur_run)
         {
-            float alt_z;
-            bool  alt_m;
-            float vis1 = dist_trace_pixel(ud0, ud1, vp, alt_pix, alt_d, tile_info, alt_z, alt_m);
-            vis = 0.5f * (vis + vis1);
-            moving = moving || alt_m;
+            float tz;
+            bool  tm;
+            float tv = dist_trace_pixel(ud0, ud1, vp, cur_pix, cur_d, tile_info, tz, tm);
+            if (tap == 0u)
+            {
+                vis      = tv;
+                signed_z = tz;
+                moving   = tm;
+            }
+            else
+            {
+                vis    = 0.5f * (vis + tv);
+                moving = moving || tm;
+            }
+        }
+
+        if (tap == 0u)
+        {
+            float min_v = WaveActiveMin(has_geom ? vis :  2.0f);
+            float max_v = WaveActiveMax(has_geom ? vis : -1.0f);
+            bool  all_same   = (min_v == max_v);
+            bool  any_moving = WaveActiveAnyTrue(has_geom && moving);
+            if (all_same || !(any_moving || force_reset || extra_2nd))
+            {
+                break;
+            }
+            cur_pix = uint2(pick_pix.x ^ 1u, pick_pix.y ^ 1u);
+            cur_d   = has_geom ? depth_tex.Load(int3(cur_pix, 0)).x : 0.0f;
+            cur_run = has_geom && (cur_d > 0.0f);
         }
     }
 
@@ -551,12 +554,13 @@ void CS_RTDistantShadowTrace(
     {
         float max_samples = float(int(4.0f + 12.0f * saturate((abs(signed_z) - z_ramp.x) * inv_z_span)));
         float out_vis = vis;
-        float out_cnt = (force_reset || moving) ? 1.0f : 1.0f;
+        float out_cnt = 1.0f;
 
         if (!force_reset && !moving)
         {
+            DistReprojParams pr = dist_load_reproj(ud0);
             float h_vis, h_cnt;
-            if (dist_reproject_history(ud0, ud1, vp, pick_pix, signed_z, h_vis, h_cnt))
+            if (dist_reproject_history(ud1, vp, pr, pick_pix, signed_z, h_vis, h_cnt))
             {
                 out_cnt = min(h_cnt + 1.0f, max_samples);
                 out_vis = lerp(h_vis, vis, rcp(max(1.0f, out_cnt)));
@@ -584,8 +588,8 @@ void CS_RTDistantShadowTrace(
     uint block_y = tile_y + local_by;
     bool block_in = tile_ok && (float(block_x) < vp.dims.x) && (float(block_y) < vp.dims.y);
 
-    uint phase = (rt_cb.Load(220u) + tid) & 3u;
-    uint2 h_off0 = kTemp4xOffsets[phase];
+    uint  phase  = (rt_cb.Load(220u) + tid) & 3u;
+    uint2 h_off0 = dist_temp4x_offset(phase);
     uint2 cell0  = uint2(block_x + (h_off0.x << 1), block_y + (h_off0.y << 1));
     uint2 hpix0  = cell0 >> 1;
 
@@ -593,7 +597,7 @@ void CS_RTDistantShadowTrace(
     uint2 pix0 = cell0;
     float d0 = 0.0f;
     bool  valid0 = block_in && (float(cell0.x) < vp.dims.x) && (float(cell0.y) < vp.dims.y)
-                && dist_pick_2x2_pixel(depth_tex, cell0, parity0, pix0, d0);
+                && dist_pick_2x2_pixel(depth_tex, vp.dims.zw, cell0, parity0, pix0, d0);
 
     float z0 = 0.0f;
     bool  m0 = false;
@@ -603,6 +607,7 @@ void CS_RTDistantShadowTrace(
         v0 = dist_trace_pixel(ud0, ud1, vp, pix0, d0, tile_info, z0, m0);
     }
 
+    DistReprojParams pr = dist_load_reproj(ud0);
     bool force_reset = (rt_cb.Load(212u) != 0u);
     float out_v0 = v0;
     float out_c0 = 1.0f;
@@ -612,7 +617,7 @@ void CS_RTDistantShadowTrace(
         if (!force_reset && !m0)
         {
             float hv, hc;
-            if (dist_reproject_history(ud0, ud1, vp, pix0, z0, hv, hc))
+            if (dist_reproject_history(ud1, vp, pr, pix0, z0, hv, hc))
             {
                 out_c0 = min(hc + 1.0f, max_s0);
                 out_v0 = lerp(hv, v0, rcp(max(1.0f, out_c0)));
@@ -622,16 +627,18 @@ void CS_RTDistantShadowTrace(
     }
 
     // Share traced (z0, v0) across 4-lane quad for disocclusion fallback
-    uint4 qz_u = rtdir_quad_gather_u32(asuint(abs(z0)), tid);
-    uint4 qv_u = rtdir_quad_gather_u32(asuint(v0), tid);
+    uint4 qz_u = rtdir_quad_gather_u32(asuint(abs(z0)));
+    uint4 qv_u = rtdir_quad_gather_u32(asuint(v0));
     float4 qz = float4(asfloat(qz_u.x), asfloat(qz_u.y), asfloat(qz_u.z), asfloat(qz_u.w));
     float4 qv = float4(asfloat(qv_u.x), asfloat(qv_u.y), asfloat(qv_u.z), asfloat(qv_u.w));
 
+    Texture2D<uint4> stencil_tex = rtdir_tex2d_u4(ud0, 25u);
+
     // Reconstruct the other 3 half-res pixels in this 2x2 half-res block
-    [unroll]
+    [loop]
     for (uint s = 1u; s < 4u; ++s)
     {
-        uint2 h_off = kTemp4xOffsets[(phase + s) & 3u];
+        uint2 h_off = dist_temp4x_offset(phase + s);
         uint2 cell  = uint2(block_x + (h_off.x << 1), block_y + (h_off.y << 1));
         uint2 hpix  = cell >> 1;
 
@@ -640,9 +647,8 @@ void CS_RTDistantShadowTrace(
             uint parity = (frame_seed ^ hpix.x ^ hpix.y) & 1u;
             uint2 spix;
             float sd;
-            if (dist_pick_2x2_pixel(depth_tex, cell, parity, spix, sd))
+            if (dist_pick_2x2_pixel(depth_tex, vp.dims.zw, cell, parity, spix, sd))
             {
-                Texture2D<uint4> stencil_tex = rtdir_tex2d_u4(ud0, 25u);
                 uint  sst  = stencil_tex.Load(int3(spix, 0)).y;
                 float slz  = rtdir_linearize_depth_signed(sd, sst, vp.z_num, vp.z_den_p1);
                 float aslz = abs(slz);
@@ -653,7 +659,7 @@ void CS_RTDistantShadowTrace(
                 if (!force_reset && !m0)
                 {
                     float hv, hc;
-                    if (dist_reproject_history(ud0, ud1, vp, spix, slz, hv, hc))
+                    if (dist_reproject_history(ud1, vp, pr, spix, slz, hv, hc))
                     {
                         sv = hv;
                         sc = hc;
@@ -662,7 +668,6 @@ void CS_RTDistantShadowTrace(
                 }
                 if (!got_hist)
                 {
-                    // Pick closest-depth neighbor inside the 4-lane quad
                     float best_err = 1e30f;
                     float best_v   = v0;
                     [unroll]

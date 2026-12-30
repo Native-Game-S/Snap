@@ -1835,7 +1835,7 @@ pub fn build_geom_signature_manifest(sidecar_dir: &Path, out_tsv: &Path) -> Resu
 
     let mut lines = Vec::with_capacity(files.len() + 1);
     lines.push(
-        "# doomsday PC Native DXR Geometry Sidecar SHA-256 Manifest (filename\tsize\tmeta_sha256\tfull_sha256)"
+        "# snap PC Native DXR Geometry Sidecar SHA-256 Manifest (filename\tsize\tmeta_sha256\tfull_sha256)"
             .to_string(),
     );
     for p in &files {

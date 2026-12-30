@@ -1,5 +1,5 @@
-doomsday — License Overview & Component Boundaries
-==================================================
+Snap — License Overview & Component Boundaries
+==============================================
 
 This repository is open-source. Its core native Windows / D3D12 runtime,
 build-time PE relinker, offline asset/video/shader/PSO toolchains, Mod SDK,

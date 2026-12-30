@@ -1,5 +1,5 @@
-doomsday 原生 Windows 测试版 | AMD / NVIDIA（Wave32 修复已合入，N 卡实机待验证）
-English README: https://github.com/Native-Game-S/doomsday/blob/main/README.en.md
+snap 原生 Windows 测试版 | AMD / NVIDIA（Wave32 修复已合入，N 卡实机待验证）
+English README: https://github.com/Native-Game-S/Snap/blob/main/README.en.md
 
 准备
 需要自己的 1.0.2.1 原始文件、64 位 Windows 10 2004 (19041)+ / Windows 11（推荐 Win11 22H2+）、支持增强屏障（Enhanced Barriers）、网格着色器和 DXR 1.1 的显卡及当前显卡驱动。最低要求 12 GB 显存与 16 GB 内存（推荐 16 GB 显存 / 32 GB 内存）；8 GB 显存低于最低配置，1440p 默认画质可能因显存溢出系统内存而触发保护性终止（0xDEAD0001），建议改选 1080p 或更高显存显卡。已随包附带微软 D3D12 Agility SDK（d3d12\D3D12Core.dll，1.621.0）与 dxil.dll，无需安装 Windows SDK。建议在 SSD 上预留至少 320 GB 可用空间。
@@ -7,7 +7,7 @@ English README: https://github.com/Native-Game-S/doomsday/blob/main/README.en.md
 安装和启动
 1. 核对压缩包来源及 SHA-256，在压缩包属性里解除下载锁定，解压到独立可写目录。不要解到原件目录内，也不要覆盖旧测试版。
 2. 双击 Play.cmd，选择有 shaders.rpf 的原件目录。程序会先检查显卡和文件哈希。版本不符就停止，请把报错发回，不要改原件。转换只在本地进行，只编译显卡选中的一份着色器包。
-3. NVIDIA 会尝试为 doomsday.exe 单独建立驱动配置（实验项 0x001ABC0F，2 GiB，不改全局）。如出现 NVAPI 错误，请发回日志。首次和换驱动后会显示 PSO 编译进度；等它自动进游戏。以后仍用 Play.cmd。存档在 build\saves。
+3. NVIDIA 会尝试为 snap.exe 单独建立驱动配置（实验项 0x001ABC0F，2 GiB，不改全局）。如出现 NVAPI 错误，请发回日志。首次和换驱动后会显示 PSO 编译进度；等它自动进游戏。以后仍用 Play.cmd。存档在 build\saves。
 
 请测试
 新档开场字幕和背景是否花屏；市中心站立、步行、开车时路面和行人贴图是否闪一下；阴天和晴天过桥时看水面。记录卡顿、崩溃、异常画面的地点和时间。已知问题：水面偶尔有方块状彩色光点，尚未修复。

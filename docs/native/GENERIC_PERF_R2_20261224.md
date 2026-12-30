@@ -1,13 +1,13 @@
 # 通用性能优化 R2：CPU 主线程/渲染录制与 GPU 热点（非 ReBAR `StagedDefaultUav` + Wave32 `lane_pairs`）双卡实测报告
 
 > **日期**：2026-12-24  
-> **基线标签**：`pre-generic-perf-r2`（`dc7b802`，基于 `doomsday 0.0.8` / `v0.0.8`）  
-> **提交范围**：`96e97f0..018d804`（共 11 个原子提交，均位于私仓 `<repo>` `master`；**本轮未发版 `0.0.9`、未改动 `doomsday-public`、`<internal-notes>` 或 `hc_*`**）  
+> **基线标签**：`pre-generic-perf-r2`（`dc7b802`，基于 `snap 0.0.8` / `v0.0.8`）  
+> **提交范围**：`96e97f0..018d804`（共 11 个原子提交，均位于私仓 `<repo>` `master`；**本轮未发版 `0.0.9`、未改动 `snap-public`、`<internal-notes>` 或 `hc_*`**）  
 > **硬红线**：纯 Windows / D3D12 原生架构（**0 新增桥特征标记**、**0 GPU 厂商运行时渲染分支**、**0 画质/分辨率/RT/XSS/着色器/特效降级**、**0 强制升采样**）；本地跑测全部经 `<gpu-queue>/queue.ps1` + 隔离桌面 `WinSta0\gta6-bench` (`HDESK+PEB`) + 前后 `gpu_healthcheck 100`。  
 > **证据目录**：
 > - RX 9070 终验：`<repo>\build\runs\20261224_r2_final\rx9070\`（另 `saves_test_openworld_1209` 对照见 `build\runs\20261224_r2_a2_real\rx9070\`）
 > - RTX 4060 Ti 16 GB 终验：`<repo>\build\runs\20261224_r2_final\nv4060ti\`（含 8 趟主套 + 2 趟暖缓存 `city_clean_warm`）
-> - WARP 门禁：`<repo>\build\doomsday_native_warp_r2_hangfix_norebar_75s.log`、`build\doomsday_native_warp_r2_c2_fix_norebar_75s.log`
+> - WARP 门禁：`<repo>\build\snap_native_warp_r2_hangfix_norebar_75s.log`、`build\snap_native_warp_r2_c2_fix_norebar_75s.log`
 
 ---
 
@@ -37,7 +37,7 @@
 | 3 | `922a6d3` | 离线转换 | 同步更新 R2 双波 `shaders.rpf` / `shaders.w32.rpf` 的 `assets/pc_rpf9_signatures.tsv` |
 | 4 | `3ee7948` | 原生后端 | **Track A1**：渲染录制热路径优化（瞬态描述符环 TLS 分块申请、`cmdlist` / 间接缓冲 TLS 缓存、计数按 CL 批刷） |
 | 5 | `722884e` | 原生后端 | **Track A1 修复**：修复瞬态描述符环 TLS 256 槽分块回绕竞态（`TRANSIENT_R0_STATE` packed `AtomicU64` `wrap_epoch + cursor`） |
-| 6 | `a0e193f` | 诊断 | 补齐 `[2E]` `unmap` 范围、`[3F]` DynBLAS `postbuild`、看门狗 `up_ep`、`[DIAG_AFFINITY]` 探针与 `trim_idle_pools` 缓冲代际递增；回撤 `CallGpuOnlyUavBufHelper` 实验并重链接洁净 `doomsday.exe` |
+| 6 | `a0e193f` | 诊断 | 补齐 `[2E]` `unmap` 范围、`[3F]` DynBLAS `postbuild`、看门狗 `up_ep`、`[DIAG_AFFINITY]` 探针与 `trim_idle_pools` 缓冲代际递增；回撤 `CallGpuOnlyUavBufHelper` 实验并重链接洁净 `snap.exe` |
 | 7 | `c8d7c73` | 原生后端 | **Track A2a**：`descriptors::snapshot` 门控非剖析窗口计时、`MaybeUninit<u32>` 消除每调用 `1 KiB` 栈清零、`n == 1` 启用 `CopyDescriptorsSimple` 快速路径 |
 | 8 | `d04eadd` | 平台服务 | **Track A2b**：`runtime/platform/src/pc_audio.rs::clamp_affinity_mask` 对多核工作池掩码（`requested.count_ones() >= 2`：`0x1f00`/`0x00ff`/`0x3f00`/`0x3fff`）解锁至全 PC 可用逻辑核心，同时严格保留单核绑定（如 `0x2000` `TIME_CRITICAL` 音频混音线程）；留默认关闭回退开关 `GTA6_XBOX_AFFINITY=1` |
 | 9 | `63f91fa` | 原生后端 | **Track C2**：`runtime/native/src/buffer.rs::BufClass::StagedDefaultUav`——严格按 `!g.caps.gpu_upload_heap_supported`（`ReBAR=false`，另含默认关闭诊断开关 `GTA6_TEST_NO_REBAR=1`，**0 厂商分支**）将 `DED_KIND_UP_UAV` 主缓冲分配于原生 `DEFAULT | ALLOW_UNORDERED_ACCESS` 显存，首次 `res_map` 惰性分配持久映射 `UPLOAD` 暂存（8 个未映射缓冲占 `0 B`），`res_unmap` 经 `UploadDmaRing`（`Q_COPY_0`）批量排队 `CopyBufferRegion` 并于 `ExecuteCommandLists` 前经 `pending_upload_fence` 一次性同步；同步更新 `bridge_inventory_items.md` 51 处行号 |
@@ -53,7 +53,7 @@
 | Rust 单元测试 | **全通过** | `gta6_native --lib` **86/86**、`gta6_platform --lib` **37/37**、`pe_relinker` **33/33**、`gfx10_dxil::emit::bitcode::opt::tests` **36/36**、`gfx10_dxil --lib wave32_equiv` **5/5** |
 | 着色器双波校验 | **全通过** | Wave64 + Wave32 `25,905/25,905` `dxil.dll` 校验 `0` 错、`verify-shaders` `0` 错；Wave32 指令净减 **`-995,323`**、Wave64 `-57,197` |
 | `bridge_guard.py --check-inventory --report` | **EXIT 0** | `runtime/` **`114,811`** 行（`minidump.rs=183, native=91,769, platform=22,859`），**桥特征标记总数 = `5`**（`DepthUavBlitter: 5`，**0 新增**），虚拟盘符桥 `0`，Xbox 导出 `0`，EXE 补丁 `1,393`（`4B 354 / 5B 1393`），`R2 = 2` |
-| Wave32 WARP 75s Debug+GBV 门禁（`GTA6_TEST_NO_REBAR=1`） | **PASS (`0`)** | `doomsday_native_warp_r2_hangfix_norebar_75s.log`：`ExitCode=0`、`D3D12_DEBUG_SUMMARY total=0`、`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`、`WinSta0\gta6-bench (HDESK+PEB)` |
+| Wave32 WARP 75s Debug+GBV 门禁（`GTA6_TEST_NO_REBAR=1`） | **PASS (`0`)** | `snap_native_warp_r2_hangfix_norebar_75s.log`：`ExitCode=0`、`D3D12_DEBUG_SUMMARY total=0`、`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0`、`WinSta0\gta6-bench (HDESK+PEB)` |
 | 真卡隔离桌面与体检 | **全通过** | RX 9070（6 趟）与 RTX 4060 Ti（8 趟主套 + 2 趟暖缓存 = 10 趟）全部 `ExitCode=0`、全部 `desktop='WinSta0\gta6-bench' verified=HDESK+PEB`、全部 `PRE_HC=0 / POST_HC=0`（RX 9070 `0.02–0.03 ms PASS`）、`d3d12_errors=0` |
 
 ---

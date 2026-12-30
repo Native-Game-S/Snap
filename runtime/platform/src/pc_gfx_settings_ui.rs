@@ -458,7 +458,7 @@ static NATIVE_API: OnceLock<Option<NativeSettingsApi>> = OnceLock::new();
 fn native_api() -> Option<&'static NativeSettingsApi> {
     NATIVE_API
         .get_or_init(|| unsafe {
-            let h = GetModuleHandleA(b"doomsday_native.dll\0".as_ptr());
+            let h = GetModuleHandleA(b"snap_native.dll\0".as_ptr());
             if h.is_null() {
                 return None;
             }
@@ -1511,7 +1511,7 @@ impl GfxField {
             Self::ExpSlod4 => "Expert: Far horizon SLOD4 texture streaming distance scale (default 1.00).",
             Self::ExpSmallCull => "Expert: Small object texture culling threshold (default 1.00).",
             Self::ExpMaxUpgrades => "Expert: Maximum mipmap upgrades allowed per frame (5 to 10, default 5).",
-            Self::ActionApply => "Apply all modified Display & Graphics settings and save atomically to %LocalAppData%\\doomsday\\settings.json (Immediate, Frame Rebuild, and Restart items handled automatically).",
+            Self::ActionApply => "Apply all modified Display & Graphics settings and save atomically to %LocalAppData%\\snap\\settings.json (Immediate, Frame Rebuild, and Restart items handled automatically).",
             Self::ActionResetPage => "Restore all settings on this tab to Xbox Series X factory defaults (select \"Apply & Save\" or confirm on exit to save).",
             Self::ActionConfirmDisplay => "Confirm keeping the newly applied resolution and window mode, cancelling the 15-second auto-revert timer.",
             Self::ActionRevertDisplay => "Immediately revert to the previous monitor, window mode, and resolution.",
@@ -1621,7 +1621,7 @@ impl GfxField {
             Self::ExpSlod4 => "专家微调：极远景 SLOD4 贴图流送倍率（默认 1.00）。",
             Self::ExpSmallCull => "专家微调：小尺寸物件贴图剔除阈值（默认 1.00）。",
             Self::ExpMaxUpgrades => "专家微调：每帧允许升级至高清 Mipmap 的最大贴图数量（5 至 10，默认 5）。",
-            Self::ActionApply => "应用全部已修改的显示与画质设置并原子保存至 %LocalAppData%\\doomsday\\settings.json（即时项立即生效，帧边界项安全重建，需重启项自动提示）。",
+            Self::ActionApply => "应用全部已修改的显示与画质设置并原子保存至 %LocalAppData%\\snap\\settings.json（即时项立即生效，帧边界项安全重建，需重启项自动提示）。",
             Self::ActionResetPage => "将当前子页的全部设置恢复为 Series X 原厂默认基准（点击“应用并保存设置”或退出确认后生效并落盘）。",
             Self::ActionConfirmDisplay => "确认保留刚刚应用的新分辨率与窗口模式，立即停止 15 秒自动回退倒计时。",
             Self::ActionRevertDisplay => "立即取消新分辨率并回退至修改前的显示器、窗口模式与分辨率。",

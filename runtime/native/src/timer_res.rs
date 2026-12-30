@@ -2,10 +2,10 @@
 //! `timeEndPeriod`) with Windows 11 `ProcessPowerThrottling` opt-out and read-only
 //! `NtQueryTimerResolution` diagnostics.
 //!
-//! # Why this lives in `doomsday_native.dll` (`AGENTS.md` §2 Windows platform service)
+//! # Why this lives in `snap_native.dll` (`AGENTS.md` §2 Windows platform service)
 //! - `.gta6pc` early entry trampoline calls `gta6_native_early_init` FIRST before CRT startup,
 //!   covering BOTH normal gameplay (`safety::early_init`) AND real-exe PSO prewarm
-//!   (`doomsday.exe --prewarm-pso` -> `safety::early_init_prewarm`, which never invokes
+//!   (`snap.exe --prewarm-pso` -> `safety::early_init_prewarm`, which never invokes
 //!   `gta6_pc_early_init`).
 //! - Uses the documented, per-process reference-counted Win32 `timeBeginPeriod` / `timeEndPeriod`
 //!   API rather than undocumented `NtSetTimerResolution` (whose global non-refcounted state can

@@ -7,11 +7,11 @@
 
 ## 1. 玩家反馈与本机 1:1 复现
 
-- **玩家反馈包**：`Feedback-20261225-114448.zip`（`doomsday 0.0.12`，Win10 19045，i5-13400F，32 GB RAM，**AMD Radeon RX 6750 GRE 10GB** `0x1002:0x73ff`，RDNA2 驱动 **`32.0.21045.35002`**）。
+- **玩家反馈包**：`Feedback-20261225-114448.zip`（`snap 0.0.12`，Win10 19045，i5-13400F，32 GB RAM，**AMD Radeon RX 6750 GRE 10GB** `0x1002:0x73ff`，RDNA2 驱动 **`32.0.21045.35002`**）。
   - `OI-019` 修复后全部 `2,565 / 2,565` 计算着色器已 100% 通过，但进入 `[GM]` 阶段后连续 **5/5 次**在 `[GM] compiled 66000/93810...` 附近触发 `0xC0000005`（退出码 `0xC0000005`），SEH 黑匣子锁定 **`amdxc64.dll+0xcdef1c`**（`READ 0x0`，`RCX=0`，`R12=R15=0x24`）。
 - **本机 1:1 精确同驱动复现**：
   - 本机 RDNA2 核显 `AMD Radeon(TM) Graphics`（`DEV_13C0`）已升至与玩家完全一致的 **`32.0.21045.35002`**（`B026884\amdxc64.dll`，`82,429,312 B`，`+0xcdef1c` 处机器码逐字节一致：`48 63 01 83 f8 33 77 14 48 ba 00 00 00 00 78 90`）。
-  - 在 `build/temp/rdna2_glass_97.tsv.gz`（含全部 28 支 `BreakableGlass_AlphaPrepass_026ff189` 着色器、79 条 PSO）上经 `GTA6_DIAG_ADAPTER_DEVICE_ID=13c0` 运行 `doomsday.exe --prewarm-pso`，1:1 复现同一崩溃 `amdxc64.dll+0xcdef1c`（`blackbox_exit-20261225-123252-14648.txt`，调用栈 `#00..#09` 完全一致）。
+  - 在 `build/temp/rdna2_glass_97.tsv.gz`（含全部 28 支 `BreakableGlass_AlphaPrepass_026ff189` 着色器、79 条 PSO）上经 `GTA6_DIAG_ADAPTER_DEVICE_ID=13c0` 运行 `snap.exe --prewarm-pso`，1:1 复现同一崩溃 `amdxc64.dll+0xcdef1c`（`blackbox_exit-20261225-123252-14648.txt`，调用栈 `#00..#09` 完全一致）。
   - 独立 SEH 探针（每进程单条 PSO，Agility SDK 621）逐一测试全部 16 支 `PS_BreakableGlass_AlphaPrepass*_026ff189_Wrapped` 像素着色器：**15/16 PASS**，**仅 1 支崩溃**：
     - **`c9813e5153d20758e25abdbeff4da54f`**（`PS_BreakableGlass_AlphaPrepass_026ff189_Wrapped`，原 `21,329 B`，2,173 行 DXIL）。
   - 反汇编 `B026884\amdxc64.dll` 确认 Mesh（`0x577c30`）与 Gfx（`0x5151c8`）管线均经 `0x52cdb0 → 0x52d08d` 编译像素着色器，解释了同 PS 配对 `VS_` / `MS_VS_` / `MSNC_VS_` 均在同一处崩溃的现象。
@@ -61,7 +61,7 @@
    - RDNA2 `0x13C0`（`32.0.21045.35002`）：修复前 `CRASH 0xc0000005 amdxc64.dll+0xcdef1c` → 修复后 **`PASS hr=0x00000000`**；
    - RX 9070 `0x7550`（`32.0.32031.5009`）：修复后 **`PASS hr=0x00000000`**。
 2. **本机 RDNA2（`0x13C0`，同款驱动 `32.0.21045.35002`）真实 Step 8 全量 PSO 预热**：
-   - `doomsday.exe --prewarm-pso --fresh --wave 64 --threads 12`（完整 `gfx_pso_manifest.tsv.gz`）：
+   - `snap.exe --prewarm-pso --fresh --wave 64 --threads 12`（完整 `gfx_pso_manifest.tsv.gz`）：
    - **`PREWARM v6 DONE in 177.5s`（`ExitCode = 0`）**：**`CS = 2,565 / 2,565`、`GM = 93,810 / 93,810`（`mesh = 23,458, gfx = 70,352`），合计 `96,375 / 96,375 (100.00%)`，`store_ok = 96,375`，`load_err = 0`，`failed = 0`，`crashes = 0`**；
    - 驱动缓存实编增量 `DxcCache +1,025.50 MiB`，热重读 `cs=985/985, gm=1112/1112, miss=0, ge20ms=0 (204.4 ms)`，自检 **`PREWARM_SELFCHECK_VERDICT = PASS_FAST`（`60/60 hits, 0 miss, 0 >=20ms, 3.6 ms`）**，`remaining_device_refs = 0`。
 3. **RX 9070（`0x7550`，`32.0.32031.5009`）增量预热与 1440p 1:1 3D 验收**：

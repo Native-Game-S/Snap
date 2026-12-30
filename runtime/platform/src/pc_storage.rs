@@ -1520,7 +1520,7 @@ fn current_active_worker_cap(
     )
 }
 
-/// Notified by `doomsday_native.dll` on active-3D state edges (`true` when `draws_per_frame >= 100`
+/// Notified by `snap_native.dll` on active-3D state edges (`true` when `draws_per_frame >= 100`
 /// post-anchor, `false` on loading/transition screens). Transitions `true -> false` immediately
 /// wake all parked workers so loading & warp bursts use 100% of the worker pool.
 #[unsafe(no_mangle)]

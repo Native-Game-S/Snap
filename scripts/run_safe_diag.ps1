@@ -59,7 +59,7 @@ $p = $null
 try {
     Set-Location $AssetsDir
     Write-Host "=== Safe-Diag Launch: adapter=$Adapter cap=${Seconds}s debug=$DebugLayer gbv=$Gbv dred=0 wd=${WatchdogMs}ms ser_comp=$SerializeCompute diag_sh=$DiagShaders safe_ei=$SafeIndirect desktop=WinSta0\gta6-bench ==="
-    $p = Start-HiddenDesktopProcess -FilePath (Join-Path $AssetsDir "doomsday.exe") -WorkingDirectory $AssetsDir -LogFile (Join-Path $RepoRoot "build\safe_diag.desktop.log")
+    $p = Start-HiddenDesktopProcess -FilePath (Join-Path $AssetsDir "snap.exe") -WorkingDirectory $AssetsDir -LogFile (Join-Path $RepoRoot "build\safe_diag.desktop.log")
     $ok = $p.WaitForExit(($Seconds + 15) * 1000)
     if (-not $ok) {
         Write-Host "Process exceeded host cap -> Force terminating"
@@ -73,13 +73,13 @@ try {
 }
 
 Start-Sleep -Seconds 1
-$natLog = Join-Path $BuildDir "doomsday_native.log"
+$natLog = Join-Path $BuildDir "snap_native.log"
 if (Test-Path $natLog) {
-    Write-Host "=== doomsday_native.log ==="
+    Write-Host "=== snap_native.log ==="
     Get-Content $natLog -Tail 80
 }
-$platLog = Join-Path $BuildDir "doomsday.log"
+$platLog = Join-Path $BuildDir "snap.log"
 if (Test-Path $platLog) {
-    Write-Host "=== doomsday.log (tail 80) ==="
+    Write-Host "=== snap.log (tail 80) ==="
     Get-Content $platLog -Tail 80
 }

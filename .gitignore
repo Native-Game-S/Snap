@@ -24,3 +24,5 @@ assets/pc_rt_geom/
 assets/d3d12/
 assets/streamline/
 __pycache__/
+!tools/installer/snap_hand.png
+!tools/installer/snap_icon_128.png

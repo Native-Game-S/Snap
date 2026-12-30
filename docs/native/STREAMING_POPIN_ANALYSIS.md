@@ -25,7 +25,7 @@
 
 ### 1.3 已排除的非根因项（静态与反汇编核查）
 
-1. **RAGE 流送内存池预算未缩水**：反汇编 `assets/doomsday.exe` `0x02479690` 确认 `g_mem_stream_pool_budget (0x09c3e060) = 0x185c00000`（`6,236 MiB`），实测 `live_vm` 稳态仅 `3.1–4.5 GiB`，无预算饥饿。
+1. **RAGE 流送内存池预算未缩水**：反汇编 `assets/snap.exe` `0x02479690` 确认 `g_mem_stream_pool_budget (0x09c3e060) = 0x185c00000`（`6,236 MiB`），实测 `live_vm` 稳态仅 `3.1–4.5 GiB`，无预算饥饿。
 2. **RAGE 纹理升级速率未限流**：`0x02203440` / `0x02200a30` / `0x021f8c60` 确认 `maxTexUpgradesPerFrame (0x06849848) = 5` 为 Series X 原版值（60 fps 下墙钟速率已达 30 fps 原机的 2×），且 `pe_relinker` 既有的 `tex_stream_record_is_expired` 仅在 `Normal` 压力下延长视锥外 mip 驻留（500 ms → 6000 ms），不降低流送速度。
 3. **`CSettings` 与 Hi-Z 遮挡剔除未被破坏**：`lodScale=1.0`、`treeQuality=1`、`imposterQuality=1`、`textureStreamingQuality=1`、`gi=1`、`bvh=2`、`rt_dyn=1`、`water_ssr=1` 均与 Series X 原版一致；`tools/shader_compiler/gfx10_dxil/src/emit/lower.rs:13723` 已正确处理 Hi-Z 深度金字塔所需的 `image_gather4_l` / `image_gather4_l_o`。
 4. **原生纹理池与搬运通道无额外拷贝**：`AsyncTexStagingRing`（128 MiB）、`PlacedTexPool`（后台线程预建 16 MiB spare heap，不阻塞主/渲染线程）、`upring = 0.0M`、`BIG0 = 0`、`reup = 0`、`dyncbv = 0`、`nat_desc = (0,0,unres=0)`。
@@ -93,7 +93,7 @@
 
 - **运行时搬运量（全部终版趟次）**：`upring = 0.0M (w=0/wt=0)`、`BIG0 = 0 runtime copies`、`reup = 0/0.0ms`、`dyncbv (dc) = 0/0.0ms`、`nat_desc = (0,0,unres=0)`。
 - **D3D12 与 PSO 门禁（全部终版趟次）**：`d3d12_errors = 0`；`fg_fresh_pso = (gfx=0, mesh=0, comp=0)`、`fg_disk_hit = 0`、`cold_compile = 0`、`load_miss(fg) = 0`、含 PSO 的 `>50 ms` 帧为 `0`；`RENDER_1TO1_VERIFY`: `output=2560x1440 3d_render=2560x1440 sub_2_3_targets=0 size_changes_in_3d=0`。
-- **Wave32 WARP 75s Debug+GBV 门禁**（`build/doomsday_native_warp_stream_fix_75s.log`）：`ExitCode=0`、`D3D12_DEBUG_SUMMARY: total=0 distinct_ids=0`、`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`；已恢复 Wave64 `assets/shaders.rpf`（`682,316,480 B`）与 `pc_rpf9_signatures.tsv`，确认 `build/WARP_ONLY` 已删除。
+- **Wave32 WARP 75s Debug+GBV 门禁**（`build/snap_native_warp_stream_fix_75s.log`）：`ExitCode=0`、`D3D12_DEBUG_SUMMARY: total=0 distinct_ids=0`、`DESC_UNALIGNED_STRUCT_SUMMARY: srv=0 uav=0`；已恢复 Wave64 `assets/shaders.rpf`（`682,316,480 B`）与 `pc_rpf9_signatures.tsv`，确认 `build/WARP_ONLY` 已删除。
 - **`python tools/arch_guard/bridge_guard.py --report --check-inventory`**（`EXIT=0`）：
   - `runtime/ 总行数: 179204（minidump.rs=183, native=123495, platform=55526）`
   - `桥特征标记总数: 5`（`DepthUavBlitter: 5`，与基线完全持平，0 新增桥）

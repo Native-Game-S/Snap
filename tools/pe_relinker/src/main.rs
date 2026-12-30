@@ -31,12 +31,12 @@ mod test_harness_patches;
 use cpu_compat_patches::{CpuProfileArg, ResolvedCpuProfile};
 
 #[derive(Parser)]
-#[command(name = "pe_relinker", about = "doomsday Offline Static PE Relinker")]
+#[command(name = "pe_relinker", about = "snap Offline Static PE Relinker")]
 struct Cli {
     #[arg(long, default_value = "game_scarlett_master.exe.bak")]
     src: PathBuf,
 
-    #[arg(long, default_value = "build/doomsday.exe")]
+    #[arg(long, default_value = "build/snap.exe")]
     dst: PathBuf,
 
     /// Optional extra copy destination
@@ -94,15 +94,15 @@ pub(crate) enum TargetDll {
 impl TargetDll {
     fn filename(self) -> &'static [u8] {
         match self {
-            TargetDll::Gta6Native => b"doomsday_native.dll\0",
-            TargetDll::Gta6Platform => b"doomsday_platform.dll\0",
+            TargetDll::Gta6Native => b"snap_native.dll\0",
+            TargetDll::Gta6Platform => b"snap_platform.dll\0",
         }
     }
 
     fn display(self) -> &'static str {
         match self {
-            TargetDll::Gta6Native => "doomsday_native.dll",
-            TargetDll::Gta6Platform => "doomsday_platform.dll",
+            TargetDll::Gta6Native => "snap_native.dll",
+            TargetDll::Gta6Platform => "snap_platform.dll",
         }
     }
 }
@@ -9968,7 +9968,7 @@ fn main() -> Result<()> {
 
     // 2b. Build-time PE32+ rewiring of fiDeviceLocal Win32 read-only file-API callsites
     //     (`CreateFileW/A`, `GetFileAttributesW/A/ExW`, `FindFirstFileW/ExW`) from
-    //     `api-ms-win-core-file-*` / `kernel32.dll` IAT slots to `doomsday_platform.dll!gta6_pc_ro_*`.
+    //     `api-ms-win-core-file-*` / `kernel32.dll` IAT slots to `snap_platform.dll!gta6_pc_ro_*`.
     //     Zero runtime hooks/trampolines; skips all declarative patch sites and dead caves.
     let ro_file_iat_map = collect_win32_file_iat_slots(
         &pe,
@@ -10698,15 +10698,15 @@ fn main() -> Result<()> {
                 !XBOX_DLLS_DROPPED.iter().any(|&x| x == low),
                 "final import[{idx}] retained dropped Xbox DLL '{nm}'"
             );
-            if low == "doomsday_native.dll" {
+            if low == "snap_native.dll" {
                 saw_native = true;
-            } else if low == "doomsday_platform.dll" {
+            } else if low == "snap_platform.dll" {
                 saw_platform = true;
             }
         }
         anyhow::ensure!(
             saw_native && saw_platform,
-            "final import directory missing doomsday_native.dll ({saw_native}) or doomsday_platform.dll ({saw_platform})"
+            "final import directory missing snap_native.dll ({saw_native}) or snap_platform.dll ({saw_platform})"
         );
     }
 
@@ -11385,7 +11385,7 @@ fn main() -> Result<()> {
     println!(
         "  Sanitized {} CodeView RSDS debug record(s) -> '{}' (GUID & Age preserved)",
         rsds_sanitized,
-        std::str::from_utf8(&PC_RSDS_PDB_PATH[..PC_RSDS_PDB_PATH.len() - 1]).unwrap_or("doomsday.pdb")
+        std::str::from_utf8(&PC_RSDS_PDB_PATH[..PC_RSDS_PDB_PATH.len() - 1]).unwrap_or("snap.pdb")
     );
     verify_pc_section_table_clean(&pe, sec_tbl_off, num_sec)?;
 
@@ -11418,7 +11418,7 @@ fn main() -> Result<()> {
     }
 
     println!(
-        "Wrote {} ({:.2} MB): relinked {} gfx DLLs -> doomsday_native.dll, {} platform DLLs -> doomsday_platform.dll, {} NTUser DLLs -> USER32.dll, {} fn patches, entry {:#x} -> {:#x}",
+        "Wrote {} ({:.2} MB): relinked {} gfx DLLs -> snap_native.dll, {} platform DLLs -> snap_platform.dll, {} NTUser DLLs -> USER32.dll, {} fn patches, entry {:#x} -> {:#x}",
         cli.dst.display(),
         pe.len() as f64 / (1024.0 * 1024.0),
         relinked_native,
@@ -11435,7 +11435,7 @@ const PC_SEC_NAME_EDATA: &[u8; 8] = b".edata\0\0";
 const PC_SEC_NAME_RDATA2: &[u8; 8] = b".rdata2\0";
 const PC_SEC_NAME_DATA2: &[u8; 8] = b".data2\0\0";
 const PC_SEC_NAME_IDATA2: &[u8; 8] = b".idata2\0";
-const PC_RSDS_PDB_PATH: &[u8] = b"doomsday.pdb\0";
+const PC_RSDS_PDB_PATH: &[u8] = b"snap.pdb\0";
 const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
 
 const WIN32_FILE_IMPORT_DLLS: &[&str] = &[
@@ -11458,7 +11458,7 @@ const FI_DEVICE_RO_FILE_REWIRE: &[(&str, &str)] = &[
 
 /// Walks original PE32+ import descriptors for `api-ms-win-core-file-*` / `kernel32.dll` /
 /// `kernelbase.dll` and maps each target Win32 read-path API's exact original IAT slot RVA to
-/// its corresponding `doomsday_platform.dll!gta6_pc_ro_*` IAT slot RVA.
+/// its corresponding `snap_platform.dll!gta6_pc_ro_*` IAT slot RVA.
 /// Mutating APIs (`WriteFile`, `DeleteFileW`, `SetFileAttributesW`, etc.) are never included.
 fn collect_win32_file_iat_slots(
     pe: &[u8],
@@ -11540,7 +11540,7 @@ fn rva_inside_pdata(pdata_ranges: &[(u32, u32)], rva: u32, len: u32) -> bool {
 /// Deterministically rewrites build-time x64 RIP-relative IAT references in executable sections
 /// (`FF 15 [rip+disp32]`, `FF 25 [rip+disp32]`, and `.pdata`-bounded `48/4C 8B [rip+disp32]`)
 /// whose exact target matches an original Win32 read-path file API IAT slot, redirecting the
-/// 4-byte displacement to `doomsday_platform.dll!gta6_pc_ro_*`.
+/// 4-byte displacement to `snap_platform.dll!gta6_pc_ro_*`.
 fn rewire_fidevice_ro_file_callsites(
     pe: &mut [u8],
     opt_off: usize,
@@ -11676,7 +11676,7 @@ fn rewire_fidevice_ro_file_callsites(
 }
 
 /// Replaces Xbox Scarlett CodeView RSDS PDB paths in `DataDirectory[6]` in-place with
-/// `PC_RSDS_PDB_PATH` (`"doomsday.pdb\0"`), zeroing all trailing bytes of the original string
+/// `PC_RSDS_PDB_PATH` (`"snap.pdb\0"`), zeroing all trailing bytes of the original string
 /// and updating `IMAGE_DEBUG_DIRECTORY::SizeOfData` while preserving RSDS signature, GUID, and Age.
 fn sanitize_codeview_pdb_path(pe: &mut [u8], opt_off: usize, sections: &[Section]) -> Result<usize> {
     let dd_debug_off = opt_off + 112 + 6 * 8;
@@ -11870,7 +11870,7 @@ mod pe_metadata_tests {
         let orig_descs = vec![desc];
         let orig_desc_names = vec!["api-ms-win-core-file-l1-1-0.dll".to_string()];
 
-        // New doomsday_platform.dll IAT slots at 0x3000..0x3038
+        // New snap_platform.dll IAT slots at 0x3000..0x3038
         let mut new_iat_rvas = BTreeMap::new();
         for (i, &(_, pc_sym)) in FI_DEVICE_RO_FILE_REWIRE.iter().enumerate() {
             new_iat_rvas.insert((TargetDll::Gta6Platform, pc_sym), 0x3000u32 + (i as u32) * 8);

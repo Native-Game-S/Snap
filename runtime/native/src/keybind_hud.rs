@@ -11,7 +11,7 @@
 //!   with crisp white lit buttons, and a subtle muted `[F1] 隐藏提示` bottom row.
 //!
 //! Architecture (`AGENTS.md §2` pure Windows/D3D12 native renderer — zero Xbox bridge/translation):
-//! - Polls `doomsday_platform.dll!gta6_pc_kbm_get_hud_snapshot` once per Present frame.
+//! - Polls `snap_platform.dll!gta6_pc_kbm_get_hud_snapshot` once per Present frame.
 //!   Steady-state fast path is 2 atomics + 0 allocations + 0 CPU rasterization + 0 texture uploads.
 //! - Re-rasterizes the premultiplied `RGBA8` texture ONLY when `(generation, width, height)`
 //!   changes, compositing via a single `DrawInstanced(3, 1, 0, 0)` reusing `VS_UI_COMPOSITE` +
@@ -114,7 +114,7 @@ fn cstr_utf8(buf: &[u8]) -> &str {
 }
 
 // =============================================================================
-// 2. Lazy FFI Resolution to `doomsday_platform.dll` & Frame Polling Cache
+// 2. Lazy FFI Resolution to `snap_platform.dll` & Frame Polling Cache
 // =============================================================================
 
 type FnGetHudSnapshot = unsafe extern "system" fn(*mut PcKeybindHudSnapshotC, u64) -> u32;
@@ -123,7 +123,7 @@ type FnToggleHud = unsafe extern "system" fn() -> u8;
 fn resolve_get_snapshot_fn() -> Option<FnGetHudSnapshot> {
     static FN: OnceLock<Option<FnGetHudSnapshot>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
-        let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
         if h.is_null() {
             return None;
         }
@@ -135,7 +135,7 @@ fn resolve_get_snapshot_fn() -> Option<FnGetHudSnapshot> {
 fn resolve_toggle_fn() -> Option<FnToggleHud> {
     static FN: OnceLock<Option<FnToggleHud>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
-        let h = GetModuleHandleA(b"doomsday_platform.dll\0".as_ptr());
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
         if h.is_null() {
             return None;
         }
@@ -190,7 +190,7 @@ pub fn toggle_from_hotkey() -> bool {
     true
 }
 
-/// Polls `doomsday_platform.dll` once per Present frame and updates the cached snapshot iff its
+/// Polls `snap_platform.dll` once per Present frame and updates the cached snapshot iff its
 /// generation changed. Returns `true` iff the Keybind Guide HUD should be drawn this frame.
 pub fn poll_visible() -> bool {
     let Some(f) = resolve_get_snapshot_fn() else {

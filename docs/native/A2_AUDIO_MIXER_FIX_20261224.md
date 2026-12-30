@@ -3,7 +3,7 @@
 - **日期**：2026-12-24
 - **回滚基线**：tag `pre-a2-audio` = `90bcefc`
 - **代码提交链**（全部位于私仓 `<repo>` `master`；**本轮未推 GitHub、未发版**）：
-  1. `9d6e1cb` — **P0-1**（平台服务）：`runtime/platform/src/pc_audio.rs` SoA `FftPlan2048` / `PartConvChannel`，清除全部 `f32::mul_add`（`doomsday_platform.dll` `fmaf` 导入 = **0**），新增运行时分发 AVX2+FMA 8 宽复数 MAC + 8 宽 SoA 2048 点 FFT（带数值等价纯标量回退）及原生 2 线程异步卷积 DSP 池（复用 RAGE 原生 `ticket / status.completed` 协议、单流严格 FIFO、输入缓冲复用、停用排空零 UAF）。
+  1. `9d6e1cb` — **P0-1**（平台服务）：`runtime/platform/src/pc_audio.rs` SoA `FftPlan2048` / `PartConvChannel`，清除全部 `f32::mul_add`（`snap_platform.dll` `fmaf` 导入 = **0**），新增运行时分发 AVX2+FMA 8 宽复数 MAC + 8 宽 SoA 2048 点 FFT（带数值等价纯标量回退）及原生 2 线程异步卷积 DSP 池（复用 RAGE 原生 `ticket / status.completed` 协议、单流严格 FIFO、输入缓冲复用、停用排空零 UAF）。
   2. `4fadfac` — **P0-2**（平台服务 / EXE 改写 / 诊断）：`tools/pe_relinker/src/main.rs` + `pc_audio.rs` 落地 6 处 EXE 构建期改写——(a) `0x043a64dd` 将 `[0x09ae9988]` 由 `2` 改为 `0`，令 `MixBuffers` 内联运行于 `TIME_CRITICAL` `audMixerThreadLoop`（消除 `W#1` 卸载与每拍 `Sleep(2)` 浪费）；(b) `0x043adb63` 将混音线程栈由 `32 KiB (0x8000)` 扩至 `512 KiB (0x80000)`；(c) `0x01e95166..0x01e951bb` 接入原生 Win32 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + 有理数 Bresenham QPC 节拍追赶器 `gta6_pc_audio_mixer_pace`（`256/48024 s`、+500 ppm 晶振裕量、32 ms 追赶上限）；(d) `0x019afcea` 与 `0x01ad10ef` 接入 `gta6_pc_set_thread_group_affinity`，将越界 14 线程掩码（`0x3f00`/`0x1f00`）按真实 PC 逻辑核心集高位收敛保宽；(e) `0x043ae04b` 接入默认关闭诊断探针 `gta6_pc_diag_spatial_fill`。
   3. `66f0093` — **P1**（平台服务）：`pc_xma2.rs` 消除每帧 `Vec` 堆分配（线程局部复用 `TL_RAW_OUT`）、字节移位 `copy_bits_msb`、快速 `read_bits`、定长 21-bit 帧移位与批量输出拷贝、`MAX_POOLED_DMOS = 128`（5 条实盘引擎 XMA2 样本 0-LSB 逐位一致）；`pc_audio.rs` 复用 RAGE 原生 Opus `state 4 -> 5` 异步完成协议（`0x04e644c0`/`0x04e64b10`/`0x04eaa940`）将 `gta6_pc_opus_decode_packet` 迁至原生 2 线程异步解码池（带 `epoch` 排空保护，零 UAF、`opus-pure` PCM 逐位一致）。
   4. `d5a3f27` — **P2**（原生后端）：`runtime/native/src/pipeline.rs` 按逻辑核心数收敛 `PSO_HOT_PREWARM` 后台线程数（`<=8t → 1`，`<=12t → 2`，`>12t → (cpus/4).clamp(2, 4)`），线程优先级降至 `THREAD_PRIORITY_LOWEST (-2)`，进入 `WORLD_ANCHOR` 后辅助线程立即退役且 `<=12t` 机器单条节流 10 ms（前台冲突 8 ms）。
@@ -29,7 +29,7 @@
 | 门禁项 | 结果 | 关键证据 |
 |---|---|---|
 | Rust 单测 | **全部通过** | `gta6_platform 37/37`（`0.07s`，含 64-part AVX2+FMA vs 标量等价 `max_err < 1e-4`、异步 DSP FIFO+排空、异步 Opus `4→5`+排空、Bresenham 节拍器、亲和掩码收敛、5 条实盘 XMA2 `0-LSB`）；`gta6_native --lib 84/84`（`0.05s`）；`pe_relinker 33/33`（`0.01s`） |
-| PE `fmaf` 导入检查 | **0 命中** | `assets\doomsday_platform.dll` `total_imports=147 fma_hits=0 []` |
+| PE `fmaf` 导入检查 | **0 命中** | `assets\snap_platform.dll` `total_imports=147 fma_hits=0 []` |
 | `pe_relinker` 2-pass 确定性 | **一致** | `--cpu-profile auto` SHA256 `2EB9AD25...` (`eq=True`)；`--cpu-profile compat` SHA256 `409C036D...` |
 | `bridge_guard.py --report --check-inventory` | **exit 0** | `runtime/` `113,593` 行（`minidump=183, native=90,589, platform=22,821`），**桥特征标记 = `5`**（`DepthUavBlitter: 5`，**0 新增**），`4B 354 / 5B 1393`（+8 处音频 EXE 补丁），`R2=2` |
 | Wave32 WARP 75s Debug+GBV 门禁 | **PASS (`0`)** | 隔离桌面 `WinSta0\gta6-bench` (`HDESK+PEB`)，`D3D12_DEBUG_SUMMARY total=0`，`DESC_UNALIGNED_STRUCT_SUMMARY srv=0 uav=0` |
@@ -112,5 +112,5 @@
 
 1. **6 核 12 线程高密市中心极少数残留欠载（`~0.4%–0.5%`）**：在 RX 9070 全场景及 RTX 4060 Ti Win10 过场/驾驶中 `spatial skips` 已归 **`0`（0.000%）**；但在 RTX 4060 Ti + i5-12490F 市中心漫游高并发流式声源峰值下，RAGE 自身原生 `MixBuffers`（含 250+ 混音声道与 `drain_opus_slot` `0.86 ms/f` 关流等待）偶发单拍 `work_us` 冲至 `10–15 ms`（超过 RAGE `4,096 B` 环形缓冲约 `6–11 ms` 抖动裕量），保留 `0.425%–0.529%` 偶发单回调跳过（较修复前撕裂/慢放下降逾一个数量级，且不再拖慢过场/混音长期倍速 `0.995×–0.996×`）。后续若需进一步压至 0，可将 `drain_opus_slot` 改为非阻塞退役槽池。
 2. **离线人耳实听**：本轮自动验收运行于无声音频设备的隔离桌面 `WinSta0\gta6-bench`（通过 `audSpatialFill` 零欠载、`mix rate 1.0002×–1.0003×`、Opus/DSP/XMA2 信号 RMS/频带与单测 0-LSB / `<1e-4` 数值等价客观验证），真实音箱/耳机主观听感待后续用户可见桌面手测确认。
-3. **非音频偶发崩溃说明**：首轮 Win10 `city_clean` 出现 1 次既有非音频空指针异常 `0xc0000005 @ doomsday.exe+0x247480c`（RAGE 4096 槽退役环 `[0x075d5b50]`），最终轮 5/5 场景均未复现（全部 `EXIT=0`）。
+3. **非音频偶发崩溃说明**：首轮 Win10 `city_clean` 出现 1 次既有非音频空指针异常 `0xc0000005 @ snap.exe+0x247480c`（RAGE 4096 槽退役环 `[0x075d5b50]`），最终轮 5/5 场景均未复现（全部 `EXIT=0`）。
 4. **原始证据目录**：`<repo>\build\runs\20261224_a2_audio\{rx9070,rx9070_final,nv4060ti}`。

@@ -72,7 +72,7 @@
 | `stab_3_enter_exit_city2148` | 切 `2148` 存档重进 3D #3 + 退出 | `0` / **`0`** / **`0`** | 1/1 PNG `magenta=0` |
 | `stab_4_freeroam_185s` | **185 s 连续自由漫游（`[2..182s]` 12,446 帧）** | `0` / **`0`** / **`0`** | 首 30 s `15.75 ms (63.49 fps)` / 1% low `21.66 ms` / **`>25=0, >33.3=0`**；全程 12,446 帧 `14.46 ms (69.15 fps)` / `>25=1` / **`>33.3=0`**；4/4 PNG（`t=30/90/150/182s`）`magenta=0`，光线追踪玻璃反射/植被/人物/建筑无任何陈旧或闪烁 |
 
-> **偶发既有竞态如实记录**：在后续 30+ 趟自动化跑测中，出现 2 次非 GPU 熔断（`PRE/POST HC = 0.02 ms PASS`、`d3d12_errors = 0`）的传送瞬间（`LastTeleport phase=Warping, issued=0.09–0.15s`）CPU 异常：`city_1209_off_r2` 首跑命中 `doomsday_native.dll+0x143995`（与 `OPEN_ISSUES.md` 2026-12-24 既有留档 `doomsday.exe+0x247480c` `[0x075d5b50]` 延迟退役环空/脏虚表竞态同源，重跑全绿）、`c3_mouse_fast_ab_r3` 首跑命中 `doomsday.exe+0x1884a`（RAGE 纯 CPU `[0x084063e0]` `sysMemSimpleAllocator::Free` 堆校验 `int3`，重跑全绿）；全量 22 处补丁经反汇编复核无寄存器破坏或栈不对齐，RTX 4060 Ti 16/16 趟全程 `0` 崩溃。
+> **偶发既有竞态如实记录**：在后续 30+ 趟自动化跑测中，出现 2 次非 GPU 熔断（`PRE/POST HC = 0.02 ms PASS`、`d3d12_errors = 0`）的传送瞬间（`LastTeleport phase=Warping, issued=0.09–0.15s`）CPU 异常：`city_1209_off_r2` 首跑命中 `snap_native.dll+0x143995`（与 `OPEN_ISSUES.md` 2026-12-24 既有留档 `snap.exe+0x247480c` `[0x075d5b50]` 延迟退役环空/脏虚表竞态同源，重跑全绿）、`c3_mouse_fast_ab_r3` 首跑命中 `snap.exe+0x1884a`（RAGE 纯 CPU `[0x084063e0]` `sysMemSimpleAllocator::Free` 堆校验 `int3`，重跑全绿）；全量 22 处补丁经反汇编复核无寄存器破坏或栈不对齐，RTX 4060 Ti 16/16 趟全程 `0` 崩溃。
 
 ### 2.3 双卡 OFF vs ON 3 趟纯净（`PROF=0`）与 `PROF=1` 对照（1440p 1:1 最高画质）
 
@@ -131,8 +131,8 @@
   - `compat`: `4D5A35A86040D067616F95572534DB83C5632BE7EC16644C25977AAD0428BA49`（`1,456` 补丁，pass1 == pass2）
 - **Wave32 WARP 75 s Debug + GBV（隐藏桌面 `WinSta0\gta6-bench`）**：
   - A 包后：`ExitCode=0`, `D3D12_DEBUG_SUMMARY total=0`, `DESC_UNALIGNED srv=0 uav=0`
-  - B 包 OFF（`build/doomsday_native_warp_pkgB_off_75s.log`）：`ExitCode=0`, **`total=0`**, **`srv=0 uav=0`**
-  - B 包 ON（`build/doomsday_native_warp_pkgB_on_75s.log`）：`ExitCode=0`, **`total=0`**, **`srv=0 uav=0`**, `avg_inflight_after_present=2.000`
+  - B 包 OFF（`build/snap_native_warp_pkgB_off_75s.log`）：`ExitCode=0`, **`total=0`**, **`srv=0 uav=0`**
+  - B 包 ON（`build/snap_native_warp_pkgB_on_75s.log`）：`ExitCode=0`, **`total=0`**, **`srv=0 uav=0`**, `avg_inflight_after_present=2.000`
 - **视觉回归**：
   - 固定回归帧 `"是为了我妈才偷的"`（`t_anc=51.0s`）：A 包 `20261225_pkgA_visual_rx9070/newgame_pkgA_visual/captures/out_f27994_t51.0s.png` 与 B 包 ON `20261225_pkgB_on_rx9070/newgame_pkgB_on_visual/captures/out_f27947_t51.0s.png` 均 `2560×1440` **`magenta=0`**，逐张目检与 Xbox 参照一致；
   - 开放世界与 3 分钟漫游：RX 9070（稳定性 9/9 + OFF 6/6 + ON 9/9 + A 包 3/3 = 27/27 PNG）与 RTX 4060 Ti（A 包 2/2 + B 包 OFF/ON 4/4 = 6/6 PNG）全部 **`magenta=0`**，目检无黑块、无贴图缺失、无闪烁、无资源陈旧；

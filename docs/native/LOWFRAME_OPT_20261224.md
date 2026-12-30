@@ -2,7 +2,7 @@
 
 > **日期**：2026-12-24  
 > **仓库与基线**：`<repo>`（分支 `master`，回滚 tag **`pre-lowframe` = `7068053`**，终态代码提交 **`6394175`**，共 13 笔小步提交：`5567f40..6394175`）  
-> **状态**：**已与 `fix/kbm-bindings` 第 4 轮键鼠修复 `--no-ff` 合入 `master`（合并提交 `8f4f8d0` + 对齐修复 `badbbea`），完成合并后 RX 9070 全量回归复验，并随 `doomsday 0.0.11`（`seq=803`，tag `v0.0.11`）完成国内源与 GitHub Releases 双通道发版**  
+> **状态**：**已与 `fix/kbm-bindings` 第 4 轮键鼠修复 `--no-ff` 合入 `master`（合并提交 `8f4f8d0` + 对齐修复 `badbbea`），完成合并后 RX 9070 全量回归复验，并随 `snap 0.0.11`（`seq=803`，tag `v0.0.11`）完成国内源与 GitHub Releases 双通道发版**  
 > **架构红线**：纯 Windows / D3D12 原生，**0 新增运行时翻译/模拟桥**（`bridge_guard` 桥特征标记维持 **`5`** [`DepthUavBlitter: 5`]）、**0 厂商运行时渲染分支**、**0 画质/分辨率/RT/XSS 降级**、**不锁帧/不开 VSync**、**不放宽看门狗**。  
 > **原始证据目录**：`<repo>\build\runs\lowframe_20261224\`
 
@@ -199,7 +199,7 @@ Wave 4.5（`6394175`）落地后，经 `final_forensic` 复验：
    - `cargo test -p gta6_native`：**91 passed; 0 failed**（含新增 `AsyncTexStagingRing` 在 `pipe_mtx` 持有期间无阻塞分配单测）；
    - `cargo test -p gta6_platform`：**40 passed; 0 failed**；
    - `cargo test -p pe_relinker`：**33 passed; 0 failed**。
-2. **Wave32 WARP 75 s Debug + GBV 门禁**（`build/doomsday_native_warp_lowframe_final_75s.log`，`WinSta0\gta6-bench HDESK+PEB`）：
+2. **Wave32 WARP 75 s Debug + GBV 门禁**（`build/snap_native_warp_lowframe_final_75s.log`，`WinSta0\gta6-bench HDESK+PEB`）：
    - `ExitCode = 0`；
    - `D3D12_DEBUG_SUMMARY[WATCHDOG_MAX_SECONDS]: total=0 distinct_ids=0`；
    - `DESC_UNALIGNED_STRUCT_SUMMARY[WATCHDOG_MAX_SECONDS]: srv=0 uav=0`；

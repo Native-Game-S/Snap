@@ -1,6 +1,6 @@
 # 游戏内实时性能监控 OSD（`OSD.md`）
 
-> 本文档说明 `doomsday` 游戏内实时性能监控 OSD（MSI Afterburner / RTSS 风格）的热键、环境变量、各项指标口径、字体与渲染实现、开销实测及已知限制。
+> 本文档说明 `snap` 游戏内实时性能监控 OSD（MSI Afterburner / RTSS 风格）的热键、环境变量、各项指标口径、字体与渲染实现、开销实测及已知限制。
 > 实现位于 [`runtime/native/src/osd.rs`](../../runtime/native/src/osd.rs)、[`runtime/native/src/osd_font.rs`](../../runtime/native/src/osd_font.rs)、[`runtime/native/src/internal_shaders.rs`](../../runtime/native/src/internal_shaders.rs)、[`runtime/native/src/profile.rs`](../../runtime/native/src/profile.rs)、[`runtime/native/src/present.rs`](../../runtime/native/src/present.rs)、[`runtime/platform/src/pc_input.rs`](../../runtime/platform/src/pc_input.rs) 与 [`runtime/platform/src/pc_kbm.rs`](../../runtime/platform/src/pc_kbm.rs)。
 
 ---
@@ -8,7 +8,7 @@
 ## 1. 设计边界
 
 - **默认关闭**：启动后处于关闭态，每帧 Present 路径仅执行 1 次 `OSD_STATE.load(Ordering::Relaxed)`；未开启时不创建任何 D3D12 资源、不启动采集线程、不插入 GPU 时间戳查询。
-- **游戏内原生叠加**：直接绘制到游戏 SwapChain 后备缓冲，不新建独立窗口、不建系统托盘图标、不加设置界面、不修改启动器（`doomsday启动器.exe`）。
+- **游戏内原生叠加**：直接绘制到游戏 SwapChain 后备缓冲，不新建独立窗口、不建系统托盘图标、不加设置界面、不修改启动器（`SnapLauncher.exe`）。
 - **纯原生实现**：零 Xbox 兼容桥特征（`bridge_guard` 桥特征标记增量 `0`），零运行期着色器编译（离线 SM 6.0 DXIL），零外部字体版权或额外第三方依赖。
 - **不改变既有基准口径**：OSD 仅作实时观感监控，不替代 `frame_times_3d.tsv` 或 `tools/bench/` 跑测脚本的测量与验收统计。
 
@@ -21,13 +21,13 @@
 | 默认热键 | **`F10`**（`VK_F10 = 0x79`） | 上升沿触发开/关切换（按住不连发）。 |
 | `GTA6_OSD_HOTKEY` | `0x79` | 覆盖切换热键的虚拟键码（十六进制，带或不带 `0x` 前缀，有效范围 `0x01..0xFE`，例如 `7A` / `0x7A` 为 `F11`）。 |
 | `GTA6_OSD_START` | 关闭（未设置或 `0`） | 设为 `1` / `true` / `on` 时启动即开启 OSD（用于自动化验证与截图）。 |
-| `GTA6_OSD_LOG_SNAP` | 关闭 | 诊断开关：设为 `1` / `true` / `on` 时按 ~4 Hz 将 OSD 当前各字段数值记录到 `doomsday_native.log`（`[OSD_SNAP]`）。 |
+| `GTA6_OSD_LOG_SNAP` | 关闭 | 诊断开关：设为 `1` / `true` / `on` 时按 ~4 Hz 将 OSD 当前各字段数值记录到 `snap_native.log`（`[OSD_SNAP]`）。 |
 
 ### 输入拦截与日志
 
 1. **Win32 消息层（`present.rs`）**：在 `WndProc` 中拦截 `WM_KEYDOWN` 与 `WM_SYSKEYDOWN`（Windows 下 `F10` 走系统键消息 `WM_SYSKEYDOWN`），仅当 `lparam` bit 30 为 `0`（首次按下上升沿）时切换状态；同时吞掉对应的 `WM_KEYUP` / `WM_SYSKEYUP`，避免 `F10` 透传给 `DefWindowProcA` 激活 Win32 菜单栏导致画面暂停。
-2. **原生键鼠层（`pc_kbm.rs`）**：`KbmCollector::push_keyboard_packet` 在 Raw Input 入口吞掉 OSD 热键，不进入 RAGE `ioKeyboard` 或玩法动作；`GTA6_KBM_TEST_SCRIPT`（隔离桌面诊断脚本）已支持 `F1..F12`，脚本触发 OSD 热键时通过 `doomsday_native.dll` 导出 `gta6_native_osd_toggle` 切换并同样从游戏输入中吞掉。
-3. **日志留痕**：每次开关切换均在 `doomsday_native.log` 输出一行 `OSD: on (source=..., hotkey=0x...)` 或 `OSD: off (source=..., hotkey=0x...)`。
+2. **原生键鼠层（`pc_kbm.rs`）**：`KbmCollector::push_keyboard_packet` 在 Raw Input 入口吞掉 OSD 热键，不进入 RAGE `ioKeyboard` 或玩法动作；`GTA6_KBM_TEST_SCRIPT`（隔离桌面诊断脚本）已支持 `F1..F12`，脚本触发 OSD 热键时通过 `snap_native.dll` 导出 `gta6_native_osd_toggle` 切换并同样从游戏输入中吞掉。
+3. **日志留痕**：每次开关切换均在 `snap_native.log` 输出一行 `OSD: on (source=..., hotkey=0x...)` 或 `OSD: off (source=..., hotkey=0x...)`。
 
 ---
 
@@ -74,8 +74,8 @@ GPU   temp 63C  clk 3080MHz  pwr 252W
 
 ### 开关生命周期
 
-- **默认关闭**：`OSD_STATE == STATE_OFF`；零 D3D12 对象分配、零 `doomsday-osd-telemetry` 线程、零 PDH/ADL2 加载、零 GPU 时间戳查询。
-- **开启**：启动 `doomsday-osd-telemetry` 线程，启用 `profile::set_osd_gpu_ts_active(true)`，并在下一次 Present 时懒建渲染资源。
+- **默认关闭**：`OSD_STATE == STATE_OFF`；零 D3D12 对象分配、零 `snap-osd-telemetry` 线程、零 PDH/ADL2 加载、零 GPU 时间戳查询。
+- **开启**：启动 `snap-osd-telemetry` 线程，启用 `profile::set_osd_gpu_ts_active(true)`，并在下一次 Present 时懒建渲染资源。
 - **再次按下热键关闭**：`profile::set_osd_gpu_ts_active(false)` 立即停止后续 CL 的时间戳写入；后台采集线程在 ≤ 25 ms 内退出并释放 PDH 查询句柄、销毁 ADL2 上下文及调用 `FreeLibrary(atiadlxx.dll)`；窗口销毁（`WM_DESTROY`）时同样触发 `osd::shutdown()`。
 
 ### 自动化与 RX 9070 实机验收（`build/runs/r_osd/`）

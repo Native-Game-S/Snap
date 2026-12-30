@@ -157,7 +157,7 @@ pub(crate) fn native_anchor_elapsed_ms() -> i64 {
     type FnAnchorMs = extern "C" fn() -> i64;
     static FN: OnceLock<Option<FnAnchorMs>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let mut name_w: Vec<u16> = "doomsday_native.dll\0".encode_utf16().collect();
+        let mut name_w: Vec<u16> = "snap_native.dll\0".encode_utf16().collect();
         let h = GetModuleHandleW(name_w.as_mut_ptr());
         if h.is_null() {
             return None;
@@ -173,7 +173,7 @@ pub(crate) fn native_teleport_settled_elapsed_ms() -> i64 {
     type FnSettleMs = extern "C" fn() -> i64;
     static FN: OnceLock<Option<FnSettleMs>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let mut name_w: Vec<u16> = "doomsday_native.dll\0".encode_utf16().collect();
+        let mut name_w: Vec<u16> = "snap_native.dll\0".encode_utf16().collect();
         let h = GetModuleHandleW(name_w.as_mut_ptr());
         if h.is_null() {
             return None;
@@ -201,7 +201,7 @@ pub(crate) fn native_user_mark_hotkey_vk() -> u32 {
     type FnVk = extern "C" fn() -> u32;
     static VK: OnceLock<u32> = OnceLock::new();
     *VK.get_or_init(|| unsafe {
-        let mut name_w: Vec<u16> = "doomsday_native.dll\0".encode_utf16().collect();
+        let mut name_w: Vec<u16> = "snap_native.dll\0".encode_utf16().collect();
         let h = GetModuleHandleW(name_w.as_mut_ptr());
         if !h.is_null() {
             if let Some(p) = GetProcAddress(h, b"gta6_native_mark_hotkey_vk\0".as_ptr()) {
@@ -218,7 +218,7 @@ pub(crate) fn trigger_native_user_mark() {
     type FnTrig = extern "C" fn() -> u32;
     static FN: OnceLock<Option<FnTrig>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let mut name_w: Vec<u16> = "doomsday_native.dll\0".encode_utf16().collect();
+        let mut name_w: Vec<u16> = "snap_native.dll\0".encode_utf16().collect();
         let h = GetModuleHandleW(name_w.as_mut_ptr());
         if h.is_null() {
             return None;
@@ -767,7 +767,7 @@ pub(crate) fn native_osd_hotkey_vk() -> u32 {
     type FnVk = extern "C" fn() -> u32;
     static VK: OnceLock<u32> = OnceLock::new();
     *VK.get_or_init(|| unsafe {
-        let mut name_w: Vec<u16> = "doomsday_native.dll\0".encode_utf16().collect();
+        let mut name_w: Vec<u16> = "snap_native.dll\0".encode_utf16().collect();
         let h = GetModuleHandleW(name_w.as_mut_ptr());
         if !h.is_null() {
             if let Some(p) = GetProcAddress(h, b"gta6_native_osd_hotkey_vk\0".as_ptr()) {
@@ -785,7 +785,7 @@ pub(crate) fn toggle_native_osd() -> bool {
     type FnTog = extern "C" fn() -> u32;
     static FN: OnceLock<Option<FnTog>> = OnceLock::new();
     let f_opt = *FN.get_or_init(|| unsafe {
-        let mut name_w: Vec<u16> = "doomsday_native.dll\0".encode_utf16().collect();
+        let mut name_w: Vec<u16> = "snap_native.dll\0".encode_utf16().collect();
         let h = GetModuleHandleW(name_w.as_mut_ptr());
         if h.is_null() {
             return None;

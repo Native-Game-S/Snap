@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "id": "mod_hello",
-  "name": "doomsday 示例 Mod",
+  "name": "Snap 示例 Mod",
   "version": "1.0.0",
-  "author": "doomsday",
+  "author": "Snap",
   "description": "原创 Phase 1 示例 Mod：记录 post_init 与 3D on_world_ready 日志，验证 RVA 保护与热停用契约。",
   "entry": "mod_hello.dll",
   "api_version": 1,

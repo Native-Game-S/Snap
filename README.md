@@ -1,23 +1,23 @@
-# doomsday — Windows 原生 D3D12 移植公开仓库
+# Snap — Windows 原生 D3D12 移植公开仓库
 
 **简体中文** | [English](README.en.md)
 
-> **项目定位**：`doomsday` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
+> **项目定位**：`Snap` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.1.4c`）**：**小版本更新（洁净室 HLSL 重写 14 支光追太阳阴影着色器，根治路牌杆/铁丝网/护栏等 alpha-cutout 金属杆阴影缺失；累计 73 支洁净室源码着色器 + 完整保留 `0.1.4b` Blackwell 修复与 `0.1.4` 零桥特性）** —— ① **14 支 `rtdirectionalshadows` 洁净室 HLSL 重写（`59 -> 73` 支活跃源码着色器）**：原版 Xbox 14 支非纯不透明光追太阳阴影计算着色器在 `RayQuery::Proceed()` 中直接丢弃全部 `w0 & 0x100` (`cls=0`) alpha-cutout 候选材质（覆盖 3,509/3,514 个在线 cutout 材质，导致开启 `rt_directional_shadows >= 1` 时路牌有阴影而金属杆零阴影）；现已在离线洁净室 HLSL 中通过 `NonUniformResourceIndex` 无绑定 meshlet 索引 + 顶点 UV 重心插值采样漫反射 alpha-cutout（零补丁、零运行时桥），RX 9070 1440p 实测 `rt_dir=1/3` 杆影清晰连续，Trace 合计 `0.828 ms/f`（`+0.082 ms/f`），Wave32 WARP 75s Debug+GBV `0` 错误；② **随包内置 PSO 热集同步补齐 & 极速增量升级**：全部 14 支 `rtdirectionalshadows` 热键与新哈希写入 `pso_heavy_keys.rs`（`hot_cs_dks 1,742 -> 1,752`），RX 9070 干净首局 `rt_dir=1` 与 `city_center` 30s（`15.44 ms / 64.78 fps`）均实现 `fg_fresh_pso = 0`、`cold_compile = 0`、`fg_disk_hit = 0`；`0.1.1–0.1.4b` 老用户升级自动跳过 Steps 1–5（约 290 GB）与 Step 7，仅更新 Step 6 着色器与 Step 8 增量重编这 14 支 PSO（复用 GPL 标签 `shader-compiler-bb08888`）。
+> **当前状态（`0.1.5`）**：**正式更名 Snap 大版本更新（全面去旧名更名 Snap + 全新无限手套主界面/5.2 秒呼吸待机光效/60fps 破碎粒子特效启动器 + 73 支洁净室 HLSL 着色器全量 0-RED 性能封顶优化；老用户自动跳过约 290 GB 第 1–5 步）** —— ① **全面更名 Snap 与全新启动器**：仓库正式更名为 [`Native-Game-S/Snap`](https://github.com/Native-Game-S/Snap)，全线可执行程序与运行库更名为 `SnapLauncher.exe`、`snap.exe`、`snap_native.dll`、`snap_platform.dll`；启动器升级 Obsidian × 钛金 × 宇宙紫主题与统一静态无限手套图标，正中央圆形主按钮集成同款手套、5.2 秒呼吸待机光效及 60fps 340 粒子破碎消散特效（`394/394` 回归测试 + 隐藏桌面 `4/4` 冒烟通过）；② **73 支洁净室 HLSL 全量 0-RED 封顶优化**：14 支 `rtdirectionalshadows` 达 RDNA4 14/14 满占用并修复时域降噪半径，清零 6 份 HLSL 全部 `13/146` 项 RGA `gfx1201` RED 瓶颈（`0 RED / 0 Scratch / 0 .rodata / 0 Errors`，`69/73` 标记 `ceiling_sealed`、台账见 [`HLSL_73_OPTIMIZATION_LEDGER.md`](docs/native/HLSL_73_OPTIMIZATION_LEDGER.md)），RX 9070 1440p `city_center` 30s 同点 A/B 覆盖 Pass 提速 **`-0.435 ms/f`（`-12.1%`）**；干净首局 `16.29 ms / 61.39 fps`、`fg_fresh_pso = 0`、`cold_compile = 0`、`d3d12_errors = 0`，Wave32 WARP 75s Debug+GBV `0` 错误，`bridge_guard` 桥特征标记 `= 0`；③ **升级提示与 GPL 复用**：因可执行程序与 DLL 全面更名，`0.1.1–0.1.4c` 老用户请直接下载解压 `snap-0.1.5.zip` 并指向原有转译目录，自动跳过约 290 GB 第 1–5 步（仅刷新 Step 6/7/8；`shader_compiler.exe` 逐字节复用 GPL 标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)）。
 >
 > **开源声明（GNU GPL v3.0）**：本项目的**核心原生运行库源码（`runtime/native/`、`runtime/platform/`）与离线转译工具链源码（`tools/pe_relinker/`、`tools/rpf9_cooker/`、`tools/bink_cooker/`、`tools/pso_prewarm/`、`tools/shader_compiler/`、`tools/arch_guard/` 等）现已全面以 GNU GPL v3.0 开源**，欢迎任何人审阅源码、运行 `bridge_guard.py` 并自行从源码构建，独立验证“零运行时转发、零翻译、纯原生 D3D12”。
-> - GitHub 仓库：https://github.com/Native-Game-S/doomsday
-> - GTA HUB 镜像：https://git.gtahub.st/doomsday-native/doomsday
+> - GitHub 仓库：https://github.com/Native-Game-S/Snap
+> - GTA HUB 镜像：https://git.gtahub.st/doomsday-native/Snap
 > - **不含任何游戏资产**：本仓库仅含自研源码与文档，不包含任何原版游戏二进制、版权资产、密钥或转译产物。
 >
 > **声明**：本项目与 Rockstar Games / Take-Two Interactive 无任何关联，**不包含任何游戏原始文件、受版权保护的游戏资产或密钥**；使用者必须自备合法拥有的 Xbox Series 原版文件（版本 `1.0.2.1`）。本仓库仅用于互操作性研究与自制移植开发。
 
 
 
-本仓库是 `doomsday`（Xbox Series 版原生 Windows / D3D12 移植项目）的完整开源仓库，包含四部分内容：
+本仓库是 `Snap`（Xbox Series 版原生 Windows / D3D12 移植项目）的完整开源仓库，包含四部分内容：
 
-1. **原生运行库完整源码**（[`runtime/native/`](runtime/native/)、[`runtime/platform/`](runtime/platform/)，**GNU GPL v3.0**）：原生 D3D12 后端（`doomsday_native.dll`）与 Windows 平台服务（`doomsday_platform.dll`：音频/XMA2/Opus、原生键鼠 Raw Input、DirectStorage、存档、视频等）。
+1. **原生运行库完整源码**（[`runtime/native/`](runtime/native/)、[`runtime/platform/`](runtime/platform/)，**GNU GPL v3.0**）：原生 D3D12 后端（`snap_native.dll`）与 Windows 平台服务（`snap_platform.dll`：音频/XMA2/Opus、原生键鼠 Raw Input、DirectStorage、存档、视频等）。
 2. **完整离线转译与审计工具链**（[`tools/`](tools/)，**GNU GPL v3.0**）：构建期 PE 重链接器 `pe_relinker`、资产/纹理/签名烘焙器 `rpf9_cooker`、D3D12 硬件视频编码器 `bink_cooker`、离线着色器编译器 `shader_compiler`（`gfx10_dxil`）、PSO 预热器 `pso_prewarm`、架构守卫 `arch_guard/bridge_guard.py` 与显卡体检 `gpu_healthcheck`。
 3. **启动器 UI 壳**（[`tools/installer/`](tools/installer/)，**MIT 许可**）：WPF 单文件安装与启动器界面、硬件/磁盘检测、转译调度、自动更新与独立回归测试。
 4. **原生架构设计文档与审计清单**（[`docs/`](docs/)，**GNU GPL v3.0**）：`ABI_BOUNDARY.md`、`BRIDGE_INVENTORY.md`、`OPEN_SOURCE_AUDIT.md` 及各专项技术报告。
@@ -52,9 +52,29 @@
 
 ---
 
-## 更新公告（`0.1.4c`）
+## 更新公告（`0.1.5`）
 
-### doomsday 0.1.4c 小版本更新（洁净室 HLSL 重写 14 支光追太阳阴影着色器，根治路牌杆/铁丝网/护栏阴影缺失；活跃源码着色器增至 73 支，老用户跳过第 1–5 步与第 7 步）
+### Snap 0.1.5 大版本更新（正式更名 Snap + 无限手套主界面与破碎粒子特效 + 73 支洁净室 HLSL 全量 0-RED 性能优化）
+
+- **项目全面更名 Snap（零旧名残留）**：
+  - GitHub 仓库正式更名为 [`Native-Game-S/Snap`](https://github.com/Native-Game-S/Snap)，GTA HUB 镜像同步更名为 [`Snap`](https://git.gtahub.st/doomsday-native/Snap)；
+  - 启动器、游戏主程序、原生运行库、Mod SDK 与设置目录全线统一为 `SnapLauncher.exe`、`snap.exe`、`snap_native.dll`、`snap_platform.dll` 与 `mods_sdk/snap_mod_api.h`；
+  - **老用户升级说明**：由于主程序与核心 DLL 全面更名，已完成 `0.1.1` ~ `0.1.4c` 转译的老用户请直接下载解压 `snap-0.1.5.zip`（勿用旧版启动器在线更新），打开 `SnapLauncher.exe` 后选择原有转译目录即可**自动跳过约 290 GB 第 1–5 步大文件/纹理/视频**，仅自动执行第 6 步着色器、第 7 步主程序重链接与第 8 步增量 PSO 刷新。
+- **全新无限手套启动器界面、5.2 秒呼吸待机光效与 60fps 破碎粒子特效**：
+  - 全新设计统一静态无限手套图标（`snap.ico` / `snap_icon_128.png` / `snap_hand.png`），主界面正中央放置 `196×196` 圆形 `SNAP` 主按钮并直接使用同款手套，全界面采用 Obsidian × 钛金 × 宇宙紫配色；
+  - 待机状态新增 5 层同步 5.2 秒柔和呼吸光效（外冠、精细内环、左右双色氛围光、中心圆章呼吸光晕与指尖金光脉冲，切后台或转译期间自动暂停保持 0% 空闲 CPU）；
+  - 点击中央主按钮开始转译时触发 60fps 硬件合成 **340 粒子破碎消散特效**（7 条能量裂纹 + 双重冲击波 + 宇宙星尘漂散，`SnapDisintegrationFx.cs`）；启动器回归测试 `394/394 PASS` + 隐藏桌面冒烟 `4/4 PASS`。
+- **全部 73 支洁净室 HLSL 源码着色器 0-RED 性能封顶优化**：
+  - 优化 14 支 `rtdirectionalshadows` 着色器达成 RDNA4 `14/14` 满占用并修复时域降噪半径缩放；
+  - 针对 6 份 HLSL 源码清零全部 `13/146` 项 RGA `gfx1201` RED 瓶颈（最终 `0 RED / 0 Scratch / 0 .rodata / 0 Errors`），并将全部 73 支活跃着色器的优化状态写入 `shaders_src/manifest.toml` 与 [`docs/native/HLSL_73_OPTIMIZATION_LEDGER.md`](docs/native/HLSL_73_OPTIMIZATION_LEDGER.md)（`69` 支 `ceiling_sealed`、`4` 支 GI `minor_headroom`）；
+  - **实测验证**：RX 9070 1440p 1:1 `city_center` 30 秒同点 A/B 实测覆盖 Pass 合计由 `3.597 ms/f` 降至 `3.162 ms/f`（**`-0.435 ms/f`，提速 `-12.1%`**）；Wave32 WARP 75s Debug+GBV `0` 错误；RX 9070 干净 Step 8（`96,507/96,507 failed=0`）后干净首局 `city_center` 30s 实测 `16.29 ms / 61.39 fps`（`1% low 26.05 ms`、`fg_fresh_pso = 0`、`cold_compile = 0`、`fg_disk_hit = 0`、`d3d12_errors = 0`），`bridge_guard` 统计 `runtime/` `189,154` 行、`0` 桥特征标记。
+- **GPL-3.0 复用与致谢**：
+  - 包内 `tools/shader_compiler.exe`（`4,435,968 B`，`SHA-256 = 553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6`）与 `0.1.4b`/`0.1.4c` 逐字节一致，继续复用 GPL-3.0 源码标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)；
+  - 原生 NVIDIA DLSS / DLAA / DLSS-G / Reflex 集成持续致谢贡献者 **ENiGMiST4X**（PR `#7`）。
+
+### 历史版本摘要（`0.1.4c`）
+
+### Snap 0.1.4c 小版本更新（洁净室 HLSL 重写 14 支光追太阳阴影着色器，根治路牌杆/铁丝网/护栏阴影缺失；活跃源码着色器增至 73 支，老用户跳过第 1–5 步与第 7 步）
 
 - **洁净室 HLSL 重写全部 14 支非纯不透明 `rtdirectionalshadows` 计算着色器（零补丁、零运行时桥）**：
   - 根因：原版 Xbox `shaders.rpf` 中 14 支非纯不透明光追太阳阴影着色器在 `RayQuery::Proceed()` 候选三角形循环内仅评估平面树卡（`w1 & 0x20`）与植被（`(w0 & 7) == 3`），直接丢弃全部 `w0 & 0x100` (`cls=0`) 的 meshlet alpha-cutout 候选材质（实测覆盖 3,509 / 3,514 个在线 cutout 材质，包括打孔 U 型钢路牌杆、铁丝网、护栏），导致开启 `rt_directional_shadows >= 1` 时路牌板有阴影而金属杆完全无阴影；
@@ -64,13 +84,13 @@
   - 将全部 14 支 `rtdirectionalshadows` 的 `orig_key_hi64`（`+10 -> 1,829`）与新 `comp_prog_hash`（`+14 -> 4,730`）写入 `runtime/native/src/pso_heavy_keys.rs`；
   - 清空本机缓存/热键/种子重跑 Step 8（`96,507/96,507 failed=0`，`hot_cs_dks = 1,752`，`PASS_FAST 60/60`）后干净首局 `rt_dir=1` 与 `city_center` 实测均为 `fg_fresh_pso = 0`、`cold_compile = 0`、`fg load_miss = 0`、`fg_disk_hit = 0`、含 PSO 的 `>50 ms` 卡顿帧 `= 0`。
 - **增量升级与 GPL 复用**：
-  - 包内 `tools/shader_compiler.exe`、`tools/rpf9_cooker.exe`、`tools/bink_cooker.exe`、`tools/pe_relinker.exe` 与 `0.1.4b` 逐字节一致（复用 GPL-3.0 源码标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888)）；已完成 `0.1.1` ~ `0.1.4b` 转译的老用户升级自动跳过约 290 GB 第 1–5 步与第 7 步，仅执行第 6 步着色器与第 8 步增量重编这 14 支 PSO。
+  - 包内 `tools/shader_compiler.exe`、`tools/rpf9_cooker.exe`、`tools/bink_cooker.exe`、`tools/pe_relinker.exe` 与 `0.1.4b` 逐字节一致（复用 GPL-3.0 源码标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)）；已完成 `0.1.1` ~ `0.1.4b` 转译的老用户升级自动跳过约 290 GB 第 1–5 步与第 7 步，仅执行第 6 步着色器与第 8 步增量重编这 14 支 PSO。
 
 ### 历史版本摘要（`0.1.4b`）
 
-### doomsday 0.1.4b 热修（离线修复 NVIDIA RTX 50 系 Blackwell 驱动第 8 步 `weatherParticle` 误报 `0x8007000E` 阻断；老用户跳过第 1–5 步，第 8 步仅增量重编 1 支 PSO）
+### Snap 0.1.4b 热修（离线修复 NVIDIA RTX 50 系 Blackwell 驱动第 8 步 `weatherParticle` 误报 `0x8007000E` 阻断；老用户跳过第 1–5 步，第 8 步仅增量重编 1 支 PSO）
 
-- **离线着色器编译器修复 RTX 50 系 Blackwell 第 8 步 `E_OUTOFMEMORY (0x8007000E)`（GH #6-B，新 GPL-3.0 源码标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888)）**：
+- **离线着色器编译器修复 RTX 50 系 Blackwell 第 8 步 `E_OUTOFMEMORY (0x8007000E)`（GH #6-B，新 GPL-3.0 源码标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)）**：
   - 根因：NVIDIA Blackwell（RTX 5070 桌面/笔记本，驱动 `617.42–621.40`）Windows D3D12 驱动编译器对 LDS（`addrspace(3)`）上的 `atomicrmw sub` 及带运行时取负操作数的 `atomicrmw add`（`0 - x`、`x * -1`、`~x + 1`）确定性返回假 `E_OUTOFMEMORY (0x8007000E)`，全包 25,906 支着色器中仅 `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped`（`c0c9e96653b0afb17ad779731d444bf3`）命中；
   - 修复：在 `tools/shader_compiler/gfx10_dxil/src/emit/bitcode/opt.rs` 与 `shader.rs` 新增纯 IR 模式通用改写（无着色器哈希白名单、无厂商分支），将此类 LDS 原子减/负加统一改写为无锁 `cmpxchg` 循环（常量原子减零开销转为 `atomicrmw add -k`），同步修复 `lower.rs` 中 `ds_min_f32`/`ds_max_f32` 循环计数整数谓词 `pred::IUGE`；
   - 实测与范围核验：全量 25,906 支 W64/W32 着色器逐项比对证实**仅该 1 支着色器变化、其余 25,905 支逐字节不变**（`dxil.dll` 0 校验错误）；已通过 64 线程跨波并发测试（WARP + RX 9070 `3/3 PASS`）、Wave32 WARP 75s Debug+GBV（`D3D12_DEBUG = 0`）与 RX 9070 干净首局 Step 8（`96,507/96,507 failed=0`）及市中心 30s 1440p 1:1 稳态（`15.01 ms / 66.63 fps`，`fg_fresh_pso = 0`、`d3d12_errors = 0`）。
@@ -80,7 +100,7 @@
 
 ### 历史版本摘要（`0.1.4a`）
 
-### doomsday 0.1.4a 强制更新（修复 `0.1.4` 启动器转译/升级跨线程崩溃 + 完整保留 `0.1.4` 全部纯原生大版本特性）
+### Snap 0.1.4a 强制更新（修复 `0.1.4` 启动器转译/升级跨线程崩溃 + 完整保留 `0.1.4` 全部纯原生大版本特性）
 
 - **紧急热修（`0.1.4a` 强制升级，原 `0.1.4` 已全面下架）**：
   - 修复 `0.1.4` 启动器点击「开始转译 / 开始更新」后，后台转译线程直接访问 WPF 界面文本框触发 `Dispatcher.VerifyAccess` 跨线程异常导致全卡 100% 立即报错闪退的问题；所有已下载 `0.1.4` 的用户请立即在启动器点击「检查更新」升级至 `0.1.4a`，或重新下载 `0.1.4a` 压缩包覆盖。
@@ -104,7 +124,7 @@
 
 ### 历史版本摘要（`0.1.3b`）
 
-### doomsday 0.1.3b 热修（取消自动更新、保留手动「检查更新 / 重启更新」+ 转译旧文件清理与防重复转译，0.1.3/0.1.3a 零重译升级）
+### Snap 0.1.3b 热修（取消自动更新、保留手动「检查更新 / 重启更新」+ 转译旧文件清理与防重复转译，0.1.3/0.1.3a 零重译升级）
 
 - **取消自动更新，恢复手动「检查更新 / 重启更新」**：
   - 启动器不再于启动时自动联网检查或后台下载更新，隐藏「自动更新」开关并忽略旧配置中的 `auto_update=1`；
@@ -117,7 +137,7 @@
 
 ### 历史版本摘要（`0.1.3a`）
 
-### doomsday 0.1.3a 紧急热修（取消启动器自动更新 + 转译旧文件清理与防重复转译，0.1.3 零重译升级）
+### Snap 0.1.3a 紧急热修（取消启动器自动更新 + 转译旧文件清理与防重复转译，0.1.3 零重译升级）
 
 - **取消启动器在线自动更新**：
   - 移除启动时联网检查与交互式在线更新入口，隐藏自动更新开关、顶栏更新胶囊与检查/重启更新按钮，启动时自动清理历史 `update\` 残留缓存；后续版本请直接前往 Releases 手动下载最新压缩包解压使用。
@@ -132,9 +152,9 @@
 
 ### 历史版本摘要（`0.1.3`）
 
-### doomsday 0.1.3 更新（原生 NVIDIA DLSS/DLAA/DLSS-G/Reflex + 远景树消失与显存掉帧根治 + 车漆/`GI=3` 修复 + 24 支洁净室着色器 + 流送优化）
+### Snap 0.1.3 更新（原生 NVIDIA DLSS/DLAA/DLSS-G/Reflex + 远景树消失与显存掉帧根治 + 车漆/`GI=3` 修复 + 24 支洁净室着色器 + 流送优化）
 
-- **原生 NVIDIA DLSS / DLAA / DLSS-G 帧生成与 Reflex 低延迟（核心贡献者：[@ENiGMiST4X](https://github.com/ENiGMiST4X)，PR [#7](https://github.com/Native-Game-S/doomsday/pull/7)）**：
+- **原生 NVIDIA DLSS / DLAA / DLSS-G 帧生成与 Reflex 低延迟（核心贡献者：[@ENiGMiST4X](https://github.com/ENiGMiST4X)，PR [#7](https://github.com/Native-Game-S/Snap/pull/7)）**：
   - 特别感谢 [@ENiGMiST4X](https://github.com/ENiGMiST4X) 贡献的 NVIDIA DLSS / DLAA / DLSS-G / Reflex 原生集成工作（`Co-authored-by: ENiGMiST4X <365728740+ENiGMiST4X@users.noreply.github.com>`），我们在其基础上完成了部分架构适配与设置页整合；
   - 随包内置官方 NVIDIA Streamline v2.14.16 运行库（8 枚 DLL 与 4 份原版许可，自动同步至 `assets/streamline/`），游戏内「画质」设置页同页集成 NVIDIA DLSS/DLAA、DLSS 预设、DLSS 帧生成（含倍率）与 Reflex 低延迟，并修复实时关闭 DLSS 时在途帧竞态；
   - AMD / Intel 显卡自动隐藏 NVIDIA 专属项，保持干净的 AMD FSR 4 / FSR 3.1 与帧生成体验。
@@ -154,7 +174,7 @@
 
 ### 历史版本摘要（`0.1.2`）
 
-### doomsday 0.1.2 更新（启动器完整英文界面 + 非中文 Windows 游戏内字体热修，极速免重译升级）
+### Snap 0.1.2 更新（启动器完整英文界面 + 非中文 Windows 游戏内字体热修，极速免重译升级）
 
 - **启动器新增完整英文界面与即时语言切换**：
   - 单文件启动器内置完整双语词表（534 条中英键值），默认跟随系统 UI 语言（中文系统显示简体中文，英文及其他语言系统自动显示英文）；
@@ -163,7 +183,7 @@
   - 新增统一语言与 Scaleform 字库安全门禁（`pc_i18n.rs`）：在非 `chinese_simplified` 字库（`efigs` / 繁中 / 日 / 韩等）下，游戏内所有 PC 注入设置页（Display / Graphics / Controls / Mods）自动切换为 100% 纯 ASCII 英文，彻底消除设置页豆腐块；
   - 右侧无框情景按键提示 HUD 与着色器编译窗口标题同步双语化，并加入 `Segoe UI` + `GetGlyphIndicesW` 逐字覆盖校验与无 CJK 字体自动回退英文兜底；简体中文 Windows 保持原中文界面零回归。
 - **极速免重译升级**：
-  - 已完成 `0.1.1` 转译的老用户升级后仅更新启动器与两枚运行库（`doomsday_native.dll` / `doomsday_platform.dll`），自动跳过全部第 1–8 步（不重跑 250 GB 大文件、不重烘 `.ttpf` 纹理包、不重编着色器与 PSO 预热），直接点击开始游戏即可。
+  - 已完成 `0.1.1` 转译的老用户升级后仅更新启动器与两枚运行库（`snap_native.dll` / `snap_platform.dll`），自动跳过全部第 1–8 步（不重跑 250 GB 大文件、不重烘 `.ttpf` 纹理包、不重编着色器与 PSO 预热），直接点击开始游戏即可。
 - **已知问题（诚实说明）**：
   - **第三方中文 Mod 标题**：第三方中文 Mod 自身元数据提供的中文名称/描述在英文模式（`efigs` 字库）下仍可能因原版字库不含汉字而缺字（内置设置页、Mod 管理页固定文案与按键提示 HUD 已全部 100% 纯 ASCII 英文化、0 方块）；
   - 带「存档快照 + 15 秒原始输入复现」的新版 F9 反馈包将在后续 **`0.1.3`** 起提供；
@@ -171,7 +191,7 @@
 
 ### 历史版本摘要（`0.1.1`）
 
-### doomsday 0.1.1 更新（帧生成/超分画质与崩溃修复 + 长跑显存压力掉帧修复 + 键鼠头像高亮 + PC Native v2 纹理包）
+### Snap 0.1.1 更新（帧生成/超分画质与崩溃修复 + 长跑显存压力掉帧修复 + 键鼠头像高亮 + PC Native v2 纹理包）
 
 - **帧生成与超分画质/稳定性修复**：
   - **修复 FSR3/4 + 帧生成头发与阴影边缘 8×8 暗/灰块及黑斑（BUG `#30`）**：离线着色器完成 `ProducerRTShadowsModeB` 折叠、`RayQuery` `tmin_spec` 与单波组 LDS 屏障修复，EXE 切换至 RAGE 原生经典逐像素线性 RT 局部阴影管线并补录 4 支经典 RT shadowmask CS 热键；
@@ -191,7 +211,7 @@
 
 ### 历史版本摘要（`0.1.0`）
 
-### doomsday 0.1.0 里程碑版本（`gi=3` 全分辨率光追反射 + PSO 架构重构 + 首批 16 支源码化着色器 + NVIDIA 性能优化第 1 轮 + 键鼠 PC 重设计第 1 批）
+### Snap 0.1.0 里程碑版本（`gi=3` 全分辨率光追反射 + PSO 架构重构 + 首批 16 支源码化着色器 + NVIDIA 性能优化第 1 轮 + 键鼠 PC 重设计第 1 批）
 
 - **画质与 PSO 架构升级**：
   - **全局光照新增「极高（全分辨率 RT，`gi=3`）」可选档**：修复原版主机未完成的 `gi=3` 全分辨率光追镜面反射，默认 Series X 预设保持 `gi=1` 不变（在游戏内「画质设置」→「全局光照」切换后重启游戏生效）；
@@ -221,7 +241,7 @@
 
 ### 历史版本摘要（`0.0.18d`）
 
-### doomsday 0.0.18d 超分与帧生成版本自动识别更新（基于 0.0.18c，零重译免预热）
+### Snap 0.0.18d 超分与帧生成版本自动识别更新（基于 0.0.18c，零重译免预热）
 
 - **AMD FSR 超分与帧生成运行时版本自动识别（取消写死文案）**：
   - **背景**：随包内置的官方签名 AMD FidelityFX SDK 2.0 运行库（`upscaler 4.1.2.4555` + `framegeneration 4.0.2.4555`）在支持 FP8 WMMA 的 RDNA4 显卡（如 RX 9070）上实际已由 FFX SDK 自动创建 **FSR 4 (`4.1.2`)** 与 **ML 帧生成 (`4.0.2`)**，但此前游戏内设置页、OSD 与日志文案写死了 `AMD FSR 3.1+` / `FSR3` / `FG x2`。
@@ -236,7 +256,7 @@
 - **修复游戏中动态关闭 AMD FSR 3 帧生成或切换超分模式触发 GPU 挂死 `0xDEADD312`（`0x887A0006 DXGI_ERROR_DEVICE_HUNG`）的 P0 闪退**：
   - **根因**：UI 线程调用 `framegen::set_live_mode(Off)` 时未排空图形直连队列（`Q_DIRECT_0`）即同步执行 `ffxDestroyContext`，销毁了仍在 GPU 执行中的 FFX 内部堆/资源；同样在交换链尺寸变化与 `gta6_native_fsr_destroy` 时缺少直连队列同步排空。
   - **修复**：将 FFX 帧生成销毁延迟至 `+2` 帧 Present 边界并在 `FG_RUNTIME` 锁外排空 `Q_DIRECT_0`，同时在 `dims_changed`、`resize_swap_chain_buffers` 与 `gta6_native_fsr_destroy` 前同步等待在途 GPU 命令完成。
-- **修复在 3D 中切画质预设（如低画质 <-> 默认高画质）或开关 FSR/FG 后触发 `0xC0000005`（`doomsday.exe+0x7b5799` 空指针读）的 P0 闪退**：
+- **修复在 3D 中切画质预设（如低画质 <-> 默认高画质）或开关 FSR/FG 后触发 `0xC0000005`（`snap.exe+0x7b5799` 空指针读）的 P0 闪退**：
   - **根因**：`pc_settings.rs` 原先在 Present 线程直接硬调 `ApplyPendingSettings (0x022429d0)`，既与渲染工作线程并发竞态，又绕过了引擎 `ExecuteDeviceReset (0x02473560)` 的全部 48 个子系统重建回调（含 `cb#11 0x03292f80 -> 0x00cc38a0` 分配/释放 CSM 透明与粒子阴影 RT `[0x084dcc18]`）；此外 `NeedsReset (0x022448c0)` 漏检了 `0x59c / 0x5a0 / 0x5a9` 三个字段。
   - **修复**：改为对齐引擎原生 `RequestDeviceReset (0x02473670)` 流程，在下一安全帧边界由主循环暂停工作线程、等待 GPU 空闲并按序执行全部 48 个重置回调，同时补齐 CSM 透明/粒子阴影 RT 变更检测（RX 9070 实机 3D 4 轮连续切换验证 `ExitCode=0` 零崩溃）。
 - **优化「控制」设置页「输入设备」选择**：将原先两行独立单选合并为单一原生互斥切换器（`<键盘鼠标>` / `<手柄>`），操作更清晰直观。
@@ -247,7 +267,7 @@
 - **修复「显示设置 / 画质设置」无法切换子页且无法保存应用（导致 AMD FSR 3.1+ 超分与 AMD FSR 3 帧生成不可见）的 P0 冲突**：
   - **根因**：`0.0.18` 合并 Mod 管理页时，`pc_settings_ui.rs` 的 `RADIO_GRP_MOD_QUICK` / `RADIO_GRP_MOD_ITEM`（`10 / 11`）与 `pc_gfx_settings_ui.rs` 的 `RADIO_GRP_GFX_SUBPAGE` / `RADIO_GRP_GFX_ACTION`（`10 / 11`）发生 ID 撞号，点击「画质设置」或「应用并保存更改」均被误路由至 Mod 刷新逻辑。
   - **修复**：将显示/画质 `RADIO_GRP` 独立迁移至 `20 / 21` 并在 `gta6_pc_settings_on_radio_pressed` 提升为顶层显式 `match` 分支（编译期拦截重复常量）；同步修复切至「Mod 管理 / 控制」时的 GFX 资源清理顺序，收紧 KBM `CText` 命名空间上界至 `0x7F09_FFFF`，并新增 `test_settings_ui_namespaces_and_radio_groups_strictly_disjoint` 单元测试锁死全部 `RADIO_GRP` / 分类 / `CText` 命名空间互不重叠。
-- **极速免重译升级**：已完成 `0.0.18` / `0.0.18a` 转译的用户升级后自动跳过全部第 1–8 步（零重译、零重跑视频/着色器/PSO 预热），仅更新启动器与 `doomsday_platform.dll` 即可直接开始游戏。
+- **极速免重译升级**：已完成 `0.0.18` / `0.0.18a` 转译的用户升级后自动跳过全部第 1–8 步（零重译、零重跑视频/着色器/PSO 预热），仅更新启动器与 `snap_platform.dll` 即可直接开始游戏。
 
 ### 历史版本摘要（`0.0.18a`）
 
@@ -287,7 +307,7 @@
   - **新增 `DigitalEdgeState` 无损快速连点边沿队列**：消除 10+ Hz 狂点或帧间 `up+down` 被布尔锁存合并吞边沿的问题，同时完整保留常规长按语义（瞄准/射击/奔跑/长按退出）；
   - **RX 9070 第一章终局实机验收**：黑面罩背后擒抱 `[LMB]` 圆形白环（`321 INPUTHC_0xadeaf48c`）在 10 Hz / 5 Hz 狂点下稳定 1:1 触发上升沿（`321:78`），白环在 +1 s 即涨至 ~75% 并顺畅拉满挣脱反杀（对照持续长按负向对照：`321` 在第一段 0 次重复上升沿、+1.9 s 白环仍为空灰，仅走引擎原生慢速兜底），常规近战/暂停/自由漫游零回归。
 - **极速零重译增量升级说明**：
-  - 本热修**仅改动 `assets/doomsday_platform.dll` 与启动器/教程**，`doomsday_native.dll`、着色器、PSO 清单与主程序 `doomsday.exe` 相对 `0.0.17` 零改动；已完成 `0.0.17` 转译的用户升级后自动跳过全部第 1–8 步（零重译、零重跑 PSO 预热）即可直接游玩。
+  - 本热修**仅改动 `assets/snap_platform.dll` 与启动器/教程**，`snap_native.dll`、着色器、PSO 清单与主程序 `snap.exe` 相对 `0.0.17` 零改动；已完成 `0.0.17` 转译的用户升级后自动跳过全部第 1–8 步（零重译、零重跑 PSO 预热）即可直接游玩。
 - **已知问题（诚实说明，与 `0.0.17` 一致）**：
   - 2560×1440 1:1 最高画质下，RX 9070 稳态实测 `city_1209` **`16.32 ms (61.27 fps, >33.3=0)`**、`city_2148` **`16.44 ms (60.82 fps, >33.3=0)`**、`drive_real` **`17.91 ms (55.84 fps, >33.3=2)`**——**`drive_real` 均帧与三路线 `1% low` 倍率（`1.48×–1.63×`）仍未全线达目标线**；
   - **BUG #11 原剧情摩托追逐节点**、**键鼠 `#12/#14/#16` 原剧情点位** 及 **320 Hz 高刷 + 驱动叠加层环境** 待玩家实机复测确认；本版未追加远程 **RTX 4060 Ti** 实测；
@@ -419,7 +439,7 @@
 
 - **实机验证型号**：已在 **NVIDIA GeForce RTX 4060 Ti 16 GB + Intel Core i5-12490F + Windows 10 22H2（驱动 560.94）** 上完成全流程实机闭环验证：人物服装/皮肤黑块与面部黑膜已归零，干净 Step 8 与干净首局 PSO 内置热集预热通过（`PASS_FAST 60/60`，全程前台 PSO 加载压至 `66.9 ms`、`>=20 ms` 尖刺归零、`cold_compile=0`），过场 `1.00×` 正常倍速，本地显存约 `6.4–7.9 GiB`。
 - **1:1 原生最高画质实测性能与诚实说明**：在 1:1 内部渲染比例（零升采样、全硬件光追 GI+反射、Series X 最高画质）下，RTX 4060 Ti 16 GB 开放世界实测为 **1080p 市区约 28–32 fps / 驾驶约 25 fps，1440p 市区达 25.3–25.8 fps（`38.81–39.52 ms`）/ 驾驶约 20.3 fps，4K 约 12–14 fps**（1440p 最高画质主要受 128-bit 显存带宽限制）；建议中端 N 卡优先选择 1080p，画质调节选项与进一步优化仍在后续排期。
-- **其它型号提示**：除 RTX 4060 Ti 16 GB 外的其它 GeForce RTX 20 / 30 / 40 / 50 系列显卡（驱动 ≥ 531.18）尚未逐一实机覆盖；游玩中若遇到异常请按 `F9`，退出后在启动器点「导出日志」并在 [Issues](https://github.com/Native-Game-S/doomsday/issues) 反馈（公开上传前请自检隐私，**切勿上传任何游戏原件、存档、PSO 缓存或已转译资产**）。
+- **其它型号提示**：除 RTX 4060 Ti 16 GB 外的其它 GeForce RTX 20 / 30 / 40 / 50 系列显卡（驱动 ≥ 531.18）尚未逐一实机覆盖；游玩中若遇到异常请按 `F9`，退出后在启动器点「导出日志」并在 [Issues](https://github.com/Native-Game-S/Snap/issues) 反馈（公开上传前请自检隐私，**切勿上传任何游戏原件、存档、PSO 缓存或已转译资产**）。
 
 ### 3. Intel / 其它显卡
 
@@ -429,14 +449,14 @@
 
 ## 下载与转译使用说明
 
-1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/doomsday/releases) 下载最新正式发布包（当前为 [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)，含 `doomsday-0.0.18.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
-2. 双击 `doomsday启动器.exe`，依次指定：
+1. 前往 [**GitHub Releases**](https://github.com/Native-Game-S/Snap/releases) 下载最新正式发布包（当前为 [`v0.0.18`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.18)，含 `snap-0.0.18.zip` 与 `.sha256` 校验文件），核对 SHA-256 后解压到任意独立目录（**不要**解压到游戏原件目录内）。
+2. 双击 `SnapLauncher.exe`，依次指定：
    - **游戏本体位置**：你合法自备的 Xbox Series 原版文件目录（版本 `1.0.2.1`，程序对其严格只读）；
-   - **游戏转译目录**：独立、可写、剩余空间 **≥ 320 GB** 的固态硬盘目录（例如 `E:\doomsday`）。
+   - **游戏转译目录**：独立、可写、剩余空间 **≥ 320 GB** 的固态硬盘目录（例如 `E:\Snap`）。
 3. 点击 **开始转译**，启动器将调用发布包内附带的离线转译工具链（含开源 GPL-3.0 `tools/shader_compiler.exe` 与闭源离线工具）完成本地 8 步转换与 PSO 预热；完成后点击 **开始游戏** 即可启动。
 4. 详细操作表（原生键鼠 / Xbox 手柄 / `F9` 标记 / `F10` 性能监控 OSD）与常见故障排查见发布包根目录随附的 `使用教程.txt` 及启动器内「操作表与配置要求」弹窗。
 
-> **更新通道说明**：本仓库源码编译出的公开版启动器默认检查 GitHub Releases 更新清单（`https://github.com/Native-Game-S/doomsday/releases/latest/download/latest.json`）；也可通过启动参数 `--update-feed <url>` 或环境变量 `GTA6_UPDATE_FEED` 覆盖。自动更新仅替换启动器目录的少量文件，绝不触碰约 290 GB 的游戏转译目录与用户偏好设置。
+> **更新通道说明**：本仓库源码编译出的公开版启动器默认检查 GitHub Releases 更新清单（`https://github.com/Native-Game-S/Snap/releases/latest/download/latest.json`）；也可通过启动参数 `--update-feed <url>` 或环境变量 `GTA6_UPDATE_FEED` 覆盖。自动更新仅替换启动器目录的少量文件，绝不触碰约 290 GB 的游戏转译目录与用户偏好设置。
 
 ---
 
@@ -451,7 +471,7 @@
   - 完整 GPL-3.0 正文见 [`tools/shader_compiler/LICENSE`](tools/shader_compiler/LICENSE)，上游署名、显著修改摘要与对应源码说明见 [`tools/shader_compiler/NOTICE`](tools/shader_compiler/NOTICE)。
   - 在发布包中，`tools/shader_compiler.exe` **仅作为独立外部命令行子进程运行**，不静态或动态链接入任何其它二进制，也不共享进程地址空间。
 - **核心原生运行库与离线工具链（`runtime/`、`tools/*`、`docs/`、`scripts/`）—— GNU GPL v3.0**：
-  - 包括 `doomsday_native.dll`、`doomsday_platform.dll`、`pe_relinker.exe`、`rpf9_cooker.exe`、`bink_cooker.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`gpu_healthcheck.exe`、`r209_audit.exe`、`xm_c.dll` 与 `arch_guard` 全部源码，统一按 GNU GPL v3.0（完整正文见 [`COPYING`](COPYING)）开放阅读、修改与再分发。
+  - 包括 `snap_native.dll`、`snap_platform.dll`、`pe_relinker.exe`、`rpf9_cooker.exe`、`bink_cooker.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`gpu_healthcheck.exe`、`r209_audit.exe`、`xm_c.dll` 与 `arch_guard` 全部源码，统一按 GNU GPL v3.0（完整正文见 [`COPYING`](COPYING)）开放阅读、修改与再分发。
 - **第三方许可与微软可再分发组件**：
   - 全部宽松许可依赖（MIT / Apache-2.0 / Unlicense）与微软官方可再分发二进制（`tools/dxil.dll`、`d3d12/D3D12Core.dll` Agility SDK `1.621.0`）声明见 [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)。
 
@@ -474,8 +494,8 @@ cargo build --release --locked --workspace
 ```
 
 编译产物位于 `target/release/`：
-- `doomsday_native.dll` — 原生 D3D12 图形/内存/同步/DXR 后端
-- `doomsday_platform.dll` — Windows 原生平台服务（键鼠 Raw Input、音频/XMA2/Opus、DirectStorage、存档、视频）
+- `snap_native.dll` — 原生 D3D12 图形/内存/同步/DXR 后端
+- `snap_platform.dll` — Windows 原生平台服务（键鼠 Raw Input、音频/XMA2/Opus、DirectStorage、存档、视频）
 - `pe_relinker.exe` — 构建期游戏 EXE 重链接与原生平台替换工具
 - `rpf9_cooker.exe`、`bink_cooker.exe`、`xm_c.dll`、`shader_compiler.exe`、`shader_src_compiler.exe`、`shader_verify.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`gpu_healthcheck.exe`、`r209_audit.exe` — 离线转译、洁净室源码编译与检测工具
 
@@ -507,7 +527,7 @@ $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$HOME=home$([char]31)--remap
 cargo build --release --locked --workspace
 ```
 
-在同版本 Rust 工具链下，上述命令生成的全部 10 枚发布二进制产物（含 `doomsday_native.dll`、`doomsday_platform.dll`、`pe_relinker.exe`、`rpf9_cooker.exe`、`bink_cooker.exe`、`shader_compiler.exe`、`shader_src_compiler.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`xm_c.dll`）与 `doomsday-0.1.0.zip` 内发布产物 **逐字节 SHA-256 完全一致**（详见 [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6）。
+在同版本 Rust 工具链下，上述命令生成的全部 10 枚发布二进制产物（含 `snap_native.dll`、`snap_platform.dll`、`pe_relinker.exe`、`rpf9_cooker.exe`、`bink_cooker.exe`、`shader_compiler.exe`、`shader_src_compiler.exe`、`pso_prewarm.exe`、`adapter_probe.exe`、`xm_c.dll`）与 `snap-0.1.0.zip` 内发布产物 **逐字节 SHA-256 完全一致**（详见 [`docs/native/OPEN_SOURCE_AUDIT.md`](docs/native/OPEN_SOURCE_AUDIT.md) §6）。
 
 ---
 
@@ -515,7 +535,7 @@ cargo build --release --locked --workspace
 
 环境要求：64 位 Windows + 系统内置 `.NET Framework 4.8`（`csc.exe` 与 WPF 程序集，无需安装 Visual Studio）。
 
-#### 独立编译 `doomsday启动器.exe`（GitHub 公开版更新源）
+#### 独立编译 `SnapLauncher.exe`（GitHub 公开版更新源）
 
 ```powershell
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -528,7 +548,7 @@ $wpf = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
     /r:System.Xaml.dll `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll `
     /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll `
-    /out:doomsday启动器.exe `
+    /out:SnapLauncher.exe `
     tools\installer\Program.cs `
     tools\installer\LauncherDirectionH.cs `
     tools\installer\NvProfile.cs
@@ -590,37 +610,38 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 
 | 分发包版本 | 包内 `tools/shader_compiler.exe` SHA-256 | 对应源码 Tag | 说明 |
 |---|---|---|---|
-| `doomsday-04b9953`（`seq=670`） | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ee48bd) | 与 `04b9953` 编译期代码一致；`7ee48bd` 仅移除 `#[cfg(test)]` 单测中的本机路径，零改动发布版编译器代码。 |
-| `doomsday-ab6962c`（`seq=676`） | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ee48bd) | 同上，`tools/shader_compiler.exe` 逐字节一致。 |
-| `doomsday-fe9a88b`（`seq=680`） | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ee48bd) | 引入随包 D3D12 Agility SDK 1.621.0，`tools/shader_compiler.exe` 逐字节未变。 |
-| `doomsday-fe9eb24`（`seq=685`） | `46607B6FF56F8969FFECB02117633AD4A8AC22AD214A0EFA1B9F75A809802140` | [`shader-compiler-ff93564`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-ff93564) | 合入 Wave32 通用 lane-pair 降级与 barrier 前 early-out 剥离（`lane_pairs.rs`、`wave32_audit.rs`、`wave32_equiv_tests.rs`）。 |
-| `doomsday-bf4b935`（`seq=695`） | `8093F9530B85E85533F7F3C5E4F4D1048E6DC5C8B8D842C160FBB2EADC8074BD` | [`shader-compiler-56d553e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-56d553e) | 新增 `ei_fold::ProducerMeshTessCalcChunkOffsets` 修复间接 `DispatchMesh` 参数 `(X,0,0) -> (X,1,1)`（修复岩石与地面发黑）。 |
-| `doomsday-0.0.1`（`seq=723`，[`v0.0.1`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.1)） | `3F9D44D0E2CA2FBA578504DC78FC750572C679CF4305DFA0CDC12C9499882476` | [`shader-compiler-7fc4f72`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7fc4f72) | 补全 4K `>65535` 派发折叠、`tileY` 9-bit 位宽扩宽并修复 `lane_pairs.rs` Wave32 漏调 `apply_ei_fold`（修复 4K 底部光斑与 4K 派发）。 |
-| `doomsday-0.0.2`（`seq=730`，[`v0.0.2`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.2)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | 新增 16-bit 整数类型化缓冲通道（`typed_int.rs`）、Wave32 PS `nonUniformIndex` 与跨半波 `LKI-05` 门控、Wave32 `v_rcp_f32` IEEE 精度增强、`ds_swizzle_b32` 失活 lane 归零与 Wave32 冗余 `waveReadLaneFirst` 折叠。 |
-| `doomsday-0.0.3`（`seq=735`，[`v0.0.3`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.3)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
-| `doomsday-0.0.4`（`seq=740`，[`v0.0.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.4)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
-| `doomsday-0.0.5`（`seq=743`，[`v0.0.5`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.5)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
-| `doomsday-0.0.6`（`seq=745`，[`v0.0.6`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.6)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
-| `doomsday-0.0.7`（`seq=750`，[`v0.0.7`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.7)） | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-857219e) | 几何阶段保留非融合两步舍入 `v_mad`/`v_mac` 并为 `SV_Position` 反向切片全部浮点算术附着 `!dx.precise`（根治 NVIDIA 人物服装/皮肤 Early-Z 黑色三角块与面部黑膜）。 |
-| `doomsday-0.0.8`（`seq=766`，[`v0.0.8`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.8)） | `35701B82BA63589A3B4F295EF7BB2B8DC092A51E16D2A57DD5C32B489181B94D` | [`shader-compiler-c76541a`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c76541a) | 通用离线优化（OPT2–OPT4）：Wave32 静态安全 `max_min`/`fract` 与符号零不敏感裁剪、`lane_pairs` 守卫下沉/死半跳过/统一值单次求值，以及全量 8,765 支 Mesh Shader 动态 `setMeshOutputCounts` 与冗余 prologue `emitIndices` 消除。 |
-| `doomsday-0.0.9`（`seq=780`，[`v0.0.9`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.9)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | 通用性能优化 R2：Wave32 `lane_pairs` 深度优化（`mask_bits`/`waveAnyTrue` 折叠、原生 SM 6.6 `wave_section` 降级、支配树 `phi` 与局部守卫下沉 `sink_guarded_selects`，Wave32 指令净减 995,323 条）。 |
-| `doomsday-0.0.10`（`seq=783`，[`v0.0.10`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.10)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | `tools/shader_compiler.exe` 与 `0.0.9` 逐字节一致。 |
-| `doomsday-0.0.11`（`seq=803`，[`v0.0.11`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.11)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-10ab7fe) | `tools/shader_compiler.exe` 与 `0.0.9` 逐字节一致。 |
-| `doomsday-0.0.12`（`seq=822`，[`v0.0.12`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.12)） | `4F3DD6085ED9F7BF93ABEEE632C7BB5C75339E2136053702AE15B772AD352441` | [`shader-compiler-c0b1781`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c0b1781) | 新增通用自验证纯读决策 DAG 塌缩 pass（`dag_collapse.rs`）与显式 waterfall 循环 `getDimensions` 句柄一致性保留（`opt.rs::localize_heap_handles()`，离线修复 AMD RX 6000 / RDNA2 驱动 PBQP 预热崩溃）。 |
-| `doomsday-0.0.13`（`seq=831`，[`v0.0.13`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.13)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | 新增像素着色器非入口块隐式导数采样坐标守卫（`opt.rs::guard_sunk_input_sample_coords()`，严格 IEEE-754 逐比特恒等 `fadd -0.0`），离线根治 AMD RDNA2 驱动 `32.0.21045.35002` 第 8 步预热 `amdxc64+0xcdef1c` 空指针崩溃。 |
-| `doomsday-0.0.14`（`seq=836`，[`v0.0.14`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.14)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
-| `doomsday-0.0.15`（`seq=868`，[`v0.0.15`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.15)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
-| `doomsday-0.0.16`（`seq=881`，[`v0.0.16`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.16)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
-| `doomsday-0.0.17`（`seq=904`，[`v0.0.17`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
-| `doomsday-0.0.17a`（`seq=910`，[`v0.0.17a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.17a)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；核心源码现已全面以 GPL-3.0 开源。 |
-| `doomsday-0.0.18`（`seq=949`，[`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；全部 0.0.18 核心源码同步于 `main`/`source` 与 `v0.0.18`（GPL-3.0）。 |
-| `doomsday-0.0.18a`~`0.0.19`（`seq=953`~`967`） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致，复用 `shader-compiler-c3f61d5`。 |
-| **`doomsday-0.1.0`**（`seq=1055`，[`v0.1.0`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.0)） | `FB5FEC8BA516A7782FF6021E3F5A1AD321B458C21066439CB1F42522A1012754` | [`shader-compiler-3d13fd6`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-3d13fd6) | 新增 `sr_fullres.rs`（`gi=3` 全分辨率光追镜面反射修复，`BTreeSet` 确定性构建）与 NVIDIA 通用性能第 1 轮离线 `lane_pairs`/DXIL 优化及 `split_lds` 加固；全部 0.1.0 核心源码与首批 16 支洁净室 HLSL 源码着色器同步于 `main`/`source` 与 `v0.1.0`（GPL-3.0）。 |
-| `doomsday-0.1.1`~`0.1.2`（`seq=1083`~`1091`） | `F258E35C53328BD7A116C205C0A7455BF853AE3D9D7BE38E1B16CC18D8D6DF2D` | [`shader-compiler-afe7ad9`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-afe7ad9) | 离线修复 FSR/FG 8×8 暗块与泊松黑斑（BUG #30）及经典 RT 局部阴影，0.1.2 逐字节复用。 |
-| `doomsday-0.1.3`~`0.1.3b`（`seq=1122`~`1126`，[`v0.1.3b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.3b)） | `6345430FBAFF6FF385D2A94D27281383350400BD9D9E3BF0F1313C7035C65322` | [`shader-compiler-249288f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-249288f) | 离线修复车漆闪烁与 `GI=3` 水面反射，0.1.3a/0.1.3b 逐字节复用。 |
-| `doomsday-0.1.4a`（`seq=1201`，[`v0.1.4a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4a)） | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ae1bfb) | 仅修复启动器跨线程崩溃（原 `0.1.4` 已下架），包内 `tools/shader_compiler.exe` 及全部原生 Rust 二进制与 `0.1.4` 逐字节一致；含 `t1_material_depth.rs`（桥特征标记清零 `5 -> 0`）与 59 支洁净室 HLSL 着色器（GPL-3.0）。 |
-| `doomsday-0.1.4b`（`seq=1202`，[`v0.1.4b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4b)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888) | 新增通用 LDS 原子减/取负原子加改写无锁 `cmpxchg` 循环 Pass（`opt.rs::rewrite_lds_atomic_sub_to_cmpxchg`，修复 NVIDIA Blackwell 驱动 `0x8007000E`，全包 25,906 支中仅 `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` 1 支变化）并修复 `lower.rs` `pred::IUGE` 整数谓词（GPL-3.0）。 |
-| **`doomsday-0.1.4c`**（`seq=1205`，[`v0.1.4c`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4c)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 及全部离线工具与 `0.1.4b` 逐字节一致（复用标签 `shader-compiler-bb08888`）；新增 14 支洁净室 HLSL `rtdirectionalshadows` 着色器（活跃源码着色器 59 -> 73 支，根治金属杆/围栏 alpha-cutout 光追阴影缺失）并补齐随包内置 PSO 热集（GPL-3.0）。 |
+| `snap-04b9953`（`seq=670`） | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7ee48bd) | 与 `04b9953` 编译期代码一致；`7ee48bd` 仅移除 `#[cfg(test)]` 单测中的本机路径，零改动发布版编译器代码。 |
+| `snap-ab6962c`（`seq=676`） | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7ee48bd) | 同上，`tools/shader_compiler.exe` 逐字节一致。 |
+| `snap-fe9a88b`（`seq=680`） | `07317BA29577E866B84DAA1F21324B5DD0BF19766D862D0A46E90CBB97DC1BC4` | [`shader-compiler-7ee48bd`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7ee48bd) | 引入随包 D3D12 Agility SDK 1.621.0，`tools/shader_compiler.exe` 逐字节未变。 |
+| `snap-fe9eb24`（`seq=685`） | `46607B6FF56F8969FFECB02117633AD4A8AC22AD214A0EFA1B9F75A809802140` | [`shader-compiler-ff93564`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-ff93564) | 合入 Wave32 通用 lane-pair 降级与 barrier 前 early-out 剥离（`lane_pairs.rs`、`wave32_audit.rs`、`wave32_equiv_tests.rs`）。 |
+| `snap-bf4b935`（`seq=695`） | `8093F9530B85E85533F7F3C5E4F4D1048E6DC5C8B8D842C160FBB2EADC8074BD` | [`shader-compiler-56d553e`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-56d553e) | 新增 `ei_fold::ProducerMeshTessCalcChunkOffsets` 修复间接 `DispatchMesh` 参数 `(X,0,0) -> (X,1,1)`（修复岩石与地面发黑）。 |
+| `snap-0.0.1`（`seq=723`，[`v0.0.1`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.1)） | `3F9D44D0E2CA2FBA578504DC78FC750572C679CF4305DFA0CDC12C9499882476` | [`shader-compiler-7fc4f72`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7fc4f72) | 补全 4K `>65535` 派发折叠、`tileY` 9-bit 位宽扩宽并修复 `lane_pairs.rs` Wave32 漏调 `apply_ei_fold`（修复 4K 底部光斑与 4K 派发）。 |
+| `snap-0.0.2`（`seq=730`，[`v0.0.2`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.2)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | 新增 16-bit 整数类型化缓冲通道（`typed_int.rs`）、Wave32 PS `nonUniformIndex` 与跨半波 `LKI-05` 门控、Wave32 `v_rcp_f32` IEEE 精度增强、`ds_swizzle_b32` 失活 lane 归零与 Wave32 冗余 `waveReadLaneFirst` 折叠。 |
+| `snap-0.0.3`（`seq=735`，[`v0.0.3`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.3)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| `snap-0.0.4`（`seq=740`，[`v0.0.4`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.4)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| `snap-0.0.5`（`seq=743`，[`v0.0.5`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.5)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| `snap-0.0.6`（`seq=745`，[`v0.0.6`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.6)） | `37C6D7B49461434809C5AE935DE70AF9A54905FEC18314C3A2028EFA2AAAA7E1` | [`shader-compiler-bab088f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bab088f) | `tools/shader_compiler.exe` 与 `0.0.2` 逐字节一致。 |
+| `snap-0.0.7`（`seq=750`，[`v0.0.7`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.7)） | `DAD8C1C6EB496B49DDBBB23E2F26ED497D89DD57C9760C4A18E3563A6D6F8C81` | [`shader-compiler-857219e`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-857219e) | 几何阶段保留非融合两步舍入 `v_mad`/`v_mac` 并为 `SV_Position` 反向切片全部浮点算术附着 `!dx.precise`（根治 NVIDIA 人物服装/皮肤 Early-Z 黑色三角块与面部黑膜）。 |
+| `snap-0.0.8`（`seq=766`，[`v0.0.8`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.8)） | `35701B82BA63589A3B4F295EF7BB2B8DC092A51E16D2A57DD5C32B489181B94D` | [`shader-compiler-c76541a`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c76541a) | 通用离线优化（OPT2–OPT4）：Wave32 静态安全 `max_min`/`fract` 与符号零不敏感裁剪、`lane_pairs` 守卫下沉/死半跳过/统一值单次求值，以及全量 8,765 支 Mesh Shader 动态 `setMeshOutputCounts` 与冗余 prologue `emitIndices` 消除。 |
+| `snap-0.0.9`（`seq=780`，[`v0.0.9`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.9)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-10ab7fe) | 通用性能优化 R2：Wave32 `lane_pairs` 深度优化（`mask_bits`/`waveAnyTrue` 折叠、原生 SM 6.6 `wave_section` 降级、支配树 `phi` 与局部守卫下沉 `sink_guarded_selects`，Wave32 指令净减 995,323 条）。 |
+| `snap-0.0.10`（`seq=783`，[`v0.0.10`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.10)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-10ab7fe) | `tools/shader_compiler.exe` 与 `0.0.9` 逐字节一致。 |
+| `snap-0.0.11`（`seq=803`，[`v0.0.11`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.11)） | `0C599D694DA93F765851AE56D51CCA5C2E8E21780AEA6C65494A443907C97651` | [`shader-compiler-10ab7fe`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-10ab7fe) | `tools/shader_compiler.exe` 与 `0.0.9` 逐字节一致。 |
+| `snap-0.0.12`（`seq=822`，[`v0.0.12`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.12)） | `4F3DD6085ED9F7BF93ABEEE632C7BB5C75339E2136053702AE15B772AD352441` | [`shader-compiler-c0b1781`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c0b1781) | 新增通用自验证纯读决策 DAG 塌缩 pass（`dag_collapse.rs`）与显式 waterfall 循环 `getDimensions` 句柄一致性保留（`opt.rs::localize_heap_handles()`，离线修复 AMD RX 6000 / RDNA2 驱动 PBQP 预热崩溃）。 |
+| `snap-0.0.13`（`seq=831`，[`v0.0.13`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.13)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | 新增像素着色器非入口块隐式导数采样坐标守卫（`opt.rs::guard_sunk_input_sample_coords()`，严格 IEEE-754 逐比特恒等 `fadd -0.0`），离线根治 AMD RDNA2 驱动 `32.0.21045.35002` 第 8 步预热 `amdxc64+0xcdef1c` 空指针崩溃。 |
+| `snap-0.0.14`（`seq=836`，[`v0.0.14`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.14)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
+| `snap-0.0.15`（`seq=868`，[`v0.0.15`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.15)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
+| `snap-0.0.16`（`seq=881`，[`v0.0.16`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.16)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
+| `snap-0.0.17`（`seq=904`，[`v0.0.17`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.17)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致。 |
+| `snap-0.0.17a`（`seq=910`，[`v0.0.17a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.17a)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；核心源码现已全面以 GPL-3.0 开源。 |
+| `snap-0.0.18`（`seq=949`，[`v0.0.18`](https://github.com/Native-Game-S/Snap/releases/tag/v0.0.18)） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致；全部 0.0.18 核心源码同步于 `main`/`source` 与 `v0.0.18`（GPL-3.0）。 |
+| `snap-0.0.18a`~`0.0.19`（`seq=953`~`967`） | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-c3f61d5) | `tools/shader_compiler.exe` 与 `0.0.13` 逐字节一致，复用 `shader-compiler-c3f61d5`。 |
+| **`snap-0.1.0`**（`seq=1055`，[`v0.1.0`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.0)） | `FB5FEC8BA516A7782FF6021E3F5A1AD321B458C21066439CB1F42522A1012754` | [`shader-compiler-3d13fd6`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-3d13fd6) | 新增 `sr_fullres.rs`（`gi=3` 全分辨率光追镜面反射修复，`BTreeSet` 确定性构建）与 NVIDIA 通用性能第 1 轮离线 `lane_pairs`/DXIL 优化及 `split_lds` 加固；全部 0.1.0 核心源码与首批 16 支洁净室 HLSL 源码着色器同步于 `main`/`source` 与 `v0.1.0`（GPL-3.0）。 |
+| `snap-0.1.1`~`0.1.2`（`seq=1083`~`1091`） | `F258E35C53328BD7A116C205C0A7455BF853AE3D9D7BE38E1B16CC18D8D6DF2D` | [`shader-compiler-afe7ad9`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-afe7ad9) | 离线修复 FSR/FG 8×8 暗块与泊松黑斑（BUG #30）及经典 RT 局部阴影，0.1.2 逐字节复用。 |
+| `snap-0.1.3`~`0.1.3b`（`seq=1122`~`1126`，[`v0.1.3b`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.3b)） | `6345430FBAFF6FF385D2A94D27281383350400BD9D9E3BF0F1313C7035C65322` | [`shader-compiler-249288f`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-249288f) | 离线修复车漆闪烁与 `GI=3` 水面反射，0.1.3a/0.1.3b 逐字节复用。 |
+| `snap-0.1.4a`（`seq=1201`，[`v0.1.4a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4a)） | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7ae1bfb) | 仅修复启动器跨线程崩溃（原 `0.1.4` 已下架），包内 `tools/shader_compiler.exe` 及全部原生 Rust 二进制与 `0.1.4` 逐字节一致；含 `t1_material_depth.rs`（桥特征标记清零 `5 -> 0`）与 59 支洁净室 HLSL 着色器（GPL-3.0）。 |
+| `snap-0.1.4b`（`seq=1202`，[`v0.1.4b`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4b)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 新增通用 LDS 原子减/取负原子加改写无锁 `cmpxchg` 循环 Pass（`opt.rs::rewrite_lds_atomic_sub_to_cmpxchg`，修复 NVIDIA Blackwell 驱动 `0x8007000E`，全包 25,906 支中仅 `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` 1 支变化）并修复 `lower.rs` `pred::IUGE` 整数谓词（GPL-3.0）。 |
+| `v0.1.4c`（`seq=1205`，[`v0.1.4c`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4c)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 及全部离线工具与 `0.1.4b` 逐字节一致（复用标签 `shader-compiler-bb08888`）；新增 14 支洁净室 HLSL `rtdirectionalshadows` 着色器（活跃源码着色器 59 -> 73 支，根治金属杆/围栏 alpha-cutout 光追阴影缺失）并补齐随包内置 PSO 热集（GPL-3.0）。 |
+| **`snap-0.1.5`**（`seq=1210`，[`v0.1.5`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.5)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 与 `0.1.4b`/`0.1.4c` 逐字节一致（复用标签 `shader-compiler-bb08888`）；全面更名 Snap，新增无限手套呼吸光效与 60fps 破碎粒子特效启动器，完成 73 支洁净室 HLSL 全量 0-RED 性能优化与台账登记（GPL-3.0）。 |
 
 ---
 
@@ -630,7 +651,7 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 .
 ├── Cargo.toml                        # 完整 11-crate Rust 工作区（runtime + 全部离线工具）
 ├── Cargo.lock                        # 锁定 Rust 依赖版本，支持离线/可复现构建
-├── VERSION                           # 当前语义化版本号（0.1.4c）
+├── VERSION                           # 当前语义化版本号（0.1.5）
 ├── COPYING                           # GNU GPL v3.0 完整正文
 ├── LICENSE                           # 组件许可边界总览（核心 GPL-3.0 / 启动器 MIT）
 ├── THIRD_PARTY_NOTICES.txt           # 第三方宽松许可与微软/AMD 可再分发组件声明
@@ -640,8 +661,8 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 ├── shaders_src/                      # GNU GPL v3.0：洁净室自研 HLSL 源码着色器（59 支活跃 + manifest）
 ├── runtime/                          # GNU GPL v3.0：原生核心运行库源码
 │   ├── minidump.rs                   # 黑匣子崩溃转储辅助
-│   ├── native/                       # doomsday_native.dll（D3D12 原生图形/内存/同步/DXR/OSD）
-│   └── platform/                     # doomsday_platform.dll（原生键鼠、音频/XMA2/Opus、存储、存档）
+│   ├── native/                       # snap_native.dll（D3D12 原生图形/内存/同步/DXR/OSD）
+│   └── platform/                     # snap_platform.dll（原生键鼠、音频/XMA2/Opus、存储、存档）
 ├── tools/                            # 离线转译、审计与启动器工具链
 │   ├── pe_relinker/                  # GNU GPL v3.0：构建期 EXE 重链接与补丁脚本
 │   ├── rpf9_cooker/                  # GNU GPL v3.0：资产/纹理/签名离线烘焙器

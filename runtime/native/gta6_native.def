@@ -1,4 +1,4 @@
-LIBRARY doomsday_native
+LIBRARY snap_native
 EXPORTS
     ; Phase 0: Early safety, Watchdog & Platform Helpers
     gta6_native_early_init

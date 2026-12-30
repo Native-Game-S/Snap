@@ -3,7 +3,7 @@
   "id": "mod_fault_test",
   "name": "SEH 故障隔离测试 Mod",
   "version": "1.0.0",
-  "author": "doomsday",
+  "author": "Snap",
   "description": "仅用于 Phase 1 SEH 异常隔离验证：在 Gta6ModStart 内故意触发 0xC0000005，验证宿主拦截并继续运行。严禁随包分发。",
   "entry": "mod_fault_test.dll",
   "api_version": 1,

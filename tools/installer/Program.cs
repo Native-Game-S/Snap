@@ -897,7 +897,7 @@ namespace GTA6Launcher {
         // Verified 0.1.3b (37ea750) baseline byte counts (explicitly reflecting TTPF v2 72.730 GiB & Streamline DLLs)
         public const long SourceFullDirBytes = 224122358120L;          // 208.730 GiB (112 files; already held by player)
         public const long SourceInputsBytes = 223645480264L;           // 208.286 GiB (88 inputs.csv entries)
-        public const long LauncherZipBytes = 113447781L;               // 108.19 MiB (doomsday-0.1.3b.zip)
+        public const long LauncherZipBytes = 113447781L;               // 108.19 MiB (snap-0.1.3b.zip)
         public const long LauncherExtractedBytes = 206429139L;         // 196.87 MiB (68 entries)
         public const long ManualUpdateStagingPeakBytes = 536870912L;   // 0.50 GiB (.part + staging + 1 rollback backup)
 
@@ -921,7 +921,7 @@ namespace GTA6Launcher {
         public const long Step6ShadersFinalBytes = 682404828L;         // 0.636 GiB (shaders.rpf + emb_shaders)
         public const long Step6DxilTmpBytes = 826781204L;              // 0.77 GiB (shaders.w*.dxil.pak.pc_tmp)
         public const long Step6SrcCacheTmpBytes = 107374182L;          // 0.10 GiB (src.pak + shader_src_cache_w*)
-        public const long Step7BinariesFinalBytes = 291450000L;        // 0.271 GiB (doomsday.exe + FFX + Streamline + d3d12)
+        public const long Step7BinariesFinalBytes = 291450000L;        // 0.271 GiB (snap.exe + FFX + Streamline + d3d12)
         public const long Step7BinariesSharedLauncherBytes = 123500000L; // 0.115 GiB delta when output == launcher root
         public const long Step8BuildPsoFinalBytes = 128849019L;        // 0.12 GiB (pso_cache_w*_v6.bin + hot descs + logs)
         public const long Step8TempTransientBytes = 85899346L;         // 0.08 GiB (selfcheck + logs transient)
@@ -1338,7 +1338,7 @@ namespace GTA6Launcher {
 
         public static string FormatPreviewReport(SpaceBudgetPlan defPlan, SpaceBudgetPlan candPlan, string srcDir, string outDir) {
             var sb = new StringBuilder();
-            sb.AppendLine("=== DOOMSDAY DISK SPACE & PEAK BUDGET PREVIEW (ZERO-WRITE DRY RUN) ===");
+            sb.AppendLine("=== SNAP DISK SPACE & PEAK BUDGET PREVIEW (ZERO-WRITE DRY RUN) ===");
             sb.AppendFormat(CultureInfo.InvariantCulture, "Scenario          : {0}\n", defPlan.Scenario);
             sb.AppendFormat(CultureInfo.InvariantCulture, "SourceDir (RO)    : {0}\n", srcDir ?? "");
             sb.AppendFormat(CultureInfo.InvariantCulture, "OutputDir         : {0}\n", outDir ?? "");
@@ -2094,6 +2094,11 @@ namespace GTA6Launcher {
         }
 
         private void OnFormContentRendered(object sender, EventArgs e) {
+            string demoFxEnv = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_DEMO_FX");
+            if (string.Equals((demoFxEnv ?? "").Trim(), "1", StringComparison.Ordinal)) {
+                EnableInteractiveSnapFxDemoMode();
+                return;
+            }
             string captureDir = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_CAPTURE_DIR");
             if (string.IsNullOrWhiteSpace(captureDir)) return;
             try {
@@ -2122,6 +2127,9 @@ namespace GTA6Launcher {
                 // Capture all 7 Direction H visual states cleanly on the hidden desktop
                 InjectDemoUiStateForVerification("ready");
                 CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "01_ready.png" : "01_就绪.png"), dpiScale);
+
+                InjectDemoUiStateForVerification("shatter");
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "02b_shatter.png" : "02b_破碎特效.png"), dpiScale);
 
                 InjectDemoUiStateForVerification("converting");
                 CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "02_converting.png" : "02_转译中.png"), dpiScale);
@@ -2205,7 +2213,7 @@ namespace GTA6Launcher {
             SwitchTab(_currentTab == LauncherTab.Log ? LauncherTab.Home : LauncherTab.Log, true);
         }
 
-        internal const string UserPrefsFolderName = "doomsday";
+        internal const string UserPrefsFolderName = "Snap";
         internal static readonly string[] LegacyUserPrefsFolderNames = new string[] { "doomsdy", "GTA6NativePC" };
 
         internal static string GetLocalAppDataRootStatic() {
@@ -2361,7 +2369,7 @@ namespace GTA6Launcher {
                 string full = NormalizeDirPath(dir);
                 if (full.Length == 0 || !Directory.Exists(full)) return false;
                 string assets = Path.Combine(full, "assets");
-                if (File.Exists(Path.Combine(assets, "doomsday.exe"))) return true;
+                if (File.Exists(Path.Combine(assets, "snap.exe"))) return true;
                 if (File.Exists(Path.Combine(assets, "pc_rpf9_signatures.tsv"))) return true;
                 if (File.Exists(Path.Combine(assets, "levels.rpf"))) return true;
                 if (File.Exists(Path.Combine(assets, "shaders.rpf"))) return true;
@@ -2385,7 +2393,7 @@ namespace GTA6Launcher {
             int score = 0;
             try {
                 string assets = Path.Combine(dir, "assets");
-                if (File.Exists(Path.Combine(assets, "doomsday.exe"))) score += 100;
+                if (File.Exists(Path.Combine(assets, "snap.exe"))) score += 100;
                 if (File.Exists(Path.Combine(assets, "pc_rpf9_signatures.tsv"))) score += 50;
                 if (File.Exists(Path.Combine(assets, "levels.rpf"))) score += 40;
                 if (File.Exists(Path.Combine(assets, "shaders.rpf"))) score += 20;
@@ -2436,7 +2444,7 @@ namespace GTA6Launcher {
             consider(savedLastOutputDir);
             consider(launcherRootDir);
 
-            // 2. Check parent & sibling folders around the launcher package (e.g. D:\doomsday-0.1.2 next to D:\doomsday-0.1.3)
+            // 2. Check parent & sibling folders around the launcher package (e.g. D:\snap-0.1.2 next to D:\snap-0.1.3)
             try {
                 if (!string.IsNullOrEmpty(launcherRootDir)) {
                     string parent = Path.GetDirectoryName(launcherRootDir);
@@ -2537,7 +2545,7 @@ namespace GTA6Launcher {
                 // 2. Obsolete legacy binaries/intermediates in assets\ root (never touches valid cooked .rpf/.ttpf/DLLs)
                 string[] obsoleteAssets = new string[] {
                     "gta6_win.exe", "gta6_win.dll", "gta6_win.pdb",
-                    "doomsday_native.pdb", "doomsday_platform.pdb",
+                    "snap_native.pdb", "snap_platform.pdb",
                     "shaders.dxil.pak", "shaders.w64.dxil.pak", "shaders.w32.dxil.pak",
                     "shaders.w64.src.pak", "shaders.w32.src.pak",
                     "shaders.w32.rpf", "shaders.w64.rpf"
@@ -2684,7 +2692,7 @@ namespace GTA6Launcher {
                             existingStepBytes[5] += sz;
                         } else if (low.Equals("shaders.rpf", StringComparison.Ordinal)) {
                             existingStepBytes[6] += sz;
-                        } else if (low.Equals("doomsday.exe", StringComparison.Ordinal) ||
+                        } else if (low.Equals("snap.exe", StringComparison.Ordinal) ||
                                    low.EndsWith(".dll", StringComparison.Ordinal) ||
                                    low.StartsWith("streamline/", StringComparison.Ordinal) ||
                                    low.StartsWith("d3d12/", StringComparison.Ordinal)) {
@@ -2779,7 +2787,7 @@ namespace GTA6Launcher {
             string norm = NormalizeDirPath(oldOutputDir);
             string assets = Path.Combine(norm, "assets");
             string build = Path.Combine(norm, "build");
-            bool isLauncherPkgDir = File.Exists(Path.Combine(norm, "doomsday启动器.exe")) ||
+            bool isLauncherPkgDir = File.Exists(Path.Combine(norm, "SnapLauncher.exe")) ||
                                     Directory.Exists(Path.Combine(norm, "tools"));
 
             // Remove cooked assets\ (NEVER touches build\saves or build\playtests!
@@ -2792,8 +2800,8 @@ namespace GTA6Launcher {
                     } catch { }
                 } else {
                     var keepFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-                        "doomsday_native.dll",
-                        "doomsday_platform.dll",
+                        "snap_native.dll",
+                        "snap_platform.dll",
                         "amd_fidelityfx_loader_dx12.dll",
                         "amd_fidelityfx_upscaler_dx12.dll",
                         "amd_fidelityfx_framegeneration_dx12.dll"
@@ -2881,9 +2889,9 @@ namespace GTA6Launcher {
                     }
                 }
                 if (!string.IsNullOrEmpty(bestDriveRoot)) {
-                    string cand = Path.Combine(bestDriveRoot, "doomsday");
+                    string cand = Path.Combine(bestDriveRoot, "Snap");
                     if (!IsPathOverlapping(cand, excludeSourceDir)) return cand;
-                    cand = Path.Combine(bestDriveRoot, "doomsday-pc");
+                    cand = Path.Combine(bestDriveRoot, "snap-pc");
                     if (!IsPathOverlapping(cand, excludeSourceDir)) return cand;
                 }
             } catch { }
@@ -3131,7 +3139,7 @@ namespace GTA6Launcher {
             }
             string srcAssets = NormalizeDirPath(pkgAssetsDir);
             string dstAssets = NormalizeDirPath(dstAssetsDir);
-            string[] requiredDlls = new string[] { "doomsday_native.dll", "doomsday_platform.dll" };
+            string[] requiredDlls = new string[] { "snap_native.dll", "snap_platform.dll" };
             string[] optionalDlls = new string[] {
                 "amd_fidelityfx_loader_dx12.dll",
                 "amd_fidelityfx_upscaler_dx12.dll",
@@ -3704,10 +3712,10 @@ namespace GTA6Launcher {
         internal const int MaxDisplayWidth = 7680;
         internal const int MaxDisplayHeight = 4320;
 #if GITHUB_RELEASE
-        internal const string DefaultUpdateFeedUrl = "https://github.com/Native-Game-S/doomsday/releases/latest/download/latest.json";
+        internal const string DefaultUpdateFeedUrl = "https://github.com/Native-Game-S/Snap/releases/latest/download/latest.json";
 #else
         // Public open-source edition defaults exclusively to the GitHub Releases feed.
-        internal const string DefaultUpdateFeedUrl = "https://github.com/Native-Game-S/doomsday/releases/latest/download/latest.json";
+        internal const string DefaultUpdateFeedUrl = "https://github.com/Native-Game-S/Snap/releases/latest/download/latest.json";
 #endif
         private static readonly string[] RetiredLegacyDefaultFeedUrls = new string[0];
 
@@ -4674,7 +4682,7 @@ namespace GTA6Launcher {
             try {
                 req = (HttpWebRequest)WebRequest.Create(reqUrl);
                 req.Method = "GET";
-                req.UserAgent = "doomsdayLauncher/1.0";
+                req.UserAgent = "SnapLauncher/1.0";
                 req.Timeout = Math.Max(500, connectTimeoutMs);
                 req.ReadWriteTimeout = Math.Max(1000, totalTimeoutMs);
                 req.CachePolicy = new HttpRequestCachePolicy(HttpRequestCacheLevel.NoCacheNoStore);
@@ -4748,7 +4756,7 @@ namespace GTA6Launcher {
 
                 var req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "GET";
-                req.UserAgent = "doomsdayLauncher/1.0";
+                req.UserAgent = "SnapLauncher/1.0";
                 req.Timeout = Math.Max(1000, connectTimeoutMs);
                 req.ReadWriteTimeout = Math.Max(2000, readTimeoutMs);
                 req.CachePolicy = new HttpRequestCachePolicy(HttpRequestCacheLevel.NoCacheNoStore);
@@ -4817,11 +4825,11 @@ namespace GTA6Launcher {
         }
 
         private static readonly string[] RequiredPackageFiles = new string[] {
-            "doomsday启动器.exe",
+            "SnapLauncher.exe",
             "version.txt",
             "使用教程.txt",
-            "assets/doomsday_native.dll",
-            "assets/doomsday_platform.dll",
+            "assets/snap_native.dll",
+            "assets/snap_platform.dll",
             "d3d12/D3D12Core.dll",
             "scripts/inputs.csv",
             "scripts/gfx_pso_manifest.tsv.gz",
@@ -4876,7 +4884,7 @@ namespace GTA6Launcher {
         }
 
         internal static bool IsAllowedPackageMemberStatic(string normalizedRel) {
-            if (string.Equals(normalizedRel, "doomsday启动器.exe", StringComparison.OrdinalIgnoreCase) ||
+            if (string.Equals(normalizedRel, "SnapLauncher.exe", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(normalizedRel, "version.txt", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(normalizedRel, "使用教程.txt", StringComparison.OrdinalIgnoreCase)) {
                 return true;
@@ -5005,7 +5013,7 @@ namespace GTA6Launcher {
             string rootFull = Path.GetFullPath(rootDir).TrimEnd('\\', '/');
             string stageFull = Path.GetFullPath(stagingDir).TrimEnd('\\', '/');
 
-            // Gather relative paths; replace non-EXE files first, doomsday启动器.exe second-to-last, version.txt last.
+            // Gather relative paths; replace non-EXE files first, SnapLauncher.exe second-to-last, version.txt last.
             var relFiles = new List<string>();
             foreach (string f in Directory.GetFiles(stageFull, "*", SearchOption.AllDirectories)) {
                 string rel = f.Substring(stageFull.Length + 1).Replace('\\', '/');
@@ -5017,9 +5025,9 @@ namespace GTA6Launcher {
             }
             relFiles.Sort(delegate(string a, string b) {
                 int pa = string.Equals(a, "version.txt", StringComparison.OrdinalIgnoreCase) ? 2
-                    : (string.Equals(a, "doomsday启动器.exe", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                    : (string.Equals(a, "SnapLauncher.exe", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
                 int pb = string.Equals(b, "version.txt", StringComparison.OrdinalIgnoreCase) ? 2
-                    : (string.Equals(b, "doomsday启动器.exe", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                    : (string.Equals(b, "SnapLauncher.exe", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
                 if (pa != pb) return pa.CompareTo(pb);
                 return StringComparer.OrdinalIgnoreCase.Compare(a, b);
             });
@@ -5355,7 +5363,7 @@ namespace GTA6Launcher {
                 _stagedDir = null;
             }
 
-            string newExe = Path.Combine(_rootDir, "doomsday启动器.exe");
+            string newExe = Path.Combine(_rootDir, "SnapLauncher.exe");
             try {
                 var psi = new ProcessStartInfo();
                 psi.FileName = newExe;
@@ -6004,7 +6012,7 @@ namespace GTA6Launcher {
             return true;
         }
 
-        /// Runs strictly read-only preflight before launching doomsday.exe when RO reuse is active.
+        /// Runs strictly read-only preflight before launching snap.exe when RO reuse is active.
         /// Default independent installs return true with resolvedSourceRoDir == null (zero source dependency).
         internal static bool PreflightValidateRoReuseBeforeLaunchStatic(
             string assetsDir,
@@ -6486,12 +6494,12 @@ namespace GTA6Launcher {
                 if (dlg.ShowDialog(new WpfOwnerWindow(this)) == WinForms.DialogResult.OK) {
                     _outputAutoRecommended = false;
                     string chosen = dlg.SelectedPath;
-                    // If user picked a bare drive root like D:\, automatically append doomsday so root isn't polluted
+                    // If user picked a bare drive root like D:\, automatically append snap so root isn't polluted
                     try {
                         string norm = NormalizeDirPath(chosen);
                         string root = Path.GetPathRoot(norm);
                         if (!string.IsNullOrEmpty(root) && string.Equals(norm.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) {
-                            chosen = Path.Combine(root, "doomsday");
+                            chosen = Path.Combine(root, "Snap");
                         }
                     } catch { }
                     _txtOutput.Text = chosen;
@@ -6584,7 +6592,7 @@ namespace GTA6Launcher {
             if (string.Equals(outFull.TrimEnd('\\'), driveRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) {
                 ResetOutputPaths();
                 if (_lblOutputDriveBadge != null) _lblOutputDriveBadge.Text = LauncherStrings.T("badge.no_root");
-                _outputError = LauncherStrings.F("val.out.no_drive_root", driveRoot, Path.Combine(driveRoot, "doomsday"));
+                _outputError = LauncherStrings.F("val.out.no_drive_root", driveRoot, Path.Combine(driveRoot, "Snap"));
                 _lblOutputStatus.Text = LauncherStrings.F("val.err_prefix", _outputError);
                 _lblOutputStatus.Foreground = FreezeBrush(ColErr);
                 RefreshDiskSpace();
@@ -7179,7 +7187,7 @@ namespace GTA6Launcher {
                     return string.Format("v3:s7:{0}:{1}:{2}:{3}:{4}",
                         inputsHash, peRelinkerSha, cpuSig, emb0Sha, emb1Sha);
                 case 8:
-                    // Step 8: real assets\doomsday.exe --prewarm-pso v6 bound to GPU, driver, wave, cooked G6PR shaders.rpf, Sh#1/Sh#2, manifest, bundled D3D12Core.dll
+                    // Step 8: real assets\snap.exe --prewarm-pso v6 bound to GPU, driver, wave, cooked G6PR shaders.rpf, Sh#1/Sh#2, manifest, bundled D3D12Core.dll
                     return string.Format("v5-ingame:s8:{0}:{1}:w{2}:{3}:{4}:{5}:{6}:{7}",
                         adapterId, driverHex, wave, cookedShadersSha, emb0Sha, emb1Sha, manifestSha, d3d12CoreSha);
                 default:
@@ -7218,6 +7226,10 @@ namespace GTA6Launcher {
         // while keeping Step 2 (~250 GB RPF9), Step 3 (.ttpf v2), and Step 4 (~45 GB G6RG) byte-identical to 0.1.1-0.1.3b.
         internal const string T1MatDepth014Rpf9CookerSha256 =
             "8238D658829B3174C82391966E40A5FF413D943B17B68F13036A8DFE85BB803D";
+        // 0.1.5 Snap rebrand rpf9_cooker.exe updates only CLI description/manifest header strings while keeping
+        // Step 2 (~250 GB RPF9), Step 3 (.ttpf v2), and Step 4 (~45 GB G6RG) outputs 100% compatible with 0.1.1-0.1.4c.
+        internal const string Snap015Rpf9CookerSha256 =
+            "87659A68797CE68B310EDD3CFB95D87C0DA879A8B460924B9C9EB8D914ADB068";
 
         // Previous bink_cooker.exe (0.0.1-0.0.5) produced compatible PC H.264 MP4 + index.bin outputs;
         // 0.0.6 upgrades only the encoder backend (cross-vendor native D3D12 Video Encoder + Agility SDK
@@ -7236,6 +7248,8 @@ namespace GTA6Launcher {
             "C49A2F52868CB84F01FD520B8A15DBD8C49669254564D4DA9C4FE7E2469B8700";
         internal const string Rebuild014BinkCookerSha256 =
             "9717E54DD34817D17108F41BCC65CD2789932A5B50F6F99B26CF1D04F67DE49A";
+        internal const string Snap015BinkCookerSha256 =
+            "23D5EC7C06851439E6C4CF431DC48AD7F16CE5237DDA2A3CC3B4F9D6835B4396";
 
         internal static string CanonicalizeToolShaForTokenStatic(string toolName, string actualSha) {
             if (string.Equals(toolName, "rpf9_cooker.exe", StringComparison.OrdinalIgnoreCase)) {
@@ -7245,7 +7259,8 @@ namespace GTA6Launcher {
                 if (string.Equals(actualSha, PcUiPrefabs0019Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(actualSha, InputIconsV2010Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(actualSha, PcNativeV2Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(actualSha, T1MatDepth014Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
+                    string.Equals(actualSha, T1MatDepth014Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(actualSha, Snap015Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
                     return Legacy0018Rpf9CookerSha256;
                 }
             }
@@ -7254,7 +7269,8 @@ namespace GTA6Launcher {
                  string.Equals(actualSha, Rebuild0019BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(actualSha, Rebuild010BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(actualSha, Rebuild011BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(actualSha, Rebuild014BinkCookerSha256, StringComparison.OrdinalIgnoreCase))) {
+                 string.Equals(actualSha, Rebuild014BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(actualSha, Snap015BinkCookerSha256, StringComparison.OrdinalIgnoreCase))) {
                 return LegacyByteIdenticalBinkCookerSha256;
             }
             return actualSha ?? "";
@@ -7348,7 +7364,7 @@ namespace GTA6Launcher {
                         && File.Exists(sh1) && new FileInfo(sh1).Length >= 256;
                 }
                 case 7: {
-                    string exe = Path.Combine(_assetsDir, "doomsday.exe");
+                    string exe = Path.Combine(_assetsDir, "snap.exe");
                     return File.Exists(exe) && new FileInfo(exe).Length >= 4096;
                 }
                 case 8: {
@@ -7470,7 +7486,7 @@ namespace GTA6Launcher {
             for (int s = 1; s <= 7; s++) {
                 if (!IsStepDone(s)) return false;
             }
-            return File.Exists(Path.Combine(_assetsDir, "doomsday.exe"))
+            return File.Exists(Path.Combine(_assetsDir, "snap.exe"))
                 && HasG6prFooter(Path.Combine(_assetsDir, "shaders.rpf"));
         }
 
@@ -7921,6 +7937,7 @@ namespace GTA6Launcher {
                     return;
                 }
             }
+            TriggerSnapDisintegration();
             StartWorker(false);
         }
 
@@ -8930,7 +8947,7 @@ namespace GTA6Launcher {
                 }
                 CheckCanceled();
 
-                // Stage 7: PE relinker + DLL sync + DRS (preserves old doomsday.exe until swap)
+                // Stage 7: PE relinker + DLL sync + DRS (preserves old snap.exe until swap)
                 if (!step7Done || !IsStepDone(7)) {
                     var sw7 = Stopwatch.StartNew();
                     AppendLog(LauncherStrings.T("log.s7.start"));
@@ -9849,7 +9866,7 @@ namespace GTA6Launcher {
             string profLabel = (_cpu != null && _cpu.Parsed) ? _cpu.ProfileLabel : cpuProf;
             AppendLog(LauncherStrings.F("log.s7.cpuid", profLabel, cpuProf, GetCpuSig(), _embShDir));
             SetProgress(7, LauncherStrings.F("step.7.relink", profLabel), 0, 2, 0.0);
-            string dstExe = Path.Combine(_assetsDir, "doomsday.exe");
+            string dstExe = Path.Combine(_assetsDir, "snap.exe");
             string tmpExe = dstExe + ".pc_tmp";
             if (File.Exists(tmpExe)) File.Delete(tmpExe);
             if (!preserveExistingUntilVerified && File.Exists(dstExe)) { try { File.Delete(dstExe); } catch { } }
@@ -10021,7 +10038,7 @@ namespace GTA6Launcher {
         }
 
         /// Shared diagnostic & D3D12 environment applied IDENTICALLY to both Step 8 real-exe PSO prewarm
-        /// (`assets\doomsday.exe --prewarm-pso`) and formal gameplay (`assets\doomsday.exe`), eliminating
+        /// (`assets\snap.exe --prewarm-pso`) and formal gameplay (`assets\snap.exe`), eliminating
         /// device/diagnostic config drift between prewarm and gameplay.
         /// In prewarm mode (`forPrewarm == true`), gameplay-only features (F9 user mark, stutter log,
         /// manifest recorder, display mode, KBM) stay explicitly disabled and untouched.
@@ -10186,7 +10203,7 @@ namespace GTA6Launcher {
             RecordProfileMetric(new ProfileMetric {
                 Step = 8,
                 Kind = "tool",
-                Name = "doomsday:prewarm-selfcheck",
+                Name = "snap:prewarm-selfcheck",
                 WallSec = runRes.WallSec,
                 CpuUserSec = runRes.CpuUserSec,
                 CpuKernelSec = runRes.CpuKernelSec,
@@ -10275,7 +10292,7 @@ namespace GTA6Launcher {
             RecordProfileMetric(new ProfileMetric {
                 Step = 8,
                 Kind = "tool",
-                Name = "doomsday:prewarm-pso",
+                Name = "snap:prewarm-pso",
                 WallSec = runRes.WallSec,
                 CpuUserSec = runRes.CpuUserSec,
                 CpuKernelSec = runRes.CpuKernelSec,
@@ -10296,9 +10313,9 @@ namespace GTA6Launcher {
 
         private void RunStep8PrewarmPso(string origShadersRpf, string exePath, int wave, int threads) {
             SyncRuntimeDllsToOutputAssets();
-            string gameExe = Path.Combine(_assetsDir, "doomsday.exe");
+            string gameExe = Path.Combine(_assetsDir, "snap.exe");
             if (!File.Exists(gameExe)) {
-                throw new InvalidOperationException(LauncherStrings.T("err.missing_doomsday_exe_s7"));
+                throw new InvalidOperationException(LauncherStrings.T("err.missing_snap_exe_s7"));
             }
             string manGz = GetPsoManifestArchivePath();
             if (!File.Exists(manGz)) {
@@ -10369,9 +10386,9 @@ namespace GTA6Launcher {
 
         private void LaunchGameAndWait() {
             SyncRuntimeDllsToOutputAssets();
-            string gameExe = Path.Combine(_assetsDir, "doomsday.exe");
+            string gameExe = Path.Combine(_assetsDir, "snap.exe");
             if (!File.Exists(gameExe)) {
-                throw new InvalidOperationException(LauncherStrings.T("err.missing_doomsday_exe"));
+                throw new InvalidOperationException(LauncherStrings.T("err.missing_snap_exe"));
             }
             string resolvedSourceRoDir, roAdvisory, roPreflightErr;
             if (!PreflightValidateRoReuseBeforeLaunchStatic(_assetsDir, _buildDir, out resolvedSourceRoDir, out roAdvisory, out roPreflightErr)) {
@@ -10420,7 +10437,7 @@ namespace GTA6Launcher {
             psi.UseShellExecute = false;
 
             // Heavy GPU-hang diagnostic flags default OFF per AGENTS.md §2 (zero steady-state overhead);
-            // shared helper keeps D3D12/diagnostic env identical to Step 8 `assets\doomsday.exe --prewarm-pso`.
+            // shared helper keeps D3D12/diagnostic env identical to Step 8 `assets\snap.exe --prewarm-pso`.
             ApplyGameDiagEnvStatic(
                 delegate(string k, string v) { psi.EnvironmentVariables[k] = v; },
                 _assetsDir,
@@ -10453,7 +10470,7 @@ namespace GTA6Launcher {
             try {
                 string logOut = Path.Combine(sessionDir, "logs");
                 Directory.CreateDirectory(logOut);
-                foreach (string fn in new[] { "doomsday_native.log", "doomsday_native_prewarm.log", "doomsday_native_selfcheck.log", "doomsday.log", "pso_prewarm.log", "pso_selfcheck_standalone.log", "stutter_frame_times.tsv", "frame_times_3d.tsv", "gfx_pso_manifest.tsv", "wer_events.txt" }) {
+                foreach (string fn in new[] { "snap_native.log", "snap_native_prewarm.log", "snap_native_selfcheck.log", "snap.log", "pso_prewarm.log", "pso_selfcheck_standalone.log", "stutter_frame_times.tsv", "frame_times_3d.tsv", "gfx_pso_manifest.tsv", "wer_events.txt" }) {
                     string s = Path.Combine(_buildDir, fn);
                     if (File.Exists(s)) File.Copy(s, Path.Combine(logOut, fn), true);
                 }
@@ -10527,7 +10544,7 @@ namespace GTA6Launcher {
                 CollectWerEventsStatic(DateTime.UtcNow.AddHours(-2), Path.Combine(buildDir, "wer_events.txt"), logFn);
             }
             string[] allowedExact = new string[] {
-                "launcher.log", "doomsday_native.log", "doomsday_native_prewarm.log", "doomsday_native_selfcheck.log", "doomsday.log", "pso_prewarm.log", "pso_selfcheck_standalone.log",
+                "launcher.log", "snap_native.log", "snap_native_prewarm.log", "snap_native_selfcheck.log", "snap.log", "pso_prewarm.log", "pso_selfcheck_standalone.log",
                 "stutter_frame_times.tsv", "frame_times_3d.tsv", "gfx_pso_manifest.tsv",
                 "wer_events.txt", "version.txt"
             };
@@ -10738,8 +10755,8 @@ namespace GTA6Launcher {
             }
             sb.AppendLine();
 
-            // 3. Summary lines from recent Report.wer files (LiveKernelEvent / doomsday) in ProgramData\Microsoft\Windows\WER
-            sb.AppendLine("[3] Recent WER ReportArchive / ReportQueue summaries (LiveKernelEvent / doomsday)");
+            // 3. Summary lines from recent Report.wer files (LiveKernelEvent / snap) in ProgramData\Microsoft\Windows\WER
+            sb.AppendLine("[3] Recent WER ReportArchive / ReportQueue summaries (LiveKernelEvent / snap)");
             try {
                 string werRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Microsoft", "Windows", "WER");
                 DateTime cutoff = sinceUtc < DateTime.UtcNow.AddHours(-2) ? DateTime.UtcNow.AddHours(-2) : sinceUtc.AddMinutes(-5);
@@ -10756,7 +10773,7 @@ namespace GTA6Launcher {
                         if (found >= 10) break;
                         string name = Path.GetFileName(sd);
                         if (name.IndexOf("LiveKernelEvent", StringComparison.OrdinalIgnoreCase) < 0 &&
-                            name.IndexOf("doomsday", StringComparison.OrdinalIgnoreCase) < 0 &&
+                            name.IndexOf("snap", StringComparison.OrdinalIgnoreCase) < 0 &&
                             name.IndexOf("Kernel", StringComparison.OrdinalIgnoreCase) < 0) {
                             continue;
                         }

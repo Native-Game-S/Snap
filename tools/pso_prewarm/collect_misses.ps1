@@ -19,7 +19,7 @@
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\pso_prewarm\collect_misses.ps1 -LogPath build\runs -ExpandClasses
 #>
 param(
-    [string[]]$LogPath = @("build\doomsday_native.log"),
+    [string[]]$LogPath = @("build\snap_native.log"),
     [switch]$ExpandClasses,
     [switch]$DryRun
 )
