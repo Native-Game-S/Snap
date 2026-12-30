@@ -8,6 +8,7 @@ mod diag_teleport;
 mod diag_test_harness;
 mod pc_audio;
 mod pc_bink;
+mod pc_bink_audio;
 mod pc_i18n;
 mod pc_input;
 mod pc_kbm;

@@ -853,6 +853,7 @@ namespace GTA6Launcher {
         public bool[] PendingSteps;
         public long[] ExistingStepBytes;
         public long ExistingStaticReusableBytes;
+        public long MovieAudioBytes;
         public long CleanableStaleTempBytes;
         public bool SourceValid = true;
         public long SourceTotalBytes = DiskSpaceBudgeter.SourceFullDirBytes;
@@ -916,6 +917,7 @@ namespace GTA6Launcher {
         public const long Step4G6rgTotalBytes = 48269386752L;          // 44.954 GiB (7 .g6rg @ geom-level 1)
         public const long LargestG6rgBytes = 45875034512L;             // 42.724 GiB (levels.g6rg)
         public const long Step5MoviesTotalBytes = 11882716272L;        // 11.067 GiB (789 main + 54 alpha + index.bin)
+        public const long Step5MovieAudioMaxBytes = 4600000000L;       // 4.284 GiB (movies_pc\audio, upper bound)
         public const long DefaultStep5LiveTempBytes = 1503238554L;     // 1.40 GiB (2 HW + up to 3 SW concurrent .tmp.mp4)
         public const long LowPeakStep5LiveTempBytes = 697932186L;      // 0.65 GiB (<= 2 concurrent active workers)
         public const long Step6ShadersFinalBytes = 682404828L;         // 0.636 GiB (shaders.rpf + emb_shaders)
@@ -1081,7 +1083,9 @@ namespace GTA6Launcher {
 
             long step3Final = EstimateClusterAllocatedBytes(Step3TtpfV2TotalBytes, outCluster, 57);
             long step4Final = EstimateClusterAllocatedBytes(Step4G6rgTotalBytes, outCluster, 8);
-            long step5Final = EstimateClusterAllocatedBytes(Step5MoviesTotalBytes, outCluster, 844);
+            // The movie sound is written by Step 5 too, also when it only adds the sound to existing videos.
+            long step5Logical = Step5MoviesTotalBytes + Math.Max(0L, input.MovieAudioBytes);
+            long step5Final = EstimateClusterAllocatedBytes(step5Logical, outCluster, 844);
             long step6Final = EstimateClusterAllocatedBytes(Step6ShadersFinalBytes, outCluster, 5);
             long step7Base = input.OutputSharesLauncherDir ? Step7BinariesSharedLauncherBytes : Step7BinariesFinalBytes;
             long step7Final = EstimateClusterAllocatedBytes(step7Base, outCluster, 22);
@@ -1103,7 +1107,7 @@ namespace GTA6Launcher {
                 (pending[2] ? Math.Max(0L, Step2CookedRpfTotalBytes - existingStep2Rpf) + (effectiveCow ? 0L : missingStatic) : 0L) +
                 (pending[3] ? Math.Max(0L, Step3TtpfV2TotalBytes - existing[3]) : 0L) +
                 (pending[4] ? Math.Max(0L, Step4G6rgTotalBytes - existing[4]) : 0L) +
-                (pending[5] ? Math.Max(0L, Step5MoviesTotalBytes - existing[5]) : 0L) +
+                (pending[5] ? Math.Max(0L, step5Logical - existing[5]) : 0L) +
                 (pending[6] ? Math.Max(0L, Step6ShadersFinalBytes - existing[6]) : 0L) +
                 (pending[7] ? Math.Max(0L, step7Base - existing[7]) : 0L) +
                 (pending[8] ? Math.Max(0L, Step8BuildPsoFinalBytes - existing[8]) : 0L);
@@ -6428,6 +6432,7 @@ namespace GTA6Launcher {
                 PendingSteps = pending,
                 ExistingStepBytes = existing,
                 ExistingStaticReusableBytes = existingStatic,
+                MovieAudioBytes = DiskSpaceBudgeter.Step5MovieAudioMaxBytes,
                 CleanableStaleTempBytes = staleTmp,
                 SourceValid = _sourceValid,
                 OutputSharesLauncherDir = sameLauncherOut,
@@ -7397,6 +7402,15 @@ namespace GTA6Launcher {
                 step == 6 ? GetShaderSrcOverrideSig() : "");
         }
 
+        // Movies converted before their sound was extracted have no movies_pc\audio\complete: Step 5 then
+        // runs again, keeps the existing .mp4 files and only adds the sound.
+        internal static bool CheckStep5OutputsCompleteStatic(string assetsDir) {
+            string moviesDir = Path.Combine(assetsDir, "movies_pc");
+            string idxBin = Path.Combine(moviesDir, "index.bin");
+            return File.Exists(idxBin) && new FileInfo(idxBin).Length >= 16
+                && File.Exists(Path.Combine(moviesDir, "audio", "complete"));
+        }
+
         private bool CheckStepOutputsExist(int step) {
             if (string.IsNullOrEmpty(_assetsDir) || string.IsNullOrEmpty(_checkpointDir)) return false;
             int wave = (_adapter != null && _adapter.Wave > 0) ? _adapter.Wave : 32;
@@ -7422,10 +7436,8 @@ namespace GTA6Launcher {
                         if (!File.Exists(gp) || new FileInfo(gp).Length < 64) return false;
                     }
                     return true;
-                case 5: {
-                    string idxBin = Path.Combine(_assetsDir, "movies_pc", "index.bin");
-                    return File.Exists(idxBin) && new FileInfo(idxBin).Length >= 16;
-                }
+                case 5:
+                    return CheckStep5OutputsCompleteStatic(_assetsDir);
                 case 6: {
                     string cookedShaders = Path.Combine(_assetsDir, "shaders.rpf");
                     string sh0 = Path.Combine(_embShDir, "embedded_sh0_w64.bin");
@@ -9777,7 +9789,10 @@ namespace GTA6Launcher {
             SetProgress(5, statusTitle, 0, lastTotal, 0.0);
             string args = BuildStep5BinkArgs(exePath, srcDir, moviesOut, Path.Combine(_buildDir, "tools_tmp"), totalWorkers, hwWorkers, swStartFlag);
             RunToolEx(5, "bink_cooker:cook", "bink_cooker.exe", args, null, null, null, signalState, delegate(string step, long d, long t, long wd, long wt) {
-                if (step == "movies" && t > 0) {
+                if (step == "movie_audio" && t > 0) {
+                    // The sound comes first and takes little of the step: the bar waits for the videos.
+                    SetProgress(5, LauncherStrings.T("step.5.audio"), d, t, 0.0);
+                } else if (step == "movies" && t > 0) {
                     lastTotal = t;
                     double frac = (wt > 0) ? ((double)wd / wt) : ((double)d / t);
                     SetProgress(5, statusTitle, d, t, frac);

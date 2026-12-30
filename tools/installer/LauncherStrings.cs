@@ -254,7 +254,7 @@ namespace GTA6Launcher {
             Add("fil.2", "02 RPF9", "02 RPF9");
             Add("fil.3", "03 TTPF", "03 TTPF");
             Add("fil.4", "04 G6RG", "04 G6RG");
-            Add("fil.5", "05 视频", "05 Video");
+            Add("fil.5", "05 视频+声音", "05 Video + Audio");
             Add("fil.6", "06 着色器", "06 Shader");
             Add("fil.7", "07 重链接", "07 Relink");
             Add("fil.8", "08 PSO", "08 PSO");
@@ -946,6 +946,7 @@ namespace GTA6Launcher {
             Add("step.4.g6rg_file", "生成光追几何数据（{0}）", "Building RT geometry ({0})");
             Add("step.4.fused", "融合几何（{0}）", "Fused geometry ({0})");
             Add("step.4.sigs", "生成光追几何签名清单（SHA-NI）", "Building RT geometry signatures (SHA-NI)");
+            Add("step.5.audio", "提取游戏视频声音", "Extracting video sound");
             Add("step.5.hwsw", "转换游戏视频（D3D12 硬件编码 HW+SW）", "Converting videos (D3D12 HW+SW)");
             Add("step.5.sw", "转换游戏视频（MF H.264 软件编码）", "Converting videos (MF H.264 SW)");
             Add("step.6.compile", "着色器编译（Wave{0}）", "Compiling shaders (Wave{0})");

@@ -1159,7 +1159,7 @@ namespace GTA6Launcher {
             DockPanel.SetDock(_lblTiming, Dock.Right);
             filDock.Children.Add(_lblTiming);
 
-            var filGrid = new UniformGrid { Columns = TotalSteps, Rows = 1 };
+            var filGrid = new Grid();
             for (int s = 1; s <= TotalSteps; s++) {
                 var cell = new StackPanel { Margin = new Thickness(s == 1 ? 0 : 3, 0, s == TotalSteps ? 0 : 3, 0) };
                 var track = new Border {
@@ -1207,6 +1207,9 @@ namespace GTA6Launcher {
 
                 cell.Children.Add(track);
                 cell.Children.Add(lblRow);
+                // "05 Video + Audio" needs more room than the other names.
+                filGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(s == 5 ? 1.5 : 1.0, GridUnitType.Star) });
+                Grid.SetColumn(cell, s - 1);
                 filGrid.Children.Add(cell);
             }
             filDock.Children.Add(filGrid);

@@ -6,6 +6,7 @@
 //! (`IMFSinkWriter` H.264 encoder, zero external `ffmpeg.exe` dependency), then played natively
 //! at runtime via Windows Media Foundation (`IMFSourceReader`) in `pc_bink.rs`.
 
+mod audio;
 mod d3d12_enc;
 
 /// Microsoft D3D12 Agility SDK 1.621.0 exports (`tools/bink_cooker.exe` -> `..\d3d12\D3D12Core.dll`).
@@ -223,6 +224,19 @@ enum Cmd {
         /// Internal worker stride for subprocess sharding
         #[arg(long, hide = true, default_value_t = 1)]
         worker_stride: usize,
+    },
+    /// Extract the audio tracks of all KB2 movies as `<fp16>.a<track>.wav` under out_dir (movies already cooked are not re-encoded)
+    CookAudio {
+        #[arg(long, default_value = r"assets\movies_pc\audio")]
+        out_dir: PathBuf,
+        #[arg(long, default_value = r"build\tools_tmp")]
+        tmp_dir: PathBuf,
+        /// Optional: extract again even if the .wav files already exist
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Optional: only these 0-based entry indices (comma-separated)
+        #[arg(long)]
+        indices: Option<String>,
     },
     /// Probe hardware D3D12 Video Encode (H.264 Main NV12) availability on this GPU
     ProbeHw {
@@ -2145,6 +2159,13 @@ fn is_movie_already_cooked(out_dir: &Path, e: &MovieEntry) -> bool {
     true
 }
 
+fn parse_indices(list: &str) -> Result<Vec<usize>> {
+    list.split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse::<usize>().context("parsing --indices"))
+        .collect()
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -2267,6 +2288,16 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::CookAudio { out_dir, tmp_dir, force, indices } => {
+            let cooker_dll = prepare_offline_bink_dll(&cli.bink_dll, &tmp_dir)?;
+            let (entries, _stats, _src_desc) =
+                scan_movie_sources(&cli.exe, &cli.movies_rpf, cli.scan_dir.as_deref())?;
+            let selected = match indices {
+                Some(ref list) => parse_indices(list)?,
+                None => (0..entries.len()).collect(),
+            };
+            audio::cook_audio(&entries, &selected, &cooker_dll, &out_dir, force)?;
+        }
         Cmd::Cook {
             out_dir,
             tmp_dir,
@@ -2310,10 +2341,7 @@ fn main() -> Result<()> {
             let selected: Vec<usize> = if stdin_queue {
                 Vec::new()
             } else if let Some(ref list) = indices {
-                list.split(',')
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.trim().parse::<usize>().context("parsing --indices"))
-                    .collect::<Result<Vec<_>>>()?
+                parse_indices(list)?
             } else {
                 let end = if limit > 0 {
                     (start + limit).min(entries.len())
@@ -2322,6 +2350,10 @@ fn main() -> Result<()> {
                 };
                 (start..end).collect()
             };
+
+            if !worker_mode {
+                audio::cook_audio(&entries, &selected, &cooker_dll, &out_dir.join("audio"), force)?;
+            }
 
             // Deduplicate by fp16 in parent so two workers never race on the same output MP4!
             let (mut dedup_selected, skipped_cooked, skipped_work, pending_work) = if worker_mode {

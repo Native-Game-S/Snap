@@ -390,6 +390,18 @@ namespace GTA6Launcher
             return r.ExitCode;
         }
 
+        private static void TestStep5NeedsMovieAudio(string workDir) {
+            string assets = Path.Combine(workDir, "step5_movie_audio");
+            string audio = Path.Combine(assets, "movies_pc", "audio");
+            Directory.CreateDirectory(audio);
+            File.WriteAllBytes(Path.Combine(audio, "complete"), new byte[0]);
+            Assert(!LauncherForm.CheckStep5OutputsCompleteStatic(assets), "step5_no_videos_is_not_done");
+            File.WriteAllBytes(Path.Combine(assets, "movies_pc", "index.bin"), new byte[16]);
+            Assert(LauncherForm.CheckStep5OutputsCompleteStatic(assets), "step5_videos_and_sound_is_done");
+            File.Delete(Path.Combine(audio, "complete"));
+            Assert(!LauncherForm.CheckStep5OutputsCompleteStatic(assets), "step5_videos_without_sound_runs_again");
+        }
+
         private static void TestIssue2Step5Coordination(string workDir) {
             Console.WriteLine("=== [ISSUE 2] Step 5 SW wait elimination, signal publish failure & user cancel ===");
             string selfExe = typeof(LauncherRegressionTests).Assembly.Location;
@@ -1042,6 +1054,10 @@ namespace GTA6Launcher
                     out pStep, out pDone, out pTotal, out pWd, out pWt)
                 && pStep == "rpf" && pDone == 5 && pTotal == 10 && pWd == 0 && pWt == 0,
                 "core_progress_parse_legacy_unweighted");
+            Assert(LauncherForm.TryParseProgressLineStatic("@@PROGRESS step=movie_audio done=3 total=375",
+                    out pStep, out pDone, out pTotal, out pWd, out pWt)
+                && pStep == "movie_audio" && pDone == 3 && pTotal == 375,
+                "core_progress_parse_movie_audio");
 
             string s8 = LauncherForm.BuildStep8PsoArgs(@"Y:\a", @"Y:\a\shaders.rpf", @"X:\shaders.rpf", @"X:\exe", @"Y:\emb", 64, @"P:\m.gz", @"Y:\pso_cache_w64_v6.bin", @"Y:\pso.log", 8, true);
             Assert(s8.StartsWith("--prewarm-pso ", StringComparison.Ordinal)
@@ -3773,6 +3789,25 @@ namespace GTA6Launcher
                     upd678.OutputVolume.MinRequiredFreeBeforeStartBytes / (double)GiB,
                     upd678.LegacyLauncherGateBytes / (double)GiB));
 
+            // Existing videos without sound: Step 5 only adds the sound, and its space must be counted.
+            Func<long, SpaceBudgetPlan> soundOnly = delegate(long audioBytes) {
+                return DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
+                    SourceDir = @"E:\Xbox1021", OutputDir = @"D:\doomsday", LauncherRootDir = @"F:\launcher",
+                    SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
+                    Scenario = InstallScenarioKind.InPlaceUpdate,
+                    PendingSteps = new bool[] { false, false, false, false, false, true, true, true, true },
+                    ExistingStepBytes = fullExisting, ExistingStaticReusableBytes = DiskSpaceBudgeter.Step2StaticTotalBytes,
+                    MovieAudioBytes = audioBytes,
+                    VolumeProvider = makeCrossVol4Provider
+                });
+            };
+            VolumeBudget withSound = soundOnly(DiskSpaceBudgeter.Step5MovieAudioMaxBytes).OutputVolume;
+            VolumeBudget withoutSound = soundOnly(0L).OutputVolume;
+            long soundNeed = DiskSpaceBudgeter.Step5MovieAudioMaxBytes + withSound.SafetyMarginBytes;
+            Assert(withSound.MinRequiredFreeBeforeStartBytes >= soundNeed
+                && withoutSound.MinRequiredFreeBeforeStartBytes < soundNeed,
+                "budget_counts_movie_sound");
+
             long[] v1Existing = (long[])fullExisting.Clone();
             v1Existing[3] = DiskSpaceBudgeter.LegacyV1TtpfTotalBytes;
             var updV1ToV2 = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
@@ -4921,6 +4956,7 @@ namespace GTA6Launcher
 
             TestIssue1VerifyShaders(rpf9Cooker, workDir);
             TestIssue2Step5Coordination(workDir);
+            TestStep5NeedsMovieAudio(workDir);
             TestR50Step5EarlySuccessAndInterleaving(workDir);
             TestIssue3TtpfCompleteness(rpf9Cooker, inputsCsv, workDir);
             TestCoreLauncherGuardrails(workDir);
