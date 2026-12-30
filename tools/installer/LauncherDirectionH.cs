@@ -239,6 +239,34 @@ namespace GTA6Launcher {
         private Button _btnCheckUpdate;
         private Button _btnApplyUpdate;
         private TextBlock _lblUpdateStatus;
+        // Save Vault card controls (Config right column) & Home hint banner
+        private Border _pnlSaveVault;
+        private TextBlock _lblKickerVault;
+        private TextBlock _lblVaultCountBadge;
+        private TextBlock _lblVaultStatus;
+        private Button _btnBackupSaves;
+        private Button _btnRestoreSaves;
+        private Button _btnOpenVault;
+        private CheckBox _chkAutoBackupSaves;
+        private TextBlock _lblAutoBackupSavesTitle;
+        private Border _pnlHomeSaveHint;
+        private TextBlock _lblHomeSaveHint;
+        private Button _btnHomeRestoreSaves;
+        // Layer 3.5: Save Vault Restore Modal
+        private Grid _saveVaultModalOverlay;
+        private Border _saveVaultModalCard;
+        private ScaleTransform _saveVaultModalScale;
+        private Button _btnVaultModalClose;
+        private TextBlock _lblVaultModalTitle;
+        private TextBlock _lblVaultModalSubtitle;
+        private TextBlock _lblVaultModalPath;
+        private ListBox _lstVaultSnapshots;
+        private TextBlock _lblVaultModalEmpty;
+        private Button _btnVaultImportFolder;
+        private Button _btnVaultImportZip;
+        private Button _btnVaultModalOpen;
+        private Button _btnVaultRestoreSelected;
+        private readonly List<SaveSnapshotInfo> _modalSnapshots = new List<SaveSnapshotInfo>();
         private Border _pnlConfigError;
         private TextBlock _lblError;
         private Button _btnConfigBack;
@@ -294,6 +322,10 @@ namespace GTA6Launcher {
         // Internal inspection properties for unit tests
         internal LauncherTab CurrentTab { get { return _currentTab; } }
         internal bool IsHelpModalOpen { get { return _helpModalOverlay != null && _helpModalOverlay.Visibility == Visibility.Visible; } }
+        internal bool IsSaveVaultModalOpen { get { return _saveVaultModalOverlay != null && _saveVaultModalOverlay.Visibility == Visibility.Visible; } }
+        internal string VaultStatusText { get { return _lblVaultStatus != null ? _lblVaultStatus.Text : ""; } }
+        internal bool IsHomeSaveHintVisible { get { return _pnlHomeSaveHint != null && _pnlHomeSaveHint.Visibility == Visibility.Visible; } }
+        internal int VaultModalItemCount { get { return _lstVaultSnapshots != null ? _lstVaultSnapshots.Items.Count : 0; } }
         internal bool HasActiveError { get { return _hasActiveError; } }
         internal string CurrentErrorText { get { return _activeErrorText ?? ""; } }
         internal bool IsAmbientAnimationRunning { get { return _ambientStarted && !_ambientPaused; } }
@@ -447,6 +479,10 @@ namespace GTA6Launcher {
             _helpModalOverlay = BuildHelpModalOverlay();
             _rootGrid.Children.Add(_helpModalOverlay);
 
+            // Layer 3.5: Frosted Save Vault Restore Modal
+            _saveVaultModalOverlay = BuildSaveVaultModalOverlay();
+            _rootGrid.Children.Add(_saveVaultModalOverlay);
+
             // Subtle 1px outer obsidian-gold platinum frame
             var outerFrame = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(46, 245, 212, 148)),
@@ -457,10 +493,13 @@ namespace GTA6Launcher {
 
             this.Content = _rootGrid;
 
-            // Keyboard shortcut: Esc closes help modal or returns to Home
+            // Keyboard shortcut: Esc closes active modal or returns to Home
             this.PreviewKeyDown += delegate(object s, KeyEventArgs ke) {
                 if (ke.Key == Key.Escape) {
-                    if (IsHelpModalOpen) {
+                    if (IsSaveVaultModalOpen) {
+                        SetSaveVaultModalVisible(false, true);
+                        ke.Handled = true;
+                    } else if (IsHelpModalOpen) {
                         SetHelpModalVisible(false, true);
                         ke.Handled = true;
                     } else if (_currentTab != LauncherTab.Home) {
@@ -1008,6 +1047,35 @@ namespace GTA6Launcher {
             errGrid.Children.Add(_lblHomeError);
             _pnlHomeError.Child = errGrid;
             midSlot.Children.Add(_pnlHomeError);
+
+            // Non-intrusive Save Recovery Hint on Home Stage (collapsed unless live saves == 0 & Vault has backups)
+            _pnlHomeSaveHint = new Border {
+                Visibility = Visibility.Collapsed,
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(14, 7, 12, 7),
+                Margin = new Thickness(0, 0, 0, 8),
+                Background = FreezeBrush(Color.FromArgb(202, 26, 21, 14)),
+                BorderBrush = FreezeBrush(Color.FromArgb(132, 245, 196, 81)),
+                BorderThickness = new Thickness(1)
+            };
+            var hintGrid = new DockPanel { LastChildFill = true };
+            _btnHomeRestoreSaves = CreateGhostPillButton(LauncherStrings.T("home.vault.restore_btn"), 24, 10.5);
+            _btnHomeRestoreSaves.Margin = new Thickness(10, 0, 0, 0);
+            _btnHomeRestoreSaves.BorderBrush = FreezeBrush(Color.FromArgb(148, 245, 196, 81));
+            _btnHomeRestoreSaves.Foreground = FreezeBrush(ColGoldBright);
+            _btnHomeRestoreSaves.Click += OnOpenRestoreModalClicked;
+            DockPanel.SetDock(_btnHomeRestoreSaves, Dock.Right);
+            hintGrid.Children.Add(_btnHomeRestoreSaves);
+
+            _lblHomeSaveHint = new TextBlock {
+                Foreground = FreezeBrush(ColGoldPale),
+                FontSize = 11.5,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            hintGrid.Children.Add(_lblHomeSaveHint);
+            _pnlHomeSaveHint.Child = hintGrid;
+            midSlot.Children.Add(_pnlHomeSaveHint);
 
             // Single-line Telemetry Summary Pill (clickable -> Config page)
             _telemetryStrip = new Border {
@@ -1909,62 +1977,21 @@ namespace GTA6Launcher {
             Grid.SetColumn(leftDock, 0);
             cols.Children.Add(leftDock);
 
-            // RIGHT COLUMN: 4-Row Hardware Diagnostics + Config Error Banner + Footer
+            // RIGHT COLUMN: 4-Row Hardware Diagnostics + Save Vault + Pinned Error Banner & Footer
             var rightBorder = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(30, 245, 212, 148)),
                 BorderThickness = new Thickness(1, 0, 0, 0),
                 Background = FreezeBrush(Color.FromArgb(78, 8, 8, 13)),
-                Padding = new Thickness(22, 18, 22, 16)
+                Padding = new Thickness(22, 16, 22, 14)
             };
-            var rightDock = new DockPanel { LastChildFill = false };
+            var rightDock = new DockPanel { LastChildFill = true };
 
-            // Hardware Header + 4 Clean Hairline Rows
-            var hwStack = new StackPanel();
-            var hwHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-            _lblHwSummaryBadge = new TextBlock {
-                Text = LauncherStrings.T("cfg.hw.checking"),
-                FontFamily = FontMono,
-                FontSize = 10.5,
-                FontWeight = FontWeights.Bold,
-                Foreground = FreezeBrush(ColPlat2)
-            };
-            DockPanel.SetDock(_lblHwSummaryBadge, Dock.Right);
-            hwHdr.Children.Add(_lblHwSummaryBadge);
-            _lblKickerHw = CreateKickerText(LauncherStrings.T("cfg.kicker.hw"), 0);
-            hwHdr.Children.Add(_lblKickerHw);
-            hwStack.Children.Add(hwHdr);
-
-            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.gpu_key"), LauncherStrings.T("cfg.hw.gpu_init"), out _lblHwKeyGpu, out _lblGpuTitle, out _lblGpuInfo, out _lblGpuBadge, true));
-            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.cpu_key"), LauncherStrings.T("cfg.hw.cpu_init"), out _lblHwKeyCpu, out _lblCpuTitle, out _lblCpuInfo, out _lblCpuBadge, true));
-            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.ram_key"), LauncherStrings.T("cfg.hw.ram_init"), out _lblHwKeyRam, out _lblRamTitle, out _lblRamInfo, out _lblRamBadge, true));
-            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.disk_key"), LauncherStrings.T("cfg.hw.disk_init"), out _lblHwKeyDisk, out _lblDiskTitle, out _lblDiskInfo, out _lblDiskBadge, false));
-
-            // Error banner inside Config page (always readable when error present)
-            _pnlConfigError = new Border {
-                Visibility = Visibility.Collapsed,
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(11, 8, 11, 8),
-                Margin = new Thickness(0, 10, 0, 0),
-                Background = FreezeBrush(Color.FromArgb(204, 56, 13, 19)),
-                BorderBrush = FreezeBrush(Color.FromArgb(145, 248, 113, 113)),
-                BorderThickness = new Thickness(1)
-            };
-            _lblError = new TextBlock {
-                Foreground = FreezeBrush(Color.FromRgb(254, 215, 215)),
-                FontSize = 11,
-                TextWrapping = TextWrapping.Wrap
-            };
-            _pnlConfigError.Child = _lblError;
-            hwStack.Children.Add(_pnlConfigError);
-
-            DockPanel.SetDock(hwStack, Dock.Top);
-            rightDock.Children.Add(hwStack);
-
-            // Right Footer
+            // Right Footer (docked FIRST so it is always pinned and never clipped even in multi-error alert state)
             var rFoot = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(26, 245, 212, 148)),
                 BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(0, 11, 0, 0)
+                Padding = new Thickness(0, 10, 0, 0),
+                Margin = new Thickness(0, 6, 0, 0)
             };
             var rfRow = new DockPanel();
             _btnConfigBack = CreatePrimaryCtaButton(LauncherStrings.T("cfg.foot.back"), false);
@@ -1987,6 +2014,138 @@ namespace GTA6Launcher {
             rFoot.Child = rfRow;
             DockPanel.SetDock(rFoot, Dock.Bottom);
             rightDock.Children.Add(rFoot);
+
+            // Error banner inside Config page (docked above footer so it is 100% readable & unclipped)
+            _pnlConfigError = new Border {
+                Visibility = Visibility.Collapsed,
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 6, 0, 2),
+                Background = FreezeBrush(Color.FromArgb(204, 56, 13, 19)),
+                BorderBrush = FreezeBrush(Color.FromArgb(145, 248, 113, 113)),
+                BorderThickness = new Thickness(1)
+            };
+            _lblError = new TextBlock {
+                Foreground = FreezeBrush(Color.FromRgb(254, 215, 215)),
+                FontSize = 10.5,
+                TextWrapping = TextWrapping.Wrap
+            };
+            _pnlConfigError.Child = _lblError;
+            DockPanel.SetDock(_pnlConfigError, Dock.Bottom);
+            rightDock.Children.Add(_pnlConfigError);
+
+            // Hardware Header + 4 Clean Hairline Rows + Save Vault (ScrollViewer activates only in extreme multi-line alert state)
+            var hwScroll = new ScrollViewer {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0)
+            };
+            ApplyDarkScrollBarResources(hwScroll);
+            var hwStack = new StackPanel();
+            var hwHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            _lblHwSummaryBadge = new TextBlock {
+                Text = LauncherStrings.T("cfg.hw.checking"),
+                FontFamily = FontMono,
+                FontSize = 10.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = FreezeBrush(ColPlat2)
+            };
+            DockPanel.SetDock(_lblHwSummaryBadge, Dock.Right);
+            hwHdr.Children.Add(_lblHwSummaryBadge);
+            _lblKickerHw = CreateKickerText(LauncherStrings.T("cfg.kicker.hw"), 0);
+            hwHdr.Children.Add(_lblKickerHw);
+            hwStack.Children.Add(hwHdr);
+
+            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.gpu_key"), LauncherStrings.T("cfg.hw.gpu_init"), out _lblHwKeyGpu, out _lblGpuTitle, out _lblGpuInfo, out _lblGpuBadge, true));
+            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.cpu_key"), LauncherStrings.T("cfg.hw.cpu_init"), out _lblHwKeyCpu, out _lblCpuTitle, out _lblCpuInfo, out _lblCpuBadge, true));
+            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.ram_key"), LauncherStrings.T("cfg.hw.ram_init"), out _lblHwKeyRam, out _lblRamTitle, out _lblRamInfo, out _lblRamBadge, true));
+            hwStack.Children.Add(CreateHardwareRow(LauncherStrings.T("cfg.hw.disk_key"), LauncherStrings.T("cfg.hw.disk_init"), out _lblHwKeyDisk, out _lblDiskTitle, out _lblDiskInfo, out _lblDiskBadge, false));
+
+            // 04 // Save Vault Card (Isolated Safe Zone below hardware rows)
+            _pnlSaveVault = new Border {
+                BorderBrush = FreezeBrush(Color.FromArgb(30, 245, 212, 148)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Margin = new Thickness(0, 7, 0, 0),
+                Padding = new Thickness(0, 8, 0, 0)
+            };
+            var vaultStack = new StackPanel();
+            var vaultHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            _lblVaultCountBadge = new TextBlock {
+                Text = LauncherStrings.T("cfg.vault.badge_empty"),
+                FontFamily = FontMono,
+                FontSize = 10.0,
+                FontWeight = FontWeights.Bold,
+                Foreground = FreezeBrush(ColGoldBright),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(_lblVaultCountBadge, Dock.Right);
+            vaultHdr.Children.Add(_lblVaultCountBadge);
+            _lblKickerVault = CreateKickerText(LauncherStrings.T("cfg.kicker.vault"), 0);
+            vaultHdr.Children.Add(_lblKickerVault);
+            vaultStack.Children.Add(vaultHdr);
+
+            _lblVaultStatus = new TextBlock {
+                Text = LauncherStrings.T("cfg.vault.status_no_out"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat2),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            vaultStack.Children.Add(_lblVaultStatus);
+
+            var vaultBtnGrid = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            vaultBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            vaultBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            vaultBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            vaultBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            vaultBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+            _btnBackupSaves = CreateObsidianRectButton(LauncherStrings.T("cfg.vault.btn_backup"), 27, 11.0);
+            _btnBackupSaves.BorderBrush = FreezeBrush(Color.FromArgb(120, 245, 196, 81));
+            _btnBackupSaves.Foreground = FreezeBrush(ColGoldBright);
+            _btnBackupSaves.ToolTip = LauncherStrings.T("cfg.vault.btn_backup_tip");
+            _btnBackupSaves.Click += OnBackupSavesClicked;
+            Grid.SetColumn(_btnBackupSaves, 0);
+            vaultBtnGrid.Children.Add(_btnBackupSaves);
+
+            _btnRestoreSaves = CreateObsidianRectButton(LauncherStrings.T("cfg.vault.btn_restore"), 27, 11.0);
+            _btnRestoreSaves.BorderBrush = FreezeBrush(Color.FromArgb(110, 192, 132, 252));
+            _btnRestoreSaves.Foreground = FreezeBrush(Color.FromRgb(233, 213, 255));
+            _btnRestoreSaves.ToolTip = LauncherStrings.T("cfg.vault.btn_restore_tip");
+            _btnRestoreSaves.Click += OnOpenRestoreModalClicked;
+            Grid.SetColumn(_btnRestoreSaves, 2);
+            vaultBtnGrid.Children.Add(_btnRestoreSaves);
+
+            _btnOpenVault = CreateObsidianRectButton(LauncherStrings.T("cfg.vault.btn_open"), 27, 11.0);
+            _btnOpenVault.ToolTip = LauncherStrings.T("cfg.vault.btn_open_tip");
+            _btnOpenVault.Click += OnOpenSaveVaultFolderClicked;
+            Grid.SetColumn(_btnOpenVault, 4);
+            vaultBtnGrid.Children.Add(_btnOpenVault);
+            vaultStack.Children.Add(vaultBtnGrid);
+
+            var autoBakRow = new DockPanel();
+            _chkAutoBackupSaves = CreateIosToggleSwitch(true);
+            _chkAutoBackupSaves.ToolTip = LauncherStrings.T("cfg.vault.auto_exit_tip");
+            _chkAutoBackupSaves.Checked += OnAutoBackupSavesUiChanged;
+            _chkAutoBackupSaves.Unchecked += OnAutoBackupSavesUiChanged;
+            DockPanel.SetDock(_chkAutoBackupSaves, Dock.Right);
+            autoBakRow.Children.Add(_chkAutoBackupSaves);
+            _lblAutoBackupSavesTitle = new TextBlock {
+                Text = LauncherStrings.T("cfg.vault.auto_exit"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat2),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                ToolTip = LauncherStrings.T("cfg.vault.auto_exit_tip")
+            };
+            autoBakRow.Children.Add(_lblAutoBackupSavesTitle);
+            vaultStack.Children.Add(autoBakRow);
+
+            _pnlSaveVault.Child = vaultStack;
+            hwStack.Children.Add(_pnlSaveVault);
+            hwScroll.Content = hwStack;
+            rightDock.Children.Add(hwScroll);
 
             rightBorder.Child = rightDock;
             Grid.SetColumn(rightBorder, 1);
@@ -2208,6 +2367,380 @@ namespace GTA6Launcher {
             _helpModalCard.Child = dock;
             backdrop.Children.Add(_helpModalCard);
             return backdrop;
+        }
+
+        // =========================================================================
+        // Layer 3.5: Frosted Save Vault Restore Modal
+        // =========================================================================
+        private Grid BuildSaveVaultModalOverlay() {
+            var backdrop = new Grid {
+                Visibility = Visibility.Collapsed,
+                Opacity = 0.0,
+                Background = FreezeBrush(Color.FromArgb(208, 5, 5, 9))
+            };
+            backdrop.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) {
+                if (e.OriginalSource == backdrop) {
+                    SetSaveVaultModalVisible(false, true);
+                }
+            };
+
+            _saveVaultModalScale = new ScaleTransform(0.94, 0.94);
+            _saveVaultModalCard = new Border {
+                Width = 656,
+                Height = 468,
+                CornerRadius = new CornerRadius(20),
+                Padding = new Thickness(24, 18, 24, 16),
+                Background = CreateLinearBrush(Color.FromArgb(246, 21, 19, 29), Color.FromArgb(252, 9, 9, 14), 160),
+                BorderBrush = FreezeBrush(Color.FromArgb(72, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = _saveVaultModalScale,
+                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 48, ShadowDepth = 16, Opacity = 0.74 }
+            };
+
+            var dock = new DockPanel { LastChildFill = true };
+
+            // Modal Header
+            var head = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            _btnVaultModalClose = CreateGhostPillButton(LauncherStrings.T("help.close"), 28, 14);
+            _btnVaultModalClose.Click += delegate { SetSaveVaultModalVisible(false, true); };
+            DockPanel.SetDock(_btnVaultModalClose, Dock.Right);
+            head.Children.Add(_btnVaultModalClose);
+
+            var titleStack = new StackPanel();
+            _lblVaultModalTitle = new TextBlock {
+                Text = LauncherStrings.T("modal.vault.title"),
+                FontSize = 15.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = FreezeBrush(ColPlat1)
+            };
+            _lblVaultModalSubtitle = new TextBlock {
+                Text = LauncherStrings.T("modal.vault.subtitle"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat2),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 3, 12, 0)
+            };
+            titleStack.Children.Add(_lblVaultModalTitle);
+            titleStack.Children.Add(_lblVaultModalSubtitle);
+            head.Children.Add(titleStack);
+            DockPanel.SetDock(head, Dock.Top);
+            dock.Children.Add(head);
+
+            // Vault Path Monospace Strip
+            var pathStrip = new Border {
+                CornerRadius = new CornerRadius(8),
+                Background = FreezeBrush(Color.FromArgb(140, 8, 8, 13)),
+                BorderBrush = FreezeBrush(Color.FromArgb(36, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 5, 10, 5),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            _lblVaultModalPath = new TextBlock {
+                Text = LauncherStrings.F("modal.vault.path_fmt", SaveVault.ResolveVaultDirStatic()),
+                FontFamily = FontMono,
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColGoldPale),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            pathStrip.Child = _lblVaultModalPath;
+            DockPanel.SetDock(pathStrip, Dock.Top);
+            dock.Children.Add(pathStrip);
+
+            // Footer Actions
+            var foot = new Border {
+                BorderBrush = FreezeBrush(Color.FromArgb(28, 245, 212, 148)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(0, 11, 0, 0),
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            var footRow = new DockPanel();
+            _btnVaultRestoreSelected = CreatePrimaryCtaButton(LauncherStrings.T("modal.vault.btn_restore"), false);
+            _btnVaultRestoreSelected.Height = 32;
+            _btnVaultRestoreSelected.Padding = new Thickness(16, 0, 16, 0);
+            _btnVaultRestoreSelected.FontSize = 12.0;
+            _btnVaultRestoreSelected.Click += OnRestoreSelectedSnapshotClicked;
+            DockPanel.SetDock(_btnVaultRestoreSelected, Dock.Right);
+            footRow.Children.Add(_btnVaultRestoreSelected);
+
+            var leftBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _btnVaultImportFolder = CreateObsidianRectButton(LauncherStrings.T("modal.vault.btn_import_folder"), 30, 11.0);
+            _btnVaultImportFolder.Margin = new Thickness(0, 0, 6, 0);
+            _btnVaultImportFolder.Click += OnImportExternalFolderClicked;
+            _btnVaultImportZip = CreateObsidianRectButton(LauncherStrings.T("modal.vault.btn_import_zip"), 30, 11.0);
+            _btnVaultImportZip.Margin = new Thickness(0, 0, 6, 0);
+            _btnVaultImportZip.Click += OnImportExternalZipClicked;
+            _btnVaultModalOpen = CreateObsidianRectButton(LauncherStrings.T("modal.vault.btn_open"), 30, 11.0);
+            _btnVaultModalOpen.Click += OnOpenSaveVaultFolderClicked;
+            leftBtns.Children.Add(_btnVaultImportFolder);
+            leftBtns.Children.Add(_btnVaultImportZip);
+            leftBtns.Children.Add(_btnVaultModalOpen);
+            footRow.Children.Add(leftBtns);
+            foot.Child = footRow;
+            DockPanel.SetDock(foot, Dock.Bottom);
+            dock.Children.Add(foot);
+
+            // Snapshot List Container
+            var listFrame = new Border {
+                CornerRadius = new CornerRadius(12),
+                Background = FreezeBrush(Color.FromArgb(196, 7, 7, 12)),
+                BorderBrush = FreezeBrush(Color.FromArgb(38, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6)
+            };
+            var listGrid = new Grid();
+            _lstVaultSnapshots = new ListBox {
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = FreezeBrush(ColPlat1),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                SelectionMode = SelectionMode.Single
+            };
+            ScrollViewer.SetHorizontalScrollBarVisibility(_lstVaultSnapshots, ScrollBarVisibility.Disabled);
+            ApplyDarkScrollBarResources(_lstVaultSnapshots);
+
+            // Dark obsidian ListBoxItem style with gold selected rim (zero Win32 blue/white chrome)
+            var itemStyle = new Style(typeof(ListBoxItem));
+            var itemTmpl = new ControlTemplate(typeof(ListBoxItem));
+            var ibd = new FrameworkElementFactory(typeof(Border));
+            ibd.Name = "sbd";
+            ibd.SetValue(Border.CornerRadiusProperty, new CornerRadius(9));
+            ibd.SetValue(Border.MarginProperty, new Thickness(0, 0, 0, 5));
+            ibd.SetValue(Border.PaddingProperty, new Thickness(11, 8, 11, 8));
+            ibd.SetValue(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(128, 18, 17, 26)));
+            ibd.SetValue(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(26, 245, 212, 148)));
+            ibd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            var icp = new FrameworkElementFactory(typeof(ContentPresenter));
+            ibd.AppendChild(icp);
+            itemTmpl.VisualTree = ibd;
+
+            var hov = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hov.Setters.Add(new Setter(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(178, 30, 26, 40)), "sbd"));
+            hov.Setters.Add(new Setter(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(78, 245, 212, 148)), "sbd"));
+            itemTmpl.Triggers.Add(hov);
+
+            var sel = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
+            sel.Setters.Add(new Setter(Border.BackgroundProperty, FreezeBrush(Color.FromArgb(210, 42, 33, 22)), "sbd"));
+            sel.Setters.Add(new Setter(Border.BorderBrushProperty, FreezeBrush(Color.FromArgb(186, 245, 196, 81)), "sbd"));
+            itemTmpl.Triggers.Add(sel);
+
+            itemStyle.Setters.Add(new Setter(Control.TemplateProperty, itemTmpl));
+            itemStyle.Setters.Add(new Setter(FrameworkElement.CursorProperty, Cursors.Hand));
+            _lstVaultSnapshots.ItemContainerStyle = itemStyle;
+            _lstVaultSnapshots.SelectionChanged += delegate {
+                if (_btnVaultRestoreSelected != null) {
+                    _btnVaultRestoreSelected.IsEnabled = !_busy && _outputValid && _lstVaultSnapshots.SelectedIndex >= 0 && _lstVaultSnapshots.SelectedIndex < _modalSnapshots.Count;
+                }
+            };
+
+            _lblVaultModalEmpty = new TextBlock {
+                Text = LauncherStrings.T("modal.vault.empty"),
+                FontSize = 11.5,
+                Foreground = FreezeBrush(ColPlat3),
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(28),
+                Visibility = Visibility.Collapsed
+            };
+            listGrid.Children.Add(_lstVaultSnapshots);
+            listGrid.Children.Add(_lblVaultModalEmpty);
+            listFrame.Child = listGrid;
+            dock.Children.Add(listFrame);
+
+            _saveVaultModalCard.Child = dock;
+            backdrop.Children.Add(_saveVaultModalCard);
+            return backdrop;
+        }
+
+        internal void SetSaveVaultModalVisible(bool visible, bool animate) {
+            if (_saveVaultModalOverlay == null) return;
+            if (visible) {
+                if (IsHelpModalOpen) SetHelpModalVisible(false, false);
+                _saveVaultModalOverlay.Visibility = Visibility.Visible;
+                if (animate && _uiAnimationsAllowed) {
+                    _saveVaultModalOverlay.BeginAnimation(UIElement.OpacityProperty, MakeCinemaAnim(1.0, 260));
+                    _saveVaultModalScale.BeginAnimation(ScaleTransform.ScaleXProperty, MakeCinemaAnim(1.0, 320));
+                    _saveVaultModalScale.BeginAnimation(ScaleTransform.ScaleYProperty, MakeCinemaAnim(1.0, 320));
+                } else {
+                    _saveVaultModalOverlay.BeginAnimation(UIElement.OpacityProperty, null);
+                    _saveVaultModalScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    _saveVaultModalScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    _saveVaultModalOverlay.Opacity = 1.0;
+                    _saveVaultModalScale.ScaleX = 1.0;
+                    _saveVaultModalScale.ScaleY = 1.0;
+                }
+            } else {
+                _saveVaultModalOverlay.BeginAnimation(UIElement.OpacityProperty, null);
+                _saveVaultModalOverlay.Opacity = 0.0;
+                _saveVaultModalOverlay.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private static string FormatSnapshotKindLabel(SaveSnapshotKind kind, out Color badgeColor) {
+            switch (kind) {
+                case SaveSnapshotKind.AutoExit:
+                    badgeColor = Color.FromRgb(110, 231, 183);
+                    return LauncherStrings.T("modal.vault.kind.auto_exit");
+                case SaveSnapshotKind.AutoPreClean:
+                    badgeColor = ColVioletBright;
+                    return LauncherStrings.T("modal.vault.kind.auto_preclean");
+                case SaveSnapshotKind.AutoPreRestore:
+                    badgeColor = ColWarn;
+                    return LauncherStrings.T("modal.vault.kind.auto_prerestore");
+                default:
+                    badgeColor = ColGoldBright;
+                    return LauncherStrings.T("modal.vault.kind.manual");
+            }
+        }
+
+        private UIElement BuildVaultSnapshotRowElement(SaveSnapshotInfo snap, string timeDisplayOverride = null) {
+            Color kindCol;
+            string kindLbl = FormatSnapshotKindLabel(snap.Kind, out kindCol);
+            var row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var pill = new Border {
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(7, 2, 7, 2),
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = FreezeBrush(Color.FromArgb(34, kindCol.R, kindCol.G, kindCol.B)),
+                BorderBrush = FreezeBrush(Color.FromArgb(128, kindCol.R, kindCol.G, kindCol.B)),
+                BorderThickness = new Thickness(1)
+            };
+            pill.Child = new TextBlock {
+                Text = kindLbl,
+                FontFamily = FontMono,
+                FontSize = 9.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = FreezeBrush(kindCol)
+            };
+            Grid.SetColumn(pill, 0);
+            row.Children.Add(pill);
+
+            var mid = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            string timeText = !string.IsNullOrEmpty(timeDisplayOverride)
+                ? timeDisplayOverride
+                : snap.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            mid.Children.Add(new TextBlock {
+                Text = LauncherStrings.F("modal.vault.item_meta_fmt", timeText, snap.FileCount, SaveVault.FormatBytesHumanStatic(snap.TotalBytes)),
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = FreezeBrush(ColPlat1),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            mid.Children.Add(new TextBlock {
+                Text = snap.FileName,
+                FontFamily = FontMono,
+                FontSize = 10.0,
+                Foreground = FreezeBrush(ColPlat3),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            Grid.SetColumn(mid, 1);
+            row.Children.Add(mid);
+
+            if (!string.IsNullOrEmpty(snap.LauncherVersion)) {
+                var verTb = new TextBlock {
+                    Text = LauncherStrings.F("modal.vault.item_ver_fmt", snap.LauncherVersion),
+                    FontFamily = FontMono,
+                    FontSize = 10.0,
+                    Foreground = FreezeBrush(ColPlat2),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(10, 0, 0, 0)
+                };
+                Grid.SetColumn(verTb, 2);
+                row.Children.Add(verTb);
+            }
+            return row;
+        }
+
+        private void PopulateSaveVaultModalList() {
+            if (_lstVaultSnapshots == null) return;
+            string vaultDir = SaveVault.ResolveVaultDirStatic();
+            if (_lblVaultModalPath != null) {
+                _lblVaultModalPath.Text = LauncherStrings.F("modal.vault.path_fmt", vaultDir);
+            }
+            _modalSnapshots.Clear();
+            _lstVaultSnapshots.Items.Clear();
+            List<SaveSnapshotInfo> snaps = SaveVault.ListSnapshotsStatic(vaultDir);
+            for (int i = 0; i < snaps.Count; i++) {
+                _modalSnapshots.Add(snaps[i]);
+                _lstVaultSnapshots.Items.Add(BuildVaultSnapshotRowElement(snaps[i]));
+            }
+            bool empty = _modalSnapshots.Count == 0;
+            if (_lblVaultModalEmpty != null) _lblVaultModalEmpty.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            if (!empty) {
+                _lstVaultSnapshots.SelectedIndex = 0;
+            }
+            if (_btnVaultRestoreSelected != null) {
+                _btnVaultRestoreSelected.IsEnabled = !_busy && _outputValid && !empty;
+            }
+        }
+
+        private SaveSnapshotInfo GetSelectedVaultSnapshotFromModal() {
+            if (_lstVaultSnapshots == null) return null;
+            int idx = _lstVaultSnapshots.SelectedIndex;
+            if (idx < 0 || idx >= _modalSnapshots.Count) return null;
+            return _modalSnapshots[idx];
+        }
+
+        internal void RefreshSaveVaultUi() {
+            if (_lblVaultStatus == null || !string.IsNullOrEmpty(_activeDemoMode)) return;
+            try {
+                string vaultDir = SaveVault.ResolveVaultDirStatic();
+                List<SaveSnapshotInfo> snaps = SaveVault.ListSnapshotsStatic(vaultDir);
+                int vaultCnt = snaps.Count;
+                string latestStr = vaultCnt > 0
+                    ? snaps[0].CreatedUtc.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture)
+                    : "";
+
+                if (_lblVaultCountBadge != null) {
+                    _lblVaultCountBadge.Text = vaultCnt > 0
+                        ? LauncherStrings.F("cfg.vault.badge_count", vaultCnt)
+                        : LauncherStrings.T("cfg.vault.badge_empty");
+                    _lblVaultCountBadge.Foreground = FreezeBrush(vaultCnt > 0 ? ColGoldBright : ColPlat3);
+                }
+
+                if (!_outputValid || string.IsNullOrEmpty(_buildDir)) {
+                    _lblVaultStatus.Text = LauncherStrings.T("cfg.vault.status_no_out");
+                    _lblVaultStatus.Foreground = FreezeBrush(ColPlat3);
+                    if (_pnlHomeSaveHint != null) _pnlHomeSaveHint.Visibility = Visibility.Collapsed;
+                    return;
+                }
+
+                int liveCnt;
+                long liveBytes;
+                SaveVault.CountLiveSavesFastStatic(System.IO.Path.Combine(_buildDir, "saves"), out liveCnt, out liveBytes);
+
+                if (liveCnt > 0) {
+                    _lblVaultStatus.Text = LauncherStrings.F(
+                        "cfg.vault.status_fmt",
+                        liveCnt,
+                        SaveVault.FormatBytesHumanStatic(liveBytes),
+                        vaultCnt,
+                        vaultCnt > 0 ? latestStr : "—");
+                    _lblVaultStatus.Foreground = FreezeBrush(ColPlat2);
+                } else if (vaultCnt > 0) {
+                    _lblVaultStatus.Text = LauncherStrings.F("cfg.vault.status_no_live", vaultCnt);
+                    _lblVaultStatus.Foreground = FreezeBrush(ColGoldBright);
+                } else {
+                    _lblVaultStatus.Text = LauncherStrings.T("cfg.vault.status_empty_both");
+                    _lblVaultStatus.Foreground = FreezeBrush(ColPlat3);
+                }
+
+                if (_pnlHomeSaveHint != null) {
+                    bool showHint = !_busy && _outputValid && liveCnt == 0 && vaultCnt > 0;
+                    _pnlHomeSaveHint.Visibility = showHint ? Visibility.Visible : Visibility.Collapsed;
+                    if (showHint && _lblHomeSaveHint != null) {
+                        _lblHomeSaveHint.Text = LauncherStrings.F("home.vault.hint_fmt", vaultCnt, latestStr);
+                    }
+                }
+            } catch { }
         }
 
         // =========================================================================
@@ -2927,6 +3460,38 @@ namespace GTA6Launcher {
                 if (_lblHwKeyCpu != null) _lblHwKeyCpu.Text = LauncherStrings.T("cfg.hw.cpu_key");
                 if (_lblHwKeyRam != null) _lblHwKeyRam.Text = LauncherStrings.T("cfg.hw.ram_key");
                 if (_lblHwKeyDisk != null) _lblHwKeyDisk.Text = LauncherStrings.T("cfg.hw.disk_key");
+                if (_lblKickerVault != null) _lblKickerVault.Text = LauncherStrings.T("cfg.kicker.vault");
+                if (_btnBackupSaves != null) {
+                    _btnBackupSaves.Content = LauncherStrings.T("cfg.vault.btn_backup");
+                    _btnBackupSaves.ToolTip = LauncherStrings.T("cfg.vault.btn_backup_tip");
+                }
+                if (_btnRestoreSaves != null) {
+                    _btnRestoreSaves.Content = LauncherStrings.T("cfg.vault.btn_restore");
+                    _btnRestoreSaves.ToolTip = LauncherStrings.T("cfg.vault.btn_restore_tip");
+                }
+                if (_btnOpenVault != null) {
+                    _btnOpenVault.Content = LauncherStrings.T("cfg.vault.btn_open");
+                    _btnOpenVault.ToolTip = LauncherStrings.T("cfg.vault.btn_open_tip");
+                }
+                if (_lblAutoBackupSavesTitle != null) {
+                    _lblAutoBackupSavesTitle.Text = LauncherStrings.T("cfg.vault.auto_exit");
+                    _lblAutoBackupSavesTitle.ToolTip = LauncherStrings.T("cfg.vault.auto_exit_tip");
+                }
+                if (_chkAutoBackupSaves != null) {
+                    _chkAutoBackupSaves.ToolTip = LauncherStrings.T("cfg.vault.auto_exit_tip");
+                }
+                if (_btnHomeRestoreSaves != null) _btnHomeRestoreSaves.Content = LauncherStrings.T("home.vault.restore_btn");
+                if (_btnVaultModalClose != null) _btnVaultModalClose.Content = LauncherStrings.T("help.close");
+                if (_lblVaultModalTitle != null) _lblVaultModalTitle.Text = LauncherStrings.T("modal.vault.title");
+                if (_lblVaultModalSubtitle != null) _lblVaultModalSubtitle.Text = LauncherStrings.T("modal.vault.subtitle");
+                if (_lblVaultModalEmpty != null) _lblVaultModalEmpty.Text = LauncherStrings.T("modal.vault.empty");
+                if (_btnVaultImportFolder != null) _btnVaultImportFolder.Content = LauncherStrings.T("modal.vault.btn_import_folder");
+                if (_btnVaultImportZip != null) _btnVaultImportZip.Content = LauncherStrings.T("modal.vault.btn_import_zip");
+                if (_btnVaultModalOpen != null) _btnVaultModalOpen.Content = LauncherStrings.T("modal.vault.btn_open");
+                if (_btnVaultRestoreSelected != null) _btnVaultRestoreSelected.Content = LauncherStrings.T("modal.vault.btn_restore");
+                if (string.IsNullOrEmpty(_activeDemoMode) && _lblVaultModalPath != null) {
+                    _lblVaultModalPath.Text = LauncherStrings.F("modal.vault.path_fmt", SaveVault.ResolveVaultDirStatic());
+                }
                 if (_lblConfigFootHint != null) _lblConfigFootHint.Text = LauncherStrings.T("cfg.foot.saved");
                 if (_btnConfigBack != null) _btnConfigBack.Content = LauncherStrings.T("cfg.foot.back");
 
@@ -2965,9 +3530,11 @@ namespace GTA6Launcher {
                 if (!string.IsNullOrEmpty(_activeDemoMode)) {
                     LauncherTab savedTab = _currentTab;
                     bool savedHelp = IsHelpModalOpen;
+                    bool savedVault = IsSaveVaultModalOpen;
                     InjectDemoUiStateForVerification(_activeDemoMode);
                     SwitchTab(savedTab, false);
                     if (savedHelp) SetHelpModalVisible(true, false);
+                    if (savedVault) SetSaveVaultModalVisible(true, false);
                 } else {
                     if (_adapter != null) UpdateGpuLabel();
                     else {
@@ -2984,6 +3551,7 @@ namespace GTA6Launcher {
                     if (_txtSource != null) ValidateSourceFolder();
                     RefreshUpdateStatusTextFromState();
                     RefreshUiState();
+                    if (IsSaveVaultModalOpen) PopulateSaveVaultModalList();
                     if (_busy && _isGameRunning) {
                         if (_lblHomeSubtitle != null) _lblHomeSubtitle.Text = LauncherStrings.T("home.subtitle.game_running");
                         if (_lblStepStatus != null) _lblStepStatus.Text = LauncherStrings.T("home.subtitle.game_running");
@@ -3181,7 +3749,7 @@ namespace GTA6Launcher {
             var row = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(bottomLine ? (byte)24 : (byte)0, 245, 212, 148)),
                 BorderThickness = new Thickness(0, 0, 0, bottomLine ? 1 : 0),
-                Padding = new Thickness(0, 9, 0, 9)
+                Padding = new Thickness(0, 6, 0, 6)
             };
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54) });
@@ -3709,6 +4277,22 @@ namespace GTA6Launcher {
                 _activeErrorText = "";
                 _pnlHomeError.Visibility = Visibility.Collapsed;
                 _pnlConfigError.Visibility = Visibility.Collapsed;
+                if (_pnlHomeSaveHint != null) _pnlHomeSaveHint.Visibility = Visibility.Collapsed;
+                SetSaveVaultModalVisible(false, false);
+                if (_lblVaultCountBadge != null) {
+                    _lblVaultCountBadge.Text = LauncherStrings.F("cfg.vault.badge_count", 3);
+                    _lblVaultCountBadge.Foreground = FreezeBrush(ColGoldBright);
+                }
+                if (_lblVaultStatus != null) {
+                    _lblVaultStatus.Text = LauncherStrings.T("demo.vault.status");
+                    _lblVaultStatus.Foreground = FreezeBrush(ColPlat2);
+                }
+                if (_lblVaultModalPath != null) {
+                    _lblVaultModalPath.Text = LauncherStrings.T("demo.vault.path");
+                }
+                if (_btnBackupSaves != null) _btnBackupSaves.IsEnabled = true;
+                if (_btnRestoreSaves != null) _btnRestoreSaves.IsEnabled = true;
+                if (_btnOpenVault != null) _btnOpenVault.IsEnabled = true;
                 _adapter = new AdapterInfo { Ok = true, Name = "AMD Radeon RX 9070", VendorHex = "0x1002", DriverVersion = "26.12.1", Wave = 64, VramMb = 16384, Rebar = true };
                 _cpu = new CpuInfo { Parsed = true, Ok = true, Brand = "AMD Ryzen 7 7800X3D", Vendor = "AuthenticAMD", Profile = "native-zen2", Sig = "zen2" };
                 UpdateGpuLabel();
@@ -3858,6 +4442,45 @@ namespace GTA6Launcher {
                 InjectDemoUiStateForVerification("ready");
                 _activeDemoMode = "config";
                 SwitchTab(LauncherTab.Config, false);
+            } else if (string.Equals(mode, "vault_modal", StringComparison.OrdinalIgnoreCase)) {
+                InjectDemoUiStateForVerification("config");
+                _activeDemoMode = "vault_modal";
+                if (_lblVaultModalPath != null) _lblVaultModalPath.Text = LauncherStrings.T("demo.vault.path");
+                if (_lstVaultSnapshots != null) {
+                    _modalSnapshots.Clear();
+                    _lstVaultSnapshots.Items.Clear();
+                    var d1 = new SaveSnapshotInfo {
+                        FileName = "manual_20261230_214012.zip",
+                        Kind = SaveSnapshotKind.Manual,
+                        FileCount = 4,
+                        TotalBytes = 1929380L,
+                        LauncherVersion = _version
+                    };
+                    var d2 = new SaveSnapshotInfo {
+                        FileName = "auto_exit_20261230_191508.zip",
+                        Kind = SaveSnapshotKind.AutoExit,
+                        FileCount = 4,
+                        TotalBytes = 1884160L,
+                        LauncherVersion = _version
+                    };
+                    var d3 = new SaveSnapshotInfo {
+                        FileName = "auto_preclean_20261229_230245.zip",
+                        Kind = SaveSnapshotKind.AutoPreClean,
+                        FileCount = 3,
+                        TotalBytes = 1421312L,
+                        LauncherVersion = "0.1.4c"
+                    };
+                    _modalSnapshots.Add(d1);
+                    _modalSnapshots.Add(d2);
+                    _modalSnapshots.Add(d3);
+                    _lstVaultSnapshots.Items.Add(BuildVaultSnapshotRowElement(d1, LauncherStrings.T("demo.vault.t1")));
+                    _lstVaultSnapshots.Items.Add(BuildVaultSnapshotRowElement(d2, LauncherStrings.T("demo.vault.t2")));
+                    _lstVaultSnapshots.Items.Add(BuildVaultSnapshotRowElement(d3, LauncherStrings.T("demo.vault.t3")));
+                    _lstVaultSnapshots.SelectedIndex = 0;
+                    if (_lblVaultModalEmpty != null) _lblVaultModalEmpty.Visibility = Visibility.Collapsed;
+                    if (_btnVaultRestoreSelected != null) _btnVaultRestoreSelected.IsEnabled = true;
+                }
+                SetSaveVaultModalVisible(true, false);
             } else if (string.Equals(mode, "log", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("converting");
                 _activeDemoMode = "log";

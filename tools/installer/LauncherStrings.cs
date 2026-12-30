@@ -784,8 +784,8 @@ namespace GTA6Launcher {
 
             Add("msg.dup_cooked.title", "检测到本机已有旧转译目录", "Existing Converted Folder Detected");
             Add("msg.dup_cooked.body",
-                "检测到本机已存在另一个转译目录（已占约 {0:F1} GB）：\n{1}\n\n如果直接转译到新目录：\n{2}\n会导致本机同时存在两份文件（约 580 GB）并可能耗尽硬盘空间！\n\n• 点【是 (Yes)】：自动清理旧目录的转译文件（保留存档与录像），再转译到新目录\n• 点【否 (No)】：直接切换到旧目录复用已有转译文件（推荐，省空间省时间）\n• 点【取消 (Cancel)】：取消操作",
-                "Another converted folder already exists on this PC (~{0:F1} GB):\n{1}\n\nConverting into the new folder:\n{2}\nwill keep TWO full copies (~580 GB) and may run out of disk space!\n\n• Click [Yes]: Clean old converted files (keeps saves & recordings), then convert to the new folder\n• Click [No]: Switch to the existing folder and reuse it (Recommended, saves space & time)\n• Click [Cancel]: Cancel");
+                "检测到本机已存在另一个转译目录（已占约 {0:F1} GB）：\n{1}\n\n如果直接转译到新目录：\n{2}\n会导致本机同时存在两份文件（约 580 GB）并可能耗尽硬盘空间！\n\n• 点【是 (Yes)】：自动先把旧目录存档备份到安全保险箱并迁移到新目录，再清理旧目录转译文件\n• 点【否 (No)】：直接切换到旧目录复用已有转译文件（推荐，省空间省时间）\n• 点【取消 (Cancel)】：取消操作",
+                "Another converted folder already exists on this PC (~{0:F1} GB):\n{1}\n\nConverting into the new folder:\n{2}\nwill keep TWO full copies (~580 GB) and may run out of disk space!\n\n• Click [Yes]: Automatically back up & migrate old saves to the Save Vault and new folder, then clean old converted files\n• Click [No]: Switch to the existing folder and reuse it (Recommended, saves space & time)\n• Click [Cancel]: Cancel");
 
             Add("msg.export.title", "导出日志", "Export Logs");
             Add("msg.export.empty", "当前还没有可导出的运行日志。", "There are no logs available to export yet.");
@@ -980,7 +980,7 @@ namespace GTA6Launcher {
             Add("disk.mode.saving_cow", "省空间·写时复制", "Space-Saving · CoW");
             Add("disk.mode.saving_serial", "低峰值·串行暂存", "Low-Peak · Serial");
             Add("disk.mode.ro_reuse", "只读复用·新装省57.5G", "RO Reuse · Save 57.5G");
-            Add("cfg.disk.ro_reuse", "只读复用原件（新装省 ~57.5 GB）", "Read-Only Source Reuse (New Install, saves ~57.5 GB)");
+            Add("cfg.disk.ro_reuse", "只读复用原件（新装省 ~57.5 GB）", "Read-Only Reuse (New, -57.5 GB)");
             Add("cfg.disk.ro_reuse_tip",
                 "默认关闭。仅限全新安装生效（不迁移/不删除已有安装）：不重复复制 14 个未改原版 RPF9（~57.50 GiB），游戏以纯只读方式直接读取原件（不改原件属性/权限/内容，不建链接）。\n• 默认独立安装：PC 新增 291.19 GiB，合计 500.11 GiB；可选只读复用：PC 新增 233.69 GiB，合计 442.61 GiB（同盘/跨盘 NTFS 均适用）。\n• 运行依赖原件目录持续在线；原件在机械硬盘/慢速 USB 上可能增加流式加载耗时；随时可点「恢复独立副本」补齐（需额外约 62.50 GiB）。",
                 "Off by default. Applies to NEW installs only (never migrates or deletes existing installs): skips duplicating the 14 unmodified original RPF9s (~57.50 GiB) and reads them strictly read-only from the permanent source folder (never alters source attributes/ACLs/bytes, zero links).\n• Default Independent: PC +291.19 GiB, total 500.11 GiB | Opt-In RO Reuse: PC +233.69 GiB, total 442.61 GiB (works on same-volume & cross-volume NTFS).\n• Source drive must remain online while playing; HDD or slow USB source drives may increase streaming load time; revert to independent copy anytime (~62.50 GiB extra free space needed).");
@@ -1090,6 +1090,84 @@ namespace GTA6Launcher {
             Add("demo.alert.error",
                 "游戏转译目录与原件目录重叠！请选择独立目录；且当前显卡缺少 D3D12 增强屏障（请更新显卡驱动并确认系统为 Windows 10 2004+）。",
                 "Output directory overlaps source folder! Choose a separate folder; GPU is also missing D3D12 Enhanced Barriers (update driver & ensure Win 10 2004+).");
+
+            // =========================================================================
+            // Save Vault (Backup, Restore, Auto Post-Exit Protection & Legacy Import)
+            // =========================================================================
+            Add("cfg.kicker.vault", "04 // 存档保险箱 (独立安全区)", "04 // SAVE VAULT (ISOLATED SAFE ZONE)");
+            Add("cfg.vault.badge_count", "{0} 个快照", "{0} SNAPSHOTS");
+            Add("cfg.vault.badge_empty", "暂无备份", "EMPTY");
+            Add("cfg.vault.status_fmt", "当前存档：{0} 个文件 ({1}) · 保险箱：{2} 份 · 最近：{3}", "Live: {0} files ({1}) · Vault: {2} · Last: {3}");
+            Add("cfg.vault.status_no_live", "当前目录尚无存档 · 保险箱已有 {0} 份快照可随时一键恢复", "No live saves here · {0} Vault snapshot(s) ready to restore");
+            Add("cfg.vault.status_empty_both", "当前目录尚无存档 · 进入游戏保存后可手动或退出自动备份", "No live saves yet · Back up manually or auto-backup on exit");
+            Add("cfg.vault.status_no_out", "请先在左侧选择游戏转译目录（保险箱路径已独立就绪）", "Select an output folder on the left (Save Vault is ready)");
+            Add("cfg.vault.btn_backup", "备份存档", "Backup");
+            Add("cfg.vault.btn_restore", "恢复存档", "Restore");
+            Add("cfg.vault.btn_open", "打开目录", "Open Folder");
+            Add("cfg.vault.btn_backup_tip", "将当前 build\\saves 打包并做 SHA-256 校验，永久保存到 Windows「保存的游戏\\Snap\\SaveVault」独立安全目录。", "Zip & SHA-256 verify build\\saves into Windows Saved Games\\Snap\\SaveVault (never pruned).");
+            Add("cfg.vault.btn_restore_tip", "浏览保险箱快照或导入旧版本存档/备份 ZIP；恢复前强制先自动备份当前存档，全程校验后原子切换。", "Browse Vault snapshots or import legacy saves/ZIP; always creates a safety backup before atomic swap.");
+            Add("cfg.vault.btn_open_tip", "在文件资源管理器中打开独立存档保险箱目录（可复制到 U 盘或网盘）。", "Open the isolated Save Vault directory in Explorer (safe to copy to USB/cloud).");
+            Add("cfg.vault.auto_exit", "退出游戏后自动备份存档", "Auto-backup saves after game exit");
+            Add("cfg.vault.auto_exit_tip", "默认开启。每次关闭游戏后自动检测存档是否有变化；若有变化则原子归档到独立保险箱（自动快照滚动保留最近 10 份，手动备份永久保留）。", "Enabled by default. Automatically archives changed saves after exiting the game (keeps 10 rolling auto-exit snapshots; manual backups are never pruned).");
+
+            Add("home.vault.hint_fmt", "当前目录暂无存档，但安全保险箱中检测到 {0} 份历史存档快照（最近：{1}）", "No live saves here, but {0} snapshot(s) found in Save Vault (latest: {1})");
+            Add("home.vault.restore_btn", "一键恢复存档", "Restore Saves");
+
+            Add("modal.vault.title", "存档保险箱 · 快照与恢复", "Save Vault · Snapshots & Restore");
+            Add("modal.vault.subtitle", "安全存放于独立系统目录，卸载、重装或重建 build\\ 均不受影响；恢复前必先自动备份当前存档。", "Stored in an isolated Windows folder unaffected by reinstalls or build\\ rebuilds; live saves are auto-backed up before restore.");
+            Add("modal.vault.path_fmt", "安全目录：{0}", "Vault: {0}");
+            Add("modal.vault.empty", "保险箱暂无快照。你可以点击左下角「导入旧存档目录」或「导入备份 ZIP」找回旧版本存档。", "No snapshots in Vault yet. Use Import Legacy Folder or Import ZIP below to recover saves from an older install.");
+            Add("modal.vault.btn_import_folder", "导入旧存档目录…", "Import Folder…");
+            Add("modal.vault.btn_import_zip", "导入备份 ZIP…", "Import ZIP…");
+            Add("modal.vault.btn_open", "打开保险箱", "Open Vault");
+            Add("modal.vault.btn_restore", "恢复所选快照", "Restore Selected");
+            Add("modal.vault.kind.manual", "手动备份", "MANUAL");
+            Add("modal.vault.kind.auto_exit", "退出自动", "AUTO EXIT");
+            Add("modal.vault.kind.auto_preclean", "清理保护", "PRE-CLEAN");
+            Add("modal.vault.kind.auto_prerestore", "恢复前保护", "PRE-RESTORE");
+            Add("modal.vault.item_meta_fmt", "{0} · {1} 个文件 · {2}", "{0} · {1} files · {2}");
+            Add("modal.vault.item_ver_fmt", "版本 {0}", "v{0}");
+
+            Add("vault.err.no_vault_dir", "无法确定存档保险箱安全目录。", "Unable to resolve Save Vault directory.");
+            Add("vault.err.no_saves", "当前转译目录 build\\saves 中尚未找到任何存档文件。", "No save files were found in build\\saves.");
+            Add("vault.err.verify_failed", "备份压缩包校验未通过：{0}", "Backup archive verification failed: {0}");
+            Add("vault.err.zip_missing", "找不到指定的备份压缩包。", "Backup ZIP file not found.");
+            Add("vault.err.missing_manifest", "压缩包缺少 manifest.json 校验清单，非有效的 Snap 存档备份。", "Archive is missing manifest.json (not a valid Snap save backup).");
+            Add("vault.err.empty_manifest", "备份清单为空，拒绝恢复以免清空当前存档。", "Backup manifest is empty; refusing restore to protect live saves.");
+            Add("vault.err.unexpected_entry", "压缩包包含非法条目：{0}", "Archive contains unexpected entry: {0}");
+            Add("vault.err.unsafe_path", "检测到不安全的相对路径，已拦截：{0}", "Blocked unsafe relative path: {0}");
+            Add("vault.err.missing_file", "压缩包缺少清单中的存档文件：{0}", "Archive is missing listed save file: {0}");
+            Add("vault.err.size_mismatch", "文件大小不匹配：{0}（期望 {1} 字节，实际 {2} 字节）", "File size mismatch for {0} (expected {1} B, got {2} B)");
+            Add("vault.err.hash_mismatch", "SHA-256 校验失败（文件可能已损坏）：{0}", "SHA-256 mismatch (file may be corrupted): {0}");
+            Add("vault.err.count_mismatch", "归档文件数量不匹配（清单 {0} 个，实际 {1} 个）。", "Archive file count mismatch (manifest {0}, actual {1}).");
+            Add("vault.err.prerestore_failed", "恢复前自动备份当前存档失败，已中止恢复以确保安全：{0}", "Pre-restore safety backup failed; restore aborted to protect live saves: {0}");
+            Add("vault.err.import_folder_empty", "所选目录（含 build\\saves 与 xgamesave）中未找到任何存档文件。", "No save files found inside the selected folder (checked build\\saves and xgamesave).");
+            Add("vault.err.preclean_failed", "清理旧目录前自动备份旧存档失败，已中止清理以防丢失存档：{0}", "Failed to back up old saves before cleanup; cleanup aborted to prevent save loss: {0}");
+            Add("vault.err.preclean_migrate_failed", "旧存档已备份至保险箱，但自动迁移到新目录失败，已中止清理：{0}", "Old saves were backed up to Vault, but migrating them to the new folder failed; cleanup aborted: {0}");
+
+            Add("msg.vault.title", "存档保险箱", "Save Vault");
+            Add("msg.vault.backup_ok", "存档已校验并安全备份！\n\n文件数：{0} 个（{1}）\n快照文件：{2}\n存放目录：{3}", "Saves verified and backed up safely!\n\nFiles: {0} ({1})\nSnapshot: {2}\nVault: {3}");
+            Add("msg.vault.backup_empty_found_old", "当前转译目录 build\\saves 暂无存档，但在旧目录中检测到 {0} 个存档文件：\n{1}\n\n是否立即将该旧目录存档导入安全保险箱并恢复到当前目录？", "No saves exist in the current build\\saves, but {0} save file(s) were found in an older folder:\n{1}\n\nImport those saves into the Save Vault and restore them to your current folder now?");
+            Add("msg.vault.backup_empty", "当前转译目录 build\\saves 暂无存档文件。\n如果旧版本存档仍在其它文件夹，请点击「恢复存档」→「导入旧存档目录…」。", "No save files exist in build\\saves yet.\nIf your older saves are in another folder, click Restore -> Import Folder…");
+            Add("msg.vault.backup_fail", "备份存档失败：{0}", "Save backup failed: {0}");
+            Add("msg.vault.restore_confirm", "确定要将以下快照恢复到当前转译目录吗？\n\n快照：{0}\n时间：{1}（{2} 个文件，{3}）\n目标：{4}\n\n• 恢复前会自动把当前目录已有存档再备份一份到保险箱（防误覆盖）\n• 全程 SHA-256 校验通过后才会原子切换", "Restore this snapshot into your active output folder?\n\nSnapshot: {0}\nTime: {1} ({2} files, {3})\nTarget: {4}\n\n• Existing live saves will be automatically backed up to the Vault first\n• Files are verified via SHA-256 before atomic swap");
+            Add("msg.vault.restore_ok", "存档已校验并成功恢复！\n\n已恢复：{0} 个文件（{1}）\n目标目录：{2}{3}", "Saves verified and restored!\n\nRestored: {0} files ({1})\nTarget: {2}{3}");
+            Add("msg.vault.restore_ok_prebak", "\n恢复前旧存档已自动另存为：{0}", "\nPrevious live saves were auto-backed up as: {0}");
+            Add("msg.vault.restore_fail", "恢复存档未完成（原有存档已保持完好）：\n{0}", "Restore did not complete (existing live saves remain intact):\n{0}");
+            Add("msg.vault.import_folder_dlg", "选择旧版本目录（支持选择旧转译根目录、build、saves 或 xgamesave 任意一层）", "Select legacy save folder (root output dir, build, saves, or xgamesave)");
+            Add("msg.vault.import_zip_filter", "Snap 存档备份 (*.zip)|*.zip", "Snap Save Backups (*.zip)|*.zip");
+            Add("msg.vault.import_zip_title", "选择要恢复的存档备份 ZIP", "Select Save Backup ZIP to Restore");
+            Add("msg.vault.select_first", "请先在列表中选择一份快照。", "Please select a snapshot from the list first.");
+            Add("msg.vault.busy", "转译或游戏运行期间禁止备份/恢复存档，请先等待完成或关闭游戏。", "Cannot back up or restore saves while converting or while the game is running.");
+            Add("log.vault.auto_exit_ok", "[SAVE_VAULT] 游戏退出后已自动备份存档：{0}（{1} 个文件，{2}）", "[SAVE_VAULT] Auto-backed up saves after game exit: {0} ({1} files, {2})");
+            Add("log.vault.auto_exit_skip", "[SAVE_VAULT] 游戏退出检测：存档内容无变化，跳过重复自动备份", "[SAVE_VAULT] Game exit check: saves unchanged, skipped duplicate auto-backup");
+            Add("log.vault.auto_exit_warn", "[SAVE_VAULT] 警告：游戏退出自动备份失败（不影响现有存档）：{0}", "[SAVE_VAULT] WARN: Post-exit auto-backup failed (live saves unaffected): {0}");
+            Add("log.vault.preclean_ok", "[SAVE_VAULT] 清理旧目录前已自动保护旧存档 -> 保险箱={0}，已迁移到新目录={1}", "[SAVE_VAULT] Protected old saves before cleanup -> vault={0}, migrated_to_new={1}");
+            Add("demo.vault.status", "当前存档：4 个文件 (1.84 MB) · 保险箱：3 份 · 最近：今天 21:40", "Live: 4 files (1.84 MB) · Vault: 3 · Last: Today 21:40");
+            Add("demo.vault.path", "安全目录：%UserProfile%\\Saved Games\\Snap\\SaveVault", "Vault: %UserProfile%\\Saved Games\\Snap\\SaveVault");
+            Add("demo.vault.t1", "2026-12-30 21:40:12", "2026-12-30 21:40:12");
+            Add("demo.vault.t2", "2026-12-30 19:15:08", "2026-12-30 19:15:08");
+            Add("demo.vault.t3", "2026-12-29 23:02:45", "2026-12-29 23:02:45");
         }
     }
 }

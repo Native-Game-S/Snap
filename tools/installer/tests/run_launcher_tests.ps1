@@ -111,6 +111,7 @@ Invoke-Logged '03_csc_build.log' {
         (Join-Path $root 'tools\installer\Program.cs') `
         (Join-Path $root 'tools\installer\LauncherDirectionH.cs') `
         (Join-Path $root 'tools\installer\SnapDisintegrationFx.cs') `
+        (Join-Path $root 'tools\installer\SaveVault.cs') `
         (Join-Path $root 'tools\installer\LauncherStrings.cs') `
         (Join-Path $root 'scripts\portable\NvProfile.cs')
 } | Out-Null
@@ -163,6 +164,7 @@ Invoke-Logged '05_regression_build.log' {
         (Join-Path $root 'tools\installer\Program.cs') `
         (Join-Path $root 'tools\installer\LauncherDirectionH.cs') `
         (Join-Path $root 'tools\installer\SnapDisintegrationFx.cs') `
+        (Join-Path $root 'tools\installer\SaveVault.cs') `
         (Join-Path $root 'tools\installer\LauncherStrings.cs') `
         (Join-Path $root 'scripts\portable\NvProfile.cs')
 } | Out-Null

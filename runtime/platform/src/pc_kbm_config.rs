@@ -1337,13 +1337,13 @@ pub fn config_dir_path() -> PathBuf {
     if let Ok(test_dir) = std::env::var("GTA6_TEST_LOCALAPPDATA") {
         let t = test_dir.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join("snap");
+            return PathBuf::from(t).join("Snap");
         }
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let t = local.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join("snap");
+            return PathBuf::from(t).join("Snap");
         }
     }
     PathBuf::from("build")
@@ -1604,9 +1604,62 @@ fn apply_env_overrides(cfg: &mut KbmConfig) {
     }
 }
 
+/// One-time silent read-only migration of legacy 0.1.0-0.1.4c `%LOCALAPPDATA%` KBM config files
+/// (`kbm_config.json` / `kbm_prefs.txt`) into `%LOCALAPPDATA%\Snap\`.
+/// Never deletes or modifies the legacy source file, and never overwrites an existing `Snap` file.
+pub fn migrate_legacy_kbm_file_if_missing(dst_path: &Path) -> bool {
+    if dst_path.exists() {
+        return false;
+    }
+    let Some(parent) = dst_path.parent() else {
+        return false;
+    };
+    let is_snap_dir = parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Snap"));
+    if !is_snap_dir {
+        return false;
+    }
+    let Some(local_root) = parent.parent() else {
+        return false;
+    };
+    let Some(file_name) = dst_path.file_name() else {
+        return false;
+    };
+    let legacy_folder = ["dooms", "day"].concat();
+    let legacy_path = local_root.join(legacy_folder).join(file_name);
+    if !legacy_path.is_file() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&legacy_path) else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let tmp_name = format!("{}.migtmp", file_name.to_string_lossy());
+    let tmp = parent.join(tmp_name);
+    if std::fs::write(&tmp, &bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, dst_path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    pc_log!(
+        "[KBM_CFG] migrated legacy {} -> {}",
+        file_name.to_string_lossy(),
+        dst_path.display()
+    );
+    true
+}
+
 pub fn load_config_from_disk() -> KbmConfig {
     let mut cfg = KbmConfig::defaults();
     let json_path = config_json_path();
+    let _ = migrate_legacy_kbm_file_if_missing(&json_path);
     let mut source = "defaults";
     if let Ok(text) = std::fs::read_to_string(&json_path) {
         if parse_config_json(&text, &mut cfg).is_ok() {
@@ -1618,8 +1671,12 @@ pub fn load_config_from_disk() -> KbmConfig {
             );
             cfg = KbmConfig::defaults();
         }
-    } else if apply_legacy_prefs_txt(&prefs_txt_path(), &mut cfg) {
-        source = "kbm_prefs.txt";
+    } else {
+        let prefs_path = prefs_txt_path();
+        let _ = migrate_legacy_kbm_file_if_missing(&prefs_path);
+        if apply_legacy_prefs_txt(&prefs_path, &mut cfg) {
+            source = "kbm_prefs.txt";
+        }
     }
     apply_env_overrides(&mut cfg);
     pc_log!(
@@ -1789,5 +1846,51 @@ impl VehicleKeyboardRamp {
         let next = Self::move_towards(c, target.clamp(0.0, 1.0), rate * dt);
         self.cur[idx] = next;
         next
+    }
+}
+
+#[cfg(test)]
+mod legacy_migration_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_v010_kbm_config_silent_readonly_migration() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("snap_kbm_mig_ut_{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy_dir = root.join(["dooms", "day"].concat());
+        let snap_dir = root.join("Snap");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+
+        let snap_json = snap_dir.join("kbm_config.json");
+        assert!(!migrate_legacy_kbm_file_if_missing(&snap_json));
+
+        let mut custom = KbmConfig::defaults();
+        custom.sens_walk = 0.23;
+        custom.invert_y = true;
+        let legacy_json = legacy_dir.join("kbm_config.json");
+        let legacy_body = serialize_config_json(&custom);
+        std::fs::write(&legacy_json, legacy_body.as_bytes()).unwrap();
+
+        // Migrates read-only without deleting legacy file
+        assert!(migrate_legacy_kbm_file_if_missing(&snap_json));
+        assert!(snap_json.is_file());
+        assert_eq!(std::fs::read_to_string(&legacy_json).unwrap(), legacy_body);
+
+        let mut parsed = KbmConfig::defaults();
+        parse_config_json(&std::fs::read_to_string(&snap_json).unwrap(), &mut parsed).unwrap();
+        assert!((parsed.sens_walk - 0.23).abs() < 0.001);
+        assert!(parsed.invert_y);
+
+        // Does not overwrite existing Snap\kbm_config.json
+        let mut newer = KbmConfig::defaults();
+        newer.sens_walk = 0.41;
+        std::fs::write(&snap_json, serialize_config_json(&newer)).unwrap();
+        assert!(!migrate_legacy_kbm_file_if_missing(&snap_json));
+        let mut check = KbmConfig::defaults();
+        parse_config_json(&std::fs::read_to_string(&snap_json).unwrap(), &mut check).unwrap();
+        assert!((check.sens_walk - 0.41).abs() < 0.001);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

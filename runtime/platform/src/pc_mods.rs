@@ -1930,7 +1930,7 @@ pub fn resolve_dependency_plan(
 }
 
 // ============================================================================
-// Persistent State (`%LOCALAPPDATA%\snap\mods_state.json`)
+// Persistent State (`%LOCALAPPDATA%\Snap\mods_state.json`)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2153,9 +2153,81 @@ impl ModsStateFile {
     }
 }
 
+/// One-time silent read-only migration of legacy 0.1.0-0.1.4c `%LOCALAPPDATA%` `mods_state.json`
+/// into `%LOCALAPPDATA%\Snap\mods_state.json`. Never deletes or modifies the legacy source file,
+/// and never overwrites an existing `Snap` state file.
+pub fn migrate_legacy_mods_state_if_missing(dst_path: &Path) -> bool {
+    if dst_path.exists() {
+        return false;
+    }
+    let Some(parent) = dst_path.parent() else {
+        return false;
+    };
+    let is_snap_dir = parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Snap"));
+    if !is_snap_dir {
+        return false;
+    }
+    let Some(local_root) = parent.parent() else {
+        return false;
+    };
+    let Some(file_name) = dst_path.file_name() else {
+        return false;
+    };
+    let legacy_folder = ["dooms", "day"].concat();
+    let legacy_path = local_root.join(legacy_folder).join(file_name);
+    if !legacy_path.is_file() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&legacy_path) else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let tmp_name = format!("{}.migtmp", file_name.to_string_lossy());
+    let tmp_path = parent.join(tmp_name);
+    let write_ok = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        });
+    if write_ok.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    let src_w = to_wide_z(tmp_path.as_os_str());
+    let dst_w = to_wide_z(dst_path.as_os_str());
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 && fs::rename(&tmp_path, dst_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    pc_log!(
+        "[MODS] migrated legacy mods_state.json -> {}",
+        dst_path.display()
+    );
+    true
+}
+
 /// Loads `mods_state.json`; if the file is corrupt, backs it up to `mods_state.json.corrupt.<ts>`
 /// and returns a clean default state. Returns `(state, recovered_from_corrupt)`.
 pub fn load_state_file_with_recovery(path: &Path) -> (ModsStateFile, bool) {
+    if !path.exists() {
+        let _ = migrate_legacy_mods_state_if_missing(path);
+    }
     if !path.exists() {
         return (ModsStateFile::default(), false);
     }
@@ -6344,7 +6416,7 @@ mod tests {
         let st_path = root.join("mods_state.json");
 
         let mut st = ModsStateFile::default();
-        let prof = st.profiles.entry(r"C:\Games\snap\Mods".to_owned()).or_default();
+        let prof = st.profiles.entry(r"D:\Snap\Mods".to_owned()).or_default();
         prof.safe_mode_notice_ack = true;
         let mut e = ModStateEntry::default();
         e.enabled = false;
@@ -6917,6 +6989,54 @@ mod tests {
         let seh = call_ws_start_seh(fake_ws_start_fault, w.as_ptr()).unwrap_err();
         assert_eq!(seh.caught, 1);
         assert_eq!(seh.exception_code, 0xC000_0005);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_v010_mods_state_silent_readonly_migration() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("snap_mods_mig_ut_{pid}"));
+        let _ = fs::remove_dir_all(&root);
+        let legacy_dir = root.join(["dooms", "day"].concat());
+        let snap_dir = root.join("Snap");
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let snap_state = snap_dir.join("mods_state.json");
+        assert!(!migrate_legacy_mods_state_if_missing(&snap_state));
+
+        let mut st = ModsStateFile::default();
+        let mut prof = ModProfileState::default();
+        prof.mods.insert(
+            "mod_alpha".into(),
+            ModStateEntry {
+                enabled: true,
+                last_entry_sha256: "abc123".into(),
+                ..ModStateEntry::default()
+            },
+        );
+        st.profiles.insert("d:/snap/mods".into(), prof);
+
+        let legacy_state = legacy_dir.join("mods_state.json");
+        save_state_file_atomic(&legacy_state, &st).unwrap();
+        let legacy_before = fs::read(&legacy_state).unwrap();
+
+        let (loaded, recovered) = load_state_file_with_recovery(&snap_state);
+        assert!(!recovered);
+        assert!(snap_state.is_file());
+        assert!(loaded.profiles.contains_key("d:/snap/mods"));
+        assert_eq!(
+            loaded.profiles["d:/snap/mods"].mods["mod_alpha"].last_entry_sha256,
+            "abc123"
+        );
+        assert_eq!(fs::read(&legacy_state).unwrap(), legacy_before);
+
+        // Must never overwrite an existing Snap\mods_state.json
+        let empty = ModsStateFile::default();
+        save_state_file_atomic(&snap_state, &empty).unwrap();
+        assert!(!migrate_legacy_mods_state_if_missing(&snap_state));
+        let (reloaded, _) = load_state_file_with_recovery(&snap_state);
+        assert!(reloaded.profiles.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

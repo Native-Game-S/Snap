@@ -1,4 +1,4 @@
-//! Native PC Graphics & Display Settings Persistence (`%LOCALAPPDATA%\snap\settings.json`,
+//! Native PC Graphics & Display Settings Persistence (`%LOCALAPPDATA%\Snap\settings.json`,
 //! Schema v2), 117-Field `CSettings_ORIG` Capture, Active-Field Application, and Optional
 //! Default-OFF Live-Switch / Frame-Reset Verification Probe.
 //!
@@ -1320,16 +1320,16 @@ pub fn settings_dir_path() -> PathBuf {
     if let Ok(test_dir) = std::env::var("GTA6_TEST_LOCALAPPDATA") {
         let t = test_dir.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join("snap");
+            return PathBuf::from(t).join("Snap");
         }
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let t = local.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join("snap");
+            return PathBuf::from(t).join("Snap");
         }
     }
-    PathBuf::from("build").join("snap")
+    PathBuf::from("build").join("Snap")
 }
 
 pub fn settings_json_path() -> PathBuf {
@@ -1373,8 +1373,76 @@ pub fn save_settings_atomic(path: &Path, cfg: &PcSettingsV2) -> std::io::Result<
     Ok(())
 }
 
+/// One-time silent read-only migration of legacy 0.1.0-0.1.4c `%LOCALAPPDATA%` `settings.json`
+/// into `%LOCALAPPDATA%\Snap\settings.json`. Never deletes or modifies the legacy source file,
+/// and never overwrites an existing `Snap` config.
+pub fn migrate_legacy_settings_if_missing(dst_path: &Path) -> bool {
+    if dst_path.exists() {
+        return false;
+    }
+    let Some(parent) = dst_path.parent() else {
+        return false;
+    };
+    let is_snap_dir = parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Snap"));
+    if !is_snap_dir {
+        return false;
+    }
+    let Some(local_root) = parent.parent() else {
+        return false;
+    };
+    let Some(file_name) = dst_path.file_name() else {
+        return false;
+    };
+    let legacy_folder = ["dooms", "day"].concat();
+    let legacy_path = local_root.join(legacy_folder).join(file_name);
+    if !legacy_path.is_file() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&legacy_path) else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let tmp = dst_path.with_extension("json.migtmp");
+    let write_ok = File::create(&tmp).and_then(|mut f| {
+        f.write_all(&bytes)?;
+        f.sync_all()
+    });
+    if write_ok.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    let mut src_w: Vec<u16> = tmp.as_os_str().to_string_lossy().encode_utf16().collect();
+    src_w.push(0);
+    let mut dst_w: Vec<u16> = dst_path.as_os_str().to_string_lossy().encode_utf16().collect();
+    dst_w.push(0);
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 && fs::rename(&tmp, dst_path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    safety::log_line(&format!(
+        "[PcSettings] migrated legacy settings.json -> {}",
+        dst_path.display()
+    ));
+    true
+}
+
 /// Loads `settings.json` from `path`; if corrupt, backs up to `.corrupt` and returns clean defaults.
 pub fn load_settings_from_path(path: &Path) -> (PcSettingsV2, bool) {
+    if !path.exists() {
+        let _ = migrate_legacy_settings_if_missing(path);
+    }
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4835,5 +4903,46 @@ mod tests {
         let mut env_cfg = PcSettingsV2::default();
         assert_eq!(apply_env_gfx_overrides(&mut env_cfg, "specular_aa=off"), 1);
         assert_eq!(env_cfg.graphics.specular_aa_enabled, Some(false));
+    }
+
+    #[test]
+    fn legacy_v010_settings_silent_readonly_migration() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("snap_settings_mig_ut_{pid}"));
+        let _ = fs::remove_dir_all(&root);
+        let legacy_dir = root.join(["dooms", "day"].concat());
+        let snap_dir = root.join("Snap");
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        // 1. Clean no-op when neither exists
+        let snap_file = snap_dir.join("settings.json");
+        assert!(!migrate_legacy_settings_if_missing(&snap_file));
+        assert!(!snap_file.exists());
+
+        // 2. Migrate legacy file into Snap\settings.json while leaving legacy intact
+        let mut legacy_cfg = PcSettingsV2::default();
+        legacy_cfg.display.heat_haze = Some(false);
+        legacy_cfg.graphics.specular_aa_enabled = Some(false);
+        let legacy_file = legacy_dir.join("settings.json");
+        save_settings_atomic(&legacy_file, &legacy_cfg).unwrap();
+        let legacy_before = fs::read(&legacy_file).unwrap();
+
+        let (loaded, ok) = load_settings_from_path(&snap_file);
+        assert!(ok);
+        assert_eq!(loaded.display.heat_haze, Some(false));
+        assert_eq!(loaded.graphics.specular_aa_enabled, Some(false));
+        assert!(snap_file.is_file());
+        assert_eq!(fs::read(&legacy_file).unwrap(), legacy_before);
+
+        // 3. Never overwrite existing Snap\settings.json
+        let mut snap_cfg = PcSettingsV2::default();
+        snap_cfg.display.heat_haze = Some(true);
+        save_settings_atomic(&snap_file, &snap_cfg).unwrap();
+        assert!(!migrate_legacy_settings_if_missing(&snap_file));
+        let (reloaded, ok2) = load_settings_from_path(&snap_file);
+        assert!(ok2);
+        assert_eq!(reloaded.display.heat_haze, Some(true));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

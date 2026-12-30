@@ -4,7 +4,7 @@
 
 > **项目定位**：`Snap` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.1.5`）**：**正式更名 Snap 大版本更新（全面去旧名更名 Snap + 全新无限手套主界面/5.2 秒呼吸待机光效/60fps 破碎粒子特效启动器 + 73 支洁净室 HLSL 着色器全量 0-RED 性能封顶优化；老用户自动跳过约 290 GB 第 1–5 步）** —— ① **全面更名 Snap 与全新启动器**：仓库正式更名为 [`Native-Game-S/Snap`](https://github.com/Native-Game-S/Snap)，全线可执行程序与运行库更名为 `SnapLauncher.exe`、`snap.exe`、`snap_native.dll`、`snap_platform.dll`；启动器升级 Obsidian × 钛金 × 宇宙紫主题与统一静态无限手套图标，正中央圆形主按钮集成同款手套、5.2 秒呼吸待机光效及 60fps 340 粒子破碎消散特效（`394/394` 回归测试 + 隐藏桌面 `4/4` 冒烟通过）；② **73 支洁净室 HLSL 全量 0-RED 封顶优化**：14 支 `rtdirectionalshadows` 达 RDNA4 14/14 满占用并修复时域降噪半径，清零 6 份 HLSL 全部 `13/146` 项 RGA `gfx1201` RED 瓶颈（`0 RED / 0 Scratch / 0 .rodata / 0 Errors`，`69/73` 标记 `ceiling_sealed`、台账见 [`HLSL_73_OPTIMIZATION_LEDGER.md`](docs/native/HLSL_73_OPTIMIZATION_LEDGER.md)），RX 9070 1440p `city_center` 30s 同点 A/B 覆盖 Pass 提速 **`-0.435 ms/f`（`-12.1%`）**；干净首局 `16.29 ms / 61.39 fps`、`fg_fresh_pso = 0`、`cold_compile = 0`、`d3d12_errors = 0`，Wave32 WARP 75s Debug+GBV `0` 错误，`bridge_guard` 桥特征标记 `= 0`；③ **升级提示与 GPL 复用**：因可执行程序与 DLL 全面更名，`0.1.1–0.1.4c` 老用户请直接下载解压 `snap-0.1.5.zip` 并指向原有转译目录，自动跳过约 290 GB 第 1–5 步（仅刷新 Step 6/7/8；`shader_compiler.exe` 逐字节复用 GPL 标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)）。
+> **当前状态（`0.1.5a`）**：**存档保险箱（Save Vault）与老用户无感继承热修（`0.1.5` 零重译跳过第 1–8 步；`0.1.0–0.1.4c` 无感继承旧配置与目录并跳过约 290 GB 第 1–5 步）** —— ① **独立存档保险箱（Save Vault）**：新增 `%UserProfile%\Saved Games\Snap\SaveVault\` 独立安全区（与 `build\`、`assets\`、启动器目录彻底隔离）；配置页右栏新增「04 // 存档保险箱」卡片与一键 `[备份存档]` / `[恢复存档]` / `[打开目录]` + `退出游戏后自动备份存档` 开关（默认开启，指纹去重、滚动保留 10 份；手动备份永久保留）；恢复弹窗支持快照浏览与导入老版本目录/ZIP，全流程 SHA-256 校验、强制恢复前留底、同卷原子切换与故障自动回滚/断电自愈；② **根治 3 类换版/清理导致存档丢失或误重建 `build\` 问题**：清理旧转译目录前强制先备份旧存档至保险箱并迁移到空的新 `build\saves\`；启动器与 Rust 运行时（`settings.json` / `kbm_config.json` / `mods_state.json`）支持从 `0.1.0–0.1.4c` 旧 `%LocalAppData%` 目录一次性只读静默迁移；扩大旧转译目录自动探测深度（`<= 3` / `1200ms`）并在主舞台新增静默一键恢复提示条；③ **验证与零重译**：`gta6_native` `193/193` + `gta6_platform` `141/141` + 启动器回归 `441/441` + 隐藏桌面 `4/4` PASS，`bridge_guard` 桥特征标记 `= 0`；全部离线工具与 `0.1.5` 逐字节一致（`0.1.5 -> 0.1.5a` 跳过全部第 1–8 步，`shader_compiler.exe` 继续复用 GPL 标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)）。
 >
 > **开源声明（GNU GPL v3.0）**：本项目的**核心原生运行库源码（`runtime/native/`、`runtime/platform/`）与离线转译工具链源码（`tools/pe_relinker/`、`tools/rpf9_cooker/`、`tools/bink_cooker/`、`tools/pso_prewarm/`、`tools/shader_compiler/`、`tools/arch_guard/` 等）现已全面以 GNU GPL v3.0 开源**，欢迎任何人审阅源码、运行 `bridge_guard.py` 并自行从源码构建，独立验证“零运行时转发、零翻译、纯原生 D3D12”。
 > - GitHub 仓库：https://github.com/Native-Game-S/Snap
@@ -52,7 +52,28 @@
 
 ---
 
-## 更新公告（`0.1.5`）
+## 更新公告（`0.1.5a`）
+
+### Snap 0.1.5a 热修更新（独立存档保险箱 Save Vault + 老用户配置/目录无感继承 + 根治换版丢存档；`0.1.5` 全跳过第 1–8 步）
+
+- **全新独立「存档保险箱（Save Vault）」（卸载、重装或重建 `build\` 均不丢档）**：
+  - 所有备份原子存放于 Windows 独立目录 `%UserProfile%\Saved Games\Snap\SaveVault\`，与游戏转译目录（`build\` / `assets\`）和启动器目录完全隔离；
+  - 配置页右栏新增 **「04 // 存档保险箱」** 卡片（`[备份存档]`、`[恢复存档]`、`[打开目录]` + `退出游戏后自动备份存档` 开关，默认开启）：
+    - **手动备份**永久保留，带 `manifest.json` 逐文件 SHA-256 校验（自动跳过运行期 `.tmp_*` 临时文件）；
+    - **退出自动备份**按内容指纹去重（未变化不重复打包），滚动保留最近 10 份；
+    - **事务性恢复弹窗**：恢复前先全量校验 ZIP 并拦截损坏与 Zip-Slip 路径穿越 → 强制对当前 `build\saves\` 自动留底 `auto_prerestore_*` → 同卷临时目录解压二次校验 → 原子目录互换并带故障回滚与启动自愈；
+    - 支持直接导入外部备份 `.zip` 或老版本任意层级目录（`<旧输出>` / `build` / `saves` / `xgamesave`）。
+- **根治 3 类导致存档丢失或误重建 `build\` 的问题，全面无感继承老用户（`0.1.0–0.1.4c`）**：
+  - **清理旧目录前强制保护存档**：当触发重复转译目录弹窗点【是】清理旧目录时，先自动把旧目录 `build\saves\` 备份到保险箱并迁移至空的新目录，保护失败立即中止清理；
+  - **老用户配置与路径无感继承**：启动器（上次转译目录、原件目录、偏好与语言）及 Rust 运行时（`settings.json`、`kbm_config.json`、`mods_state.json`）首次启动自动从 `0.1.0–0.1.4c` 旧 `%LocalAppData%` 目录**只读一次性静默迁移**到 `Snap\`（不修改旧目录、不覆盖已有配置）；
+  - **旧目录识别增强与主舞台静默恢复提示**：自动探测深度增至 `<= 3`、预算 `1200ms`，同时识别旧版产物与启动器包；当当前目录无存档但保险箱有快照时，主舞台自动提示一键恢复。
+- **验证与零重译说明**：
+  - Rust 运行时单测 `gta6_native` `193/193` + `gta6_platform` `141/141` PASS；启动器回归测试 `441/441 PASS`（零警告、零泄露、隐藏桌面 `4/4 PASS`）；`bridge_guard` 桥特征标记 `= 0`；
+  - **`0.1.5` 老用户**：可直接在启动器内点击「检查更新」一键升级，**自动跳过全部第 1–8 步**，进游戏自动同步新版运行库；
+  - **`0.1.0–0.1.4c` 老用户**：下载解压 `snap-0.1.5a.zip` 后自动继承原转译目录与配置，自动跳过约 290 GB 第 1–5 步；
+  - 包内 `tools/shader_compiler.exe`（`4,435,968 B`，`SHA-256 = 553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6`）逐字节复用 GPL-3.0 标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)。
+
+### 历史版本摘要（`0.1.5`）
 
 ### Snap 0.1.5 大版本更新（正式更名 Snap + 无限手套主界面与破碎粒子特效 + 73 支洁净室 HLSL 全量 0-RED 性能优化）
 
@@ -641,7 +662,8 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `snap-0.1.4a`（`seq=1201`，[`v0.1.4a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4a)） | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-7ae1bfb) | 仅修复启动器跨线程崩溃（原 `0.1.4` 已下架），包内 `tools/shader_compiler.exe` 及全部原生 Rust 二进制与 `0.1.4` 逐字节一致；含 `t1_material_depth.rs`（桥特征标记清零 `5 -> 0`）与 59 支洁净室 HLSL 着色器（GPL-3.0）。 |
 | `snap-0.1.4b`（`seq=1202`，[`v0.1.4b`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4b)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 新增通用 LDS 原子减/取负原子加改写无锁 `cmpxchg` 循环 Pass（`opt.rs::rewrite_lds_atomic_sub_to_cmpxchg`，修复 NVIDIA Blackwell 驱动 `0x8007000E`，全包 25,906 支中仅 `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` 1 支变化）并修复 `lower.rs` `pred::IUGE` 整数谓词（GPL-3.0）。 |
 | `v0.1.4c`（`seq=1205`，[`v0.1.4c`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4c)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 及全部离线工具与 `0.1.4b` 逐字节一致（复用标签 `shader-compiler-bb08888`）；新增 14 支洁净室 HLSL `rtdirectionalshadows` 着色器（活跃源码着色器 59 -> 73 支，根治金属杆/围栏 alpha-cutout 光追阴影缺失）并补齐随包内置 PSO 热集（GPL-3.0）。 |
-| **`snap-0.1.5`**（`seq=1210`，[`v0.1.5`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.5)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 与 `0.1.4b`/`0.1.4c` 逐字节一致（复用标签 `shader-compiler-bb08888`）；全面更名 Snap，新增无限手套呼吸光效与 60fps 破碎粒子特效启动器，完成 73 支洁净室 HLSL 全量 0-RED 性能优化与台账登记（GPL-3.0）。 |
+| `v0.1.5`（`seq=1210`，[`v0.1.5`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.5)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 与 `0.1.4b`/`0.1.4c` 逐字节一致（复用标签 `shader-compiler-bb08888`）；全面更名 Snap，新增无限手套呼吸光效与 60fps 破碎粒子特效启动器，完成 73 支洁净室 HLSL 全量 0-RED 性能优化与台账登记（GPL-3.0）。 |
+| **`snap-0.1.5a`**（`seq=1212`，[`v0.1.5a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.5a)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 及全部离线工具与 `0.1.5` 逐字节一致（复用标签 `shader-compiler-bb08888`）；新增独立存档保险箱（Save Vault 备份/事务恢复/退出自动备份）与 `0.1.0–0.1.4c` 老用户配置/路径只读静默继承，修复换版丢存档根因（GPL-3.0）。 |
 
 ---
 
@@ -651,7 +673,7 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 .
 ├── Cargo.toml                        # 完整 11-crate Rust 工作区（runtime + 全部离线工具）
 ├── Cargo.lock                        # 锁定 Rust 依赖版本，支持离线/可复现构建
-├── VERSION                           # 当前语义化版本号（0.1.5）
+├── VERSION                           # 当前语义化版本号（0.1.5a）
 ├── COPYING                           # GNU GPL v3.0 完整正文
 ├── LICENSE                           # 组件许可边界总览（核心 GPL-3.0 / 启动器 MIT）
 ├── THIRD_PARTY_NOTICES.txt           # 第三方宽松许可与微软/AMD 可再分发组件声明

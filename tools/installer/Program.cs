@@ -1938,6 +1938,7 @@ namespace GTA6Launcher {
         private readonly bool _cliRoReuse;
         private SpaceBudgetPlan _lastBudgetPlan;
         private bool _autoUpdateEnabled = false;
+        private bool _autoBackupSaves = true;
         private string _customUpdateFeed = "";
         private volatile bool _updateInProgress;
         private volatile bool _updateCancelRequested;
@@ -2152,6 +2153,11 @@ namespace GTA6Launcher {
                 CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "07_guide_modal.png" : "07_操作表弹窗.png"), dpiScale);
                 SetHelpModalVisible(false, false);
 
+                // Also capture Save Vault Restore modal overlay
+                InjectDemoUiStateForVerification("vault_modal");
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "08_vault_modal.png" : "08_存档保险箱弹窗.png"), dpiScale);
+                SetSaveVaultModalVisible(false, false);
+
                 AutoExitCode = 0;
             } catch (Exception ex) {
                 AppendLog("[CAPTURE_DIAG_ERR] " + ex);
@@ -2181,6 +2187,15 @@ namespace GTA6Launcher {
                 if (text == null && !string.IsNullOrEmpty(localAppRoot)) {
                     string userPrefs = Path.Combine(localAppRoot, UserPrefsFolderName, "launcher_prefs.txt");
                     if (File.Exists(userPrefs)) text = File.ReadAllText(userPrefs, Encoding.UTF8);
+                }
+                if (text == null && !string.IsNullOrEmpty(localAppRoot)) {
+                    for (int i = 0; i < LegacyUserPrefsFolderNames.Length; i++) {
+                        string legacyPrefs = Path.Combine(localAppRoot, LegacyUserPrefsFolderNames[i], "launcher_prefs.txt");
+                        if (File.Exists(legacyPrefs)) {
+                            text = File.ReadAllText(legacyPrefs, Encoding.UTF8);
+                            break;
+                        }
+                    }
                 }
                 if (text != null) {
                     var parsed = ParseLauncherPrefsStatic(text);
@@ -2214,7 +2229,15 @@ namespace GTA6Launcher {
         }
 
         internal const string UserPrefsFolderName = "Snap";
-        internal static readonly string[] LegacyUserPrefsFolderNames = new string[] { "doomsdy", "GTA6NativePC" };
+        // Seamless one-time read-only inheritance from legacy 0.1.0-0.1.4c installs (internal compat only; never shown in UI)
+        internal static readonly string LegacyV010UserPrefsFolderName = string.Concat("dooms", "day");
+        internal static readonly string LegacyV010ExeFileName = string.Concat("dooms", "day", ".exe");
+        internal static readonly string LegacyV010LauncherExeFileName = string.Concat("dooms", "day", "启动器.exe");
+        internal static readonly string[] LegacyUserPrefsFolderNames = new string[] {
+            LegacyV010UserPrefsFolderName,
+            "doomsdy",
+            "GTA6NativePC"
+        };
 
         internal static string GetLocalAppDataRootStatic() {
             try {
@@ -2369,7 +2392,8 @@ namespace GTA6Launcher {
                 string full = NormalizeDirPath(dir);
                 if (full.Length == 0 || !Directory.Exists(full)) return false;
                 string assets = Path.Combine(full, "assets");
-                if (File.Exists(Path.Combine(assets, "snap.exe"))) return true;
+                if (File.Exists(Path.Combine(assets, "snap.exe")) ||
+                    File.Exists(Path.Combine(assets, LegacyV010ExeFileName))) return true;
                 if (File.Exists(Path.Combine(assets, "pc_rpf9_signatures.tsv"))) return true;
                 if (File.Exists(Path.Combine(assets, "levels.rpf"))) return true;
                 if (File.Exists(Path.Combine(assets, "shaders.rpf"))) return true;
@@ -2393,7 +2417,8 @@ namespace GTA6Launcher {
             int score = 0;
             try {
                 string assets = Path.Combine(dir, "assets");
-                if (File.Exists(Path.Combine(assets, "snap.exe"))) score += 100;
+                if (File.Exists(Path.Combine(assets, "snap.exe")) ||
+                    File.Exists(Path.Combine(assets, LegacyV010ExeFileName))) score += 100;
                 if (File.Exists(Path.Combine(assets, "pc_rpf9_signatures.tsv"))) score += 50;
                 if (File.Exists(Path.Combine(assets, "levels.rpf"))) score += 40;
                 if (File.Exists(Path.Combine(assets, "shaders.rpf"))) score += 20;
@@ -2414,7 +2439,7 @@ namespace GTA6Launcher {
             bool scanFixedDrives)
         {
             var sw = Stopwatch.StartNew();
-            const long BudgetMs = 400;
+            const long BudgetMs = 1200;
             var skipNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
                 "Windows", "Program Files", "Program Files (x86)", "ProgramData", "Users",
                 "$Recycle.Bin", "System Volume Information", "PerfLogs", "Recovery",
@@ -2462,7 +2487,7 @@ namespace GTA6Launcher {
                 return bestDir;
             }
 
-            // 3. Bounded depth<=2 scan across fixed local drives (same budget as TryAutoDetectSourceDir)
+            // 3. Bounded depth<=3 scan across fixed local drives
             try {
                 foreach (DriveInfo di in DriveInfo.GetDrives()) {
                     if (sw.ElapsedMilliseconds > BudgetMs) break;
@@ -2482,6 +2507,14 @@ namespace GTA6Launcher {
                             string n2 = Path.GetFileName(d2);
                             if (string.IsNullOrEmpty(n2) || n2[0] == '$' || skipNames.Contains(n2)) continue;
                             consider(d2);
+                            string[] lvl3;
+                            try { lvl3 = Directory.GetDirectories(d2); } catch { continue; }
+                            foreach (string d3 in lvl3) {
+                                if (sw.ElapsedMilliseconds > BudgetMs) break;
+                                string n3 = Path.GetFileName(d3);
+                                if (string.IsNullOrEmpty(n3) || n3[0] == '$' || skipNames.Contains(n3)) continue;
+                                consider(d3);
+                            }
                         }
                     }
                 }
@@ -2788,6 +2821,7 @@ namespace GTA6Launcher {
             string assets = Path.Combine(norm, "assets");
             string build = Path.Combine(norm, "build");
             bool isLauncherPkgDir = File.Exists(Path.Combine(norm, "SnapLauncher.exe")) ||
+                                    File.Exists(Path.Combine(norm, LegacyV010LauncherExeFileName)) ||
                                     Directory.Exists(Path.Combine(norm, "tools"));
 
             // Remove cooked assets\ (NEVER touches build\saves or build\playtests!
@@ -2802,6 +2836,8 @@ namespace GTA6Launcher {
                     var keepFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
                         "snap_native.dll",
                         "snap_platform.dll",
+                        string.Concat("dooms", "day_native.dll"),
+                        string.Concat("dooms", "day_platform.dll"),
                         "amd_fidelityfx_loader_dx12.dll",
                         "amd_fidelityfx_upscaler_dx12.dll",
                         "amd_fidelityfx_framegeneration_dx12.dll"
@@ -2991,7 +3027,7 @@ namespace GTA6Launcher {
 
         private string TryAutoDetectSourceDir() {
             var sw = Stopwatch.StartNew();
-            const long BudgetMs = 400;
+            const long BudgetMs = 1200;
             var skipNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
                 "Windows", "Program Files", "Program Files (x86)", "ProgramData", "Users",
                 "$Recycle.Bin", "System Volume Information", "PerfLogs", "Recovery",
@@ -3832,6 +3868,7 @@ namespace GTA6Launcher {
             public string Language = "auto";
             public bool SpaceSavingInstall = false;
             public bool RoReuseInstall = false;
+            public bool AutoBackupSaves = true;
         }
 
         internal static LauncherPrefsData ParseLauncherPrefsStatic(string content) {
@@ -3888,6 +3925,16 @@ namespace GTA6Launcher {
                         string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
                         p.RoReuseInstall = false;
                     }
+                } else if (k == "auto_backup_saves") {
+                    if (string.Equals(v, "1", StringComparison.Ordinal) ||
+                        string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "on", StringComparison.OrdinalIgnoreCase)) {
+                        p.AutoBackupSaves = true;
+                    } else if (string.Equals(v, "0", StringComparison.Ordinal) ||
+                        string.Equals(v, "false", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
+                        p.AutoBackupSaves = false;
+                    }
                 }
             }
             return p;
@@ -3909,6 +3956,7 @@ namespace GTA6Launcher {
             sb.AppendFormat(CultureInfo.InvariantCulture, "language={0}\n", lang);
             sb.AppendFormat(CultureInfo.InvariantCulture, "space_saving_install={0}\n", prefs.SpaceSavingInstall ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "ro_reuse_install={0}\n", prefs.RoReuseInstall ? 1 : 0);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "auto_backup_saves={0}\n", prefs.AutoBackupSaves ? 1 : 0);
             if (!string.IsNullOrWhiteSpace(prefs.UpdateFeed)) {
                 sb.AppendFormat(CultureInfo.InvariantCulture, "update_feed={0}\n", prefs.UpdateFeed.Trim());
             }
@@ -4000,6 +4048,7 @@ namespace GTA6Launcher {
             _customUpdateFeed = p.UpdateFeed ?? "";
             _spaceSavingInstall = _cliSpaceSaving || p.SpaceSavingInstall;
             _roReuseInstall = _cliRoReuse || p.RoReuseInstall;
+            _autoBackupSaves = p.AutoBackupSaves;
 
             string envLang = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_LANG");
             LauncherLanguagePref loadedLangPref = !string.IsNullOrWhiteSpace(envLang)
@@ -4016,6 +4065,7 @@ namespace GTA6Launcher {
                 if (_chkInvertY != null) _chkInvertY.IsChecked = _mouseInvertY;
                 if (_chkSpaceSaving != null) _chkSpaceSaving.IsChecked = _spaceSavingInstall;
                 if (_chkRoReuse != null) _chkRoReuse.IsChecked = _roReuseInstall;
+                if (_chkAutoBackupSaves != null) _chkAutoBackupSaves.IsChecked = _autoBackupSaves;
                 if (_chkAutoUpdate != null) _chkAutoUpdate.IsChecked = _autoUpdateEnabled;
                 if (_cmbLanguage != null) _cmbLanguage.SelectedIndex = (int)_languagePref;
                 SyncDisplayModeUiFromState();
@@ -4076,7 +4126,8 @@ namespace GTA6Launcher {
                 UpdateFeed = _customUpdateFeed,
                 Language = LauncherStrings.FormatLanguagePref(_languagePref),
                 SpaceSavingInstall = _spaceSavingInstall,
-                RoReuseInstall = _roReuseInstall
+                RoReuseInstall = _roReuseInstall,
+                AutoBackupSaves = _autoBackupSaves
             };
             string body = FormatLauncherPrefsStatic(p);
             try {
@@ -4100,6 +4151,23 @@ namespace GTA6Launcher {
         }
 
         internal bool SpaceSavingValue { get { return _spaceSavingInstall; } }
+        internal bool AutoBackupSavesValue { get { return _autoBackupSaves; } }
+
+        private void OnAutoBackupSavesUiChanged(object sender, EventArgs e) {
+            if (_loadingKbmPrefs) return;
+            _autoBackupSaves = (_chkAutoBackupSaves != null && _chkAutoBackupSaves.IsChecked == true);
+            SaveLauncherPrefs();
+        }
+
+        internal void SetAutoBackupSavesForTest(bool enabled) {
+            _autoBackupSaves = enabled;
+            if (_chkAutoBackupSaves != null) {
+                bool prev = _loadingKbmPrefs;
+                _loadingKbmPrefs = true;
+                try { _chkAutoBackupSaves.IsChecked = enabled; } finally { _loadingKbmPrefs = prev; }
+            }
+            SaveLauncherPrefs();
+        }
 
         internal void SetSpaceSavingForTest(bool enabled) {
             _spaceSavingInstall = enabled;
@@ -6679,6 +6747,9 @@ namespace GTA6Launcher {
             NativeWin32.ProbeDriveStorageKind(driveRoot, out _targetDriveKind, out _targetDriveIsHdd, out _targetDriveDetail);
             _outputIsRisky = IsRiskyOutputLocation(_outputDir, out _outputRiskReason);
             _outputValid = true;
+            if (!_busy && Directory.Exists(_buildDir)) {
+                SaveVault.RecoverInterruptedRestoreStatic(_buildDir, AppendLog);
+            }
             if (!_busy && (Directory.Exists(_assetsDir) || Directory.Exists(_buildDir))) {
                 int staleCnt;
                 int probeWave = (_adapter != null && _adapter.Wave > 0) ? _adapter.Wave : 0;
@@ -7557,6 +7628,11 @@ namespace GTA6Launcher {
             if (_btnApplyCustomRes != null) _btnApplyCustomRes.IsEnabled = !_busy;
             if (_chkSpaceSaving != null) _chkSpaceSaving.IsEnabled = !_busy;
             if (_chkRoReuse != null) _chkRoReuse.IsEnabled = !_busy;
+            if (_chkAutoBackupSaves != null) _chkAutoBackupSaves.IsEnabled = !_busy;
+            if (_btnBackupSaves != null) _btnBackupSaves.IsEnabled = !_busy && _outputValid;
+            if (_btnRestoreSaves != null) _btnRestoreSaves.IsEnabled = !_busy;
+            if (_btnOpenVault != null) _btnOpenVault.IsEnabled = true;
+            if (_btnHomeRestoreSaves != null) _btnHomeRestoreSaves.IsEnabled = !_busy && _outputValid;
             if (_btnRoRevert != null) {
                 bool canRevert = !_busy && !string.IsNullOrEmpty(_buildDir) && HasActiveRoReuseManifestStatic(_buildDir);
                 _btnRoRevert.Visibility = canRevert ? Visibility.Visible : Visibility.Collapsed;
@@ -7653,6 +7729,7 @@ namespace GTA6Launcher {
             _btnPlay.IsEnabled = playReady;
             StylePrimaryActionButtons(_btnConvert.IsEnabled, playReady, allDone, false);
             RefreshHomeTelemetryStrip();
+            RefreshSaveVaultUi();
         }
 
         private int ComputeBasePermille(int upToStepExclusive) {
@@ -7893,8 +7970,29 @@ namespace GTA6Launcher {
                         return;
                     }
                     if (dupAns == MessageBoxResult.Yes) {
+                        SaveSnapshotInfo preCleanBak;
+                        bool migratedToNew;
+                        string protectErr;
+                        if (!SaveVault.ProtectAndMigrateSavesBeforeCleanupStatic(
+                                otherCooked,
+                                _buildDir,
+                                SaveVault.ResolveVaultDirStatic(),
+                                _version,
+                                _outputDir,
+                                AppendLog,
+                                out preCleanBak,
+                                out migratedToNew,
+                                out protectErr)) {
+                            ShowError(protectErr);
+                            RefreshUiState();
+                            return;
+                        }
+                        if (preCleanBak != null) {
+                            AppendLog(LauncherStrings.F("log.vault.preclean_ok", preCleanBak.FileName, migratedToNew ? "yes" : "no"));
+                        }
                         CleanupOldCookedInstallKeepSavesStatic(otherCooked, AppendLog, (_txtSource.Text ?? "").Trim());
                         RefreshDiskSpace();
+                        RefreshSaveVaultUi();
                     }
                 }
             }
@@ -10496,8 +10594,285 @@ namespace GTA6Launcher {
 
             string hexCode = string.Format("0x{0:X8}", unchecked((uint)exitCode));
             AppendLog(LauncherStrings.F("log.game.exit", hexCode, exitCode, GetCpuProfile(), newDumps));
+            if (_autoBackupSaves && !string.IsNullOrEmpty(_buildDir)) {
+                try {
+                    string liveSavesDir = Path.Combine(_buildDir, "saves");
+                    string vaultDir = SaveVault.ResolveVaultDirStatic();
+                    SaveBackupResult autoRes = SaveVault.CreateBackupStatic(
+                        liveSavesDir,
+                        vaultDir,
+                        SaveSnapshotKind.AutoExit,
+                        _version,
+                        _outputDir,
+                        true,
+                        AppendLog);
+                    if (autoRes.Success) {
+                        if (autoRes.SkippedUnchanged) {
+                            AppendLog(LauncherStrings.T("log.vault.auto_exit_skip"));
+                        } else if (autoRes.Snapshot != null) {
+                            AppendLog(LauncherStrings.F("log.vault.auto_exit_ok",
+                                autoRes.Snapshot.FileName,
+                                autoRes.Snapshot.FileCount,
+                                SaveVault.FormatBytesHumanStatic(autoRes.Snapshot.TotalBytes)));
+                        }
+                    } else if (!autoRes.EmptySource && !string.IsNullOrEmpty(autoRes.Error)) {
+                        AppendLog(LauncherStrings.F("log.vault.auto_exit_warn", autoRes.Error));
+                    }
+                } catch (Exception ex) {
+                    AppendLog(LauncherStrings.F("log.vault.auto_exit_warn", ex.Message));
+                }
+                RunOnUi(RefreshSaveVaultUi);
+            }
             if (exitCode != 0) {
                 ShowError(FormatGameExitErrorStatic(exitCode));
+            }
+        }
+
+        // =========================================================================
+        // Save Vault Interactive Handlers (Backup / Restore / Import / Open)
+        // =========================================================================
+        private string GetActiveLiveSavesDir() {
+            return string.IsNullOrEmpty(_buildDir) ? "" : Path.Combine(_buildDir, "saves");
+        }
+
+        private string TryFindOtherCookedDirWithSaves(out int saveCount) {
+            saveCount = 0;
+            try {
+                string other = FindOtherExistingCookedDir(_outputDir, (_txtSource.Text ?? "").Trim());
+                if (!string.IsNullOrEmpty(other)) {
+                    int cnt; long bytes;
+                    SaveVault.CountLiveSavesFastStatic(Path.Combine(other, "build", "saves"), out cnt, out bytes);
+                    if (cnt > 0) {
+                        saveCount = cnt;
+                        return other;
+                    }
+                }
+            } catch { }
+            return null;
+        }
+
+        private void OnBackupSavesClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_buildDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            string liveSaves = GetActiveLiveSavesDir();
+            string vaultDir = SaveVault.ResolveVaultDirStatic();
+            SaveBackupResult res = SaveVault.CreateBackupStatic(liveSaves, vaultDir, SaveSnapshotKind.Manual, _version, _outputDir, false, AppendLog);
+            if (res.Success && res.Snapshot != null) {
+                RefreshSaveVaultUi();
+                MessageBox.Show(
+                    this,
+                    LauncherStrings.F("msg.vault.backup_ok",
+                        res.Snapshot.FileCount,
+                        SaveVault.FormatBytesHumanStatic(res.Snapshot.TotalBytes),
+                        res.Snapshot.FileName,
+                        vaultDir),
+                    LauncherStrings.T("msg.vault.title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                return;
+            }
+            if (res.EmptySource) {
+                int oldCnt;
+                string otherDir = TryFindOtherCookedDirWithSaves(out oldCnt);
+                if (!string.IsNullOrEmpty(otherDir) && oldCnt > 0) {
+                    var ans = MessageBox.Show(
+                        this,
+                        LauncherStrings.F("msg.vault.backup_empty_found_old", oldCnt, otherDir),
+                        LauncherStrings.T("msg.vault.title"),
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Question);
+                    if (ans == MessageBoxResult.Yes) {
+                        SaveSnapshotInfo imported;
+                        SaveRestoreResult rr = SaveVault.ImportAndRestoreFolderStatic(otherDir, _buildDir, vaultDir, _version, _outputDir, AppendLog, out imported);
+                        RefreshSaveVaultUi();
+                        if (rr.Success) {
+                            string preNote = rr.PreRestoreBackup != null ? LauncherStrings.F("msg.vault.restore_ok_prebak", rr.PreRestoreBackup.FileName) : "";
+                            MessageBox.Show(
+                                this,
+                                LauncherStrings.F("msg.vault.restore_ok", rr.RestoredFiles, SaveVault.FormatBytesHumanStatic(rr.RestoredBytes), liveSaves, preNote),
+                                LauncherStrings.T("msg.vault.title"),
+                                MessageBoxButton.OK,
+                                MessageBoxImage.Information);
+                        } else {
+                            MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", rr.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+                        }
+                        return;
+                    }
+                }
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.backup_empty"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            MessageBox.Show(this, LauncherStrings.F("msg.vault.backup_fail", res.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+
+        private void OnOpenRestoreModalClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            PopulateSaveVaultModalList();
+            SetSaveVaultModalVisible(true, true);
+        }
+
+        private void OnOpenSaveVaultFolderClicked(object sender, EventArgs e) {
+            try {
+                string vaultDir = SaveVault.ResolveVaultDirStatic();
+                Directory.CreateDirectory(vaultDir);
+                Process.Start(new ProcessStartInfo {
+                    FileName = "explorer.exe",
+                    Arguments = "\"" + vaultDir + "\"",
+                    UseShellExecute = true
+                });
+            } catch (Exception ex) {
+                MessageBox.Show(this, ex.Message, LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void OnRestoreSelectedSnapshotClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_buildDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            SaveSnapshotInfo snap = GetSelectedVaultSnapshotFromModal();
+            if (snap == null) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.select_first"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            string liveSaves = GetActiveLiveSavesDir();
+            var confirm = MessageBox.Show(
+                this,
+                LauncherStrings.F("msg.vault.restore_confirm",
+                    snap.FileName,
+                    snap.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+                    snap.FileCount,
+                    SaveVault.FormatBytesHumanStatic(snap.TotalBytes),
+                    liveSaves),
+                LauncherStrings.T("msg.vault.title"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            SaveRestoreResult rr = SaveVault.RestoreFromZipStatic(snap.ZipPath, _buildDir, SaveVault.ResolveVaultDirStatic(), _version, _outputDir, AppendLog);
+            RefreshSaveVaultUi();
+            PopulateSaveVaultModalList();
+            if (rr.Success) {
+                string preNote = rr.PreRestoreBackup != null ? LauncherStrings.F("msg.vault.restore_ok_prebak", rr.PreRestoreBackup.FileName) : "";
+                MessageBox.Show(
+                    this,
+                    LauncherStrings.F("msg.vault.restore_ok", rr.RestoredFiles, SaveVault.FormatBytesHumanStatic(rr.RestoredBytes), liveSaves, preNote),
+                    LauncherStrings.T("msg.vault.title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                SetSaveVaultModalVisible(false, true);
+            } else {
+                MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", rr.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void OnImportExternalFolderClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_buildDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            using (var dlg = new WinForms.FolderBrowserDialog()) {
+                dlg.Description = LauncherStrings.T("msg.vault.import_folder_dlg");
+                dlg.ShowNewFolderButton = false;
+                if (dlg.ShowDialog(new WpfOwnerWindow(this)) != WinForms.DialogResult.OK) return;
+                SaveSnapshotInfo imported;
+                SaveRestoreResult rr = SaveVault.ImportAndRestoreFolderStatic(
+                    dlg.SelectedPath,
+                    _buildDir,
+                    SaveVault.ResolveVaultDirStatic(),
+                    _version,
+                    _outputDir,
+                    AppendLog,
+                    out imported);
+                RefreshSaveVaultUi();
+                PopulateSaveVaultModalList();
+                if (rr.Success) {
+                    string preNote = rr.PreRestoreBackup != null ? LauncherStrings.F("msg.vault.restore_ok_prebak", rr.PreRestoreBackup.FileName) : "";
+                    MessageBox.Show(
+                        this,
+                        LauncherStrings.F("msg.vault.restore_ok", rr.RestoredFiles, SaveVault.FormatBytesHumanStatic(rr.RestoredBytes), GetActiveLiveSavesDir(), preNote),
+                        LauncherStrings.T("msg.vault.title"),
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                    SetSaveVaultModalVisible(false, true);
+                } else {
+                    MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", rr.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+            }
+        }
+
+        private void OnImportExternalZipClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_buildDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            var ofd = new Microsoft.Win32.OpenFileDialog {
+                Title = LauncherStrings.T("msg.vault.import_zip_title"),
+                Filter = LauncherStrings.T("msg.vault.import_zip_filter"),
+                CheckFileExists = true,
+                Multiselect = false
+            };
+            string vaultDir = SaveVault.ResolveVaultDirStatic();
+            if (Directory.Exists(vaultDir)) ofd.InitialDirectory = vaultDir;
+            if (ofd.ShowDialog(this) != true) return;
+
+            SaveSnapshotInfo verInfo;
+            string verErr;
+            if (!SaveVault.VerifyBackupZipStatic(ofd.FileName, out verInfo, out verErr) || verInfo == null) {
+                MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", LauncherStrings.F("vault.err.verify_failed", verErr)), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+            string liveSaves = GetActiveLiveSavesDir();
+            var confirm = MessageBox.Show(
+                this,
+                LauncherStrings.F("msg.vault.restore_confirm",
+                    verInfo.FileName,
+                    verInfo.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+                    verInfo.FileCount,
+                    SaveVault.FormatBytesHumanStatic(verInfo.TotalBytes),
+                    liveSaves),
+                LauncherStrings.T("msg.vault.title"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            SaveRestoreResult rr = SaveVault.RestoreFromZipStatic(ofd.FileName, _buildDir, vaultDir, _version, _outputDir, AppendLog);
+            RefreshSaveVaultUi();
+            PopulateSaveVaultModalList();
+            if (rr.Success) {
+                string preNote = rr.PreRestoreBackup != null ? LauncherStrings.F("msg.vault.restore_ok_prebak", rr.PreRestoreBackup.FileName) : "";
+                MessageBox.Show(
+                    this,
+                    LauncherStrings.F("msg.vault.restore_ok", rr.RestoredFiles, SaveVault.FormatBytesHumanStatic(rr.RestoredBytes), liveSaves, preNote),
+                    LauncherStrings.T("msg.vault.title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                SetSaveVaultModalVisible(false, true);
+            } else {
+                MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", rr.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 

@@ -158,6 +158,7 @@ $guiExe = Join-Path $stage 'SnapLauncher.exe'
     (Join-Path $root 'tools\installer\Program.cs') `
     (Join-Path $root 'tools\installer\LauncherDirectionH.cs') `
     (Join-Path $root 'tools\installer\SnapDisintegrationFx.cs') `
+    (Join-Path $root 'tools\installer\SaveVault.cs') `
     (Join-Path $root 'tools\installer\LauncherStrings.cs') `
     (Join-Path $root 'scripts\portable\NvProfile.cs')
 if ($LASTEXITCODE) { throw 'GUI installer C# build failed' }

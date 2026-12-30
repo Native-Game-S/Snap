@@ -3305,8 +3305,8 @@ namespace GTA6Launcher
                             Assert(File.Exists(prefsFile) && File.ReadAllText(prefsFile, Encoding.UTF8).Contains("language=en"),
                                 "i18n_sta_live_toggle_persisted_en");
 
-                            // Exhaustive zero-CJK + zero-forbidden-brand audit across all 8 UI states in English mode
-                            string[] demoStates = new string[] { "ready", "shatter", "converting", "config", "log", "alert", "complete" };
+                            // Exhaustive zero-CJK + zero-forbidden-brand audit across all 9 UI states in English mode
+                            string[] demoStates = new string[] { "ready", "shatter", "converting", "config", "log", "alert", "complete", "vault_modal" };
                             for (int si = 0; si < demoStates.Length; si++) {
                                 fZh.InjectDemoUiStateForVerification(demoStates[si]);
                                 string vis = fZh.CollectAllUiVisibleTextForAudit();
@@ -4583,6 +4583,236 @@ namespace GTA6Launcher
             return "";
         }
 
+        private static void TestSaveVaultAndLegacyInheritance(string workDir) {
+            Console.WriteLine("=== [SAVE VAULT & LEGACY INHERITANCE] Backup, Transactional Restore, Rollback, Zip-Slip & 0.1.0-0.1.4c Migration ===");
+            string svRoot = Path.Combine(workDir, "save_vault_suite");
+            if (Directory.Exists(svRoot)) Directory.Delete(svRoot, true);
+            Directory.CreateDirectory(svRoot);
+
+            // 1. Legacy 0.1.0-0.1.4c %LocalAppData% seamless read-only inheritance & priority
+            string laRoot = Path.Combine(svRoot, "localapp");
+            string legacyV010Dir = Path.Combine(laRoot, LauncherForm.LegacyV010UserPrefsFolderName);
+            string legacyTypoDir = Path.Combine(laRoot, "doomsdy");
+            Directory.CreateDirectory(legacyV010Dir);
+            Directory.CreateDirectory(legacyTypoDir);
+
+            File.WriteAllText(Path.Combine(legacyV010Dir, "last_output.txt"), @"E:\OldCookedFrom014c", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(legacyTypoDir, "last_output.txt"), @"D:\VeryOldTypo", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(legacyV010Dir, "launcher_prefs.txt"),
+                "sens=0.19\ninvert_y=1\ndisplay_mode=2560x1440\nlanguage=en\n", new UTF8Encoding(false));
+
+            string migOut = LauncherForm.ReadUserConfigWithLegacyMigrationStatic(laRoot, "last_output.txt", null);
+            Assert(migOut == @"E:\OldCookedFrom014c"
+                && File.Exists(Path.Combine(laRoot, LauncherForm.UserPrefsFolderName, "last_output.txt"))
+                && File.Exists(Path.Combine(legacyV010Dir, "last_output.txt")),
+                "sv_legacy_v010_last_output_priority_and_readonly_source", migOut);
+
+            LauncherLanguagePref peekLang = LauncherForm.PeekSavedLanguagePrefStatic(null, laRoot);
+            Assert(peekLang == LauncherLanguagePref.EnUs, "sv_legacy_v010_peek_language_en");
+
+            bool migratedPrefs;
+            LauncherForm.LauncherPrefsData migPrefs = LauncherForm.LoadLauncherPrefsWithMigrationStatic(null, null, laRoot, out migratedPrefs, null);
+            Assert(migratedPrefs && Math.Abs(migPrefs.MouseSens - 0.19) < 1e-6 && migPrefs.InvertY
+                && migPrefs.DisplayMode == "2560x1440" && migPrefs.Language == "en" && migPrefs.AutoBackupSaves,
+                "sv_legacy_v010_prefs_migrated_and_auto_backup_default_on");
+
+            // 2. Legacy 0.1.0-0.1.4c cooked exe detection & launcher package cleanup guard
+            string oldInstall = Path.Combine(svRoot, "old_v014c_install");
+            Directory.CreateDirectory(Path.Combine(oldInstall, "assets"));
+            Directory.CreateDirectory(Path.Combine(oldInstall, "build", "saves", "xgamesave", "slot0"));
+            File.WriteAllText(Path.Combine(oldInstall, "assets", LauncherForm.LegacyV010ExeFileName), "exe");
+            File.WriteAllText(Path.Combine(oldInstall, "assets", "levels.rpf"), "big_rpf_dummy");
+            File.WriteAllText(Path.Combine(oldInstall, "assets", string.Concat("dooms", "day_native.dll")), "keep_dll");
+            File.WriteAllText(Path.Combine(oldInstall, LauncherForm.LegacyV010LauncherExeFileName), "legacy_launcher");
+            File.WriteAllText(Path.Combine(oldInstall, "build", "saves", "xgamesave", "slot0", "save.dat"), "HERO_PROGRESS_V1");
+            Assert(LauncherForm.HasExistingCookedDataStatic(oldInstall), "sv_legacy_v010_cooked_dir_detected");
+
+            // 3. Bug A protection: ProtectAndMigrateSavesBeforeCleanupStatic backs up old saves into Vault & migrates into empty new build\saves
+            string vaultDir = Path.Combine(svRoot, "vault");
+            string newOut = Path.Combine(svRoot, "new_snap_out");
+            string newBuild = Path.Combine(newOut, "build");
+            Directory.CreateDirectory(newBuild);
+
+            SaveSnapshotInfo preCleanSnap;
+            bool migratedToNew;
+            string protErr;
+            bool protOk = SaveVault.ProtectAndMigrateSavesBeforeCleanupStatic(
+                oldInstall, newBuild, vaultDir, "0.1.5a", newOut, null,
+                out preCleanSnap, out migratedToNew, out protErr);
+            string migratedFile = Path.Combine(newBuild, "saves", "xgamesave", "slot0", "save.dat");
+            Assert(protOk && preCleanSnap != null && preCleanSnap.Kind == SaveSnapshotKind.AutoPreClean
+                && migratedToNew && File.Exists(migratedFile) && File.ReadAllText(migratedFile) == "HERO_PROGRESS_V1",
+                "sv_preclean_backs_up_and_migrates_into_empty_new_dir", protErr);
+
+            // Cleanup old install preserves legacy DLL & old saves while deleting cooked levels.rpf
+            LauncherForm.CleanupOldCookedInstallKeepSavesStatic(oldInstall, null, null);
+            Assert(!File.Exists(Path.Combine(oldInstall, "assets", "levels.rpf"))
+                && File.Exists(Path.Combine(oldInstall, "assets", string.Concat("dooms", "day_native.dll")))
+                && File.Exists(Path.Combine(oldInstall, "build", "saves", "xgamesave", "slot0", "save.dat")),
+                "sv_cleanup_recognizes_legacy_launcher_and_keeps_saves");
+
+            // 4. Backup exclusions (.tmp_*), SHA-256 verification, fingerprint deduplication & retention rules
+            string liveSaves = Path.Combine(newBuild, "saves");
+            File.WriteAllText(Path.Combine(liveSaves, "xgamesave", "slot0", ".tmp_partial"), "IGNORE_ME");
+            File.WriteAllText(Path.Combine(liveSaves, "xgamesave", "containers.index"), "IDX_V1");
+
+            SaveBackupResult man1 = SaveVault.CreateBackupStatic(liveSaves, vaultDir, SaveSnapshotKind.Manual, "0.1.5a", newOut, false, null);
+            Assert(man1.Success && man1.Snapshot != null && man1.Snapshot.FileCount == 2 && !man1.SkippedUnchanged,
+                "sv_manual_backup_excludes_tmp_and_verifies", man1.Error);
+
+            // Same fingerprint with skipIfSameFingerprint=true -> SkippedUnchanged
+            SaveBackupResult autoDup = SaveVault.CreateBackupStatic(liveSaves, vaultDir, SaveSnapshotKind.AutoExit, "0.1.5a", newOut, true, null);
+            Assert(autoDup.Success && autoDup.SkippedUnchanged, "sv_auto_exit_dedup_skips_unchanged");
+
+            // Retention: 12 AutoExit backups prune to 10; 12 Manual backups retain all 12
+            string retVault = Path.Combine(svRoot, "vault_retention");
+            for (int i = 0; i < 12; i++) {
+                File.WriteAllText(Path.Combine(liveSaves, "xgamesave", "slot0", "save.dat"), "AUTO_ITER_" + i);
+                SaveBackupResult ar = SaveVault.CreateBackupStatic(liveSaves, retVault, SaveSnapshotKind.AutoExit, "0.1.5a", newOut, false, null);
+                Assert(ar.Success, "sv_retention_auto_iter_" + i, ar.Error);
+            }
+            for (int i = 0; i < 12; i++) {
+                File.WriteAllText(Path.Combine(liveSaves, "xgamesave", "slot0", "save.dat"), "MAN_ITER_" + i);
+                SaveBackupResult mr = SaveVault.CreateBackupStatic(liveSaves, retVault, SaveSnapshotKind.Manual, "0.1.5a", newOut, false, null);
+                Assert(mr.Success, "sv_retention_man_iter_" + i, mr.Error);
+            }
+            List<SaveSnapshotInfo> retSnaps = SaveVault.ListSnapshotsStatic(retVault);
+            int autoCnt = 0, manCnt = 0;
+            for (int i = 0; i < retSnaps.Count; i++) {
+                if (retSnaps[i].Kind == SaveSnapshotKind.AutoExit) autoCnt++;
+                else if (retSnaps[i].Kind == SaveSnapshotKind.Manual) manCnt++;
+            }
+            Assert(autoCnt == SaveVault.MaxAutoSnapshotsPerKind && manCnt == 12,
+                "sv_retention_auto_capped_10_manual_unlimited", "auto=" + autoCnt + " man=" + manCnt);
+
+            // 5. Transactional restore: creates auto_prerestore, swaps cleanly; rejects tampered/Zip-Slip; rolls back on fault
+            File.WriteAllText(Path.Combine(liveSaves, "xgamesave", "slot0", "save.dat"), "LIVE_BEFORE_RESTORE");
+            SaveRestoreResult rOk = SaveVault.RestoreFromZipStatic(man1.Snapshot.ZipPath, newBuild, vaultDir, "0.1.5a", newOut, null);
+            Assert(rOk.Success && rOk.PreRestoreBackup != null && rOk.PreRestoreBackup.Kind == SaveSnapshotKind.AutoPreRestore
+                && File.ReadAllText(Path.Combine(liveSaves, "xgamesave", "slot0", "save.dat")) == "HERO_PROGRESS_V1",
+                "sv_restore_creates_prerestore_and_swaps_exact_bytes", rOk.Error);
+
+            // Tampered ZIP rejected BEFORE touching live saves
+            string tamperedZip = Path.Combine(svRoot, "tampered.zip");
+            File.Copy(man1.Snapshot.ZipPath, tamperedZip, true);
+            using (var za = ZipFile.Open(tamperedZip, ZipArchiveMode.Update)) {
+                var e = za.GetEntry("saves/xgamesave/slot0/save.dat");
+                if (e != null) e.Delete();
+                var ne = za.CreateEntry("saves/xgamesave/slot0/save.dat");
+                using (var sw = new StreamWriter(ne.Open(), new UTF8Encoding(false))) sw.Write("CORRUPTED_DATA!!");
+            }
+            SaveRestoreResult rTamper = SaveVault.RestoreFromZipStatic(tamperedZip, newBuild, vaultDir, "0.1.5a", newOut, null);
+            Assert(!rTamper.Success && File.ReadAllText(Path.Combine(liveSaves, "xgamesave", "slot0", "save.dat")) == "HERO_PROGRESS_V1",
+                "sv_restore_rejects_tampered_sha256_without_touching_live", rTamper.Error);
+
+            // Zip-Slip path traversal rejected BEFORE touching live saves
+            string slipZip = Path.Combine(svRoot, "zipslip.zip");
+            using (var za = ZipFile.Open(slipZip, ZipArchiveMode.Create)) {
+                var m = za.CreateEntry("manifest.json");
+                using (var sw = new StreamWriter(m.Open(), new UTF8Encoding(false))) {
+                    sw.Write("{\"schema\":1,\"kind\":\"manual\",\"created_utc\":\"2026-12-30T10:00:00Z\",\"file_count\":1,\"total_bytes\":4,\"content_fingerprint\":\"A\",\"files\":[{\"rel\":\"../evil.txt\",\"size\":4,\"sha256\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}");
+                }
+                var ev = za.CreateEntry("saves/../evil.txt");
+                using (var sw = new StreamWriter(ev.Open(), new UTF8Encoding(false))) sw.Write("EVIL");
+            }
+            SaveRestoreResult rSlip = SaveVault.RestoreFromZipStatic(slipZip, newBuild, vaultDir, "0.1.5a", newOut, null);
+            Assert(!rSlip.Success && !File.Exists(Path.Combine(newBuild, "evil.txt"))
+                && File.ReadAllText(Path.Combine(liveSaves, "xgamesave", "slot0", "save.dat")) == "HERO_PROGRESS_V1",
+                "sv_restore_blocks_zip_slip_traversal", rSlip.Error);
+
+            // Fault injection rollback after moving live saves -> restores original live saves cleanly
+            File.WriteAllText(Path.Combine(liveSaves, "xgamesave", "slot0", "save.dat"), "LIVE_ROLLBACK_SENTINEL");
+            SaveRestoreResult rFault = SaveVault.RestoreFromZipStatic(
+                man1.Snapshot.ZipPath, newBuild, vaultDir, "0.1.5a", newOut, null,
+                delegate(string pt) {
+                    if (pt == "after_move_old") throw new IOException("simulated power loss mid-swap");
+                });
+            Assert(!rFault.Success && File.ReadAllText(Path.Combine(liveSaves, "xgamesave", "slot0", "save.dat")) == "LIVE_ROLLBACK_SENTINEL",
+                "sv_restore_fault_rolls_back_original_saves", rFault.Error);
+
+            // Interrupted crash recovery: missing saves + orphaned saves.__restore_old_* + leftover tmp
+            string crashBuild = Path.Combine(svRoot, "crash_build");
+            string orphanedOld = Path.Combine(crashBuild, "saves.__restore_old_deadbeef");
+            string orphanedTmp = Path.Combine(crashBuild, "saves.__restore_tmp_deadbeef");
+            Directory.CreateDirectory(Path.Combine(orphanedOld, "xgamesave"));
+            Directory.CreateDirectory(orphanedTmp);
+            File.WriteAllText(Path.Combine(orphanedOld, "xgamesave", "recovered.bin"), "SAVED_BY_RECOVERY");
+            SaveVault.RecoverInterruptedRestoreStatic(crashBuild, null);
+            Assert(File.Exists(Path.Combine(crashBuild, "saves", "xgamesave", "recovered.bin"))
+                && File.ReadAllText(Path.Combine(crashBuild, "saves", "xgamesave", "recovered.bin")) == "SAVED_BY_RECOVERY"
+                && !Directory.Exists(orphanedOld) && !Directory.Exists(orphanedTmp),
+                "sv_startup_recovers_interrupted_restore_old_dir");
+
+            // 6. ImportAndRestoreFolderStatic supports direct xgamesave\ folder selection (wraps xgamesave/ prefix)
+            string xgsSrc = Path.Combine(svRoot, "legacy_direct_xgs", "xgamesave");
+            Directory.CreateDirectory(xgsSrc);
+            File.WriteAllText(Path.Combine(xgsSrc, "containers.index"), "DIRECT_XGS_OK");
+            string importBuild = Path.Combine(svRoot, "import_target", "build");
+            Directory.CreateDirectory(importBuild);
+            SaveSnapshotInfo impSnap;
+            SaveRestoreResult rImp = SaveVault.ImportAndRestoreFolderStatic(xgsSrc, importBuild, vaultDir, "0.1.5a", Path.Combine(svRoot, "import_target"), null, out impSnap);
+            Assert(rImp.Success && impSnap != null
+                && File.ReadAllText(Path.Combine(importBuild, "saves", "xgamesave", "containers.index")) == "DIRECT_XGS_OK",
+                "sv_import_direct_xgamesave_folder_preserves_prefix", rImp.Error);
+
+            // 7. Live STA WPF Save Vault UI: Home recovery hint visibility, auto_backup_saves persistence, Restore modal
+            string uiOut = Path.Combine(svRoot, "ui_out");
+            string uiLa = Path.Combine(svRoot, "ui_localapp");
+            Directory.CreateDirectory(Path.Combine(uiOut, "build"));
+            Directory.CreateDirectory(uiLa);
+            string prevLa = Environment.GetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA");
+            string prevSv = Environment.GetEnvironmentVariable("GTA6_TEST_SAVE_VAULT");
+            Exception staErr = null;
+            var sta = new Thread(delegate() {
+                try {
+                    Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", uiLa);
+                    Environment.SetEnvironmentVariable("GTA6_TEST_SAVE_VAULT", vaultDir);
+                    var form = new LauncherForm(null, uiOut, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                    try {
+                        // Trigger output validation directly in headless STA test (OnFormLoad runs only on Show)
+                        form.OutputPathText = uiOut;
+                        form.RefreshSaveVaultUi();
+                        Assert(form.IsHomeSaveHintVisible && form.AutoBackupSavesValue,
+                            "sv_ui_home_recovery_hint_shown_when_live_empty_and_vault_nonempty",
+                            "status=" + form.VaultStatusText);
+
+                        // Toggle auto_backup_saves persists cleanly
+                        form.SetAutoBackupSavesForTest(false);
+                        string pFile = Path.Combine(uiLa, LauncherForm.UserPrefsFolderName, "launcher_prefs.txt");
+                        Assert(!form.AutoBackupSavesValue && File.Exists(pFile) && File.ReadAllText(pFile, Encoding.UTF8).Contains("auto_backup_saves=0"),
+                            "sv_ui_auto_backup_saves_toggle_persists_false");
+                        form.SetAutoBackupSavesForTest(true);
+                        Assert(form.AutoBackupSavesValue && File.ReadAllText(pFile, Encoding.UTF8).Contains("auto_backup_saves=1"),
+                            "sv_ui_auto_backup_saves_toggle_persists_true");
+
+                        // Once live saves exist, Home recovery hint hides automatically
+                        Directory.CreateDirectory(Path.Combine(uiOut, "build", "saves", "xgamesave"));
+                        File.WriteAllText(Path.Combine(uiOut, "build", "saves", "xgamesave", "live.bin"), "LIVE");
+                        form.RefreshSaveVaultUi();
+                        Assert(!form.IsHomeSaveHintVisible, "sv_ui_home_recovery_hint_hides_once_live_saves_exist");
+
+                        // Restore modal demo state populates 3 snapshots & opens cleanly
+                        form.InjectDemoUiStateForVerification("vault_modal");
+                        Assert(form.IsSaveVaultModalOpen && form.VaultModalItemCount == 3,
+                            "sv_ui_vault_modal_demo_opens_with_3_snapshots");
+                        form.SetSaveVaultModalVisible(false, false);
+                        Assert(!form.IsSaveVaultModalOpen, "sv_ui_vault_modal_closes");
+                    } finally {
+                        form.Close();
+                    }
+                } catch (Exception ex) {
+                    staErr = ex;
+                } finally {
+                    Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", prevLa);
+                    Environment.SetEnvironmentVariable("GTA6_TEST_SAVE_VAULT", prevSv);
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join(20000);
+            Assert(staErr == null, "sv_ui_sta_completed_cleanly", staErr != null ? staErr.ToString() : "");
+        }
+
         private static void TestWorkerThreadBudgetPlanAnd014CanonicalSha(string workDir) {
             Console.WriteLine("=== Regression: 0.1.4a Worker-Thread BuildCurrentBudgetPlan WPF Safety + 0.1.4 Cooker SHA ===");
             // 1. 0.1.4 / 0.1.4a & 0.1.5 Snap workspace rpf9_cooker & bink_cooker canonical SHA mapping (Steps 2-5 skip)
@@ -4703,6 +4933,7 @@ namespace GTA6Launcher
             TestPlayerDiskFootprintRound2(workDir);
             TestRound4NtfsRoReuseWiring(workDir);
             TestWorkerThreadBudgetPlanAnd014CanonicalSha(workDir);
+            TestSaveVaultAndLegacyInheritance(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "LAUNCHER_REGRESSION_SUMMARY passed={0} failed={1}", _passed, _failed));
