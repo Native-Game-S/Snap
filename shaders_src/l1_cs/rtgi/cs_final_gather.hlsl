@@ -304,8 +304,10 @@ void evaluate_probe_cell(
 
         float w = ((w_norm * w_spatial) * w_plane) * w_depth;
 
-        // Fallback best-probe score
-        float score = max(ndot, 0.5f) * rcp(d_depth + 1.0f);
+        // Fallback best-probe score: strongly prefer same-hemisphere probes (avoiding back-facing
+        // probes whose SH back hemisphere evaluates to 0) and closer depth/screen distance.
+        float ndot_pos = max(0.0f, ndot);
+        float score = mad(ndot_pos, ndot_pos, 0.001f) * rcp((d_depth + 0.25f) * mad(dx_g, dx_g, mad(dy_g, dy_g, 1.0f)));
         if (score > res.best_score)
         {
             res.best_score = score;
@@ -609,9 +611,15 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     int base_cx = int(cell_pos.x - 0.5f);
     int base_cy = int(cell_pos.y - 0.5f);
 
-    // Single unified zero-alloca cell loop: 4 cells (2x2: cx outer, cy inner) + up to 2 fallback cells
+    // Single unified zero-alloca cell loop: 4 cells (2x2: cx outer, cy inner) + up to 5 remaining 3x3 fallback cells
+    // when res.w_sum == 0.0f (zero extra cost on 99% common case where 2x2 already finds a valid probe).
+    int center_cx = int(cell_pos.x);
+    int center_cy = int(cell_pos.y);
+    int step_x = (((floor(cell_pos.x) + 0.5f) - cell_pos.x) > 0.0f) ? 1 : -1;
+    int step_y = (((floor(cell_pos.y) + 0.5f) - cell_pos.y) > 0.0f) ? 1 : -1;
+
     [loop]
-    for (uint pass_i = 0u; pass_i < 6u; ++pass_i)
+    for (uint pass_i = 0u; pass_i < 9u; ++pass_i)
     {
         int cx, cy;
         if (pass_i < 4u)
@@ -627,17 +635,28 @@ void CS_FinalGather(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
             if (pass_i == 4u)
             {
-                float fx = (floor(cell_pos.x) + 0.5f) - cell_pos.x;
-                int step_x = (fx > 0.0f) ? 1 : ((fx < 0.0f) ? -1 : 0);
-                cx = int(cell_pos.x) + step_x;
-                cy = int(cell_pos.y);
+                cx = center_cx + step_x;
+                cy = center_cy;
+            }
+            else if (pass_i == 5u)
+            {
+                cx = center_cx;
+                cy = center_cy + step_y;
+            }
+            else if (pass_i == 6u)
+            {
+                cx = center_cx - step_x;
+                cy = center_cy + step_y;
+            }
+            else if (pass_i == 7u)
+            {
+                cx = center_cx + step_x;
+                cy = center_cy - step_y;
             }
             else
             {
-                float fy = (floor(cell_pos.y) + 0.5f) - cell_pos.y;
-                int step_y = (fy > 0.0f) ? 1 : ((fy < 0.0f) ? -1 : 0);
-                cx = int(cell_pos.x);
-                cy = int(cell_pos.y) + step_y;
+                cx = center_cx + step_x;
+                cy = center_cy + step_y;
             }
         }
         evaluate_probe_cell(probe_buf, cx, cy, qctx, res);

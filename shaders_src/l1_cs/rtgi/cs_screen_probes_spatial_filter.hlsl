@@ -346,7 +346,9 @@ void CS_ScreenProbes_RadianceSpatialFilter(
                 float cos_err = dot3_mad(reproj_dir, world_dir);
                 float w_par = saturate((cos_err - min_reproj_cos) * inv_reproj_denom);
                 float w_hemi = (prev_ldir.z > 0.0f) ? 1.0f : 0.0f;
-                float w_rad = (w_comb * w_par) * w_hemi;
+                // Gate temporal radiance by normal agreement (matching prev_irr and hist_frames)
+                // to prevent cross-face light bleeding across thin opposite surfaces.
+                float w_rad = (w_comb * w_par) * (w_hemi * ndot);
 
                 hist_frames_sum  = mad(prev_frames, ndot * w_depth, hist_frames_sum);
                 hist_frames_wsum = mad(ndot, w_depth, hist_frames_wsum);
@@ -421,7 +423,6 @@ void CS_ScreenProbes_RadianceSpatialFilter(
     const float sp_dist_scale = (hist_frames == 0u) ? 0.0625f : 0.5f;
     const float2 grid_sp_scale = float2(float(grid_w), float(grid_h)) * sp_dist_scale;
     const bool curr_has_irr = (curr_flags & 1u) != 0u;
-    const bool curr_has_layers = (curr_flags & 32u) != 0u;
     Buffer<float4> curr_irrad_buf = rage_tbuf_f4(t1, 5u);
 
     for (int dx = -radius; dx <= radius; ++dx)
@@ -433,12 +434,15 @@ void CS_ScreenProbes_RadianceSpatialFilter(
             if ((cx | cy) < 0 || uint(cx) >= grid_w || uint(cy) >= grid_h || max_layers == 0)
                 continue;
 
-            bool is_off_center = (dx != 0 || dy != 0);
+            bool is_outer_ring = (abs(dx) > 1 || abs(dy) > 1);
             uint base_nb_idx = uint(cy) * grid_w + uint(cx);
 
             for (int layer = 0; layer < max_layers; ++layer)
             {
-                if (is_off_center && layer > 0)
+                // Allow depth-overflow layers (L1..L3) within the inner 3x3 so thin foreground
+                // geometry (e.g. lamp posts, poles, foliage edges) shares same-depth spatial support,
+                // while keeping the outer 5x5 ring on layer 0 for bounded cost.
+                if (is_outer_ring && layer > 0)
                     break;
 
                 uint nb_idx = uint(layer) * (grid_w * grid_h) + base_nb_idx;
@@ -488,14 +492,23 @@ void CS_ScreenProbes_RadianceSpatialFilter(
                     uint nb_ax_base = (nb_idx << 3) & 2040u;
                     uint nb_ay_base = (nb_idx >> 5) & 134217720u;
 
+                    float2 clamped_xy = clamp(tile_xy, 0.5f, 7.5f);
                     float2 sample_uv = float2(
-                        (float(nb_ax_base) + clamp(tile_xy.x, 0.5f, 7.5f)) * inv_atlas_res.x,
-                        (float(nb_ay_base) + clamp(tile_xy.y, 0.5f, 7.5f)) * inv_atlas_res.y);
+                        (float(nb_ax_base) + clamped_xy.x) * inv_atlas_res.x,
+                        (float(nb_ay_base) + clamped_xy.y) * inv_atlas_res.y);
                     float3 nb_rad = curr_rad_tex.SampleLevel(g_linear_clamp, sample_uv, 0.0f).xyz * curr_scale;
 
-                    uint nb_ox = uint(min(7.0f, tile_xy.x));
-                    uint nb_oy = uint(min(7.0f, tile_xy.y));
-                    float nb_hit = curr_hitdist_tex.Load(int3(int(nb_ax_base + nb_ox), int(nb_ay_base + nb_oy), 0)).x;
+                    // Conservative min hit distance across the exact 2x2 bilinear footprint of nb_rad
+                    // so bright near-occluder texels blended by SampleLevel cannot inherit a far sky hit_dist.
+                    uint nb_x0 = min(7u, uint(max(0.0f, floor(clamped_xy.x - 0.5f))));
+                    uint nb_y0 = min(7u, uint(max(0.0f, floor(clamped_xy.y - 0.5f))));
+                    uint nb_x1 = min(7u, nb_x0 + 1u);
+                    uint nb_y1 = min(7u, nb_y0 + 1u);
+                    float h00 = curr_hitdist_tex.Load(int3(int(nb_ax_base + nb_x0), int(nb_ay_base + nb_y0), 0)).x;
+                    float h10 = curr_hitdist_tex.Load(int3(int(nb_ax_base + nb_x1), int(nb_ay_base + nb_y0), 0)).x;
+                    float h01 = curr_hitdist_tex.Load(int3(int(nb_ax_base + nb_x0), int(nb_ay_base + nb_y1), 0)).x;
+                    float h11 = curr_hitdist_tex.Load(int3(int(nb_ax_base + nb_x1), int(nb_ay_base + nb_y1), 0)).x;
+                    float nb_hit = min(min(h00, h10), min(h01, h11));
 
                     float hit_d = min(curr_hitdist, nb_hit);
                     float3 rvec = mad(hit_d, world_dir, nb_pos - curr_pos);
@@ -507,9 +520,10 @@ void CS_ScreenProbes_RadianceSpatialFilter(
                     float cos_e = dot3_mad(rdir, world_dir);
                     float w_ang = saturate(19.999996185302734f * (cos_e - 0.949999988079071f));
                     float w_hemi = (nb_ldir.z > 0.0f) ? 1.0f : 0.0f;
+                    float nb_ndot = saturate(dot3_mad(curr_N, nb_N));
 
                     float nb_tm = rcp(mad(luma_rec709(nb_rad), tm_scale, 1.0f));
-                    float w_r = (w_sp * w_ang) * w_hemi;
+                    float w_r = (w_sp * w_ang) * (w_hemi * nb_ndot);
                     float w_rtm = (w_r == 0.0f) ? 0.0f : (w_r * nb_tm);
 
                     sp_rad_wsum = mad(w_r, nb_tm, sp_rad_wsum);
@@ -521,7 +535,7 @@ void CS_ScreenProbes_RadianceSpatialFilter(
                     m2_sum = mad(w_mom, nb_rad * nb_rad, m2_sum);
                 }
 
-                if (!curr_has_layers)
+                if ((nflags & 32u) == 0u)
                     break;
             }
         }
@@ -660,7 +674,10 @@ void CS_ScreenProbes_RadianceSpatialFilter(
         float gain = cb_sp.Load<float>(468u);
         float scaled = saturate((gain == 0.0f) ? 0.0f : (gain * ratio));
         float shaped = saturate((scaled - 0.10000000149011612f) * 1.1111111640930176f);
-        rad_disocc = exp2(0.15000000596046448f * log2(shaped));
+        // Smooth sqrt ramp avoids the singular x^0.15 cliff (where 7/64 sparse-ray outliers jump
+        // rad_disocc from 0 to 0.50 and wipe out TemporalResolve history) while keeping instant
+        // responsiveness on genuine lighting changes (>=25% texels -> conf <= 1).
+        rad_disocc = sqrt(shaped);
     }
 
     RWBuffer<float4> probe_meta_uav = rage_rwtbuf_f4(t1, 10u);

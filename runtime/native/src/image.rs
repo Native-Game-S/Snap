@@ -7,10 +7,11 @@
 //!   `D3D12_HEAP_TYPE_DEFAULT` (`CreateCommittedResource3` with Relaxed Format Casting when
 //!   supported, fallback `CreateCommittedResource`), zero wasted CPU RAM allocation!
 //! - Xbox `D16_UNORM_S8` (`118`) -> native PC `R24G8_TYPELESS` (`44`, DSV `45`, SRV `46`/`47`).
-//! - R38 Plan B (`R2-07`/`OI-009`): ONLY T1 (`[0x08d41f58]`, `0x00cd17b7`) retains its upfront
-//!   `DepthCompanion` (`R16_TYPELESS` depth plane); `StencilCompanion` is deleted (T1 stencil uses
-//!   an independent native `R8_UINT` RT). Any non-T1 `DSV | UAV` (`flags & 6 == 6`) creation fails
-//!   fast with a fatal log + panic.
+//! - Zero `DSV | UAV` (`flags & 6 == 6`) resources: T1 (`[0x08d41f58]`) is a pure native
+//!   `D24_UNORM_S8_UINT` (`R24G8_TYPELESS`) `DSV | SRV` texture written directly via offline SM 6.6
+//!   `PS_T1MaterialDepth` (`SV_Depth`), with an independent native `R8_UINT` `T1_STENCIL_RT` for
+//!   the stencil plane. Zero depth/stencil companions and zero depth-copy blit passes.
+//!   Any `flags & 6 == 6` creation fails fast with a fatal log + panic.
 //! - `ALLOW_DISPLAY` SwapChain 4K RTs -> native `DEFAULT` `R8G8B8A8_UNORM` `ALLOW_RT | ALLOW_UAV`.
 //! - Linear staging texture buffers (`u==0x100` / `u&0x200` + `cpu_access=1|2`) -> persistent-mapped
 //!   native `UPLOAD` / `READBACK` buffers (zero `XboxResource` wrapper, zero Map/Unmap overhead).
@@ -22,7 +23,7 @@
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -37,11 +38,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
     D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
     D3D12_BARRIER_SYNC_RESOLVE, D3D12_BOX, D3D12_CLEAR_VALUE, D3D12_CLEAR_VALUE_0,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VALUE,
-    D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DEPTH_STENCIL_VIEW_DESC_0, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DSV_DIMENSION_TEXTURE2D,
-    D3D12_DSV_DIMENSION_TEXTURE2DARRAY, D3D12_DSV_FLAG_NONE, D3D12_SRV_DIMENSION_TEXTURE2D,
-    D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_DEPTH_STENCIL_VALUE, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MIP_REGION,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -49,18 +46,14 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS,
     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_DEPTH_WRITE,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_TEX2D_ARRAY_DSV,
-    D3D12_TEX2D_DSV, D3D12_TEX2D_UAV,
+    D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_UAV_DIMENSION_TEXTURE2D,
-    D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap, ID3D12Device12, ID3D12Heap,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device12, ID3D12Heap,
     ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -222,31 +215,10 @@ impl SgaImageSpec {
     }
 }
 
-pub struct DepthCompanion {
-    pub res: ID3D12Resource,
-    pub res_fmt: u32,
-    pub uav_view_fmt: AtomicU32,
-    pub writable_dsv: D3D12_CPU_DESCRIPTOR_HANDLE,
-    pub dsv_fmt: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-std::thread_local! {
-    /// Scoped creation gate: ONLY `0x00cd17b7` (T1 `[0x08d41f58]` Plan B depth plane) sets this
-    /// while creating its `DepthCompanion`. Any other `flags & 6 == 6` (`DSV | UAV`) creation
-    /// panics immediately.
-    static IN_T1_DEPTH_CREATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Independent native `R8_UINT (RTV | SRV | UAV)` render target replacing T1's deleted
 /// `StencilCompanion` (created alongside `[0x08d41f58]` at `0x00cd17b7`, destroyed at `0x035d5778`).
 static T1_STENCIL_RT: AtomicUsize = AtomicUsize::new(0);
 static T1_STENCIL_CUR_LAY: AtomicI32 = AtomicI32::new(0);
-/// Exact `sga::Image*` of T1 Depth (`[0x08d41f58]->image`), recorded at `0x00cd17b7` so deferred
-/// RenderGraph realization (`0x02473e20` -> `rg_realize_placed_image`) recognizes ONLY T1 while
-/// still failing fast on every non-T1 `flags & 6 == 6` texture.
-static T1_DEPTH_IMG_OBJ: AtomicUsize = AtomicUsize::new(0);
 
 struct NativeStagingLayout {
     footprints: Box<[D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
@@ -336,7 +308,6 @@ pub(crate) struct NativeImageMeta {
     cooked: Option<crate::tex_cooked::ImageCookedHandle>,
     init_state: u32,
     init_layout: i32,
-    depth_companion: Option<DepthCompanion>,
     pub(crate) is_readback_staging: AtomicBool,
     pub(crate) readback_view: Mutex<Option<Arc<NativeReadbackView>>>,
     pub(crate) mapped_upload_backing: Mutex<Option<Arc<NativeMappedTexBacking>>>,
@@ -360,7 +331,6 @@ impl NativeImageMeta {
         cooked: Option<crate::tex_cooked::ImageCookedHandle>,
         init_state: u32,
         init_layout: i32,
-        depth_companion: Option<DepthCompanion>,
     ) -> Arc<Self> {
         let res_raw = res.as_raw() as usize;
         Arc::new(Self {
@@ -378,7 +348,6 @@ impl NativeImageMeta {
             cooked,
             init_state,
             init_layout,
-            depth_companion,
             is_readback_staging: AtomicBool::new(false),
             readback_view: Mutex::new(None),
             mapped_upload_backing: Mutex::new(None),
@@ -509,17 +478,7 @@ fn take_meta_from_res(res_ptr: *mut c_void) -> Option<Arc<NativeImageMeta>> {
     Some(meta)
 }
 
-struct InternalDsvHeap {
-    _heap: ID3D12DescriptorHeap,
-    cpu_start: usize,
-    inc: u32,
-    cursor: u32,
-    cap: u32,
-}
-unsafe impl Send for InternalDsvHeap {}
-
 static IMG_REGISTRY: OnceLock<RwLock<NativeImageRegistry>> = OnceLock::new();
-static INTERNAL_DSV_HEAP: OnceLock<Option<Mutex<InternalDsvHeap>>> = OnceLock::new();
 
 static CNT_IMG_GPU: AtomicU64 = AtomicU64::new(0);
 static CNT_IMG_SWAPCHAIN: AtomicU64 = AtomicU64::new(0);
@@ -687,112 +646,6 @@ pub fn relaxed_castable_formats(pc_fmt: u32) -> Option<&'static [DXGI_FORMAT]> {
         97..=99 => Some(&CAST_BC7),
         _ => None,
     }
-}
-
-pub fn formats_view_compatible(res_fmt: u32, view_fmt: u32) -> bool {
-    if res_fmt == view_fmt || view_fmt == 0 {
-        return true;
-    }
-    match res_fmt {
-        1 => matches!(view_fmt, 2..=4),
-        5 => matches!(view_fmt, 6..=8),
-        9 => matches!(view_fmt, 10..=14),
-        15 => matches!(view_fmt, 16..=18),
-        19 => matches!(view_fmt, 20..=22),
-        23 => matches!(view_fmt, 24..=25),
-        27 => matches!(view_fmt, 28..=32),
-        33 => matches!(view_fmt, 34..=38),
-        39 => matches!(view_fmt, 40..=43),
-        44 => matches!(view_fmt, 45..=47),
-        48 => matches!(view_fmt, 49..=52),
-        53 => matches!(view_fmt, 54..=59),
-        60 => matches!(view_fmt, 61..=64),
-        70 => matches!(view_fmt, 71..=72),
-        73 => matches!(view_fmt, 74..=75),
-        76 => matches!(view_fmt, 77..=78),
-        79 => matches!(view_fmt, 80..=81),
-        82 => matches!(view_fmt, 83..=84),
-        90 => matches!(view_fmt, 87 | 91),
-        92 => matches!(view_fmt, 88 | 93),
-        94 => matches!(view_fmt, 95..=96),
-        97 => matches!(view_fmt, 98..=99),
-        _ => false,
-    }
-}
-
-fn alloc_internal_dsv(
-    g: &device::NativeGpu,
-    res: &ID3D12Resource,
-    fmt: DXGI_FORMAT,
-    is_array: bool,
-) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-    let mtx = INTERNAL_DSV_HEAP
-        .get_or_init(|| {
-            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-                NumDescriptors: 4096,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                NodeMask: 0,
-            };
-            let heap: ID3D12DescriptorHeap = unsafe { g.device.CreateDescriptorHeap(&desc) }.ok()?;
-            if crate::vram_ledger::enabled() {
-                crate::vram_ledger::track_desc_heap(
-                    &g.device,
-                    &heap,
-                    crate::vram_ledger::Cat::DescHeap,
-                );
-            }
-            let cpu_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
-            let inc = unsafe {
-                g.device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
-            };
-            Some(Mutex::new(InternalDsvHeap {
-                _heap: heap,
-                cpu_start,
-                inc,
-                cursor: 0,
-                cap: 4096,
-            }))
-        })
-        .as_ref()?;
-    let mut h = mtx.lock();
-    if h.cursor >= h.cap {
-        return None;
-    }
-    let slot = h.cursor;
-    h.cursor += 1;
-    let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
-        ptr: h.cpu_start + (slot as usize) * (h.inc as usize),
-    };
-    let dsv_desc = if is_array {
-        D3D12_DEPTH_STENCIL_VIEW_DESC {
-            Format: fmt,
-            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
-            Flags: D3D12_DSV_FLAG_NONE,
-            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
-                Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
-                    MipSlice: 0,
-                    FirstArraySlice: 0,
-                    ArraySize: 1,
-                },
-            },
-        }
-    } else {
-        D3D12_DEPTH_STENCIL_VIEW_DESC {
-            Format: fmt,
-            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
-            Flags: D3D12_DSV_FLAG_NONE,
-            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
-            },
-        }
-    };
-    unsafe { g.device.CreateDepthStencilView(res, Some(&dsv_desc), handle) };
-    if crate::diag_shader_capture::enabled() {
-        crate::diag_shader_capture::note_dsv_created(handle.ptr, res.as_raw() as usize, Some(dsv_desc));
-    }
-    Some(handle)
 }
 
 /// Uploads tightly-packed linear initial subresource data (`init_desc+0x00`) into a newly created
@@ -1218,111 +1071,14 @@ fn log_img_stats_periodic() {
     }
 }
 
-fn create_companion_uav_texture(
-    g: &device::NativeGpu,
-    width: u64,
-    height: u32,
-    depth_or_array: u16,
-    mips: u16,
-    res_fmt: u32,
-) -> Option<(ID3D12Resource, u64)> {
-    let cdesc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Alignment: 0,
-        Width: width.max(1),
-        Height: height.max(1),
-        DepthOrArraySize: depth_or_array.max(1),
-        MipLevels: mips.max(1),
-        Format: DXGI_FORMAT(res_fmt as i32),
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
-    let hp = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
-    let mut r: Option<ID3D12Resource> = None;
-    let created = if g.caps.enhanced_barriers_supported {
-        if let Some(dev10) = g.device10.as_ref() {
-            let cdesc1 = D3D12_RESOURCE_DESC1 {
-                Dimension: cdesc.Dimension,
-                Alignment: cdesc.Alignment,
-                Width: cdesc.Width,
-                Height: cdesc.Height,
-                DepthOrArraySize: cdesc.DepthOrArraySize,
-                MipLevels: cdesc.MipLevels,
-                Format: cdesc.Format,
-                SampleDesc: cdesc.SampleDesc,
-                Layout: cdesc.Layout,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-                    | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-                SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
-            };
-            unsafe {
-                dev10.CreateCommittedResource3(
-                    &hp,
-                    D3D12_HEAP_FLAG_NONE,
-                    &cdesc1,
-                    D3D12_BARRIER_LAYOUT_COMMON,
-                    None,
-                    None,
-                    None,
-                    &mut r,
-                )
-            }
-            .is_ok()
-                && r.is_some()
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    if !created
-        && unsafe {
-            g.device.CreateCommittedResource(
-                &hp,
-                D3D12_HEAP_FLAG_NONE,
-                &cdesc,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                None,
-                &mut r,
-            )
-        }
-        .is_err()
-    {
-        return None;
-    }
-    let r = r?;
-    if crate::diag_ar::prio_enabled() {
-        crate::diag_ar::maybe_prio(&g.device, &r, &hp, cdesc.Flags);
-    }
-    if crate::vram_ledger::enabled() {
-        crate::vram_ledger::track_resource(&g.device, &r, crate::vram_ledger::Cat::ImgCompanion);
-    }
-    let ai = unsafe { g.device.GetResourceAllocationInfo(0, &[cdesc]) };
-    Some((r, ai.SizeInBytes))
-}
-
-/// R38 Plan B (`R2-07` / `OI-009`): strictly scoped upfront `DepthCompanion` creation ONLY for
-/// T1 (`[0x08d41f58]` at `0x00cd17b7`). Zero `StencilCompanion`. Any non-T1 `DSV | UAV`
-/// (`flags & 6 == 6`) texture creation panics immediately so no forgotten target can silently
-/// allocate a companion.
-fn create_t1_depth_companion(
-    g: &device::NativeGpu,
-    primary_res: &ID3D12Resource,
-    spec: &SgaImageSpec,
-    img_obj: usize,
-) -> (Option<DepthCompanion>, u64) {
-    if (spec.raw_flags & 0x6) != 0x6 {
-        return (None, 0);
-    }
-    let is_t1 = IN_T1_DEPTH_CREATE.with(|c| c.get())
-        || (img_obj != 0 && T1_DEPTH_IMG_OBJ.load(Ordering::Acquire) == img_obj);
-    if !is_t1 {
+/// Unconditional fail-fast guard: PC D3D12 forbids `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS`
+/// (`flags & 6 == 6`). Every former Xbox DSV+UAV target (T1..T5, shadowZCM) has been converted to
+/// native PC DSV-only or UAV-only resources; any remaining `flags & 6 == 6` creation panics immediately.
+#[inline]
+fn assert_no_dsv_uav(spec: &SgaImageSpec, img_obj: usize) {
+    if (spec.raw_flags & 0x6) == 0x6 {
         let msg = format!(
-            "FATAL: Non-T1 DSV|UAV (flags&6==6) texture creation forbidden! \
+            "FATAL: DSV|UAV (flags&6==6) texture creation is forbidden in native PC backend! \
              img={img_obj:#x} dim={} {}x{}x{} mips={} fmt={} samples={} usage={:#x} raw_flags={:#x}",
             spec.dim,
             spec.width,
@@ -1337,74 +1093,12 @@ fn create_t1_depth_companion(
         safety::log_line(&msg);
         panic!("{msg}");
     }
-    if spec.dim != 3 || spec.samples > 1 {
-        return (None, 0);
-    }
-    let dsv_fmt = match spec.format {
-        44 | 45 => 45u32,
-        53 | 55 => 55u32,
-        other => {
-            let msg = format!(
-                "FATAL: Unexpected T1 DSV|UAV format={other} (expected D16/D16_S8 -> 44/45/53/55)"
-            );
-            safety::log_line(&msg);
-            panic!("{msg}");
-        }
-    };
-    let comp_res_fmt = 53u32; // R16_TYPELESS -> R16_UNORM (56)
-    let default_view_fmt = 56u32;
-    let mut extra_vram = 0u64;
-    let depth_comp = create_companion_uav_texture(
-        g,
-        spec.width as u64,
-        spec.height,
-        spec.depth_or_array,
-        spec.mips,
-        comp_res_fmt,
-    )
-    .and_then(|(cres, cbytes)| {
-        let writable_dsv = alloc_internal_dsv(
-            g,
-            primary_res,
-            DXGI_FORMAT(dsv_fmt as i32),
-            spec.depth_or_array > 1,
-        )?;
-        extra_vram = extra_vram.saturating_add(cbytes);
-        if g.debug_enabled {
-            set_res_debug_name(primary_res, &format!("T1_Depth_{}x{}_f{dsv_fmt}", spec.width, spec.height));
-            set_res_debug_name(&cres, &format!("T1_DepthComp_{}x{}_f{comp_res_fmt}", spec.width, spec.height));
-        }
-        Some(DepthCompanion {
-            res: cres,
-            res_fmt: comp_res_fmt,
-            uav_view_fmt: AtomicU32::new(default_view_fmt),
-            writable_dsv,
-            dsv_fmt,
-            width: spec.width.max(1),
-            height: spec.height.max(1),
-        })
-    });
-    if extra_vram > 0 {
-        CNT_IMG_VRAM_BYTES.fetch_add(extra_vram, Ordering::Relaxed);
-    }
-    safety::log_line(&format!(
-        "[R38_T1_PLAN_B] T1 DepthCompanion allocated: {}x{} dsv_fmt={dsv_fmt} comp_fmt={comp_res_fmt} vram={} KiB (zero StencilCompanion)",
-        spec.width,
-        spec.height,
-        extra_vram / 1024
-    ));
-    (depth_comp, extra_vram)
-}
-
-struct T1DepthCreateGuard(bool);
-impl Drop for T1DepthCreateGuard {
-    fn drop(&mut self) {
-        IN_T1_DEPTH_CREATE.with(|c| c.set(self.0));
-    }
 }
 
 /// Build-time wrapper for `0x00cd17b7` (`call 0x01d962a0`, T1 `[0x08d41f58]`):
-/// 1. Opens `IN_T1_DEPTH_CREATE` strictly around T1's `CreateDepthTarget` call (Plan B depth plane).
+/// 1. Strips the Xbox UAV bits (`desc[0x0d] &= !0x10`, `usage & !0x80`) so `[0x08d41f58]` is
+///    created as a pure native `D24_UNORM_S8_UINT` (`R24G8_TYPELESS`) `DSV | SRV` texture (zero
+///    `DSV|UAV`, zero `DepthCompanion`), written directly by offline SM 6.6 `PS_T1MaterialDepth`.
 /// 2. Creates/updates an independent native `R8_UINT (RTV | SRV | UAV)` `sga::RenderTarget`
 ///    (`T1_STENCIL_RT`, zero DSV, zero `StencilCompanion`) for `[0x08d41f70]` UAV / `[0x08d41f78]` SRV.
 pub unsafe fn t1_create_depth_and_stencil(
@@ -1418,17 +1112,31 @@ pub unsafe fn t1_create_depth_and_stencil(
     let base = exe_base();
     let create_dt: unsafe extern "C" fn(u32, u64, *mut u8, *const u8, *const c_void, u32) -> *mut u8 =
         unsafe { std::mem::transmute(base + 0x01d9_62a0) };
-    let t1_rt = {
-        let prev = IN_T1_DEPTH_CREATE.with(|c| c.replace(true));
-        let _guard = T1DepthCreateGuard(prev);
-        unsafe { create_dt(rg_id, name, existing_rt, desc, clear_val, usage) }
+    let mut depth_desc = [0u8; 16];
+    let depth_desc_ptr = if desc.is_null() {
+        desc
+    } else {
+        unsafe {
+            std::ptr::copy_nonoverlapping(desc, depth_desc.as_mut_ptr(), 16);
+        }
+        depth_desc[0x0d] &= !0x10; // strip Xbox UAV bit -> pure native DSV | SRV
+        depth_desc.as_ptr()
+    };
+    let t1_rt = unsafe {
+        create_dt(
+            rg_id,
+            name,
+            existing_rt,
+            depth_desc_ptr,
+            clear_val,
+            usage & !0x80, // strip UAV bit 7 -> pure native DSV | SRV
+        )
     };
     let t1_img = if t1_rt.is_null() {
         0usize
     } else {
         unsafe { *(t1_rt.add(0x08) as *const *mut u8) as usize }
     };
-    T1_DEPTH_IMG_OBJ.store(t1_img, Ordering::Release);
     if !desc.is_null() {
         let mut stencil_desc = [0u8; 16];
         unsafe {
@@ -1544,7 +1252,6 @@ pub unsafe fn t1_create_stencil_uav(
 /// Build-time wrapper for `0x035d5778` (`call 0x0529c130`, destroy T1 `[0x08d41f58]`):
 /// destroys both `T1_RT` and the companion-free standalone native `T1_STENCIL_RT`.
 pub unsafe fn t1_destroy_rt(t1_rt: *mut u8) {
-    T1_DEPTH_IMG_OBJ.store(0, Ordering::Release);
     let destroy_rt: unsafe extern "C" fn(*mut u8) =
         unsafe { std::mem::transmute(exe_base() + 0x0529_c130) };
     if !t1_rt.is_null() {
@@ -1682,7 +1389,6 @@ pub extern "C" fn img_init(img: *mut u8, init_desc: *const u8) -> u8 {
             None,
             init_st.0 as u32,
             0,
-            None,
         );
         if let Some(m) = Arc::get_mut(&mut meta) {
             m.staging_layout = Some(Box::new(staging_layout));
@@ -1827,7 +1533,6 @@ pub extern "C" fn img_init(img: *mut u8, init_desc: *const u8) -> u8 {
             None,
             init_state,
             init_layout,
-            None,
         );
         attach_meta_to_resource(meta);
         unsafe {
@@ -1879,14 +1584,13 @@ pub extern "C" fn img_init(img: *mut u8, init_desc: *const u8) -> u8 {
         }
     };
 
+    assert_no_dsv_uav(&spec, img as usize);
     let Some((res, native_flags, init_state, init_layout, _, vram_bytes)) =
         create_native_default_texture(g, &spec, clear_opt, is_swapchain_rt, raw_init_layout)
     else {
         return 0;
     };
 
-    let (depth_comp, comp_vram) =
-        create_t1_depth_companion(g, &res, &spec, img as usize);
     let res_raw = res.as_raw() as usize;
     let res_for_rage = res.clone().into_raw();
     let meta = NativeImageMeta::new(
@@ -1898,11 +1602,10 @@ pub extern "C" fn img_init(img: *mut u8, init_desc: *const u8) -> u8 {
         spec.format,
         false,
         0,
-        vram_bytes.saturating_add(comp_vram),
+        vram_bytes,
         None,
         init_state,
         init_layout,
-        depth_comp,
     );
 
     if init_src != 0 && ext_ptr == 0 {
@@ -2022,14 +1725,13 @@ pub extern "C" fn img_ensure(img: *mut u8) {
     let t_stutter = crate::stutter::io_tex_enabled().then(std::time::Instant::now);
     let usage_flags = unsafe { *(img.add(0x0e) as *const u16) };
     let spec = unsafe { SgaImageSpec::from_raw(img.add(0x38), usage_flags as u32) };
+    assert_no_dsv_uav(&spec, img as usize);
     // RAGE 0x056f800c: mov r9d, 6 (D3D12_BARRIER_LAYOUT_SHADER_RESOURCE)
     let Some((res, _native_flags, init_state, init_layout, _, vram_bytes)) =
         create_native_default_texture(g, &spec, None, false, 6)
     else {
         return;
     };
-    let (depth_comp, comp_vram) =
-        create_t1_depth_companion(g, &res, &spec, img as usize);
     let res_for_rage = res.clone().into_raw();
     let meta = NativeImageMeta::new(
         img as usize,
@@ -2040,11 +1742,10 @@ pub extern "C" fn img_ensure(img: *mut u8) {
         spec.format,
         false,
         0,
-        vram_bytes.saturating_add(comp_vram),
+        vram_bytes,
         None,
         init_state,
         init_layout,
-        depth_comp,
     );
     attach_meta_to_resource(meta);
     unsafe {
@@ -2310,8 +2011,7 @@ pub(crate) fn rg_realize_placed_image(
         );
         set_res_debug_name(&res, &label);
     }
-    let (depth_comp, comp_vram) =
-        create_t1_depth_companion(g, &res, &plan.spec, img as usize);
+    assert_no_dsv_uav(&plan.spec, img as usize);
     let res_for_rage = res.clone().into_raw();
     let res_raw = res.as_raw() as usize;
     let meta = Arc::new(NativeImageMeta {
@@ -2325,11 +2025,10 @@ pub(crate) fn rg_realize_placed_image(
         is_staging_buf: false,
         staging_layout: None,
         mapped_cpu: 0,
-        alloc_bytes: comp_vram,
+        alloc_bytes: 0,
         cooked: None,
         init_state: actual_state,
         init_layout: actual_layout,
-        depth_companion: depth_comp,
         is_readback_staging: AtomicBool::new(false),
         readback_view: Mutex::new(None),
         mapped_upload_backing: Mutex::new(None),
@@ -2404,10 +2103,6 @@ fn unregister_and_retire_meta(res_ptr: *mut c_void, take_rage_com_ref: bool) -> 
     }
     if let Some(ref h) = meta.backing_heap {
         retire::enqueue_heap(h.clone());
-    }
-    if let Some(ref dc) = meta.depth_companion {
-        crate::descriptors::scrub_retired_resource(dc.res.as_raw() as usize);
-        retire::enqueue_resource(dc.res.clone());
     }
     if let Some(rb) = meta.readback_view.lock().take() {
         let _ = LIVE_IMG_READBACK_BYTES.fetch_update(
@@ -2557,10 +2252,6 @@ pub(crate) fn finish_img_obj_decommit_batch(candidates: Vec<Arc<NativeImageMeta>
         if let Some(ref h) = meta.backing_heap {
             retire::enqueue_heap(h.clone());
         }
-        if let Some(ref dc) = meta.depth_companion {
-            crate::descriptors::scrub_retired_resource(dc.res.as_raw() as usize);
-            retire::enqueue_resource(dc.res.clone());
-        }
         if let Some(rb) = meta.readback_view.lock().take() {
             let _ = LIVE_IMG_READBACK_BYTES.fetch_update(
                 Ordering::Relaxed,
@@ -2686,7 +2377,6 @@ fn materialize_cooked_on_image_ex(
         Some(cooked),
         init_state,
         init_layout,
-        None,
     );
     attach_meta_to_resource(meta);
     unsafe {
@@ -3034,56 +2724,6 @@ pub extern "C" fn img_write_srv(
         dest,
     );
     crate::descriptors::write_direct_image_srv(None, srv_desc, fallback_dim, raw_fmt, 0, dest);
-}
-
-/// Direct `sga::Image` UAV binding (`0x0164752d` in `sga::ImageView::InitUAV`).
-/// R38 Plan B: binds T1's upfront `DepthCompanion` (`R16_TYPELESS` -> `R16_UNORM`); `StencilCompanion` deleted.
-pub extern "C" fn img_write_uav(
-    img: *mut u8,
-    uav_desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    dest: u64,
-) {
-    if img.is_null() || dest < 0x10000 {
-        return;
-    }
-    let res_ptr = unsafe { *(img.add(0x20) as *const *mut c_void) };
-    if !res_ptr.is_null() {
-        let meta_opt = meta_from_res(res_ptr);
-        if let Some(meta) = meta_opt {
-            if let Some(ref dc) = meta.depth_companion {
-                let raw_d_opt = unsafe { uav_desc.as_ref() }.copied();
-                let req_fmt = raw_d_opt.map_or(0u32, |d| d.Format.0 as u32);
-                if req_fmt != 0 && formats_view_compatible(dc.res_fmt, req_fmt) {
-                    dc.uav_view_fmt.store(req_fmt, Ordering::Release);
-                }
-                let eff_fmt = DXGI_FORMAT(dc.uav_view_fmt.load(Ordering::Acquire) as i32);
-                let mut uav_d = raw_d_opt.unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                    Format: eff_fmt,
-                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                        Texture2D: D3D12_TEX2D_UAV {
-                            MipSlice: 0,
-                            PlaneSlice: 0,
-                        },
-                    },
-                });
-                let cur_f = uav_d.Format.0 as u32;
-                if cur_f == 0 || !formats_view_compatible(dc.res_fmt, cur_f) {
-                    uav_d.Format = eff_fmt;
-                } else {
-                    uav_d.Format = DXGI_FORMAT(cur_f as i32);
-                }
-                if uav_d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D {
-                    uav_d.Anonymous.Texture2D.PlaneSlice = 0;
-                } else if uav_d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY {
-                    uav_d.Anonymous.Texture2DArray.PlaneSlice = 0;
-                }
-                crate::descriptors::write_direct_image_uav(&dc.res, &uav_d, dest);
-                return;
-            }
-        }
-    }
-    crate::descriptors::create_uav(res_ptr, std::ptr::null_mut(), uav_desc, dest, 0);
 }
 
 /// Replaces `0x04fb0460` (`sga::Image::Destroy(img)`).
@@ -3735,33 +3375,6 @@ pub fn default_sync_access_for_layout(layout: i32) -> (D3D12_BARRIER_SYNC, D3D12
         ),
         _ => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
     }
-}
-
-/// Fetches upfront `DepthCompanion` parameters for the explicit pass-end `SV_Depth` write pass.
-pub fn get_depth_companion_write_params(
-    res_raw: *mut c_void,
-) -> Option<(
-    ID3D12Resource,
-    ID3D12Resource,
-    u32,
-    u32,
-    u32,
-    D3D12_CPU_DESCRIPTOR_HANDLE,
-    u32,
-    u32,
-)> {
-    let m = meta_from_res(res_raw)?;
-    let dc = m.depth_companion.as_ref()?;
-    Some((
-        m.res.clone(),
-        dc.res.clone(),
-        dc.uav_view_fmt.load(Ordering::Acquire),
-        dc.res_fmt,
-        dc.dsv_fmt,
-        dc.writable_dsv,
-        dc.width,
-        dc.height,
-    ))
 }
 
 // =============================================================================

@@ -22,7 +22,7 @@ use crate::pc_kbm::{
 };
 use crate::pc_log;
 
-pub const CONFIG_VERSION: u32 = 2;
+pub const CONFIG_VERSION: u32 = 3;
 pub const DEFAULT_SENS_WALK: f32 = 0.07;
 pub const DEFAULT_SENS_AIM: f32 = 0.05;
 pub const DEFAULT_SENS_DRIVE: f32 = 0.07;
@@ -326,7 +326,12 @@ pub fn default_digital_bindings() -> Vec<LiveDigitalBinding> {
         d(37, "INPUT_SELECT_PREV_WEAPON", "Prev Weapon", Combat, true, WheelUp, None, World3DWeaponCycle),
         d(467, "INPUT_NEXT_WEAPON", "Cycle Weapon Next", Combat, false, WheelDown, None, World3DWeaponCycle),
         d(466, "INPUT_PREV_WEAPON", "Cycle Weapon Prev", Combat, false, WheelUp, None, World3DWeaponCycle),
-        d(87, "INPUT_COVER_AIM", "Cover Peek", Combat, false, MouseBtn(MOUSE_BTN_RIGHT), None, World3D),
+        // `87` (`0x16f0c00f`, `INPUT_COVER_AIM`) is bound in `P.bin` to `RB` (Default/Classic) or
+        // `LB` (Southpaw) — ALWAYS identical to `86 INPUT_COVER` (`0xde794e3e`), never `LT` (`52`).
+        // `prompts.meta` `0xdd6f8318` (87) & `0x58a4ad48` (86) are checked together at EXE
+        // `0x00494a56..0x00494a7c` to enter/switch cover; binding 87 to RMB caused aiming to snap
+        // into cover. Mirror 87 from 86 (`Q`) instead of 52 (`RMB`).
+        d(87, "INPUT_COVER_AIM", "Cover Tap", Combat, false, Key(b'Q' as u16), None, World3D),
         d(95, "INPUT_ACCURATE_AIM", "Steady / Zoom Aim", Combat, true, Key(KEY_LSHIFT), Key(KEY_RSHIFT), World3D),
         d(103, "INPUT_WEAPON_SPECIAL", "Weapon Special", Combat, true, Key(b'X' as u16), None, World3D),
         d(104, "INPUT_WEAPON_SPECIAL_TWO", "Weapon Attachment", Combat, false, Key(b'H' as u16), None, World3D),
@@ -800,10 +805,10 @@ impl KbmConfig {
         let mirror_pairs: &[(u32, &[u32])] = &[
             (40, &[42]),
             (51, &[53]),
-            (52, &[87]),
             (56, &[58]),
             (74, &[72, 73, 75]),
             (77, &[101, 147, 153, 533, 535, 542]),
+            (86, &[87]),
             (129, &[130]),
             (165, &[293]),
             (166, &[294, 259]),
@@ -1532,6 +1537,11 @@ pub fn parse_config_json(text: &str, cfg: &mut KbmConfig) -> Result<(), &'static
                 cfg.digital[idx41].primary = InputCond::None;
             }
         }
+    }
+    // Migrate v1/v2 configs in place: bumping `version` to `CONFIG_VERSION` (3) preserves all
+    // custom user bindings while `sync_derived_bindings()` below automatically re-mirrors `87`
+    // (`INPUT_COVER_AIM`) from `86` (`INPUT_COVER`) instead of any stale `"87": ["RMB", ...]`.
+    if loaded_version < CONFIG_VERSION {
         cfg.version = CONFIG_VERSION;
     }
     cfg.sync_derived_bindings();

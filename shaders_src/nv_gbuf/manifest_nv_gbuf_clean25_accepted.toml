@@ -1,0 +1,597 @@
+# Accepted Clean-25 Local Manifest — Parallel Window 01 (GBuffer Material PS, R1+R2+R3)
+# DEFAULT DISABLED (enabled = false on family and every shader entry) until user approves merge into
+# global shaders_src/manifest.toml.
+#
+# Acceptance Gate Results (2026-12-30, see ACCEPTANCE_RX9070_20261230.md):
+#   - Scope: 20 unique clean-room HLSL shaders / 25 original PS keys (exact 1:1 with shaders_clean25_w{64,32}.rpf)
+#   - Excluded (4 TEXCOORD1-blocked keys, 0x80070057 on RGA/WARP+Debug/RX9070+Debug):
+#       935e03a9f29c (R1-U8 standard_dirt), 30bc832803f9 (R2-U2 prop_batch_dirt),
+#       75833c1659e7 (R2-U3 DT_11 standard_dirt_pxm_ground), 95ce9f47e05e (R2-U4 DT_31 standard_dirt_pxm)
+#   - RGA 2.15 gfx1201 (RDNA4): 20/20 PASS, 0 VGPR/SGPR spills, ISA -7.3% to -27.1%
+#   - WARP + D3D12 Debug Layer: 130/130 real Mesh+PS PSOs PASS (both w64 & w32)
+#   - WARP 75s live doomsday.exe w32 + Debug Layer + GBV: ExitCode=0, D3D12_DEBUG total=0, DESC_UNALIGNED srv=0 uav=0
+#   - RX 9070 + D3D12 Debug Layer: 130/130 real Mesh+PS PSOs PASS (3.5s)
+#   - RX 9070 Clean Step 8 Prewarm (--prewarm-pso --fresh): 96,505/96,505 PASS (0 fail, PASS_FAST 60/60)
+#   - RX 9070 3D Acceptance (2560x1440 Series X default, WinSta0\gta6-bench):
+#       * city_center_move 30s steady-state: 16.856 -> 16.296 ms (-0.560 ms / -3.32%, 59.33 -> 61.37 fps),
+#         1% low 26.17 -> 23.97 ms (-2.20 ms), >33.3ms = 0, fg_fresh_pso = 0
+#       * r18_veg_walk 30s steady-state: 16.446 -> 16.626 ms (60.80 -> 60.15 fps, >33.3ms = 0, fg_fresh_pso = 0);
+#         profiled GPU busy 16.510 -> 16.372 ms (-0.138 ms), matched [3G] PSOs 0.930 -> 0.906 ms (-2.6%)
+#       * living_room static [3G]: matched PSOs 1.052 -> 1.015 ms (-3.5%), visual diff pitch black on static world
+#   - Note for RTX 4060 Ti (w32) merge: hardware w32 A/B has NOT yet been run; if DT_12/DT_25 (80 VGPRs w/ dedup)
+#     shows an Ada occupancy cliff, switch DT_25 (and DT_12) to B2_loop_only (LOOP=1, DEDUP=0, 72 VGPRs).
+
+schema_version = 1
+
+[compiler]
+preferred_dxc_version = "1.8.2502.11"
+extra_include_dirs = ["include", "nv_gbuf"]
+default_flags = ["-O3", "-HV", "2021", "-enable-16bit-types", "-WX"]
+
+[families.nv_gbuf_clean25]
+enabled = false
+tier = "L1"
+owner_subsystem = "gbuffer_material_ps"
+
+# ============================================================================
+# Round 1 Accepted: 14 unique / 16 original keys (U1..U7, U9..U15; U8 excluded)
+# ============================================================================
+
+# 1/25 [R1-U1] prop_batch_slod_regiontint_cpv (RGA VGPR 30->26, ISA -8.3%)
+[[shaders]]
+key = "0219632b701924ba098d004d16ac1639"
+name = "prop_batch_slod_regiontint_cpv:PS_DeferredTextured_edc1bca3_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_prop_batch_slod.hlsl"
+entry = "PS_DeferredTextured_PropBatchSlod"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["SLOD_REGION_TINT_CPV=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 2/25 [R1-U2] prop_batch_slod (RGA VGPR 26->22, ISA -7.9%)
+[[shaders]]
+key = "275d45d2f68fc859d400dab9b3f44ef6"
+name = "prop_batch_slod:PS_DeferredTextured_edc1bca3_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_prop_batch_slod.hlsl"
+entry = "PS_DeferredTextured_PropBatchSlod"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["SLOD_REGION_TINT_CPV=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 3/25 [R1-U3] standard (RGA VGPR 41->41, ISA -10.5%; RX 9070 living_room -13.6%/draw, city -13.2%/draw)
+[[shaders]]
+key = "adea052c8df7dc1dc31a6f7c3e6d9af1"
+name = "standard:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_standard.hlsl"
+entry = "PS_DeferredTextured_Standard"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_STD=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 4/25 [R1-U4] prop_batch (RGA VGPR 43->46, ISA -8.4%; RX 9070 city -7.6%/draw)
+[[shaders]]
+key = "d1121ca89fe3f52d5ec464208065f83b"
+name = "prop_batch:PS_DeferredTextured_942fcba4_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_prop_batch.hlsl"
+entry = "PS_DeferredTextured_PropBatch"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_PB=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 5/25 [R1-U5] standard AlphaClip (RGA VGPR 43->41, ISA -9.9%)
+[[shaders]]
+key = "f30c0d74abb303ce0a76523a238b9876"
+name = "standard:PS_DeferredTextured_AlphaClip_c5fd36bb_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_standard.hlsl"
+entry = "PS_DeferredTextured_Standard"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["STD_ALPHA_CLIP=1", "NV_GBUF_SIMPLIFY_STD=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 6/25 [R1-U6 canonical] standard_decal_blend (RGA VGPR 38->41, ISA -10.7%; RX 9070 living_room -2.3%/draw)
+[[shaders]]
+key = "22f33b3ce624a5ff0a9b212287391c57"
+name = "standard_decal_blend:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_decal_blend.hlsl"
+entry = "PS_DeferredTextured_DecalBlend"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_DECAL=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 7/25 [R1-U6 alias] standard_decal_blend_no_ss_write
+[[shaders]]
+key = "99c99f76b3573a84acb9c14a67f8f7a7"
+name = "standard_decal_blend_no_ss_write:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_decal_blend.hlsl"
+entry = "PS_DeferredTextured_DecalBlend"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_DECAL=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 8/25 [R1-U7] prop_batch_lod (RGA VGPR 36->38, ISA -9.0%; RX 9070 living_room -11.4%, veg_walk -9.3%/draw)
+[[shaders]]
+key = "c6b36e0249bef488ca6222e08585382e"
+name = "prop_batch_lod:PS_DeferredTextured_edc1bca3_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_prop_batch_lod.hlsl"
+entry = "PS_DeferredTextured_PropBatchLod"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_PBLOD=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 9/25 [R1-U9] grass_batch_wind (RGA VGPR 37->33, ISA -7.3%; RX 9070 veg_walk -1.9%/draw)
+[[shaders]]
+key = "f0093eca3807ec3ecf5c83818901faab"
+name = "grass_batch_wind:PS_DeferredTexturedStdNC_48fb7423_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_grass_batch.hlsl"
+entry = "PS_DeferredTextured_GrassBatch"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_GRASS=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 10/25 [R1-U10] trunk_wind a9c57b97 (RGA VGPR 47->48, SGPR 98->90, ISA -24.0%)
+[[shaders]]
+key = "238900f9ae8e0cfad2bf5dea7a3380bc"
+name = "trunk_wind:PS_DeferredTextured_a9c57b97_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_trunk_wind.hlsl"
+entry = "PS_DeferredTextured_TrunkWind"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_TRUNK=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 11/25 [R1-U11] trunk_wind 942fcba4 (RGA VGPR 47->48, SGPR 98->90, ISA -24.0%; RX 9070 city -26.2%/draw)
+[[shaders]]
+key = "8e8ca0b8ba6c4d7acb4022dc4f65be20"
+name = "trunk_wind:PS_DeferredTextured_942fcba4_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_trunk_wind.hlsl"
+entry = "PS_DeferredTextured_TrunkWind"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_TRUNK=1", "TRUNK_CAM_SLOT=6u", "TRUNK_WORLD_SLOT=11u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 12/25 [R1-U14] trunk 942fcba4 (RGA VGPR 47->48, SGPR 98->94, ISA -24.2%)
+[[shaders]]
+key = "395ca5cf8baaa2c1b781134eb281b417"
+name = "trunk:PS_DeferredTextured_942fcba4_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_trunk_wind.hlsl"
+entry = "PS_DeferredTextured_TrunkWind"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_TRUNK=1", "TRUNK_FADE_SLOT=0u", "TRUNK_INST_SLOT=2u", "TRUNK_CAM_SLOT=5u", "TRUNK_WORLD_SLOT=9u", "TRUNK_MAT_SHIFT=16u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 13/25 [R1-U12] grass_batch_lod_wind (RGA VGPR 37->33, ISA -7.3%; RX 9070 veg_walk -3.0%/draw)
+[[shaders]]
+key = "cb0937a37037e6b491ee5735aed30d82"
+name = "grass_batch_lod_wind:PS_DeferredTexturedStdNC_48fb7423_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_grass_batch.hlsl"
+entry = "PS_DeferredTextured_GrassBatch"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_GRASS=1", "GRASS_WORLD_SLOT=9u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 14/25 [R1-U13] grass_batch_underwater (RGA VGPR 37->33, ISA -7.3%)
+[[shaders]]
+key = "f392b3729189d2b97cea1483d08516dc"
+name = "grass_batch_underwater:PS_DeferredTexturedStdNC_48fb7423_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_grass_batch.hlsl"
+entry = "PS_DeferredTextured_GrassBatch"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_GRASS=1", "GRASS_MAT_OFF_NEAR=224u", "GRASS_MAT_OFF_BLEND=200u", "GRASS_MAT_OFF_ALPHA=208u", "GRASS_MAT_OFF_GRAZ=288u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 15/25 [R1-U15 canonical] standard_2lyr (RGA VGPR 72->72, ISA -14.5%; RX 9070 living_room -11.0%, city -22.7%/draw)
+[[shaders]]
+key = "bfdd482d7b654c58b84ed2cf5761b6c4"
+name = "standard_2lyr:PS_DeferredTextured_4dbafe93_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_standard_2lyr.hlsl"
+entry = "PS_DeferredTextured_Standard2Lyr"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_2LYR=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# 16/25 [R1-U15 alias] standard_2lyr_tnt
+[[shaders]]
+key = "c6afae94ebb48cdfcb6dbdf16826edf1"
+name = "standard_2lyr_tnt:PS_MirrorReflectionDeferredTextured_5cbcacdf_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_standard_2lyr.hlsl"
+entry = "PS_DeferredTextured_Standard2Lyr"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_2LYR=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+# ============================================================================
+# Round 2 Accepted: 3 unique / 4 original keys (R2-U1+alias, R2-U5, R2-U6; R2-U2/U3/U4 excluded)
+# ============================================================================
+
+# 17/25 [R2-U1 canonical / DT_15] prop_2lyr_procedural_batch (RGA VGPR 72->72, ISA -19.6%; RX 9070 veg_walk -11.4%/draw)
+[[shaders]]
+key = "731b7c2e831de965927d9290bb812314"
+name = "prop_2lyr_procedural_batch:PS_DeferredTextured_aa5a1a1b_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_prop_2lyr.hlsl"
+entry = "PS_DeferredTextured_Prop2Lyr"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R2_SIMPLIFY_P2LYR=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# 18/25 [R2-U1 alias / DT_15] prop_2lyr_batch
+[[shaders]]
+key = "f96fd7d27a0274349368727d3d21340b"
+name = "prop_2lyr_batch:PS_DeferredTextured_aa5a1a1b_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_prop_2lyr.hlsl"
+entry = "PS_DeferredTextured_Prop2Lyr"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R2_SIMPLIFY_P2LYR=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# 19/25 [R2-U5 / DT_12] standard_2lyr_pxm (RGA VGPR 72->80, 0 spills, ISA -27.1%)
+[[shaders]]
+key = "8df2a5e8d89ea0b7c997b156a676f6ff"
+name = "standard_2lyr_pxm:PS_DeferredTextured_1d195d65_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_2lyr_pxm.hlsl"
+entry = "PS_DeferredTextured_2LyrPxm"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["PXM_GROUND=0", "NV_GBUF_R2_SIMPLIFY_2LPXM=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# 20/25 [R2-U6 / DT_25] standard_2lyr_pxm_ground (RGA VGPR 72->80, 0 spills, ISA -25.5%; RX 9070 1.61 us/draw vs Oracle 2.80 us/draw;
+#   Note: B2_loop_only in ps_deferred_2lyr_pxm_r3_ab.hlsl keeps 72 VGPRs (+0) & <0.025 ms/f if Ada w32 needs 72-VGPR cap)
+[[shaders]]
+key = "fbd186f2fd095ed32f5fd95f366588ca"
+name = "standard_2lyr_pxm_ground:PS_DeferredTextured_1d195d65_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_2lyr_pxm.hlsl"
+entry = "PS_DeferredTextured_2LyrPxm"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["PXM_GROUND=1", "NV_GBUF_R2_SIMPLIFY_2LPXM=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# ============================================================================
+# Round 3 Accepted: 3 unique / 5 original keys (R3-U1, R3-U2+alias, R3-U3+alias)
+# ============================================================================
+
+# 21/25 [R3-U1] standard_decal_blend_ground (RGA VGPR 40->40, ISA -11.3%; RX 9070 city -21.6%/draw)
+[[shaders]]
+key = "193414010471e16704e3c814776a436a"
+name = "standard_decal_blend_ground:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_decal_r3.hlsl"
+entry = "PS_DeferredTextured_DecalR3"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["DECAL_GROUND=1", "DECAL_POW_ALPHA=1", "NV_GBUF_R3_SIMPLIFY_DECAL=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"
+
+# 22/25 [R3-U2 canonical / DT_21] standard_decal (RGA VGPR 39->41, ISA -11.1%)
+[[shaders]]
+key = "33ccfb389b9cda65f97513d686aa988f"
+name = "standard_decal:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_decal_r3.hlsl"
+entry = "PS_DeferredTextured_DecalR3"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["DECAL_GROUND=0", "DECAL_POW_ALPHA=0", "NV_GBUF_R3_SIMPLIFY_DECAL=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"
+
+# 23/25 [R3-U2 alias / DT_21] standard_decal alias
+[[shaders]]
+key = "9387bea0f22c51d3c94600d72e7eb8f1"
+name = "standard_decal_alias:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_decal_r3.hlsl"
+entry = "PS_DeferredTextured_DecalR3"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["DECAL_GROUND=0", "DECAL_POW_ALPHA=0", "NV_GBUF_R3_SIMPLIFY_DECAL=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"
+
+# 24/25 [R3-U3 canonical] standard_2lyr_ground (RGA VGPR 65->72, ISA -15.2%; RX 9070 living_room -15.1%/draw)
+[[shaders]]
+key = "f9402f0645cea5011b15a9190b7fa91b"
+name = "standard_2lyr_ground:PS_DeferredTextured_4dbafe93_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_2lyr_ground.hlsl"
+entry = "PS_DeferredTextured_2LyrGround"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R3_SIMPLIFY_2LGND=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"
+
+# 25/25 [R3-U3 alias] standard_2lyr_ground mirror alias
+[[shaders]]
+key = "679dfa6281866cdddb80cf841d820546"
+name = "standard_2lyr_ground_mirror:PS_MirrorReflectionDeferredTextured_5cbcacdf_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = false
+source = "ps_deferred_2lyr_ground.hlsl"
+entry = "PS_DeferredTextured_2LyrGround"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R3_SIMPLIFY_2LGND=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"

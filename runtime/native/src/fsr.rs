@@ -1427,9 +1427,9 @@ pub unsafe fn dlss_try_dispatch(
         // 4. Read native RAGE `sga::ImageView*` resources & mip-shifted dims directly.
         let (color_res, render_dims) =
             rage_view_res_and_dims(*(params as *const *const u8));
-        let (depth_res, _) =
+        let (depth_res, depth_dims) =
             rage_view_res_and_dims(*(params.add(0x08) as *const *const u8));
-        let (mvec_res, _) =
+        let (mvec_res, mvec_dims) =
             rage_view_res_and_dims(*(params.add(0x28) as *const *const u8));
         let mut out_view = *(fsr_obj.add(0x88) as *const *const u8);
         if out_view.is_null() {
@@ -1462,6 +1462,8 @@ pub unsafe fn dlss_try_dispatch(
                 state: D3D12_STATE_UAV,
             },
             render: render_dims,
+            depth_dims,
+            mvec_dims,
             upscale: upscale_dims,
             jitter,
             mv_scale: (1.0, 1.0),

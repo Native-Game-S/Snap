@@ -568,6 +568,7 @@ pub fn note_legacy_barriers(is_comp: bool, bs: &[D3D12_RESOURCE_BARRIER]) {
     }
 }
 
+#[allow(dead_code)]
 pub fn note_depthblit_barriers(bars: u64) {
     if !active() {
         return;

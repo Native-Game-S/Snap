@@ -122,6 +122,7 @@ pub(crate) struct WorldSnapshot {
     pub load_scene_active: u8,
     pub switch_active: u8,
     pub gp_cam_active: u8,
+    pub in_vehicle: u8,
 }
 
 #[repr(C)]
@@ -684,6 +685,7 @@ unsafe fn read_world_snapshot(base: usize) -> Option<WorldSnapshot> {
     let warp_state = unsafe { get_warp_state() };
     let load_scene_active = unsafe { *((base + RVA_LOAD_SCENE_ACTIVE_BYTE) as *const u8) };
     let switch_active = unsafe { is_switch_active() };
+    let in_vehicle = u8::from(unsafe { crate::pc_kbm::is_local_ped_in_vehicle(base, ped as usize) });
 
     Some(WorldSnapshot {
         ped_x: flat.0[0],
@@ -710,6 +712,7 @@ unsafe fn read_world_snapshot(base: usize) -> Option<WorldSnapshot> {
         load_scene_active,
         switch_active,
         gp_cam_active,
+        in_vehicle,
     })
 }
 
@@ -934,33 +937,7 @@ pub fn on_main_update_poll(gp: &mut PcGamepadState) {
     if st.print_pos && st.last_print_t.is_none_or(|t0| t0.elapsed().as_secs_f64() >= 1.0) {
         st.last_print_t = Some(Instant::now());
         let (ds_inf, ds_reqs, ds_bytes) = pc_storage::streaming_counters();
-        pc_log!(
-            "[PRINT_POS] t_anc={t_anc:.2}s sw={} ped=({:.3}, {:.3}, {:.3}, h={:.2}deg) cam=({:.3}, {:.3}, {:.3}, h={:.2}deg, p={:.2}deg, fov={:.2}deg, dir_hp=({:.2},{:.2})) clock={:02}:{:02}:{:02}(p={}) weather=({}->{}:{:.2}/{:#010x}) warp={} ls={} ds=(inf={ds_inf},reqs={ds_reqs},mib={:.1})",
-            snap.switch_active,
-            snap.ped_x,
-            snap.ped_y,
-            snap.ped_z,
-            snap.ped_heading_deg,
-            snap.cam_x,
-            snap.cam_y,
-            snap.cam_z,
-            snap.cam_heading_deg,
-            snap.cam_pitch_deg,
-            snap.cam_fov_deg,
-            snap.dir_heading_deg,
-            snap.dir_pitch_deg,
-            snap.clock_h,
-            snap.clock_m,
-            snap.clock_s,
-            snap.clock_paused,
-            snap.weather_prev,
-            snap.weather_next,
-            snap.weather_interp,
-            snap.weather_hash,
-            snap.warp_state,
-            snap.load_scene_active,
-            (ds_bytes as f64) / (1024.0 * 1024.0),
-        );
+        pc_log!("{}", format_print_pos_line(t_anc, &snap, ds_inf, ds_reqs, ds_bytes));
     }
 
     let Some(preset) = st.preset.clone() else {
@@ -1174,5 +1151,87 @@ pub fn on_main_update_poll(gp: &mut PcGamepadState) {
                 }
             }
         }
+    }
+}
+
+fn format_print_pos_line(
+    t_anc: f64,
+    snap: &WorldSnapshot,
+    ds_inf: u64,
+    ds_reqs: u64,
+    ds_bytes: u64,
+) -> String {
+    format!(
+        "[PRINT_POS] t_anc={t_anc:.2}s sw={} ped=({:.3}, {:.3}, {:.3}, h={:.2}deg) cam=({:.3}, {:.3}, {:.3}, h={:.2}deg, p={:.2}deg, fov={:.2}deg, dir_hp=({:.2},{:.2})) clock={:02}:{:02}:{:02}(p={}) weather=({}->{}:{:.2}/{:#010x}) warp={} ls={} in_veh={} ds=(inf={ds_inf},reqs={ds_reqs},mib={:.1})",
+        snap.switch_active,
+        snap.ped_x,
+        snap.ped_y,
+        snap.ped_z,
+        snap.ped_heading_deg,
+        snap.cam_x,
+        snap.cam_y,
+        snap.cam_z,
+        snap.cam_heading_deg,
+        snap.cam_pitch_deg,
+        snap.cam_fov_deg,
+        snap.dir_heading_deg,
+        snap.dir_pitch_deg,
+        snap.clock_h,
+        snap.clock_m,
+        snap.clock_s,
+        snap.clock_paused,
+        snap.weather_prev,
+        snap.weather_next,
+        snap.weather_interp,
+        snap.weather_hash,
+        snap.warp_state,
+        snap.load_scene_active,
+        snap.in_vehicle,
+        (ds_bytes as f64) / (1024.0 * 1024.0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_snapshot(in_vehicle: u8) -> WorldSnapshot {
+        WorldSnapshot {
+            ped_x: -2428.05,
+            ped_y: -5882.99,
+            ped_z: 3.38,
+            ped_heading_deg: -20.0,
+            cam_x: -2430.0,
+            cam_y: -5886.0,
+            cam_z: 4.5,
+            cam_heading_deg: -20.0,
+            cam_pitch_deg: 0.0,
+            cam_fov_deg: 50.0,
+            dir_heading_deg: -20.0,
+            dir_pitch_deg: 0.0,
+            clock_h: 13,
+            clock_m: 45,
+            clock_s: 0,
+            clock_paused: 1,
+            weather_prev: 58,
+            weather_next: 58,
+            weather_interp: 1.0,
+            weather_hash: 0xffc32da9,
+            warp_state: 0,
+            load_scene_active: 0,
+            switch_active: 0,
+            gp_cam_active: 1,
+            in_vehicle,
+        }
+    }
+
+    #[test]
+    fn print_pos_includes_in_veh_and_preserves_legacy_fields() {
+        let on_foot = format_print_pos_line(42.5, &sample_snapshot(0), 2, 1234, 64 * 1024 * 1024);
+        assert!(on_foot.starts_with("[PRINT_POS] t_anc=42.50s sw=0 ped=("));
+        assert!(on_foot.contains("warp=0 ls=0 in_veh=0 ds=(inf=2,reqs=1234,mib=64.0)"));
+
+        let driving = format_print_pos_line(58.25, &sample_snapshot(1), 0, 5678, 128 * 1024 * 1024);
+        assert!(driving.contains("warp=0 ls=0 in_veh=1 ds=(inf=0,reqs=5678,mib=128.0)"));
     }
 }

@@ -20,6 +20,10 @@ pub const G6PR_FLAG_HAS_MESH: u8 = 1 << 0;
 pub const G6PR_FLAG_ALLOW_IA: u8 = 1 << 1;
 /// Set when `root_srv_slots[6]` (stored in entry byte `+19`, previously zero padding) is active.
 pub const G6PR_FLAG_HAS_7TH_SRV: u8 = 1 << 2;
+/// Set on `deferred_to_gbuffer_fill:CS_2GBufFixupAndClearTemp` (`85bcfd2711919d2831bd354e7b159631`)
+/// so the native PC backend runs Deferred Geometric Specular AA right after GBuffer finalization
+/// with zero hardcoded `comp_prog_hash` and zero runtime `.tsv` dependency.
+pub const G6PR_FLAG_GBUF_FIXUP: u8 = 1 << 3;
 pub const G6PR_MAX_ROOT_SRVS: usize = 7;
 
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +50,8 @@ pub struct G6prView<'a> {
     t2_ps_off: usize,
     t2_ps_len: usize,
     t2_samp0: [u8; 40],
+    t1_ps_off: usize,
+    t1_ps_len: usize,
 }
 
 impl<'a> G6prView<'a> {
@@ -100,8 +106,10 @@ impl<'a> G6prView<'a> {
         let comp_tbl_off = u64::from_le_bytes(section[40..48].try_into().unwrap()) as usize;
         let t2_ps_off = u64::from_le_bytes(section[48..56].try_into().unwrap()) as usize;
         let t2_ps_len = u32::from_le_bytes(section[56..60].try_into().unwrap()) as usize;
+        let t1_ps_len = u32::from_le_bytes(section[60..64].try_into().unwrap()) as usize;
         let mut t2_samp0 = [0u8; 40];
         t2_samp0.copy_from_slice(&section[64..104]);
+        let t1_ps_off = u64::from_le_bytes(section[104..112].try_into().unwrap()) as usize;
 
         let rts0_end = rts0_tbl_off
             .checked_add((num_rts0 as usize).checked_mul(G6PR_RTS0_ENTRY_LEN).ok_or("rts0 size overflow")?)
@@ -113,10 +121,12 @@ impl<'a> G6prView<'a> {
             .checked_add((num_comp as usize).checked_mul(G6PR_PROG_ENTRY_LEN).ok_or("comp size overflow")?)
             .ok_or("comp end overflow")?;
         let t2_end = t2_ps_off.checked_add(t2_ps_len).ok_or("t2_ps end overflow")?;
+        let t1_end = t1_ps_off.checked_add(t1_ps_len).ok_or("t1_ps end overflow")?;
         if rts0_end > section.len()
             || gfx_end > section.len()
             || comp_end > section.len()
             || t2_end > section.len()
+            || t1_end > section.len()
         {
             return Err("truncated G6PR tables".into());
         }
@@ -137,6 +147,8 @@ impl<'a> G6prView<'a> {
             t2_ps_off,
             t2_ps_len,
             t2_samp0,
+            t1_ps_off,
+            t1_ps_len,
         })
     }
 
@@ -245,5 +257,13 @@ impl<'a> G6prView<'a> {
             self.section.get(self.t2_ps_off..self.t2_ps_off + self.t2_ps_len)?,
             self.t2_samp0,
         ))
+    }
+
+    #[inline]
+    pub fn t1_ps(&self) -> Option<&'a [u8]> {
+        if self.t1_ps_len == 0 {
+            return None;
+        }
+        self.section.get(self.t1_ps_off..self.t1_ps_off + self.t1_ps_len)
     }
 }

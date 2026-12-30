@@ -2263,73 +2263,6 @@ pub fn write_direct_image_srv(
     }
 }
 
-/// Direct `sga::Image*` companion UAV writer (`0x0164752d` `sga::ImageView::InitUAV`).
-/// Binds upfront-allocated `DepthCompanion` / `StencilCompanion` directly without lazy allocation.
-pub fn write_direct_image_uav(
-    vram_tex: &ID3D12Resource,
-    uav_desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    dest: u64,
-) {
-    if dest < 0x10000 {
-        return;
-    }
-    let audit_t0 = crate::diag_desc_audit::active().then(crate::diag_desc_audit::rdtsc);
-    if crate::profile::LITE_WINDOW.load(Ordering::Relaxed) {
-        crate::profile::note_new_desc_created(crate::profile::DESC_NEW_UAV);
-    }
-    let Some(g) = device::gpu() else { return };
-    if let Some((heap, slot)) = view_heap_slot(dest) {
-        if let Some(stg) = heap.cpu_staging_handle(slot) {
-            unsafe {
-                g.device
-                    .CreateUnorderedAccessView(Some(vram_tex), None, Some(uav_desc), stg);
-            }
-            if crate::diag_shader_capture::enabled() {
-                crate::diag_shader_capture::note_uav_cpu(stg.ptr, vram_tex.as_raw() as usize, Some(uav_desc));
-            }
-            heap.publish_pool0_slot(g, slot, stg);
-            track_slot_resource(
-                heap,
-                slot,
-                vram_tex.as_raw() as usize,
-                encode_uav_null_info(Some(uav_desc)),
-            );
-        } else {
-            unsafe {
-                g.device.CreateUnorderedAccessView(
-                    Some(vram_tex),
-                    None,
-                    Some(uav_desc),
-                    heap.gpu_visible_cpu_handle(slot),
-                );
-            }
-            if crate::diag_shader_capture::enabled() {
-                crate::diag_shader_capture::note_uav_gpu_direct(slot, vram_tex.as_raw() as usize, Some(uav_desc));
-            }
-        }
-    } else {
-        unsafe {
-            g.device.CreateUnorderedAccessView(
-                Some(vram_tex),
-                None,
-                Some(uav_desc),
-                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dest as usize },
-            );
-        }
-        if crate::diag_shader_capture::enabled() {
-            crate::diag_shader_capture::note_uav_cpu(dest as usize, vram_tex.as_raw() as usize, Some(uav_desc));
-        }
-        crate::desc_pool::clear_ctx_slot_fast(dest);
-        crate::diag_desc_audit::bump_handle_write(dest);
-    }
-    if let Some(t0) = audit_t0 {
-        crate::diag_desc_audit::on_persistent_create(
-            crate::diag_desc_audit::PERS_DIRECT_IMG_UAV,
-            crate::diag_desc_audit::rdtsc().wrapping_sub(t0),
-        );
-    }
-}
-
 // =============================================================================
 // RTV / DSV / Sampler Creation
 // =============================================================================
@@ -3821,7 +3754,7 @@ pub(crate) fn alloc_whole_res_sys_raw_srv_rel(
     if sys_base >= h.native_count {
         return 0;
     }
-    let sys_cap = (h.native_count - sys_base).min(SYS_RAW_SRV_SLOTS - 4) as u16;
+    let sys_cap = (h.native_count - sys_base).min(SYS_RAW_SRV_SLOTS - 8) as u16;
     if sys_cap == 0 {
         return 0;
     }
@@ -3973,6 +3906,56 @@ pub(crate) fn ensure_sr_clear_uav_handles(
         }
     }
     Some((gpu_h, cpu_h))
+}
+
+static SPECULAR_AA_UAV_RES_RAW: [AtomicUsize; 4] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+
+/// Returns the bound `VIEW_HEAP` descriptor index for one of 4 reserved Deferred Specular AA
+/// `R8_UNORM` scratch UAVs (`SYS_RAW_SRV_SLOTS - 8 .. SYS_RAW_SRV_SLOTS - 4`).
+/// Writes the persistent UAV descriptor once per unique `res` pointer (0 per-frame descriptors).
+pub(crate) fn ensure_specular_aa_scratch_uav_slot(
+    g: &device::NativeGpu,
+    idx: usize,
+    res: &ID3D12Resource,
+) -> Option<u32> {
+    if idx >= 4 {
+        return None;
+    }
+    let h = unsafe { VIEW_HEAP.load(Ordering::Acquire).as_ref() }?;
+    let slot = h
+        .desc
+        .count
+        .checked_add(TYPED_NULL_SLOTS + SYS_RAW_SRV_SLOTS - 8 + (idx as u32))?;
+    if slot >= h.native_count {
+        return None;
+    }
+    let raw = res.as_raw() as usize;
+    if SPECULAR_AA_UAV_RES_RAW[idx].load(Ordering::Acquire) != raw {
+        let sv_cpu_h = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: h.native_cpu_start + (slot as usize) * (h.native_inc as usize),
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: windows::Win32::Graphics::Direct3D12::D3D12_TEX2D_UAV {
+                    MipSlice: 0,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        unsafe {
+            g.device
+                .CreateUnorderedAccessView(res, None, Some(&uav_desc), sv_cpu_h);
+        }
+        SPECULAR_AA_UAV_RES_RAW[idx].store(raw, Ordering::Release);
+    }
+    Some(slot)
 }
 
 #[cfg(test)]

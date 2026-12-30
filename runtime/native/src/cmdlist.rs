@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows_core::Interface;
 
-use crate::{big0, descriptors, device, image, internal_shaders, mem_support, pipeline, safety};
+use crate::{big0, descriptors, device, image, internal_shaders, pipeline, safety};
 
 const S_OK: i32 = 0;
 const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
@@ -782,6 +782,8 @@ struct DrawState {
     comp_srv_slots: [u8; crate::g6pr::G6PR_MAX_ROOT_SRVS],
     gfx_prog_hash: u64,
     comp_prog_hash: u64,
+    comp_ctx_raw: usize,
+    comp_is_gbuf_fixup: bool,
     comp_table_counts: [u32; 4],
     gfx_table_counts: [u32; 4],
     diag_gfx_cap: Option<crate::diag_shader_capture::PendingCapture>,
@@ -789,6 +791,10 @@ struct DrawState {
     comp: RootState,
     dirty_gfx_root: bool,
     dirty_comp_root: bool,
+    /// Last compute dispatch's `(cb0[0] = GLOBAL, cb0[1] = LOCAL)` `HEAP0` byte offsets recorded
+    /// in `flush_bindings(l, true)` so `PS_T1MaterialDepth` reuses Pass 1B's exact live tables.
+    last_comp_cb0_words: [u32; 2],
+    last_comp_cb0_valid: bool,
     /// Native PC Root SRV `t244, space1` (`SLOT_EI_ARGS`) base VA of the active 32B indirect-arg slot.
     ei_arg_slot_va: u64,
     /// Per-CL last-seen `ExecuteIndirect` command signature & argument buffer cache
@@ -845,6 +851,8 @@ impl Default for DrawState {
             comp_srv_slots: [0xFF; crate::g6pr::G6PR_MAX_ROOT_SRVS],
             gfx_prog_hash: 0,
             comp_prog_hash: 0,
+            comp_ctx_raw: 0,
+            comp_is_gbuf_fixup: false,
             comp_table_counts: [0; 4],
             gfx_table_counts: [0; 4],
             diag_gfx_cap: None,
@@ -852,6 +860,8 @@ impl Default for DrawState {
             comp: RootState::default(),
             dirty_gfx_root: false,
             dirty_comp_root: false,
+            last_comp_cb0_words: [0; 2],
+            last_comp_cb0_valid: false,
             ei_arg_slot_va: 0,
             last_ei_sig: 0,
             last_ei_is_compute: false,
@@ -918,6 +928,8 @@ impl DrawState {
         self.comp_srv_slots = [0xFF; crate::g6pr::G6PR_MAX_ROOT_SRVS];
         self.gfx_prog_hash = 0;
         self.comp_prog_hash = 0;
+        self.comp_ctx_raw = 0;
+        self.comp_is_gbuf_fixup = false;
         self.comp_table_counts = [0; 4];
         self.gfx_table_counts = [0; 4];
         self.diag_gfx_cap = None;
@@ -925,6 +937,8 @@ impl DrawState {
         self.comp = RootState::default();
         self.dirty_gfx_root = false;
         self.dirty_comp_root = false;
+        self.last_comp_cb0_words = [0; 2];
+        self.last_comp_cb0_valid = false;
         self.ei_arg_slot_va = 0;
         self.last_ei_sig = 0;
         self.last_ei_is_compute = false;
@@ -1436,6 +1450,9 @@ fn flush_bindings(l: &NativeClState, is_compute: bool) {
             st.dirty_gfx_root
         };
         if need_root {
+            if is_compute {
+                st.comp.words[32] = crate::pc_settings::shader_aa_flags();
+            }
             let (srv_slots, rs) = if is_compute {
                 (&st.comp_srv_slots, &st.comp)
             } else {
@@ -1478,6 +1495,12 @@ fn flush_bindings(l: &NativeClState, is_compute: bool) {
             } else {
                 st.dirty_gfx_root = false;
             }
+        }
+        if is_compute {
+            let pair = [st.comp.words[0], st.comp.words[1]];
+            st.last_comp_cb0_words = pair;
+            st.last_comp_cb0_valid = true;
+            TLS_LAST_COMP_CB0.with(|c| c.set((true, pair)));
         }
     }
 }
@@ -2541,6 +2564,15 @@ pub unsafe extern "system" fn gta6_native_record_compute_roots(
         let prog_hash = program.add(0x18).cast::<u64>().read();
         let slot6 = crate::pipeline::decode_rts0_slot6(program.add(0xe4).cast::<u32>().read());
         record_roots(ctx, cl, program.add(0xe8), dirty, globals, cache, 0xdac0, constants, true, path_kind, prog_hash, slot6);
+        let list = lookup_cl(cl).unwrap_or_else(|| panic!("record comp roots: ctx={ctx:p} cl={cl:p}"));
+        let state = &mut *list.state.get();
+        if asynchronous == 0 {
+            state.comp_ctx_raw = ctx as usize;
+            state.comp_is_gbuf_fixup = crate::pipeline::is_gbuf_fixup_comp_hash(prog_hash);
+        } else {
+            state.comp_ctx_raw = 0;
+            state.comp_is_gbuf_fixup = false;
+        }
     }
 }
 
@@ -2708,114 +2740,16 @@ pub fn main_3d_depth_info() -> ((u32, u32, u32), u64) {
     )
 }
 
-/// Explicit pass-end `SV_Depth` write pass from T1's upfront `DepthCompanion` into `dsv_res_raw`.
-/// R38 Plan B: strictly scoped to T1 (`[0x08d41f58]` at `0x035d9a03` & `0x035da54f`, 2/f);
-/// T2 / T3 / T4 / T5 & `StencilCompanion` are demolished (zero companion, zero writeback).
-fn write_companion_depth_with_layout(
-    gfx_ctx: *mut u8,
-    cl_raw: *mut c_void,
-    dsv_res_raw: *mut c_void,
-    dsv_cur_lay: i32,
-) {
-    if cl_raw.is_null() || dsv_res_raw.is_null() {
-        return;
-    }
-    let Some(l) = lookup_cl(cl_raw) else { return };
-    if l.kind != 0 {
-        return;
-    }
-    let Some(cl) = (unsafe { l.cl() }) else { return };
-    let Some((dsv_res, comp_res, vf, rf, df, writable_dsv, w, h)) =
-        image::get_depth_companion_write_params(dsv_res_raw)
-    else {
-        return;
-    };
-    if w >= 640 && h >= 360 && w != h {
-        let packed = ((w as u64) << 32) | (((h as u64) & 0xFFFF) << 16) | ((df as u64) & 0xFFFF);
-        let prev = MAIN_3D_DEPTH_LAST.swap(packed, Ordering::Relaxed);
-        if prev != 0 && (prev >> 16) != (packed >> 16) {
-            let r = MAIN_3D_TARGET_RESIZES.fetch_add(1, Ordering::Relaxed) + 1;
-            safety::log_line(&format!(
-                "WARN: Main 3D depth target resized (#{r}): {}x{} -> {w}x{h} (dsv_fmt={df})",
-                (prev >> 32) as u32,
-                ((prev >> 16) & 0xFFFF) as u32
-            ));
-        }
-    }
-    let prof_db = if crate::profile::pass_ts_active() {
-        let st = unsafe { &mut *l.state.get() };
-        crate::profile::pass_ts_begin_special(
-            cl,
-            &mut st.prof_pass,
-            crate::profile::SpecialGpuOp::CompanionDepthBlit,
-        )
-    } else {
-        false
-    };
-    if crate::diag_hang::enabled() {
-        let seg_id = unsafe { (*l.state.get()).diag_seg_id };
-        if seg_id != 0 {
-            crate::diag_hang::record_op(
-                unsafe { l.cl4() },
-                l.kind,
-                seg_id,
-                crate::diag_hang::OP_COMP_DEPTH_BLIT,
-                None,
-                None,
-                dsv_res_raw as usize as u64,
-                w as u64,
-                h,
-            );
-        }
-    }
-    if mem_support::write_companion_depth_to_dsv(
-        cl,
-        &dsv_res,
-        dsv_cur_lay,
-        &comp_res,
-        vf,
-        rf,
-        df,
-        writable_dsv,
-        w,
-        h,
-    ) {
-        let st = unsafe { &mut *l.state.get() };
-        unsafe {
-            // The depth pass binds its own SRV heap. Restore the same pair
-            // loaded at 0x04e4ca97/aae and 0x04e89dc2/dd7, owned by RAGE.
-            let base = big0::exe_base();
-            let heaps = [0x075e_7390, 0x075e_73d8].map(|rva| {
-                let raw = *((base + rva) as *const *mut c_void);
-                assert!(!raw.is_null(), "depth pass: missing descriptor heap at {rva:#x}");
-                raw
-            });
-            (Interface::vtable(cl).SetDescriptorHeaps)(cl.as_raw(), 2, heaps.as_ptr());
-            // RAGE consumes +12520 before the next draw (bfbba, 27485c,
-            // 248cf0c). Bit 27 rebinds both clipped scissor and viewport
-            // through 33396 and 33419, using the engine's desired state.
-            *gfx_ctx.add(0x12520).cast::<u64>() |= 1 << 27;
-            // T1 方案 B 留账所需：0x32562 compares desired topology (+1237d) with last bound
-            // (+123fd). This pass just bound TRIANGLELIST, regardless of PSO.
-            *gfx_ctx.add(0x123fd) = 4;
-            // Invalidate RAGE's cached PSO & RootSignature so the next draw/dispatch rebinds natively.
-            *gfx_ctx.add(0x123b0).cast::<u64>() = 0;
-            *gfx_ctx.add(0x32148).cast::<u64>() = 0;
-            *gfx_ctx.add(0x32150).cast::<u64>() = 0;
-        }
-        st.dirty_gfx_root = true;
-        st.dirty_comp_root = true;
-        crate::profile::note_depth_blit();
-    }
-    if prof_db {
-        let st = unsafe { &mut *l.state.get() };
-        crate::profile::pass_ts_end_special(cl, &mut st.prof_pass);
-    }
+std::thread_local! {
+    /// CL-split-safe thread-local fallback of the most recent compute dispatch's
+    /// `(GLOBAL, LOCAL)` `HEAP0` byte offsets (`cb0[0..2]`). Consumed at `0x035da54f`
+    /// right after `CS_MaterialTilesInitial`'s `Dispatch` (`0x035da4e1`).
+    static TLS_LAST_COMP_CB0: std::cell::Cell<(bool, [u32; 2])> = const { std::cell::Cell::new((false, [0, 0])) };
 }
 
 /// Helper: transitions standalone native `R8_UINT` `T1_STENCIL_RT` to UAV (`0x105` / layout 3) or
 /// cross-queue SRV (`0x103` / layout 6). If `T1_STENCIL_RT` is in RAGE's RG pool, queues directly
-/// via `0x04dbce00` (batched with `T1_RT`); otherwise emits an explicit Enhanced Barrier on `cl7`.
+/// via `0x04dbce00`; otherwise emits an explicit Enhanced Barrier on `cl7`.
 unsafe fn transition_t1_stencil_rt(gfx_ctx: *mut u8, to_uav: bool, flush_after_queue: bool) {
     let Some((stencil_img, lay_cell)) = image::t1_stencil_img_and_lay() else {
         return;
@@ -2879,77 +2813,203 @@ unsafe fn transition_t1_stencil_rt(gfx_ctx: *mut u8, to_uav: bool, flush_after_q
 }
 
 /// Build-time wrapper for `0x035d95da` (Pass 1A `CS_GenerateMaterialMasks` entry barrier):
-/// queues RAGE's barrier on T1 depth and transitions standalone native `R8_UINT` `T1_STENCIL_RT`
-/// to `UNORDERED_ACCESS` (zero `StencilCompanion`).
+/// transitions ONLY standalone native `R8_UINT` `T1_STENCIL_RT` to `UNORDERED_ACCESS`.
+/// T1 depth (`[0x08d41f58]`) is no longer written by compute (pure native DSV|SRV).
 pub unsafe fn t1_pass1a_enter_barrier(
     gfx_ctx: *mut u8,
-    flag: u8,
-    img: *mut u8,
-    subres: *const c_void,
-    layout: u16,
+    _flag: u8,
+    _img: *mut u8,
+    _subres: *const c_void,
+    _layout: u16,
 ) {
     if gfx_ctx.is_null() {
         return;
     }
-    let queue_bar: unsafe extern "C" fn(*mut u8, u8, *mut u8, *const c_void, u16) =
-        unsafe { std::mem::transmute(big0::exe_base() + 0x04db_ce00) };
-    unsafe { queue_bar(gfx_ctx, flag, img, subres, layout) };
     unsafe { transition_t1_stencil_rt(gfx_ctx, true, false) };
 }
 
 /// Build-time wrapper for `0x035d9a03` (Pass 1A `CS_GenerateMaterialMasks` exit):
-/// 1. Queues RAGE's post-dispatch barrier on T1 depth + transitions `T1_STENCIL_RT` -> `SHADER_RESOURCE` (0x103 / lay 6);
-/// 2. Flushes `GraphicsSubCtx` barriers;
-/// 3. Runs T1 Plan B `SV_Depth` write pass for T1's depth plane.
-pub unsafe fn t1_pass1a_exit_barrier_and_write_depth(
+/// transitions ONLY standalone native `R8_UINT` `T1_STENCIL_RT` -> `SHADER_RESOURCE` (`0x103`).
+/// Zero T1 depth barrier and zero companion blit pass (depth is written once directly by
+/// `PS_T1MaterialDepth` at Pass 1B exit `0x035da54f`).
+pub unsafe fn t1_pass1a_exit_barrier(
     gfx_ctx: *mut u8,
-    flag: u8,
-    img: *mut u8,
-    subres: *const c_void,
-    layout: u16,
+    _flag: u8,
+    _img: *mut u8,
+    _subres: *const c_void,
+    _layout: u16,
 ) {
     if gfx_ctx.is_null() {
         return;
     }
-    let queue_bar: unsafe extern "C" fn(*mut u8, u8, *mut u8, *const c_void, u16) =
-        unsafe { std::mem::transmute(big0::exe_base() + 0x04db_ce00) };
-    unsafe { queue_bar(gfx_ctx, flag, img, subres, layout) };
-    // Queue stencil barrier if pooled, or emit after flush if non-pooled.
-    let stencil_in_pool = image::t1_stencil_img_and_lay().is_some_and(|(simg, _)| {
-        let pid = unsafe { *(simg.add(0x12) as *const u16) };
-        let pcnt = unsafe { *((big0::exe_base() + 0x0a94_3ab8) as *const u16) };
-        pid.wrapping_sub(1) < pcnt
-    });
-    if stencil_in_pool {
-        unsafe { transition_t1_stencil_rt(gfx_ctx, false, false) };
-    }
-    if img.is_null() {
-        return;
-    }
-    let sub_ctx = unsafe { gfx_ctx.add(0x12780) };
-    let mut cl_raw = unsafe { *(gfx_ctx.add(0x127c8) as *const *mut c_void) };
-    if cl_raw.is_null() {
-        let lazy_open: unsafe extern "C" fn(*mut u8) =
-            unsafe { std::mem::transmute(big0::exe_base() + 0x0018_8430) };
-        unsafe { lazy_open(sub_ctx) };
-        cl_raw = unsafe { *(gfx_ctx.add(0x127c8) as *const *mut c_void) };
-    }
-    cl_flush_barriers_rage(sub_ctx, false);
-    if !stencil_in_pool {
-        unsafe { transition_t1_stencil_rt(gfx_ctx, false, false) };
-    }
-    let dsv_res_raw = unsafe { *(img.add(0x20) as *const *mut c_void) };
-    if !cl_raw.is_null() && !dsv_res_raw.is_null() {
-        let cur_lay = image::rage_state_to_barrier_layout(layout, 0);
-        write_companion_depth_with_layout(gfx_ctx, cl_raw, dsv_res_raw, cur_lay);
+    unsafe { transition_t1_stencil_rt(gfx_ctx, false, false) };
+}
+
+// =============================================================================
+// G-02 / R2-07 T1: Native Full-Screen PS_T1MaterialDepth -> Pure D24_UNORM_S8_UINT DSV
+// Replaces T1's depth companion & 2x/f fullscreen SV_Depth copy with an
+// offline-compiled SM 6.6 Pixel Shader writing the exact combined Pass 1A + 1B
+// `SV_Depth` directly into `[0x08d41f58]`'s native writable DSV (0 companions, 0 blits).
+// =============================================================================
+
+struct T1MaterialDepthPipe {
+    root_sig: ID3D12RootSignature,
+    ps_dxil: &'static [u8],
+    psos: FxHashMap<u32, ID3D12PipelineState>,
+}
+unsafe impl Send for T1MaterialDepthPipe {}
+
+static T1_MAT_DEPTH_PIPE: OnceLock<Option<Mutex<T1MaterialDepthPipe>>> = OnceLock::new();
+static T1_PS_DEPTH_CALLS: AtomicU64 = AtomicU64::new(0);
+
+pub fn log_t1_material_depth_summary() {
+    let calls = T1_PS_DEPTH_CALLS.load(Ordering::Relaxed);
+    if calls > 0 {
+        safety::log_line(&format!(
+            "[T1_PS_MATERIAL_DEPTH] summary: total_calls={calls} (native PS_T1MaterialDepth -> pure DSV, 0 companions, 0 depth_blits)"
+        ));
     }
 }
 
-/// Build-time pass-end helper for T1 Pass 1B (`0x035da54f` `CS_MaterialTiles`, Plan B depth-only):
-/// 1. Queues RAGE's post-dispatch `0x04dbce00` layout transition on `img`;
-/// 2. Flushes `GraphicsSubCtx` (`gfx_ctx + 0x12780`) barriers onto `[gfx_ctx + 0x127c8]`;
-/// 3. Records the explicit `SV_Depth` companion write pass onto `[gfx_ctx + 0x127c8]`.
-pub unsafe fn ctx_queue_flush_write_companion_depth(
+fn t1_material_depth_pipe(g: &device::NativeGpu) -> Option<&'static Mutex<T1MaterialDepthPipe>> {
+    T1_MAT_DEPTH_PIPE
+        .get_or_init(|| {
+            let ps_dxil = crate::pipeline::g6pr_t1_ps()?;
+            let param = D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 4,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            };
+            let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: 1,
+                pParameters: &param,
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+            };
+            let mut blob = None;
+            let mut err = None;
+            unsafe {
+                D3D12SerializeRootSignature(
+                    &rs_desc,
+                    D3D_ROOT_SIGNATURE_VERSION_1_0,
+                    &mut blob,
+                    Some(&mut err),
+                )
+                .ok()?;
+            }
+            let blob = blob?;
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                )
+            };
+            let root_sig: ID3D12RootSignature =
+                unsafe { g.device.CreateRootSignature(0, bytes) }.ok()?;
+            Some(Mutex::new(T1MaterialDepthPipe {
+                root_sig,
+                ps_dxil,
+                psos: FxHashMap::default(),
+            }))
+        })
+        .as_ref()
+}
+
+fn create_t1_material_depth_pso(
+    g: &device::NativeGpu,
+    pipe: &mut T1MaterialDepthPipe,
+    dsv_fmt: u32,
+) -> Option<ID3D12PipelineState> {
+    if let Some(p) = pipe.psos.get(&dsv_fmt) {
+        return Some(p.clone());
+    }
+    let vs_bytes = internal_shaders::VS_DEPTH_BLIT;
+    let ps_bytes = pipe.ps_dxil;
+    let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(pipe.root_sig.clone())),
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vs_bytes.as_ptr().cast(),
+            BytecodeLength: vs_bytes.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: ps_bytes.as_ptr().cast(),
+            BytecodeLength: ps_bytes.len(),
+        },
+        BlendState: D3D12_BLEND_DESC {
+            AlphaToCoverageEnable: FALSE,
+            IndependentBlendEnable: FALSE,
+            RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8],
+        },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            FrontCounterClockwise: FALSE,
+            DepthBias: 0,
+            DepthBiasClamp: 0.0,
+            SlopeScaledDepthBias: 0.0,
+            DepthClipEnable: FALSE,
+            MultisampleEnable: FALSE,
+            AntialiasedLineEnable: FALSE,
+            ForcedSampleCount: 0,
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+        },
+        DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: TRUE,
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+            DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            StencilEnable: FALSE,
+            StencilReadMask: 0,
+            StencilWriteMask: 0,
+            FrontFace: D3D12_DEPTH_STENCILOP_DESC::default(),
+            BackFace: D3D12_DEPTH_STENCILOP_DESC::default(),
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 0,
+        DSVFormat: DXGI_FORMAT(dsv_fmt as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let created: Result<ID3D12PipelineState, _> =
+        unsafe { g.device.CreateGraphicsPipelineState(&pso_desc) };
+    unsafe {
+        let mut rs_drop = pso_desc.pRootSignature;
+        std::mem::ManuallyDrop::drop(&mut rs_drop);
+    }
+    let Ok(p) = created else {
+        return None;
+    };
+    if crate::vram_ledger::enabled() {
+        crate::vram_ledger::track_pso(&p);
+    }
+    pipe.psos.insert(dsv_fmt, p.clone());
+    Some(p)
+}
+
+/// Prebuilds common DSV formats for `PS_T1MaterialDepth` during device/boot initialization
+/// so 3D command-list recording triggers zero lazy `CreateGraphicsPipelineState` calls.
+pub fn prebuild_common_t1_material_depth_psos() {
+    let Some(g) = device::try_gpu() else { return };
+    let Some(mtx) = t1_material_depth_pipe(g) else { return };
+    let mut pipe = mtx.lock();
+    for dsv_fmt in [45u32, 55u32, 40u32] {
+        let _ = create_t1_material_depth_pso(g, &mut pipe, dsv_fmt);
+    }
+}
+
+/// Build-time wrapper for `0x035da54f` (Pass 1B `CS_MaterialTilesInitial` exit):
+/// 1. Transitions T1 `[0x08d41f58]` directly to `DEPTH_STENCIL_WRITE` (`0x010f`) via RAGE's tracker;
+/// 2. Flushes `GraphicsSubCtx` barriers onto `[gfx_ctx + 0x127c8]`;
+/// 3. Renders offline SM 6.6 `PS_T1MaterialDepth` (`DrawInstanced(3, 1, 0, 0)`) directly into
+///    `[0x08d41f58]`'s native writable DSV using Pass 1B's live `HEAP0` `(GLOBAL, LOCAL)` tables.
+pub unsafe fn t1_write_material_depth_ps(
     gfx_ctx: *mut u8,
     flag: u8,
     img: *mut u8,
@@ -2959,25 +3019,194 @@ pub unsafe fn ctx_queue_flush_write_companion_depth(
     if gfx_ctx.is_null() {
         return;
     }
+    let base = big0::exe_base();
+    if base == 0 {
+        return;
+    }
     let queue_bar: unsafe extern "C" fn(*mut u8, u8, *mut u8, *const c_void, u16) =
-        unsafe { std::mem::transmute(big0::exe_base() + 0x04db_ce00) };
+        unsafe { std::mem::transmute(base + 0x04db_ce00) };
     unsafe { queue_bar(gfx_ctx, flag, img, subres, layout) };
     if img.is_null() {
         return;
     }
     let sub_ctx = unsafe { gfx_ctx.add(0x12780) };
-    let mut cl_raw = unsafe { *(gfx_ctx.add(0x127c8) as *const *mut c_void) };
-    if cl_raw.is_null() {
-        let lazy_open: unsafe extern "C" fn(*mut u8) =
-            unsafe { std::mem::transmute(big0::exe_base() + 0x0018_8430) };
-        unsafe { lazy_open(sub_ctx) };
-        cl_raw = unsafe { *(gfx_ctx.add(0x127c8) as *const *mut c_void) };
-    }
+    let cl_raw = unsafe { rage_lazy_open_cl(sub_ctx, false) };
     cl_flush_barriers_rage(sub_ctx, false);
-    let dsv_res_raw = unsafe { *(img.add(0x20) as *const *mut c_void) };
-    if !cl_raw.is_null() && !dsv_res_raw.is_null() {
-        let cur_lay = image::rage_state_to_barrier_layout(layout, 0);
-        write_companion_depth_with_layout(gfx_ctx, cl_raw, dsv_res_raw, cur_lay);
+    if cl_raw.is_null() {
+        return;
+    }
+    let Some(l) = lookup_cl(cl_raw) else { return };
+    if l.kind != 0 {
+        return;
+    }
+    let Some(cl) = (unsafe { l.cl() }) else { return };
+    let Some(g) = device::gpu() else { return };
+    let Some(mtx) = t1_material_depth_pipe(g) else {
+        panic!("G-02 T1 PS_T1MaterialDepth shader missing from cooked G6PR shaders.rpf");
+    };
+
+    let t1_rt = unsafe { *((base + 0x08d4_1f58) as *const *mut u8) };
+    if t1_rt.is_null() {
+        return;
+    }
+    let dst_dsv_ptr = unsafe { *(t1_rt.add(0x20) as *const usize) };
+    if dst_dsv_ptr < 0x10000 {
+        static LOG_NO_DSV: AtomicBool = AtomicBool::new(false);
+        if !LOG_NO_DSV.swap(true, Ordering::Relaxed) {
+            safety::log_line(&format!(
+                "[T1_PS_MATERIAL_DEPTH] WARN: [0x08d41f58]+0x20 DSV handle invalid ({dst_dsv_ptr:#x})"
+            ));
+        }
+        return;
+    }
+    let dst_dsv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst_dsv_ptr };
+
+    let mip = ((unsafe { *t1_rt.add(0x12) } >> 1) & 0x0f) as u32;
+    let raw_w = unsafe { *(img.add(0x38) as *const u16) } as u32;
+    let raw_h = unsafe { *(img.add(0x3a) as *const u16) } as u32;
+    let w = (raw_w >> mip).max(1);
+    let h = (raw_h >> mip).max(1);
+    let raw_fmt = unsafe { *img.add(0x3f) } as u32;
+    let dsv_fmt = match raw_fmt {
+        44 | 45 => 45u32, // D24_UNORM_S8_UINT
+        53 | 55 => 55u32, // D16_UNORM
+        39 | 40 => 40u32, // D32_FLOAT
+        19 | 20 => 20u32, // D32_FLOAT_S8X24_UINT
+        _ => 45u32,
+    };
+
+    if g.debug_enabled {
+        static T1_NAMED: AtomicBool = AtomicBool::new(false);
+        if !T1_NAMED.swap(true, Ordering::Relaxed) {
+            let dsv_res_raw = unsafe { *(img.add(0x20) as *const *mut c_void) };
+            let name = format!("T1_MaterialDepth_{w}x{h}_f{dsv_fmt}");
+            crate::image::set_debug_name_for_res_ptr(dsv_res_raw, &name);
+        }
+    }
+    if w >= 640 && h >= 360 && w != h {
+        let packed = ((w as u64) << 32) | (((h as u64) & 0xFFFF) << 16) | ((dsv_fmt as u64) & 0xFFFF);
+        let prev = MAIN_3D_DEPTH_LAST.swap(packed, Ordering::Relaxed);
+        if prev != 0 && (prev >> 16) != (packed >> 16) {
+            let r = MAIN_3D_TARGET_RESIZES.fetch_add(1, Ordering::Relaxed) + 1;
+            safety::log_line(&format!(
+                "WARN: Main 3D depth target resized (#{r}): {}x{} -> {w}x{h} (dsv_fmt={dsv_fmt})",
+                (prev >> 32) as u32,
+                ((prev >> 16) & 0xFFFF) as u32
+            ));
+        }
+    }
+
+    let (g_off, l_off) = {
+        let st = unsafe { &*l.state.get() };
+        if st.last_comp_cb0_valid {
+            (st.last_comp_cb0_words[0], st.last_comp_cb0_words[1])
+        } else {
+            let (ok, pair) = TLS_LAST_COMP_CB0.with(|c| c.get());
+            if !ok {
+                static LOG_NO_CB0: AtomicBool = AtomicBool::new(false);
+                if !LOG_NO_CB0.swap(true, Ordering::Relaxed) {
+                    safety::log_line("[T1_PS_MATERIAL_DEPTH] WARN: missing Pass 1B cb0[0..2]");
+                }
+                return;
+            }
+            (pair[0], pair[1])
+        }
+    };
+
+    let (root_sig, pso) = {
+        let mut pipe = mtx.lock();
+        let pso = if let Some(p) = pipe.psos.get(&dsv_fmt) {
+            p.clone()
+        } else {
+            if crate::present::world_anchor_reached() {
+                crate::pipeline::note_internal_helper_pso_created();
+            }
+            create_t1_material_depth_pso(g, &mut pipe, dsv_fmt).unwrap_or_else(|| {
+                panic!("G-02 T1 PS_T1MaterialDepth CreateGraphicsPipelineState failed dsv_fmt={dsv_fmt}")
+            })
+        };
+        (pipe.root_sig.clone(), pso)
+    };
+
+    let prof_t1 = if crate::profile::pass_ts_active() {
+        let st = unsafe { &mut *l.state.get() };
+        crate::profile::pass_ts_begin_special(
+            cl,
+            &mut st.prof_pass,
+            crate::profile::SpecialGpuOp::T1MaterialDepthPs,
+        )
+    } else {
+        false
+    };
+    if crate::diag_hang::enabled() {
+        let seg_id = unsafe { (*l.state.get()).diag_seg_id };
+        if seg_id != 0 {
+            let dsv_res_raw = unsafe { *(img.add(0x20) as *const *mut c_void) };
+            crate::diag_hang::record_op(
+                unsafe { l.cl4() },
+                l.kind,
+                seg_id,
+                crate::diag_hang::OP_T1_MATERIAL_DEPTH_PS,
+                None,
+                None,
+                dsv_res_raw as usize as u64,
+                w as u64,
+                h,
+            );
+        }
+    }
+
+    let c0: [u32; 4] = [g_off, l_off, 0, 0];
+    let vp = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: w as f32,
+        Height: h as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let sc = RECT {
+        left: 0,
+        top: 0,
+        right: w as i32,
+        bottom: h as i32,
+    };
+    unsafe {
+        let heaps = [0x075e_7390, 0x075e_73d8].map(|rva| {
+            let raw = *((base + rva) as *const *mut c_void);
+            assert!(!raw.is_null(), "T1 PS_T1MaterialDepth: missing descriptor heap at {rva:#x}");
+            raw
+        });
+        (Interface::vtable(cl).SetDescriptorHeaps)(cl.as_raw(), 2, heaps.as_ptr());
+        cl.SetGraphicsRootSignature(&root_sig);
+        cl.SetPipelineState(&pso);
+        cl.SetGraphicsRoot32BitConstants(0, 4, c0.as_ptr().cast(), 0);
+        cl.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cl.RSSetViewports(&[vp]);
+        cl.RSSetScissorRects(&[sc]);
+        cl.OMSetRenderTargets(0, None, false, Some(&dst_dsv));
+        cl.DrawInstanced(3, 1, 0, 0);
+        cl.OMSetRenderTargets(0, None, false, None);
+        *gfx_ctx.add(0x12520).cast::<u64>() |= 1 << 27;
+        *gfx_ctx.add(0x123fd) = 4;
+        *gfx_ctx.add(0x123b0).cast::<u64>() = 0;
+        *gfx_ctx.add(0x32148).cast::<u64>() = 0;
+        *gfx_ctx.add(0x32150).cast::<u64>() = 0;
+    }
+    let st = unsafe { &mut *l.state.get() };
+    st.dirty_gfx_root = true;
+    st.dirty_comp_root = true;
+    if prof_t1 {
+        crate::profile::pass_ts_end_special(cl, &mut st.prof_pass);
+    }
+    TOTAL_DRAWS.fetch_add(1, Ordering::Relaxed);
+    crate::profile::note_d3d_draw();
+
+    let n = T1_PS_DEPTH_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 {
+        safety::log_line(&format!(
+            "[T1_PS_MATERIAL_DEPTH] first hit: dst={w}x{h} dsv_fmt={dsv_fmt} g_off={g_off:#x} l_off={l_off:#x} (pure DSV, 0 companions, 0 depth_blits)"
+        ));
     }
 }
 
@@ -3658,6 +3887,29 @@ pub extern "system" fn gta6_native_cl_dispatch(cl_raw: *mut c_void, x: u32, y: u
     unsafe { cl.Dispatch(x, y, z) };
     if let Some(cap) = diag_cap {
         crate::diag_shader_capture::after_compute_dispatch(cl, unsafe { l.cl7() }, cap);
+    }
+    if l.kind == 0 && crate::pc_settings::specular_aa_enabled() {
+        let (is_fixup, ud1_bytes, comp_ctx_raw) = {
+            let st = unsafe { &*l.state.get() };
+            (st.comp_is_gbuf_fixup, st.comp.words[1], st.comp_ctx_raw)
+        };
+        if is_fixup
+            && unsafe {
+                crate::specular_aa::run_after_gbuf_fixup(cl, l.cl7(), ud1_bytes, x, y)
+            }
+        {
+            // Invalidate RAGE's cached active PSO (`+0x32148`) and Compute RS (`+0x32150`)
+            // identically to `write_companion_depth_to_dsv` (`cmdlist.rs:2803-2804`) and
+            // `T2_PS_DEPTH_UPSCALE` (`cmdlist.rs:3317-3318`), plus mark compute root dirty.
+            unsafe {
+                if comp_ctx_raw != 0 {
+                    let ctx = comp_ctx_raw as *mut u8;
+                    *ctx.add(0x32148).cast::<u64>() = 0;
+                    *ctx.add(0x32150).cast::<u64>() = 0;
+                }
+                (*l.state.get()).dirty_comp_root = true;
+            }
+        }
     }
     if gi_open {
         let st = unsafe { &mut *l.state.get() };

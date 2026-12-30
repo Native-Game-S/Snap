@@ -24,7 +24,7 @@
 - 旧路径 `compile_native_pso → get_or_build → resolve_pso_view=0 → flush_bindings=false` 可跳过命令；`30079b7` 将查包缺键改为带 PSO、阶段和摘要的 panic，`c402ff3` 去掉绑定失败返回 false 的分支。`pso_create_stream_rage` 另有遇未知/截短子对象提前结束、`extract_dxbc_key` 无法提取时不附加的路径；须核实哪些是引擎固定结构内合法缺省项，不能据此声称全程无跳过。
 - `tools/arch_guard/shader_usage.py` 逐键交叉检查：80835 个图形/网格 PSO，VS/PS/MS 唯一键 1165/8523/6685；与 251 项无交集。清单不含独立计算管线，也不能覆盖所有玩法或证明未引用。#04 全程新建 2 mesh，#05 新建 1 gfx 和 7 mesh。#09/10 虽在已部署主包上 100% 预热命中，#25 水景 `gta6_native.log:932` 仍首次记录 1 个 foreground mesh（3.6 ms），该次无 `gfx_pso_manifest.tsv`，汇总不能反推出完整状态。下次先用 `-RecordManifest` 在水景采集新组合，合入 Git 清单后用全量新主包重新 Fresh / Check，再查全程计数。
 
-> 依据 [AGENTS.md](AGENTS.md) §3：遇到无法简单单点替换或依赖深层离线编译器改造的部分，记入本文件并说明实测证据与备选方案，不退回遗留桥，先推进其余可原生化模块。
+> 依据 [AGENTS.md](file:///<workspace>) §3：遇到无法简单单点替换或依赖深层离线编译器改造的部分，记入本文件并说明实测证据与备选方案，不退回遗留桥，先推进其余可原生化模块。
 
 ---
 
@@ -44,10 +44,10 @@
 - **2026-12-08 光追关闭（用户决定）与 `SLOT_MEMORY` / `SLOT_FAULTS` 删除记录（`tag: pre-rt-off`）**：
   - **状态定性**：**光追关闭（用户决定）**（不算修复；作为拆桥期间的阶段决定，先通过游戏自身非光追路径关闭光追，从而删除 `t254`/`u253` 运行时地址翻译桥）。
   - **实现与保留边界**：
-    1. 新增真实 PC 设置项 `raytracing = off | on`（[config/gta6_settings.ini](config/gta6_settings.ini) + `GTA6_RAYTRACING` 覆盖，默认 `off`；设为 `on` 而原生光追未实现时在日志输出 `"原生光追未实现，保持关闭"` 并保持关闭）；
+    1. 新增真实 PC 设置项 `raytracing = off | on`（[config/gta6_settings.ini](file:///<workspace>) + `GTA6_RAYTRACING` 覆盖，默认 `off`；设为 `on` 而原生光追未实现时在日志输出 `"原生光追未实现，保持关闭"` 并保持关闭）；
     2. 通过 RAGE 自身的 `CSettings` 非光追画质项（`rt_directional_shadows=0`、`rt_local_shadows=0`、`rt_lod_light_shadows=0`、`rt_dynamic_shadows=0`、`bvh_quality=0`、`water_reflection_ssr=1`）配合 4 个 BVH/TLAS 根入口构建期门控（`0x00cc572c`、`0x00cc576f`、`0x0093cd9c`、`0x0022c941`），让全引擎 46 处 `CBvhSceneManager::HasValidTLAS`（`0x04fd8550`）自然走内置非光追回退路径（CSM 级联阴影、局部光源阴影贴图、ScreenProbes/DeferredGather/PPR 非 BVH Fallback 着色器与 SSR），59 个光追着色器派发次数为 `0`、建加速结构调用次数为 `0`；
-    3. 已从 [mem_support.rs](runtime/native/src/mem_support.rs) 删除 `t254`/`u253` 页目录与缺页映射器，并从 [descriptors.rs](runtime/native/src/descriptors.rs) 删除 `MEMORY_COPY_SLOTS = 4,096` 预留槽位（`SLOT_MEMORY` 桥标记 `12 -> 0`）；同时完整保留 [dxr.rs](runtime/native/src/dxr.rs)、`pe_relinker` 中 `XboxBvhBuilder` 7 个 IAT 槽重定向及 `shaders.dxil.pak` 中的 59 个光追着色器；
-    4. 已取证的 59 个光追着色器遍历模式、BVH 字段读取清单与 27 处加速结构构建位点已完整归档至 [docs/native/RT_NATIVE.md](docs/native/RT_NATIVE.md)（旧 `t254` 实现可从 `git tag pre-rt-off` 找回）。
+    3. 已从 [mem_support.rs](file:///<workspace>) 删除 `t254`/`u253` 页目录与缺页映射器，并从 [descriptors.rs](file:///<workspace>) 删除 `MEMORY_COPY_SLOTS = 4,096` 预留槽位（`SLOT_MEMORY` 桥标记 `12 -> 0`）；同时完整保留 [dxr.rs](file:///<workspace>)、`pe_relinker` 中 `XboxBvhBuilder` 7 个 IAT 槽重定向及 `shaders.dxil.pak` 中的 59 个光追着色器；
+    4. 已取证的 59 个光追着色器遍历模式、BVH 字段读取清单与 27 处加速结构构建位点已完整归档至 [docs/native/RT_NATIVE.md](file:///<workspace>)（旧 `t254` 实现可从 `git tag pre-rt-off` 找回）。
 
 ---
 
@@ -110,8 +110,8 @@
   2. `18:50:05`（`tools/pso_prewarm` **单线程**全量预编，在成功新编 `#1..#758` 中 `416` 个计算 PSO 并刷盘至 `1,622 / 2,675` 后，刷盘日志最后一行停在 `[ 759/2675] COMPILING key=4a754f838de3dd36f6f1cd599ced8196`；Windows 事件日志 `Report ID: 6bec9618-b425-4eb3-a7b4-89d21ed679bb`）：同一模块 `amdxc64.dll` 同一偏移 `+0x0000000000861b9f`，异常码 `0xC0000005`；
   3. `18:52:28`（`pso_prewarm.exe --only-key 4a754f838de3dd36f6f1cd599ced8196` 单着色器独立重放）：稳定返回 **`ExitCode = -1073741819`（`0xC0000005`）**；崩溃前后 `gpu_healthcheck` 均为 `0.01 ms` PASS（仅用户态编译器进程崩溃，GPU 硬件队列零影响）。
 - **离线编译器修复与 100% 预编验证结果（2026-12-07 纠偏第 5 步，`tag: pre-oi005-getdims`，提交 `ad62c1d` / `b6f98ec`）**：
-  - **根因**：缓冲区 `dx.op.getDimensions` 与 `dx.op.rawBufferLoad` 共用 uniform heap handle 或在同一基本块（如 `#759` `<label>:4904` 骨骼缓冲 `getDimensions #1`）被 bitcode CSE 合并为同一局部堆索引 SSA 节点，触发 `amdxc64.dll+0x861b9f` SC 后端空指针解引用（参见 `<ref-larp>/docs\troubleshooting-and-crashes.md` §2.B.1）。
-  - **构建期修复（`ad62c1d`，类别：离线编译器）**：在 [lower.rs](tools/shader_compiler/gfx10_dxil/src/emit/lower.rs#L6718-L6845) 新增 `buffer_size_dword_read` + `buffer_get_dims_handle`，仅为真实消费缓冲区长度（描述符 dword 2）的 `getDimensions` 生成不读写 `self.handles` 缓存的独立 `nonUniformIndex = true` 句柄，并对非 waterfall 标量描述符堆索引经 `waveReadLaneFirst.i32` 隔离 SSA（同步设置 `flags::WAVE_OPS`）。
+  - **根因**：缓冲区 `dx.op.getDimensions` 与 `dx.op.rawBufferLoad` 共用 uniform heap handle 或在同一基本块（如 `#759` `<label>:4904` 骨骼缓冲 `getDimensions #1`）被 bitcode CSE 合并为同一局部堆索引 SSA 节点，触发 `amdxc64.dll+0x861b9f` SC 后端空指针解引用（参见 `<workspace-root>\ref\larp\docs\troubleshooting-and-crashes.md` §2.B.1）。
+  - **构建期修复（`ad62c1d`，类别：离线编译器）**：在 [lower.rs](file:///<workspace>) 新增 `buffer_size_dword_read` + `buffer_get_dims_handle`，仅为真实消费缓冲区长度（描述符 dword 2）的 `getDimensions` 生成不读写 `self.handles` 缓存的独立 `nonUniformIndex = true` 句柄，并对非 waterfall 标量描述符堆索引经 `waveReadLaneFirst.i32` 隔离 SSA（同步设置 `flags::WAVE_OPS`）。
   - **全包重编与变更范围核验**：`assets/shaders.dxil.pak` 全量 `25,646` 个着色器 `ValidateErr = 0`，仅 **`776` 个着色器**（`VS=48, PS=274, CS=101, MS=353`）DXIL 字节发生变化；逐一 `dxc -dumpbin` 核查确认 **`776 / 776`（100.00%）均含缓冲区 `dx.op.getDimensions`，范围外变更 `0` 个**。
   - **全量计算 PSO 预编 100% 验证（`b6f98ec`）**：
     - `#759` 单着色器 `pso_prewarm --only-key 4a754f838de3dd36f6f1cd599ced8196`：**`ExitCode = 0`**（`2,199 ms`）；
@@ -133,7 +133,7 @@
   1. `22:35:18`（`pso_prewarm` 单线程全量预编，在 `306.46s` 内成功新编 `60,113` 条图形/Mesh PSO、累计推进至 `#60222` 并刷盘 `9,341,300 B` 至 `build/pso_cache_v3.bin` 后，刷盘日志 `build/pso_prewarm.log` 最后一行停在 `[GM 60223/80816] COMPILING kind=mesh pso=P01a524c8f1235fbfc0c2bc3476b2fb58`；Windows 应用程序事件日志 `Report ID: ad557ad1-94ce-4249-80a0-d450f359cc67`）：出错模块 **`amdxc64.dll`**（版本 `32.0.32029.2010`），偏移 **`+0x0000000000e8f875`**（不同于 `OI-005` 的 `+0x861b9f`），异常码 **`0xC0000005`**（退出码 `-1073741819`）；
   2. `22:41:39`（`pso_prewarm.exe --only-pso 01a524c8f1235fbfc0c2bc3476b2fb58` 独立单 PSO 进程重放，`build/pso_prewarm_oi006_single.log`）：无需前置编译 6 万条 PSO，单独创建即稳定返回 **`ExitCode = -1073741819`（`0xC0000005`）**；前后 `gpu_healthcheck 100` 均为 `0.01 ms` PASS（仅用户态编译器崩溃，GPU 硬件零影响）。
 - **与 `larp` 已知项对照**：
-  - 检索 `<ref-larp>/`（文档、源码与全部 git log，`0xe8f875` / `PS_DeferredPedTexturedNC` / `PedTextured`）确认：`larp` 无 `0xe8f875` 或 `PS_DeferredPedTexturedNC` 的已知根因记录（仅在 `by_hash/code.rs` 与 `ordered_views.rs` 中有 `PS_PedTexturedCutOutTint_Zero` ROV 顺序视图规则；对未修复的 RDNA 4 `amdxc64` 崩溃，`larp` 在运行时以 `#669 LARP_COMPILER_GUARD=1` 捕获编译线程 AV 并写入 `warm-bad.txt` 跳过，不符合我们“零伪造、不跳过、不换假着色器”规则）。
+  - 检索 `<workspace-root>\ref\larp`（文档、源码与全部 git log，`0xe8f875` / `PS_DeferredPedTexturedNC` / `PedTextured`）确认：`larp` 无 `0xe8f875` 或 `PS_DeferredPedTexturedNC` 的已知根因记录（仅在 `by_hash/code.rs` 与 `ordered_views.rs` 中有 `PS_PedTexturedCutOutTint_Zero` ROV 顺序视图规则；对未修复的 RDNA 4 `amdxc64` 崩溃，`larp` 在运行时以 `#669 LARP_COMPILER_GUARD=1` 捕获编译线程 AV 并写入 `warm-bad.txt` 跳过，不符合我们“零伪造、不跳过、不换假着色器”规则）。
 - **后续离线排查进展（2026-12-07 纠偏第 8 步，崩溃续跑诊断全量排查触发 `>10` 门禁，`build/pso_crash_census.tsv`）**：
   - 使用 `tools/pso_prewarm/scan_pso_crashes.ps1` 从 `#1` 扫至 `#60,581` 时累计捕获 **`11` 个崩溃 PSO**，按“崩溃的 PSO 超过 10 个就停下汇报”门禁立即停机：
     - **11 / 11 全部崩在同一偏移 `amdxc64.dll+0xe8f875`（`0xC0000005`）**；
@@ -143,7 +143,7 @@
     - **与第 6 步首帧 401 个 PSO（含第 402 个在编项）交叉核对**：**`0 / 11` 出现在第 6 步首帧 PSO 中**（不仅这 11 条 PSO 与其 19 个 MS/PS 着色器均不在第 6 步日志里，整个第 6 步首帧 402 条日志中也包含 **`0` 个 `PS_DeferredPedTexturedNC_*`**）。
 - **单指令级 IR 根因与离线编译器修复（2026-12-07 纠偏第 9 步，`tag: pre-oi006` = `2c28506`，提交 `60cac4d`，类别：离线编译器）**：
   - **精确 IR 根因**：对 `PS:9d881c76c126fef4cec1fa0a11e67b77`（`<label>:6103`）与 `PS:44213692c73dfda040dcca3da336a9f3`（`<label>:6157`）做单指令级二分定位证明：第 6 步 `LKI-05`（`2c6abec`）在像素着色器中将非 waterfall 动态描述符堆索引经 `dx.op.waveReadLaneFirst.i32` 标量化后，当非入口基本块（`b != 0`，分支或循环控制流）内同时存在由 `descriptor_data()` 等生成的 `dx.op.getDimensions` 与同纹理/缓冲的 `dx.op.sample.f32` / `rawBufferLoad` 时，`opt.rs::localize_heap_handles` 虽然为 `getDimensions` 克隆了 `nonUniformIndex = true` 的 `createHandleFromHeap`，但其堆索引参数 `heap_args[1]` 仍与 `nonUniformIndex = false` 的采样句柄**共用同一个源自 `waveReadLaneFirst.i32` 的限幅索引 SSA 值**；AMD RDNA 4 驱动编译器（`amdxc64.dll+0xe8f875`）据此证明该索引全 wave 一致、忽略 `nonUniformIndex = true` 将纹理 `getDimensions` 描述符与 uniform 采样描述符强行合并（与计算着色器缓冲区 `OI-005` `+0x861b9f` 同源的纹理侧变体），触发 `0xC0000005` 空指针解引用。
-  - **离线修复（`60cac4d`）**：在 [opt.rs](tools/shader_compiler/gfx10_dxil/src/emit/bitcode/opt.rs) 的 `localize_heap_handles`（位于 `drop_dead` 死代码消除之后）中，仅当 `self.pixel == true`（像素着色器）、`b != 0` 的 `dx.op.getDimensions` 与某个 `nonUniformIndex = false` 句柄共用同一个包裹 `waveReadLaneFirst.i32` 的限幅索引 SSA 值时，仅对 `getDimensions` 的 `nonUniformIndex = true` 句柄剥离 `waveReadLaneFirst.i32` 重新克隆限幅表达式，同时 **100% 保留 `sample*` / `load*` / `rawBufferLoad*` 句柄上的 `LKI-05` `waveReadLaneFirst.i32` 标量化保护**。
+  - **离线修复（`60cac4d`）**：在 [opt.rs](file:///<workspace>) 的 `localize_heap_handles`（位于 `drop_dead` 死代码消除之后）中，仅当 `self.pixel == true`（像素着色器）、`b != 0` 的 `dx.op.getDimensions` 与某个 `nonUniformIndex = false` 句柄共用同一个包裹 `waveReadLaneFirst.i32` 的限幅索引 SSA 值时，仅对 `getDimensions` 的 `nonUniformIndex = true` 句柄剥离 `waveReadLaneFirst.i32` 重新克隆限幅表达式，同时 **100% 保留 `sample*` / `load*` / `rawBufferLoad*` 句柄上的 `LKI-05` `waveReadLaneFirst.i32` 标量化保护**。
   - **验证结果**：
     1. 全包重编 `assets/shaders.dxil.pak`：`25,646 / 25,899` 编译+签名校验通过，**`ValidateErr = 0`**（`TranslateErr = 253` 不变）；DXIL 变化的着色器共 **`750` 个**，阶段分布 **`PS = 750`，`VS = 0`，`CS = 0`，`MS = 0`，`GS = 0`**，100% 落在含该模式的像素着色器内；
     2. Step 8 普查出的 **11 / 11 条崩溃 PSO** 经 `pso_prewarm --only-pso` 逐条实测退出码全部为 **`0`**；
@@ -158,7 +158,7 @@
   - `LoadPipeline` 失败返回 `E_INVALIDARG (0x80070057)`，Debug Layer 输出 `D3D12_MESSAGE_ID 972`：`ID3D12PipelineLibrary::Load*Pipeline: The pipeline state desc provided does not match the one used to create the PSO stored with name "P89838f63743d7d5b28d4ae866e703fcb".`；
   - **具体原因**：原 `MeshPsoStream` 未包含 `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY`（`subobject kind = 14`）子对象。`ID3D12Device2::CreatePipelineState` 在缺失该子对象时会从 Mesh Shader DXIL 输出拓扑推断出 `D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE (3)` 并将其写入 `ID3D12PipelineLibrary1` 序列化条目（清单全部 `24,805 / 24,805` 条 Mesh PSO 的 `topology_type` 均为 `3`）；而 `ID3D12PipelineLibrary1::LoadPipeline` 在解析流描述符时对缺失的 `PRIMITIVE_TOPOLOGY` 子对象默认填 `UNDEFINED (0)`，与已存条目的 `3` 对比失配，导致 100% 回读失败。
 - **共享流构造修复与 100% 命中验证（提交 `0d38316`，类别：原生后端）**：
-  - 新增单一共享源文件 [mesh_pso_stream.rs](runtime/native/src/mesh_pso_stream.rs)，由 `runtime/native/src/pipeline.rs` 与 `tools/pso_prewarm/src/main.rs` 共同编译同一份 `MeshPsoStream::new(...)`，显式写入 `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY`；
+  - 新增单一共享源文件 [mesh_pso_stream.rs](file:///<workspace>)，由 `runtime/native/src/pipeline.rs` 与 `tools/pso_prewarm/src/main.rs` 共同编译同一份 `MeshPsoStream::new(...)`，显式写入 `D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY`；
   - 验证 ①（单条存一个、读一个，Debug Layer 开启 `0` 警告/错误）：`pso_prewarm` 新编存入单条 Mesh PSO `P89838f63743d7d5b28d4ae866e703fcb` 后 `--check` 返回 **`hits=1/1 (100.00%) (mesh=1/1)`**；
   - 验证 ②（原 `build/pso_cache_v3.bin` 已刷盘区间 `#1..#60,186` 直接回读）：无需重编缓存，`pso_prewarm --check` 的 `mesh` 命中数立即从 `0 / 24,805` 升至 **`4,750 / 24,805`**——其中 `#1..#60,186` 已刷盘区间内全部 **`4,669 / 4,669`（`100.00%`）** 个 Mesh PSO（外加第 6 步预存的 `81` 个规范化键 Mesh PSO）全部一次命中。
 
@@ -177,10 +177,10 @@
   2. 单条隔离复现（`pso_prewarm.exe --fresh --only-pso b0407aedc60dcef1167638f082dce673`）：**`YES(0xC0000005)`** 100% 稳定复现；
   3. 崩溃前后 `gpu_healthcheck.exe 100` 均为 **`0.01 ms` PASS**（仅用户态编译器进程崩溃，GPU 硬件零影响）；
   4. 同家族相邻对照样本：紧邻的 **`[GM 75828 / 80816]`**（`P3bfa35952f98e29f084d92324561b47f`，`MS:f1e8b05fe4f954bde6a8f7c8430623f2(MS_VS_Transform_Fire_AlphaPrepass_eb34a03f_Wrapped)` [`20,525 B`] + `PS:30ae6cb77c3089c32d4f955b16a07124(PS_AlphaPrepass_Fire_eb34a03f_Wrapped)` [`69,675 B`]）正常编译通过（`DONE`）；
-  5. 检索 `<ref-larp>/`（`0xb96e2b`、`AlphaPrepass`、`Fire`）：文档、代码及全部 git log 均 **`0` 条命中**。
+  5. 检索 `<workspace-root>\ref\larp`（`0xb96e2b`、`AlphaPrepass`、`Fire`）：文档、代码及全部 git log 均 **`0` 条命中**。
 - **跨基本块 IR 根因与离线编译器修复（2026-12-08 纠偏第 10 步第二部分，`tag: pre-oi008` = `d3953f2`，提交 `b3f6274`，类别：离线编译器）**：
   - **阶段隔离与 IR 根因**：首先构造仅含 `MS` 的深度 Mesh PSO 单条编译，证实 `MS:356678f91ff6bbec1f27b2b023801587` 与 `MS:79ae2a087bfee2295407389aca206a75` 单独编译退出码均为 `0`，崩溃 100% 位于像素着色器 `PS_AlphaPrepass_Fire_*`。对比 `PS:df09ad1d2cb9e9deff54eb8953b77c9b` 与同家族通过样本 `PS:30ae6cb77c3089c32d4f955b16a07124` 并做自动化二分证明：`PS:df09ad1d...` 在 `<label>:2273`（`L2601`）与 `<label>:2766`（`L3137`）中对底层动态纹理堆索引 `%2340 = lshr i32 %2339, 5` 分别发射了 `%2341 = waveReadLaneFirst.i32(118, %2340)` 与 `%2871 = waveReadLaneFirst.i32(118, %2340)` 供 `dx.op.getDimensions` 使用，而在被支配子块 `<label>:3448`（`L3719`）中又对同一个 `%2340` 发射了 `%3449 = waveReadLaneFirst.i32(118, %2340)` 供 `nonUniformIndex = false` 的 `dx.op.sampleLevel.f32` 使用。由于 `waveReadLaneFirst` 在 `opt.rs` 中标记为 `Effect::Lanes`（不跨基本块 CSE），三个块生成了不同的限幅 SSA ID（`%2344`、`%2874`、`%3452`），使得 `60cac4d` 基于完全相同 SSA ID 的 `uniform_heap_indices` 过滤漏过了该跨块情形；`amdxc64.dll` 内部 GVN 跨支配块将 `%2341`/`%2871`/`%3449` 合并后，再次忽略 `nonUniformIndex = true` 合并 `getDimensions` 与 `sampleLevel` 描述符并在 `+0xb96e2b` 解引用空指针 `[R13+0x28]`。
-  - **离线修复（`b3f6274`）**：在 [opt.rs](tools/shader_compiler/gfx10_dxil/src/emit/bitcode/opt.rs#L256-L408) 的 `localize_heap_handles` 中移除同 SSA ID 预扫描限制，对像素着色器（`self.pixel`）所有非入口基本块（`b != 0`）中包裹 `waveReadLaneFirst.i32` 的存活 `dx.op.getDimensions` 句柄统一剥离 `waveReadLaneFirst.i32` 重新克隆限幅表达式，同时 **100% 保留全部 `sample*` / `load*` / `rawBufferLoad*` 句柄上的 `LKI-05` `waveReadLaneFirst.i32` 首通道标量化保护**。
+  - **离线修复（`b3f6274`）**：在 [opt.rs](file:///<workspace>) 的 `localize_heap_handles` 中移除同 SSA ID 预扫描限制，对像素着色器（`self.pixel`）所有非入口基本块（`b != 0`）中包裹 `waveReadLaneFirst.i32` 的存活 `dx.op.getDimensions` 句柄统一剥离 `waveReadLaneFirst.i32` 重新克隆限幅表达式，同时 **100% 保留全部 `sample*` / `load*` / `rawBufferLoad*` 句柄上的 `LKI-05` `waveReadLaneFirst.i32` 首通道标量化保护**。
   - **验证结果**：
     1. 全包重编 `assets/shaders.dxil.pak`：`25,646 / 25,899` 编译+签名校验通过，**`ValidateErr = 0`**（`TranslateErr = 253` 不变）；相对 `pre-oi008` DXIL 变化的着色器共 **`489` 个**，阶段分布 **`PS = 489`，`VS = 0`，`CS = 0`，`MS = 0`，`GS = 0`**，0 范围外变更；
     2. `#75831`（`--only-pso b0407aedc60dcef1167638f082dce673`）与 `#75832`（`--only-pso 6dbd46c25dc9cce86ba326a70776b755`）单条测试退出码均为 **`0`**；
@@ -191,9 +191,9 @@
 
 ---
 
-## OI-009：[部分原生，方案 B 已定稿执行 `2b1ea14`+`d5b16d2`] PC D3D12 硬件规范禁止 `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS` 同体 —— T2/T4/T5/T3 与 `StencilCompanion` 已全部零回写拆除，仅 T1 深度平面按方案 B 诚实留账（`DepthUavBlitter: 5`）
+## OI-009：[已彻底原生化闭环 — P1 `G-02 / R2-07`，`tag: pre-r207-depth`] PC D3D12 硬件规范禁止 `ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS` 同体 —— T1 深度平面改由离线 SM 6.6 `PS_T1MaterialDepth` 直写纯原生 DSV，`DepthCompanion` / `DepthUavBlitter` 清零（桥标记 `5 → 0`，`R2 剩余 1 → 0`）
 
-- **发现与终审阶段**：2026-12-08 剩余桥机制逐项拆除核查与第二部分原生化改造（前置标签 `tag: pre-oi009-native` = `3ed50b2`，对应 [REMAINING_BRIDGE.md](docs/native/REMAINING_BRIDGE.md) 机制 **M1**，原 61 处 `shadow` 标记已随懒创建、屏障改写与 `OMSetRenderTargets` 运行时检查一并删除）。
+- **发现与终审阶段**：2026-12-08 剩余桥机制逐项拆除核查与第二部分原生化改造（前置标签 `tag: pre-oi009-native` = `3ed50b2`，对应 [REMAINING_BRIDGE.md](file:///<workspace>) 机制 **M1**，原 61 处 `shadow` 标记已随懒创建、屏障改写与 `OMSetRenderTargets` 运行时检查一并删除）。
 - **PC D3D12 硬件规范硬约束**：Microsoft PC D3D12 规范及 `d3d12core.dll` 在所有 PC 显卡与 WARP 上严禁同一 `ID3D12Resource` 同时携带 `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL` 与 `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`（返回 `E_INVALIDARG 0x80070057`），且禁止对任何深度/模板格式创建 UAV。
 - **全 `.text`（145 MB）深度目标与 UAV 视图调用点完整盘点**：
   - 全 EXE 纹理创建收口：`sga::Image::Init`（`0x0193de10` → `gta6_native_img_init`）与 `sga::Image::EnsureResource`（`0x056f7fc0` → `gta6_native_img_ensure`）；全 EXE 唯一纹理 UAV 描述符创建点：`sga::ImageView::InitUAV` 内的 `0x0164752d`（涵盖立即初始化 `0x01647200` 与 RenderGraph 池化实例化 `0x02473be4`）。
@@ -219,8 +219,8 @@
     5. **`T5`（`0x02e67e6a` `[rsi+0x9d330]`）与 `T6`（`0x00f7db5d` / `0x0327d541` `"shadowZCM"`）**：
        - **更正（2026-12-15 第 21 轮实测）**：原记录误判 `.bss [0x0849fb80]` 恒为 `0`；实际上启动函数 `0x00cba800 -> 0x00cbfe40` 在 `0x00cbfe81` 将 `[0x0849fb80]` 置 `1`，导致 `0x00f7d8be`/`0x0327d28c` 给全部 104 张局部阴影贴图带 `ALLOW_UAV` 分配 `DepthCompanion`、`0x00f7ca4a`/`0x00f7d01f` 调用 `InitUAV`、且 `0x01064960` 走计算着色器 `0x03281920` 写入伴生纹理而不回写主 DSV/SRV，直接造成动态局部阴影槽位残留错灯阴影与局部灯光随镜头消失。第 21 轮（`3fa2221`）在构建期将 `0x00cbfe81` 改为写 `0` 并修复图形路径 `0x0106534f` 的 3-slice 屏障越界，令 `shadowZCM` 走 RAGE 自带纯原生图形 `SV_Depth` 拷贝路径（`0x010652b9`），`T6` 彻底不再产生 `ALLOW_UAV`、`InitUAV` 与 `DepthCompanion`（0 桥、0 Blit）。
 - **分配处同步创建与构建期 EXE 改写实施**：
-  1. **分配处同步创建**：在 [image.rs](runtime/native/src/image.rs) `img_init` / `img_ensure` 创建 `DSV | UAV` 2D 纹理时，**当场一并创建**主 `DEPTH_STENCIL` 资源、`DepthCompanion`（`R32_TYPELESS`/`R16_TYPELESS`，`ALLOW_UNORDERED_ACCESS | ALLOW_SIMULTANEOUS_ACCESS`，`D3D12_BARRIER_LAYOUT_COMMON`）及含模板格式的 `StencilCompanion`（`R8_TYPELESS`），直接挂入 `NativeImageMeta`，彻底删除 `descriptors::create_uav` 内的懒创建 `get_or_create_uav_shadow`。
-  2. **构建期视图直绑与显式 `SV_Depth` Pass 插入**：通过 [pe_relinker](tools/pe_relinker/src/main.rs) 静态改写 6 处调用点——`0x0164752d`（`gta6_native_img_write_uav` 直绑伴生 UAV）、`0x01edb9a9`（`T4` 纯 SRV 直绑伴生 SRV，0 Blit）、`0x035d9a03` / `0x035da54f` / `0x025f4502`（`T1` Pass 1A/1B 与 `T2` Pass 末尾 `gta6_native_ctx_queue_flush_write_companion_depth`）与 `0x0248c283`（`T3` Pass 末尾 `gta6_native_cl_write_companion_depth`）。
+  1. **分配处同步创建**：在 [image.rs](file:///<workspace>) `img_init` / `img_ensure` 创建 `DSV | UAV` 2D 纹理时，**当场一并创建**主 `DEPTH_STENCIL` 资源、`DepthCompanion`（`R32_TYPELESS`/`R16_TYPELESS`，`ALLOW_UNORDERED_ACCESS | ALLOW_SIMULTANEOUS_ACCESS`，`D3D12_BARRIER_LAYOUT_COMMON`）及含模板格式的 `StencilCompanion`（`R8_TYPELESS`），直接挂入 `NativeImageMeta`，彻底删除 `descriptors::create_uav` 内的懒创建 `get_or_create_uav_shadow`。
+  2. **构建期视图直绑与显式 `SV_Depth` Pass 插入**：通过 [pe_relinker](file:///<workspace>) 静态改写 6 处调用点——`0x0164752d`（`gta6_native_img_write_uav` 直绑伴生 UAV）、`0x01edb9a9`（`T4` 纯 SRV 直绑伴生 SRV，0 Blit）、`0x035d9a03` / `0x035da54f` / `0x025f4502`（`T1` Pass 1A/1B 与 `T2` Pass 末尾 `gta6_native_ctx_queue_flush_write_companion_depth`）与 `0x0248c283`（`T3` Pass 末尾 `gta6_native_cl_write_companion_depth`）。
   3. **删除桥代码**：删除 `get_or_create_uav_shadow`、`PlannedTexBarrier::is_shadow` 屏障改写、`DEPTH_UAV_COMPUTE_EPOCH`、`depth_uav_sync_check`、`on_dsv_clear`、`uav_barrier_targets`、`DSV_HEAP_META_PTR`/`lookup_dsv_res_raw` 以及 `gta6_native_cl_set_rtvs` 内的运行时同步钩子（61 处真实 `shadow` 桥标记全部删除，`shadow: 62 -> 1`，全 `runtime/` 桥特征标记 `70 -> 9`，剩余 9 处均为不动名字/注释的“只是名字或注释”项）。
 - **第 37 轮 D4 同二进制成对量化实验结论（2026-12-18/19，`tag: pre-r37-d4` 后，类别：诊断，未拆任何桥）**：
   - **实验目标**：定量裁决 `T1`（`global[0x08d41f58]`）深度面取 **方案 A**（0 回写：取消 `T1_dsv`，消费方 PS 改读 `T1_mat_uav` SRV + `discard`）还是 **方案 B**（诚实留账 `T1` 2 次/帧 `SV_Depth` 全屏拷贝，下轮仅拆 T2/T4/T5/T3/`StencilCompanion`）。
@@ -267,6 +267,21 @@
      - `id=1422 (17)`：首帧 17 资源各 1 次 `CREATE_NOT_ZEROED`（含 **`T1_Depth_1715x964_f45` ×1** + 16 个 RenderGraph `fl=0x5` 目标）。
      - **精准对象级结论**：全周期 1,126 帧实证 **T2 `PS_DepthUpscale`（`T2_DepthUpscale_2560x1440_D32F`）、T1 独立 `R8_UINT` 模板、T1 `DepthCompanion`、T4、T5 均严格 0 条报错**；**`T1_Depth_1715x964_f45` 仅首帧 1 次 `id=1422`（`CREATE_NOT_ZEROED`），后续 1,125 帧 0 报错且 0 条 `id=1334`**；**T3 镜面 DSV 在户外 `city_center_dbg67` 为 0 报错**（如实注明：R40 按最小化原则仅补跑 `city_center_dbg67`，未重跑室内镜面 `bathroom_mirror_dbg67`；室内实时镜面像素反射与按 ID 谱已在 R39 验证，但激活态按对象级 0 报错尚未单跑补采）。
   2. **`bridge_guard.py --check-inventory` 全表同步**：在不改动 `tools/arch_guard/bridge_guard.py` 规则的前提下，完整重同步 `docs/native/bridge_inventory_items.md` 至 HEAD（`4B 318` / `5B 1,217`），`python -B -X utf8 tools/arch_guard/bridge_guard.py --check-inventory` 退出码 **`0`**，`--report` 保持 `DepthUavBlitter: 5`、EXE 补丁 `1,217`、`R2 剩余: 4`。
+- **2026-12-28 原生化总控第 3 轮 P1 #2（`G-02 / R2-07`）彻底闭环（`tag: pre-r207-depth` = `ffe251e`，分支 `chore/native-p0`，类别：离线着色器 / 原生后端 / EXE 改写 / 删除桥代码 / 单测 / 文档）**：
+  1. **离线数据流与控制流完备证明**：全游戏 25,906 支着色器仅 `CS_GenerateMaterialMasks_5305082e`（`e006fc6e`，`LOCAL+64`）与 `CS_MaterialTilesInitial_62659891`（`6086e106`，`LOCAL+160`）写入 `T1_DEPTH_UAV`（Pass 1B 回退变体 `CS_MaterialTiles_d49ba56b` 不写深度 UAV）；反汇编与依赖锥核验实证全部 6 处写点（Pass 1A 2 处 + Pass 1B 4 处）的输入仅含每像素只读缓冲/纹理与 CB0（`g_off`/`l_off`），**零 `groupshared` LDS、零屏障、零原子、零跨 lane 依赖**（Pass 1B 的 37 处 `groupshared` 仅服务于瓦片链表归约，与深度值生成完全解耦），且 `0x035d9a03`（Pass 1A 末）至 `0x035da54f`（Pass 1B 末）之间不存在任何读取 T1 深度面的消费者。
+  2. **离线着色器剥离与 `PS_T1MaterialDepth` 合成（不失 Hi-Z 且无伴生/回写）**：
+     - 在 [t1_material_depth.rs](file:///<workspace>) 离线剥离两支 CS 对 `T1_DEPTH_UAV` 的写入（`CS_GenerateMaterialMasks` 新 `comp_prog_hash = 052560a4f2f542a6`，`CS_MaterialTilesInitial` 新 `comp_prog_hash = 9a767c2c8b7398fe`），并直接生成通过 Windows SDK `dxil.dll` 校验的 SM 6.6 全屏 `PS_T1MaterialDepth`（键 `743170736086e1067597ff986789dcc0`，`5,529 B`，4×32-bit 根常量 `b0[0..1]=(g_off, l_off)`，0 静态采样器，`SV_Position.xy -> SV_Depth`），单 Pass 合并执行原 Pass 1A+1B 全部材质分类深度分支（含精确 `D24_UNORM` 量化 `(id * (1/65535)) * (2^24 - 1)`）；
+     - 真实 D3D12 WARP + Debug Layer 像素回读单测 `t1_material_depth_ps_warp_pixel_exact` 覆盖 **26 场景 × 256 像素 = 6,656 像素**，全部与参考模型比特精确一致且 `d3d12_errors = 0`（`3/3 PASS`）；
+     - 双波全量重烤 `shaders.rpf`（W64）与 `shaders.w32.rpf`（W32），各 `25,906/25,906` 0 失败（`shader_failures = 0 B`），112B `G6PR` 头在 `60..64` / `104..112` 存入 `t1_ps_len` / `t1_ps_off`（`verify-shaders OK`，`t1_ps=5529B`）。
+  3. **彻底删桥与无条件 `assert_no_dsv_uav` 守卫**：
+     - 整删 `mem_support.rs` `DepthUavBlitter`（全部 5 处桥标记清零）、`internal_shaders.rs` `PS_DEPTH_BLIT_F32`（`-218` 行）、`image.rs` `DepthCompanion` / `InternalDsvHeap` / `IN_T1_DEPTH_CREATE` / `T1_DEPTH_IMG_OBJ` / `img_write_uav` / `get_depth_companion_write_params`、`descriptors.rs` `write_direct_image_uav`（`-67` 行）、`cmdlist.rs` 旧伴生写回路径与 `pe_relinker` `img_uav_direct_res_0x164752d`；
+     - 新增 `t1_skip_depth_uav_create_0x00cd186c` / `t1_pass1a_skip_depth_uav_bind_0x035d95e9` / `t1_pass1b_skip_enter_uav_bar_0x035da141` / `t1_pass1b_skip_depth_uav_bind_0x035da150` 4 条构建期剥离补丁，`0x035d9a03` 改调 `gta6_native_t1_pass1a_exit_barrier`（仅转换 `T1_STENCIL_RT`），`0x035da54f` 改调 `gta6_native_t1_write_material_depth_ps`（`T1MaterialDepthPipe` 开机预建 `[45, 55, 40]` PSO，记录 `last_comp_cb0_words` + CL 切分安全 `TLS_LAST_COMP_CB0`，单次 `DrawInstanced(3)` 直写纯原生 `D24_UNORM_S8_UINT` `[0x08d41f58]` DSV）；
+     - `image.rs` 全引擎启用无条件 `assert_no_dsv_uav`（任何 `flags & 6 == 6` 立即 `FATAL+panic`），零 `DSV|UAV` 伴生资源。
+  4. **全量离线单测、架构守卫与双卡 + WARP 门禁全绿**：
+     - 离线单测 **`366/366 PASS`**（`gfx10_dxil t1_material_depth 3 + gta6_native 151 + gta6_platform 118 + pe_relinker 41 + rpf9_cooker 53`）+ `test_bridge_guard.py 5/5 PASS`；`bridge_guard.py --report --check-inventory EXIT 0`（`runtime/ 172,963 → 172,138` `-825` 行，桥特征标记 **`5 → 0`**，`R2 剩余 1 → 0`，`4B=409 / 5B=1,505`）；
+     - Wave32 WARP 75s Debug+GBV：`rc=0 / D3D12_DEBUG_SUMMARY total=0 / Frame #5160`；
+     - **RX 9070（2560×1440 1:1，`build/runs/20261228_r207_gates/`，PRE/POST HC `0.02 ms PASS`）**：Clean Step 8 `PASS_FAST (60/60, miss=0)`；Clean `city_1209` 30s **`15.53 ms/f (64.38 fps, med=15.22 ms, 1% low=24.33 ms, max=26.67 ms, >33.3=0, >50=0)`**（`fg_fresh_pso=0 / fg_disk_hit=0 / d3d12_errors=0`，`T1_PS_MATERIAL_DEPTH total_calls=3443`）；Profiler（`-ProfileOn 1`, `1,858f`）实证 **`depth_blit=0.00/f (tot=0)`**、T1 链路总 GPU 耗时从 `0.356 ms/f`（`CS_GenMatMasks 0.236 + CS_MatTilesInit 0.073 + DepthBlit×2 0.047`）降至 **`0.300 ms/f`**（`0.196 + 0.064 + PS_T1MaterialDepth 0.040`，**`-0.056 ms/f / -15.7%`**），下游 `Tiled PBR (2RTV+DSV 2560x1440)` 从 `0.915` 降至 **`0.794 ms/f`**（100% 保留硬件 Hi-Z 零退化）、运行时搬运全 `0`；`gi=3 city_1209` **`22.26 ms/f (44.92 fps, >50=0)`**（优于 `fe27986` `22.49 ms/f`）；`newgame` `"是为了我妈才偷的。"` / 浴室镜面 / 海岸 / 夜景全部 `rc=0 / d3d12_errors=0 / magenta=0` 且目检与基线一致；
+     - **RTX 4060 Ti 16 GB（`nvgpu`，Wave32，2560×1440 1:1，`build/runs/20261228_r207_nvgpu/`）**：`PRE/POST HC=0 / rc=0 / d3d12_errors=0 / STEP8 PASS_FAST (60/60)`、`city_1209` 30s **`37.83 ms/f (26.44 fps)`**、`T1_PS_MATERIAL_DEPTH total_calls=1485`、`out_f20393_t54.2s.png magenta=0` 目检无异常。
 
 ---
 
@@ -279,8 +294,8 @@
   - `0x04fd2940` 活跃调用点中，`.ttpf` Pool1（`0x04fd27fd`/`0x043c4e87`，单趟 13k–20k 次）、RGBA8 校验（`0x0077a75d`，`city_walk` 2,224 次）与 8 处静态水面/材质点（`0x000b46cb`/`0x000b4751`/`0x000b47d2`/`0x02e78289`/`0x02e7832b`/`0x02e783cb`/`0x001f29d2`/`0x002deceb`）100% 传入非零 Pool1 `[img+0x18]`；**唯一**传 `fb == 0` 且命中 `readback_view` 的调用点为水体查询项 State 3 `0x01491356`（`coast_walk`/`city_walk` 各 1 次）。
   - `map_up_callers[]` 全部为 6 处引擎原生纹理上传点（`0x0325943d`/`0x03259629`/`0x032594d2`/`0x032592e9`/`0x00a05d34`/`0x01336551`，`fb=0`）。
 - **拆除与收尾实施（`f7d84c3` + `e848a2e`）**：
-  1. **残余 A（`0x04fd2940` / `0x04fd2980`）**：在 [pe_relinker](tools/pe_relinker/src/main.rs) 删除 `res_get_gpu_va_0x4fd2980` 跳转补丁，新增 `sga_get_cpu_addr_0x4fd2940`（`RawBytes` 将 `[0x04fd2940, 0x04fd2975)`（53 B = `0x35`）整函数静态替换为 `mov rax, rcx; ret` + `int3` 填充，消除 Xbox UMA Pool2→Pool1 区间翻译与 `0x04fd2980` 唯一调用点），新增 `rb_water_query_item_cpu_ptr_0x1491356`（`CallExport` → `gta6_native_img_alloc_cpu_readback_view`，直取显式原生 READBACK 缓冲 CPU 指针且不覆写 `[img+0x18]`）；从 [image.rs](runtime/native/src/image.rs) / [lib.rs](runtime/native/src/lib.rs) / [gta6_native.def](runtime/native/gta6_native.def) 删除 `res_get_gpu_va` 与 `gta6_native_res_get_gpu_va` 导出（PE 导出表确认已缺失），`img_destroy` 中旧 `0x04fd2940` 调回改为 `VirtualFree(cpu_ptr, 0, MEM_RELEASE)`（原版控制流未验证风险另见文末条目）。
-  2. **残余 B（`res_map` 三路非原生兜底与 BIG0 生命周期）**：在 [big0.rs](runtime/native/src/big0.rs) `big0_init` 处增加二次初始化防护（日志 + 断言）并将全局 `sga::Buffer` 对象 `exe_base + 0x075df0e8`（`RVA_BIG0_BUF`）以 `BufClass::Big0Unified` 原生注册进 `buffer::registry().by_buf`（不入 `cpu_ranges`/`gpu_ranges`，不干扰 `RVA_BIG0_CHECK_FREE` 子分配释放），在 `big0_shutdown`（同时覆盖 `big0_reset`）中调用 `buffer::unregister_big0_buf` 摘除登记并扣减 `LIVE_BUF_COUNT`，`buf_destroy` 公共尾部对 `BufClass::Big0Unified` 跳过 `pool0_free(field_38)`；删除 [buffer.rs](runtime/native/src/buffer.rs) `res_map` 全部 3 条非原生兜底（`0x1600` 读 `[obj+0x18]`、`d3d_res==NULL` 读 `[obj+0x38]`、裸 `d3d_res->Map()`），全部失败路径均先通过 `clear_map_ctx` 清零 `[map_ctx+0x00/+0x08/+0x10/+0x18]` 再返回 `0`（反汇编确认不查 AL 的 `0x03a0138e` 与 `0x043a4bf1` 遇 `[map_ctx+0]==0` 均零解引用安全返回），未登记对象同时记数告警 + `debug_assert`。
+  1. **残余 A（`0x04fd2940` / `0x04fd2980`）**：在 [pe_relinker](file:///<workspace>) 删除 `res_get_gpu_va_0x4fd2980` 跳转补丁，新增 `sga_get_cpu_addr_0x4fd2940`（`RawBytes` 将 `[0x04fd2940, 0x04fd2975)`（53 B = `0x35`）整函数静态替换为 `mov rax, rcx; ret` + `int3` 填充，消除 Xbox UMA Pool2→Pool1 区间翻译与 `0x04fd2980` 唯一调用点），新增 `rb_water_query_item_cpu_ptr_0x1491356`（`CallExport` → `gta6_native_img_alloc_cpu_readback_view`，直取显式原生 READBACK 缓冲 CPU 指针且不覆写 `[img+0x18]`）；从 [image.rs](file:///<workspace>) / [lib.rs](file:///<workspace>) / [gta6_native.def](file:///<workspace>) 删除 `res_get_gpu_va` 与 `gta6_native_res_get_gpu_va` 导出（PE 导出表确认已缺失），`img_destroy` 中旧 `0x04fd2940` 调回改为 `VirtualFree(cpu_ptr, 0, MEM_RELEASE)`（原版控制流未验证风险另见文末条目）。
+  2. **残余 B（`res_map` 三路非原生兜底与 BIG0 生命周期）**：在 [big0.rs](file:///<workspace>) `big0_init` 处增加二次初始化防护（日志 + 断言）并将全局 `sga::Buffer` 对象 `exe_base + 0x075df0e8`（`RVA_BIG0_BUF`）以 `BufClass::Big0Unified` 原生注册进 `buffer::registry().by_buf`（不入 `cpu_ranges`/`gpu_ranges`，不干扰 `RVA_BIG0_CHECK_FREE` 子分配释放），在 `big0_shutdown`（同时覆盖 `big0_reset`）中调用 `buffer::unregister_big0_buf` 摘除登记并扣减 `LIVE_BUF_COUNT`，`buf_destroy` 公共尾部对 `BufClass::Big0Unified` 跳过 `pool0_free(field_38)`；删除 [buffer.rs](file:///<workspace>) `res_map` 全部 3 条非原生兜底（`0x1600` 读 `[obj+0x18]`、`d3d_res==NULL` 读 `[obj+0x38]`、裸 `d3d_res->Map()`），全部失败路径均先通过 `clear_map_ctx` 清零 `[map_ctx+0x00/+0x08/+0x10/+0x18]` 再返回 `0`（反汇编确认不查 AL 的 `0x03a0138e` 与 `0x043a4bf1` 遇 `[map_ctx+0]==0` 均零解引用安全返回），未登记对象同时记数告警 + `debug_assert`。
 - **拆后验收（隐藏桌面 `WinSta0\gta6-bench`，RX 9070 前后 `gpu_healthcheck 100` `0.01ms` PASS）**：
   - **75s WARP Debug+GBV 门禁**（`e848a2e`，`build/runs/r33b_verify/warp_gate/gta6_native.log`）：`Frame #2220`，`d3d12_errors=0`，`[  75.034s] [D1_OI010_AUDIT] res_map_unknown=0 ...`，`[  75.034s] WATCHDOG: reached GTA6_MAX_SECONDS=75s — clean termination`，`ExitCode=0`（注：第 33 轮 `r33_verify/warp_gate/gta6_native.log` 因平台侧计时线程先触发退出而止于 `74.021s` 缺 clean 行，本轮补重跑已补齐完整证据）。
   - **RX 9070 6 路线稳态验证**（均 `res_map_unknown=0`、0 行 `res_map unregistered`、`fb=0`、`d3d12_errors=0`、`fg_fresh_pso=(0/0/0)`）：
@@ -291,22 +306,22 @@
 
 ## OI-011：[已解决，2026-12-18 第 36 轮] PC D3D12 硬件规范单维 `ThreadGroupCountX <= 65535` 限制与 GPU 原子动态写入的间接计算派发缓冲（`run_cs211_guard: 4 -> 0`）
 
-- **发现与核查阶段**：2026-12-08 第二轮删桥审计（对应 [REMAINING_BRIDGE.md](docs/native/REMAINING_BRIDGE.md) **R2-04**）。
+- **发现与核查阶段**：2026-12-08 第二轮删桥审计（对应 [REMAINING_BRIDGE.md](file:///<workspace>) **R2-04**）。
 - **PC D3D12 硬件规范硬约束**：Xbox Series RDNA2 命令处理器允许 `Dispatch(X, 1, 1)` 与 `ExecuteIndirect(DISPATCH)` 的单维 `ThreadGroupCountX > 65535`（上限 `2^31 - 1`）；而 Microsoft PC D3D12 规范（`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION = 65535`）在所有 PC 显卡驱动、WARP 及 Debug Layer 上严禁任意单维超过 `65535`。
 - **精确调用点反汇编、着色器摘要与静态不可消除性证明**：
   1. **直接派发（`0x00056b2b` / `0x0013e404` → `gta6_native_cl_dispatch`，0 处桥标记）**：离线着色器编译器 `gfx10_dxil` 已在离线编译 `assets/shaders.dxil.pak` 时将大 1D 计算着色器的 `SV_GroupID` 静态折叠为 2D `((X + 3) >> 2, 4, 1)` 并写入离线包元数据 `fold_1d_4x = 1`，录制期直接按 `((x + 3) >> 2, 4, 1)` 下发，0 额外 GPU 开销。
-  2. **间接派发（`0x00094445` / `0x0248cbba` / `0x0248cd09` → `gta6_native_cl_exec_indirect`，4 处 `run_cs211_guard` 标记）**：当 `stride == 12`、`max_cnt == 1` 时，12 字节 `D3D12_DISPATCH_ARGUMENTS (X, 1, 1)` 位于 GPU `DEFAULT` 显存缓冲内，由同一命令列表上游的分类/剔除 Compute Pass 通过 `InterlockedAdd` 在 GPU 侧实时算出并写入，随后立即供 `CS_DenoiseLDSPacked_113e2add`（`6d23364622418869dac8dae919206fde`）、`CS_TraceCheckerboard_c568be8a`（`6497e1581ce50123b860aae7c8ba3afd`）、`vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Vectorized_466256e5_Wrapped`（`40b353b4a749119569f7ad67d67f2932`）、`vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Scalarized_466256e5_Wrapped`（`489fa6032f235d7fa7a24ae56321ed52`）及 `fold_1d_4x` 间接计算 PSO 消费。由于 `X` 完全由 GPU 运行时动态生成（CPU 构建期与录制期均不可知），且上游生产者参数缓冲在多个非折叠与折叠消费者间复用，无法在构建期通过静态改 EXE 常数消除，故保留 1-thread GPU 参数限幅/2D 折叠计算管线 `Cs211GuardPipe::run_cs211_guard`（[cmdlist.rs](runtime/native/src/cmdlist.rs) 2 处、[mem_support.rs](runtime/native/src/mem_support.rs) 2 处，共 4 处标记）。
-- **第 35 轮 D3 只读消费者与生产者审计完成（2026-12-18，详见 [OI_011_D3_AUDIT.md](docs/native/OI_011_D3_AUDIT.md)）**：
+  2. **间接派发（`0x00094445` / `0x0248cbba` / `0x0248cd09` → `gta6_native_cl_exec_indirect`，4 处 `run_cs211_guard` 标记）**：当 `stride == 12`、`max_cnt == 1` 时，12 字节 `D3D12_DISPATCH_ARGUMENTS (X, 1, 1)` 位于 GPU `DEFAULT` 显存缓冲内，由同一命令列表上游的分类/剔除 Compute Pass 通过 `InterlockedAdd` 在 GPU 侧实时算出并写入，随后立即供 `CS_DenoiseLDSPacked_113e2add`（`6d23364622418869dac8dae919206fde`）、`CS_TraceCheckerboard_c568be8a`（`6497e1581ce50123b860aae7c8ba3afd`）、`vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Vectorized_466256e5_Wrapped`（`40b353b4a749119569f7ad67d67f2932`）、`vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Scalarized_466256e5_Wrapped`（`489fa6032f235d7fa7a24ae56321ed52`）及 `fold_1d_4x` 间接计算 PSO 消费。由于 `X` 完全由 GPU 运行时动态生成（CPU 构建期与录制期均不可知），且上游生产者参数缓冲在多个非折叠与折叠消费者间复用，无法在构建期通过静态改 EXE 常数消除，故保留 1-thread GPU 参数限幅/2D 折叠计算管线 `Cs211GuardPipe::run_cs211_guard`（[cmdlist.rs](file:///<workspace>) 2 处、[mem_support.rs](file:///<workspace>) 2 处，共 4 处标记）。
+- **第 35 轮 D3 只读消费者与生产者审计完成（2026-12-18，详见 [OI_011_D3_AUDIT.md](file:///<workspace>)）**：
   - 通过默认关闭开关 `GTA6_DIAG_R204_AUDIT=1` 完成 WARP 75s Debug+GBV + RX 9070 四路线（`coast_walk`/`drive`/`city_walk`/`newgame`，共 `15,530,475` 次计算 EI、`140,701` 次 `eiguard`）全量采集，**锁定 8 份受保护缓冲 / 11 个受保护槽位的精确生产者-消费者映射**；
   - **`direct_dispatch_fold_hits = 0`**（`any_yz = 0`）：确认 `water_shading:CS_Transmission_ce7846c1` 动态点 `0x02916c38 → 0x02916c95` 从不走直接 `Dispatch`，第 36 轮可直接删除 `cl_dispatch` 折叠分支（`0` 处直接 `Dispatch` EXE 补丁）；
   - **`unlisted_over65k_cs = 0`**：已知 11 键外 621 个 `UNLISTED` 计算 EI CS 全量归档（419 材质 `CS_RaytracingResolve` + 202 非材质跨 24 家族），均不与 11 个受保护槽位共槽且 4 路线 0 TDR / 0 D3D12 错；
   - **关键纠偏与第 36 轮方案锁定**：① 全部 11 个受保护槽位在槽级均无非折叠 1D 消费者冲突，但 DXIL 证实 GI (`6086e106`)、SR (`581dab2c`/`0d981141`/`1226dd44`) 与 ProjDecal (`d67829d2`) 用 `AtomicAdd(off+0, wave_cnt)` 作瓦片列表写索引 → 这 3 族走**模式 A `+16` 双槽（`AtomicMax` 写 `+16`、消费点仅 8 处 EXE `arg_offset += 16`）**，Shadowmask 两份独占 32B 缓冲（`7334bda1` 非原子 1-thread `RawBufferStore`）走**纯模式 B 原地折叠（0 EXE 补丁）**；② `water_shading` `pass=11` 锁定为 `CS_Transmission_ce7846c1`（`SR_buf_B_1+0x00`），`Water_buf_vol` 与 `SR_buf_A` 零折叠消费者无需改动；③ `108c1287`/`581dab2c` 共写 `SR_buf_C`（`CS_SpatialFilter*`），第 36 轮改写须按独立 UAV 句柄隔离 `SR_buf_C`；④ 顺带采得 **D5-a `pso_create_calls_total = 84,190–84,196` → `Tier 3 (>15,000: bg_prewarm_pool)`**。
 - **第 36 轮正式拆除与闭环验收（2026-12-18，`tag: pre-r36-r204`）**：
-  1. **离线着色器改写（[ei_fold.rs](tools/shader_compiler/gfx10_dxil/src/emit/ei_fold.rs) + [shader_compiler/src/main.rs](tools/shader_compiler/src/main.rs)）**：
+  1. **离线着色器改写（[ei_fold.rs](file:///<workspace>) + [shader_compiler/src/main.rs](file:///<workspace>)）**：
      - 9 个生产者 CS（Shadowmask `7334bda1` 模式 B 原地写 `+0=(ceil(X/4), 4, 1), +12=X`；GI `70e2fecb`/`6086e106`、SR+Water `108c1287`/`581dab2c`/`0d981141`/`1226dd44`、ProjDecal `5cc27812`/`d67829d2` 模式 A `+16` 双槽 Clear/Reset 写 `(0,4,1)` + 原子追加 `AtomicUMax(uav[off+16], (old + delta + 3) >> 2)`，严格按 `MAT` 偏移隔离 `SR_buf_C`）；
      - 11 个消费者 CS（原 7 个 `fold_1d_4x` + 原 4 个 `over_65k_content`）全部在离线 DXIL 中折叠 `GroupId.x = (GroupId.x << 2) | GroupId.y`（置 G6DX flag `0x08`）并加入线程组一致尾组早退 `if (linear_gid >= RawBufferLoad(t244, n_off)) return;`（9 个模式 A 读 `n_off=0`，2 个模式 B Shadowmask 读 `n_off=12`）；
      - 全量离线重建并部署 `assets/shaders.w64.dxil.pak` 与 `assets/shaders.w32.dxil.pak`（均为 `25,899/25,899 (100.00%)`，`TranslateErr=0, ValidateErr=0`），增量刷新 `build/pso_cache_w64_v5.bin` + `assets/pso_cache_w64_v5.bin`（精准 `new=20 / cached=2662 / stale_replaced=13 / failed=0`，`pso_prewarm --check` `2682/2682` & `101561/101561` 100% 命中）。
-  2. **构建期 EXE 补丁（[r2_04_patches.rs](tools/pe_relinker/src/r2_04_patches.rs)，合计 `+10` 条 → EXE 补丁总数 `1,194 -> 1,204`）**：
+  2. **构建期 EXE 补丁（[r2_04_patches.rs](file:///<workspace>)，合计 `+10` 条 → EXE 补丁总数 `1,194 -> 1,204`）**：
      - 8 条 pass 专属 `arg_offset` 补丁（`+0x00 -> +0x10` / `+0x20 -> +0x30`）：GI `0x0356faa0`/`0x0356fc26`、SR Opaque+Alpha `0x004d78cf`、Water pass=11 `0x02916eff`、ProjDecal Reduce `0x039e5f85`/`0x039e61f2`、ProjDecal Resolve `0x0151021c`/`0x01510542`（Shadowmask 0 条、直接 `Dispatch` 0 条）；
      - 2 条 Enhanced Barrier `state 0x06`（`INDIRECT_ARGUMENT`）补丁：`0x04e3a7a0`（Sync `0x800 -> 0x880`: `EXECUTE_INDIRECT | COMPUTE_SHADING`）与 `0x04e3a846`（Access `0x200 -> 0x280`: `INDIRECT_ARGUMENT | SHADER_RESOURCE`），使 11 个消费者在 `ExecuteIndirect` 期间通过标准 PC Root SRV `t244` 读取间接参数槽尾组上限 `N` 完全符合 D3D12 Enhanced Barrier 规范且零额外屏障。
   3. **整删运行时护栏与审计代码**：彻底删除 `run_cs211_guard`、`CS_GUARD_EI`、`Cs211GuardPipe`、`Cs211ClScratch`、`cs211_guard_pipe`、`cs211_scratch`、`cs211_fallback_scratch`、`fold_1d_4x`、`over_65k_content`、`need_ei_guard`、`diag_safe_indirect`、`diag_r204_audit`（整文件）、`Z_EI_GUARD_DISPATCHES`、`note_ei_guard`（全 `runtime/` 14 符号 grep = `0`），在 `cmdlist.rs` 中仅保留纯原生 PC Root SRV `slot 244`（`ei_arg_slot_va = arg_va + (arg_off & !0x1F)`）直绑 + `cl.ExecuteIndirect` 直发；`bridge_guard` `run_cs211_guard: 4 -> 0`、桥特征标记总数 `9 -> 5`、R2 剩余 `5 -> 4`。
@@ -317,7 +332,7 @@
 
 ## OI-012：[已解决 `c1f07aa`] 跨队列 `Write64BitValue` / `WaitOnAddress` 原生化 —— 彻底删除 `split_compute_cl_for_wait` 与全部 VB/IB/管线影子状态（`split_compute_cl_for_wait: 2 -> 0`、`vb_views/ib_view: 11 -> 0`）
 
-- **发现与核查阶段**：2026-12-08 第二轮删桥第 3 步（`tag: pre-native-cmd-and-sync`，对应 [REMAINING_BRIDGE.md](docs/native/REMAINING_BRIDGE.md) **R2-06**）；2026-12-12 第 3 轮 `7d4ee6f` 与第 4 轮曾将其扩大至 Direct CL 与 VB/IB 镜像（登记为 `BD-016`）；**2026-12-12 第 5 轮第一阶段提交 `c1f07aa` 彻底拆除**。
+- **发现与核查阶段**：2026-12-08 第二轮删桥第 3 步（`tag: pre-native-cmd-and-sync`，对应 [REMAINING_BRIDGE.md](file:///<workspace>) **R2-06**）；2026-12-12 第 3 轮 `7d4ee6f` 与第 4 轮曾将其扩大至 Direct CL 与 VB/IB 镜像（登记为 `BD-016`）；**2026-12-12 第 5 轮第一阶段提交 `c1f07aa` 彻底拆除**。
 - **已完成的分配处原生化（`WV_FENCES: 2 -> 0`）**：
   - 全 `.text` 交叉引用证明 `sga::CrossQueueSyncPoint` 拥有全 EXE 唯一的虚表 `0x061ece48`（仅在 `0x015de013` 引用）、唯一的分配函数 `0x015ddff0`（`0x015ddff9: mov ecx, 0x58`）、唯一的创建入口 `0x015ddf70 -> 0x015ddfa0`（41 处调用点）与唯一的虚析构 `0x056a6e40`（`0x056a6e76: mov edx, 0x58`）/ `0x024892b0`。
   - 通过 `pe_relinker` 构建期将对象分配与释放尺寸从 `0x58` 扩至 `0x60` 字节（`0x015ddff9`、`0x056a6e76`），在 `0x015ddf85` 分配时当场创建真实 PC `ID3D12Fence*` 存入内联槽位 `[sync_obj + 0x58]`，在 `0x056a6e63` / `0x024892b8` 析构时经 `retire_com` 延迟释放并归还 `0x024892d0` 128 槽空闲链表，在跨队列等待点 `0x04e39e69`（Gfx）与 `0x05207f19`（Comp）直接以 4B NOP 保留 `rdx = sync_obj` 传入同步点对象，**整套删除 `WV_FENCES` 哈希表、`wv_get_or_create_fence`、`wv_lookup_fence` 与 `rec_sig == 0` 跳过 `Wait`**。
@@ -332,17 +347,17 @@
 
 - **发现与解决阶段**：2026-12-08 第二轮删桥记入 `OI-013`；2026-12-09 阶段一（前置标签 `tag: pre-native-pc-textures`）完成全量离线 PC 归档转换、构建期 EXE 改写与运行时指纹桥删除。
 - **离线资产转换与构建期 EXE 改写实施**：
-  1. **原始 Xbox 文件 100% 只读保护**：全量审计 `<root>/GTA6.Xbox.v1.0.2.1-CYBERLEEK\` 下全部 22 个 `.rpf` 归档，确认仅 7 个归档（`textures.rpf` `4,604` 张、`data.rpf` `12,904` 张、`pack/story000_restofworld/story000_restofworld.rpf` `51` 张、`pack/shared_minigame000/shared_minigame000.rpf` `635` 张、`pack/core_restofworld/core_restofworld.rpf` `357` 张、`pack/story000/story000.rpf` `3,700` 张及 `levels.rpf`）含内嵌 `grcTexture`（其余 15 个 `.rpf` 为 `0` 张；57 个 `.ttpf` 此前已 100% 离线解块标记 `ETPF_PC_LINEAR_MARKER = 0x50`）。修正 `tools/rpf9_cooker` 对混合 `TBL_FILES + TBL_RSC + TBL_ENC` 归档（`data.rpf`）的逐条目保留加密数据与 BCn 对齐 mip 尺寸计算，从只读原盘转换写入全新临时文件 `.pc_tmp`、先断开 `assets/*.rpf` 的 NTFS 硬链接再原子重命名安装，原盘文件字节与时间戳 100% 未动。
+  1. **原始 Xbox 文件 100% 只读保护**：全量审计 `<local-assets>` 下全部 22 个 `.rpf` 归档，确认仅 7 个归档（`textures.rpf` `4,604` 张、`data.rpf` `12,904` 张、`pack/story000_restofworld/story000_restofworld.rpf` `51` 张、`pack/shared_minigame000/shared_minigame000.rpf` `635` 张、`pack/core_restofworld/core_restofworld.rpf` `357` 张、`pack/story000/story000.rpf` `3,700` 张及 `levels.rpf`）含内嵌 `grcTexture`（其余 15 个 `.rpf` 为 `0` 张；57 个 `.ttpf` 此前已 100% 离线解块标记 `ETPF_PC_LINEAR_MARKER = 0x50`）。修正 `tools/rpf9_cooker` 对混合 `TBL_FILES + TBL_RSC + TBL_ENC` 归档（`data.rpf`）的逐条目保留加密数据与 BCn 对齐 mip 尺寸计算，从只读原盘转换写入全新临时文件 `.pc_tmp`、先断开 `assets/*.rpf` 的 NTFS 硬链接再原子重命名安装，原盘文件字节与时间戳 100% 未动。
   2. **构建期改写 RPF9 签名校验唯一调用点 `0x008ec22c`（`0x028ce530` 原样保留于 HC-1）与修复 `SW_64KB_D` `.ttpf` `Case 3` 拦截**：全 `.text` 扫描证实 `0x028ce530`（RSA-2048 校验，无返回真假以外的任何副作用）在全 EXE 仅有唯一调用点 `0x008ec22c`（位于 `0x008ec210` TOC 挂载入口），`0x028ce530`、`0x006bd040`、`0x008ec350` 与 `0x00c63230` 全部保持原样且受 HC-1 硬保护；`rpf9_cooker` 在构建期对每个重打包 PC 归档（含顶层与嵌套 `.rpf`）按原 RSA-2048 覆盖的完全相同 4 段 TOC 字节区间（`0x01fb2380`：`toc[0x00..0x10]`、`toc[0x18..sig_off]`、`toc[sig_off+0x100..sz2]`、`toc[sz2..sz1]`）离线生成静态 SHA-256 清单 `pc_rpf9_signatures.tsv`；`pe_relinker` 仅改写 `0x008ec22c` 调用 `gta6_native_rpf9_verify_toc_or_rsa`——清单内归档现场计算同区间 SHA-256 比对（不一致返回失败拒绝挂载并写日志），不在清单内的原始归档照常调用未改动的 `0x028ce530` RSA-2048 校验；同时在 `image.rs` 将 `Case 4` 移至 `Case 3` 之前并在 `tex_stream_alloc_info` 识别 `SW_64KB_D`（`Swizzle(10)`）与 `PC_COOKED_LINEAR_FLAG`，修复全包 `39,283` 张 `SW_64KB_D` `.ttpf` 纹理此前被建成 0 映射空稀疏资源的问题。
-  3. **删除运行时桥代码**：从 [tex_cooked.rs](runtime/native/src/tex_cooked.rs) 整套删除 `RpfTexSidecar`（`rpf_textures_pc.pak` / `rpf_textures_fast.idx`）、`compute_xbox_tex_fast_key`（`2 -> 0`）、`lookup_sidecar_pc_linear`、`extract_sidecar_idx`（消除渲染线程二次 Zlib 解压）与 `stage_linear_fallback`（`2 -> 0`），`bridge_guard` 桥特征标记从 **`19` 降至 `15`**，未转换分块纹理 fallback 次数降至 **`0`**。
+  3. **删除运行时桥代码**：从 [tex_cooked.rs](file:///<workspace>) 整套删除 `RpfTexSidecar`（`rpf_textures_pc.pak` / `rpf_textures_fast.idx`）、`compute_xbox_tex_fast_key`（`2 -> 0`）、`lookup_sidecar_pc_linear`、`extract_sidecar_idx`（消除渲染线程二次 Zlib 解压）与 `stage_linear_fallback`（`2 -> 0`），`bridge_guard` 桥特征标记从 **`19` 降至 `15`**，未转换分块纹理 fallback 次数降至 **`0`**。
 
 ---
 
 ## OI-014：只读资产驱动的 PSO Stream `topology_type == 19`（Xbox `RectList`）与离线预生成 `RectList` GS 挂载识别（0 处桥标记）
 
-- **发现与核查阶段**：2026-12-08 第二轮删桥第 2～3 步（对应 [REMAINING_BRIDGE.md](docs/native/REMAINING_BRIDGE.md) **R2-10**）。
+- **发现与核查阶段**：2026-12-08 第二轮删桥第 2～3 步（对应 [REMAINING_BRIDGE.md](file:///<workspace>) **R2-10**）。
 - **已删除的上游与运行时转换**：
-  - 第 29 步已删除 [pipeline.rs](runtime/native/src/pipeline.rs) 与 `pso_prewarm` 中的 `pc_dxgi_format` 格式转换；
+  - 第 29 步已删除 [pipeline.rs](file:///<workspace>) 与 `pso_prewarm` 中的 `pc_dxgi_format` 格式转换；
   - 第 30 步已在 EXE 唯一 `IASetPrimitiveTopology` 调用点 `0x0003258a` 构建期静态将 `D3D_PRIMITIVE_TOPOLOGY_RECTLIST (17)` 改写为 `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST (4)`，并删除 `cmdlist.rs` 运行时 `if topo == 17` 分支。
 - **PSO Stream 中保留 `topology_type == 19` 识别的技术原因**：
   - PC D3D12 硬件光栅化器无 Xbox 3 顶点屏幕对齐矩形原语（`RECTLIST`）；离线着色器编译器 `gfx10_dxil` 已在离线编译 `assets/shaders.dxil.pak` 时为所有全屏 3 顶点矩形 VS 预编译了配套离线 Geometry Shader（输入 `triangle` 3 个角点、输出 `TriangleStream` 2 个三角形补齐第 4 顶点）。
@@ -374,7 +389,7 @@
 
 ## OI-016：RAGE 静态世界/室内流送 `core_bvh4.rpf`（`Rehydrate`）与静态/动态网格 BLAS 几何输入采用 Xbox 专有格式（`IndexFormat = 53` Meshlet 压缩索引、`StrideInBytes | 0x8000` 双面绕序位、`VertexFormat = 16` `-32B` 头量化坐标）且与光栅/GI 材质着色器共用原始缓冲
 
-- **发现与取证阶段**：2026-12-10 原生光追 GI（`tag: pre-native-rt-gi`）前置设计与全路径反汇编取证（参见 [RT_NATIVE.md](docs/native/RT_NATIVE.md) §2.3.5）。
+- **发现与取证阶段**：2026-12-10 原生光追 GI（`tag: pre-native-rt-gi`）前置设计与全路径反汇编取证（参见 [RT_NATIVE.md](file:///<workspace>) §2.3.5）。
 - **静态反汇编与只读原盘归档审计证据**：
   1. **静态世界与室内 BLAS 不调用实时 `Build`，而是流送 `core_bvh4.rpf` 预烘烤 Xbox RDNA2 BVH4 树调用 `RehydrateRaytracingAccelerationStructureBatched2X`**：
      - 只读原盘 `rpf9_cooker audit` 实测：`pack/core_bvh4/core_bvh4.rpf`（磁盘 `7.91 GB`，`1,286` 个嵌套归档，另加 `shared_minigame000_bvh4.rpf` `59.1 MB`）包含 **`293,938` 个专有 BVH4 RSC 资源**（`Ver 15 = 249,207`、`Ver 17 = 22,430`、`Ver 16 = 22,301`），解压后 Graphics 段总计 **`129.87 GB`** 的预烘烤 Xbox RDNA2 BVH4 二进制节点树。
@@ -390,7 +405,7 @@
        - PC D3D12 中 `DXGI_FORMAT(16)` 是二维浮点 `DXGI_FORMAT_R32G32_FLOAT`（`Z = 0` 且无 `-32B` 头），且 `sga::Buffer::Init`（`buffer.rs:1410`）仅把 `[vb_ptr .. vb_ptr + byte_size)` 上传进 GPU `DEFAULT` 缓冲。
      - **原 RSC8 缓冲不可原地覆盖，且图元/绕序须 1:1 严格对齐**：
        - 只读原盘 `levels.rpf`（磁盘 `84.26 GB`，含 `162,399` 个 `Ver 2` `#dr`、`50,802` 个 `Ver 3` `#dd`、`22,379` 个 `Ver 4` `#ft`，解压 Graphics 段 `108.82 GB`）、`story000.rpf`（`19.17 GB`）、`packs.rpf`（`4.58 GB`）中的原始 8B `vb` 与 Meshlet `packed` 缓冲被全部光栅化 `MS_*`/`VS_*` 着色器及 GI 材质求值着色器（`T4 + 0x260`，按 `CommittedInstanceContributionToHitGroupIndex() + CommittedGeometryIndex()` 与 `CommittedPrimitiveIndex()`、`CommittedTriangleBarycentrics()` 插值 UV/法线）直接读取，不能原地替换，且 PC BLAS 的 `GeometryIndex`、`PrimitiveIndex` 与三角形三顶点顺序必须与 `IndexFormat = 53` + `Stride | 0x8000` 完全一致。
-- **架构合规判定（[AGENTS.md](AGENTS.md) §1 vs §2）**：
+- **架构合规判定（[AGENTS.md](file:///<workspace>) §1 vs §2）**：
   - `larp`（`crates/larp-gpu/src/rt.rs:3026-3089, 3840-3988`）在每次运行时 `Build` / `Rehydrate` 时拦截 `IndexFormat = 53` 与 `VertexFormat = 16`，从 CPU 读 `[vb_cpu - 32]` 并派发 `DECODE` / `POSITIONS` 计算着色器实时解码为临时 `R16_UINT` / `R32G32B32_FLOAT` 缓冲，再用 `MAP` + `INSTANCES` 二分查找着色器运行时翻译实例里的 Xbox BLAS 地址。
   - 按 `AGENTS.md` §1 口诀（“运行时收到 Xbox 格式/地址，再把它转换成 PC 的东西——就是桥”）：
     - **地址与实例侧已可 100% 零翻译原生化**：通过构建期替换 `0x056abf90`/`0x00bfafb0` + 流送加载期向 `[drawable_bvh + 0x20]` 直存真实 PC `DEFAULT` BLAS GPU VA + 构建期改 `0x055aceff` 掩码，**完全不需要 `MAP` 地址表与 `INSTANCES` 实例地址翻译着色器**；21 个 GI 着色器也可 100% 离线翻译为标准 DXIL `RayQuery`（且 `0 / 21` 读叶节点顶点，无需 `R-04` 旁路缓冲）。
@@ -407,7 +422,7 @@
 
 ## OI-017：PC DXR 1.1 不透明加速结构无叶节点原始三角形顶点暴露导致离线 `RayQuery` 需 `R-04` 旁表（`t243`/`t244..t247` 与 `sys_raw_srv_for_pc_buffer_va`，`bridge_guard` 2 处标记）
 
-- **发现与建账阶段**：2026-12-12 第 5 轮第一阶段全量桥审计（[BRIDGE_INVENTORY.md](docs/native/BRIDGE_INVENTORY.md) §2），原未建账于 `OPEN_ISSUES.md`，现正式建账。
+- **发现与建账阶段**：2026-12-12 第 5 轮第一阶段全量桥审计（[BRIDGE_INVENTORY.md](file:///<workspace>) §2），原未建账于 `OPEN_ISSUES.md`，现正式建账。
 - **硬件与着色器约束**：Xbox Series 部分 RDNA2 光追着色器（如 `sr_tracing` 反射、`rtdirectionalshadows`、`GpuParticleCollision`）在命中三角形后直接用 `global_load_*` 从 BVH4 叶节点读取命中三角形的 3 个原始顶点坐标以计算几何法线与精确命中位置；而 PC D3D12 DXR 1.1（SM 6.6 `RayQuery`）加速结构对着色器完全不透明，不提供 `CommittedTriangleVertices` 指令。因此离线着色器编译器在 `e2a310c` 生成了标准 `RayQuery` + `R-04` 旁表查找（`t243` `BlasGeomMetaArena`、`t244..t247` `InstMetaRing`）。
 - **第 5 轮已消除的运行时查找与剩余部分**：
   - `500bb98` 已彻底删除 `tlas_write_instance_desc` 中的 `buffer::gpu_va_for_cpu_upload_ptr` CPU→GPU VA 范围扫描（`0x0007586d` 改直传 `map_ctx` 读取 `[[map_ctx+0x30]+0x38]` 真实 PC GPU VA，`grep = 0`）；
@@ -418,15 +433,15 @@
 
 ## OI-018：`BIG0` 动态常量缓冲绑定（`0x04da8e40` / `0x04e6cdf0`）交接版仍有 `resolve_cbv_base_off`（3 处标记）
 
-- **发现与建账阶段**：2026-12-12 第 5 轮第一阶段全量桥审计（[BRIDGE_INVENTORY.md](docs/native/BRIDGE_INVENTORY.md) §2），正式建账。
-- **实码证据**：[big0.rs](runtime/native/src/big0.rs) 中 `gta6_native_set_big0_cbv_gfx`（替 `0x04da8e40`）与 `gta6_native_set_big0_cbv_comp`（替 `0x04e6cdf0`）每次绘制调用 `resolve_cbv_base_off`（`bridge_guard` 3 处标记），在运行时判断传入指针落在 `BIG0` CPU 映射区、`BIG0` GPU VA 区还是非 `BIG0` 区（回退写 NULL Raw SRV）。
+- **发现与建账阶段**：2026-12-12 第 5 轮第一阶段全量桥审计（[BRIDGE_INVENTORY.md](file:///<workspace>) §2），正式建账。
+- **实码证据**：[big0.rs](file:///<workspace>) 中 `gta6_native_set_big0_cbv_gfx`（替 `0x04da8e40`）与 `gta6_native_set_big0_cbv_comp`（替 `0x04e6cdf0`）每次绘制调用 `resolve_cbv_base_off`（`bridge_guard` 3 处标记），在运行时判断传入指针落在 `BIG0` CPU 映射区、`BIG0` GPU VA 区还是非 `BIG0` 区（回退写 NULL Raw SRV）。
 - **第 6 轮证据**：`0x04da8e30 / 04e6cdc0` 分别有 15 / 6 个直接引用。下层从 `[075df140]` 取映射基址算偏移，4 处内联 CBV 写入已有资源和偏移。候选 `7c40876` 删除歧义判断与空视图兜底。#01 市区通过，但组合候选 #13 未过性能门槛，因此交接未纳入，需单独复验。
 
 ## [已修复 `9346079`] 水面方块彩色光点（第 11 轮暂停，第 15 轮 2026-12-14 修复）
 
 - **修复提交**：`9346079`（类别：原生后端，2026-12-14 第 15 轮）。
 - **根因**：pass 103 半分辨率水体体积光纯 UAV 纹理 `#146`（1280×720、`R11G11B10_FLOAT`，写入者 `water_shading:CS_TransmissionVolumetrics_Tiled_LocalLights_ff333313_Wrapped` `7099a57f`）在 RenderGraph Tier 2 统一别名堆上与任意 `ALLOW_RENDER_TARGET` 纹理（默认布局下为 `#610`，第 11 轮 `r11_14_class` 布局下为 RT+UAV `#192`）发生显存重叠时，即便具备完整跨队列 fence 串行化、`DISCARD` 激活屏障与激活清零，仍在写入后残留 `8×4`（128 B 硬件压缩/DCC 块粒度）坏值（如 `(12672, 60416, 448)`），经 `#148` 合成与 TAA 后放大为水面/远岸方块彩块。核对 `7099a57f` 确认第 9/12 轮未改变该 CS 语义（第 15 轮 `SARC0000` 固定机位修前仍稳定复现 `35/0、36/0、56/0`）。
-- **原生修复与验证**：在 [rg_pool.rs](runtime/native/src/rg_pool.rs) 中将 Tier 2 RenderGraph 别名池的 RT/DS 纹理独立放入标准 `D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES` 堆（桶 2），缓冲与非 RT/DS 纹理（含 `#146`）继续在 `D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES` 堆（桶 0）内混用复用（`placed=641/641`，别名池由 704 MiB 增至 744.1 MiB，仍较未别名 3,375.6 MiB 节省 2,631.6 MiB；不按显卡厂商分支、零桥、无钳位）。WARP 75s Debug+GBV 零错误；真卡 `SARC0000` 双机位修前 3 次（`r15_06..08`：`35/0、36/0、56/0`，合计 127 块）→ 修后 3 次（`r15_19..21`：`0/0、0/0、0/0`，120/120 帧全部 0 块；对照图 [water_pre_vs_post.png](../../build/runs/r15/water_pre_vs_post.png)），且 `r15_25_water_reg` 岸边/桥面/浅水/深水四站均无异常。详见 PROGRESS 第 15 轮。
+- **原生修复与验证**：在 [rg_pool.rs](file:///<workspace>) 中将 Tier 2 RenderGraph 别名池的 RT/DS 纹理独立放入标准 `D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES` 堆（桶 2），缓冲与非 RT/DS 纹理（含 `#146`）继续在 `D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES` 堆（桶 0）内混用复用（`placed=641/641`，别名池由 704 MiB 增至 744.1 MiB，仍较未别名 3,375.6 MiB 节省 2,631.6 MiB；不按显卡厂商分支、零桥、无钳位）。WARP 75s Debug+GBV 零错误；真卡 `SARC0000` 双机位修前 3 次（`r15_06..08`：`35/0、36/0、56/0`，合计 127 块）→ 修后 3 次（`r15_19..21`：`0/0、0/0、0/0`，120/120 帧全部 0 块；对照图 [water_pre_vs_post.png](../../build/runs/r15/water_pre_vs_post.png)），且 `r15_25_water_reg` 岸边/桥面/浅水/深水四站均无异常。详见 PROGRESS 第 15 轮。
 
 ## 第 12 轮：NVIDIA 实机待朋友反馈（2026-12-13）
 
@@ -500,7 +515,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ## 第 33 轮补：`img_destroy` DS 特殊分支未验证双释放风险（2026-12-18）
 
-- **位置**：[image.rs](runtime/native/src/image.rs#L2806-L2818)（未登记纹理回退路径）。
+- **位置**：[image.rs](file:///<workspace>)（未登记纹理回退路径）。
 - **原件反汇编事实（`game_scarlett_master.exe.bak` `0x04fb0460..0x04fb0537`）**：
   - 当 `(usage_flags & 0x40) != 0 && (mem_flags & 4) != 0 && (flags_45 & 4) != 0` 时，原版 `0x04fb04e8..0x04fb0500` 调用 `0x04fd2940([img+0x18], [img+0x20])` 并将返回值传入 `api-ms-win-core-memory-l1-1-0.dll!VirtualFree(p, 0, MEM_RELEASE)`（IAT `0x06793a70`）；
   - 紧随其后的 `0x04fb0506` 为 `jmp 0x4fb04b7`（**并非直接返回**），继续调用 `0x04fb0540`（`sga::Image::ReleaseParts`，内部经 `0x001086b0` `free_mem` 释放由 `0x04ecc8f0` 取得的 `parts.mem_ptr`）。
@@ -526,7 +541,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 - **其余已核对一致项（`game_scarlett_master.exe.bak` vs 设计 §5）**：`create_root_sig_0xfa09f0`、`build_default_rs_0x247fc40`、`load_shader_0x86f8e0`（10 调用方）、`link_program_0x2476d40`、`gfx_prog_init_rs`（`0x02476e20`）、`comp_prog_init_rs`（`0x00f9f650`）、`0x0086f2e3`（`0x18→0x19`）、`0x0086f86f`（`0x17→0x18`）、`0x0086f475`/`0x0086f485`、`0x01819538`（`0x158` B）、`0x011bc929`（`0x50` B）、`0x00033390`（`+0x1f0`）、`.rdata 0x061edaf0`（`19→3`）、`0x02479a59`/`0x0247fe39`、`0x000327b6`/`0x000327c5`/`0x0248c33b`/`0x0248c373`/`0x0248c72e`/`0x0248c74a`、释放点 `0x02482cec`/`0x02482dc4`/`0x024832ea`/`0x0247fe7b` 以及 PC D3D12 vtable 偏移（`+0x58/+0x80/+0x178/+0xc8/+0xe8/+0xf0/+0x1f0`）全部一致。
 - **根视图上限复核**：manifest 12,341 Gfx/Mesh 程序 `root_srv` `{0: 1946, 1: 10395}`（上限 1），`w64` CS 2,682 程序 `{0: 2562, 1: 81, 2: 25, 3: 8, 4: 3, 6: 3}`（上限 6，`cbv=0, uav=0`），`cook-shaders` 对全量 `SGD0`+`SGD2`+manifest+embedded 加硬断言 `<= 6`。
-- **原件硬链接警示**：`<repo>/assets\shaders.rpf` 与只读原盘 `<root>/GTA6.Xbox.v1.0.2.1-CYBERLEEK\shaders.rpf` 为 **NTFS HardLink**！安装 cooked 文件前必须先写临时新文件、`unlink` `assets/shaders.rpf`，再重命名安装，严禁原地写。
+- **原件硬链接警示**：`<workspace>` 与只读原盘 `<local-assets>` 为 **NTFS HardLink**！安装 cooked 文件前必须先写临时新文件、`unlink` `assets/shaders.rpf`，再重命名安装，严禁原地写。
 - **Step 1 实测补充（`pso_stream_key.rs` 磁盘键 + `Sh#2` 双 wave 一致性）**：
   - **PSO 磁盘缓存键**：反汇编 `0x00b5a5d0` + `0x011bc690`/`0x011bca50`/`0x01819290`/`0x053c46eb`/`0x075a4870` 证实 `gfx_pso_manifest.tsv.gz` 不含 RAGE 内部 `sga::VertexDecl` 52 槽位掩码及 `0x075a4870` 表，故无法离线重建 `[rsi+0x28]`。取舍：运行时 `PSO_SLOTS` RAM 快路径按 RAGE `[rsi+0x28]`/`[rsi+0x18]`（`u64`）索引（保留 R39 `PsoSlotEntry { val, load_lock }`）；`ID3D12PipelineLibrary1` 磁盘缓存 `v6`（`runtime/native` 与 `tools/pso_prewarm` 共用 `runtime/native/src/pso_stream_key.rs`）按 PC `D3D12_PIPELINE_STATE_STREAM_DESC` / CS DXIL 规范化 128-bit `blake3` 哈希（剔除 COM `RootSig*` 指针）索引。
   - **内嵌 `Sh#2` 双 wave 差异**：`Sh#1` (`embedded_sh0`) 的 w64/w32 SHA-256 完全一致；`Sh#2` (`embedded_sh1`) 中 `TextPS_Sdf_deee7a46_Wrapped` 在 w64（4,307 B）与 w32（4,463 B）字节不同，经 `dxc -dumpbin` 核实二者元数据完全相同（无 `dx.waveSize` 限制，仅用 SM 6.6 `QuadReadLaneAt`）。因此 `.gta6pc` 统一嵌入 `embedded_sh0_w64.bin` / `embedded_sh1_w64.bin`，`cook-shaders` 构建 `shaders.w32.rpf` 时传入 `--emb-dxil-pak shaders.w64.dxil.pak`，保证双 wave `G6PR` 均精确匹配内嵌哈希。
@@ -668,7 +683,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - **单帧抓包定性证据（`build/runs/r_black_rock/{mark002_pixel_cap_fr,mark002_pixel_cap_depth}/pixel_cap/`）**：
      - 深度预通（`DEPTH_ONLY`，`seq=4`，`d_idx=13..16`，`t3=0x4a01e1800 / 0x4a0259300 / 0x4a026bd00 / 0x4a0274300`）由非细分 `MS_VS_Transform_PositionOnly_bda55aba_Wrapped`（`ff93e0cf...`）正常写入 3D 深度（`P0_upper_black=0.00606`、`P1_lower_black=0.01005`、`P2_left_sheen=0.00891`、`Stencil=0x00`）；
      - G-Buffer 阶段（`GBUF`，`seq=16`，`ord=13..16`，`rtv_cnt=6`，`bp_id=60127`）同批 4 条 draw 使用 `MST_DS_TerrainTransform_81e6aabb_Wrapped`（`a55b048b...`）+ `PS_TexturedDeferred_11edf958_Wrapped`（`ba21e916...`）经 `ExecuteIndirect(DispatchMesh)` 提交，但整个黑岩足迹 4 张 MRT（`MRT0..MRT3`）全保持 `0x00000000`（邻近非细分 `P3_norm_boulder` / `P4_norm_stones` / `P5_norm_gravel` 由常规 `MS_VS_Transform*` 正常写入 G-Buffer；`P2_left_sheen` 仅被后续水体 pass 覆写呈暗绿反光）。
-   - **原始 Xbox 1.0.2.1 只读二进制证据（`<workspace>/ref\xbox_clean_1021_view\shaders.rpf`）**：
+   - **原始 Xbox 1.0.2.1 只读二进制证据（`<workspace-root>\ref\xbox_clean_1021_view\shaders.rpf`）**：
      - 唯一间接参数生产计算着色器 `meshlet_tessellation:CS_CalcChunkOffsets_bef0f0d3_Wrapped`（key `361772dcd2da74d851a222fca85492f5`）原盘 RDNA2 ISA：`0x01c4: v_mov_b32 v5, 0`、`0x01c8: v_mov_b32 v6, 0`、`0x0224: v_add3_u32 v4, v7, v4, v9`、`0x022c: v_mov_b32 v7, 0`、`0x024c: buffer_store_dwordx4 v[4:7], v18, s[0:3], 0 offen`（对应 DXIL `RawBufferStore(..., i32 %115, i32 0, i32 0, i32 0, i8 15, i32 4)`）。
      - Xbox Series X 的间接 `DispatchMesh` 为 1D 分派且忽略 Y/Z；标准 PC D3D12 按 `ThreadGroupCountX * ThreadGroupCountY * ThreadGroupCountZ` 分派，导致 `(X, 0, 0)` 执行 `0` 个网格线程组，整类曲面细分岩石/地形 G-Buffer 全未绘制。全仓扫描全部 301 个间接/细分/剔除 CS 确证 `361772dc` 为唯一写 `(X, 0, 0)` 的 `DispatchMesh` 生产者。
    - **纯离线零桥修复与回归验证（回滚 tag `pre-black-rock-capture` = `628f07d`，提交 `56d553e`）**：
@@ -756,7 +771,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-24 租机 RTX 4060 Ti 16 GB 实机闭环登记（完整证据 `<root>/证据_租机4060ti_20261224\ANALYSIS_4060TI.md`）
+## 2026-12-24 租机 RTX 4060 Ti 16 GB 实机闭环登记（完整证据 `<local-assets>`）
 
 1. **[已真机实锤并闭环] NVIDIA 跨进程 PSO 缓存不复用 / 首次加载重编长尾与 `DXCache\*.toc` 落盘**：
    - 详见 [`PSO_PREWARM_REAL_EXE.md`](PSO_PREWARM_REAL_EXE.md) §9。通过 `RTS0_PRECREATE_DETERMINISTIC`（`0..558` 确定性预创建）、Wave 匹配 `pso_hot_seed_w{wave}_v6.bin`、干净退出 `ExitProcess(0)` 与 `NV_PerDriver_DXCache` 观测，RTX 4060 Ti 全量预热后独立自检 `120/120 PASS_FAST`（`DXCache +0.00 MiB`），冷启锚点 `fg_disk_hit` 由 `1,109 / 55,241 ms` 降至 `5 / 41.8 ms`（`-99.92%`）、启动 `84.7 s → 44.9 s`，热启启动 `39.7 s`、全程 `fg_disk_hit = 9 / 241.2 ms`、`cold_compile = 0`。
@@ -768,7 +783,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ---
 
-## 2026-12-24 玩家 5 项键鼠反馈修复登记（`<root>/证据_键鼠反馈_20261224\键鼠反馈.zip`，`0.0.10` / 回滚 tag `pre-kbm-fix = 7ff5a97`）
+## 2026-12-24 玩家 5 项键鼠反馈修复登记（`<local-assets>`，`0.0.10` / 回滚 tag `pre-kbm-fix = 7ff5a97`）
 
 1. **[已修复并通过单测 + WARP + RX 9070 隔离桌面实证，待玩家可见桌面对应存档点最终手测确认] 5 项键鼠问题全量修复（详证见 [`KBM_IMPL.md`](KBM_IMPL.md) §11）**：
    - ① **家里长按 `Esc` 关电视误触发休息**：`SharedKeyLogic::eval_esc_dispatch` 按 `data.rpf P` 尊重 `460 INPUT_QUIT` 原生 `1000ms` 长按修饰符、固定镜头优先 `650` 并在上下文签名变化时锁存「必须松手」，同步修正 `831`、`211` 与 `UNNAMED_P_DIGITAL_FALLBACKS` 错位映射；
@@ -1115,7 +1130,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 1. **[未接入物理 Xbox 手柄摇杆实操]**：本机未物理插入 Xbox 手柄，无法做物理手柄摇杆推拉点火手测；Xbox 手柄模式 100% 原生透传（`0x036f1e10` / `0x036f2920` / `0x036f3660` / `0x036f36b0`）及双半圆 HUD `(L►)/(◄R)` 实时热切已由代码审查、单元测试（`67/67 PASS`）及 RX 9070 `r11_after_hotwire_v7`（`PAD_ACTIVE` 实机切至 `hotwire_gamepad_passthrough` + `hotwire_hud_show mode=xbox_native` 截图 `out_f30946_t46.4s.png`）交叉验证；物理手柄实操与英文语言环境下的左上角英文文案 `"Hold [R] to hotwire the vehicle."` 留待合入发版前或手测复核（英文分支已由 `test_hotwire_help_text_override_kbm_and_gamepad` 单测覆盖）。
 2. **[按本轮定向验收范围未重跑非相关重型回归]**：本轮改动仅涉 `runtime/platform/src/{pc_kbm.rs,pc_kbm_icons.rs,pc_settings_ui.rs}`、`gta6_platform.def` 与 `tools/pe_relinker/src/main.rs` 5 处逻辑/UI 补丁（`runtime/native/` 与 `tools/shader_compiler/` 0 行改动），按《GPU队列纪律》与任务要求未重跑无关的 2560×1440 30 s 稳态全路线、固定回归帧 `"是为了我妈才偷的"` 与 Wave32 WARP 75 s；上述全量回归与跨卡复测留待主窗口合入 `master` 发版前统一验收。
 3. **[非偷车单摇杆门锁/保险箱（`type 1..4, 7..10`）实机存档缺口]**：本地存档库无单摇杆撬门/保险箱存档，本轮已确认 `type != 5 && type != 6` 100% 走原单摇杆路径且图标保留 `Mouse_LMB`（`840..=841`、`0x54be5b81`）并通过单测回归，未做实体门锁场景实机抓拍。
-4. **[分支状态]**：所有改动仅提交在独立工作树 `<worktree>/` 分支 `fix/kbm-r11`（回滚 tag `pre-kbm-r11 = 5397e5e`），尚未合入 `master`、未推远端、未发版。
+4. **[分支状态]**：所有改动仅提交在独立工作树 `<workspace>` 分支 `fix/kbm-r11`（回滚 tag `pre-kbm-r11 = 5397e5e`），尚未合入 `master`、未推远端、未发版。
 
 ---
 
@@ -1185,7 +1200,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 ## 2026-12-27 超分/画质 Phase 3（分支 `features/upscale-settings-design`，未合入 `master`）诚实未证实项与收口边界（详证见 [`UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md`](UPSCALE_FRAMEGEN_SETTINGS_DESIGN.md) §D.7）
 
 1. **[本 Xbox 开发版无独立标题主菜单设置页，仅实测 3D 暂停菜单入口]**：
-   - `r3c_main_menu_probe`、`r3c_main_menu_after_signin` 与 `r3b_clean_first_run`（`out_f22925_t17.5s.png`）截屏实证：本 Xbox Series X 开发版（`930.048.020`）在账号登录提示（`选择账户 [Y] <user> [ENTER]`）确认后直接载入 3D 剧情，无独立前导主菜单；且暂停菜单 `游戏` 子项仅有 `保存游戏 / 加载游戏 / 新游戏`，无 `"退出至标题界面"`。因此本轮仅在 3D 暂停菜单 `设置 → 显示` 完整实测（底层复接全局 `SettingsMenuDataProvider`，若其他构建含主菜单设置页将天然共用同一套实现）。
+   - `r3c_main_menu_probe`、`r3c_main_menu_after_signin` 与 `r3b_clean_first_run`（`out_f22925_t17.5s.png`）截屏实证：本 Xbox Series X 开发版（`930.048.020`）在账号登录提示（`选择账户 [Y] <local-user> [ENTER]`）确认后直接载入 3D 剧情，无独立前导主菜单；且暂停菜单 `游戏` 子项仅有 `保存游戏 / 加载游戏 / 新游戏`，无 `"退出至标题界面"`。因此本轮仅在 3D 暂停菜单 `设置 → 显示` 完整实测（底层复接全局 `SettingsMenuDataProvider`，若其他构建含主菜单设置页将天然共用同一套实现）。
 2. **[25 项 `Restart-Only` 运行期边界（遵循 `§D.5.2` 安全阀）]**：
    - 5 项启动池（`bvh_quality`/`ped_prop_max_texture_quality`/`vehicle_max_texture_quality`/`vehicle_hd_count`/`weapon_max_texture_quality`）+ 2 项光追阴影初始化项（`rt_dir_shad`/`rt_loc_shad`）+ 3 项毛发预算/曲面细分项（`hair_gpu_memory_budget`/`water_tessellation_quality`/`tree_tessellation_enabled`）+ 15 项尚未逐项完成运行期帧重建压测的 `NeedsReset (0x022448c0)` 字段当前统一标记为 `需重启游戏`，运行期由 `IN_LIVE_RUNTIME_APPLY` + `present::current_frame() > 0` 禁止写入活体 `CSettings`（保存 `settings.json` v2 后冷启动 100% 生效）。初版 `r2_gfx_live_debug_v2` 曾暴露在未隔离时运行期直写启动表项导致退暂停于 `doomsday.exe+0x4eab97e` 访问违规，隔离后 `r2_gfx_live_debug_v3` 与 `r3a` 全程 0 崩溃、`D3D12_DEBUG_SUMMARY: total=0`。后续若需将 15 项 `NeedsReset` 逐项开放运行期热切，须逐项通过 `GTA6_D3D12_DEBUG=1` 连续压测后再放宽。
 3. **[Phase 4 已收口 `129` 条 `Ultra*` 冷编 PSO 入清单与随包热集，干净首局冷编由 `129 → 1 (0.1 ms)`]**：
@@ -1224,7 +1239,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ## 2026-12-26 Mod 系统 Phase 2（独立分支 `features/mods-design` `04d0194`，tag `pre-mods-phase2` = `3da2117`，未合入 `master`）诚实未实测与阶段边界
 
-1. **[启动直入 3D 故事模式与共享 `SettingsMenuDataProvider` 入口边界]**：GTA VI Xbox Series `v1.0.2.1` 当前流程在账户选择页（`选择账户 [Y] | <user> [ENTER]`）按下确认后直接载入 3D 故事模式，不存在独立于 3D 之外的二级主菜单“设置”落脚页；但全 EXE 仅存在唯一共享的 `SettingsMenuDataProvider`（`0x02350ee0 -> 0x023512b0 -> 0x023a5490 -> 0x023a5590`），任何原版设置入口（含暂停菜单 `设置`）均自动呈现原生 `MOD 管理` 顶栏页签。若用户在进 3D 前即因问题 Mod 崩溃，须使用已实证的 `--no-mods` / `GTA6_NO_MODS=1` 安全模式进入 3D 后打开暂停菜单 `设置 -> MOD 管理` 禁用或卸载（连续 2 次故障亦会自动隔离并跳过）。
+1. **[启动直入 3D 故事模式与共享 `SettingsMenuDataProvider` 入口边界]**：GTA VI Xbox Series `v1.0.2.1` 当前流程在账户选择页（`选择账户 [Y] | <local-user> [ENTER]`）按下确认后直接载入 3D 故事模式，不存在独立于 3D 之外的二级主菜单“设置”落脚页；但全 EXE 仅存在唯一共享的 `SettingsMenuDataProvider`（`0x02350ee0 -> 0x023512b0 -> 0x023a5490 -> 0x023a5590`），任何原版设置入口（含暂停菜单 `设置`）均自动呈现原生 `MOD 管理` 顶栏页签。若用户在进 3D 前即因问题 Mod 崩溃，须使用已实证的 `--no-mods` / `GTA6_NO_MODS=1` 安全模式进入 3D 后打开暂停菜单 `设置 -> MOD 管理` 禁用或卸载（连续 2 次故障亦会自动隔离并跳过）。
 2. **[未处理后台线程硬崩溃归因的真卡实弹边界]**：SEH 边界内故障（`mod_fault_test` `0xC0000005`）的连续 2 次自动隔离、重启跳过与双路径解除隔离均已在 RX 9070 实机全链验证；而 Mod 私有后台线程绕过 SEH 的未处理异常归因（`diagnostic_crash_handler` 查 `MOD_RANGE_SLOTS` 写 `<state_path>.blame` → 下次启动合并并隔离）目前通过 Rust 单测 `pc_mods::tests::test_phase2_crash_blame_auto_quarantine_and_unquarantine` 覆盖，未在真卡上刻意让游戏进程以未处理异常强退实测。
 3. **[非回归 5 趟与最终 3 处 `DoesTextLabelExist*` 补丁的先后关系]**：5 趟 1440p 1:1 稳态非回归（`p2_nomod_*` + `p2_mod_hello_city_1209`）跑于追加 3 处 `CText::LookupInner (0x0375d280)` 补丁之前（`1,427` 补丁版，`protected_rvas=1423`）；追加该 3 处纯 UI 文本查询补丁后的最终 `1,430` 补丁版（`protected_rvas=1426`, `doomsday.exe` `FAF4E0F3...F11A`）已完整通过 2-pass 逐字节一致、`221/221` 单测、`bridge_guard EXIT 0`、最终 Wave32 WARP 75 s Debug+GBV `total=0` 及全部 5 趟 RX 9070 1440p 1:1 UI/生命周期/安全模式 E2E（且 `git diff pre-mods-phase2..HEAD -- runtime/native/` 为 0 行，零渲染管线改动）。非回归单趟录得 `p2_nomod_city_1209` 1 次非 PSO 宿主机毛刺（`max 94.66 ms`）与 `city_2148`/`drive_real` 单趟波动（`16.92 / 18.68 ms`），`master` 既有 §4 `drive_real` 与 1% low 差距未变更。
 4. **[Phase 3/4 刻意未实施与跨卡边界]**：
@@ -1253,7 +1268,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - **P0（ASLR 静默失效导致 `vmhook1..4` 全败）**：Phase 3 `dc9c0b8` 在 `.reloc` 末尾 `.tls (0x0af3e000)` 之后直接追加 `.retplne (0x0af3c000)` 破坏升序页序，致 Windows 内核关闭 ASLR 把 `doomsday.exe` 钉死在 `0x140000000`、`[0x100000000..0x140000000)` 0 个 64 KiB 空闲槽、`vmhook1_ok=0`、`vmhook2_ok=0`、`wallet` 连续 43 次失败。提交 `bd04579` 修复 `.reloc` 严格升序页合并后，RX 9070 `rx9070_ws_after_fix` + `rx9070_ws_hotrestart` 实证 `doomsday.exe = 0x7ff7dd4a0000`（`15,998` 个 64 KiB 空闲槽）、`ws_forge.log` 原声记录 **`gamethread: installed`**、**`scriptthread: 6820 commands bound, hook true`**、**`wallet: cap lifted -> cap restored (ok) -> cap lifted`**，且 `vmhook1/2` 与目标原字节完整通过 `1 -> 0 -> 1` 热停用/热重启闭环。
    - **P1（Raw Input 键盘绕过 `WH_KEYBOARD_LL` 致浮层键穿透游戏）**：提交 `bd04579` 将键盘切换至标准 Win32 `WM_KEYDOWN/WM_KEYUP/WM_SYSKEYDOWN/WM_SYSKEYUP` 扫描码路径（鼠标保持 Raw Input `RIDEV_DEVNOTIFY`，保留中文 IME `VK_PROCESSKEY`、自动重复去重与双 Shift 同步），已通过单测、WARP 75 s 及 RX 9070 两趟实机键鼠交互验证，零浮层特判即可原生遵循标准 Win32 `WH_KEYBOARD_LL` 吞键。
 2. **[诚实未证实项与手动验收边界]**：
-   - **可见桌面（`Default`）物理键盘按 `Insert` 呼出浮层目检与实操**：因 `AGENTS.md §6.8` 禁止自动化在可见桌面启动窗口，本轮未在 `Default` 桌面自动注入或目检 `Insert`/`F5`/`F7`/`F8`/`F10`/`F11` 物理键盘交互、浮层 DWM 叠加视觉以及 `WH_KEYBOARD_LL` 吞键后的实际游戏手感；同时须注意 `<root>/Play_User.bat` 启动的是不含 Mod 系统的 `master` 目录 `<repo>/`，用户手测须将未修改 `forge_core.dll` 放至 `<worktree>/Mods\WorldSmith\forge\` 并运行 `<worktree>/Play_GTA6.bat`。
+   - **可见桌面（`Default`）物理键盘按 `Insert` 呼出浮层目检与实操**：因 `AGENTS.md §6.8` 禁止自动化在可见桌面启动窗口，本轮未在 `Default` 桌面自动注入或目检 `Insert`/`F5`/`F7`/`F8`/`F10`/`F11` 物理键盘交互、浮层 DWM 叠加视觉以及 `WH_KEYBOARD_LL` 吞键后的实际游戏手感；同时须注意 `<local-assets>` 启动的是不含 Mod 系统的 `master` 目录 `<workspace>`，用户手测须将未修改 `forge_core.dll` 放至 `<workspace>` 并运行 `<workspace>`。
    - **可选按需钩子 `vmhook3`/`vmhook4`**：`vmhook3`（体型物理 `0x05089540`）与 `vmhook4`（Timecycle `0x00494c90`）仅在用户打开菜单主动拨动对应选项时按需安装（静态确认目标字节与 `protected_rvas` 零冲突、且同享已恢复的 `15,998` 个低位 64 KiB 槽），自动化未在隐藏桌面合成菜单按键触发二者。
    - **纯 30 s 稳态非回归与跨卡覆盖**：本轮仅改动 `.reloc` 排序与窗口键盘消息转发（零渲染/流送/着色器改动），RX 9070 仅执行针对性 WorldSmith E2E（含 `MOD 管理` 切换交互，期间 `>33.3 ms = 0`、`d3d12_errors = 0`、搬运全 `0`），未重跑 `city_1209`/`city_2148`/`drive_real`/`newgame` 纯 30 s 稳态路线；远程 RTX 4060 Ti（`nvgpu`）Wave32 未实测（已过 Wave32 WARP 75 s Debug+GBV `total=0`）。
 
@@ -1347,7 +1362,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 ## 2026-12-28 主窗口第 15 轮：`0.1.0` 前 BUG #22 / #26 修复、BUG #33 定性与 5 条冷编 PSO 热键（`35799d4` / `f787000` / `94cb535`，基线 `f27f788`，回滚 tag `pre-010-bugfix`）诚实未证实项与留档项
 
 1. **[BUG #33 定性留档：原版 `1.0.2.1` 蝴蝶门超跑受损维修后上下车瞬移回退（非 PC 移植缺陷）]**：
-   - 取证来源：`<bug-evidence>`（`0.0.19`, `0 mods`）。全量审查 `pe_relinker` 1,448 条补丁、`runtime/platform/src/pc_kbm*.rs` 与 `runtime/native/` 确认：**0 处**改动触及载具车门碰撞、修车状态、车门铰链或 `CTaskEnterVehicle`/`CTaskExitVehicle` 状态机；该现象为原版 Xbox `1.0.2.1` RAGE 引擎对蝴蝶门超跑（Emerus 等）受损维修后门位受阻触发的内置瞬移入座/离座兜底行为，按规则不作魔改脚本或伪造结果；
+   - 取证来源：`<local-assets>`（`0.0.19`, `0 mods`）。全量审查 `pe_relinker` 1,448 条补丁、`runtime/platform/src/pc_kbm*.rs` 与 `runtime/native/` 确认：**0 处**改动触及载具车门碰撞、修车状态、车门铰链或 `CTaskEnterVehicle`/`CTaskExitVehicle` 状态机；该现象为原版 Xbox `1.0.2.1` RAGE 引擎对蝴蝶门超跑（Emerus 等）受损维修后门位受阻触发的内置瞬移入座/离座兜底行为，按规则不作魔改脚本或伪造结果；
    - **未实跑项**：本轮未在隐藏隔离桌面生成受损维修后的 Emerus 实车复现并对照正常街车 `F`/`Y` 上下车，仅完成完整静态与证据取证定性。
 2. **[旁路崩溃留档：`33_a0001` (`0.0.19`) 中捕获的 FFX FG `PrepareV2` 空指针 SEH 崩溃]**：
    - `33_a0001` 反馈包日志与崩溃记录暴露 `amd_fidelityfx_framegeneration_dx12.dll+0x2995`（`0xC0000005` 空指针解引用），属独立于 `#33` 车门动画的帧生成管线缺陷，当前由独立分支 `fgfix` 专项跟进修复，本轮未在 `master` 重复修改。
@@ -1402,7 +1417,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 ## 2026-12-28 主窗口第 16 轮：`doomsday 0.1.0` 合入发布（`e79446b`, `seq=1055`, 公开 `v0.1.0 = 680d629`, GPL tag `shader-compiler-3d13fd6`）诚实未证实项与遗留边界
 
 1. **[明确未合入 `0.1.0` 的分支与特性]**：
-   - `fix/fg-crash-30-32`（`<worktree>/`）仍为未提交/未合入状态，不在 `0.1.0` 发布清单中；因此 `0.1.0` 公告已如实写明**帧生成（FG）开启时的崩溃/黑影/荧光绿专项仍在独立分支修复中**（默认帧生成关闭不受影响），未作任何失实宣称。
+   - `fix/fg-crash-30-32`（`<workspace>`）仍为未提交/未合入状态，不在 `0.1.0` 发布清单中；因此 `0.1.0` 公告已如实写明**帧生成（FG）开启时的崩溃/黑影/荧光绿专项仍在独立分支修复中**（默认帧生成关闭不受影响），未作任何失实宣称。
 2. **[诚实保留的已知性能与硬件边界]**：
    - **AGENTS §4 参照线现状**：RX 9070 1440p 1:1 默认最高画质 `city_1209` 稳态达 **`15.79 ms / 63.31 fps`**（`>33.3 ms = 0`），但 1% low 倍率 `1.601×`（`25.28 ms`）仍高于 `≤1.25×` 目标线，且本次发版门禁未重跑完整 7 路线矩阵（`drive_real`/`veg_walk`/`coast_walk`/`suburb_walk` 等）；
    - **RTX 4060 Ti 16 GB（非 ReBAR）**：`city_1209` 提升至 **`37.92 ms / 26.37 fps`**（`1% low 47.62 ms [1.256×]`），但其它 NVIDIA 型号（RTX 20/30/40/50 其余 SKU）、RDNA2 实机与 8 GB 显存（低于 12 GB 最低配置）仍待后续扩展覆盖；
@@ -1433,7 +1448,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
    - **BUG #30（`afe7ad9` + `fcfed54` + `dd53cde`）**：离线着色器完成 `ProducerRTShadowsModeB`（13 支 Mode-B `shadowmask` 折叠）、`rayquery.rs` `tmin_spec` 跳过 AnyHit 候选体与 `lower.rs` 单波组 LDS 屏障，EXE 改写于 `0x05b2814d` 关闭与 240 支 `TL_PS_*` 线性 `b/255` 解码不兼容的 `g_bRTConstantCostShadows`/`g_bRTHairShadowMask`（保持 `g_bRTLocalShadows=1` 走 RAGE 经典逐像素线性 RT 局部阴影管线），并补齐 4 支经典 RT shadowmask CS 随包热键；RX 9070 `b30_part3b_check`（终版 EXE `F41F0627...` + 终版 W64 着色器 `2A072D43...`）`mark_001`/`mark_002` `D3D12 total=0` 且 1:1 裁切目检 `8×8` 暗/灰块与泊松盘黑斑完全消除、实时光追阴影平滑。
    - **BUG #32②（`fcfed54` + `dd53cde`）**：`taa2_entitymask_patches.rs` 3 条补丁消除 `TAA2 75%` 凝神模式整屏荧光绿及水平/竖直接缝（Ultra+FG 与 Default+FG OFF 双趟 `D3D12 total=0` 目检全通）。
 2. **[诚实未证实项与后续前置项]**：
-   - **14:06 主仓并行 R2-09 `PC_V2_0x52` 共享资产覆写导致终版未能在本地复跑 `gate3`/`gate5`/`gate6`**：主仓 `<repo>/` 并行 R2-09 窗口于 14:06:05 原地将所有工作树共享 Junction 的 `assets/data/ttdb/*.ttpf` 转换为 `PC_V2_0x52`，导致基于 `f27f788` 的本分支加载 `.ttpf` 时报 `DStorage hr=0x8007000d` 并在进 3D 前触发既有 `pc_bink.rs:297` panic（`d3d12_errors=0, POST HC=0.02 ms`）。终版重建产物已通过 Wave32 WARP 75 s Debug+GBV（`gate1`）、RX 9070 Clean Step 8（`gate2`）、RX 9070 BUG #30 `mark_001`/`mark_002`（`b30_part3b_check`）与 RTX 4060 Ti Wave32 FG ON 冒烟（`nv_fgfix_fsr75_fg_on`）；`gate3`/`gate5`/`gate6` 采用本分支在 14:06 前同源实测证据（`rt_local_shadows_patches.rs` 在默认 `rt_local_shadows=0` 下零执行）。**本分支合入包含 R2-09 的 `master` 后，须在合入树补跑一趟默认 1440p 1:1 `r18_city_walk`/`newgame` 回归与 P0 压测终验**。
+   - **14:06 主仓并行 R2-09 `PC_V2_0x52` 共享资产覆写导致终版未能在本地复跑 `gate3`/`gate5`/`gate6`**：主仓 `<workspace>` 并行 R2-09 窗口于 14:06:05 原地将所有工作树共享 Junction 的 `assets/data/ttdb/*.ttpf` 转换为 `PC_V2_0x52`，导致基于 `f27f788` 的本分支加载 `.ttpf` 时报 `DStorage hr=0x8007000d` 并在进 3D 前触发既有 `pc_bink.rs:297` panic（`d3d12_errors=0, POST HC=0.02 ms`）。终版重建产物已通过 Wave32 WARP 75 s Debug+GBV（`gate1`）、RX 9070 Clean Step 8（`gate2`）、RX 9070 BUG #30 `mark_001`/`mark_002`（`b30_part3b_check`）与 RTX 4060 Ti Wave32 FG ON 冒烟（`nv_fgfix_fsr75_fg_on`）；`gate3`/`gate5`/`gate6` 采用本分支在 14:06 前同源实测证据（`rt_local_shadows_patches.rs` 在默认 `rt_local_shadows=0` 下零执行）。**本分支合入包含 R2-09 的 `master` 后，须在合入树补跑一趟默认 1440p 1:1 `r18_city_walk`/`newgame` 回归与 P0 压测终验**。
    - **默认 `city_walk` 稳态 `1% low` 与 1 条启动期 `0.3 ms` P1 gfx 冷编**：`gate6a_def_city_walk` 录得 30 s 稳态 `17.31 ms/f (57.78 fps, 1% low 27.27 ms, >33.3=1, >50=0)`（与 `master` 基线 `17.13 ms` 一致，属既有非本轮引入基线）及 1 条启动期 `P1` 后台 `0.3 ms` gfx PSO（`key=4e7f5e036b98bc23c84ff991101284f9, rage_hash=0xe093a5357d25abb8`，0 前台阻塞，`post_anchor=0`）。
    - **BUG #32①③ 归属分流**：`#32①③` 属键鼠输入/交互问题，按范围未在本分支改动，建议由键鼠窗口跟进。
    - **后续发版刷新**：本分支含 `shader_compiler`（`afe7ad9`）与 `pe_relinker`（`fcfed54`）改动，合入发版时须同步刷新启动器工具 SHA-256 及重烤双波 `shaders.rpf` / `shaders.w32.rpf`。
@@ -1444,7 +1459,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 1. **[正式标废并发污染趟次并已全量重跑替代]**：
    - 第 7 轮于 `14:05–14:10` 期间经共享 Junction 运行的 `build/runs/fgfix_v3_final/{gate1_warp_w32_75s, gate2_step8_clean, gate3_p0_stress}` **正式标废（作废原因：并发污染）**；
-   - 第 8 轮已彻底断开 5/5 指向主仓的 Junction（`<isolated-assets>/` `157.55 GiB` + 本地 `d3d12` `4.95 MiB`，`verify-all-ttpf-v2 57/57 PASS`），对齐合入 `master @ fe27986` 重建全套产物并单批通过 `build/runs/fgfix_r8_v3_gates/` 全 6 组门禁（WARP 75 s `total=0`、Clean Step 8 `96,505 PSO PASS_FAST`、P0 `#33` 压测 `total=0 / fg_gen=3027 / resize_kept=8`、BUG `#30` `mark_001`/`mark_002` `total=0` 1:1 裁切目检归零、BUG `#32②` Ultra/Default `total=0 / gcast40=0` 目检归零、默认 Series X 1440p 1:1 `r18_city_walk` `17.22 ms / 58.08 fps` & `newgame` `13.77 ms / 72.61 fps` 均 `cold_compile=0 / fg_fresh_pso=0 / FG_MENTIONS=0`、同路线 FG ON `16.65 ms Nat -> Disp 107–123 fps [FG4 x2]`、`24/24 PNG exact_mag=0`）。
+   - 第 8 轮已彻底断开 5/5 指向主仓的 Junction（`<alt-drive>` `157.55 GiB` + 本地 `d3d12` `4.95 MiB`，`verify-all-ttpf-v2 57/57 PASS`），对齐合入 `master @ fe27986` 重建全套产物并单批通过 `build/runs/fgfix_r8_v3_gates/` 全 6 组门禁（WARP 75 s `total=0`、Clean Step 8 `96,505 PSO PASS_FAST`、P0 `#33` 压测 `total=0 / fg_gen=3027 / resize_kept=8`、BUG `#30` `mark_001`/`mark_002` `total=0` 1:1 裁切目检归零、BUG `#32②` Ultra/Default `total=0 / gcast40=0` 目检归零、默认 Series X 1440p 1:1 `r18_city_walk` `17.22 ms / 58.08 fps` & `newgame` `13.77 ms / 72.61 fps` 均 `cold_compile=0 / fg_fresh_pso=0 / FG_MENTIONS=0`、同路线 FG ON `16.65 ms Nat -> Disp 107–123 fps [FG4 x2]`、`24/24 PNG exact_mag=0`）。
 2. **[按 `AGENTS.md §2` 登记 2 条非默认模式动态 `db=0` 图形 PSO（无法离线预热之证据）]**：
    - 干净首局默认 Series X 1440p 1:1（`gate6a_def_city_walk`、`gate6b_def_newgame`）严格达标 **`fg_fresh_pso=0 / cold_compile=0 / load_miss(fg)=0 / fg_disk_hit=0 / 含 PSO >50 ms 帧=0`**；
    - 在非默认缩放/凝神模式下捕获 2 条不在 Xbox 离线 `shaders.rpf` 清单（Step 8 已 100% 预编译全部 `96,505` 条清单 PSO，`failed=0`）中的运行时动态 `size=688, db=0` 图形 PSO：
@@ -1461,7 +1476,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 
 ## 2026-12-28 BUG #34 T0 热修旁路登记：长跑 VRAM 堆碎片（`CookedTex Placed16M` ~45% / `RtasSlab16M` ~62%）
 
-- **来源证据**：`<bug-evidence>`（`session_20261228_164236`，RX 9070 16 GiB 原生 1440p TAA2 100% 连续游玩 46.5 分钟，`mark_001` `mem_ledger.txt`）。
+- **来源证据**：`<local-assets>`（`session_20261228_164236`，RX 9070 16 GiB 原生 1440p TAA2 100% 连续游玩 46.5 分钟，`mark_001` `mem_ledger.txt`）。
 - **已由 T0 热修立即闭环的故障链（`9e12083`，并入 `0.1.1`）**：
   - `mem_pressure.rs` 为 `High` 及其退出滞回补齐与 `Moderate` 同口径的保守显存绝对余量门控（`min(dxgi_free, phys_free) < 1.5 GiB` / 滞回 `< 1.75 GiB`）+ `is_sys_ram_tight()`，杜绝 16 GiB 卡在 82%（余量 ~2.5 GiB）直接跳过 `Moderate` 跳入 `High` 或因堆碎片卡在 79% 长达 12–19 秒；
   - `PsoLru` 缩容（`mem_pressure.rs`）、后台 PSO worker 暂停（`pipeline.rs`）与侧车主机预解码缓存清空（`dxr_geom_sidecar.rs`）在 `High` 分支全部补齐 `is_sys_ram_tight()` 门控，防止主机空闲 8–11 GiB 时被 VRAM 压力误杀；
@@ -1540,7 +1555,7 @@ R2-09：`.ttpf` 在 `0x051fbbae` 调 `0x003441f0`；`0x051fbbbb` 读 `[rsp+69]`�
 3. **[诚实未覆盖/环境边界与第 5 批顺延候选]**：
    - **RX 9070 `ora_drive_real_prof_pure` 宿主机瞬态内存干扰**：同日背靠背对照中 `ora_drive_real_prof_pure` 因宿主机后台内存波动触发 `p:CRITICAL / cap_eff=1024 / evicts=6223` 致帧时异常至 `46.82 ms`（`cand_drive_real_prof_pure` 正常 `19.28 ms, >33.3=0`），故本报告不采信该次异常 Oracle 降幅，改以 `city_center`/`city_1209` 健康背靠背、独立微基准与 RTX 4060 Ti 健康背靠背为准；
    - **`40a9` 在 `nvgpu` 30 s 窗口未触发**：`40a9` 在 RX 9070 `drive_real`（`14..44 s`）活跃触发 `8.45/f (0.051 ms/f)` 且独立双卡双波微基准净提速 `-17.6%..-74.7%`；RTX 4060 Ti `drive_real`（`6..36 s` @ ~22 fps 行驶距离较短）未驶入触发点，留待更长行驶窗口复测；
-   - **Oracle 基础包版本差异说明**：本工作树基于 `a18fe04 (0.1.2)`，本地复烘复用共享只读 `<repo>/assets\shaders.w{64,32}.dxil.pak`（已于 2026-12-29 05:01 随主仓 `249288f` 刷新），`--disable-source-keys` 全关 19 支已与该基线 100% 逐字节对拍（`F6C9E356...C01F` / `5C648228...5B46`）；远端 `nvgpu` 基于严格 `0.1.2` `shaders.w32.dxil.pak` 实证 `Oracle E8A02364...33F1` vs `Src19 C13B1822...A494`；合入 `master` 发版 `0.1.3` 时须用目标发布分支的 `dxil.pak` 统一重烘生产双波 RPF 与签名；
+   - **Oracle 基础包版本差异说明**：本工作树基于 `a18fe04 (0.1.2)`，本地复烘复用共享只读 `<workspace>`（已于 2026-12-29 05:01 随主仓 `249288f` 刷新），`--disable-source-keys` 全关 19 支已与该基线 100% 逐字节对拍（`F6C9E356...C01F` / `5C648228...5B46`）；远端 `nvgpu` 基于严格 `0.1.2` `shaders.w32.dxil.pak` 实证 `Oracle E8A02364...33F1` vs `Src19 C13B1822...A494`；合入 `master` 发版 `0.1.3` 时须用目标发布分支的 `dxil.pak` 统一重烘生产双波 RPF 与签名；
    - **`AGENTS.md §4` 1% low 终态线与既有退场竞态**：RX 9070 `city_center` 洁净首局达 `15.57 ms (64.23 fps), >33.3=0`，但 `1% low = 24.24 ms (1.557×)` 仍高于 `≤1.25×` 终态目标线；`cand_drive_real_prof_pure` 在 `PROF_AUTO_EXIT` 写完报告后复现 1 次既有非着色器 `pc_bink.rs:297` 退出竞态；
    - **顺延至第 5 批的候选清单**：① `24126c14dc76`（确定性验证路径解锁 N 卡 `2.665 ms` 大头）；② `b5c2446f9cb3`（跨 TG 竞态容错验证）；③ `489f`/`40b3`（补录活跃投影贴花存档）；④ `b690dcdb564a`/`ee48bcb1aac8`（4 处全局 UAV 原子追加）、`c143868fdbb1`/`5e9fcef8720e`/`f2dd09fc9ee8`（20k–55k 行巨型 CS）与 `BatchCull` 族；既有排除（`e006`/`6086`/`TL_PS_*`/`919f`）与第 1 批回撤（`7238`/`a3ab`）保持不变。
 

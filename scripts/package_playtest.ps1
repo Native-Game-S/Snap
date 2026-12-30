@@ -102,8 +102,25 @@ Copy-Item -LiteralPath build/portable-target/release/xm_c.dll -Destination "$sta
 Copy-Item -LiteralPath "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\D3D\x64\dxil.dll" -Destination "$stage/tools"
 Copy-Item -LiteralPath "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\D3D\x64\dxcompiler.dll" -Destination "$stage/tools"
 # Clean-room HLSL source shaders (under tools/shaders_src/ so 0.0.1-0.0.19 auto-updaters accept every entry)
+# Copy ONLY runtime compilation inputs (manifest.toml + include/ + l1_cs/ + l1_gfx/ + active nv_gbuf/nv_lighting HLSL/HLSLI),
+# excluding offline test scripts, fixtures, docs, and local disabled manifests.
 $srcShaderDst = Join-Path $stage 'tools/shaders_src'
-Copy-Item -LiteralPath 'shaders_src' -Destination $srcShaderDst -Recurse -Force
+[IO.Directory]::CreateDirectory($srcShaderDst) | Out-Null
+Copy-Item -LiteralPath 'shaders_src/manifest.toml' -Destination "$srcShaderDst/manifest.toml" -Force
+foreach ($sub in 'include','l1_cs','l1_gfx') {
+    if (Test-Path -LiteralPath "shaders_src/$sub") {
+        Copy-Item -LiteralPath "shaders_src/$sub" -Destination "$srcShaderDst/$sub" -Recurse -Force
+    }
+}
+foreach ($sub in 'nv_gbuf','nv_lighting') {
+    if (Test-Path -LiteralPath "shaders_src/$sub") {
+        $subDst = Join-Path $srcShaderDst $sub
+        [IO.Directory]::CreateDirectory($subDst) | Out-Null
+        Get-ChildItem -LiteralPath "shaders_src/$sub" -File | Where-Object { $_.Extension -in @('.hlsl','.hlsli') } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $subDst $_.Name) -Force
+        }
+    }
+}
 Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.txt' -Destination "$stage/tools/THIRD_PARTY_NOTICES.txt"
 Copy-Item -LiteralPath 'tools/shader_compiler/LICENSE' -Destination "$stage/tools/shader_compiler_LICENSE_GPLv3.txt"
 Copy-Item -LiteralPath 'tools/shader_compiler/NOTICE' -Destination "$stage/tools/shader_compiler_NOTICE.txt"
@@ -200,7 +217,7 @@ foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) {
     $bytes = [IO.File]::ReadAllBytes($file.FullName)
     $textAscii = [Text.Encoding]::ASCII.GetString($bytes).Replace("`0",'')
     $textUtf16 = [Text.Encoding]::Unicode.GetString($bytes)
-    foreach ($match in @($root,$HOME,$env:USERNAME,'C:\Users\','C:\Python')) {
+    foreach ($match in @($root,$HOME,$env:USERNAME,'<workspace-root>','<local-assets>','C:\Users\','C:\Python')) {
         if ($textAscii.IndexOf($match,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
             $textUtf16.IndexOf($match,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
             throw "Machine path or username '$match' found in $($file.Name)"

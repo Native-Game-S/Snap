@@ -1741,6 +1741,24 @@ struct NvFrame {
     interpolate: bool,
 }
 
+fn resolve_nv_camera_aspect(
+    rage_aspect: Option<f32>,
+    g_sc: Option<(u32, u32)>,
+    disp: (u32, u32),
+) -> f32 {
+    if let Some(a) = rage_aspect {
+        if a.is_finite() && (0.5..=5.0).contains(&a) {
+            return a;
+        }
+    }
+    if let Some((gw, gh)) = g_sc {
+        if gw >= 320 && gh >= 180 {
+            return gw as f32 / gh as f32;
+        }
+    }
+    disp.0.max(1) as f32 / disp.1.max(1) as f32
+}
+
 unsafe fn nv_before_upscaler(base: usize, params: *const u8) -> Option<NvFrame> {
     static PREV: Mutex<(Option<(CameraBasis, f32)>, bool)> = Mutex::new((None, false));
     let tls0 = unsafe { read_rage_tls_slot0() };
@@ -1756,7 +1774,11 @@ unsafe fn nv_before_upscaler(base: usize, params: *const u8) -> Option<NvFrame> 
     };
     let fov = clamp_fov(fov);
     let (near, far) = sorted_near_far(c0, c1);
-    let (dw, dh) = crate::present::display_size();
+    let aspect = resolve_nv_camera_aspect(
+        crate::present::read_engine_aspect_ratio(),
+        crate::present::read_engine_g_sc_dims(),
+        crate::present::display_size(),
+    );
     let (paused, faded) = unsafe { read_rage_pause_and_fade(base) };
     let reset = {
         let mut p = PREV.lock();
@@ -1771,7 +1793,7 @@ unsafe fn nv_before_upscaler(base: usize, params: *const u8) -> Option<NvFrame> 
             near,
             far,
             fov_y: fov,
-            aspect: dw.max(1) as f32 / dh.max(1) as f32,
+            aspect,
         },
         reset,
     );
@@ -1804,8 +1826,20 @@ unsafe fn nv_after_upscaler(base: usize, params: *const u8, frame: Option<NvFram
             return None;
         }
         let d = unsafe { std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(depth)).GetDesc() };
+        let m = unsafe { std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(mv)).GetDesc() };
         let render = (d.Width as u32, d.Height);
+        let mv_dims = (m.Width as u32, m.Height);
         if render.0 < 320 || render.1 < 180 {
+            return None;
+        }
+        if mv_dims != render {
+            static LOGGED_MV_MISMATCH: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_MV_MISMATCH.swap(true, Ordering::AcqRel) {
+                safety::log_line(&format!(
+                    "[Streamline] WARN: DLSS-G depth/mvec dimension mismatch (depth={}x{} mvec={}x{}); skipping frame-gen tagging",
+                    render.0, render.1, mv_dims.0, mv_dims.1
+                ));
+            }
             return None;
         }
         let (ctx, cl) = unsafe { rage_open_direct_cl(base, frame.tls0) }?;
@@ -1901,9 +1935,20 @@ unsafe fn dispatch_with_ffx_fg(
     };
 
     let depth_desc = unsafe { depth_res_md.GetDesc() };
+    let mv_desc = unsafe { mv_res_md.GetDesc() };
     let render_w = depth_desc.Width as u32;
     let render_h = depth_desc.Height;
     if render_w < 320 || render_h < 180 {
+        return;
+    }
+    if mv_desc.Width as u32 != render_w || mv_desc.Height != render_h {
+        static LOGGED_FFX_MV_MISMATCH: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_FFX_MV_MISMATCH.swap(true, Ordering::AcqRel) {
+            safety::log_line(&format!(
+                "[NativeFG] WARN: FFX FG depth/mvec dimension mismatch (depth={render_w}x{render_h} mvec={}x{}); skipping PrepareV2",
+                mv_desc.Width, mv_desc.Height
+            ));
+        }
         return;
     }
 
@@ -2822,5 +2867,23 @@ mod tests {
         let fps = p.display_fps_05s().expect("valid 0.5s display fps");
         assert!((fps - 120.0).abs() < 1.0, "expected ~120 fps, got {fps}");
         assert!(p.ema_native_ms < 16.67 && p.ema_native_ms > 15.9);
+    }
+
+    #[test]
+    fn nv_camera_aspect_prefers_live_rage_aspect_over_stale_display_size() {
+        // Live RAGE aspect (16:9 = 1.7778) wins over stale 16:10 display_size (1.60).
+        let a = resolve_nv_camera_aspect(Some(16.0 / 9.0), Some((2560, 1440)), (2560, 1600));
+        assert!((a - (16.0 / 9.0)).abs() < 1e-5);
+        // True 16:10 live RAGE aspect (1.60) passes straight through.
+        let a1610 = resolve_nv_camera_aspect(Some(1.6), Some((2560, 1600)), (2560, 1600));
+        assert!((a1610 - 1.6).abs() < 1e-5);
+        // Falls back to G_SC when RAGE aspect is uninitialized/invalid.
+        let a_gsc = resolve_nv_camera_aspect(None, Some((3440, 1440)), (2560, 1600));
+        assert!((a_gsc - (3440.0 / 1440.0)).abs() < 1e-5);
+        let a_nan = resolve_nv_camera_aspect(Some(f32::NAN), Some((2560, 1440)), (2560, 1600));
+        assert!((a_nan - (16.0 / 9.0)).abs() < 1e-5);
+        // Falls back to display_size only when both RAGE globals are absent.
+        let a_disp = resolve_nv_camera_aspect(None, None, (2560, 1600));
+        assert!((a_disp - 1.6).abs() < 1e-5);
     }
 }

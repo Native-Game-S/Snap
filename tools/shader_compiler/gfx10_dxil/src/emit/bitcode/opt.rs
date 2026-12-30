@@ -8148,4 +8148,249 @@ mod tests {
             "Only Case C (FDivArcp denominator) guard must remain; 6-deep chain, FDiv numerator, and loop Phi must all elide"
         );
     }
+
+    /// Minimal regression fixture for NVIDIA P2 MS intra-block handle CSE audit:
+    /// pins the fact that the existing `37ea750` pipeline (`merge()` GVN +
+    /// `localize_heap_handles()` per-block `local` cache) ALREADY eliminates all
+    /// provably equivalent same-basic-block pure handle constructions on Mesh
+    /// Shaders (`createHandleFromHeap` + `annotateHandle` and static-sampler
+    /// `createHandleFromBinding` + `annotateHandle`), while strictly preserving
+    /// every mandatory rejection counterexample (distinct annotation props,
+    /// distinct `nonUniformIndex` / `getDimensions` RDNA4 guard, distinct
+    /// sampler-heap flag, distinct index, unmerged resource loads, and
+    /// cross-block localization for AMD RDNA4) and leaving `SV_Position`
+    /// `!dx.precise` untouched.
+    #[test]
+    fn ms_same_block_handle_dedup_already_covered_and_counterexamples_preserved() {
+        use crate::emit::shader::{Mesh, set_view_heap_limit, view_heap_limit};
+
+        struct ViewLimitGuard(u32);
+        impl Drop for ViewLimitGuard {
+            fn drop(&mut self) {
+                set_view_heap_limit(self.0);
+            }
+        }
+        let _limit_guard = ViewLimitGuard(view_heap_limit());
+        set_view_heap_limit(997_920);
+
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([128, 1, 1]);
+        s.mesh = Some(Mesh {
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+        });
+        s.user_data = 4;
+
+        let b0 = s.entry;
+        let b1 = s.m.new_block();
+        let (i32t, f32t, void) = (s.t.i32, s.t.f32, s.t.void);
+        let (k0, k4, k5, k8, k12, k16, k32, k64, k65, k96) = (
+            s.m.i32(0),
+            s.m.i32(4),
+            s.m.i32(5),
+            s.m.i32(8),
+            s.m.i32(12),
+            s.m.i32(16),
+            s.m.i32(32),
+            s.m.i32(64),
+            s.m.i32(65),
+            s.m.i32(96),
+        );
+        let mask1 = s.m.i8(1);
+        let iu = s.m.undef(i32t);
+        let fu = s.m.undef(f32t);
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let dims_ty = s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let res_ret_f = s.m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+        let ud = s.user_data_handle();
+        let uav = s.root_uav_handle(0);
+        let ud_load = s.op(b0, "cbufferLoadLegacy.i32", super::Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+        let tbl0 = s.m.extract(b0, ud_load, 0);
+
+        // --- Positive Case 1 (same-BB duplicate heap handle + duplicate index arithmetic) ---
+        // Two independent `(tbl0 + 64) >> 5` raw-buffer handles in b0 feeding TWO distinct
+        // rawBufferLoads (offset 0 and offset 4). Existing `merge()` + `localize_heap_handles()`
+        // must collapse the handles to 1 pair while keeping BOTH rawBufferLoads separate.
+        let addr_a1 = s.m.bin(b0, super::Bin::Add, tbl0, k64);
+        let slot_a1 = s.m.bin(b0, super::Bin::LShr, addr_a1, k5);
+        let h_a1 = s.heap_handle(b0, slot_a1, false, false, (11, 0));
+        let ld_a1 = s.op(b0, "rawBufferLoad.i32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h_a1, k0, iu, mask1, k4]);
+        let v_a1 = s.m.extract(b0, ld_a1, 0);
+
+        let addr_a2 = s.m.bin(b0, super::Bin::Add, tbl0, k64);
+        let slot_a2 = s.m.bin(b0, super::Bin::LShr, addr_a2, k5);
+        let h_a2 = s.heap_handle(b0, slot_a2, false, false, (11, 0));
+        let ld_a2 = s.op(b0, "rawBufferLoad.i32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h_a2, k4, iu, mask1, k4]);
+        let v_a2 = s.m.extract(b0, ld_a2, 0);
+
+        // --- Positive Case 2 (same-BB duplicate immediate static-sampler binding handle) ---
+        // Two `sampler_handle(b0, 0)` calls in b0 must collapse to 1 createHandleFromBinding + 1 annotateHandle.
+        let addr_tex = s.m.bin(b0, super::Bin::Add, tbl0, k96);
+        let slot_tex = s.m.bin(b0, super::Bin::LShr, addr_tex, k5);
+        let h_tex = s.heap_handle(b0, slot_tex, false, false, (2, 0x409));
+        let smp_b0_1 = s.sampler_handle(b0, 0);
+        let smp_b0_2 = s.sampler_handle(b0, 0);
+        let s1 = s.op(b0, "sampleLevel.f32", super::Attr::ReadOnly, res_ret_f, 62, &[h_tex, smp_b0_1, f0, f0, fu, fu, k0, k0, iu, f0]);
+        let s2 = s.op(b0, "sampleLevel.f32", super::Attr::ReadOnly, res_ret_f, 62, &[h_tex, smp_b0_2, f0, f0, fu, fu, k0, k4, iu, f0]);
+        let sf1 = s.m.extract(b0, s1, 0);
+        let sf2 = s.m.extract(b0, s2, 0);
+
+        // --- Counterexample 1 (same-BB same index, DIFFERENT annotateHandle properties) ---
+        // Must NEVER share one raw createHandleFromHeap across distinct annotations (11,0 vs 2,0x409).
+        let addr_diff_prop = s.m.bin(b0, super::Bin::Add, tbl0, k32);
+        let slot_diff_prop = s.m.bin(b0, super::Bin::LShr, addr_diff_prop, k5);
+        let h_dp_buf = s.heap_handle(b0, slot_diff_prop, false, false, (11, 0));
+        let h_dp_tex = s.heap_handle(b0, slot_diff_prop, false, false, (2, 0x409));
+        let ld_dp1 = s.op(b0, "rawBufferLoad.i32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h_dp_buf, k0, iu, mask1, k4]);
+        let ld_dp2 = s.op(b0, "sampleLevel.f32", super::Attr::ReadOnly, res_ret_f, 62, &[h_dp_tex, smp_b0_1, f0, f0, fu, fu, k0, k0, iu, f0]);
+        let v_dp1 = s.m.extract(b0, ld_dp1, 0);
+        let v_dp2 = s.m.extract(b0, ld_dp2, 0);
+
+        // --- Counterexample 2 (same-BB same numeric index 65, DIFFERENT sampler-heap flag) ---
+        let h_view65 = s.heap_handle(b0, k65, false, false, (11, 0));
+        let h_samp65 = s.heap_handle(b0, k65, true, false, (14, 0));
+        let ld_v65 = s.op(b0, "rawBufferLoad.i32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h_view65, k0, iu, mask1, k4]);
+        let ld_s65 = s.op(b0, "sampleLevel.f32", super::Attr::ReadOnly, res_ret_f, 62, &[h_tex, h_samp65, f0, f0, fu, fu, k0, k0, iu, f0]);
+        let v_v65 = s.m.extract(b0, ld_v65, 0);
+        let v_s65 = s.m.extract(b0, ld_s65, 0);
+
+        // --- Counterexample 2b (same-BB same index & props, DIFFERENT nonUniformIndex flag) ---
+        // Explicit `nonuniform=true` vs `nonuniform=false` on the same `(tbl0 + 64) >> 5` raw buffer
+        // must NEVER merge even outside `getDimensions`.
+        let h_a_nonunif = s.heap_handle(b0, slot_a1, false, true, (11, 0));
+        let ld_a_nu = s.op(b0, "rawBufferLoad.i32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h_a_nonunif, k12, iu, mask1, k4]);
+        let v_a_nu = s.m.extract(b0, ld_a_nu, 0);
+
+        // Branch to non-entry block b1 using dynamic condition from v_a1 so CFG stays 2 blocks.
+        let cond = s.m.cmp(b0, super::pred::NE, v_a1, k0);
+        let b_exit = s.m.new_block();
+        s.m.terminate(b0, super::Term::CondBr(cond, b1, b_exit));
+
+        // --- In non-entry block b1 ---
+        // (a) Positive Case 3 (cross-BB dominated reuse inside b1): h_a1 used TWICE in b1.
+        //     `localize_heap_handles()` must clone ONE pair into b1 (not 0 for AMD RDNA4 safety,
+        //     and not 2 because its `local` map deduplicates within b1).
+        let ld_b1_1 = s.op(b1, "rawBufferLoad.i32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h_a1, k8, iu, mask1, k4]);
+        let ld_b1_2 = s.op(b1, "rawBufferLoad.i32", super::Attr::ReadOnly, s.t.res_ret, 139, &[h_a1, k12, iu, mask1, k4]);
+        let v_b1_1 = s.m.extract(b1, ld_b1_1, 0);
+        let v_b1_2 = s.m.extract(b1, ld_b1_2, 0);
+
+        // (b) Counterexample 3 (same-BB non-entry `getDimensions` vs `sampleLevel` on same tex):
+        //     `localize_heap_handles()` MUST keep `sampleLevel` nonUniform=false and promote
+        //     non-entry `getDimensions` to nonUniform=true (2 distinct pairs in b1, AMD RDNA4 guard).
+        let s_b1 = s.op(b1, "sampleLevel.f32", super::Attr::ReadOnly, res_ret_f, 62, &[h_tex, smp_b0_1, f0, f0, fu, fu, k0, k0, iu, f0]);
+        let gd_b1 = s.op(b1, "getDimensions", super::Attr::ReadOnly, dims_ty, 72, &[h_tex, k0]);
+        let v_sb1 = s.m.extract(b1, s_b1, 0);
+        let v_gdb1 = s.m.extract(b1, gd_b1, 0);
+
+        // Sink all values to UAV so DCE preserves every test case.
+        let sum_b1 = s.m.bin(b1, super::Bin::Add, v_b1_1, v_b1_2);
+        let sum_b1 = s.m.bin(b1, super::Bin::Add, sum_b1, v_gdb1);
+        let sb1_i = s.m.cast(b1, super::Cast::Bitcast, v_sb1, i32t);
+        let sum_b1 = s.m.bin(b1, super::Bin::Add, sum_b1, sb1_i);
+        s.op(b1, "rawBufferStore.i32", super::Attr::NoUnwind, void, 140, &[uav, k0, iu, sum_b1, iu, iu, iu, mask1, k4]);
+        s.m.terminate(b1, super::Term::Br(b_exit));
+
+        let acc0 = s.m.bin(b_exit, super::Bin::Add, v_a1, v_a2);
+        let acc1 = s.m.bin(b_exit, super::Bin::Add, v_dp1, v_v65);
+        let acc1 = s.m.bin(b_exit, super::Bin::Add, acc1, v_a_nu);
+        let acc_i = s.m.bin(b_exit, super::Bin::Add, acc0, acc1);
+        let f_sum = s.m.bin_strict(b_exit, super::Bin::Add, sf1, sf2);
+        let f_sum = s.m.bin_strict(b_exit, super::Bin::Add, f_sum, v_dp2);
+        let f_sum = s.m.bin_strict(b_exit, super::Bin::Add, f_sum, v_s65);
+        let f_i = s.m.cast(b_exit, super::Cast::Bitcast, f_sum, i32t);
+        let total = s.m.bin(b_exit, super::Bin::Add, acc_i, f_i);
+        s.op(b_exit, "rawBufferStore.i32", super::Attr::NoUnwind, void, 140, &[uav, k16, iu, total, iu, iu, iu, mask1, k4]);
+        s.m.terminate(b_exit, super::Term::Ret);
+
+        s.m.optimise(ALL);
+
+        let heap_fn = s.m.func_ids["dx.op.createHandleFromHeap"];
+        let bind_fn = s.m.func_ids["dx.op.createHandleFromBinding"];
+        let ann_fn = s.m.func_ids["dx.op.annotateHandle"];
+        let raw_ld_fn = s.m.func_ids["dx.op.rawBufferLoad.i32"];
+        let t_bool = s.m.bool(true);
+        let f_bool = s.m.bool(false);
+
+        // 1. Assert ZERO same-BB duplicate (createHandleFromHeap -> annotateHandle) or
+        //    createHandleFromBinding across EVERY basic block after `optimise(ALL)`.
+        let mut total_raw_loads = 0usize;
+        let mut b0_heap_pairs = Vec::new();
+        let mut b1_heap_pairs = Vec::new();
+        let mut b0_smp_binds = 0usize;
+        for (bi, blk) in s.m.blocks.iter().enumerate() {
+            let mut seen_heap_ann: HashSet<(Vec<V>, V)> = HashSet::new();
+            let mut seen_bind: HashSet<Vec<V>> = HashSet::new();
+            let mut raw_heap_use_count: HashMap<u32, usize> = HashMap::new();
+            for &id in &blk.body {
+                let super::Op::Call(f, ref args) = s.m.insts[id as usize].op else {
+                    continue;
+                };
+                if f == raw_ld_fn {
+                    total_raw_loads += 1;
+                } else if f == bind_fn {
+                    assert!(
+                        seen_bind.insert(args.clone()),
+                        "duplicate createHandleFromBinding in block {bi}"
+                    );
+                    if bi == b0 && args.get(2).and_then(|&v| s.m.int_k(v)) == Some((32, 0)) {
+                        // Distinguish sampler bind from user-data CBV (bind aggregate field 3 == 3 for sampler).
+                        if let super::V::Const(bc) = args[1]
+                            && let super::Const::Aggregate(ref fields) = s.m.consts[bc as usize].1
+                            && fields.len() == 4
+                            && matches!(s.m.consts[fields[3] as usize].1, super::Const::Int(3))
+                        {
+                            b0_smp_binds += 1;
+                        }
+                    }
+                } else if f == ann_fn
+                    && args.len() == 3
+                    && let super::V::Inst(hi) = args[1]
+                    && let super::Op::Call(hf, ref hargs) = s.m.insts[hi as usize].op
+                    && hf == heap_fn
+                {
+                    *raw_heap_use_count.entry(hi).or_insert(0) += 1;
+                    let key = (hargs.clone(), args[2]);
+                    assert!(
+                        seen_heap_ann.insert(key.clone()),
+                        "duplicate same-BB (createHandleFromHeap, annotateHandle) in block {bi}: {key:?}"
+                    );
+                    if bi == b0 {
+                        b0_heap_pairs.push(key);
+                    } else if bi == b1 {
+                        b1_heap_pairs.push(key);
+                    }
+                }
+            }
+            // No raw heap handle may be shared across distinct annotateHandle instructions.
+            for (&hi, &cnt) in &raw_heap_use_count {
+                assert_eq!(cnt, 1, "raw heap handle {hi} shared across {cnt} annotateHandles in block {bi}");
+            }
+        }
+
+        // Positive Case 1: two same-BB rawBufferLoads on h_a1/h_a2 preserved (total 7 rawBufferLoads: 2 a1/a2 + 1 dp1 + 1 v65 + 1 a_nu + 2 b1)
+        assert_eq!(total_raw_loads, 7, "actual resource loads must never be merged across distinct offsets");
+        // Positive Case 2: two same-BB static sampler s0 binds collapsed to 1
+        assert_eq!(b0_smp_binds, 1, "same-BB static sampler s0 binding must collapse to 1");
+        // Block b0 has exactly 7 unique heap pairs:
+        //   1) h_a1/h_a2 merged -> 1
+        //   2) h_a_nonunif (nonUniform=true on same index/props) -> 1 (Counterexample 2b preserved)
+        //   3) h_tex -> 1
+        //   4) h_dp_buf (11,0) & 5) h_dp_tex (2,0x409) -> 2 (Counterexample 1 preserved)
+        //   6) h_view65 (sampler=false) & 7) h_samp65 (sampler=true) -> 2 (Counterexample 2 preserved)
+        assert_eq!(b0_heap_pairs.len(), 7, "b0 must contain exactly 7 distinct heap handle pairs");
+        let b0_nonunif_true = b0_heap_pairs.iter().filter(|(ha, _)| ha[3] == t_bool).count();
+        assert_eq!(b0_nonunif_true, 1, "explicit nonUniform=true handle in b0 must never merge with nonUniform=false");
+        // Block b1 has exactly 3 unique heap pairs:
+        //   1) localized h_a1 (reused across BOTH ld_b1_1 & ld_b1_2 -> 1, Positive Case 3 + cross-BB localization)
+        //   2) localized h_tex nonUniform=false for sampleLevel
+        //   3) dedicated h_tex nonUniform=true for non-entry getDimensions (Counterexample 3 preserved)
+        assert_eq!(b1_heap_pairs.len(), 3, "b1 must contain exactly 3 heap handle pairs");
+        let b1_nonunif_true = b1_heap_pairs.iter().filter(|(ha, _)| ha[3] == t_bool).count();
+        let b1_nonunif_false = b1_heap_pairs.iter().filter(|(ha, _)| ha[3] == f_bool).count();
+        assert_eq!(b1_nonunif_true, 1, "non-entry getDimensions must retain dedicated nonUniform=true handle");
+        assert_eq!(b1_nonunif_false, 2, "b1 uniform sample + localized rawBufferLoad must keep 2 nonUniform=false handles");
+    }
 }

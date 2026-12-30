@@ -1,0 +1,195 @@
+# Isolated Round 2 Local Manifest — Parallel Window 01 (GBuffer Material PS Incremental)
+# DEFAULT DISABLED (enabled = false on family and every shader entry).
+# Round 1 manifest_nv_gbuf.toml (15 unique / 17 original keys) remains frozen & untouched.
+# NEVER merged into global shaders_src/manifest.toml without behavioral & device verification!
+
+schema_version = 1
+
+[compiler]
+preferred_dxc_version = "1.8.2502.11"
+extra_include_dirs = ["include", "nv_gbuf"]
+default_flags = ["-O3", "-HV", "2021", "-enable-16bit-types", "-WX"]
+
+[families.nv_gbuf_r2]
+enabled = false
+tier = "L1"
+owner_subsystem = "gbuffer_material_ps_r2"
+
+# ============================================================================
+# Round 2 Group 1: prop_2lyr_procedural_batch (DT_15 + exact alias) & prop_batch_dirt (DT_17)
+# ============================================================================
+
+# R2-U1 (canonical, alias 1/2): DT_15 prop_2lyr_procedural_batch
+#   4060 Ti 0.1.3b 10_s04 (US-1 intersection walking 10.1m, NOT driving) #36 = 0.181 ms/f (50.5 draws/f);
+#   7/9 multi-card scenes (historical NV_S06=0.231ms, RX=0.202ms, 268.3 calls).
+[[shaders]]
+key = "731b7c2e831de965927d9290bb812314"
+name = "prop_2lyr_procedural_batch:PS_DeferredTextured_aa5a1a1b_Wrapped"
+family = "nv_gbuf_r2"
+enabled = false
+source = "ps_deferred_prop_2lyr.hlsl"
+entry = "PS_DeferredTextured_Prop2Lyr"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R2_SIMPLIFY_P2LYR=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# R2-U1 (alias 2/2, identical DXIL to 731b7c2e831d): DT_15 prop_2lyr_batch
+[[shaders]]
+key = "f96fd7d27a0274349368727d3d21340b"
+name = "prop_2lyr_batch:PS_DeferredTextured_aa5a1a1b_Wrapped"
+family = "nv_gbuf_r2"
+enabled = false
+source = "ps_deferred_prop_2lyr.hlsl"
+entry = "PS_DeferredTextured_Prop2Lyr"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R2_SIMPLIFY_P2LYR=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# R2-U2: DT_17 prop_batch_dirt
+#   Historical NV_S06=0.218ms (non-driving ranking reference), shares dirt/palette/wear & COLOR2 tint with DT_15.
+#   BLOCKED-TEXCOORD1 (2026-12-30 RX 9070 / WARP+Debug / RGA gfx1201 3-way confirmed 0x80070057):
+#   Upstream MS (4fdec7226a6f) outputs TEXCOORD1 mask=0x7; float4 TEXCOORD1 mask=0xF is rejected by D3D12.
+#   Do NOT enable until ISG1 row/mask pinning in shader_src_compiler or upstream MS pair-rewrite.
+[[shaders]]
+key = "30bc832803f9ca7f926456cb65c02fa7"
+name = "prop_batch_dirt:PS_DeferredTextured_942fcba4_Wrapped"
+family = "nv_gbuf_r2"
+enabled = false
+source = "ps_deferred_prop_batch_dirt.hlsl"
+entry = "PS_DeferredTextured_PropBatchDirt"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R2_SIMPLIFY_PBDIRT=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# ============================================================================
+# Round 2 Group 2: PXM Family (standard_dirt_pxm_ground, standard_dirt_pxm,
+#                  standard_2lyr_pxm, standard_2lyr_pxm_ground)
+# ============================================================================
+
+# R2-U3: DT_11 standard_dirt_pxm_ground
+#   4060 Ti 0.1.3b 09_s02 #12 overall GFX PSO = 0.284 ms/f (7.4 draws/f); RX_08b_mov = 0.348 ms/f (114.2 draws/f).
+#   BLOCKED-TEXCOORD1 (2026-12-30 RX 9070 / WARP+Debug / RGA gfx1201 3-way confirmed 0x80070057):
+#   Upstream MS (8e877c030d73) outputs TEXCOORD1 mask=0x7; float4 TEXCOORD1 mask=0xF is rejected by D3D12.
+#   Do NOT enable until ISG1 row/mask pinning in shader_src_compiler or upstream MS pair-rewrite.
+[[shaders]]
+key = "75833c1659e797f90a645beb1658ff15"
+name = "standard_dirt_pxm_ground:PS_DeferredTextured_5defd7c1_Wrapped"
+family = "nv_gbuf_r2"
+enabled = false
+source = "ps_deferred_dirt_pxm.hlsl"
+entry = "PS_DeferredTextured_DirtPxm"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["PXM_GROUND=1", "NV_GBUF_R2_SIMPLIFY_DPXM=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# R2-U4: DT_31 standard_dirt_pxm (parameterized sibling of DT_11, PXM_GROUND=0, rain-blocker s0/s1)
+#   Shares identical VS (8e877c030d736a38ef33faee3b4f7e8b) and PXM/dirt/palette pipeline with DT_11.
+#   BLOCKED-TEXCOORD1 (2026-12-30 RX 9070 / WARP+Debug / RGA gfx1201 3-way confirmed 0x80070057):
+#   Upstream MS (8e877c030d73) outputs TEXCOORD1 mask=0x7; float4 TEXCOORD1 mask=0xF is rejected by D3D12.
+#   Do NOT enable until ISG1 row/mask pinning in shader_src_compiler or upstream MS pair-rewrite.
+[[shaders]]
+key = "95ce9f47e05e9a75a059b11df530fbb1"
+name = "standard_dirt_pxm:PS_DeferredTextured_5defd7c1_Wrapped"
+family = "nv_gbuf_r2"
+enabled = false
+source = "ps_deferred_dirt_pxm.hlsl"
+entry = "PS_DeferredTextured_DirtPxm"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["PXM_GROUND=0", "NV_GBUF_R2_SIMPLIFY_DPXM=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# R2-U5: DT_12 standard_2lyr_pxm (2x15-step PXM + 2-layer PBR + dirt)
+#   6/9 multi-card scenes (historical NV_S06=0.146ms, RX=0.274ms; 2710 IR ops, 127 heapH, 52 tex ops).
+[[shaders]]
+key = "8df2a5e8d89ea0b7c997b156a676f6ff"
+name = "standard_2lyr_pxm:PS_DeferredTextured_1d195d65_Wrapped"
+family = "nv_gbuf_r2"
+enabled = false
+source = "ps_deferred_2lyr_pxm.hlsl"
+entry = "PS_DeferredTextured_2LyrPxm"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["PXM_GROUND=0", "NV_GBUF_R2_SIMPLIFY_2LPXM=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+# R2-U6: DT_25 standard_2lyr_pxm_ground (parameterized sibling of DT_12, PXM_GROUND=1)
+#   4060 Ti 0.1.3b 09_s02 #24 overall GFX PSO = 0.167 ms/f (18.6 draws/f); shares VS (22d79f48581b) & 2x PXM with DT_12.
+[[shaders]]
+key = "fbd186f2fd095ed32f5fd95f366588ca"
+name = "standard_2lyr_pxm_ground:PS_DeferredTextured_1d195d65_Wrapped"
+family = "nv_gbuf_r2"
+enabled = false
+source = "ps_deferred_2lyr_pxm.hlsl"
+entry = "PS_DeferredTextured_2LyrPxm"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["PXM_GROUND=1", "NV_GBUF_R2_SIMPLIFY_2LPXM=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"

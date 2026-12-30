@@ -63,6 +63,10 @@ const USER_DATA_SPACE: u32 = 0;
 const SAMPLER_SPACE: u32 = 0;
 const ROOT_CBV_SPACE: u32 = 1;
 
+const T1_PS_MATERIAL_DEPTH_KEY: [u8; 16] = [
+    0x74, 0x31, 0x70, 0x73, 0x60, 0x86, 0xe1, 0x06, 0x75, 0x97, 0xff, 0x98, 0x67, 0x89, 0xdc, 0xc0,
+];
+
 const T2_PS_DEPTH_UPSCALE_KEY: [u8; 16] = [
     0x74, 0x32, 0x70, 0x73, 0x87, 0x85, 0xab, 0x15, 0x37, 0xcc, 0x04, 0xcc, 0x83, 0xb8, 0xa6, 0x6b,
 ];
@@ -942,6 +946,7 @@ fn build_g6pr_section(
     comp_entries: &mut [g6pr::G6prProgEntry],
     t2_ps_dxil: &[u8],
     t2_samp0: &[u8; 40],
+    t1_ps_dxil: &[u8],
 ) -> Vec<u8> {
     gfx_entries.sort_unstable_by_key(|e| e.hash);
     comp_entries.sort_unstable_by_key(|e| e.hash);
@@ -958,7 +963,9 @@ fn build_g6pr_section(
     }
     let t2_ps_off = data_off;
     let t2_ps_len = t2_ps_dxil.len();
-    let total_len = (t2_ps_off + t2_ps_len + 15) & !15;
+    let t1_ps_off = (t2_ps_off + t2_ps_len + 15) & !15;
+    let t1_ps_len = t1_ps_dxil.len();
+    let total_len = (t1_ps_off + t1_ps_len + 15) & !15;
 
     let mut out = vec![0u8; total_len];
     // Header (112 B)
@@ -973,7 +980,9 @@ fn build_g6pr_section(
     out[40..48].copy_from_slice(&(comp_tbl_off as u64).to_le_bytes());
     out[48..56].copy_from_slice(&(t2_ps_off as u64).to_le_bytes());
     out[56..60].copy_from_slice(&(t2_ps_len as u32).to_le_bytes());
+    out[60..64].copy_from_slice(&(t1_ps_len as u32).to_le_bytes());
     out[64..104].copy_from_slice(t2_samp0);
+    out[104..112].copy_from_slice(&(t1_ps_off as u64).to_le_bytes());
 
     for (i, (&off, b)) in rts0_offs.iter().zip(rts0_blobs).enumerate() {
         let eo = rts0_tbl_off + i * g6pr::G6PR_RTS0_ENTRY_LEN;
@@ -995,6 +1004,7 @@ fn build_g6pr_section(
     write_progs(&mut out, gfx_tbl_off, gfx_entries);
     write_progs(&mut out, comp_tbl_off, comp_entries);
     out[t2_ps_off..t2_ps_off + t2_ps_len].copy_from_slice(t2_ps_dxil);
+    out[t1_ps_off..t1_ps_off + t1_ps_len].copy_from_slice(t1_ps_dxil);
     out
 }
 
@@ -1318,24 +1328,36 @@ fn register_gfx_prog(
     Ok(())
 }
 
+/// Canonical 16-byte DXBC key of `deferred_to_gbuffer_fill:CS_2GBufFixupAndClearTemp`.
+const KEY_CS_2GBUF_FIXUP: [u8; 16] = [
+    0x85, 0xbc, 0xfd, 0x27, 0x11, 0x91, 0x9d, 0x28,
+    0x31, 0xbd, 0x35, 0x4e, 0x7b, 0x15, 0x96, 0x31,
+];
+
 fn register_comp_prog(
     cs_hash: u64,
+    orig_key: [u8; 16],
     sh: G6dxShader<'_>,
     rts0_pool: &mut Rts0Pool,
     comp_map: &mut FxHashMap<u64, g6pr::G6prProgEntry>,
 ) -> Result<()> {
     let (rts0_idx, root_srv_slots) = rts0_pool.get_or_build(&[sh], false)?;
+    let mut flags = u8::from(root_srv_slots[6] != 0xFF) * g6pr::G6PR_FLAG_HAS_7TH_SRV;
+    if orig_key == KEY_CS_2GBUF_FIXUP {
+        flags |= g6pr::G6PR_FLAG_GBUF_FIXUP;
+    }
     let entry = g6pr::G6prProgEntry {
         hash: cs_hash,
         rts0_idx,
         root_srv_slots,
-        flags: u8::from(root_srv_slots[6] != 0xFF) * g6pr::G6PR_FLAG_HAS_7TH_SRV,
+        flags,
     };
-    if let Some(prev) = comp_map.get(&cs_hash) {
+    if let Some(prev) = comp_map.get_mut(&cs_hash) {
         ensure!(
             prev.rts0_idx == entry.rts0_idx && prev.root_srv_slots == entry.root_srv_slots,
             "G6PR comp cs_hash collision {cs_hash:#018x}"
         );
+        prev.flags |= entry.flags;
     } else {
         comp_map.insert(cs_hash, entry);
     }
@@ -1473,7 +1495,7 @@ pub fn cook_shaders_rpf(
                     let cs = &sgd.tables[5][cs_gidx];
                     let k = cs.orig_key.context("CS missing orig_key")?;
                     let sh = pak.lookup(&k).context("CS missing in pak")?;
-                    register_comp_prog(cs.pc_hash, sh, &mut rts0_pool, &mut comp_map)?;
+                    register_comp_prog(cs.pc_hash, k, sh, &mut rts0_pool, &mut comp_map)?;
                     continue;
                 }
                 let mut hashes = [None; 5];
@@ -1504,7 +1526,7 @@ pub fn cook_shaders_rpf(
         for cs in &sgd.tables[5] {
             if let Some(k) = cs.orig_key {
                 let sh = pak.lookup(&k).context("t5 CS missing in pak")?;
-                register_comp_prog(cs.pc_hash, sh, &mut rts0_pool, &mut comp_map)?;
+                register_comp_prog(cs.pc_hash, k, sh, &mut rts0_pool, &mut comp_map)?;
             }
         }
     }
@@ -1564,9 +1586,10 @@ pub fn cook_shaders_rpf(
         }
     }
 
-    // Extract T2_PS_DEPTH_UPSCALE_KEY DXIL + static sampler 0
+    // Extract T2_PS_DEPTH_UPSCALE_KEY & T1_PS_MATERIAL_DEPTH_KEY DXIL
     let t2_sh = pak.lookup(&T2_PS_DEPTH_UPSCALE_KEY).context("missing T2_PS_DEPTH_UPSCALE_KEY in G6DX pak")?;
     let t2_samp0 = t2_sh.static_samplers.first().map(|s| s.raw40).unwrap_or([0u8; 40]);
+    let t1_sh = pak.lookup(&T1_PS_MATERIAL_DEPTH_KEY).context("missing T1_PS_MATERIAL_DEPTH_KEY in G6DX pak")?;
 
     let mut gfx_entries: Vec<g6pr::G6prProgEntry> = gfx_map.into_values().collect();
     let mut comp_entries: Vec<g6pr::G6prProgEntry> = comp_map.into_values().collect();
@@ -1577,12 +1600,13 @@ pub fn cook_shaders_rpf(
         &mut comp_entries,
         t2_sh.dxil,
         &t2_samp0,
+        t1_sh.dxil,
     );
     let g6pr_hash_lo = u64::from_le_bytes(blake3::hash(&g6pr_section).as_bytes()[0..8].try_into()?);
 
     println!(
-        "  G6PR built: wave={} rts0={} gfx_progs={} (manifest_extra={}) comp_progs={} t2_ps={}B section={}B",
-        pak.wave(), rts0_pool.blobs.len(), gfx_entries.len(), man_added, comp_entries.len(), t2_sh.dxil.len(), g6pr_section.len()
+        "  G6PR built: wave={} rts0={} gfx_progs={} (manifest_extra={}) comp_progs={} t2_ps={}B t1_ps={}B section={}B",
+        pak.wave(), rts0_pool.blobs.len(), gfx_entries.len(), man_added, comp_entries.len(), t2_sh.dxil.len(), t1_sh.dxil.len(), g6pr_section.len()
     );
 
     // Serialize new SGD0/SGD2 + pack unencrypted RPF9 + append 4 KiB-aligned G6PR + 48B footer
@@ -1793,9 +1817,10 @@ pub fn verify_cooked_shaders_rpf(rpf_path: &Path, exe_path: &Path) -> Result<()>
         ensure!(extract_dxbc_part(b, b"RTS0").is_some(), "RTS0[{i}] invalid");
     }
     ensure!(g6pr.t2_ps().is_some(), "G6PR missing T2_PS_DEPTH_UPSCALE DXIL");
+    ensure!(g6pr.t1_ps().is_some(), "G6PR missing T1_PS_MATERIAL_DEPTH DXIL");
     println!(
-        "  VERIFY G6PR OK: wave={} rts0={} gfx_progs={} comp_progs={} t2_ps={}B",
-        g6pr.wave, g6pr.num_rts0, g6pr.num_gfx, g6pr.num_comp, g6pr.t2_ps().unwrap().0.len()
+        "  VERIFY G6PR OK: wave={} rts0={} gfx_progs={} comp_progs={} t2_ps={}B t1_ps={}B",
+        g6pr.wave, g6pr.num_rts0, g6pr.num_gfx, g6pr.num_comp, g6pr.t2_ps().unwrap().0.len(), g6pr.t1_ps().unwrap().len()
     );
     Ok(())
 }

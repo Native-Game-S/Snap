@@ -1848,6 +1848,15 @@ const RVA_PROMPT_MGR_LOCK: usize = 0x0000_4b40;
 const RVA_PROMPT_MGR_UNLOCK: usize = 0x04d9_dab0;
 /// RAGE 2-slot HUD contextual prompt widget (`0x07455f40 + 0x87a18`, verified `0x004bd68c` / `0x05727160`).
 const RVA_HUD_PROMPT_WIDGET_2SLOT: usize = 0x074d_d958;
+/// RAGE `g_PlayerActionPromptManager` (`0x0a9b3e18`), leaf lookup `CPlayerActionPromptManager::FindPrompt`
+/// (`0x00040480`, locks/unlocks `[mgr + 0x40188]` internally), and `CPlayerActionPrompt::IsActive`
+/// (`0x04f9fed0`, verified at `0x036b1875..0x036b1898` and `0x036b9134..0x036b915d`).
+const RVA_PLAYER_ACTION_PROMPT_MGR: usize = 0x0a9b_3e18;
+const RVA_PLAYER_ACTION_PROMPT_FIND: usize = 0x0004_0480;
+const RVA_PLAYER_ACTION_PROMPT_IS_ACTIVE: usize = 0x04f9_fed0;
+/// `prompts.meta` (`F444`) `KICK_DOOR` prompt hash (`action = 308`, label `0xfc97a913` "硬闯"/"Break Open",
+/// `TriggerType = 1`, `DOOR_GROUP 0xbe138e1d`).
+pub(crate) const HASH_PROMPT_KICK_DOOR: u32 = 0xbec8_7661;
 /// Hash-only `data.rpf` `P.bin`/`M.bin` live `ActionNode` hashes (allocated inside `ActionMapper`'s
 /// `RVA_ACTION_NODES_PTR` pool outside the static `0..857` enum handle table):
 /// - `0xbd38_566b`: Phone AI Peek / Camera (`DPAD_UP`, `SequenceBinding` 250ms sustained hold, `arb=1`)
@@ -4227,6 +4236,8 @@ fn reset_state_machines_on_focus_lost() {
     shared_key_logic().lock().reset_on_focus_lost();
     key_gesture_arbiter().lock().reset();
     cover_prompt_suppressor().lock().reset();
+    kick_door_r_suppressor().lock().reset();
+    KICK_DOOR_PROMPT_ACTIVE.store(false, Ordering::Release);
     map_mouse().lock().on_focus_lost();
     menu_mouse().lock().reset();
     let mut wr = wheel_radial().lock();
@@ -4773,7 +4784,7 @@ pub(crate) fn flush_diag_on_exit(reason_code: u32) {
         last_dev,
         pmode.as_str(),
         veh_auto_center_diag_summary(),
-        cnt(&[52, 87]),
+        cnt(&[52]),
         cnt(&[51, 53]),
         cnt(&[89]),
         cnt(&[36, 37, 466, 467, 364, 365, 366, 367, 368, 369, 370, 371, 372]),
@@ -4789,7 +4800,7 @@ pub(crate) fn flush_diag_on_exit(reason_code: u32) {
         cnt(&[50, 169]),
         cnt(&[77]),
         cnt(&[101, 102, 832, 147, 148, 149, 150, 151, 152, 153, 528, 529, 532, 533]),
-        cnt(&[86]),
+        cnt(&[86, 87]),
         cnt(&[71]),
         cnt(&[56, 58, 375, HASH_ACTION_PHONE_CAMERA, HASH_ACTION_CELLPHONE_ZOOM]),
         cnt(&[362, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526, 422]),
@@ -5851,6 +5862,83 @@ fn cover_prompt_suppressor() -> &'static Mutex<CoverPromptSuppressor> {
     COVER_PROMPT_SUPPRESSOR.get_or_init(|| Mutex::new(CoverPromptSuppressor::default()))
 }
 
+/// Pure, unit-testable release-required latch suppressing conflicting `R`-bound actions
+/// (`89 INPUT_RELOAD`, `311 INPUT_MELEE_ATTACK_HEAVY`, `324 INPUT_MELEE_GRAPPLE_ATTACK_HEAVY`,
+/// `836 INPUT_SHOVE`, and `UNNAMED_X`) while `KICK_DOOR` (`0xbec87661`) is active and until `R`
+/// is physically released — mirroring RAGE's Xbox `X` arbitration (`0x036b1840` / `0x036b90c0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KickDoorRKeySuppressor {
+    pub require_release: bool,
+}
+
+impl KickDoorRKeySuppressor {
+    #[inline]
+    pub fn reset(&mut self) {
+        self.require_release = false;
+    }
+
+    #[inline]
+    pub fn should_suppress(&mut self, r_key_down: bool, kick_door_active: bool) -> bool {
+        if !r_key_down {
+            self.require_release = false;
+            return false;
+        }
+        if kick_door_active {
+            self.require_release = true;
+            return true;
+        }
+        self.require_release
+    }
+}
+
+/// Returns `true` iff `action_id` is an `R`-bound action that must yield to `KICK_DOOR` (`308`)
+/// while `kick_door_r_suppressed` is latched. Custom non-`R` rebinds (e.g. `89` rebound to `T`)
+/// are never suppressed.
+#[inline]
+pub fn is_kick_door_r_suppressed_action(
+    action_id: u32,
+    active_cond: InputCond,
+    kick_door_r_suppressed: bool,
+) -> bool {
+    kick_door_r_suppressed
+        && active_cond == InputCond::Key(b'R' as u16)
+        && matches!(action_id, 89 | 311 | 324 | 836)
+}
+
+static KICK_DOOR_R_SUPPRESSOR: OnceLock<Mutex<KickDoorRKeySuppressor>> = OnceLock::new();
+fn kick_door_r_suppressor() -> &'static Mutex<KickDoorRKeySuppressor> {
+    KICK_DOOR_R_SUPPRESSOR.get_or_init(|| Mutex::new(KickDoorRKeySuppressor::default()))
+}
+
+static KICK_DOOR_PROMPT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn is_kick_door_prompt_active() -> bool {
+    KICK_DOOR_PROMPT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Queries RAGE's native `g_PlayerActionPromptManager` (`0x0a9b3e18`) via self-locking leaf
+/// `0x00040480(mgr, 0xbec87661)` + `0x04f9fed0(prompt)` to check whether `KICK_DOOR` ("硬闯")
+/// is currently active. Guarded by `module_covers_rva` for unit-test safety.
+unsafe fn query_kick_door_prompt_active(base: usize) -> bool {
+    if !unsafe { crate::pc_kbm_icons::module_covers_rva(base, RVA_PLAYER_ACTION_PROMPT_MGR + 8) } {
+        return false;
+    }
+    let mgr = unsafe { *((base + RVA_PLAYER_ACTION_PROMPT_MGR) as *const *mut u8) };
+    if mgr.is_null() {
+        return false;
+    }
+    let find_fn: unsafe extern "C" fn(*mut u8, u32) -> *const u8 =
+        unsafe { std::mem::transmute(base + RVA_PLAYER_ACTION_PROMPT_FIND) };
+    let prompt = unsafe { find_fn(mgr, HASH_PROMPT_KICK_DOOR) };
+    if prompt.is_null() {
+        return false;
+    }
+    let is_active_fn: unsafe extern "C" fn(*const u8) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_PLAYER_ACTION_PROMPT_IS_ACTIVE) };
+    unsafe { is_active_fn(prompt) != 0 }
+}
+
 #[inline]
 fn action_matches_cond(cfg: &KbmConfig, aid: u32, target: InputCond) -> bool {
     if target == InputCond::None {
@@ -5879,13 +5967,17 @@ struct PromptSnapshotItem {
 }
 
 /// Parses `~INPUT_...~` / `~INPUTHC_0x...~` tokens from a prompt label and returns the first
-/// resolved `action_id != exclude_aid` whose live PC binding matches `target_cond`.
-fn match_prompt_text_tokens(
+/// resolved `action_id` not in `exclude_aids` whose live PC binding matches `target_cond`.
+fn match_prompt_text_tokens_with<F>(
     cfg: &KbmConfig,
     text: &[u8],
     target_cond: InputCond,
-    exclude_aid: u32,
-) -> Option<u32> {
+    exclude_aids: &[u32],
+    resolve_hash: F,
+) -> Option<u32>
+where
+    F: Fn(u32) -> Option<u32>,
+{
     let mut i = 0usize;
     while i < text.len() {
         if text[i] != b'~' {
@@ -5908,8 +6000,9 @@ fn match_prompt_text_tokens(
                     None
                 };
                 if let Some(h) = hash {
-                    if let Some(aid) = crate::pc_kbm_icons::lookup_action_id_by_hash(h) {
-                        if aid != exclude_aid && action_matches_cond(cfg, aid, target_cond) {
+                    if let Some(aid) = resolve_hash(h) {
+                        if !exclude_aids.contains(&aid) && action_matches_cond(cfg, aid, target_cond)
+                        {
                             return Some(aid);
                         }
                     }
@@ -5923,6 +6016,21 @@ fn match_prompt_text_tokens(
     None
 }
 
+fn match_prompt_text_tokens(
+    cfg: &KbmConfig,
+    text: &[u8],
+    target_cond: InputCond,
+    exclude_aids: &[u32],
+) -> Option<u32> {
+    match_prompt_text_tokens_with(
+        cfg,
+        text,
+        target_cond,
+        exclude_aids,
+        crate::pc_kbm_icons::lookup_action_id_by_hash,
+    )
+}
+
 /// Inspects RAGE's native active on-screen contextual prompt state ONLY when `cover_key_down` is
 /// true:
 /// 1. `g_PromptManager` (`0x078aef30`, locked briefly via `0x00004b40` / `0x04d9dab0` as a pure leaf
@@ -5930,13 +6038,13 @@ fn match_prompt_text_tokens(
 ///    tables matching `0x0059d960` / `0x056fb6a0` (`visible == 1 && text[0] != 0`).
 /// 2. 2-slot HUD prompt widget (`0x074dd958`, verified `0x05727160`, visible iff `[+0x165] == 1`).
 /// 3. Script LB fallback (`705 INPUT_SCRIPT_LB`, which is disabled in normal free roam).
-/// Returns `Some((source_tag, matched_aid))` iff any visible prompt (`aid != exclude_aid`) shares
-/// `target_cond`.
+/// Returns `Some((source_tag, matched_aid))` iff any visible prompt (`!exclude_aids.contains(&aid)`)
+/// shares `target_cond`.
 unsafe fn find_active_prompt_sharing_cond(
     base: usize,
     cfg: &KbmConfig,
     target_cond: InputCond,
-    exclude_aid: u32,
+    exclude_aids: &[u32],
     log_diag: bool,
 ) -> Option<(&'static str, u32)> {
     if base == 0 || target_cond == InputCond::None {
@@ -6084,7 +6192,7 @@ unsafe fn find_active_prompt_sharing_cond(
             None
         };
         if let Some(aid) = resolved_aid {
-            if aid != exclude_aid
+            if !exclude_aids.contains(&aid)
                 && action_matches_cond(cfg, aid, target_cond)
                 && unsafe { is_action_enabled(base, aid) }
             {
@@ -6095,7 +6203,7 @@ unsafe fn find_active_prompt_sharing_cond(
             cfg,
             &it.text[..it.text_len as usize],
             target_cond,
-            exclude_aid,
+            exclude_aids,
         ) {
             if unsafe { is_action_enabled(base, aid) } {
                 return Some(("prompt_mgr_tok", aid));
@@ -6121,7 +6229,7 @@ unsafe fn find_active_prompt_sharing_cond(
                         let hgen = unsafe { *list.add(k * 4 + 2) };
                         if let Some(aid) = unsafe { resolve_action_id_from_handle(base, idx, hgen) }
                         {
-                            if aid != exclude_aid
+                            if !exclude_aids.contains(&aid)
                                 && action_matches_cond(cfg, aid, target_cond)
                                 && unsafe { is_action_enabled(base, aid) }
                             {
@@ -6133,7 +6241,7 @@ unsafe fn find_active_prompt_sharing_cond(
                 2 => {
                     let hash = unsafe { *(widget.add(hash_off) as *const u32) };
                     if let Some(aid) = crate::pc_kbm_icons::lookup_action_id_by_hash(hash) {
-                        if aid != exclude_aid
+                        if !exclude_aids.contains(&aid)
                             && action_matches_cond(cfg, aid, target_cond)
                             && unsafe { is_action_enabled(base, aid) }
                         {
@@ -6144,7 +6252,7 @@ unsafe fn find_active_prompt_sharing_cond(
                 4 => {
                     let aid = unsafe { *(widget.add(aid_off) as *const u32) };
                     if aid < MAX_ACTION_ID
-                        && aid != exclude_aid
+                        && !exclude_aids.contains(&aid)
                         && action_matches_cond(cfg, aid, target_cond)
                         && unsafe { is_action_enabled(base, aid) }
                     {
@@ -6157,7 +6265,7 @@ unsafe fn find_active_prompt_sharing_cond(
     }
 
     // 3. Script LB fallback (`705 INPUT_SCRIPT_LB`, strictly disabled in normal free roam).
-    if exclude_aid != 705
+    if !exclude_aids.contains(&705)
         && action_matches_cond(cfg, 705, target_cond)
         && unsafe { is_action_enabled(base, 705) }
     {
@@ -7257,6 +7365,8 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
         PARTNER_EMERGENCY_SWITCH_703.store(false, Ordering::Release);
         PARTNER_MOUSE_SELECT_ACTIVE.store(false, Ordering::Release);
         PARTNER_MOUSE_WAS_ACTIVE.store(false, Ordering::Release);
+        kick_door_r_suppressor().lock().reset();
+        KICK_DOOR_PROMPT_ACTIVE.store(false, Ordering::Release);
         single_lockpick_ctrl().lock().reset();
         clear_single_lockpick_kbm_active();
         LOCKPICK_MOUSE_WAS_ACTIVE.store(false, Ordering::Release);
@@ -7401,6 +7511,30 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
         };
         PARTNER_MENU_ACTIVE.store(partner_menu_active, Ordering::Release);
         PARTNER_EMERGENCY_SWITCH_703.store(emergency_switch_703, Ordering::Release);
+
+        // Live `KICK_DOOR` (`0xbec87661`, "硬闯"/"Break Open") prompt detection for 1:1 `[R]` icon
+        // & `ActionNode 308` routing in both armed and unarmed states (never active in UI/vehicle/partner menu).
+        let kick_door_active = if pause_open
+            || map_open
+            || phone_open
+            || wheel_open
+            || in_vehicle
+            || partner_menu_active
+            || ped_ptr == 0
+        {
+            false
+        } else {
+            unsafe { query_kick_door_prompt_active(base) }
+        };
+        let prev_kick_door = KICK_DOOR_PROMPT_ACTIVE.swap(kick_door_active, Ordering::AcqRel);
+        if diag_on && kick_door_active != prev_kick_door {
+            pc_log!(
+                "[KBM_DIAG] kick_door_prompt active={} (0xbec87661->308) ranged={} en51={}",
+                u8::from(kick_door_active),
+                u8::from(has_ranged_weapon_obj),
+                u8::from(attack_51_enabled),
+            );
+        }
 
         let switch_trigger_held = partner_ctx_allowed
             && cfg.action_index.get(&42).is_some_and(|&i| {
@@ -7688,8 +7822,8 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             matches!(b.action_id, 387 | 397 | 426 | 460 | 650 | 704) && is_esc_or_bksp_pair(b)
         };
 
-        // 4a. Native Cover (`86 INPUT_COVER`) suppression when an active on-screen contextual
-        //     prompt shares `86`'s live PC key (`Q`), with release-required latch.
+        // 4a. Native Cover (`86 INPUT_COVER` + `87 INPUT_COVER_AIM`) suppression when an active
+        //     on-screen contextual prompt shares `86`'s live PC key (`Q`), with release-required latch.
         let cover_86_suppressed = {
             static PREV_COVER_KEY_DOWN: AtomicBool = AtomicBool::new(false);
             let cover_cond = cfg.action_index.get(&86).and_then(|&i| {
@@ -7708,7 +7842,13 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             let prev_down = PREV_COVER_KEY_DOWN.swap(cover_down, Ordering::AcqRel);
             let hit_prompt = if let Some(cc) = cover_cond {
                 unsafe {
-                    find_active_prompt_sharing_cond(base, cfg, cc, 86, diag_on && !prev_down)
+                    find_active_prompt_sharing_cond(
+                        base,
+                        cfg,
+                        cc,
+                        &[86, 87],
+                        diag_on && !prev_down,
+                    )
                 }
             } else {
                 None
@@ -7724,6 +7864,27 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
                         cover_cond.unwrap_or(InputCond::None)
                     );
                 }
+            }
+            suppressed
+        };
+
+        // 4a-1. Release-required `R`-key suppression for `KICK_DOOR` (`0xbec87661`): prevents
+        //       half-empty gun reload (`89`), delayed heavy melee (`311/324`), shove (`836`), and
+        //       `UNNAMED_X` from firing when pressing `R` to breach a door, staying latched until
+        //       physical release of `R` even after the prompt clears on frame 1 of task `0x6c`.
+        let kick_door_r_suppressed = {
+            let r_down = eval_input_cond(InputCond::Key(b'R' as u16), &snap);
+            let mut sup = kick_door_r_suppressor().lock();
+            let was_latched = sup.require_release;
+            let suppressed = sup.should_suppress(r_down, kick_door_active);
+            drop(sup);
+            if diag_on && suppressed && !was_latched {
+                pc_log!(
+                    "[KBM_DIAG] kick_door_r_suppressed=1 active={} ranged={} en51={}",
+                    u8::from(kick_door_active),
+                    u8::from(has_ranged_weapon_obj),
+                    u8::from(attack_51_enabled),
+                );
             }
             suppressed
         };
@@ -7750,7 +7911,8 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             if is_custom_dispatched_digital(b.action_id, in_vehicle)
                 || (b.action_id == 394 && pause_uses_esc)
                 || esc_managed_id(b)
-                || (b.action_id == 86 && cover_86_suppressed)
+                || (matches!(b.action_id, 86 | 87) && cover_86_suppressed)
+                || (b.action_id == 308 && kick_door_active)
                 || (partner_menu_active
                     && matches!(b.action_id, 701 | 702 | 703 | 704 | 705 | 706 | 802))
                 || is_suppressed_in_partner_menu(b.action_id, pm_out.suppress_world_key_mask)
@@ -7805,6 +7967,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             let Some((cond, phys_down)) = active_cond else {
                 continue;
             };
+            if is_kick_door_r_suppressed_action(b.action_id, cond, kick_door_r_suppressed) {
+                continue;
+            }
             // On the live Big Map canvas, LMB/MMB click-vs-drag arbitration owns 517/526 so
             // dragging the map never triggers an accidental waypoint or POI on button-down.
             if map_canvas_live
@@ -7901,6 +8066,36 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
                             src: cond_source_tag(cond),
                             spec,
                         });
+                    }
+                }
+            }
+        }
+
+        // 4a-3. Scoped `KICK_DOOR` (`0xbec87661`, "硬闯"/"Break Open") routing: RAGE consumes
+        //       `ActionNode 308` while allowing armed peds (`51 INPUT_ATTACK` remains enabled on
+        //       `LMB`). Route `308` to `R` (`World3D`, 0 ms latency) strictly while `0xbec87661` is
+        //       active so both armed and unarmed/holstered door breaching match the `[R] ● 硬闯`
+        //       prompt icon without firing guns (`51`), drawing holstered weapons (`53`), throwing
+        //       melee punches (`309`), or breaking Ch1 Finale QTE / pin-down / stealth grab (`LMB`).
+        if kick_door_active && !partner_menu_active && !in_vehicle && eval_ctx.allows(ContextGate::World3D) {
+            let kick_cond = InputCond::Key(b'R' as u16);
+            let kick_down = eval_input_cond(kick_cond, &snap);
+            if kick_down || is_tracked(kick_cond) {
+                if let Some((node, handle_u32)) = unsafe { resolve_action_node(base, 308) } {
+                    if unsafe { is_action_node_enabled(base, node) } {
+                        let spec = unsafe { read_node_native_binding_spec(base, node) };
+                        digital_cands.push(DigitalCandidate {
+                            cond: kick_cond,
+                            node,
+                            handle_u32,
+                            diag_id: 308,
+                            name: "INPUT_KICK_DOOR_308",
+                            src: cond_source_tag(kick_cond),
+                            spec,
+                        });
+                    } else if diag_on && kick_down {
+                        let flags = unsafe { *node.add(0x158) };
+                        pc_log!("[KBM_DIAG] kick_door_308_node_disabled flags=0x{flags:02x}");
                     }
                 }
             }
@@ -8031,6 +8226,7 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             if is_unnamed_group_suppressed_in_partner_menu(grp.tag, pm_out.suppress_world_key_mask)
                 || (single_lockpick_lmb_guard
                     && is_unnamed_group_suppressed_in_single_lockpick(grp.tag))
+                || (kick_door_r_suppressed && grp.tag == "UNNAMED_X")
             {
                 continue;
             }
@@ -9929,6 +10125,27 @@ pub unsafe extern "system" fn gta6_pc_kbm_cam_auto_center_update(
 
     let effective_dl = if suppress { 1u8 } else { reset_or_locked };
     unsafe { orig(auto_orient, effective_dl) };
+}
+
+/// Read-only main-thread query for whether the local player ped is currently seated in a vehicle
+/// (backed directly by RAGE's ped vehicle component `flags & 0x20 && veh_ptr != 0`).
+/// Safe to call from `diag_teleport` on `CGameSkeleton::Update(2)` regardless of whether KBM
+/// input injection is active.
+#[inline]
+pub(crate) unsafe fn is_local_ped_in_vehicle(base: usize, ped_ptr: usize) -> bool {
+    if ped_ptr < 0x10000 {
+        return false;
+    }
+    let entity_id = unsafe { *((ped_ptr + 0x9c) as *const u32) };
+    let get_comp: unsafe extern "C" fn(u32) -> *const u8 =
+        unsafe { std::mem::transmute(base + RVA_GET_PED_VEH_COMP) };
+    let comp = unsafe { get_comp(entity_id) };
+    if comp.is_null() {
+        return false;
+    }
+    let flags = unsafe { *comp.add(0x10) };
+    let veh_ptr = unsafe { *(comp.add(0x898) as *const usize) };
+    (flags & 0x20) != 0 && veh_ptr != 0
 }
 
 // ============================================================================
@@ -12642,14 +12859,17 @@ mod tests {
 
         let mut cfg = KbmConfig::defaults();
 
-        // 1. 72/73/75 moved out of UNNAMED_LB (Q) onto Tab synced with 74; 87 restored to RMB synced with 52.
+        // 1. 72/73/75 moved out of UNNAMED_LB (Q) onto Tab synced with 74; 87 is synced with 86
+        //    (`Q` Cover) rather than 52 (`RMB` Aim) per `P.bin` RB/LB cover binding + EXE `0x00494a56`.
         for aid in [72u32, 73, 75] {
             assert_eq!(lookup_unnamed_fallback_cond(aid), None, "action {aid} must be removed from UNNAMED_LB");
             assert_eq!(cfg.lookup_action_cond(aid), Some(InputCond::Key(KEY_TAB)));
             assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, aid), Some(PC_ICON_TAB));
         }
-        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::MouseBtn(MOUSE_BTN_RIGHT)));
-        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 87), Some(PC_ICON_MOUSE_RMB));
+        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::Key(b'Q' as u16)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 87), Some(PC_ICON_KEY_A + 16));
+        assert_eq!(cfg.lookup_action_cond(52), Some(InputCond::MouseBtn(MOUSE_BTN_RIGHT)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 52), Some(PC_ICON_MOUSE_RMB));
 
         // Hash-only icon single-source-of-truth parity:
         assert_eq!(
@@ -12665,7 +12885,7 @@ mod tests {
             Some(PC_ICON_TAB)
         );
 
-        // 2. Atomic mirroring when rebinding 74 (Wheel), 52 (Aim), 56 (Phone), 129 (Radar):
+        // 2. Atomic mirroring when rebinding 74 (Wheel), 86 (Cover -> 87), 52 (Aim != 87), 56 (Phone), 129 (Radar):
         let _ = cfg.rebind_action(74, false, InputCond::Key(b'K' as u16));
         for aid in [72u32, 73, 74, 75] {
             assert_eq!(cfg.lookup_action_cond(aid), Some(InputCond::Key(b'K' as u16)));
@@ -12676,8 +12896,10 @@ mod tests {
             Some(PC_ICON_KEY_A + 10)
         );
         let _ = cfg.rebind_action(52, false, InputCond::Key(b'O' as u16));
-        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::Key(b'O' as u16)));
-        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 87), Some(PC_ICON_KEY_A + 14));
+        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::Key(b'Q' as u16)));
+        let _ = cfg.rebind_action(86, false, InputCond::Key(b'V' as u16));
+        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::Key(b'V' as u16)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 87), Some(PC_ICON_KEY_A + 21));
         let _ = cfg.rebind_action(56, false, InputCond::Key(b'U' as u16));
         assert_eq!(cfg.lookup_action_cond(58), Some(InputCond::Key(b'U' as u16)));
         assert_eq!(
@@ -13710,5 +13932,300 @@ mod tests {
         assert_eq!(o_abort.portrait_highlight, PortraitHighlightCmd::Clear);
         assert!(!o_abort.confirm_via_highlight_release);
         assert_eq!(o_abort.emit_switch_pulse, None);
+    }
+
+    #[test]
+    fn test_r17_item_a_cover_aim_87_off_rmb_mirrors_86_and_migrates_old_config() {
+        use crate::pc_input_icons_def::{PC_ICON_KEY_A, PC_ICON_MOUSE_RMB};
+        use crate::pc_kbm_config::{CONFIG_VERSION, parse_config_json};
+        use crate::pc_kbm_icons::resolve_pc_icon_for_action_id_with_cfg;
+
+        // 1. Fresh defaults: 87 (`0x16f0c00f`) is on Q alongside 86, NEVER on RMB!
+        let mut cfg = KbmConfig::defaults();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(cfg.lookup_action_cond(86), Some(InputCond::Key(b'Q' as u16)));
+        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::Key(b'Q' as u16)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 86), Some(PC_ICON_KEY_A + 16));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 87), Some(PC_ICON_KEY_A + 16));
+        assert_eq!(cfg.lookup_action_cond(52), Some(InputCond::MouseBtn(MOUSE_BTN_RIGHT)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 52), Some(PC_ICON_MOUSE_RMB));
+
+        // Exhaustive RMB audit: neither cover action (86, 87) may bind RMB.
+        for b in &cfg.digital {
+            if b.primary == InputCond::MouseBtn(MOUSE_BTN_RIGHT)
+                || b.secondary == InputCond::MouseBtn(MOUSE_BTN_RIGHT)
+            {
+                assert!(
+                    !matches!(b.action_id, 86 | 87),
+                    "cover action {} ({}) must never bind RMB",
+                    b.action_id,
+                    b.name
+                );
+            }
+        }
+
+        // 2. Rebinding 52 (Aim) NEVER drags 87; rebinding 86 (Cover) atomically syncs 87 + icon.
+        let _ = cfg.rebind_action(52, false, InputCond::MouseBtn(MOUSE_BTN_X1));
+        assert_eq!(cfg.lookup_action_cond(52), Some(InputCond::MouseBtn(MOUSE_BTN_X1)));
+        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::Key(b'Q' as u16)));
+        let _ = cfg.rebind_action(86, false, InputCond::Key(b'V' as u16));
+        assert_eq!(cfg.lookup_action_cond(86), Some(InputCond::Key(b'V' as u16)));
+        assert_eq!(cfg.lookup_action_cond(87), Some(InputCond::Key(b'V' as u16)));
+        assert_eq!(resolve_pc_icon_for_action_id_with_cfg(&cfg, 87), Some(PC_ICON_KEY_A + 21));
+
+        // 3a. In-place upgrade of untouched 0.1.3 v2 kbm_config.json (`"87": ["RMB", "NONE"]`):
+        let v2_default = r#"{
+  "version": 2,
+  "bindings": {
+    "52": ["RMB", "NONE"],
+    "86": ["Q", "NONE"],
+    "87": ["RMB", "NONE"]
+  }
+}"#;
+        let mut mig_v2 = KbmConfig::defaults();
+        parse_config_json(v2_default, &mut mig_v2).expect("parse v2 default");
+        assert_eq!(mig_v2.version, CONFIG_VERSION);
+        assert_eq!(mig_v2.lookup_action_cond(52), Some(InputCond::MouseBtn(MOUSE_BTN_RIGHT)));
+        assert_eq!(mig_v2.lookup_action_cond(86), Some(InputCond::Key(b'Q' as u16)));
+        assert_eq!(mig_v2.lookup_action_cond(87), Some(InputCond::Key(b'Q' as u16)));
+
+        // 3b. In-place upgrade of customized 0.1.3 v2 kbm_config.json preserves EVERY custom binding
+        //     (52=X1, 86=E, 89=T, sens_aim=0.088) while syncing stale 87=X1 -> 86 (E)!
+        let v2_custom = r#"{
+  "version": 2,
+  "sens_aim": 0.088,
+  "bindings": {
+    "52": ["X1", "NONE"],
+    "86": ["E", "NONE"],
+    "87": ["X1", "NONE"],
+    "89": ["T", "NONE"]
+  }
+}"#;
+        let mut mig_custom = KbmConfig::defaults();
+        parse_config_json(v2_custom, &mut mig_custom).expect("parse v2 custom");
+        assert_eq!(mig_custom.version, CONFIG_VERSION);
+        assert!((mig_custom.sens_aim - 0.088).abs() < 1e-4);
+        assert_eq!(mig_custom.lookup_action_cond(52), Some(InputCond::MouseBtn(MOUSE_BTN_X1)));
+        assert_eq!(mig_custom.lookup_action_cond(86), Some(InputCond::Key(b'E' as u16)));
+        assert_eq!(mig_custom.lookup_action_cond(87), Some(InputCond::Key(b'E' as u16)));
+        assert_eq!(mig_custom.lookup_action_cond(89), Some(InputCond::Key(b'T' as u16)));
+
+        // 3c. v1 kbm_config.json runs BOTH v1->v2 (LALT/RALT) and v2->v3 (87->86) cleanly!
+        let v1_old = r#"{
+  "version": 1,
+  "bindings": {
+    "40": ["LALT", "RALT"],
+    "41": ["LALT", "NONE"],
+    "87": ["RMB", "NONE"]
+  }
+}"#;
+        let mut mig_v1 = KbmConfig::defaults();
+        parse_config_json(v1_old, &mut mig_v1).expect("parse v1");
+        assert_eq!(mig_v1.version, CONFIG_VERSION);
+        let idx40 = mig_v1.action_index[&40];
+        assert_eq!(mig_v1.digital[idx40].primary, InputCond::Key(KEY_LALT));
+        assert_eq!(mig_v1.digital[idx40].secondary, InputCond::None);
+        assert_eq!(mig_v1.lookup_action_cond(41), Some(InputCond::None));
+        assert_eq!(mig_v1.lookup_action_cond(87), Some(InputCond::Key(b'Q' as u16)));
+
+        // 4. `match_prompt_text_tokens_with` excludes BOTH 86 & 87 while catching non-cover [Q]
+        //    prompts (BUG #19 gun-cabinet `[Q]` regression guard).
+        let def_cfg = KbmConfig::defaults();
+        let h_cover = crate::pc_kbm_icons::joaat_lower_bytes(b"INPUT_COVER");
+        let h_script_lb = crate::pc_kbm_icons::joaat_lower_bytes(b"INPUT_SCRIPT_LB");
+        let mock_resolve = |h: u32| -> Option<u32> {
+            if h == h_cover {
+                Some(86)
+            } else if h == 0x16f0_c00f {
+                Some(87)
+            } else if h == h_script_lb {
+                Some(705)
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            match_prompt_text_tokens_with(
+                &def_cfg,
+                b"~INPUT_COVER~",
+                InputCond::Key(b'Q' as u16),
+                &[86, 87],
+                mock_resolve,
+            ),
+            None
+        );
+        assert_eq!(
+            match_prompt_text_tokens_with(
+                &def_cfg,
+                b"~INPUTHC_0x16f0c00f~",
+                InputCond::Key(b'Q' as u16),
+                &[86, 87],
+                mock_resolve,
+            ),
+            None
+        );
+        // If 87 were NOT excluded (old bug: exclude only 86), 0x16f0c00f would self-suppress Cover!
+        assert_eq!(
+            match_prompt_text_tokens_with(
+                &def_cfg,
+                b"~INPUTHC_0x16f0c00f~",
+                InputCond::Key(b'Q' as u16),
+                &[86],
+                mock_resolve,
+            ),
+            Some(87)
+        );
+        assert_eq!(
+            match_prompt_text_tokens_with(
+                &def_cfg,
+                b"~INPUT_SCRIPT_LB~",
+                InputCond::Key(b'Q' as u16),
+                &[86, 87],
+                mock_resolve,
+            ),
+            Some(705)
+        );
+
+        // 5. Q gesture arbiter: 86 (Immediate, arb=false) + 87 (TapRelease 1000ms, arb=false)
+        //    alongside 747 (Hold 200ms, arb=true) emit at 0 ms with zero arbiter stall!
+        let mut arb = KbmKeyGestureArbiter::default();
+        let q_cands = [
+            GestureCandidate {
+                node_key: 86,
+                spec: NativeBindingSpec { kind: NativeTriggerKind::Immediate, arbitrate: false },
+            },
+            GestureCandidate {
+                node_key: 87,
+                spec: NativeBindingSpec { kind: NativeTriggerKind::TapRelease { max_tap_ms: 1000 }, arbitrate: false },
+            },
+            GestureCandidate {
+                node_key: 747,
+                spec: NativeBindingSpec { kind: NativeTriggerKind::Hold { hold_ms: 200, sustained: false }, arbitrate: true },
+            },
+        ];
+        let mut out = Vec::new();
+        let (ev, _) = arb.eval_key(InputCond::Key(b'Q' as u16), true, 1000, &q_cands, &mut out);
+        assert_eq!(ev, GestureEvent::None);
+        assert_eq!(out, vec![86, 87, 747]);
+    }
+
+    #[test]
+    fn test_r17_item_b_kick_door_308_routing_icon_parity_and_r_suppressor() {
+        use crate::pc_input_icons_def::{PC_ICON_KEY_A, PC_ICON_MOUSE_LMB};
+        use crate::pc_kbm_icons::{
+            PC_ICON_KEY_R, resolve_pc_icon_for_action_id_with_cfg_full,
+        };
+
+        let mut cfg = KbmConfig::defaults();
+
+        // 1. 1:1 Icon <-> Input single source of truth for `ActionNode 308`:
+        //    - When `KICK_DOOR` (`0xbec87661`) is active (not in Partner Menu): displays `[R]`.
+        //    - Outside `KICK_DOOR` (Ch1 Finale QTE, armed pin-down, stealth grab): displays `[LMB]`
+        //      and follows user's `309` Melee Light rebinds atomically!
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_full(&cfg, 308, false, false, true),
+            Some(PC_ICON_KEY_R)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_full(&cfg, 308, false, false, false),
+            Some(PC_ICON_MOUSE_LMB)
+        );
+        // Partner menu overrides never collide with KICK_DOOR
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_full(&cfg, 308, true, false, true),
+            Some(PC_ICON_MOUSE_LMB)
+        );
+        let _ = cfg.rebind_action(309, false, InputCond::Key(b'K' as u16));
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_full(&cfg, 308, false, false, false),
+            Some(PC_ICON_KEY_A + 10)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_full(&cfg, 308, false, false, true),
+            Some(PC_ICON_KEY_R)
+        );
+
+        // 2. Armed vs Unarmed gate proof (exposes exact 0.1.3 defect & verifies fix):
+        //    In 0.1.3, `308` was bound ONLY to `LMB / World3DUnarmed`. When armed with a firearm
+        //    (`has_ranged_weapon_obj=true && !firearm_attack_51_disabled`), `World3DUnarmed`
+        //    blocked `308` completely while `LMB` fired `51` (gun). Scoped `KICK_DOOR` uses
+        //    `ContextGate::World3D` on `R`, allowing BOTH armed & unarmed/holstered door breaches
+        //    while keeping normal gunfight `308/309/310/312` blocked by `World3DUnarmed`!
+        let cfg_def = KbmConfig::defaults();
+        let ctx_armed = EvalCtx {
+            has_ranged_weapon_obj: true,
+            firearm_attack_51_disabled: false,
+            ..EvalCtx::default()
+        };
+        let ctx_unarmed = EvalCtx {
+            has_ranged_weapon_obj: false,
+            firearm_attack_51_disabled: false,
+            ..EvalCtx::default()
+        };
+        let mut snap_lmb = ActionInputSnapshot::default();
+        snap_lmb.mouse_btns = MOUSE_BTN_LEFT;
+        // Normal armed gunfight: default LMB 308 stays blocked by World3DUnarmed!
+        assert!(!ctx_armed.allows(ContextGate::World3DUnarmed));
+        assert_eq!(eval_live_digital(&cfg_def.digital[cfg_def.action_index[&308]], &snap_lmb, &ctx_armed).0, 0.0);
+        // Scoped KICK_DOOR gate (`World3D`) passes BOTH armed and unarmed, blocked in Pause/Map/Wheel:
+        assert!(ctx_armed.allows(ContextGate::World3D));
+        assert!(ctx_unarmed.allows(ContextGate::World3D));
+        assert!(!EvalCtx { pause_open: true, ..ctx_armed }.allows(ContextGate::World3D));
+        assert!(!EvalCtx { wheel_open: true, ..ctx_armed }.allows(ContextGate::World3D));
+
+        // 3. `KickDoorRKeySuppressor` release-required latch & selective R-key suppression:
+        let mut sup = KickDoorRKeySuppressor::default();
+        // Normal gameplay (`kick_door_active=false`): pressing R is NEVER suppressed!
+        assert!(!sup.should_suppress(true, false));
+        assert!(!sup.should_suppress(false, false));
+        // At kickable door (`kick_door_active=true`), press R -> suppress 89/311/324/836 & latch!
+        assert!(sup.should_suppress(true, true));
+        // Frame 1 of task 0x6c: prompt disappears (`kick_door_active=false`) while R is still held ->
+        // MUST stay suppressed until physical release so gun doesn't reload mid-kick!
+        assert!(sup.should_suppress(true, false));
+        assert!(sup.should_suppress(true, false));
+        // Release R -> latch clears immediately; next R press reloads normally!
+        assert!(!sup.should_suppress(false, false));
+        assert!(!sup.should_suppress(true, false));
+        // Focus loss / sys_ui clears latch
+        assert!(sup.should_suppress(true, true));
+        sup.reset();
+        assert!(!sup.should_suppress(true, false));
+
+        // Selective suppression preserves custom non-R rebinds and all LMB actions!
+        let r_key = InputCond::Key(b'R' as u16);
+        let t_key = InputCond::Key(b'T' as u16);
+        let lmb = InputCond::MouseBtn(MOUSE_BTN_LEFT);
+        for aid in [89u32, 311, 324, 836] {
+            assert!(is_kick_door_r_suppressed_action(aid, r_key, true));
+            assert!(!is_kick_door_r_suppressed_action(aid, r_key, false));
+            assert!(!is_kick_door_r_suppressed_action(aid, t_key, true));
+        }
+        // 308 itself, LMB fire (51/53), melee light (309), and non-conflicting keys are NEVER suppressed
+        for aid in [308u32, 51, 53, 309, 310, 77, 86] {
+            assert!(!is_kick_door_r_suppressed_action(aid, r_key, true));
+            assert!(!is_kick_door_r_suppressed_action(aid, lmb, true));
+        }
+
+        // 4. R gesture arbiter: `308` (`Immediate, arb=false`) emits at 0 ms even if `682`
+        //    (`Hold 300ms, arb=true`) is present on `R`!
+        let mut arb = KbmKeyGestureArbiter::default();
+        let r_cands = [
+            GestureCandidate {
+                node_key: 308,
+                spec: NativeBindingSpec { kind: NativeTriggerKind::Immediate, arbitrate: false },
+            },
+            GestureCandidate {
+                node_key: 682,
+                spec: NativeBindingSpec {
+                    kind: NativeTriggerKind::Hold { hold_ms: 300, sustained: false },
+                    arbitrate: true,
+                },
+            },
+        ];
+        let mut out = Vec::new();
+        let (ev, _) = arb.eval_key(r_key, true, 1000, &r_cands, &mut out);
+        assert_eq!(ev, GestureEvent::None);
+        assert!(out.contains(&308));
     }
 }

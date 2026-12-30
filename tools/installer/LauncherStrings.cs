@@ -963,6 +963,40 @@ namespace GTA6Launcher {
             Add("log.cleanup.stale", "[CLEANUP] 已清理旧转译残留/临时文件: 数量={0}，释放空间={1:F2} GB", "[CLEANUP] Cleaned stale/temp conversion files: count={0}, freed={1:F2} GB");
             Add("log.cleanup.old_dir", "[CLEANUP] 已清理旧转译目录（保留存档与录像）: {0}，释放空间={1:F2} GB", "[CLEANUP] Cleaned old converted folder (kept saves & recordings): {0}, freed={1:F2} GB");
             Add("log.cleanup.step3_obsolete", "[CLEANUP] 第 3 步前已清理旧版/未完成纹理包 {0} 个，释放空间 {1:F2} GB", "[CLEANUP] Cleaned {0} obsolete/incomplete TTPF files before Step 3, freed {1:F2} GB");
+            Add("cfg.disk.space_saving", "低峰值/写时复制模式（可选）", "Low-Peak / CoW Mode (Opt-in)");
+            Add("cfg.disk.space_saving_tip",
+                "默认关闭。开启后：同卷 ReFS/Dev Drive 上对 21 个未改静态文件启用独立写时复制（约省 57.5 GiB，不改原包、非硬链接），NTFS/跨卷自动安全退回常规复制；同时将大包/侧车与静态复制串行分批、校验后再原子替换，显著降低更新/修复峰值并保留回滚能力。对已有完整转译目录不会自动迁移。",
+                "Off by default. When enabled: uses independent Copy-on-Write block cloning on same-volume ReFS/Dev Drive for 21 unmodified static files (~57.5 GiB saved, read-only source, no hardlinks) with safe copy fallback on NTFS/cross-volume; serializes large stages with verify-before-replace to cut update/repair peak and preserve rollback. Never auto-migrates existing installs.");
+            Add("disk.info.budget_ok", "需约 {0:F1} GiB（净增 {1:F1} GiB · {2}）— 空间充足", "Needs ~{0:F1} GiB (net +{1:F1} GiB · {2}) — sufficient");
+            Add("disk.info.budget_low", "多卷空间不足：{0} 需 {1:F1} GiB，仅剩 {2:F1} GiB（差 {3:F1} GiB）", "Low space on {0}: needs {1:F1} GiB, {2:F1} GiB free ({3:F1} GiB short)");
+            Add("disk.mode.default", "默认独立", "Standard");
+            Add("disk.mode.saving_cow", "省空间·写时复制", "Space-Saving · CoW");
+            Add("disk.mode.saving_serial", "低峰值·串行暂存", "Low-Peak · Serial");
+            Add("disk.mode.ro_reuse", "只读复用·新装省57.5G", "RO Reuse · Save 57.5G");
+            Add("cfg.disk.ro_reuse", "只读复用原件（新装省 ~57.5 GB）", "Read-Only Source Reuse (New Install, saves ~57.5 GB)");
+            Add("cfg.disk.ro_reuse_tip",
+                "默认关闭。仅限全新安装生效（不迁移/不删除已有安装）：不重复复制 14 个未改原版 RPF9（~57.50 GiB），游戏以纯只读方式直接读取原件（不改原件属性/权限/内容，不建链接）。\n• 默认独立安装：PC 新增 291.19 GiB，合计 500.11 GiB；可选只读复用：PC 新增 233.69 GiB，合计 442.61 GiB（同盘/跨盘 NTFS 均适用）。\n• 运行依赖原件目录持续在线；原件在机械硬盘/慢速 USB 上可能增加流式加载耗时；随时可点「恢复独立副本」补齐（需额外约 62.50 GiB）。",
+                "Off by default. Applies to NEW installs only (never migrates or deletes existing installs): skips duplicating the 14 unmodified original RPF9s (~57.50 GiB) and reads them strictly read-only from the permanent source folder (never alters source attributes/ACLs/bytes, zero links).\n• Default Independent: PC +291.19 GiB, total 500.11 GiB | Opt-In RO Reuse: PC +233.69 GiB, total 442.61 GiB (works on same-volume & cross-volume NTFS).\n• Source drive must remain online while playing; HDD or slow USB source drives may increase streaming load time; revert to independent copy anytime (~62.50 GiB extra free space needed).");
+            Add("cfg.disk.ro_revert_btn", "恢复独立副本", "Revert to Independent");
+            Add("cfg.disk.ro_revert_tip",
+                "仅在当前安装启用只读复用时可用：将 14 个原版 RPF9 逐个校验复制到 PC 输出目录，恢复完全独立运行（绝不改动原件，需目标盘约 62.50 GiB 空闲空间）。",
+                "Available when RO reuse is active: copies & verifies the 14 unmodified RPF9s into the PC output folder to restore full standalone operation (source untouched; needs ~62.50 GiB free).");
+            Add("log.ro_reuse.enabled", "[RO_REUSE] 已启用新装只读复用（仅 14 个原版 RPF9，约 57.50 GiB；原件目录永久只读，零写入/零属性修改/零链接）", "[RO_REUSE] Opt-in new-install RO reuse active (14 unmodified RPF9s, ~57.50 GiB; source strictly read-only, zero writes/attr edits/links)");
+            Add("log.ro_reuse.skip_existing", "[RO_REUSE] 检测到已有转译目录：只读复用仅限全新安装，不会自动迁移或删除现有 PC 副本", "[RO_REUSE] Existing install detected: RO reuse applies to fresh installs only; existing PC copies will NOT be migrated or deleted");
+            Add("log.ro_reuse.preflight_ok", "[RO_REUSE] 启动前只读预检通过：已验证 {0} 个原版 RPF9（原件目录只读未改动）", "[RO_REUSE] Launch RO preflight PASS: verified {0} unmodified RPF9s (source strictly read-only)");
+            Add("log.ro_reuse.slow_drive_warn", "[RO_REUSE] 提示：原件目录位于 {0}（{1}），只读复用流式读取可能增加加载/场景切换耗时；如需最佳体验可随时恢复独立副本。", "[RO_REUSE] Advisory: source folder is on {0} ({1}); RO-reuse streaming may increase load times. You can revert to independent copy anytime.");
+            Add("err.ro_reuse.isolation", "只读复用隔离校验失败（未写入任何文件）：{0}", "RO reuse root isolation check failed (0 bytes written): {0}");
+            Add("err.ro_reuse.preflight_fail", "只读复用启动前预检失败（已阻止启动，未改动原件目录）：{0}\n\n请确认原件盘在线且文件完整，或在设置中点击「恢复独立副本」补齐。", "RO reuse launch preflight failed (launch blocked, source untouched): {0}\n\nEnsure the source drive is online and intact, or click Revert to Independent in Settings.");
+            Add("msg.ro_revert.title", "确认恢复独立模式", "Confirm Revert to Independent Mode");
+            Add("msg.ro_revert.body", "即将把 {0} 个只读复用原版 RPF9（约 {1:F2} GiB）逐个校验复制到 PC 输出目录，恢复完全独立运行：\n• 原件目录仅以只读方式读取，绝不修改或删除原件\n• 需目标盘至少预留约 {2:F2} GiB 可用空间（含安全余量）\n\n确定现在开始恢复吗？", "Copy and verify {0} read-only reused RPF9 files (~{1:F2} GiB) into your PC output folder to restore full standalone mode?\n• Source folder is read-only and never modified or deleted\n• Requires ~{2:F2} GiB free space on the target volume (incl. safety margin)\n\nProceed now?");
+            Add("msg.ro_revert.done", "已恢复为完全独立模式：补齐 {0} 个原版 RPF9（{1:F2} GiB），原件目录只读未改动。", "Reverted to independent mode: copied & verified {0} RPF9 files ({1:F2} GiB); source folder remained untouched.");
+            Add("msg.ro_revert.fail", "恢复独立模式未完成（原件未改动，当前配置已安全保留）：\n{0}", "Revert to independent mode did not complete (source untouched, existing config preserved):\n{0}");
+            Add("log.disk.mode", "[DISK_POLICY] mode={0} cow={1}({2}) scenario={3} out_need={4:F2}GiB(net={5:F2}GiB,peak={6:F2}GiB) legacy_gate={7:F1}GiB", "[DISK_POLICY] mode={0} cow={1}({2}) scenario={3} out_need={4:F2}GiB(net={5:F2}GiB,peak={6:F2}GiB) legacy_gate={7:F1}GiB");
+            Add("log.disk.cow_fallback", "[DISK_POLICY] 写时复制不可用或回退（{0}），已安全切换常规复制并重算目标盘空间", "[DISK_POLICY] CoW block clone unavailable/fallback ({0}); falling back to regular copy and re-checking volume");
+            Add("log.disk.cow_ok", "[DISK_POLICY] 静态只读文件独立写时复制完成：{0} ({1:F2} GiB，源文件只读未改动、独立文件 ID)", "[DISK_POLICY] Independent CoW block clone complete: {0} ({1:F2} GiB, read-only source untouched, distinct File ID)");
+            Add("log.disk.serial_stage", "[DISK_POLICY] 低峰值模式已启用：串行分批暂存与校验后原子替换（大包与光追侧车不并行，不预删旧版有效包）", "[DISK_POLICY] Low-peak mode active: serialized staging & verify-before-replace (unfused RPF/G6RG, preserves existing packs until verified)");
+            Add("err.disk.multi_vol_short", "磁盘空间不足（{0} 需 {1:F1} GiB，当前可用 {2:F1} GiB，还差 {3:F1} GiB；场景={4}，模式={5}）。请清理该卷空间或更换目录后重试。", "Insufficient disk space on {0} (needs {1:F1} GiB, {2:F1} GiB free, {3:F1} GiB short; scenario={4}, mode={5}). Free space on that volume or choose another folder.");
+            Add("err.disk.safe_replace_short", "安全校验替换 {0} 需临时空闲 {1:F2} GiB，但目标盘仅剩 {2:F2} GiB；已中止写入以保留旧版可用文件并避免写满磁盘。", "Safe verify-before-replace for {0} needs {1:F2} GiB temporary free space, but only {2:F2} GiB is free; aborted to preserve existing working files.");
             Add("log.ux.recommended_output", "[UX] 检测到启动器位于 {0}，已自动推荐独立转译目录: {1}", "[UX] Launcher in {0}; auto-recommended separate output dir: {1}");
             Add("log.ux.wait_output", "[UX] 检测到启动器位于 {0} 且无其他 >=320 GB 非系统盘，等待用户手动选择转译目录", "[UX] Launcher in {0} with no other >=320 GB non-system drive; waiting for user selection");
             Add("log.ux.restored_source", "[UX] 已自动恢复上次使用的原件目录", "[UX] Restored last used source directory");

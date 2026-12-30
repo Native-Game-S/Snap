@@ -781,6 +781,10 @@ pub(crate) fn lower_lane_pairs(parts: &Parts) -> Result<Lowered, ShaderError> {
     if sr_rule != super::super::sr_fullres::SrFullResRule::None {
         super::super::sr_fullres::apply_sr_fullres(&mut ir.shader, sr_rule, true)?;
     }
+    let t1_rule = super::super::t1_material_depth::current_t1_strip_rule();
+    if t1_rule != super::super::t1_material_depth::T1StripRule::None {
+        super::super::t1_material_depth::apply_t1_strip(&mut ir.shader, t1_rule, true)?;
+    }
     #[cfg(test)]
     let nonuniform_handles = ir.shader.nonuniform_handles;
     #[cfg(test)]

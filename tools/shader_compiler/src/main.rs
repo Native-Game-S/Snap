@@ -12,9 +12,11 @@ use clap::Parser;
 use gfx10_dxil::emit::census::KINDS;
 use gfx10_dxil::emit::validator::Validator;
 use gfx10_dxil::emit::{
-    EiFoldRule, HostShader, SLOT_FAULTS, SLOT_MEMORY, SrFullResRule, T2_CS_DEPTH_UPSCALE_KEY,
-    T2_PS_DEPTH_UPSCALE_KEY, build_t2_depth_upscale_ps, set_fold_1d_x4, set_host_max_wave,
-    set_loop_limit, set_view_heap_limit, with_ei_fold_rule, with_sr_fullres_rule,
+    EiFoldRule, HostShader, SLOT_FAULTS, SLOT_MEMORY, SrFullResRule, T1_CS_GEN_MAT_MASKS_KEY,
+    T1_CS_MAT_TILES_INIT_KEY, T1_PS_MATERIAL_DEPTH_KEY, T1StripRule, T2_CS_DEPTH_UPSCALE_KEY,
+    T2_PS_DEPTH_UPSCALE_KEY, build_t1_material_depth_ps, build_t2_depth_upscale_ps,
+    set_fold_1d_x4, set_host_max_wave, set_loop_limit, set_view_heap_limit, with_ei_fold_rule,
+    with_sr_fullres_rule, with_t1_strip_rule,
 };
 use gfx10_dxil::native::HwStage;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -282,6 +284,22 @@ fn sr_fullres_rule_for_key(key: &[u8; 16]) -> SrFullResRule {
         .iter()
         .find(|(k, _)| k == key)
         .map_or(SrFullResRule::None, |&(_, r)| r)
+}
+
+fn t1_strip_rule_for_key(key: &[u8; 16]) -> T1StripRule {
+    if *key == T1_CS_GEN_MAT_MASKS_KEY {
+        T1StripRule::StripLocalUavStores {
+            local_byte_off: 64,
+            expected_stores: 2,
+        }
+    } else if *key == T1_CS_MAT_TILES_INIT_KEY {
+        T1StripRule::StripLocalUavStores {
+            local_byte_off: 160,
+            expected_stores: 4,
+        }
+    } else {
+        T1StripRule::None
+    }
 }
 
 /// All 64 `scattering_transmittance_system:CS_Gather*_Classified*` consumers (`32` main + `32`
@@ -847,6 +865,7 @@ fn main() -> Result<()> {
                         let sh = &shaders_ref[i];
                         let ei_rule = ei_fold_rule_for_key(&sh.key, fold_1d_x4_flag);
                         let sr_rule = sr_fullres_rule_for_key(&sh.key);
+                        let t1_rule = t1_strip_rule_for_key(&sh.key);
                         let is_folded_consumer = matches!(
                             ei_rule,
                             EiFoldRule::ConsumerFoldTailGuard { .. }
@@ -854,7 +873,9 @@ fn main() -> Result<()> {
                                 | EiFoldRule::ConsumerDirectFoldX4
                         );
                         match with_ei_fold_rule(ei_rule, || {
-                            with_sr_fullres_rule(sr_rule, || gfx10_dxil::emit::translate(&sh.dxbc))
+                            with_sr_fullres_rule(sr_rule, || {
+                                with_t1_strip_rule(t1_rule, || gfx10_dxil::emit::translate(&sh.dxbc))
+                            })
                         }) {
                             Ok(mut hs) => {
                                 let census = if manifest_ref {
@@ -907,6 +928,46 @@ fn main() -> Result<()> {
                                     census,
                                 });
                                 ok_ref.fetch_add(1, Ordering::Relaxed);
+                                // R2-07 / OI-009 T1: alongside UAV-stripped `CS_MaterialTilesInitial`,
+                                // emit offline-validated SM 6.6 `PS_T1MaterialDepth` (`SV_Depth` into
+                                // pure native `D24_UNORM_S8_UINT` DSV `[0x08d41f58]`).
+                                if sh.key == T1_CS_MAT_TILES_INIT_KEY {
+                                    let mut ps = build_t1_material_depth_ps();
+                                    let mut ps_val = false;
+                                    let mut ps_ok = true;
+                                    if let Some(ref mut v) = validator {
+                                        if let Err(msg) = v.validate(&mut ps.dxil) {
+                                            verr_ref.fetch_add(1, Ordering::Relaxed);
+                                            local_err.push((
+                                                T1_PS_MATERIAL_DEPTH_KEY,
+                                                "tiled_lighting:PS_T1MaterialDepth".to_string(),
+                                                format!("DXIL_VALIDATE: {msg}"),
+                                            ));
+                                            ps_ok = false;
+                                        } else {
+                                            ps_val = true;
+                                        }
+                                    }
+                                    if ps_ok {
+                                        let ps_flags = (u8::from(ps_val) << 2) | (1u8 << 4);
+                                        let ps_payload = serialize_host_shader(&ps);
+                                        let ps_dxil_b3 = blake3::hash(&ps.dxil).to_hex().to_string();
+                                        let ps_pay_b3 = blake3::hash(&ps_payload).to_hex().to_string();
+                                        let ps_dxil_len = ps.dxil.len() as u32;
+                                        local_ok.push(CompiledEntry {
+                                            key: T1_PS_MATERIAL_DEPTH_KEY,
+                                            stage: stage_code(HwStage::Ps),
+                                            flags: ps_flags,
+                                            user_data_dwords: ps.user_data_dwords() as u16,
+                                            payload: ps_payload,
+                                            dxil_len: ps_dxil_len,
+                                            dxil_blake3: ps_dxil_b3,
+                                            payload_blake3: ps_pay_b3,
+                                            census: None,
+                                        });
+                                        ok_ref.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
                                 // R38 / R2-07 T2: alongside original CS `8785ab15` (kept so startup
                                 // PSO loading & `pso_prewarm` stay intact), emit the offline-validated
                                 // SM 6.6 `PS_DepthUpscale` (`SV_Depth` output into pure `D32_FLOAT` DSV).

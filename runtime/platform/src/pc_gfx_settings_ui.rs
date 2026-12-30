@@ -168,7 +168,7 @@ fn gfx_conv_id(field: GfxField, phase: u8) -> u32 {
 // Cross-DLL C-ABI Mirror (exact match with runtime/native/src/pc_settings.rs)
 // ============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 4;
+pub const PC_SETTINGS_CABI_VER: u32 = 6;
 const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
 const APPLY_FLAG_GRAPHICS: u32 = 1 << 2;
@@ -191,7 +191,8 @@ pub struct PcSettingsFlatC {
     pub vsync: u32,
     pub osd_enabled: u8,
     pub osd_mode: u8,
-    pub _pad_disp: [u8; 2],
+    pub heat_haze: u8,
+    pub _pad_disp: u8,
     pub upscale_mode: u32,
     pub upscale_quality: u32,
     pub render_scale_pct: u32,
@@ -200,7 +201,8 @@ pub struct PcSettingsFlatC {
     pub preset_id: u32,
     pub taa_quality: i32,
     pub sharpen_enabled: u8,
-    pub _pad_aa: [u8; 3],
+    pub specular_aa_enabled: u8,
+    pub _pad_aa: [u8; 2],
     pub taa_sharpen_intensity: f32,
     pub global_illumination_quality: i32,
     pub ambient_lighting_quality: i32,
@@ -298,7 +300,8 @@ impl PcSettingsFlatC {
             vsync: 0,
             osd_enabled: 0,
             osd_mode: 1,
-            _pad_disp: [0; 2],
+            heat_haze: 1,
+            _pad_disp: 0,
             upscale_mode: 0,
             upscale_quality: 0,
             render_scale_pct: 100,
@@ -307,7 +310,8 @@ impl PcSettingsFlatC {
             preset_id: 3,
             taa_quality: 2,
             sharpen_enabled: 1,
-            _pad_aa: [0; 3],
+            specular_aa_enabled: 1,
+            _pad_aa: [0; 2],
             taa_sharpen_intensity: 1.0,
             global_illumination_quality: 1,
             ambient_lighting_quality: 2,
@@ -992,7 +996,11 @@ pub enum GfxField {
     // NVIDIA Streamline controls in the same Upscaling group (shown on NVIDIA GPUs only; default OFF)
     ReflexMode = 104,
     DlssPreset = 105,
+    // Display toggle: native PC Heat Haze switch (default ON = Series X original)
+    HeatHaze = 106,
     FgMultiplier = 107,
+    // PC native Deferred Specular AA + gentle TAA2 thin-line stabilization (default ON, Immediate)
+    SpecularAaEnabled = 108,
     // Action rows (110..=113)
     ActionApply = 110,
     ActionResetPage = 111,
@@ -1010,6 +1018,7 @@ const ALL_FIELDS: &[GfxField] = &[
     GfxField::FpsCap,
     GfxField::Vsync,
     GfxField::HdrStatus,
+    GfxField::HeatHaze,
     GfxField::OsdEnabled,
     GfxField::OsdMode,
     GfxField::QuickPreset,
@@ -1022,6 +1031,7 @@ const ALL_FIELDS: &[GfxField] = &[
     GfxField::FgMultiplier,
     GfxField::ReflexMode,
     GfxField::TaaQuality,
+    GfxField::SpecularAaEnabled,
     GfxField::SharpenEnabled,
     GfxField::TaaSharpenIntensity,
     GfxField::GlobalIllumination,
@@ -1135,6 +1145,7 @@ impl GfxField {
             Self::FpsCap => "Frame Rate Limit",
             Self::Vsync => "VSync",
             Self::HdrStatus => "HDR Output",
+            Self::HeatHaze => "Heat Haze",
             Self::OsdEnabled => "Performance Overlay (OSD)",
             Self::OsdMode => "Overlay View",
             Self::QuickPreset => "Graphics Preset",
@@ -1147,6 +1158,7 @@ impl GfxField {
             Self::ReflexMode => "NVIDIA Reflex Low Latency",
             Self::DlssPreset => "DLSS Preset",
             Self::TaaQuality => "Anti-Aliasing Quality",
+            Self::SpecularAaEnabled => "Specular & Thin-Line AA",
             Self::SharpenEnabled => "Image Sharpening",
             Self::TaaSharpenIntensity => "TAA Sharpen Intensity",
             Self::GlobalIllumination => "Global Illumination",
@@ -1243,6 +1255,7 @@ impl GfxField {
             Self::FpsCap => "帧率上限",
             Self::Vsync => "垂直同步",
             Self::HdrStatus => "HDR 输出",
+            Self::HeatHaze => "热浪模式",
             Self::OsdEnabled => "性能监视器 (OSD)",
             Self::OsdMode => "监视器视图",
             Self::QuickPreset => "画质预设",
@@ -1255,6 +1268,7 @@ impl GfxField {
             Self::ReflexMode => "NVIDIA Reflex 低延迟",
             Self::DlssPreset => "DLSS 预设",
             Self::TaaQuality => "抗锯齿质量",
+            Self::SpecularAaEnabled => "高光与细线抗闪烁",
             Self::SharpenEnabled => "画面锐化",
             Self::TaaSharpenIntensity => "TAA 锐化强度",
             Self::GlobalIllumination => "全局光照",
@@ -1396,7 +1410,7 @@ impl GfxField {
 
     pub fn en_summary(self) -> &'static str {
         match self {
-            Self::SubpageDisplay => "Configure output monitor, window mode, resolution, frame rate limit, VSync, performance OSD, and native Brightness/Safezone calibration.",
+            Self::SubpageDisplay => "Configure output monitor, window mode, resolution, frame rate limit, VSync, heat haze, performance OSD, and native Brightness/Safezone calibration.",
             Self::SubpageGraphics => "Individually tune upscaling and all 66 active graphics controls, plus 14 collapsible expert texture streaming parameters. Defaults match Xbox Series X 1:1.",
             Self::OutputMonitor => "Select the physical monitor for the game window (enumerated via Windows/DXGI). Switching triggers a 15-second auto-revert confirmation.",
             Self::WindowMode => "Switch between Borderless Fullscreen (recommended, low-latency Flip-Model) and resizable Windowed mode. Switching triggers a 15-second auto-revert.",
@@ -1405,6 +1419,7 @@ impl GfxField {
             Self::FpsCap => "Cap frame rate precisely using a native high-resolution WaitableTimer to reduce power draw or stabilize frame pacing.",
             Self::Vsync => "Control vertical sync interval: Off (lowest latency, allows tearing), On (matches refresh rate), or Half (1/2 refresh rate).",
             Self::HdrStatus => "The PC swapchain currently runs in SDR (RGBA8_UNORM); 10-bit/FP16 HDR output is not enabled yet and remains read-only.",
+            Self::HeatHaze => "Toggle atmospheric heat haze shimmer over hot surfaces (Immediate). Enabled by default, matching Xbox Series X.",
             Self::OsdEnabled => "Toggle the top-right native D3D12 performance overlay (synced live with F10). Off by default with zero overhead.",
             Self::OsdMode => "Choose overlay detail: Compact shows FPS, frame time, and 1% low; Detailed adds GPU/VRAM/CPU usage, upscaler, and resolution.",
             Self::QuickPreset => "Quickly fills all graphics settings below. Editing any individual setting switches back to Custom. Ultra stays within verified safe limits.",
@@ -1417,6 +1432,7 @@ impl GfxField {
             Self::FgMultiplier => "Frames displayed per rendered frame with NVIDIA DLSS Frame Generation (x2 adds 1 generated frame, x3 adds 2, up to the NVIDIA driver limit). AMD FSR Frame Generation is always x2.",
             Self::ReflexMode => "NVIDIA Reflex synchronizes CPU and GPU to reduce input latency; On + Boost also keeps GPU clocks high. While active, Reflex enforces the frame rate limit. Required while DLSS Frame Generation is enabled. Off by default with zero overhead.",
             Self::TaaQuality => "Adjust native TAA sampling quality. Minimum is Normal (1) to preserve temporal GI and reflection stability.",
+            Self::SpecularAaEnabled => "Apply native PC screen-space geometric specular anti-aliasing and gentle distant static thin-line stabilization to reduce sub-pixel metallic shimmer while walking (works with TAA2, FSR 4, and DLSS; Immediate). Enabled by default; switch Off to compare with original Xbox 1-spp output.",
             Self::SharpenEnabled => "Toggle native TAA post-sharpening pass (CSettings +0x5b0). Disables TAA Sharpen Intensity when Off.",
             Self::TaaSharpenIntensity => "Adjust native TAA post-sharpening strength (CSettings +0x2c8, default 1.00, max 4.00).",
             Self::GlobalIllumination => "Adjust Ray Traced Global Illumination and reflections (0 Low / 1 Medium [Default] / 2 High / 3 Ultra: Full-Res RT Reflections). Switching to/from Ultra (3) requires a restart and uses ~420 MB extra VRAM at 1440p.",
@@ -1504,7 +1520,7 @@ impl GfxField {
 
     pub fn zh_summary(self) -> &'static str {
         match self {
-            Self::SubpageDisplay => "配置输出显示器、窗口模式、分辨率、帧率上限、垂直同步、性能监视器 (OSD) 及原版亮度/安全区校准。",
+            Self::SubpageDisplay => "配置输出显示器、窗口模式、分辨率、帧率上限、垂直同步、热浪模式、性能监视器 (OSD) 及原版亮度/安全区校准。",
             Self::SubpageGraphics => "逐项独立微调超分辨率与全部 66 项已核实活跃画质项，并可按需展开尾部 14 项专家贴图流送微调；默认与 Series X 原厂画质 1:1 等价。",
             Self::OutputMonitor => "选择游戏窗口所在的物理显示器（来自 Windows/DXGI 真实枚举）。切换后将触发 15 秒自动回退保护。",
             Self::WindowMode => "在无边框全屏（推荐，支持低延迟 Flip-Model）与可拖动窗口化之间切换。切换后将触发 15 秒自动回退保护。",
@@ -1513,6 +1529,7 @@ impl GfxField {
             Self::FpsCap => "使用原生高分辨率 WaitableTimer 精确限制帧率上限，可降低满载功耗或稳定帧时间。",
             Self::Vsync => "控制垂直同步间隔：关闭（允许撕裂以获得最低延迟）、开启（对齐刷新率）或半速刷新（1/2 刷新率）。",
             Self::HdrStatus => "当前 PC 交换链为纯 SDR (RGBA8_UNORM)，尚未启用 10-bit/FP16 HDR 输出，因此诚实保持只读禁用。",
+            Self::HeatHaze => "开启或关闭高温地面上方的空气热浪扭曲效果（即时生效）。默认开启，与 Xbox Series X 原厂一致。",
             Self::OsdEnabled => "开启或关闭右上角原生 D3D12 性能监视器，与键盘 F10 快捷键实时双向同步；默认关闭且零性能开销。",
             Self::OsdMode => "切换性能监视器视图：精简模式仅显示 FPS、帧时间与 1% low；详细模式额外显示 GPU/VRAM/CPU 与当前超分及分辨率信息。",
             Self::QuickPreset => "一键填充下方全部独立画质项的快捷入口；修改任意单项后将自动切回“自定义”。极高*档位仅在明确验证安全的范围内提升，绝不启用不安全档位。",
@@ -1525,6 +1542,7 @@ impl GfxField {
             Self::FgMultiplier => "使用 NVIDIA DLSS 帧生成时每个渲染帧对应的显示帧数（x2 增加 1 个生成帧，x3 增加 2 个，上限以 NVIDIA 驱动上报为准）。AMD FSR 帧生成固定为 x2。",
             Self::ReflexMode => "NVIDIA Reflex 同步 CPU 与 GPU 管线以降低操作延迟；“开启 + 增强”还会维持更高 GPU 频率。启用后帧率上限由 Reflex 执行；开启 DLSS 帧生成时必须启用。默认关闭且零性能开销。",
             Self::TaaQuality => "调整原生 TAA 抗锯齿采样质量。为保护时间全局光照与反射稳定性，最低限定为标准 (1)，禁止完全关闭。",
+            Self::SpecularAaEnabled => "启用 PC 原生屏幕空间几何高光抗锯齿与远景静态细线稳定，显著减轻行走时远处金属边沿与细线闪烁，对 TAA2、FSR 4 与 DLSS 均有效（即时生效，默认开启；关闭可即时对比 Xbox 原版单采样效果）。",
             Self::SharpenEnabled => "开关原生 TAA 后期锐化通道（CSettings +0x5b0）。关闭时下方 TAA 锐化强度滑块将置灰。",
             Self::TaaSharpenIntensity => "调整原生 TAA 后期锐化强度（CSettings +0x2c8，默认 1.00，最高 4.00）。",
             Self::GlobalIllumination => "调整光线追踪全局光照与反射 (RTGI/SR) 质量（0 低 / 1 中[默认] / 2 高 / 3 极高：全分辨率 RT 反射）。切换至或退出极高 (3) 需重启游戏生效，1440p 约额外占用 420 MB 显存。",
@@ -1747,6 +1765,7 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     let saved_h = dst.height;
     let saved_fps = dst.fps_cap;
     let saved_vs = dst.vsync;
+    let saved_hh = dst.heat_haze;
     let saved_osd_en = dst.osd_enabled;
     let saved_osd_m = dst.osd_mode;
     let saved_up_m = dst.upscale_mode;
@@ -1756,6 +1775,7 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     let saved_fg = dst.frame_gen_mode;
     let saved_rx = dst.reflex_mode;
     let saved_dp = dst.dlss_preset;
+    let saved_spec_aa = dst.specular_aa_enabled;
 
     *dst = *defs;
     dst.output_index = saved_out;
@@ -1764,6 +1784,7 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     dst.height = saved_h;
     dst.fps_cap = saved_fps;
     dst.vsync = saved_vs;
+    dst.heat_haze = saved_hh;
     dst.osd_enabled = saved_osd_en;
     dst.osd_mode = saved_osd_m;
     dst.upscale_mode = saved_up_m;
@@ -1773,6 +1794,7 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     dst.frame_gen_mode = saved_fg;
     dst.reflex_mode = saved_rx;
     dst.dlss_preset = saved_dp;
+    dst.specular_aa_enabled = saved_spec_aa;
 
     match preset_id {
         1 => {
@@ -2310,6 +2332,7 @@ impl GfxSettingsUiState {
             GfxField::Resolution => s.width != d.width || s.height != d.height,
             GfxField::FpsCap => s.fps_cap != d.fps_cap,
             GfxField::Vsync => s.vsync != d.vsync,
+            GfxField::HeatHaze => s.heat_haze != d.heat_haze,
             GfxField::OsdEnabled => s.osd_enabled != d.osd_enabled,
             GfxField::OsdMode => s.osd_mode != d.osd_mode,
             GfxField::QuickPreset => s.preset_id != 3,
@@ -2325,6 +2348,7 @@ impl GfxSettingsUiState {
             }
             GfxField::DlssPreset => s.dlss_preset != d.dlss_preset,
             GfxField::TaaQuality => s.taa_quality != d.taa_quality,
+            GfxField::SpecularAaEnabled => s.specular_aa_enabled != d.specular_aa_enabled,
             GfxField::SharpenEnabled => s.sharpen_enabled != d.sharpen_enabled,
             GfxField::TaaSharpenIntensity => (s.taa_sharpen_intensity - d.taa_sharpen_intensity).abs() > 1e-3,
             GfxField::GlobalIllumination => s.global_illumination_quality != d.global_illumination_quality,
@@ -3060,7 +3084,9 @@ impl GfxSettingsUiState {
 
     fn toggle_val(&self, field: GfxField) -> bool {
         match field {
+            GfxField::HeatHaze => self.staged.heat_haze != 0,
             GfxField::OsdEnabled => self.staged.osd_enabled != 0,
+            GfxField::SpecularAaEnabled => self.staged.specular_aa_enabled != 0,
             GfxField::SharpenEnabled => self.staged.sharpen_enabled != 0,
             GfxField::AlphaTintedShad => self.staged.alpha_tinted_shad != 0,
             GfxField::PtfxShad => self.staged.ptfx_shad != 0,
@@ -3089,7 +3115,9 @@ impl GfxSettingsUiState {
         let prev = self.staged;
         let b = u8::from(v);
         match field {
+            GfxField::HeatHaze => self.staged.heat_haze = b,
             GfxField::OsdEnabled => self.staged.osd_enabled = b,
+            GfxField::SpecularAaEnabled => self.staged.specular_aa_enabled = b,
             GfxField::SharpenEnabled => self.staged.sharpen_enabled = b,
             GfxField::AlphaTintedShad => self.staged.alpha_tinted_shad = b,
             GfxField::PtfxShad => self.staged.ptfx_shad = b,
@@ -3119,6 +3147,7 @@ impl GfxSettingsUiState {
             }
             GfxField::FpsCap => self.staged.fps_cap = d.fps_cap,
             GfxField::Vsync => self.staged.vsync = d.vsync,
+            GfxField::HeatHaze => self.staged.heat_haze = d.heat_haze,
             GfxField::OsdEnabled => self.staged.osd_enabled = d.osd_enabled,
             GfxField::OsdMode => self.staged.osd_mode = d.osd_mode,
             GfxField::QuickPreset => apply_quick_preset(&mut self.staged, &d, 3),
@@ -3137,6 +3166,7 @@ impl GfxSettingsUiState {
             }
             GfxField::DlssPreset => self.staged.dlss_preset = d.dlss_preset,
             GfxField::TaaQuality => self.staged.taa_quality = d.taa_quality,
+            GfxField::SpecularAaEnabled => self.staged.specular_aa_enabled = d.specular_aa_enabled,
             GfxField::SharpenEnabled => self.staged.sharpen_enabled = d.sharpen_enabled,
             GfxField::TaaSharpenIntensity => self.staged.taa_sharpen_intensity = d.taa_sharpen_intensity,
             GfxField::GlobalIllumination => self.staged.global_illumination_quality = d.global_illumination_quality,
@@ -3230,6 +3260,7 @@ impl GfxSettingsUiState {
             self.staged.height = d.height;
             self.staged.fps_cap = d.fps_cap;
             self.staged.vsync = d.vsync;
+            self.staged.heat_haze = d.heat_haze;
             self.staged.osd_enabled = d.osd_enabled;
             self.staged.osd_mode = d.osd_mode;
             self.status_note = tr(
@@ -3246,6 +3277,7 @@ impl GfxSettingsUiState {
             self.staged.frame_gen_mode = d.frame_gen_mode;
             self.staged.reflex_mode = d.reflex_mode;
             self.staged.dlss_preset = d.dlss_preset;
+            self.staged.specular_aa_enabled = d.specular_aa_enabled;
             self.reflex_before_dlssg = d.reflex_mode;
             self.last_dlssg_mode = 2;
             self.status_note = tr(
@@ -4242,6 +4274,7 @@ fn commit_and_apply_staged(st: &mut GfxSettingsUiState, reason: &str) -> bool {
         || st.staged.height != st.snapshot.height
         || st.staged.fps_cap != st.snapshot.fps_cap
         || st.staged.vsync != st.snapshot.vsync
+        || st.staged.heat_haze != st.snapshot.heat_haze
         || st.staged.osd_enabled != st.snapshot.osd_enabled
         || st.staged.osd_mode != st.snapshot.osd_mode
     {
@@ -4464,7 +4497,7 @@ pub unsafe fn populate_item_source(
                 });
             }
 
-            let mut disp_items = Vec::with_capacity(7);
+            let mut disp_items = Vec::with_capacity(8);
             for f in [
                 GfxField::OutputMonitor,
                 GfxField::WindowMode,
@@ -4476,6 +4509,7 @@ pub unsafe fn populate_item_source(
             ] {
                 push_stepper(&mut st, tbls, &mut disp_items, f);
             }
+            push_toggle(&mut st, tbls, &mut disp_items, GfxField::HeatHaze);
             plans.push(GroupPlan {
                 subheader_hash: H_SUBHDR_BASE + 1,
                 order: 400,
@@ -4526,9 +4560,10 @@ pub unsafe fn populate_item_source(
                 items: g_up,
             });
 
-            // Curated 18 core player-facing graphics settings (always visible)
-            let mut g_core = Vec::with_capacity(18);
+            // Curated 19 core player-facing graphics settings (always visible)
+            let mut g_core = Vec::with_capacity(19);
             push_stepper(&mut st, tbls, &mut g_core, GfxField::TaaQuality);
+            push_toggle(&mut st, tbls, &mut g_core, GfxField::SpecularAaEnabled);
             push_stepper(&mut st, tbls, &mut g_core, GfxField::GlobalIllumination);
             push_stepper(&mut st, tbls, &mut g_core, GfxField::LightingQuality);
             push_stepper(&mut st, tbls, &mut g_core, GfxField::CsmQuality);
@@ -5302,7 +5337,7 @@ mod tests {
     #[test]
     fn test_auto_detected_fsr4_and_fsr3_labels_and_cabi_size() {
         crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
-            assert_eq!(PC_SETTINGS_CABI_VER, 4);
+            assert_eq!(PC_SETTINGS_CABI_VER, 6);
             assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 92);
 
             let mut st = GfxSettingsUiState::new();
@@ -5409,6 +5444,108 @@ mod tests {
             assert!(warn1.contains("垂直同步"), "expected VSync notice: {warn1}");
             st.rt_status.dlssg_vsync_supported = 1;
             assert!(st.dlssg_vsync_warning(UiLang::ZhHans).is_none());
+        });
+    }
+
+    #[test]
+    fn test_display_heat_haze_toggle_default_on_live_and_preset_isolated() {
+        let mut st = GfxSettingsUiState::new();
+        st.session_open = true;
+        // Default ON (Xbox Series X default), Immediate apply, Display tab item (not Graphics preset item).
+        assert_eq!(st.staged.heat_haze, 1);
+        assert!(st.toggle_val(GfxField::HeatHaze));
+        assert!(!st.is_field_modified_from_default(GfxField::HeatHaze));
+        assert_eq!(GfxField::HeatHaze.apply_class(), ApplyClass::Immediate);
+        assert!(!GfxField::HeatHaze.is_graphics_item());
+        assert!(st.is_field_enabled(GfxField::HeatHaze));
+
+        // Toggling OFF marks modified without flipping Graphics preset_id to Custom (0).
+        let orig_preset = st.staged.preset_id;
+        assert_eq!(st.set_toggle_val(GfxField::HeatHaze, false), (true, false));
+        assert_eq!(st.staged.heat_haze, 0);
+        assert!(!st.toggle_val(GfxField::HeatHaze));
+        assert!(st.is_field_modified_from_default(GfxField::HeatHaze));
+        assert_eq!(st.staged.preset_id, orig_preset);
+
+        // QuickPreset changes must preserve Display -> Heat Haze setting.
+        for pid in 1u32..=4u32 {
+            st.set_stepper_index(GfxField::QuickPreset, pid);
+            assert_eq!(st.staged.heat_haze, 0, "preset {pid} must not overwrite Display Heat Haze");
+        }
+
+        // Graphics subpage reset must preserve Heat Haze; Display subpage reset restores ON.
+        st.selected_subpage = 1;
+        st.reset_current_subpage();
+        assert_eq!(st.staged.heat_haze, 0);
+        st.selected_subpage = 0;
+        st.reset_current_subpage();
+        assert_eq!(st.staged.heat_haze, 1);
+        assert!(!st.is_field_modified_from_default(GfxField::HeatHaze));
+
+        // Single-field reset restores ON.
+        assert_eq!(st.set_toggle_val(GfxField::HeatHaze, false), (true, false));
+        assert!(st.reset_single_field(GfxField::HeatHaze));
+        assert_eq!(st.staged.heat_haze, 1);
+        st.status_note.clear();
+
+        // Localized labels and descriptions (ZH without 「」; EN pure EFIGS ASCII).
+        crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            let name = st.format_text_for_hash(H_NAME_BASE + GfxField::HeatHaze as u32).unwrap();
+            let desc = st.format_text_for_hash(st.desc_hash(GfxField::HeatHaze)).unwrap();
+            assert_eq!(name, "热浪模式");
+            assert!(desc.contains("即时生效") && !desc.contains('「') && !desc.contains('」'), "desc={desc}");
+        });
+        crate::pc_i18n::with_test_lang(UiLang::En, || {
+            let name = st.format_text_for_hash(H_NAME_BASE + GfxField::HeatHaze as u32).unwrap();
+            let desc = st.format_text_for_hash(st.desc_hash(GfxField::HeatHaze)).unwrap();
+            assert_eq!(name, "Heat Haze");
+            assert!(desc.is_ascii() && desc.contains("Apply Mode: Immediate"), "desc={desc}");
+        });
+    }
+
+    #[test]
+    fn test_specular_aa_toggle_default_on_live_and_preset_isolated() {
+        let mut st = GfxSettingsUiState::new();
+        st.session_open = true;
+        assert_eq!(st.staged.specular_aa_enabled, 1);
+        assert!(st.toggle_val(GfxField::SpecularAaEnabled));
+        assert!(!st.is_field_modified_from_default(GfxField::SpecularAaEnabled));
+        assert_eq!(GfxField::SpecularAaEnabled.apply_class(), ApplyClass::Immediate);
+        assert!(st.is_field_enabled(GfxField::SpecularAaEnabled));
+
+        let orig_preset = st.staged.preset_id;
+        assert_eq!(st.set_toggle_val(GfxField::SpecularAaEnabled, false), (true, false));
+        assert_eq!(st.staged.specular_aa_enabled, 0);
+        assert!(!st.toggle_val(GfxField::SpecularAaEnabled));
+        assert!(st.is_field_modified_from_default(GfxField::SpecularAaEnabled));
+        assert_eq!(st.staged.preset_id, orig_preset);
+
+        for pid in 1..=4 {
+            st.set_stepper_index(GfxField::QuickPreset, pid);
+            assert_eq!(st.staged.specular_aa_enabled, 0, "preset {pid} must preserve SpecularAaEnabled");
+        }
+
+        st.selected_subpage = 1;
+        st.reset_current_subpage();
+        assert_eq!(st.staged.specular_aa_enabled, 1);
+        assert!(!st.is_field_modified_from_default(GfxField::SpecularAaEnabled));
+
+        assert_eq!(st.set_toggle_val(GfxField::SpecularAaEnabled, false), (true, false));
+        assert!(st.reset_single_field(GfxField::SpecularAaEnabled));
+        assert_eq!(st.staged.specular_aa_enabled, 1);
+        st.status_note.clear();
+
+        crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            let name = st.format_text_for_hash(H_NAME_BASE + GfxField::SpecularAaEnabled as u32).unwrap();
+            let desc = st.format_text_for_hash(st.desc_hash(GfxField::SpecularAaEnabled)).unwrap();
+            assert_eq!(name, "高光与细线抗闪烁");
+            assert!(desc.contains("即时生效") && !desc.contains('「') && !desc.contains('」'), "desc={desc}");
+        });
+        crate::pc_i18n::with_test_lang(UiLang::En, || {
+            let name = st.format_text_for_hash(H_NAME_BASE + GfxField::SpecularAaEnabled as u32).unwrap();
+            let desc = st.format_text_for_hash(st.desc_hash(GfxField::SpecularAaEnabled)).unwrap();
+            assert_eq!(name, "Specular & Thin-Line AA");
+            assert!(desc.is_ascii() && desc.contains("Apply Mode: Immediate"), "desc={desc}");
         });
     }
 }

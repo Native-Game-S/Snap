@@ -34,7 +34,6 @@ EXPORTS
     gta6_native_img_release_parts
     gta6_native_img_get_addr
     gta6_native_img_write_srv
-    gta6_native_img_write_uav
     gta6_native_t1_create_depth_and_stencil
     gta6_native_t1_create_stencil_srv
     gta6_native_t1_create_stencil_uav
@@ -117,9 +116,9 @@ EXPORTS
     gta6_native_cl_wait_sync_gfx
     gta6_native_cl_wait_sync_comp
     gta6_native_cl_copy_mem_rage
-    gta6_native_ctx_queue_flush_write_companion_depth
     gta6_native_t1_pass1a_enter_barrier
-    gta6_native_t1_pass1a_exit_barrier_and_write_depth
+    gta6_native_t1_pass1a_exit_barrier
+    gta6_native_t1_write_material_depth_ps
     gta6_native_t2_depth_upscale_ps
     gta6_native_taa2_init_scale
     gta6_native_clear_rt_and_readback
@@ -153,6 +152,7 @@ EXPORTS
     gta6_native_queue_ts_freq_rage
     gta6_native_query_refresh_rage
     gta6_native_apply_settings
+    gta6_native_enum_display_modes
 
     ; P0a-5: Native Device entry & direct EXE call replacements (ZERO DEVICE_VTABLE, ZERO d3d12_xs.dll!)
     gta6_native_create_device
@@ -251,3 +251,4 @@ EXPORTS
     gta6_native_dlss_try_jitter
     gta6_native_dlss_try_dispatch
     gta6_native_dlss_try_gpu_mem
+    gta6_native_heat_haze_check

@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.1.3b`)**: **Launcher Hotfix (Zero-Recook Upgrade from `0.1.3` / `0.1.3a`)** — (1) **Auto-Update Off, Manual Check & Update Restored**: disables automatic background update checks/downloads on startup and hides the auto-update toggle, while keeping the top-bar and Config-tab **Check Updates** & **Restart to Update** buttons with full SHA-256 verification and rollback backup; (2) **Duplicate ~290 GB Cooked Install Guard**: detects both complete and partial/interrupted cooked installs across sibling folders and local drives to auto-reuse them, and prompts before converting into an empty folder with one-click cleanup of the old cooked install (**strictly preserving `build\saves\` and `build\playtests\`**) or switching to the existing folder; (3) **Automatic Stale Temp Cleanup & Delete-Before-Recook**: cleans leftover `*.pc_tmp / *.v2_tmp / *.v2_bak / *.copy_tmp / build\tools_tmp` and obsolete legacy binaries/PSO caches automatically, and deletes obsolete target files before recooking in Steps 2–8 to prevent 2× peak disk usage. Full `0.1.3` release notes (native DLSS/DLAA/DLSS-G/Reflex, distant tree & VRAM-pressure fixes, car-paint/`GI=3` fixes, 24 clean-room HLSL shaders, streaming I/O) and honest known issues are below.
+> **Status (`0.1.4`)**: **Major Native Milestone (Zero Runtime Bridge Markers + 59 Dual-Wave Clean-Room HLSL Shaders + Optional ~57.5 GiB NTFS RO Reuse)** — (1) **Zero Runtime Bridge Markers (`5 -> 0`, R2 remaining `1 -> 0`)**: removed the final runtime bridge (`DepthUavBlitter` / `DepthCompanion`) via offline `T1_DEPTH_UAV` stripping + native SM 6.6 `PS_T1MaterialDepth` writing directly to native DSV; (2) **59 Active Clean-Room HLSL Shaders (W64 + W32)**: added 25 GBuffer material PS (`nv_gbuf_clean25`) + 9 deferred tiled lighting `TL_PS_*` (`nv_lighting`) shaders; RX 9070 2560×1440 1:1 Series X default steady-state reaches **`15.16 ms / 65.98 fps`** (`>33.3 ms = 0`, `fg_fresh_pso = 0`, `d3d12_errors = 0`); (3) **Optional NTFS Read-Only Source Reuse (~57.50 GiB Saved on New Installs)**: opt-in (default OFF) same/cross-volume NTFS reuse of the 14 unmodified original RPF9 archives via build-time static IAT rewiring (0 runtime hooks, source permanently read-only & untouched, one-click revert to independent copy anytime); (4) **Display, Visual, KBM & S04 PSO Fixes**: fixed non-16:9 (16:10 / 21:9) display-mode enumeration & aspect ratio, added deferred screen-space SpecularAA & distant-line stability, fixed KBM aim-triggers-cover & kick-door `R`, and added S04 driving cold mesh PSOs to the shipped manifest (`106,698` rows). Upgrades from `0.1.1–0.1.3b` automatically skip Steps 1–5 (~290 GB) and only run Steps 6–8.
 >
 > **Open-Source Release (GNU GPL v3.0)**: The **core native runtime source (`runtime/native/`, `runtime/platform/`) and full offline toolchain (`tools/pe_relinker/`, `tools/rpf9_cooker/`, `tools/bink_cooker/`, `tools/pso_prewarm/`, `tools/shader_compiler/`, `tools/arch_guard/`, etc.) are now open-source under GNU GPL v3.0**. Anyone can inspect the code, run `bridge_guard.py`, and build directly from source to independently verify our zero-forwarding, zero-translation native D3D12 architecture.
 > - GitHub: https://github.com/Native-Game-S/doomsday
@@ -52,7 +52,28 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ---
 
-## Release Notes (`0.1.3b`)
+## Release Notes (`0.1.4`)
+
+### doomsday 0.1.4 Update (Zero Bridge Markers + 59 Dual-Wave Clean-Room HLSL Shaders + Optional ~57.5 GiB NTFS RO Reuse + Display / SpecularAA / KBM / S04 PSO Fixes)
+
+- **Zero Runtime Bridge Milestone (`R2-07` Removed — Bridge Markers `5 -> 0`, R2 Remaining `1 -> 0`)**:
+  - Removed the last remaining runtime bridge (`DepthUavBlitter` / `DepthCompanion` / `InternalDsvHeap`), replaced with build-time offline stripping of `T1_DEPTH_UAV` writes + native SM 6.6 `PS_T1MaterialDepth` writing straight to native DSV, with unconditional `assert_no_dsv_uav` enforcement.
+- **59 Active Clean-Room HLSL Shaders (Wave64 + Wave32 Enabled)**:
+  - Enabled 25 GBuffer material PS (`nv_gbuf_clean25`, RX 9070 `-0.56 ms/f`) and 9 deferred tiled lighting `TL_PS_*` (`nv_lighting`, RX 9070 `-0.33 to -0.34 ms/f`) clean-room HLSL shaders (**59 active total**, zero runtime bridges);
+  - Native 2560×1440 1:1 Series X default on RX 9070 (`city_center` 30s steady-state): **`15.16 ms / 65.98 fps`** (median `14.99 ms`, 1% low `24.57 ms`, `>33.3 ms = 0`, `fg_fresh_pso = 0`, `cold_compile = 0`, `d3d12_errors = 0`);
+  - Wave32 passed WARP 75s Debug+GBV (`D3D12_DEBUG = 0`, `DESC_UNALIGNED = 0`) and single-shader verification; full-game RTX 4060 Ti A/B is still pending — NVIDIA feedback via F9 is welcome.
+- **Player Disk Footprint Reduction & Opt-In NTFS Read-Only Source Reuse (~57.50 GiB Saved on New Installs)**:
+  - Added low-peak serialized install mode and zero-write two-option disk space preview;
+  - Added opt-in **NTFS Read-Only Source Reuse** (default OFF, new installs only, same & cross-volume NTFS, SSD source recommended): mounts the 14 unmodified original RPF9 archives directly via build-time static Win32 IAT rewiring (22 read-only callsites, 0 runtime hooks), reducing PC output from ~291.19 GiB to ~233.69 GiB while keeping the source permanently read-only and untouched (zero writes, zero hardlinks/symlinks), with one-click revert to an independent copy anytime in Settings.
+- **Display, Visual, KBM & First-Launch PSO Fixes**:
+  - Fixed non-16:9 (16:10 / 21:9 ultrawide) display mode enumeration and aspect-ratio mismatch;
+  - Added deferred screen-space SpecularAA and distant static-line stabilization to reduce specular shimmer on distant geometry and vehicles;
+  - Fixed KBM right-click aim mistakenly triggering cover (restored to `Q` with lossless config migration) and kick-door `R` not responding;
+  - Added 2 S04 driving cold mesh PSOs to the shipped manifest (`106,698` rows) and expanded built-in hot seeds (RTX 4060 Ti clean first-launch driving `cold_compile = 0`, foreground wait max `44.41 ms -> 8.76 ms`).
+- **Incremental Upgrade (Skips ~290 GB Steps 1–5)**:
+  - Existing `0.1.1–0.1.3b` installs automatically skip large RPF9s, all 57 `.ttpf` packs, and all 789 movies (Steps 1–5), running only Step 6 (shaders), Step 7 (EXE relink), and Step 8 (PSO prewarm).
+
+### Previous Release Summary (`0.1.3b`)
 
 ### doomsday 0.1.3b Hotfix (Auto-Update Off, Manual Check & Update Restored + Stale Cleanup & Duplicate ~290 GB Guard, Zero-Recook Upgrade from `0.1.3` / `0.1.3a`)
 
@@ -566,6 +587,9 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | `doomsday-0.0.18` (`seq=949`, [`v0.0.18`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.0.18)) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`; full 0.0.18 core source synced on `main`/`source` & `v0.0.18` (GPL-3.0). |
 | `doomsday-0.0.18a`–`0.0.19` (`seq=953`–`967`) | `B99D2D1BAD127F309B0C982699320797306DE50205E9FED0B381D56E6D61E702` | [`shader-compiler-c3f61d5`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-c3f61d5) | Byte-identical `tools/shader_compiler.exe` to `0.0.13`, reusing `shader-compiler-c3f61d5`. |
 | **`doomsday-0.1.0`** (`seq=1055`, [`v0.1.0`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.0)) | `FB5FEC8BA516A7782FF6021E3F5A1AD321B458C21066439CB1F42522A1012754` | [`shader-compiler-3d13fd6`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-3d13fd6) | Added `sr_fullres.rs` (`gi=3` full-resolution RT specular reflections with deterministic `BTreeSet`), NVIDIA Generic Perf R1 offline `lane_pairs`/DXIL passes, and `split_lds` hardening; full 0.1.0 core source & first 16 clean-room HLSL shaders synced on `main`/`source` & `v0.1.0` (GPL-3.0). |
+| `doomsday-0.1.1`–`0.1.2` (`seq=1083`–`1091`) | `F258E35C53328BD7A116C205C0A7455BF853AE3D9D7BE38E1B16CC18D8D6DF2D` | [`shader-compiler-afe7ad9`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-afe7ad9) | Fixed FSR/FG 8×8 dark blocks & Poisson blotches (BUG #30) and classic RT local shadows offline; byte-identical in `0.1.2`. |
+| `doomsday-0.1.3`–`0.1.3b` (`seq=1122`–`1126`, [`v0.1.3b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.3b)) | `6345430FBAFF6FF385D2A94D27281383350400BD9D9E3BF0F1313C7035C65322` | [`shader-compiler-249288f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-249288f) | Fixed DXR/helper-lane car-paint flicker and `GI=3` water reflections offline; byte-identical in `0.1.3a`/`0.1.3b`. |
+| **`doomsday-0.1.4`** (`seq=1200`, [`v0.1.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4)) | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ae1bfb) | Added `t1_material_depth.rs` (`R2-07` offline `T1_DEPTH_UAV` stripping + native SM 6.6 `PS_T1MaterialDepth`, driving runtime bridge markers to `0`) and `opt.rs` regression tests; full 0.1.4 core source & 59 active clean-room HLSL shaders synced on `main`/`source` & `v0.1.4` (GPL-3.0). |
 
 ---
 

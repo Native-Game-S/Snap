@@ -26,6 +26,7 @@ use crate::pc_v2_layout::{
 
 const INVALID_HANDLE_VALUE_PTR: *mut c_void = (-1isize) as *mut c_void;
 const GENERIC_READ_FLAG: u32 = 0x8000_0000;
+const FILE_SHARE_READ_ONLY: u32 = 0x0000_0001;
 const FILE_SHARE_ALL_READ: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
 const OPEN_EXISTING_DISP: u32 = 3;
 const FILE_FLAG_OVERLAPPED_BITS: u32 = 0x4000_0000;
@@ -140,13 +141,13 @@ unsafe impl Send for OverlappedHandle {}
 unsafe impl Sync for OverlappedHandle {}
 
 impl OverlappedHandle {
-    fn open_read_only(path: &Path) -> Result<Self, std::io::Error> {
+    fn open_read_only_with_share(path: &Path, share_mode: u32) -> Result<Self, std::io::Error> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
                 GENERIC_READ_FLAG,
-                FILE_SHARE_ALL_READ,
+                share_mode,
                 std::ptr::null(),
                 OPEN_EXISTING_DISP,
                 FILE_FLAG_OVERLAPPED_BITS,
@@ -160,6 +161,16 @@ impl OverlappedHandle {
             raw: h,
             iocp_state: AtomicU8::new(IOCP_STATE_UNINIT),
         })
+    }
+
+    fn open_read_only(path: &Path) -> Result<Self, std::io::Error> {
+        Self::open_read_only_with_share(path, FILE_SHARE_ALL_READ)
+    }
+
+    /// Strict read-only share mode (`GENERIC_READ | FILE_SHARE_READ | OPEN_EXISTING`) used when
+    /// opening an allowlisted unmodified original RPF9 directly from `source_ro_dir`.
+    fn open_source_strict_ro(path: &Path) -> Result<Self, std::io::Error> {
+        Self::open_read_only_with_share(path, FILE_SHARE_READ_ONLY)
     }
 
     #[inline]
@@ -347,7 +358,20 @@ pub fn open_ds_file_with_mode(
     pc_path: &Path,
     mode: TtpfOpenMode,
 ) -> Result<DsFile, (HRESULT, Option<V2RejectReason>)> {
-    let handle = OverlappedHandle::open_read_only(pc_path).map_err(|e| (from_io_err(&e), None))?;
+    open_ds_file_with_mode_and_ro(pc_path, mode, false)
+}
+
+fn open_ds_file_with_mode_and_ro(
+    pc_path: &Path,
+    mode: TtpfOpenMode,
+    strict_source_ro: bool,
+) -> Result<DsFile, (HRESULT, Option<V2RejectReason>)> {
+    let handle = if strict_source_ro {
+        OverlappedHandle::open_source_strict_ro(pc_path)
+    } else {
+        OverlappedHandle::open_read_only(pc_path)
+    }
+    .map_err(|e| (from_io_err(&e), None))?;
     let canonical_path = canonical_path_for_handle(handle.raw(), pc_path);
     let ttpf = if !is_ttpf_path(pc_path) {
         DsTtpfFormat::NotTtpf
@@ -494,7 +518,20 @@ pub unsafe extern "system" fn gta6_pc_ds_open_file(
     let raw = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path, len) });
     let pc_path = Path::new(raw.trim());
     let mode = default_ttpf_open_mode();
-    match open_ds_file_with_mode(pc_path, mode) {
+    let (open_path_buf, strict_source_ro) = match crate::pc_ro_reuse::resolve_ro_rpf9_path_for_ds(pc_path) {
+        Ok(Some(verified_src)) => (verified_src, true),
+        Ok(None) => (pc_path.to_path_buf(), false),
+        Err(win32_err) => {
+            let hr = (0x8007_0000u32 | (win32_err & 0xFFFF)) as HRESULT;
+            pc_log!(
+                "ERROR: pc_ds::open_file({}) RO-reuse fail-closed (win32_err={win32_err}, hr={hr:#x})",
+                pc_path.display()
+            );
+            unsafe { *out = std::ptr::null_mut() };
+            return hr;
+        }
+    };
+    match open_ds_file_with_mode_and_ro(&open_path_buf, mode, strict_source_ro) {
         Ok(ds_file) => {
             DS_OPEN_FILES.fetch_add(1, Ordering::Relaxed);
             match &ds_file.ttpf {

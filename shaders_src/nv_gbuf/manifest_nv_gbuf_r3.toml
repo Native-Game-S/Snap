@@ -1,0 +1,145 @@
+# Isolated Round 3 Group 1 Local Manifest — Parallel Window 01 (Reusable Material Increment)
+# DEFAULT DISABLED (enabled = false on family and every shader entry).
+# Frozen prior deliverables remain untouched:
+#   - Round 1 manifest_nv_gbuf.toml (15 unique / 17 original keys)
+#   - Round 2 manifest_nv_gbuf_r2.toml (6 unique / 7 original keys)
+#   - Shared headers nv_gbuf_common.hlsli & nv_gbuf_r2_common.hlsli
+# NEVER merged into global shaders_src/manifest.toml without behavioral & device verification!
+
+schema_version = 1
+
+[compiler]
+preferred_dxc_version = "1.8.2502.11"
+extra_include_dirs = ["include", "nv_gbuf"]
+default_flags = ["-O3", "-HV", "2021", "-enable-16bit-types", "-WX"]
+
+[families.nv_gbuf_r3]
+enabled = false
+tier = "L1"
+owner_subsystem = "gbuffer_material_ps_r3"
+
+# ============================================================================
+# Round 3 Group 1A: Decal Family (standard_decal_blend_ground + DT_21 standard_decal)
+#   Same 8-element ISG1, 6-RTV OSG1, paired VS (068d89cb1a8b) & material logic as frozen U6.
+# ============================================================================
+
+# R3-U1 (Priority A1 — higher 09_s02 cost unoccupied same-family Decal variant outranking DT_21):
+#   4060 Ti 0.1.3b 09_s02 #16 overall GFX PSO = 0.225 ms/f (50.1 mesh/f);
+#   10_s04 (US-1 walking 10.1 m, NOT driving) #23 = 0.239 ms/f (23.5 mesh/f).
+[[shaders]]
+key = "193414010471e16704e3c814776a436a"
+name = "standard_decal_blend_ground:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_r3"
+enabled = false
+source = "ps_deferred_decal_r3.hlsl"
+entry = "PS_DeferredTextured_DecalR3"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["DECAL_GROUND=1", "DECAL_POW_ALPHA=1", "NV_GBUF_R3_SIMPLIFY_DECAL=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"
+
+# R3-U2 (canonical, alias 1/2): DT_21 standard_decal
+#   99% material reuse with U6 (shifted -32B detail offsets + uniform RT0..4 decal_alpha).
+#   Historical NV_S06=0.064/0.079 ms (safehouse indoor reference, non-driving, 147.1 calls/f).
+[[shaders]]
+key = "33ccfb389b9cda65f97513d686aa988f"
+name = "standard_decal:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_r3"
+enabled = false
+source = "ps_deferred_decal_r3.hlsl"
+entry = "PS_DeferredTextured_DecalR3"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["DECAL_GROUND=0", "DECAL_POW_ALPHA=0", "NV_GBUF_R3_SIMPLIFY_DECAL=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"
+
+# R3-U2 (alias 2/2, byte-identical DXIL to 33ccfb389b9c): DT_21 standard_decal alias
+[[shaders]]
+key = "9387bea0f22c51d3c94600d72e7eb8f1"
+name = "standard_decal_alias:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_r3"
+enabled = false
+source = "ps_deferred_decal_r3.hlsl"
+entry = "PS_DeferredTextured_DecalR3"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["DECAL_GROUND=0", "DECAL_POW_ALPHA=0", "NV_GBUF_R3_SIMPLIFY_DECAL=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"
+
+# ============================================================================
+# Round 3 Group 1B: Two-Layer Ground Family (standard_2lyr_ground)
+#   Same 15-element ISG1, 5-RTV OSG1, paired VS (2bf203159351) as frozen U15 + R2 ground puddle.
+# ============================================================================
+
+# R3-U3 (canonical, alias 1/2): standard_2lyr_ground
+#   4060 Ti 0.1.3b 09_s02 #41 overall GFX PSO = 0.087 ms/f (6.0 draws/f);
+#   RX_08b_mov = 0.027 ms/f, RX_b4_lanto = 0.017 ms/f.
+[[shaders]]
+key = "f9402f0645cea5011b15a9190b7fa91b"
+name = "standard_2lyr_ground:PS_DeferredTextured_4dbafe93_Wrapped"
+family = "nv_gbuf_r3"
+enabled = false
+source = "ps_deferred_2lyr_ground.hlsl"
+entry = "PS_DeferredTextured_2LyrGround"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R3_SIMPLIFY_2LGND=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"
+
+# R3-U3 (alias 2/2, byte-identical DXIL to f9402f0645ce): standard_2lyr_ground mirror alias
+[[shaders]]
+key = "679dfa6281866cdddb80cf841d820546"
+name = "standard_2lyr_ground_mirror:PS_MirrorReflectionDeferredTextured_5cbcacdf_Wrapped"
+family = "nv_gbuf_r3"
+enabled = false
+source = "ps_deferred_2lyr_ground.hlsl"
+entry = "PS_DeferredTextured_2LyrGround"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R3_SIMPLIFY_2LGND=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3"

@@ -37,6 +37,7 @@ mod rpf9_verify;
 mod safety;
 mod shaders;
 mod smh_hair;
+mod specular_aa;
 mod stutter;
 mod sync_ring;
 mod tex_cooked;
@@ -506,15 +507,6 @@ pub extern "C" fn gta6_native_img_write_srv(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gta6_native_img_write_uav(
-    img: *mut u8,
-    uav_desc: *const windows::Win32::Graphics::Direct3D12::D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    dest: u64,
-) {
-    image::img_write_uav(img, uav_desc, dest);
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta6_native_t1_create_depth_and_stencil(
     rg_id: u32,
     name: u64,
@@ -688,17 +680,6 @@ pub extern "C" fn gta6_native_cl_copy_mem_rage(gfx_ctx: *mut u8, copy_desc: *con
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gta6_native_ctx_queue_flush_write_companion_depth(
-    gfx_ctx: *mut u8,
-    flag: u8,
-    img: *mut u8,
-    subres: *const c_void,
-    layout: u16,
-) {
-    unsafe { cmdlist::ctx_queue_flush_write_companion_depth(gfx_ctx, flag, img, subres, layout) };
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta6_native_t1_pass1a_enter_barrier(
     gfx_ctx: *mut u8,
     flag: u8,
@@ -710,14 +691,25 @@ pub unsafe extern "C" fn gta6_native_t1_pass1a_enter_barrier(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gta6_native_t1_pass1a_exit_barrier_and_write_depth(
+pub unsafe extern "C" fn gta6_native_t1_pass1a_exit_barrier(
     gfx_ctx: *mut u8,
     flag: u8,
     img: *mut u8,
     subres: *const c_void,
     layout: u16,
 ) {
-    unsafe { cmdlist::t1_pass1a_exit_barrier_and_write_depth(gfx_ctx, flag, img, subres, layout) };
+    unsafe { cmdlist::t1_pass1a_exit_barrier(gfx_ctx, flag, img, subres, layout) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_t1_write_material_depth_ps(
+    gfx_ctx: *mut u8,
+    flag: u8,
+    img: *mut u8,
+    subres: *const c_void,
+    layout: u16,
+) {
+    unsafe { cmdlist::t1_write_material_depth_ps(gfx_ctx, flag, img, subres, layout) };
 }
 
 #[unsafe(no_mangle)]
@@ -867,6 +859,11 @@ pub extern "C" fn gta6_native_query_refresh_rage() {
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_native_apply_settings(mgr: *mut c_void, settings: *mut u8, flag: u32) {
     queue::apply_settings_rage(mgr, settings, flag);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_enum_display_modes(adapter: *mut u8) {
+    unsafe { present::enum_display_modes_rage(adapter) };
 }
 
 #[unsafe(no_mangle)]
@@ -1331,6 +1328,11 @@ pub unsafe extern "C" fn gta6_native_settings_get_displays_text(
     cap: usize,
 ) -> usize {
     pc_settings::c_abi_get_displays_text(buf, cap)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_heat_haze_check(params: *const u8) -> u8 {
+    unsafe { pc_settings::heat_haze_check(params) }
 }
 
 mod keybind_hud;

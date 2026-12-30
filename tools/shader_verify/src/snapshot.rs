@@ -79,6 +79,8 @@ pub struct CapturedDsv {
     pub row_pitch: u32,
     pub n_planes: u32,
     pub pre_file: PathBuf,
+    /// Optional post-draw DSV capture for `--oracle-live-post` on 0-RTV depth-writing PS.
+    pub post_file: Option<PathBuf>,
 }
 
 #[allow(dead_code)]
@@ -94,6 +96,19 @@ pub struct CaptureSnapshot {
     pub viewport: [f32; 6],
     pub rtvs: Vec<CapturedRtv>,
     pub dsv: Option<CapturedDsv>,
+    /// Optional explicit override for whether the bound DSV is writable (`Some(true)` = DEPTH_WRITE + readback,
+    /// `Some(false)` = read-only depth test even in 0-RTV UAV-only passes, `None` = auto from PS/snapshot outputs).
+    pub dsv_write_override: Option<bool>,
+    /// Shared VS/GS Stream-Out (`dispatch_kind=vs_so|gs_so`) snapshot fields.
+    pub is_stream_out: bool,
+    pub so_stage_kind: String,
+    pub so_vertex_count: u32,
+    pub so_topology: String,
+    pub so_input_vb_file: Option<PathBuf>,
+    pub so_input_stride: u32,
+    pub so_max_output_bytes: u64,
+    pub so_stream: u32,
+    pub so_post_file: Option<PathBuf>,
     pub is_indirect: bool,
     pub dispatch_xyz: [u32; 3],
     pub ei_arg_off: u64,
@@ -123,6 +138,16 @@ impl CaptureSnapshot {
         let mut viewport = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0];
         let mut rtvs = Vec::new();
         let mut dsv = None;
+        let mut dsv_write_override: Option<bool> = None;
+        let mut is_stream_out = false;
+        let mut so_stage_kind = String::new();
+        let mut so_vertex_count = 0u32;
+        let mut so_topology = "triangle".to_string();
+        let mut so_input_vb_file: Option<PathBuf> = None;
+        let mut so_input_stride = 0u32;
+        let mut so_max_output_bytes = 65536u64;
+        let mut so_stream = 0u32;
+        let mut so_post_file: Option<PathBuf> = None;
         let mut is_indirect = false;
         let mut dispatch_xyz = [1u32; 3];
         let mut ei_arg_off = 0u64;
@@ -153,6 +178,27 @@ impl CaptureSnapshot {
                     let dk = v.trim();
                     is_gfx = dk.eq_ignore_ascii_case("gfx");
                     is_indirect = dk.eq_ignore_ascii_case("indirect");
+                    if dk.eq_ignore_ascii_case("vs_so") || dk.eq_ignore_ascii_case("gs_so") {
+                        is_stream_out = true;
+                        so_stage_kind = dk.to_ascii_lowercase();
+                    }
+                }
+                "so_vertex_count" => so_vertex_count = v.trim().parse()?,
+                "so_topology" => so_topology = v.trim().to_ascii_lowercase(),
+                "so_input_vb" => {
+                    let s = v.trim();
+                    if !s.is_empty() && s != "-" {
+                        so_input_vb_file = Some(dir.join(s));
+                    }
+                }
+                "so_input_stride" => so_input_stride = v.trim().parse()?,
+                "so_max_output_bytes" => so_max_output_bytes = v.trim().parse()?,
+                "so_stream" => so_stream = v.trim().parse()?,
+                "so_post_file" => {
+                    let s = v.trim();
+                    if !s.is_empty() && s != "-" {
+                        so_post_file = Some(dir.join(s));
+                    }
                 }
                 "vs_key" => vs_key_hex = v.trim().to_ascii_lowercase(),
                 "has_rect_gs" => has_rect_gs = v.trim() == "1",
@@ -178,7 +224,22 @@ impl CaptureSnapshot {
                 }
                 "dsv" => {
                     let p: Vec<&str> = v.split(',').map(|s| s.trim()).collect();
-                    ensure!(p.len() == 8, "dsv requires 8 fields, got {}", p.len());
+                    ensure!(
+                        p.len() == 8 || p.len() == 9 || p.len() == 10,
+                        "dsv requires 8..=10 fields, got {}",
+                        p.len()
+                    );
+                    let post_file = if p.len() >= 9 && !p[8].is_empty() && p[8] != "-" {
+                        Some(dir.join(p[8]))
+                    } else {
+                        None
+                    };
+                    if p.len() >= 10 && !p[9].is_empty() && p[9] != "-" {
+                        dsv_write_override = Some(matches!(
+                            p[9].to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes"
+                        ));
+                    }
                     dsv = Some(CapturedDsv {
                         res_fmt: p[0].parse()?,
                         view_fmt: p[1].parse()?,
@@ -188,7 +249,14 @@ impl CaptureSnapshot {
                         row_pitch: p[5].parse()?,
                         n_planes: p[6].parse()?,
                         pre_file: dir.join(p[7]),
+                        post_file,
                     });
+                }
+                "dsv_write" => {
+                    let t = v.trim().to_ascii_lowercase();
+                    if !t.is_empty() && t != "-" {
+                        dsv_write_override = Some(matches!(t.as_str(), "1" | "true" | "yes"));
+                    }
                 }
                 "dispatch_xyz" => {
                     let p: Vec<u32> = v.split(',').map(|x| x.trim().parse()).collect::<std::result::Result<_, _>>()?;
@@ -310,6 +378,16 @@ impl CaptureSnapshot {
             viewport,
             rtvs,
             dsv,
+            dsv_write_override,
+            is_stream_out,
+            so_stage_kind,
+            so_vertex_count,
+            so_topology,
+            so_input_vb_file,
+            so_input_stride,
+            so_max_output_bytes,
+            so_stream,
+            so_post_file,
             is_indirect,
             dispatch_xyz,
             ei_arg_off,
@@ -324,6 +402,22 @@ impl CaptureSnapshot {
             samplers,
             slots,
         })
+    }
+
+    /// Returns whether the bound DSV should be transitioned to `DEPTH_WRITE` and read back as an
+    /// active verification target (0-RTV DSV-only / explicit `SV_Depth*` / `dsv_write=1`).
+    pub fn dsv_is_write_target(&self, ps_has_depth_output: bool) -> bool {
+        if self.dsv.is_none() {
+            return false;
+        }
+        if let Some(explicit) = self.dsv_write_override {
+            return explicit;
+        }
+        if !self.rtvs.is_empty() {
+            return ps_has_depth_output;
+        }
+        let has_uavs = self.slots.iter().any(|s| s.is_uav);
+        ps_has_depth_output || !has_uavs
     }
 }
 

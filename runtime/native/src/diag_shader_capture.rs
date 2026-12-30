@@ -43,6 +43,9 @@ struct GfxTargetSpec {
 struct CaptureConfig {
     out_dir: PathBuf,
     target_occurrence: u32,
+    capture_count: u32,
+    after_settle_sec: Option<f64>,
+    skip_uav_tex_pre: bool,
     by_prog_hash: FxHashMap<u64, TargetSpec>,
     by_gfx_prog_hash: FxHashMap<u64, GfxTargetSpec>,
     capture_bindless_pool0: bool,
@@ -75,6 +78,17 @@ pub fn init_once() {
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(30)
             .max(1);
+        let capture_count = std::env::var("GTA6_CAPTURE_COUNT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(1)
+            .clamp(1, 64);
+        let after_settle_sec = std::env::var("GTA6_CAPTURE_AFTER_SETTLE_SEC")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let skip_uav_tex_pre =
+            std::env::var("GTA6_CAPTURE_SKIP_UAV_TEX_PRE").is_ok_and(|v| v.trim() == "1");
         let capture_bindless_pool0 =
             std::env::var("GTA6_CAPTURE_BINDLESS").is_ok_and(|v| v.trim() == "1");
         let exit_when_done =
@@ -188,6 +202,9 @@ pub fn init_once() {
         Some(CaptureConfig {
             out_dir,
             target_occurrence,
+            capture_count,
+            after_settle_sec,
+            skip_uav_tex_pre,
             by_prog_hash,
             by_gfx_prog_hash,
             capture_bindless_pool0,
@@ -489,7 +506,7 @@ struct CapturedSlotWork {
     copy_bytes: u64,
     res_flags: D3D12_RESOURCE_FLAGS,
     prior_layout: D3D12_BARRIER_LAYOUT,
-    pre_rb: ID3D12Resource,
+    pre_rb: Option<ID3D12Resource>,
     post_rb: Option<ID3D12Resource>,
 }
 
@@ -528,6 +545,7 @@ pub struct PendingCapture {
     key_hex: String,
     name: String,
     out_dir: PathBuf,
+    occ: u32,
     wave: u32,
     queue_kind: u8,
     submitted_frame: u64,
@@ -759,6 +777,9 @@ fn emit_copy_barriers(
         if only_uavs && !s.is_uav {
             continue;
         }
+        if !only_uavs && s.pre_rb.is_none() {
+            continue;
+        }
         if s.res_dim == 1 {
             continue;
         }
@@ -904,25 +925,35 @@ pub fn before_compute_dispatch(
         return None;
     }
     let cfg = CONFIG.get()?.as_ref()?;
+    if let Some(min_settle) = cfg.after_settle_sec {
+        if !present::secs_since_teleport_settled().is_some_and(|s| s >= min_settle) {
+            return None;
+        }
+    }
     let spec = cfg.by_prog_hash.get(&comp_prog_hash)?;
     if spec.captured.load(Ordering::Relaxed) {
         return None;
     }
     let occ = spec.occ_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let end_occ = cfg
+        .target_occurrence
+        .saturating_add(cfg.capture_count)
+        .saturating_sub(1);
     if occ == 1 {
         safety::log_line(&format!(
-            "[SHADER_CAPTURE] First hit key={} name={} q={queue_kind} cl7={} indirect={} xyz={dispatch_xyz:?} target_occ={}",
+            "[SHADER_CAPTURE] First hit key={} name={} q={queue_kind} cl7={} indirect={} xyz={dispatch_xyz:?} occ_range={}..={}",
             &spec.key_hex[..12],
             spec.name,
             cl7.is_some(),
             ei.is_some(),
-            cfg.target_occurrence
+            cfg.target_occurrence,
+            end_occ
         ));
     }
-    if occ != cfg.target_occurrence {
+    if occ < cfg.target_occurrence || occ > end_occ {
         return None;
     }
-    if spec.captured.swap(true, Ordering::AcqRel) {
+    if occ >= end_occ && spec.captured.swap(true, Ordering::AcqRel) {
         return None;
     }
     let Some(cl7) = cl7 else {
@@ -1147,7 +1178,13 @@ pub fn before_compute_dispatch(
             (vd, vf, 0, 0, 0, 0, ms, fs, ps, 0, total_bytes, rp, sp)
         };
 
-        let Some(pre_rb) = create_readback_buf(&g.device, copy_bytes) else { continue };
+        let skip_pre = cfg.skip_uav_tex_pre && desc.is_uav && res_dim != 1;
+        let pre_rb = if skip_pre {
+            None
+        } else {
+            let Some(rb) = create_readback_buf(&g.device, copy_bytes) else { continue };
+            Some(rb)
+        };
         let post_rb = if desc.is_uav {
             create_readback_buf(&g.device, copy_bytes)
         } else {
@@ -1262,7 +1299,9 @@ pub fn before_compute_dispatch(
     // Pre-dispatch barriers & copies
     emit_copy_barriers(cl7, queue_kind, &work, false, true);
     for s in &work {
-        copy_slot_to_rb(&g.device, cl, s, &s.pre_rb);
+        if let Some(ref pre_rb) = s.pre_rb {
+            copy_slot_to_rb(&g.device, cl, s, pre_rb);
+        }
     }
 
     // Capture ExecuteIndirect 32B arg slot (+ optional 4B count buffer)
@@ -1307,10 +1346,17 @@ pub fn before_compute_dispatch(
         work.iter().filter(|w| w.is_uav).count()
     ));
 
+    let cap_dir = if cfg.capture_count > 1 {
+        cfg.out_dir
+            .join(format!("{}_occ{:04}", &spec.key_hex[..12], occ))
+    } else {
+        cfg.out_dir.join(&spec.key_hex[..12])
+    };
     Some(PendingCapture {
         key_hex: spec.key_hex.clone(),
         name: spec.name.clone(),
-        out_dir: cfg.out_dir.join(&spec.key_hex[..12]),
+        out_dir: cap_dir,
+        occ,
         wave: crate::shaders::selected_wave(),
         queue_kind,
         submitted_frame: present::current_frame(),
@@ -1845,7 +1891,7 @@ pub fn before_gfx_draw(
             copy_bytes,
             res_flags: rdesc.Flags,
             prior_layout,
-            pre_rb,
+            pre_rb: Some(pre_rb),
             post_rb: None,
         });
     }
@@ -1863,7 +1909,9 @@ pub fn before_gfx_draw(
     emit_copy_barriers(cl7, 0, &work, false, true);
     emit_rt_dsv_barriers(cl7, &rtvs, dsv_for_bar, true);
     for s in &work {
-        copy_slot_to_rb(&g.device, cl, s, &s.pre_rb);
+        if let Some(ref pre_rb) = s.pre_rb {
+            copy_slot_to_rb(&g.device, cl, s, pre_rb);
+        }
     }
     for r in &rtvs {
         copy_tex_subs_to_rb(&g.device, cl, &r.res, r.mip_slice, 1, &r.pre_rb);
@@ -1892,6 +1940,7 @@ pub fn before_gfx_draw(
         key_hex: spec.key_hex.clone(),
         name: spec.name.clone(),
         out_dir: cfg.out_dir.join(&spec.key_hex[..12]),
+        occ,
         wave: crate::shaders::selected_wave(),
         queue_kind: 0,
         submitted_frame: present::current_frame(),
@@ -2028,6 +2077,8 @@ fn flush_one(cap: &PendingCapture) -> std::io::Result<()> {
     let _ = writeln!(man, "# G6CAP1");
     let _ = writeln!(man, "key={}", cap.key_hex);
     let _ = writeln!(man, "name={}", cap.name);
+    let _ = writeln!(man, "occ={}", cap.occ);
+    let _ = writeln!(man, "frame={}", cap.submitted_frame);
     let _ = writeln!(man, "wave={}", cap.wave);
     let _ = writeln!(
         man,
@@ -2107,11 +2158,16 @@ fn flush_one(cap: &PendingCapture) -> std::io::Result<()> {
 
     let mut saved_uavs = 0usize;
     for s in &cap.slots {
-        let pre_name = format!("slot_{}_pre.bin", s.heap_slot);
-        let Some(pre_bytes) = read_rb_bytes(&s.pre_rb, s.copy_bytes as usize) else {
-            continue;
+        let pre_name = if let Some(ref prb) = s.pre_rb {
+            let Some(pre_bytes) = read_rb_bytes(prb, s.copy_bytes as usize) else {
+                continue;
+            };
+            let pn = format!("slot_{}_pre.bin", s.heap_slot);
+            std::fs::write(cap.out_dir.join(&pn), &pre_bytes)?;
+            pn
+        } else {
+            "-".to_string()
         };
-        std::fs::write(cap.out_dir.join(&pre_name), &pre_bytes)?;
         let post_name = if let Some(ref prb) = s.post_rb {
             if let Some(post_bytes) = read_rb_bytes(prb, s.copy_bytes as usize) {
                 let pn = format!("slot_{}_post.bin", s.heap_slot);

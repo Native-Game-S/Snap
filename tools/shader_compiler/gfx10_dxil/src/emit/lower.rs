@@ -160,6 +160,10 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     if sr_rule != super::sr_fullres::SrFullResRule::None {
         super::sr_fullres::apply_sr_fullres(&mut ir.shader, sr_rule, false)?;
     }
+    let t1_rule = super::t1_material_depth::current_t1_strip_rule();
+    if t1_rule != super::t1_material_depth::T1StripRule::None {
+        super::t1_material_depth::apply_t1_strip(&mut ir.shader, t1_rule, false)?;
+    }
     #[cfg(test)]
     let nonuniform_handles = ir.shader.nonuniform_handles;
     #[cfg(test)]

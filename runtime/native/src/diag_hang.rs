@@ -48,7 +48,7 @@ pub const OP_EXEC_INDIRECT_COMP: u32 = 0x4001;
 pub const OP_COPY_TEX_DIRECT: u32 = 0x5100;
 pub const OP_UPLOAD_BUF_DMA: u32 = 0x6000;
 pub const OP_UPLOAD_TEX_DMA: u32 = 0x6100;
-pub const OP_COMP_DEPTH_BLIT: u32 = 0x7000;
+pub const OP_T1_MATERIAL_DEPTH_PS: u32 = 0x7000;
 
 struct DiagOpSlot {
     op_id: AtomicU32,
@@ -385,7 +385,7 @@ fn op_kind_name(k: u32) -> &'static str {
         OP_COPY_TEX_DIRECT => "CopyTex(Direct)",
         OP_UPLOAD_BUF_DMA => "UploadBufDMA",
         OP_UPLOAD_TEX_DMA => "UploadTexDMA",
-        OP_COMP_DEPTH_BLIT => "CompDepthBlit",
+        OP_T1_MATERIAL_DEPTH_PS => "T1MaterialDepthPs",
         _ => "Stage",
     }
 }
@@ -637,7 +637,7 @@ fn format_diag_op(op_id: u32) -> Option<String> {
             format!("res={arg0:#x} ops_or_sub={arg1} bytes_or_fmt={arg2}")
         }
         OP_UPLOAD_BUF_DMA => format!("dst={arg0:#x} bytes={arg1} ops={arg2}"),
-        OP_COMP_DEPTH_BLIT => format!("dsv={arg0:#x} {arg1}x{arg2}"),
+        OP_T1_MATERIAL_DEPTH_PS => format!("dsv={arg0:#x} {arg1}x{arg2}"),
         _ => format!("a0={arg0:#x} a1={arg1:#x} a2={arg2}"),
     };
     Some(format!(

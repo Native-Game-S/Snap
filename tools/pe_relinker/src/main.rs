@@ -3521,20 +3521,6 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             0x90, 0x90, 0x90,
         ]),
     },
-    // OI-009: Build-time companion UAV binding, SRV-only companion depth target tagging, and
-    // explicit pass-end SV_Depth write passes (eliminating lazy creation, barrier rewriting, and OMSetRenderTargets sync).
-    FnPatchSpec {
-        label: "img_uav_direct_res_0x164752d",
-        phase: "OI-009",
-        rva: 0x0164_752d,
-        expected: &[0x48, 0x8b, 0x4e, 0x20, 0xe8, 0xba, 0x00, 0x00, 0x00],
-        action: PatchAction::CallExport {
-            dll: TargetDll::Gta6Native,
-            symbol: "gta6_native_img_write_uav",
-            prefix: &[0x48, 0x89, 0xf1], // mov rcx, rsi (sga::Image*)
-            suffix: &[],
-        },
-    },
     // R38 / R2-07 T4 (`[0x07665bc8]` `"im"` depth target): native `R32_FLOAT (RTV|SRV|UAV)`,
     // zero DSV, zero companion, zero `im_depth_srv_only_0x1edb9a9` bridge.
     FnPatchSpec {
@@ -3639,11 +3625,15 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
         expected: &[0xe8, 0x8d, 0xa5, 0x78, 0xff], // call 0x01647200
         action: PatchAction::RawBytes(&[0x31, 0xc0, 0x90, 0x90, 0x90]), // xor eax, eax; nop*3
     },
-    // R38 / R2-07 T1 Stencil Plane (`[0x08d41f70]` UAV / `[0x08d41f78]` SRV -> independent native
-    // `R8_UINT`, zero `StencilCompanion`) + T1 Plan B depth creation gate (`0x00cd17b7`).
+    // G-02 / R2-07 T1 (`[0x08d41f58]` Material-ID Depth + Stencil):
+    // - Pure native `D24_UNORM_S8_UINT` (`DSV | SRV`, zero UAV, zero `DepthCompanion`, zero `DepthUavBlitter`):
+    //   skip `[0x08d41f68]` T1 Depth UAV creation (`0x00cd186c`) and both UAV binds (`0x035d95e9`, `0x035da150`),
+    //   skip Pass 1B entry UAV barrier (`0x035da141`), and write the combined Pass 1A+1B `SV_Depth` once directly
+    //   via offline SM 6.6 `PS_T1MaterialDepth` at Pass 1B exit (`0x035da54f`).
+    // - Stencil plane (`[0x08d41f70]` UAV / `[0x08d41f78]` SRV): independent native `R8_UINT` (`T1_STENCIL_RT`).
     FnPatchSpec {
         label: "t1_create_depth_stencil_0x00cd17b7",
-        phase: "R38",
+        phase: "G-02",
         rva: 0x00cd_17b7,
         expected: &[0xe8, 0xe4, 0x4a, 0x0c, 0x01],
         action: PatchAction::CallExport {
@@ -3664,6 +3654,13 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             prefix: &[],
             suffix: &[],
         },
+    },
+    FnPatchSpec {
+        label: "t1_skip_depth_uav_create_0x00cd186c",
+        phase: "G-02",
+        rva: 0x00cd_186c,
+        expected: &[0xe8, 0x8f, 0x59, 0x97, 0x00], // call 0x01647200 ([0x08d41f68] T1 Depth UAV)
+        action: PatchAction::RawBytes(&[0x31, 0xc0, 0x90, 0x90, 0x90]), // xor eax, eax; nop*3
     },
     FnPatchSpec {
         label: "t1_stencil_uav_0x00cd1895",
@@ -3691,7 +3688,7 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
     },
     FnPatchSpec {
         label: "t1_pass1a_enter_bar_0x035d95da",
-        phase: "R38",
+        phase: "G-02",
         rva: 0x035d_95da,
         expected: &[0xe8, 0x21, 0x38, 0x7e, 0x01],
         action: PatchAction::CallExport {
@@ -3702,25 +3699,46 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
         },
     },
     FnPatchSpec {
-        label: "t1_matmasks_write_depth_0x35d9a03",
-        phase: "OI-009",
+        label: "t1_pass1a_skip_depth_uav_bind_0x035d95e9",
+        phase: "G-02",
+        rva: 0x035d_95e9,
+        expected: &[0x74, 0x2e], // je 0x035d9619
+        action: PatchAction::RawBytes(&[0xeb, 0x2e]), // jmp 0x035d9619 (skip [0x08d41f68] bind)
+    },
+    FnPatchSpec {
+        label: "t1_matmasks_exit_bar_0x35d9a03",
+        phase: "G-02",
         rva: 0x035d_9a03,
         expected: &[0xe8, 0xf8, 0x33, 0x7e, 0x01],
         action: PatchAction::CallExport {
             dll: TargetDll::Gta6Native,
-            symbol: "gta6_native_t1_pass1a_exit_barrier_and_write_depth",
+            symbol: "gta6_native_t1_pass1a_exit_barrier",
             prefix: &[],
             suffix: &[],
         },
     },
     FnPatchSpec {
-        label: "t1_mattiles_write_depth_0x35da54f",
-        phase: "OI-009",
+        label: "t1_pass1b_skip_enter_uav_bar_0x035da141",
+        phase: "G-02",
+        rva: 0x035d_a141,
+        expected: &[0xe8, 0xba, 0x2c, 0x7e, 0x01], // call 0x04dbce00 (T1 depth -> 0x0105 UAV)
+        action: PatchAction::RawBytes(&[0x90, 0x90, 0x90, 0x90, 0x90]),
+    },
+    FnPatchSpec {
+        label: "t1_pass1b_skip_depth_uav_bind_0x035da150",
+        phase: "G-02",
+        rva: 0x035d_a150,
+        expected: &[0x74, 0x2e], // je 0x035da180
+        action: PatchAction::RawBytes(&[0xeb, 0x2e]), // jmp 0x035da180 (skip [0x08d41f68] bind)
+    },
+    FnPatchSpec {
+        label: "t1_mattiles_ps_depth_0x35da54f",
+        phase: "G-02",
         rva: 0x035d_a54f,
         expected: &[0xe8, 0xac, 0x28, 0x7e, 0x01],
         action: PatchAction::CallExport {
             dll: TargetDll::Gta6Native,
-            symbol: "gta6_native_ctx_queue_flush_write_companion_depth",
+            symbol: "gta6_native_t1_write_material_depth_ps",
             prefix: &[],
             suffix: &[],
         },
@@ -4285,6 +4303,20 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
         action: PatchAction::JumpToExport {
             dll: TargetDll::Gta6Native,
             symbol: "gta6_native_apply_settings",
+        },
+    },
+    // Native PC Display Mode Enumeration (`0x05a38910`): replaces Xbox's hardcoded 5-entry 16:9
+    // TV mode table (`.rdata 0x0615c0c0..0x0615c100`) with real Win32 display modes + active PC
+    // resolution so `CVideoSettings::PopulateSgaInitParams` (`0x01e0fd1e -> 0x05c46eb0`) never
+    // snaps 16:10 (2560x1600) / 21:9 / custom resolutions back to 16:9 (2560x1440).
+    FnPatchSpec {
+        label: "enum_display_modes_0x5a38910",
+        phase: "P3.2",
+        rva: 0x05a3_8910,
+        expected: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x18],
+        action: PatchAction::JumpToExport {
+            dll: TargetDll::Gta6Native,
+            symbol: "gta6_native_enum_display_modes",
         },
     },
     // Native 1:1 3D Render Scale (`g_taa2_upscaler` `vt+0x48` @ `0x028f1e70`):
@@ -9384,6 +9416,22 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             suffix: &[],
         },
     },
+    // Native PC Heat Haze toggle (`HeatHaze_Check 0x00aa1290`, 2 callers `0x00aa1241`/`0x017bd8b4`):
+    // Replaces the pure-float check directly with `gta6_native_heat_haze_check` (default ON =
+    // bit-exact Xbox Series X behavior; live OFF immediately returns 0 to skip Heat Haze passes).
+    FnPatchSpec {
+        label: "heat_haze_check_0xaa1290",
+        phase: "Plat",
+        rva: 0x00aa_1290,
+        expected: &[
+            0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x83, 0xc1, 0x44, 0xe8, 0x4f,
+            0x00, 0x00, 0x00,
+        ],
+        action: PatchAction::JumpToExport {
+            dll: TargetDll::Gta6Native,
+            symbol: "gta6_native_heat_haze_check",
+        },
+    },
 ];
 
 mod agility_exports;
@@ -9651,6 +9699,7 @@ fn main() -> Result<()> {
 
     let mut sections = Vec::with_capacity(num_sec);
     let mut sec_names = Vec::with_capacity(num_sec);
+    let mut sec_chars = Vec::with_capacity(num_sec);
     for i in 0..num_sec {
         let so = sec_tbl_off + i * 40;
         let name_end = pe[so..so + 8].iter().position(|&b| b == 0).unwrap_or(8);
@@ -9662,6 +9711,7 @@ fn main() -> Result<()> {
             raw_ptr: read_u32(&pe, so + 20),
         };
         sec_names.push(name);
+        sec_chars.push(read_u32(&pe, so + 36));
         sections.push(s);
     }
 
@@ -9706,6 +9756,12 @@ fn main() -> Result<()> {
         .entry(TargetDll::Gta6Platform)
         .or_default()
         .push("gta6_pc_unpack_emb_shaders");
+    for &(_, pc_ro_sym) in FI_DEVICE_RO_FILE_REWIRE {
+        let list = dll_syms.entry(TargetDll::Gta6Platform).or_default();
+        if !list.contains(&pc_ro_sym) {
+            list.push(pc_ro_sym);
+        }
+    }
     for p in &active_patches {
         if let PatchAction::JumpToExport { dll, symbol }
         | PatchAction::CallExport { dll, symbol, .. }
@@ -9908,6 +9964,45 @@ fn main() -> Result<()> {
             iat_slot_rvas.insert((dll, sym), iat_rva + (idx as u32) * 8);
         }
         dll_iat_allocs.push((dll, iat_rva, iat_off));
+    }
+
+    // 2b. Build-time PE32+ rewiring of fiDeviceLocal Win32 read-only file-API callsites
+    //     (`CreateFileW/A`, `GetFileAttributesW/A/ExW`, `FindFirstFileW/ExW`) from
+    //     `api-ms-win-core-file-*` / `kernel32.dll` IAT slots to `doomsday_platform.dll!gta6_pc_ro_*`.
+    //     Zero runtime hooks/trampolines; skips all declarative patch sites and dead caves.
+    let ro_file_iat_map = collect_win32_file_iat_slots(
+        &pe,
+        &sections,
+        &orig_descs,
+        &orig_desc_names,
+        &iat_slot_rvas,
+    )?;
+    let mut ro_file_excluded: Vec<(u32, u32)> = Vec::with_capacity(active_patches.len() + rx_arena.caves.len());
+    for p in &active_patches {
+        ro_file_excluded.push((p.rva, (p.expected.len() as u32).max(1)));
+    }
+    for c in &rx_arena.caves {
+        ro_file_excluded.push((c.rva, c.len));
+    }
+    let ro_file_rewired_sites = rewire_fidevice_ro_file_callsites(
+        &mut pe,
+        opt_off,
+        &sections,
+        &sec_chars,
+        &ro_file_iat_map,
+        &ro_file_excluded,
+    )?;
+    if !ro_file_rewired_sites.is_empty() {
+        let mut by_api: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for &(_, _, api, _) in &ro_file_rewired_sites {
+            *by_api.entry(api).or_default() += 1;
+        }
+        println!(
+            "  Build-time fiDeviceLocal RO-file IAT rewiring: {} callsite(s) across {} Win32 API(s): {:?}",
+            ro_file_rewired_sites.len(),
+            by_api.len(),
+            by_api
+        );
     }
 
     // 3. Reserve exact 70-byte EntryPoint trampoline slot in `rx_arena` (filled once `prot_rvas` & `emb_desc` are finalized).
@@ -10708,6 +10803,9 @@ fn main() -> Result<()> {
         let len = (p.expected.len() as u32).max(1);
         raw_prot.push((p.rva, len));
     }
+    for &(rva, len, _, _) in &ro_file_rewired_sites {
+        raw_prot.push((rva, len));
+    }
     raw_prot.extend(rx_arena.used_ranges());
     raw_prot.extend(rw_init_arena.used_ranges());
     raw_prot.extend(rw_bss_arena.used_ranges());
@@ -11340,6 +11438,243 @@ const PC_SEC_NAME_IDATA2: &[u8; 8] = b".idata2\0";
 const PC_RSDS_PDB_PATH: &[u8] = b"doomsday.pdb\0";
 const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
 
+const WIN32_FILE_IMPORT_DLLS: &[&str] = &[
+    "api-ms-win-core-file-l1-1-0.dll",
+    "api-ms-win-core-file-l1-2-0.dll",
+    "api-ms-win-core-file-l2-1-0.dll",
+    "kernel32.dll",
+    "kernelbase.dll",
+];
+
+const FI_DEVICE_RO_FILE_REWIRE: &[(&str, &str)] = &[
+    ("CreateFileW", "gta6_pc_ro_create_file_w"),
+    ("CreateFileA", "gta6_pc_ro_create_file_a"),
+    ("GetFileAttributesW", "gta6_pc_ro_get_file_attrs_w"),
+    ("GetFileAttributesA", "gta6_pc_ro_get_file_attrs_a"),
+    ("GetFileAttributesExW", "gta6_pc_ro_get_file_attrs_ex_w"),
+    ("FindFirstFileW", "gta6_pc_ro_find_first_file_w"),
+    ("FindFirstFileExW", "gta6_pc_ro_find_first_file_ex_w"),
+];
+
+/// Walks original PE32+ import descriptors for `api-ms-win-core-file-*` / `kernel32.dll` /
+/// `kernelbase.dll` and maps each target Win32 read-path API's exact original IAT slot RVA to
+/// its corresponding `doomsday_platform.dll!gta6_pc_ro_*` IAT slot RVA.
+/// Mutating APIs (`WriteFile`, `DeleteFileW`, `SetFileAttributesW`, etc.) are never included.
+fn collect_win32_file_iat_slots(
+    pe: &[u8],
+    sections: &[Section],
+    orig_descs: &[[u8; 20]],
+    orig_desc_names: &[String],
+    iat_slot_rvas: &BTreeMap<(TargetDll, &'static str), u32>,
+) -> Result<BTreeMap<u32, (&'static str, &'static str, u32)>> {
+    let mut map = BTreeMap::new();
+    for (desc, dll_name) in orig_descs.iter().zip(orig_desc_names.iter()) {
+        let lower = dll_name.to_ascii_lowercase();
+        if !WIN32_FILE_IMPORT_DLLS.iter().any(|&d| d == lower) {
+            continue;
+        }
+        let ilt_rva = u32::from_le_bytes(desc[0..4].try_into()?);
+        let iat_rva = u32::from_le_bytes(desc[16..20].try_into()?);
+        let lookup_rva = if ilt_rva != 0 { ilt_rva } else { iat_rva };
+        if lookup_rva == 0 || iat_rva == 0 {
+            continue;
+        }
+        let Some(lookup_off) = rva_to_off(sections, lookup_rva) else {
+            continue;
+        };
+        let mut idx = 0usize;
+        while lookup_off + idx * 8 + 8 <= pe.len() {
+            let thunk = u64::from_le_bytes(
+                pe[lookup_off + idx * 8..lookup_off + idx * 8 + 8].try_into()?,
+            );
+            if thunk == 0 {
+                break;
+            }
+            // Skip import-by-ordinal entries (bit 63 set in PE32+).
+            if (thunk & (1u64 << 63)) == 0 {
+                let ibn_rva = thunk as u32;
+                if let Some(ibn_off) = rva_to_off(sections, ibn_rva) {
+                    if ibn_off + 2 < pe.len() {
+                        let fn_name = read_cstr(pe, ibn_off + 2);
+                        if let Some(&(win32_api, pc_sym)) = FI_DEVICE_RO_FILE_REWIRE
+                            .iter()
+                            .find(|&&(w, _)| w == fn_name)
+                        {
+                            if let Some(&new_slot) =
+                                iat_slot_rvas.get(&(TargetDll::Gta6Platform, pc_sym))
+                            {
+                                let old_slot = iat_rva.wrapping_add((idx as u32) * 8);
+                                map.insert(old_slot, (win32_api, pc_sym, new_slot));
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+    Ok(map)
+}
+
+fn ranges_overlap_any(sorted_merged: &[(u32, u32)], rva: u32, len: u32) -> bool {
+    let end = rva.saturating_add(len);
+    let pos = sorted_merged.partition_point(|&(s, l)| s.saturating_add(l) <= rva);
+    if let Some(&(s, _)) = sorted_merged.get(pos) {
+        s < end
+    } else {
+        false
+    }
+}
+
+fn rva_inside_pdata(pdata_ranges: &[(u32, u32)], rva: u32, len: u32) -> bool {
+    let end = rva.saturating_add(len);
+    let pos = pdata_ranges.partition_point(|&(b, _)| b <= rva);
+    if let Some(prev) = pos.checked_sub(1) {
+        let (b, e) = pdata_ranges[prev];
+        rva >= b && end <= e
+    } else {
+        false
+    }
+}
+
+/// Deterministically rewrites build-time x64 RIP-relative IAT references in executable sections
+/// (`FF 15 [rip+disp32]`, `FF 25 [rip+disp32]`, and `.pdata`-bounded `48/4C 8B [rip+disp32]`)
+/// whose exact target matches an original Win32 read-path file API IAT slot, redirecting the
+/// 4-byte displacement to `doomsday_platform.dll!gta6_pc_ro_*`.
+fn rewire_fidevice_ro_file_callsites(
+    pe: &mut [u8],
+    opt_off: usize,
+    sections: &[Section],
+    sec_chars: &[u32],
+    old_to_new_iat: &BTreeMap<u32, (&'static str, &'static str, u32)>,
+    excluded_ranges: &[(u32, u32)],
+) -> Result<Vec<(u32, u32, &'static str, &'static str)>> {
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    if old_to_new_iat.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Parse `.pdata` RUNTIME_FUNCTION ranges if present.
+    let mut pdata_ranges: Vec<(u32, u32)> = Vec::new();
+    let dd_exc_off = opt_off + 112 + 3 * 8;
+    if dd_exc_off + 8 <= pe.len() {
+        let pd_rva = read_u32(pe, dd_exc_off);
+        let pd_sz = read_u32(pe, dd_exc_off + 4) as usize;
+        if pd_rva != 0 && pd_sz >= 12 {
+            if let Some(pd_off) = rva_to_off(sections, pd_rva) {
+                let mut o = pd_off;
+                while o + 12 <= pd_off + pd_sz && o + 12 <= pe.len() {
+                    let b = read_u32(pe, o);
+                    let e = read_u32(pe, o + 4);
+                    if b != 0 && e > b {
+                        pdata_ranges.push((b, e));
+                    }
+                    o += 12;
+                }
+            }
+        }
+    }
+    pdata_ranges.sort_unstable_by_key(|&(b, _)| b);
+
+    // Sort & merge excluded ranges (declarative patch sites + dead rx_caves).
+    let mut excl = excluded_ranges.to_vec();
+    excl.sort_unstable_by_key(|&(r, l)| (r, std::cmp::Reverse(l)));
+    let mut merged_excl: Vec<(u32, u32)> = Vec::with_capacity(excl.len());
+    for (rva, len) in excl {
+        if len == 0 {
+            continue;
+        }
+        let end = rva.saturating_add(len);
+        if let Some(last) = merged_excl.last_mut() {
+            let last_end = last.0.saturating_add(last.1);
+            if rva <= last_end {
+                last.1 = last_end.max(end).saturating_sub(last.0);
+                continue;
+            }
+        }
+        merged_excl.push((rva, len));
+    }
+
+    let mut rewritten: Vec<(u32, u32, &'static str, &'static str)> = Vec::new();
+    for (sec, &chars) in sections.iter().zip(sec_chars.iter()) {
+        if (chars & IMAGE_SCN_MEM_EXECUTE) == 0 || sec.raw_size < 6 {
+            continue;
+        }
+        let sec_off = sec.raw_ptr as usize;
+        let sec_len = (sec.raw_size as usize).min(pe.len().saturating_sub(sec_off));
+        let sec_end = sec_off + sec_len;
+        let mut i = sec_off;
+        while i + 6 <= sec_end {
+            let inst_rva = sec.vaddr + (i - sec_off) as u32;
+            let b0 = pe[i];
+            let b1 = pe[i + 1];
+
+            // Form 1 & 2: `FF 15 disp32` (`call [rip+disp32]`) or `FF 25 disp32` (`jmp [rip+disp32]`)
+            if b0 == 0xFF && (b1 == 0x15 || b1 == 0x25) {
+                let disp = i32::from_le_bytes(pe[i + 2..i + 6].try_into()?);
+                let target_i64 = (inst_rva as i64) + 6 + (disp as i64);
+                if let Ok(target_rva) = u32::try_from(target_i64) {
+                    if let Some(&(win32_api, pc_sym, new_slot)) = old_to_new_iat.get(&target_rva) {
+                        let in_pdata = rva_inside_pdata(&pdata_ranges, inst_rva, 6);
+                        let is_msvc_jmp_thunk = b1 == 0x25
+                            && (i == sec_off || matches!(pe[i - 1], 0xCC | 0x90 | 0xC3))
+                            && (i + 6 == sec_end || matches!(pe[i + 6], 0xCC | 0x90 | 0xFF));
+                        if (in_pdata || is_msvc_jmp_thunk)
+                            && !ranges_overlap_any(&merged_excl, inst_rva, 6)
+                        {
+                            let new_disp = i32::try_from(
+                                (new_slot as i64) - ((inst_rva as i64) + 6),
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "RO-file IAT disp32 out of range at {inst_rva:#x} -> {new_slot:#x}"
+                                )
+                            })?;
+                            write_u32(pe, i + 2, new_disp as u32);
+                            rewritten.push((inst_rva, 6, win32_api, pc_sym));
+                            i += 6;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Form 3: `48/4C 8B modrm disp32` (`mov r64, qword ptr [rip+disp32]`, modrm & 0xC7 == 0x05) inside `.pdata`
+            if i + 7 <= sec_end
+                && (b0 == 0x48 || b0 == 0x4C)
+                && b1 == 0x8B
+                && (pe[i + 2] & 0xC7) == 0x05
+            {
+                let disp = i32::from_le_bytes(pe[i + 3..i + 7].try_into()?);
+                let target_i64 = (inst_rva as i64) + 7 + (disp as i64);
+                if let Ok(target_rva) = u32::try_from(target_i64) {
+                    if let Some(&(win32_api, pc_sym, new_slot)) = old_to_new_iat.get(&target_rva) {
+                        if rva_inside_pdata(&pdata_ranges, inst_rva, 7)
+                            && !ranges_overlap_any(&merged_excl, inst_rva, 7)
+                        {
+                            let new_disp = i32::try_from(
+                                (new_slot as i64) - ((inst_rva as i64) + 7),
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "RO-file mov IAT disp32 out of range at {inst_rva:#x} -> {new_slot:#x}"
+                                )
+                            })?;
+                            write_u32(pe, i + 3, new_disp as u32);
+                            rewritten.push((inst_rva, 7, win32_api, pc_sym));
+                            i += 7;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            i += 1;
+        }
+    }
+    Ok(rewritten)
+}
+
 /// Replaces Xbox Scarlett CodeView RSDS PDB paths in `DataDirectory[6]` in-place with
 /// `PC_RSDS_PDB_PATH` (`"doomsday.pdb\0"`), zeroing all trailing bytes of the original string
 /// and updating `IMAGE_DEBUG_DIRECTORY::SizeOfData` while preserving RSDS signature, GUID, and Age.
@@ -11481,5 +11816,160 @@ mod pe_metadata_tests {
         pe[sec_tbl_off..sec_tbl_off + 8].copy_from_slice(PC_SEC_NAME_EDATA);
         write_u32(&mut pe, sec_tbl_off + 36, 0xE000_0020);
         assert!(verify_pc_section_table_clean(&pe, sec_tbl_off, 4).is_err());
+    }
+
+    #[test]
+    fn rewires_fidevice_ro_file_imports_leaving_writefile_and_excluded_sites_untouched() {
+        // Synthetic PE32+:
+        //   .text  : vaddr=0x1000, raw=0x400, size=0x200 (RX)
+        //   .rdata : vaddr=0x2000, raw=0x600, size=0x400 (RO) -- holds ILT, Hint/Name, original IAT, .pdata
+        let mut pe = vec![0xCCu8; 0xA00];
+        let opt_off = 0x100usize;
+        let sections = vec![
+            Section {
+                vsize: 0x200,
+                vaddr: 0x1000,
+                raw_size: 0x200,
+                raw_ptr: 0x400,
+            },
+            Section {
+                vsize: 0x400,
+                vaddr: 0x2000,
+                raw_size: 0x400,
+                raw_ptr: 0x600,
+            },
+        ];
+        let sec_chars = vec![0x6000_0020u32, 0x4000_0040u32];
+
+        // Build Hint/Name entries in .rdata (vaddr 0x2100.., raw 0x700..)
+        let names = ["CreateFileW", "GetFileAttributesExW", "FindFirstFileExW", "WriteFile"];
+        let mut ibn_rvas = Vec::new();
+        let mut cursor_rva = 0x2100u32;
+        for nm in names {
+            let off = rva_to_off(&sections, cursor_rva).unwrap();
+            pe[off] = 0;
+            pe[off + 1] = 0;
+            pe[off + 2..off + 2 + nm.len()].copy_from_slice(nm.as_bytes());
+            pe[off + 2 + nm.len()] = 0;
+            ibn_rvas.push(cursor_rva);
+            cursor_rva += (2 + nm.len() + 2) as u32;
+        }
+        // ILT at RVA 0x2000 (raw 0x600), original IAT at RVA 0x2040 (raw 0x640)
+        let ilt_rva = 0x2000u32;
+        let orig_iat_rva = 0x2040u32;
+        for (i, &ibn) in ibn_rvas.iter().enumerate() {
+            write_u64(&mut pe, 0x600 + i * 8, ibn as u64);
+            write_u64(&mut pe, 0x640 + i * 8, ibn as u64);
+        }
+        write_u64(&mut pe, 0x600 + 4 * 8, 0);
+        write_u64(&mut pe, 0x640 + 4 * 8, 0);
+
+        let mut desc = [0u8; 20];
+        desc[0..4].copy_from_slice(&ilt_rva.to_le_bytes());
+        desc[16..20].copy_from_slice(&orig_iat_rva.to_le_bytes());
+        let orig_descs = vec![desc];
+        let orig_desc_names = vec!["api-ms-win-core-file-l1-1-0.dll".to_string()];
+
+        // New doomsday_platform.dll IAT slots at 0x3000..0x3038
+        let mut new_iat_rvas = BTreeMap::new();
+        for (i, &(_, pc_sym)) in FI_DEVICE_RO_FILE_REWIRE.iter().enumerate() {
+            new_iat_rvas.insert((TargetDll::Gta6Platform, pc_sym), 0x3000u32 + (i as u32) * 8);
+        }
+
+        let map = collect_win32_file_iat_slots(
+            &pe,
+            &sections,
+            &orig_descs,
+            &orig_desc_names,
+            &new_iat_rvas,
+        )
+        .unwrap();
+        assert_eq!(map.len(), 3, "WriteFile must NOT be in RO rewire map");
+        assert!(map.contains_key(&(orig_iat_rva)));
+        assert!(map.contains_key(&(orig_iat_rva + 8)));
+        assert!(map.contains_key(&(orig_iat_rva + 16)));
+        assert!(!map.contains_key(&(orig_iat_rva + 24)));
+
+        // .pdata at RVA 0x2200 (raw 0x800): 1 function covering [0x1000, 0x1080)
+        write_u32(&mut pe, opt_off + 112 + 3 * 8, 0x2200);
+        write_u32(&mut pe, opt_off + 112 + 3 * 8 + 4, 12);
+        write_u32(&mut pe, 0x800, 0x1000);
+        write_u32(&mut pe, 0x804, 0x1080);
+        write_u32(&mut pe, 0x808, 0);
+
+        let emit_ff = |buf: &mut [u8], rva: u32, op2: u8, target: u32| {
+            let off = rva_to_off(&sections, rva).unwrap();
+            buf[off] = 0xFF;
+            buf[off + 1] = op2;
+            let disp = (target as i64 - (rva as i64 + 6)) as i32;
+            write_u32(buf, off + 2, disp as u32);
+        };
+        // Inside .pdata [0x1000, 0x1080):
+        //   0x1000: call [CreateFileW]          -> MUST rewire
+        //   0x1010: call [GetFileAttributesExW] -> MUST rewire
+        //   0x1020: call [FindFirstFileExW]     -> MUST rewire
+        //   0x1030: call [WriteFile]            -> MUST STAY UNTOUCHED
+        //   0x1040: mov rax, [CreateFileW]      -> MUST rewire
+        //   0x1050: call [CreateFileW] (excluded patch site!) -> MUST STAY UNTOUCHED
+        // Outside .pdata:
+        //   0x1100: jmp [CreateFileW] (MSVC import thunk surrounded by 0xCC) -> MUST rewire
+        emit_ff(&mut pe, 0x1000, 0x15, orig_iat_rva);
+        emit_ff(&mut pe, 0x1010, 0x15, orig_iat_rva + 8);
+        emit_ff(&mut pe, 0x1020, 0x15, orig_iat_rva + 16);
+        emit_ff(&mut pe, 0x1030, 0x15, orig_iat_rva + 24);
+        {
+            let off = rva_to_off(&sections, 0x1040).unwrap();
+            pe[off] = 0x48;
+            pe[off + 1] = 0x8B;
+            pe[off + 2] = 0x05;
+            let disp = (orig_iat_rva as i64 - (0x1040i64 + 7)) as i32;
+            write_u32(&mut pe, off + 3, disp as u32);
+        }
+        emit_ff(&mut pe, 0x1050, 0x15, orig_iat_rva);
+        emit_ff(&mut pe, 0x1100, 0x25, orig_iat_rva);
+
+        let excluded = vec![(0x1050u32, 6u32)];
+        let sites = rewire_fidevice_ro_file_callsites(
+            &mut pe,
+            opt_off,
+            &sections,
+            &sec_chars,
+            &map,
+            &excluded,
+        )
+        .unwrap();
+        assert_eq!(sites.len(), 5);
+
+        let resolved_ff = |buf: &[u8], rva: u32| -> u32 {
+            let off = rva_to_off(&sections, rva).unwrap();
+            let disp = i32::from_le_bytes(buf[off + 2..off + 6].try_into().unwrap());
+            (rva as i64 + 6 + disp as i64) as u32
+        };
+        assert_eq!(
+            resolved_ff(&pe, 0x1000),
+            new_iat_rvas[&(TargetDll::Gta6Platform, "gta6_pc_ro_create_file_w")]
+        );
+        assert_eq!(
+            resolved_ff(&pe, 0x1010),
+            new_iat_rvas[&(TargetDll::Gta6Platform, "gta6_pc_ro_get_file_attrs_ex_w")]
+        );
+        assert_eq!(
+            resolved_ff(&pe, 0x1020),
+            new_iat_rvas[&(TargetDll::Gta6Platform, "gta6_pc_ro_find_first_file_ex_w")]
+        );
+        assert_eq!(resolved_ff(&pe, 0x1030), orig_iat_rva + 24, "WriteFile must stay untouched");
+        {
+            let off = rva_to_off(&sections, 0x1040).unwrap();
+            let disp = i32::from_le_bytes(pe[off + 3..off + 7].try_into().unwrap());
+            assert_eq!(
+                (0x1040i64 + 7 + disp as i64) as u32,
+                new_iat_rvas[&(TargetDll::Gta6Platform, "gta6_pc_ro_create_file_w")]
+            );
+        }
+        assert_eq!(resolved_ff(&pe, 0x1050), orig_iat_rva, "excluded patch site must stay untouched");
+        assert_eq!(
+            resolved_ff(&pe, 0x1100),
+            new_iat_rvas[&(TargetDll::Gta6Platform, "gta6_pc_ro_create_file_w")]
+        );
     }
 }

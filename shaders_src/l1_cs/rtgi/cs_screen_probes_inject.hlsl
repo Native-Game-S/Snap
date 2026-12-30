@@ -652,7 +652,7 @@ void CS_ScreenProbes_Inject(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
         float3 best_rad = float3(0.0f, 0.0f, 0.0f);
         float  best_dst = 0.0f;
         float3 wsum_rad = float3(0.0f, 0.0f, 0.0f);
-        float  wsum_dst = 0.0f;
+        float  wsum_inv_dst = 0.0f;
         float  wsum_tot = 0.0f;
 
         if (n_rays != 0u)
@@ -686,7 +686,10 @@ void CS_ScreenProbes_Inject(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
                 }
                 const float w = saturate(64.0f * (cos_a - 0.984375f));
                 wsum_rad = mad(rr, w, wsum_rad);
-                wsum_dst = mad(dd, w, wsum_dst);
+                // Harmonic-mean hit distance preserves near-occluder parallax when a texel mixes
+                // close bright geometry (e.g. streetlamp shade at ~0.1 m) with sky misses (10000 m),
+                // while leaving pure sky and uniform-distance surfaces unchanged.
+                wsum_inv_dst = mad(rcp(max(dd, 0.05f)), w, wsum_inv_dst);
                 wsum_tot += w;
             }
         }
@@ -727,7 +730,7 @@ void CS_ScreenProbes_Inject(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
         {
             const float inv_wt = rcp(wsum_tot);
             out_rad  = wsum_rad * inv_wt;
-            out_dist = wsum_dst * inv_wt;
+            out_dist = (wsum_inv_dst > 0.0f) ? min(10000.0f, wsum_tot * rcp(wsum_inv_dst)) : best_dst;
         }
         else
         {

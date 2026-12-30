@@ -22,6 +22,7 @@ mod pc_settings_ui;
 #[allow(dead_code)]
 pub(crate) mod pc_input_icons_def;
 mod pc_platform;
+mod pc_ro_reuse;
 mod pc_storage;
 mod pc_xma2;
 #[path = "../../../tools/rpf9_cooker/src/pc_v2_layout.rs"]

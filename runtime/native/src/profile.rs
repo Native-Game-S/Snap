@@ -609,7 +609,7 @@ fn finalize_ondemand_pass_capture(cap: OnDemandPassCapture, flush_reason: &str) 
         });
     }
     for sp_op in [
-        SpecialGpuOp::CompanionDepthBlit,
+        SpecialGpuOp::T1MaterialDepthPs,
         SpecialGpuOp::PresentSwapChainBlit,
         SpecialGpuOp::ClearTargets,
         SpecialGpuOp::GameCopy,
@@ -896,6 +896,7 @@ pub fn note_runtime_copy_buf(bytes: u64) {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 pub fn note_depth_blit() {
     if in_window() {
@@ -1204,7 +1205,7 @@ impl RtasRow {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
 pub enum SpecialGpuOp {
-    CompanionDepthBlit = 0,
+    T1MaterialDepthPs = 0,
     PresentSwapChainBlit = 1,
     ClearTargets = 2,
     GameCopy = 3,
@@ -1215,7 +1216,7 @@ pub enum SpecialGpuOp {
 impl SpecialGpuOp {
     fn label(self) -> &'static str {
         match self {
-            Self::CompanionDepthBlit => "Native: Companion SV_Depth Write Pass",
+            Self::T1MaterialDepthPs => "Native: T1 PS_T1MaterialDepth (Direct SV_Depth)",
             Self::PresentSwapChainBlit => "Native: SwapChain Present Copy/Blit",
             Self::ClearTargets => "GFX: ClearRenderTargetView / ClearDepthStencilView",
             Self::GameCopy => "Copy: Game CopyBuffer / CopyTexture / Readback",
@@ -5699,7 +5700,7 @@ pub fn finalize_and_write_report(reason: &str) {
         }
 
         for sp_op in [
-            SpecialGpuOp::CompanionDepthBlit,
+            SpecialGpuOp::T1MaterialDepthPs,
             SpecialGpuOp::PresentSwapChainBlit,
             SpecialGpuOp::ClearTargets,
             SpecialGpuOp::GameCopy,

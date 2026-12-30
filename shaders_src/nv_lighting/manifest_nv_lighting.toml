@@ -1,0 +1,222 @@
+# Local isolated manifest for Track 02 (TL_PS_* deferred lighting candidates).
+# DO NOT merge into global shaders_src/manifest.toml without strict HW/WARP verification.
+# All entries remain enabled = false by default (enforced by verify_nv_lighting_offline.py).
+
+schema_version = 1
+
+[compiler]
+preferred_dxc_version = "1.8.2502.11"
+extra_include_dirs = ["../include", "."]
+default_flags = ["-O3", "-HV", "2021", "-enable-16bit-types", "-WX"]
+
+[families.nv_lighting]
+enabled = false
+tier = "L1-B"
+owner_subsystem = "tiled_lighting_nv_lighting"
+
+# Unit 1: TL_PS_NoDir_PBR_MATERIAL_STANDARD_42ad1e50_Wrapped
+# 4060 Ti historical (暂排): drive_real 1.382-1.813 ms, city1209(S06) 1.546-1.934 ms
+[[shaders]]
+key = "8a7ac03824fea3eca7a6075a6cc7afd8"
+name = "TL_PS_NoDir_PBR_MATERIAL_STANDARD_42ad1e50_Wrapped"
+family = "nv_lighting"
+enabled = false
+source = "tl_ps_standard.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_STANDARD"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+# Unit 2: TL_PS_PBR_MATERIAL_STANDARD_42ad1e50_Wrapped
+# 4060 Ti historical (暂排): veg_walk 1.076-1.261 ms, coast_walk 0.903-1.466 ms, city1209(S06) 0.596-0.785 ms
+[[shaders]]
+key = "4cdfe4d8b7fbfa8763f9ebd254c6045e"
+name = "TL_PS_PBR_MATERIAL_STANDARD_42ad1e50_Wrapped"
+family = "nv_lighting"
+enabled = false
+source = "tl_ps_standard.hlsl"
+entry = "TL_PS_PBR_MATERIAL_STANDARD"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+# Unit 3: TL_PS_NoDir_PBR_MATERIAL_TRANSLUCENCY_42ad1e50_Wrapped
+# 4060 Ti historical (暂排): veg_walk 0.258-0.377 ms (active vegetation/foliage/cloth)
+[[shaders]]
+key = "ba5177c1a4edfd2313ff83276481ec7e"
+name = "TL_PS_NoDir_PBR_MATERIAL_TRANSLUCENCY_42ad1e50_Wrapped"
+family = "nv_lighting"
+enabled = false
+source = "tl_ps_standard.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_TRANSLUCENCY"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0", "TL_MAT_TRANSLUCENCY=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+# Unit 4: TL_PS_PBR_MATERIAL_TRANSLUCENCY_42ad1e50_Wrapped
+# 4060 Ti historical (暂排): veg_walk 0.340-0.431 ms, coast_walk 0.228 ms
+[[shaders]]
+key = "8b8fe737a0b80301d05272cccfe41988"
+name = "TL_PS_PBR_MATERIAL_TRANSLUCENCY_42ad1e50_Wrapped"
+family = "nv_lighting"
+enabled = false
+source = "tl_ps_standard.hlsl"
+entry = "TL_PS_PBR_MATERIAL_TRANSLUCENCY"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1", "TL_MAT_TRANSLUCENCY=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+# Unit 5: TL_PS_NoDir_PBR_MATERIAL_SKIN_42ad1e50_Wrapped
+# 4060 Ti historical (暂排): character skin SSS + dual-lobe NoDir pass
+[[shaders]]
+key = "d1b5278b156b117e718b22ffe5001875"
+name = "TL_PS_NoDir_PBR_MATERIAL_SKIN_42ad1e50_Wrapped"
+family = "nv_lighting"
+enabled = false
+source = "tl_ps_skin.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_SKIN"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+# Unit 6: TL_PS_PBR_MATERIAL_SKIN_42ad1e50_Wrapped
+# 4060 Ti historical (暂排): character skin SSS + dual-lobe Dir pass
+[[shaders]]
+key = "3e306d5d31cecf91769f11b37db23480"
+name = "TL_PS_PBR_MATERIAL_SKIN_42ad1e50_Wrapped"
+family = "nv_lighting"
+enabled = false
+source = "tl_ps_skin.hlsl"
+entry = "TL_PS_PBR_MATERIAL_SKIN"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+# Unit 7: TL_PS_NoDir_PBR_MATERIAL_SHEEN_42ad1e50_Wrapped
+# 4060 Ti historical (暂排): character cloth/velvet/microfiber NoDir pass
+[[shaders]]
+key = "fbe15c1c5c2f0e0630fcb3297c92303f"
+name = "TL_PS_NoDir_PBR_MATERIAL_SHEEN_42ad1e50_Wrapped"
+family = "nv_lighting"
+enabled = false
+source = "tl_ps_standard.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_SHEEN"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0", "TL_MAT_SHEEN=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+# Unit 8: TL_PS_PBR_MATERIAL_SHEEN_42ad1e50_Wrapped
+# 4060 Ti historical (暂排): character cloth/velvet/microfiber Dir pass
+[[shaders]]
+key = "7ce3524abd22c102b9147ab009f49867"
+name = "TL_PS_PBR_MATERIAL_SHEEN_42ad1e50_Wrapped"
+family = "nv_lighting"
+enabled = false
+source = "tl_ps_standard.hlsl"
+entry = "TL_PS_PBR_MATERIAL_SHEEN"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1", "TL_MAT_SHEEN=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+# Unit 9: TL_PS_NoDir_PBR_MATERIAL_HAIR_42ad1e50_Wrapped
+# 4060 Ti historical (暂排): city1209 0.103-0.125 ms, drive_real 0.100-0.121 ms
+[[shaders]]
+key = "fe1a36873ca3a48ff78ede1b11f102fc"
+name = "TL_PS_NoDir_PBR_MATERIAL_HAIR_42ad1e50_Wrapped"
+family = "nv_lighting"
+enabled = false
+source = "tl_ps_hair.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_HAIR"
+stage = "PS"
+profile = "ps_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"

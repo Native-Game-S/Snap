@@ -66,15 +66,15 @@ pub(crate) const RVA_SLOT: u32 = RVA_BASE + IDX * 4;
             self.assertGreater(by_file[expected_mod], 0)
         self.assertEqual(stats["total"], sum(by_file.values()))
         # Verify r2_09_pc_v2_patches.rs const RVA resolved accurately
-        r209 = [p for p in stats["patches"] if p[0] == "r2_09_ttpf_bit59_lut29_57344"]
+        r209 = [p for p in stats["patches"] if p[2].endswith("r2_09_pc_v2_patches.rs")]
         self.assertEqual(len(r209), 1)
         self.assertEqual(r209[0][1], 0x0653_5364)
 
     def test_runtime_metrics_zero_shadow_false_positives(self):
         m = bg.runtime_metrics()
         self.assertEqual(m["markers"]["shadow"], 0)
-        self.assertEqual(m["markers"]["DepthUavBlitter"], 5)
-        self.assertEqual(m["markers_total"], 5)
+        self.assertEqual(m["markers"]["DepthUavBlitter"], 0)
+        self.assertEqual(m["markers_total"], 0)
 
 
 if __name__ == "__main__":

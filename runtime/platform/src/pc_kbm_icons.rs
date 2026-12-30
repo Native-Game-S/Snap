@@ -33,9 +33,9 @@ use crate::pc_kbm::{
     HASH_ACTION_CELLPHONE_ZOOM, HASH_ACTION_PHONE_CAMERA, HASH_ACTION_WHEEL_SIBLING_LB, InputCond,
     KEY_DOWN, KEY_LEFT, KEY_NUMPAD4, KEY_NUMPAD5, KEY_NUMPAD6, KEY_NUMPAD8, KEY_RIGHT, KEY_UP,
     MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT, MOUSE_BTN_X1, MOUSE_BTN_X2, MouseAxisMode,
-    is_partner_emergency_switch_703, is_partner_menu_active, kbm_diag_enabled,
-    kbm_diag_verbose_enabled, lookup_unnamed_analog_fallback, lookup_unnamed_fallback_cond,
-    resolve_action_hash_from_handle, resolve_action_id_from_handle,
+    is_kick_door_prompt_active, is_partner_emergency_switch_703, is_partner_menu_active,
+    kbm_diag_enabled, kbm_diag_verbose_enabled, lookup_unnamed_analog_fallback,
+    lookup_unnamed_fallback_cond, resolve_action_hash_from_handle, resolve_action_id_from_handle,
 };
 use crate::pc_kbm_config::{
     KbmConfig, PromptIconMode, bump_config_generation, live_config, token_to_input_cond,
@@ -155,7 +155,7 @@ static HASH_TO_ACTION_ID: OnceLock<HashMap<u32, u32>> = OnceLock::new();
 
 /// Verifies `base` is the full game EXE image (`SizeOfImage > end_rva`) so unit tests running
 /// inside the smaller Rust test harness executable never dereference out-of-image RVAs.
-unsafe fn module_covers_rva(base: usize, end_rva: usize) -> bool {
+pub(crate) unsafe fn module_covers_rva(base: usize, end_rva: usize) -> bool {
     if base == 0 {
         return false;
     }
@@ -283,12 +283,13 @@ pub fn pc_icon_for_axis_spec(
 }
 
 /// Single-source-of-truth resolver mapping a RAGE `action_id` to its PC icon ID (`100..=200`)
-/// against `cfg` + live Partner Menu state + `UNNAMED_P_DIGITAL_FALLBACKS` + `UNNAMED_P_ANALOG_FALLBACKS`.
-pub fn resolve_pc_icon_for_action_id_with_cfg_and_ctx(
+/// against `cfg` + live Partner Menu & `KICK_DOOR` (`0xbec87661`) prompt state + unnamed fallbacks.
+pub fn resolve_pc_icon_for_action_id_with_cfg_full(
     cfg: &KbmConfig,
     action_id: u32,
     partner_menu_active: bool,
     emergency_switch_703: bool,
+    kick_door_active: bool,
 ) -> Option<u32> {
     // 0. Context-aware Left-Alt Character Switch & Partner Menu (`ctx[480]`) icons:
     //    - `41` (`INPUT_SWITCH_CHARACTER`) is driven by Mouse L/R select while holding Left Alt.
@@ -318,6 +319,14 @@ pub fn resolve_pc_icon_for_action_id_with_cfg_and_ctx(
             706 => return Some(PC_ICON_MOUSE_MOVE), // RB switch tutorial -> Mouse L/R
             _ => {}
         }
+    }
+    // 0b. Scoped `KICK_DOOR` (`0xbec87661`, label `0xfc97a913` "硬闯"/"Break Open") door-breach
+    //     prompt: RAGE uses `ActionNode 308` (Xbox Default preset `0x0706c5c6` = `X`) while allowing
+    //     armed peds (`51 INPUT_ATTACK` stays enabled on `LMB`). PC routes `308` to `R` strictly
+    //     while `0xbec87661` is active so both armed & unarmed breaching display and accept `[R]`,
+    //     while leaving `308` on `LMB` (`[LMB]`) everywhere else (resist QTE, pin-down, stealth grab).
+    if action_id == 308 && kick_door_active && !partner_menu_active {
+        return Some(PC_ICON_KEY_R);
     }
     // 1. Direct camera / wheel / lockpick / shared-key actions:
     match action_id {
@@ -365,14 +374,31 @@ pub fn resolve_pc_icon_for_action_id_with_cfg_and_ctx(
         .map(|(neg, pos, ma)| pc_icon_for_axis_spec(neg, pos, ma))
 }
 
+/// Backward-compatible context wrapper (with `kick_door_active = false`).
+pub fn resolve_pc_icon_for_action_id_with_cfg_and_ctx(
+    cfg: &KbmConfig,
+    action_id: u32,
+    partner_menu_active: bool,
+    emergency_switch_703: bool,
+) -> Option<u32> {
+    resolve_pc_icon_for_action_id_with_cfg_full(
+        cfg,
+        action_id,
+        partner_menu_active,
+        emergency_switch_703,
+        false,
+    )
+}
+
 /// Single-source-of-truth resolver mapping a RAGE `action_id` to its PC icon ID (`100..=200`)
-/// using the live Partner Menu atomic context state.
+/// using the live Partner Menu & `KICK_DOOR` atomic context state.
 pub fn resolve_pc_icon_for_action_id_with_cfg(cfg: &KbmConfig, action_id: u32) -> Option<u32> {
-    resolve_pc_icon_for_action_id_with_cfg_and_ctx(
+    resolve_pc_icon_for_action_id_with_cfg_full(
         cfg,
         action_id,
         is_partner_menu_active(),
         is_partner_emergency_switch_703(),
+        is_kick_door_prompt_active(),
     )
 }
 

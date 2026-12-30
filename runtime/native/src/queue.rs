@@ -725,6 +725,26 @@ pub extern "C" fn query_refresh_rage() {
     }
 }
 
+/// Boot single-source guard: during RAGE's post-SwapChain-RT sync call (`0x01eb9b23`, `flag == 0`
+/// on frame 0), if live SwapChain dims (`SC_DIM` at `exe+0x075e6fe0/fe4`) already exist and differ
+/// from `req`, keep `CSettings` aligned with `live_sc` so `0x007b4d80/dc0` targets and `ENG_RENDER`
+/// targets can never split across two resolutions.
+fn resolve_apply_settings_dims(
+    req: (u32, u32),
+    live_sc: Option<(u32, u32)>,
+    flag: u32,
+    cur_frame: u64,
+) -> ((u32, u32), bool) {
+    if flag == 0 && cur_frame == 0 {
+        if let Some(sc) = live_sc {
+            if sc != req {
+                return (sc, true);
+            }
+        }
+    }
+    (req, false)
+}
+
 /// Wraps all 4 call sites of `0x01d70c40` (`frame_settings_mgr_apply(mgr, settings, flag)`):
 /// applies ONLY PC display settings (`settings + 0x654` width, `settings + 0x658` height,
 /// `settings + 0x660` 60 Hz, `settings + 0x594` `scalingMode = 0` `1:1`, and when `(w, h) != (3840, 2160)`
@@ -736,7 +756,17 @@ pub extern "C" fn apply_settings_rage(mgr: *mut c_void, settings: *mut u8, flag:
         return;
     }
     if !settings.is_null() {
-        let (w, h) = present::display_size();
+        let req_dims = present::display_size();
+        let live_sc = present::read_engine_swapchain_dims();
+        let ((w, h), synced_to_sc) =
+            resolve_apply_settings_dims(req_dims, live_sc, flag, present::current_frame());
+        if synced_to_sc {
+            present::set_live_display_size(w, h);
+            safety::log_line(&format!(
+                "WARN: [DisplayRes] boot SwapChain RT ({w}x{h}) != display_size ({}x{}); syncing CSettings to SwapChain RT to prevent RenderGraph split",
+                req_dims.0, req_dims.1
+            ));
+        }
         let fps_cap: u32 = if diag_console30_timing() {
             30
         } else if let Some(cap) = crate::pc_settings::fps_cap_override() {
@@ -1002,7 +1032,7 @@ pub extern "system" fn gta6_native_dev_create_dsv(
 
 #[cfg(test)]
 mod tests {
-    use super::can_elide_completed_wait;
+    use super::{can_elide_completed_wait, resolve_apply_settings_dims};
 
     #[test]
     fn completed_wait_elision_honors_device_removed_and_debug_layer() {
@@ -1011,5 +1041,30 @@ mod tests {
         assert!(!can_elide_completed_wait(9, 10, false));
         assert!(!can_elide_completed_wait(u64::MAX, 10, false));
         assert!(!can_elide_completed_wait(100, 10, true));
+    }
+
+    #[test]
+    fn boot_sync_keeps_csettings_aligned_with_swapchain_rt() {
+        // Boot #1 (flag != 0, before SC_DIM exists): honor requested 16:10 resolution.
+        assert_eq!(
+            resolve_apply_settings_dims((2560, 1600), None, 2448567041, 0),
+            ((2560, 1600), false)
+        );
+        // Boot #2 (0x01eb9b23, flag == 0, frame 0) with matching SwapChain RT: no override.
+        assert_eq!(
+            resolve_apply_settings_dims((2560, 1600), Some((2560, 1600)), 0, 0),
+            ((2560, 1600), false)
+        );
+        // Boot #2 mismatch (e.g., if SwapChain RT were 2560x1440 while display_size was 2560x1600):
+        // clamp CSettings to SwapChain RT to structurally prevent 1506x940 vs 1506x846 split.
+        assert_eq!(
+            resolve_apply_settings_dims((2560, 1600), Some((2560, 1440)), 0, 0),
+            ((2560, 1440), true)
+        );
+        // Live runtime resolution change (frame > 0): never clamped by boot guard.
+        assert_eq!(
+            resolve_apply_settings_dims((1920, 1200), Some((2560, 1600)), 0, 120),
+            ((1920, 1200), false)
+        );
     }
 }

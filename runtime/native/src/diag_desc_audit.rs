@@ -1350,6 +1350,7 @@ pub const PERS_CREATE_TLAS_SRV: usize = 1;
 pub const PERS_CREATE_UAV: usize = 2;
 pub const PERS_CREATE_BUF_SRV: usize = 3;
 pub const PERS_DIRECT_IMG_SRV: usize = 4;
+#[allow(dead_code)]
 pub const PERS_DIRECT_IMG_UAV: usize = 5;
 pub const PERS_COPY_NULL_SRV: usize = 6;
 pub const PERS_CREATE_RTV: usize = 7;

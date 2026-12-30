@@ -1,0 +1,49 @@
+# Isolated Round 3 Group 2 Single-Key PXM A/B Local Manifest — Parallel Window 01
+# DEFAULT DISABLED (enabled = false on family and the single shader entry -> 0 overrides by default).
+#
+# Target key (EXCLUSIVE, 1 shader only, zero unrelated keys):
+#   DT_25 / R2-U6: fbd186f2fd095ed32f5fd95f366588ca (standard_2lyr_pxm_ground:PS_DeferredTextured_1d195d65_Wrapped)
+#   - 4060 Ti 0.1.3b 09_s02 #24 overall GFX PSO = 0.167 ms/f (18.6 draws/f)
+#   - Clean ISG1 (0 rw_mask quirks), paired VS = 22d79f48581b60efee38e97a343abb9d
+#
+# Orthogonal single-key A/B modes (generated via tests/build_dt25_ab_package.py into build/nv_gbuf_tmp/r3_pxm_ab/):
+#   A0_oracle              : Keep enabled = false (or --disable-source-keys fbd186f2fd095ed32f5fd95f366588ca) -> 0 overrides
+#   B0_conservative_unroll : R3_AB_PXM_LOOP=0, R3_AB_DEDUP_SAMPLE=0, R3_AB_VEC_DESC=0 (matches frozen R2 baseline DXIL)
+#   B1_dedup_unroll        : R3_AB_PXM_LOOP=0, R3_AB_DEDUP_SAMPLE=1, R3_AB_VEC_DESC=1 (NEW: keeps [unroll] + dedup/vec)
+#   B2_loop_only           : R3_AB_PXM_LOOP=1, R3_AB_DEDUP_SAMPLE=0, R3_AB_VEC_DESC=0 (NEW: isolates pure [unroll]->[loop])
+#   B3_full_simplified     : R3_AB_PXM_LOOP=1, R3_AB_DEDUP_SAMPLE=1, R3_AB_VEC_DESC=1 (matches frozen R2 simplified DXIL)
+#
+# NEVER merged into global shaders_src/manifest.toml without WARP & 4060 Ti device A/B verification!
+
+schema_version = 1
+
+[compiler]
+preferred_dxc_version = "1.8.2502.11"
+extra_include_dirs = ["include", "nv_gbuf"]
+default_flags = ["-O3", "-HV", "2021", "-enable-16bit-types", "-WX"]
+
+[families.nv_gbuf_r3_pxm_ab]
+enabled = false
+tier = "L1"
+owner_subsystem = "gbuffer_material_ps_r3_pxm_ab"
+
+[[shaders]]
+key = "fbd186f2fd095ed32f5fd95f366588ca"
+name = "standard_2lyr_pxm_ground:PS_DeferredTextured_1d195d65_Wrapped"
+family = "nv_gbuf_r3_pxm_ab"
+enabled = false
+source = "ps_deferred_2lyr_pxm_r3_ab.hlsl"
+entry = "PS_DeferredTextured_2LyrPxm"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["PXM_GROUND=1", "R3_AB_PXM_LOOP=0", "R3_AB_DEDUP_SAMPLE=0", "R3_AB_VEC_DESC=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r3_pxm_ab"

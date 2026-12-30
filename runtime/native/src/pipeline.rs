@@ -1982,13 +1982,14 @@ fn g6pr_store() -> &'static G6prStore {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         safety::log_line(&format!(
-            "NativePipeline G6PR loaded {} (wave={}, rts0={}, gfx_progs={}, comp_progs={}, t2_ps={}B)",
+            "NativePipeline G6PR loaded {} (wave={}, rts0={}, gfx_progs={}, comp_progs={}, t2_ps={}B, t1_ps={}B)",
             path.display(),
             view.wave,
             view.num_rts0,
             view.num_gfx,
             view.num_comp,
             view.t2_ps().map_or(0, |(b, _)| b.len()),
+            view.t1_ps().map_or(0, |b| b.len()),
         ));
         G6prStore {
             _file: f,
@@ -2062,6 +2063,35 @@ pub(crate) fn precreate_all_rts0_deterministic(device: &ID3D12Device) {
 
 pub fn g6pr_t2_ps() -> Option<(&'static [u8], [u8; 40])> {
     g6pr_store().view.t2_ps()
+}
+
+static GBUF_FIXUP_COMP_HASHES: OnceLock<Vec<u64>> = OnceLock::new();
+
+/// Returns `true` iff `cs_hash` is `deferred_to_gbuffer_fill:CS_2GBufFixupAndClearTemp`,
+/// resolved from offline-cooked `G6PR` `G6PR_FLAG_GBUF_FIXUP` entries (zero hardcoded hash,
+/// zero runtime `.tsv` dependency).
+#[inline]
+pub(crate) fn is_gbuf_fixup_comp_hash(cs_hash: u64) -> bool {
+    if cs_hash == 0 {
+        return false;
+    }
+    let list = GBUF_FIXUP_COMP_HASHES.get_or_init(|| {
+        let store = g6pr_store();
+        let mut v = Vec::new();
+        for i in 0..store.view.num_comp {
+            if let Some(e) = store.view.comp_entry(i) {
+                if (e.flags & crate::g6pr::G6PR_FLAG_GBUF_FIXUP) != 0 {
+                    v.push(e.hash);
+                }
+            }
+        }
+        v
+    });
+    list.contains(&cs_hash)
+}
+
+pub fn g6pr_t1_ps() -> Option<&'static [u8]> {
+    g6pr_store().view.t1_ps()
 }
 
 // =============================================================================
@@ -2597,11 +2627,12 @@ pub fn start_bg_prewarm_if_enabled() {
                     if is_create_bg_stopping() {
                         return;
                     }
-                    // Prebuild N1 (`T2_PS_DEPTH_UPSCALE`) & N2 (`DSV->UAV` blit) common DSV
+                    // Prebuild N1 (`T2_PS_DEPTH_UPSCALE`) & T1 (`PS_T1MaterialDepth`) common DSV
                     // formats `[40, 20, 45]` off-RT before `WORLD_ANCHOR` so 3D steady state has
                     // `internal_helper_pso == 0`.
                     crate::cmdlist::prebuild_common_depth_upscale_psos();
-                    crate::mem_support::prebuild_common_dsv_blit_psos();
+                    crate::cmdlist::prebuild_common_t1_material_depth_psos();
+                    crate::specular_aa::prebuild_psos();
                 });
         });
         return;

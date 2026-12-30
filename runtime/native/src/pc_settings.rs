@@ -209,6 +209,7 @@ pub struct DisplaySettings {
     pub height: Option<u32>,
     pub fps_cap: Option<u32>,
     pub vsync: Option<u32>,
+    pub heat_haze: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -269,6 +270,7 @@ pub struct GraphicsSettings {
     // Antialiasing & Sharpen
     pub taa_quality: Option<i32>,                 // +0x4cc [1..=2]
     pub sharpen_enabled: Option<bool>,            // +0x5b0
+    pub specular_aa_enabled: Option<bool>,        // PC native Deferred Specular AA + gentle TAA2 thin-line AA (default true)
     pub taa_sharpen_intensity: Option<f32>,       // +0x2c8 [0.0..=4.0]
 
     // Lighting & GI
@@ -715,6 +717,9 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
                 cfg.display.vsync = Some(n);
             }
         }
+        if let Some(v) = disp.get("heat_haze") {
+            cfg.display.heat_haze = v.as_bool();
+        }
     }
 
     if let Some(up) = root.get("upscaling") {
@@ -773,6 +778,9 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
         }
         if let Some(v) = g.get("sharpen_enabled") {
             cfg.graphics.sharpen_enabled = v.as_bool();
+        }
+        if let Some(v) = g.get("specular_aa_enabled") {
+            cfg.graphics.specular_aa_enabled = v.as_bool();
         }
         if let Some(v) = g.get("taa_sharpen_intensity") {
             cfg.graphics.taa_sharpen_intensity = clamp_f32(v, 0.0, 4.0);
@@ -1115,6 +1123,9 @@ pub fn serialize_settings_json(cfg: &PcSettingsV2) -> String {
     if let Some(v) = cfg.display.vsync {
         d.push(("vsync".into(), v.to_string()));
     }
+    if let Some(v) = cfg.display.heat_haze {
+        d.push(("heat_haze".into(), v.to_string()));
+    }
     s.push_str("  \"display\": {\n");
     push_kv_list(&mut s, "    ", &d);
     s.push_str("  },\n");
@@ -1180,6 +1191,7 @@ pub fn serialize_settings_json(cfg: &PcSettingsV2) -> String {
     }
     push_opt!("taa_quality", g.taa_quality);
     push_opt!("sharpen_enabled", g.sharpen_enabled);
+    push_opt!("specular_aa_enabled", g.specular_aa_enabled);
     push_opt!("taa_sharpen_intensity", f32 g.taa_sharpen_intensity);
     push_opt!("global_illumination_quality", g.global_illumination_quality);
     push_opt!("ambient_lighting_quality", g.ambient_lighting_quality);
@@ -1435,6 +1447,7 @@ pub fn apply_env_gfx_overrides(cfg: &mut PcSettingsV2, raw: &str) -> usize {
         match k.as_str() {
             "taa_quality" => g.taa_quality = v.parse::<i32>().ok().map(|x| x.clamp(1, 2)),
             "sharpen_enabled" => g.sharpen_enabled = parse_bool(v),
+            "specular_aa" | "specular_aa_enabled" => g.specular_aa_enabled = parse_bool(v),
             "taa_sharpen_intensity" => {
                 g.taa_sharpen_intensity = v.parse::<f32>().ok().filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 4.0))
             }
@@ -1627,6 +1640,7 @@ pub fn apply_env_gfx_overrides(cfg: &mut PcSettingsV2, raw: &str) -> usize {
             "fps_cap" => {
                 cfg.display.fps_cap = v.parse::<u32>().ok().map(|x| if x == 0 { 0 } else { x.clamp(30, 500) })
             }
+            "heat_haze" => cfg.display.heat_haze = parse_bool(v),
             _ => {
                 hit = false;
                 safety::log_line(&format!(
@@ -1659,10 +1673,17 @@ static LIVE_AF_MAX_ANISO: AtomicU32 = AtomicU32::new(u32::MAX); // 0 = GameDefau
 static LIVE_DOF_ATOMIC: AtomicI32 = AtomicI32::new(-2); // -2 = uninit, -1 = default, 0..=2 = override
 static LIVE_OSD_EN_ATOMIC: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = off, 1 = on
 static LIVE_OSD_MODE_ATOMIC: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = compact, 1 = detailed
+static LIVE_HEAT_HAZE_ATOMIC: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = off, 1 = on (Series X default)
+static LIVE_SPECULAR_AA_ATOMIC: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = off, 1 = on (PC default ON)
 static ROLLBACK_REVERTED_SEQ: AtomicU32 = AtomicU32::new(0);
 
 fn sync_hot_atomics_from_cfg(cfg: &PcSettingsV2) {
     LIVE_VSYNC_ATOMIC.store(cfg.display.vsync.unwrap_or(0).min(2), Ordering::Release);
+    LIVE_HEAT_HAZE_ATOMIC.store(u8::from(cfg.display.heat_haze.unwrap_or(true)), Ordering::Release);
+    LIVE_SPECULAR_AA_ATOMIC.store(
+        u8::from(cfg.graphics.specular_aa_enabled.unwrap_or(true)),
+        Ordering::Release,
+    );
     let af_u = cfg
         .graphics
         .anisotropic_filtering
@@ -1700,6 +1721,27 @@ fn active_settings_mutex() -> &'static Mutex<PcSettingsV2> {
             }
         }
         let _ = loaded;
+        if cfg.display.heat_haze == Some(false) {
+            safety::log_line("[PcSettings][HeatHaze] boot setting: off (0x00aa1290 suppressed)");
+        }
+        if let Ok(raw) = std::env::var("GTA6_SPECULAR_AA") {
+            let t = raw.trim();
+            let parsed = match t.to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" => Some(true),
+                "0" | "false" | "off" => Some(false),
+                _ => None,
+            };
+            if let Some(v) = parsed {
+                cfg.graphics.specular_aa_enabled = Some(v);
+                safety::log_line(&format!(
+                    "[PcSettings][SpecularAA] env override GTA6_SPECULAR_AA='{t}' -> {}",
+                    if v { "on" } else { "off" }
+                ));
+            }
+        }
+        if cfg.graphics.specular_aa_enabled == Some(false) {
+            safety::log_line("[PcSettings][SpecularAA] boot setting: off (Xbox 1-spp baseline)");
+        }
         let _ = BOOT_SETTINGS_ORIG.set(cfg.clone());
         sync_hot_atomics_from_cfg(&cfg);
         Mutex::new(cfg)
@@ -1757,6 +1799,81 @@ pub fn vsync_interval() -> u32 {
         return v.min(2);
     }
     active_settings().display.vsync.unwrap_or(0).min(2)
+}
+
+/// Lock-free hot-path query for PC Heat Haze toggle (default `true` = Xbox Series X original).
+#[inline]
+pub fn heat_haze_enabled() -> bool {
+    let v = LIVE_HEAT_HAZE_ATOMIC.load(Ordering::Acquire);
+    if v <= 1 {
+        return v != 0;
+    }
+    active_settings().display.heat_haze.unwrap_or(true)
+}
+
+#[inline]
+pub fn specular_aa_enabled() -> bool {
+    let v = LIVE_SPECULAR_AA_ATOMIC.load(Ordering::Acquire);
+    if v <= 1 {
+        return v != 0;
+    }
+    active_settings().graphics.specular_aa_enabled.unwrap_or(true)
+}
+
+/// Packed PC AA flags forwarded via `RageRootConstants::g_rage_reserved.x` (`ud[32]`) on compute
+/// dispatches: bit 0 enables gentle static distant thin-line stabilization in `CS_TAA2_Resolve`.
+#[inline]
+pub fn shader_aa_flags() -> u32 {
+    u32::from(specular_aa_enabled())
+}
+
+/// Pure IEEE-754 bit-exact match of RAGE helper `0x00aa12f0(layer)`.
+#[inline]
+fn heat_haze_layer_active(f10: f32, f14: f32, f18: f32, f1c: f32, f20: f32, f24: f32) -> bool {
+    // 0x00aa12f0..0x00aa130c: `vucomiss [+0x20], 0; jne/jp` + `vucomiss [+0x24], 0; jne/jnp`
+    // NaN fails `== 0.0`, matching `jp` fallthrough; +0.0 and -0.0 both satisfy `== 0.0`.
+    if f20 == 0.0 && f24 == 0.0 {
+        return false;
+    }
+    // 0x00aa130e..0x00aa1326: `vucomiss [+0x10], 0; ja` + `vucomiss [+0x14], 0; jbe` (ordered > 0.0)
+    if !(f10 > 0.0 || f14 > 0.0) {
+        return false;
+    }
+    // 0x00aa1328..0x00aa1346: ordered `> 0.0` on [+0x18] or [+0x1c]
+    f18 > 0.0 || f1c > 0.0
+}
+
+/// Evaluates original RAGE `HeatHaze_Check` (`0x00aa1290` + `0x00aa12f0` + `0x05ebe2b0`) with a
+/// native PC toggle gate (`enabled == false` returns `0` immediately; `enabled == true` is bit-exact).
+#[inline]
+pub unsafe fn heat_haze_check_eval(params: *const u8, enabled: bool) -> u8 {
+    if !enabled || params.is_null() {
+        return 0;
+    }
+    unsafe {
+        for base_off in [0x44usize, 0x90, 0xdc] {
+            let p = params.add(base_off);
+            let f10 = *(p.add(0x10) as *const f32);
+            let f14 = *(p.add(0x14) as *const f32);
+            let f18 = *(p.add(0x18) as *const f32);
+            let f1c = *(p.add(0x1c) as *const f32);
+            let f20 = *(p.add(0x20) as *const f32);
+            let f24 = *(p.add(0x24) as *const f32);
+            if heat_haze_layer_active(f10, f14, f18, f1c, f20, f24) {
+                return 1;
+            }
+        }
+        // Tail call 0x05ebe2b0(xmm0=[+0x138], xmm1=[+0x13c]): ordered > 0.0 on either float
+        let f138 = *(params.add(0x138) as *const f32);
+        let f13c = *(params.add(0x13c) as *const f32);
+        u8::from(f138 > 0.0 || f13c > 0.0)
+    }
+}
+
+/// Build-time native replacement for RAGE `HeatHaze_Check (0x00aa1290)`.
+#[inline]
+pub unsafe fn heat_haze_check(params: *const u8) -> u8 {
+    unsafe { heat_haze_check_eval(params, heat_haze_enabled()) }
 }
 
 pub fn fps_cap_override() -> Option<u32> {
@@ -2401,7 +2518,7 @@ unsafe fn apply_single_cfg_to_raw(settings: *mut u8, cfg: &PcSettingsV2) {
 // Phase 3: Cross-DLL C-ABI, Live Apply Queue, 15s Rollback & DXGI VRAM Budget
 // =============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 4;
+pub const PC_SETTINGS_CABI_VER: u32 = 6;
 
 pub const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 pub const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
@@ -2419,7 +2536,7 @@ pub const APPLY_RES_ROLLBACK_STARTED: u32 = 1 << 4;
 pub struct PcSettingsFlatC {
     pub abi_version: u32,
     pub struct_size: u32,
-    // Display (8)
+    // Display (9)
     pub output_index: u32,
     pub window_mode: u32, // 0=Borderless, 1=Windowed
     pub width: u32,
@@ -2427,8 +2544,9 @@ pub struct PcSettingsFlatC {
     pub fps_cap: u32, // 0=uncapped, 30..=500
     pub vsync: u32,   // 0, 1, 2
     pub osd_enabled: u8,
-    pub osd_mode: u8, // 0=Compact, 1=Detailed
-    pub _pad_disp: [u8; 2],
+    pub osd_mode: u8,  // 0=Compact, 1=Detailed
+    pub heat_haze: u8, // 0=Off, 1=On (default 1 = Series X original)
+    pub _pad_disp: u8,
     // Upscaling, Frame Generation & Preset (6)
     pub upscale_mode: u32,      // `UpscaleMode`: 0=Taa2, 1=Fsr, 2=Dlss
     pub upscale_quality: u32,   // 0=NativeAa..5=Custom
@@ -2436,10 +2554,11 @@ pub struct PcSettingsFlatC {
     pub fsr_sharpness_pct: u32, // 0..=100
     pub frame_gen_mode: u32,    // `FrameGenMode`: 0=Off (default), 1=Fsr3Fg, 2..=6=DLSS-G x2..x6
     pub preset_id: u32,         // 0=Custom, 1=Low, 2=Med, 3=HighSeriesX, 4=Ultra
-    // Antialiasing & Sharpen (3)
+    // Antialiasing & Sharpen (4)
     pub taa_quality: i32,
     pub sharpen_enabled: u8,
-    pub _pad_aa: [u8; 3],
+    pub specular_aa_enabled: u8, // 0=Off (Xbox 1-spp baseline), 1=On (PC default)
+    pub _pad_aa: [u8; 2],
     pub taa_sharpen_intensity: f32,
     // Lighting & GI (4)
     pub global_illumination_quality: i32, // 0..=3 (3 = full-res RT specular reflections; crossing 3 requires restart)
@@ -2593,7 +2712,8 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         vsync: 0,
         osd_enabled: 0,
         osd_mode: 1, // Detailed
-        _pad_disp: [0; 2],
+        heat_haze: 1, // On (Series X original)
+        _pad_disp: 0,
         upscale_mode: 0,    // Taa2
         upscale_quality: 0, // NativeAa
         render_scale_pct: 100,
@@ -2602,7 +2722,8 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         preset_id: 3, // HighSeriesX
         taa_quality: 2,
         sharpen_enabled: 1,
-        _pad_aa: [0; 3],
+        specular_aa_enabled: 1,
+        _pad_aa: [0; 2],
         taa_sharpen_intensity: 1.0,
         global_illumination_quality: 1,
         ambient_lighting_quality: 2,
@@ -2852,6 +2973,7 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
     if let Some(v) = cfg.display.vsync {
         f.vsync = v.min(2);
     }
+    f.heat_haze = u8::from(cfg.display.heat_haze.unwrap_or(true));
     f.osd_enabled = u8::from(cfg.osd.enabled.unwrap_or_else(crate::osd::is_visible));
     f.osd_mode = cfg
         .osd
@@ -2898,6 +3020,7 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
     f.preset_id = preset_str_to_id(g.preset.as_deref());
     if let Some(v) = g.taa_quality { f.taa_quality = v.clamp(1, 2); }
     if let Some(v) = g.sharpen_enabled { f.sharpen_enabled = u8::from(v); }
+    if let Some(v) = g.specular_aa_enabled { f.specular_aa_enabled = u8::from(v); }
     if let Some(v) = g.taa_sharpen_intensity { f.taa_sharpen_intensity = v.clamp(0.0, 4.0); }
     if let Some(v) = g.global_illumination_quality { f.global_illumination_quality = v.clamp(0, 3); }
     if let Some(v) = g.ambient_lighting_quality { f.ambient_lighting_quality = v.clamp(0, 3); }
@@ -2989,6 +3112,7 @@ pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.vsync = f.vsync.min(2);
     f.osd_enabled = u8::from(f.osd_enabled != 0);
     f.osd_mode = f.osd_mode.min(1);
+    f.heat_haze = u8::from(f.heat_haze != 0);
     f.upscale_mode = f.upscale_mode.min(2);
     f.upscale_quality = f.upscale_quality.min(5);
     f.render_scale_pct = f.render_scale_pct.clamp(50, 100); // NO >100% SSAA
@@ -2999,6 +3123,7 @@ pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.preset_id = f.preset_id.min(4);
     f.taa_quality = f.taa_quality.clamp(1, 2);
     f.sharpen_enabled = u8::from(f.sharpen_enabled != 0);
+    f.specular_aa_enabled = u8::from(f.specular_aa_enabled != 0);
     f.taa_sharpen_intensity = if f.taa_sharpen_intensity.is_finite() { f.taa_sharpen_intensity.clamp(0.0, 4.0) } else { 1.0 };
     f.global_illumination_quality = f.global_illumination_quality.clamp(0, 3);
     f.ambient_lighting_quality = f.ambient_lighting_quality.clamp(0, 3);
@@ -3092,6 +3217,7 @@ pub fn flat_to_settings_v2(flat: &PcSettingsFlatC, defaults: &PcSettingsFlatC) -
     cfg.display.height = Some(flat.height);
     cfg.display.fps_cap = Some(flat.fps_cap);
     cfg.display.vsync = Some(flat.vsync);
+    cfg.display.heat_haze = Some(flat.heat_haze != 0);
 
     cfg.upscaling.mode = Some(UpscaleMode::from_u32(flat.upscale_mode));
     cfg.upscaling.quality = Some(u32_to_upscale_quality(flat.upscale_quality));
@@ -3137,6 +3263,7 @@ pub fn flat_to_settings_v2(flat: &PcSettingsFlatC, defaults: &PcSettingsFlatC) -
 
     diff_eq!(g.taa_quality, flat.taa_quality, defaults.taa_quality);
     diff_eq!(bool g.sharpen_enabled, flat.sharpen_enabled, defaults.sharpen_enabled);
+    diff_eq!(bool g.specular_aa_enabled, flat.specular_aa_enabled, defaults.specular_aa_enabled);
     diff_eq!(f32 g.taa_sharpen_intensity, flat.taa_sharpen_intensity, defaults.taa_sharpen_intensity);
     diff_eq!(g.global_illumination_quality, flat.global_illumination_quality, defaults.global_illumination_quality);
     diff_eq!(g.ambient_lighting_quality, flat.ambient_lighting_quality, defaults.ambient_lighting_quality);
@@ -3830,12 +3957,26 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     let af_or_mip_changed = flat.anisotropic_filtering != prev_flat.anisotropic_filtering
         || (flat.manual_mip_bias - prev_flat.manual_mip_bias).abs() > 1e-4;
     let dof_changed = flat.dof_quality != prev_flat.dof_quality;
+    let heat_haze_changed = flat.heat_haze != prev_flat.heat_haze;
+    let specular_aa_changed = flat.specular_aa_enabled != prev_flat.specular_aa_enabled;
 
     let new_v2 = flat_to_settings_v2(&flat, &defs);
     {
         *active_settings_mutex().lock() = new_v2.clone();
     }
     sync_hot_atomics_from_cfg(&new_v2);
+    if heat_haze_changed {
+        safety::log_line(&format!(
+            "[PcSettings][HeatHaze] live updated -> {}",
+            if flat.heat_haze != 0 { "on" } else { "off" }
+        ));
+    }
+    if specular_aa_changed {
+        safety::log_line(&format!(
+            "[PcSettings][SpecularAA] live updated -> {}",
+            if flat.specular_aa_enabled != 0 { "on" } else { "off" }
+        ));
+    }
 
     // Apply WaitableTimer FPS cap & OSD immediately
     if flat.fps_cap != prev_flat.fps_cap {
@@ -4086,6 +4227,7 @@ mod tests {
         cfg.display.height = Some(1440);
         cfg.display.fps_cap = Some(0);
         cfg.display.vsync = Some(0);
+        cfg.display.heat_haze = Some(false);
         cfg.upscaling.mode = Some(UpscaleMode::Fsr);
         cfg.upscaling.quality = Some(UpscaleQuality::Quality);
         cfg.upscaling.render_scale_pct = Some(67);
@@ -4601,12 +4743,97 @@ mod tests {
 
     #[test]
     fn runtime_status_cabi_layout_and_fixed_cstr() {
-        assert_eq!(PC_SETTINGS_CABI_VER, 4);
+        assert_eq!(PC_SETTINGS_CABI_VER, 6);
         assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 92);
         let b = encode_cstr_fixed_16("4.1.2");
         assert_eq!(&b[..6], b"4.1.2\0");
         let long = encode_cstr_fixed_16("12345678901234567890");
         assert_eq!(long[15], 0);
         assert_eq!(&long[..15], b"123456789012345");
+    }
+
+    #[test]
+    fn heat_haze_check_matches_rage_0xaa1290_and_live_toggle() {
+        let mut buf = vec![0u8; 0x160];
+        let set_f32 = |b: &mut [u8], off: usize, v: f32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        unsafe {
+            assert_eq!(heat_haze_check_eval(std::ptr::null(), true), 0);
+            assert_eq!(heat_haze_check_eval(buf.as_ptr(), true), 0);
+
+            // Tail check (+0x138 / +0x13c): ordered > 0.0
+            set_f32(&mut buf, 0x138, -0.5);
+            set_f32(&mut buf, 0x13c, f32::NAN);
+            assert_eq!(heat_haze_check_eval(buf.as_ptr(), true), 0);
+            set_f32(&mut buf, 0x13c, 0.05);
+            assert_eq!(heat_haze_check_eval(buf.as_ptr(), true), 1);
+            // Toggle OFF suppresses active heat haze immediately
+            assert_eq!(heat_haze_check_eval(buf.as_ptr(), false), 0);
+            set_f32(&mut buf, 0x138, 0.0);
+            set_f32(&mut buf, 0x13c, 0.0);
+
+            // Layer check (+0x44 / +0x90 / +0xdc): requires (f20!=0 || f24!=0) && (f10>0 || f14>0) && (f18>0 || f1c>0)
+            for layer in [0x44usize, 0x90, 0xdc] {
+                buf.fill(0);
+                // f20 == -0.0 && f24 == -0.0 -> inactive
+                set_f32(&mut buf, layer + 0x20, -0.0);
+                set_f32(&mut buf, layer + 0x24, -0.0);
+                set_f32(&mut buf, layer + 0x10, 1.0);
+                set_f32(&mut buf, layer + 0x18, 1.0);
+                assert_eq!(heat_haze_check_eval(buf.as_ptr(), true), 0);
+
+                // f20 nonzero but f10/f14 <= 0 or NaN -> inactive
+                set_f32(&mut buf, layer + 0x20, 1.0);
+                set_f32(&mut buf, layer + 0x10, f32::NAN);
+                set_f32(&mut buf, layer + 0x14, 0.0);
+                assert_eq!(heat_haze_check_eval(buf.as_ptr(), true), 0);
+
+                // All three criteria satisfied -> active when ON, suppressed when OFF
+                set_f32(&mut buf, layer + 0x14, 0.25);
+                set_f32(&mut buf, layer + 0x18, 0.0);
+                set_f32(&mut buf, layer + 0x1c, 0.1);
+                assert_eq!(heat_haze_check_eval(buf.as_ptr(), true), 1);
+                assert_eq!(heat_haze_check_eval(buf.as_ptr(), false), 0);
+            }
+        }
+
+        // Settings defaults, flat roundtrip, env override, and zero restart requirement
+        let defs = series_x_defaults_flat();
+        assert_eq!(defs.heat_haze, 1);
+        let mut flat = defs;
+        flat.heat_haze = 0;
+        assert!(!compute_restart_required(&flat, &defs));
+        let v2 = flat_to_settings_v2(&flat, &defs);
+        assert_eq!(v2.display.heat_haze, Some(false));
+        let json = serialize_settings_json(&v2);
+        let (parsed, _) = parse_settings_json(&json).unwrap();
+        assert_eq!(parsed.display.heat_haze, Some(false));
+        let back = settings_v2_to_flat(&parsed, &defs);
+        assert_eq!(back.heat_haze, 0);
+
+        let mut env_cfg = PcSettingsV2::default();
+        assert_eq!(apply_env_gfx_overrides(&mut env_cfg, "heat_haze=off"), 1);
+        assert_eq!(env_cfg.display.heat_haze, Some(false));
+    }
+
+    #[test]
+    fn specular_aa_settings_default_on_roundtrip_and_env() {
+        let defs = series_x_defaults_flat();
+        assert_eq!(defs.specular_aa_enabled, 1);
+        let mut flat = defs;
+        flat.specular_aa_enabled = 0;
+        assert!(!compute_restart_required(&flat, &defs));
+        let v2 = flat_to_settings_v2(&flat, &defs);
+        assert_eq!(v2.graphics.specular_aa_enabled, Some(false));
+        let json = serialize_settings_json(&v2);
+        let (parsed, _) = parse_settings_json(&json).unwrap();
+        assert_eq!(parsed.graphics.specular_aa_enabled, Some(false));
+        let back = settings_v2_to_flat(&parsed, &defs);
+        assert_eq!(back.specular_aa_enabled, 0);
+
+        let mut env_cfg = PcSettingsV2::default();
+        assert_eq!(apply_env_gfx_overrides(&mut env_cfg, "specular_aa=off"), 1);
+        assert_eq!(env_cfg.graphics.specular_aa_enabled, Some(false));
     }
 }

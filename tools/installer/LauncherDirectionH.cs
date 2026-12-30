@@ -201,6 +201,11 @@ namespace GTA6Launcher {
         private Slider _sldMouseSens;
         private TextBox _txtMouseSens;
         private CheckBox _chkInvertY;
+        private CheckBox _chkSpaceSaving;
+        private TextBlock _lblSpaceSavingTitle;
+        private CheckBox _chkRoReuse;
+        private TextBlock _lblRoReuseTitle;
+        private Button _btnRoRevert;
         private CheckBox _chkAutoUpdate;
         private Button _btnCheckUpdate;
         private Button _btnApplyUpdate;
@@ -1233,6 +1238,51 @@ namespace GTA6Launcher {
                 Margin = new Thickness(0, 6, 0, 0)
             };
             dispCol.Children.Add(_lblDisplayHint);
+
+            // Opt-in Low-Peak / CoW Space-Saving Install toggle (default OFF; never auto-migrates existing installs)
+            var spaceSaveRow = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+            _chkSpaceSaving = CreateIosToggleSwitch(false);
+            _chkSpaceSaving.Checked += OnSpaceSavingUiChanged;
+            _chkSpaceSaving.Unchecked += OnSpaceSavingUiChanged;
+            _chkSpaceSaving.ToolTip = LauncherStrings.T("cfg.disk.space_saving_tip");
+            DockPanel.SetDock(_chkSpaceSaving, Dock.Right);
+            spaceSaveRow.Children.Add(_chkSpaceSaving);
+            _lblSpaceSavingTitle = new TextBlock {
+                Text = LauncherStrings.T("cfg.disk.space_saving"),
+                FontSize = 11.5,
+                Foreground = FreezeBrush(ColPlat2),
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = LauncherStrings.T("cfg.disk.space_saving_tip")
+            };
+            spaceSaveRow.Children.Add(_lblSpaceSavingTitle);
+            dispCol.Children.Add(spaceSaveRow);
+
+            // Opt-in NTFS Read-Only Reuse toggle (default OFF; fresh installs only; permanent read-only source)
+            var roReuseRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            _chkRoReuse = CreateIosToggleSwitch(false);
+            _chkRoReuse.Checked += OnRoReuseUiChanged;
+            _chkRoReuse.Unchecked += OnRoReuseUiChanged;
+            _chkRoReuse.ToolTip = LauncherStrings.T("cfg.disk.ro_reuse_tip");
+            DockPanel.SetDock(_chkRoReuse, Dock.Right);
+            roReuseRow.Children.Add(_chkRoReuse);
+            _lblRoReuseTitle = new TextBlock {
+                Text = LauncherStrings.T("cfg.disk.ro_reuse"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat2),
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = LauncherStrings.T("cfg.disk.ro_reuse_tip")
+            };
+            roReuseRow.Children.Add(_lblRoReuseTitle);
+            dispCol.Children.Add(roReuseRow);
+
+            _btnRoRevert = CreateGhostPillButton(LauncherStrings.T("cfg.disk.ro_revert_btn"), 22, 10.0);
+            _btnRoRevert.HorizontalAlignment = HorizontalAlignment.Left;
+            _btnRoRevert.Margin = new Thickness(0, 5, 0, 0);
+            _btnRoRevert.ToolTip = LauncherStrings.T("cfg.disk.ro_revert_tip");
+            _btnRoRevert.Visibility = Visibility.Collapsed;
+            _btnRoRevert.Click += OnRoRevertClicked;
+            dispCol.Children.Add(_btnRoRevert);
+
             Grid.SetColumn(dispCol, 0);
             ctrlGrid.Children.Add(dispCol);
 
@@ -2305,6 +2355,24 @@ namespace GTA6Launcher {
                 if (_lblMouseSensTitle != null) _lblMouseSensTitle.Text = LauncherStrings.T("cfg.kbm.sens");
                 if (_lblMouseSensUnit != null) _lblMouseSensUnit.Text = LauncherStrings.T("cfg.kbm.unit");
                 if (_lblInvertYTitle != null) _lblInvertYTitle.Text = LauncherStrings.T("cfg.kbm.inverty");
+                if (_lblSpaceSavingTitle != null) {
+                    _lblSpaceSavingTitle.Text = LauncherStrings.T("cfg.disk.space_saving");
+                    _lblSpaceSavingTitle.ToolTip = LauncherStrings.T("cfg.disk.space_saving_tip");
+                }
+                if (_chkSpaceSaving != null) {
+                    _chkSpaceSaving.ToolTip = LauncherStrings.T("cfg.disk.space_saving_tip");
+                }
+                if (_lblRoReuseTitle != null) {
+                    _lblRoReuseTitle.Text = LauncherStrings.T("cfg.disk.ro_reuse");
+                    _lblRoReuseTitle.ToolTip = LauncherStrings.T("cfg.disk.ro_reuse_tip");
+                }
+                if (_chkRoReuse != null) {
+                    _chkRoReuse.ToolTip = LauncherStrings.T("cfg.disk.ro_reuse_tip");
+                }
+                if (_btnRoRevert != null) {
+                    _btnRoRevert.Content = LauncherStrings.T("cfg.disk.ro_revert_btn");
+                    _btnRoRevert.ToolTip = LauncherStrings.T("cfg.disk.ro_revert_tip");
+                }
 
                 if (_lblLangTitle != null) _lblLangTitle.Text = LauncherStrings.T("cfg.lang.title");
                 if (_cmbLanguage != null && _cmbLanguage.Items.Count >= 3) {

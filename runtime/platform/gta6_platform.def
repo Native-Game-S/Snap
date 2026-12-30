@@ -211,3 +211,12 @@ EXPORTS
     gta6_pc_ui_active_lang
     gta6_pc_ui_overlay_lang
     gta6_pc_ui_set_hud_cjk_font_ok
+
+    ; Native PC opt-in NTFS read-only reuse for the 14 unmodified original RPF9 archives (default OFF)
+    gta6_pc_ro_create_file_w
+    gta6_pc_ro_create_file_a
+    gta6_pc_ro_get_file_attrs_w
+    gta6_pc_ro_get_file_attrs_a
+    gta6_pc_ro_get_file_attrs_ex_w
+    gta6_pc_ro_find_first_file_w
+    gta6_pc_ro_find_first_file_ex_w

@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ptr;
 use windows::Win32::Foundation::{CloseHandle, FALSE, HANDLE, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_FEATURE_LEVEL_12_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D_FEATURE_LEVEL_12_1, D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_POINTLIST,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -14,10 +15,15 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows_core::{Interface, PCSTR, PCWSTR};
 
 use crate::snapshot::{CaptureSnapshot, CapturedSlot, LoadedG6dxShader, extract_dxbc_part};
+use crate::stream_out::{SO_OUTPUT_KEY, StreamOutContract, pack_stream_out_readback};
 
 const VIEW_HEAP_LIMIT: u32 = 997_920;
 const VIEW_HEAP_TOTAL: u32 = VIEW_HEAP_LIMIT + 32;
 const SAMPLER_HEAP_TOTAL: u32 = 2048;
+
+/// Reserved output map key for writable DSV plane-0 readback in `replay_graphics`
+/// (never collides with `rtv_idx` 0..7 or `heap_slot < 997_920`).
+pub const DSV_OUTPUT_KEY: u32 = 0xFFFF_FFF0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -63,6 +69,114 @@ fn is_typeless_fmt(fmt: u32) -> bool {
         fmt,
         1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97
     )
+}
+
+/// Builds an exact `D3D12_SHADER_RESOURCE_VIEW_DESC` for any captured texture SRV slot
+/// (including selective `pool0` shadow atlases: `Texture1D`/`1DArray`/`2D`/`2DArray`/`3D`/`Cube`/`CubeArray`).
+fn build_texture_srv_desc(
+    slot: &CapturedSlot,
+    tdesc: &D3D12_RESOURCE_DESC,
+) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let srv_mips = u32::from(tdesc.MipLevels.max(1))
+        .saturating_sub(slot.mip_slice)
+        .max(1);
+    let arr_avail = u32::from(slot.depth_or_array.max(1))
+        .saturating_sub(slot.first_slice)
+        .max(1);
+    match slot.view_dim {
+        x if x == D3D12_SRV_DIMENSION_TEXTURE3D.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(slot.view_fmt as i32),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+            Shader4ComponentMapping: slot.srv_swizzle,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV {
+                    MostDetailedMip: slot.mip_slice,
+                    MipLevels: srv_mips,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+        x if x == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(slot.view_fmt as i32),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: slot.srv_swizzle,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: slot.mip_slice,
+                    MipLevels: srv_mips,
+                    FirstArraySlice: slot.first_slice,
+                    ArraySize: arr_avail,
+                    PlaneSlice: slot.plane_slice,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+        x if x == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(slot.view_fmt as i32),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+            Shader4ComponentMapping: slot.srv_swizzle,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MostDetailedMip: slot.mip_slice,
+                    MipLevels: srv_mips,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+        x if x == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(slot.view_fmt as i32),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            Shader4ComponentMapping: slot.srv_swizzle,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MostDetailedMip: slot.mip_slice,
+                    MipLevels: srv_mips,
+                    First2DArrayFace: slot.first_slice,
+                    NumCubes: (arr_avail / 6).max(1),
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+        x if x == D3D12_SRV_DIMENSION_TEXTURE1DARRAY.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(slot.view_fmt as i32),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            Shader4ComponentMapping: slot.srv_swizzle,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MostDetailedMip: slot.mip_slice,
+                    MipLevels: srv_mips,
+                    FirstArraySlice: slot.first_slice,
+                    ArraySize: arr_avail,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+        x if x == D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(slot.view_fmt as i32),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
+            Shader4ComponentMapping: slot.srv_swizzle,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MostDetailedMip: slot.mip_slice,
+                    MipLevels: srv_mips,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+        _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(slot.view_fmt as i32),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: slot.srv_swizzle,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: slot.mip_slice,
+                    MipLevels: srv_mips,
+                    PlaneSlice: slot.plane_slice,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        },
+    }
 }
 
 impl ReplayDevice {
@@ -466,8 +580,10 @@ impl ReplayDevice {
     fn build_gfx_root_signature(
         &self,
         vs: &LoadedG6dxShader,
-        ps: &LoadedG6dxShader,
+        ps: Option<&LoadedG6dxShader>,
+        gs: Option<&LoadedG6dxShader>,
         allow_ia: bool,
+        allow_so: bool,
     ) -> Result<ID3D12RootSignature> {
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         params.push(D3D12_ROOT_PARAMETER1 {
@@ -482,7 +598,12 @@ impl ReplayDevice {
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
         let mut seen_srv: Vec<u8> = Vec::new();
-        for &reg in vs.root_srvs.iter().chain(ps.root_srvs.iter()) {
+        for &reg in vs
+            .root_srvs
+            .iter()
+            .chain(ps.into_iter().flat_map(|s| s.root_srvs.iter()))
+            .chain(gs.into_iter().flat_map(|s| s.root_srvs.iter()))
+        {
             if !seen_srv.contains(&reg) {
                 seen_srv.push(reg);
                 params.push(D3D12_ROOT_PARAMETER1 {
@@ -498,13 +619,20 @@ impl ReplayDevice {
                 });
             }
         }
-        let mut samps: Vec<D3D12_STATIC_SAMPLER_DESC> =
-            Vec::with_capacity(vs.static_samplers.len() + ps.static_samplers.len());
-        for (sh, vis) in [
-            (vs, D3D12_SHADER_VISIBILITY_VERTEX),
-            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
-        ] {
-            for (i, raw40) in sh.static_samplers.iter().enumerate() {
+        let mut samps: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
+        let stage_samps: [(&[ [u8; 40] ], D3D12_SHADER_VISIBILITY); 3] = [
+            (&vs.static_samplers, D3D12_SHADER_VISIBILITY_VERTEX),
+            (
+                ps.map_or(&[][..], |s| s.static_samplers.as_slice()),
+                D3D12_SHADER_VISIBILITY_PIXEL,
+            ),
+            (
+                gs.map_or(&[][..], |s| s.static_samplers.as_slice()),
+                D3D12_SHADER_VISIBILITY_GEOMETRY,
+            ),
+        ];
+        for (list, vis) in stage_samps {
+            for (i, raw40) in list.iter().enumerate() {
                 let filter = u32::from_le_bytes(raw40[0..4].try_into()?);
                 let au = u32::from_le_bytes(raw40[4..8].try_into()?);
                 let av = u32::from_le_bytes(raw40[8..12].try_into()?);
@@ -536,6 +664,9 @@ impl ReplayDevice {
             | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
         if allow_ia {
             flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        }
+        if allow_so {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
         }
         let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -1073,69 +1204,7 @@ impl ReplayDevice {
                     }
                     uav_readbacks.push((slot.clone(), tex, rb, rb_total as usize, uav_mip));
                 } else {
-                    let srv_mips = u32::from(tdesc.MipLevels.max(1))
-                        .saturating_sub(slot.mip_slice)
-                        .max(1);
-                    let sd = match slot.view_dim {
-                        x if x == D3D12_SRV_DIMENSION_TEXTURE3D.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: DXGI_FORMAT(slot.view_fmt as i32),
-                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
-                            Shader4ComponentMapping: slot.srv_swizzle,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Texture3D: D3D12_TEX3D_SRV {
-                                    MostDetailedMip: slot.mip_slice,
-                                    MipLevels: srv_mips,
-                                    ResourceMinLODClamp: 0.0,
-                                },
-                            },
-                        },
-                        x if x == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32 => {
-                            D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                Format: DXGI_FORMAT(slot.view_fmt as i32),
-                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                                Shader4ComponentMapping: slot.srv_swizzle,
-                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                                        MostDetailedMip: slot.mip_slice,
-                                        MipLevels: srv_mips,
-                                        FirstArraySlice: slot.first_slice,
-                                        ArraySize: u32::from(slot.depth_or_array.max(1))
-                                            .saturating_sub(slot.first_slice)
-                                            .max(1),
-                                        PlaneSlice: slot.plane_slice,
-                                        ResourceMinLODClamp: 0.0,
-                                    },
-                                },
-                            }
-                        }
-                        x if x == D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32 => {
-                            D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                Format: DXGI_FORMAT(slot.view_fmt as i32),
-                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
-                                Shader4ComponentMapping: slot.srv_swizzle,
-                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                    Texture1D: D3D12_TEX1D_SRV {
-                                        MostDetailedMip: slot.mip_slice,
-                                        MipLevels: srv_mips,
-                                        ResourceMinLODClamp: 0.0,
-                                    },
-                                },
-                            }
-                        }
-                        _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: DXGI_FORMAT(slot.view_fmt as i32),
-                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                            Shader4ComponentMapping: slot.srv_swizzle,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Texture2D: D3D12_TEX2D_SRV {
-                                    MostDetailedMip: slot.mip_slice,
-                                    MipLevels: srv_mips,
-                                    PlaneSlice: slot.plane_slice,
-                                    ResourceMinLODClamp: 0.0,
-                                },
-                            },
-                        },
-                    };
+                    let sd = build_texture_srv_desc(slot, &tdesc);
                     unsafe { self.device.CreateShaderResourceView(Some(&tex), Some(&sd), h_cpu) };
                 }
             }
@@ -1454,20 +1523,29 @@ impl ReplayDevice {
         Ok((results, gpu_median_ms))
     }
 
-    /// Replays one Graphics (VS + optional GS_RectList + PS) snapshot and returns
-    /// `rtv_idx -> readback bytes` for all bound RTVs plus optional GPU median ms.
+    /// Replays one Graphics (VS + optional GS_RectList + PS) snapshot — supporting both
+    /// `>=1 RTV` and `0-RTV` (`DSV-only`, `UAV-only`, or `DSV+UAV`) Pixel Shaders — and returns
+    /// output readback bytes keyed by `rtv_idx` (0..7), `DSV_OUTPUT_KEY`, and UAV `heap_slot`,
+    /// plus optional GPU median ms.
+    #[allow(clippy::too_many_arguments)]
     pub fn replay_graphics(
         &mut self,
         snap: &CaptureSnapshot,
         vs: &LoadedG6dxShader,
         gs_dxil: Option<&[u8]>,
         ps: &LoadedG6dxShader,
+        ps_has_depth_output: bool,
         depth_func_override: Option<u32>,
         bench_iters: u32,
     ) -> Result<(BTreeMap<u32, Vec<u8>>, Option<f64>)> {
-        ensure!(!snap.rtvs.is_empty(), "gfx snapshot has no RTVs");
+        let has_gfx_uavs = snap.slots.iter().any(|s| s.is_uav);
+        let dsv_is_writable = snap.dsv_is_write_target(ps_has_depth_output);
+        ensure!(
+            !snap.rtvs.is_empty() || dsv_is_writable || has_gfx_uavs,
+            "gfx snapshot has 0 RTVs, 0 writable DSV, and 0 UAVs"
+        );
         let allow_ia = vs_wants_position_vb(&vs.dxil);
-        let rs = self.build_gfx_root_signature(vs, ps, allow_ia)?;
+        let rs = self.build_gfx_root_signature(vs, Some(ps), None, allow_ia, false)?;
 
         let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
         let num_rtvs = snap.rtvs.len().min(8);
@@ -1483,7 +1561,9 @@ impl ReplayDevice {
         for b in &mut rt_blend {
             b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         }
-        let default_df = if snap.has_rect_gs {
+        let default_df = if dsv_is_writable {
+            D3D12_COMPARISON_FUNC_ALWAYS
+        } else if snap.has_rect_gs {
             D3D12_COMPARISON_FUNC_EQUAL
         } else {
             D3D12_COMPARISON_FUNC_LESS
@@ -1494,7 +1574,11 @@ impl ReplayDevice {
         let ds_desc = if snap.dsv.is_some() {
             D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: TRUE,
-                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+                DepthWriteMask: if dsv_is_writable {
+                    D3D12_DEPTH_WRITE_MASK_ALL
+                } else {
+                    D3D12_DEPTH_WRITE_MASK_ZERO
+                },
                 DepthFunc: depth_func,
                 StencilEnable: FALSE,
                 StencilReadMask: 0xFF,
@@ -1656,8 +1740,11 @@ impl ReplayDevice {
 
         self.reset_cl()?;
 
-        // Group aliased SRV/CBV slots by `res_id != 0`
+        // Group aliased SRV/UAV/CBV slots by `res_id != 0`
         struct GfxGroup {
+            any_uav: bool,
+            any_srv: bool,
+            uav_mips: BTreeSet<u32>,
             view_fmts: Vec<u32>,
             canonical_idx: usize,
         }
@@ -1667,14 +1754,25 @@ impl ReplayDevice {
                 continue;
             }
             let entry = res_groups.entry(slot.res_id).or_insert_with(|| GfxGroup {
+                any_uav: false,
+                any_srv: false,
+                uav_mips: BTreeSet::new(),
                 view_fmts: Vec::new(),
                 canonical_idx: idx,
             });
+            if slot.is_uav {
+                entry.any_uav = true;
+                entry.uav_mips.insert(slot.mip_slice);
+            } else {
+                entry.any_srv = true;
+            }
             if slot.view_fmt != 0 && !entry.view_fmts.contains(&slot.view_fmt) {
                 entry.view_fmts.push(slot.view_fmt);
             }
             let cur = &snap.slots[entry.canonical_idx];
-            if (slot.mip_levels, slot.width) > (cur.mip_levels, cur.width) {
+            if (slot.mip_levels, slot.width, !slot.is_uav)
+                > (cur.mip_levels, cur.width, !cur.is_uav)
+            {
                 entry.canonical_idx = idx;
             }
         }
@@ -1682,6 +1780,9 @@ impl ReplayDevice {
         let mut live_uploads: Vec<ID3D12Resource> = Vec::new();
         let mut live_defaults: Vec<ID3D12Resource> = Vec::new();
         let mut shared_res: BTreeMap<u32, ID3D12Resource> = BTreeMap::new();
+        let mut res_mixed_sub: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut uav_readbacks: Vec<(CapturedSlot, ID3D12Resource, ID3D12Resource, usize, u32)> =
+            Vec::new();
         let mut pre_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
 
         for slot in &snap.slots {
@@ -1690,13 +1791,16 @@ impl ReplayDevice {
                 ptr: view_cpu_base + (slot.heap_slot as usize) * view_inc,
             };
             if slot.res_dim == 1 {
-                let def = if slot.res_id != 0
+                let (def, buf_byte_len) = if slot.res_id != 0
                     && let Some(existing) = shared_res.get(&slot.res_id)
                 {
-                    existing.clone()
+                    let len = (unsafe { existing.GetDesc() }.Width as usize)
+                        .min(slot.width.max(1) as usize);
+                    (existing.clone(), len)
                 } else {
                     let grp = res_groups.get(&slot.res_id);
                     let canon = grp.map_or(slot, |g| &snap.slots[g.canonical_idx]);
+                    let allow_uav = grp.map_or(slot.is_uav, |g| g.any_uav);
                     let pre_bytes = std::fs::read(&canon.pre_file)
                         .with_context(|| format!("reading pre-bin {}", canon.pre_file.display()))?;
                     let sz = (canon.width.max(pre_bytes.len() as u64)).max(256);
@@ -1712,39 +1816,74 @@ impl ReplayDevice {
                         ptr::copy_nonoverlapping(pre_bytes.as_ptr(), p as *mut u8, pre_bytes.len());
                         up.Unmap(0, None);
                     }
+                    let def_flags = if allow_uav {
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                    } else {
+                        D3D12_RESOURCE_FLAG_NONE
+                    };
                     let def = self.create_buffer(
                         D3D12_HEAP_TYPE_DEFAULT,
                         sz,
-                        D3D12_RESOURCE_FLAG_NONE,
+                        def_flags,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )?;
                     unsafe { self.cl.CopyBufferRegion(&def, 0, &up, 0, pre_bytes.len() as u64) };
+                    let after = if allow_uav {
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                    } else {
+                        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
+                    };
                     pre_barriers.push(transition_barrier(
                         &def,
                         D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                        after,
                     ));
                     live_uploads.push(up);
                     live_defaults.push(def.clone());
                     if slot.res_id != 0 {
                         shared_res.insert(slot.res_id, def.clone());
                     }
-                    def
+                    (def, pre_bytes.len())
                 };
-                let sd = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT(slot.view_fmt as i32),
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: slot.srv_swizzle,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            FirstElement: slot.first_elem,
-                            NumElements: slot.num_elems.max(1),
-                            StructureByteStride: slot.stride,
-                            Flags: D3D12_BUFFER_SRV_FLAGS(slot.raw_flags as i32),
+                if slot.is_uav {
+                    let ud = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT(slot.view_fmt as i32),
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV {
+                                FirstElement: slot.first_elem,
+                                NumElements: slot.num_elems.max(1),
+                                StructureByteStride: slot.stride,
+                                CounterOffsetInBytes: 0,
+                                Flags: D3D12_BUFFER_UAV_FLAGS(slot.raw_flags as i32),
+                            },
                         },
-                    },
-                };
-                unsafe { self.device.CreateShaderResourceView(Some(&def), Some(&sd), h_cpu) };
+                    };
+                    unsafe { self.device.CreateUnorderedAccessView(Some(&def), None, Some(&ud), h_cpu) };
+                    let rb_sz = (buf_byte_len as u64).max(256);
+                    let rb = self.create_buffer(
+                        D3D12_HEAP_TYPE_READBACK,
+                        rb_sz,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )?;
+                    uav_readbacks.push((slot.clone(), def, rb, buf_byte_len, 0));
+                } else {
+                    let sd = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT(slot.view_fmt as i32),
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: slot.srv_swizzle,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: slot.first_elem,
+                                NumElements: slot.num_elems.max(1),
+                                StructureByteStride: slot.stride,
+                                Flags: D3D12_BUFFER_SRV_FLAGS(slot.raw_flags as i32),
+                            },
+                        },
+                    };
+                    unsafe { self.device.CreateShaderResourceView(Some(&def), Some(&sd), h_cpu) };
+                }
             } else {
                 let tex = if slot.res_id != 0
                     && let Some(existing) = shared_res.get(&slot.res_id)
@@ -1753,10 +1892,12 @@ impl ReplayDevice {
                 } else {
                     let grp = res_groups.get(&slot.res_id);
                     let canon = grp.map_or(slot, |g| &snap.slots[g.canonical_idx]);
+                    let allow_uav = grp.map_or(slot.is_uav, |g| g.any_uav);
+                    let any_srv = grp.map_or(!slot.is_uav, |g| g.any_srv);
                     let cast_fmts: &[u32] = grp.map_or(&[], |g| g.view_fmts.as_slice());
                     let pre_bytes = std::fs::read(&canon.pre_file)
                         .with_context(|| format!("reading pre-bin {}", canon.pre_file.display()))?;
-                    let (tex, init_state) = self.create_texture_for_group(canon, false, cast_fmts)?;
+                    let (tex, init_state) = self.create_texture_for_group(canon, allow_uav, cast_fmts)?;
                     if init_state != D3D12_RESOURCE_STATE_COPY_DEST {
                         let mut to_cd = transition_barrier(&tex, init_state, D3D12_RESOURCE_STATE_COPY_DEST);
                         unsafe {
@@ -1765,7 +1906,9 @@ impl ReplayDevice {
                         }
                     }
                     let tdesc = unsafe { tex.GetDesc() };
-                    let n_sub = if canon.res_dim == 4 {
+                    let n_sub = if canon.is_uav && canon.mip_levels == 1 {
+                        1u32
+                    } else if canon.res_dim == 4 {
                         u32::from(canon.mip_levels.max(1))
                     } else {
                         u32::from(canon.mip_levels.max(1))
@@ -1816,11 +1959,40 @@ impl ReplayDevice {
                         drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
                         drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
                     }
-                    pre_barriers.push(transition_barrier(
-                        &tex,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-                    ));
+                    let use_mixed_sub = allow_uav
+                        && any_srv
+                        && tdesc.MipLevels > 1
+                        && grp.is_some_and(|g| g.uav_mips.len() < usize::from(tdesc.MipLevels));
+                    if use_mixed_sub {
+                        let uav_mips = &grp.unwrap().uav_mips;
+                        let mips = u32::from(tdesc.MipLevels);
+                        for si in 0..n_sub {
+                            let mip = si % mips;
+                            let after = if uav_mips.contains(&mip) {
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                            } else {
+                                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
+                            };
+                            pre_barriers.push(transition_barrier_sub(
+                                &tex,
+                                si,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                after,
+                            ));
+                        }
+                        res_mixed_sub.insert(tex.as_raw() as usize, true);
+                    } else {
+                        let after = if allow_uav {
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                        } else {
+                            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
+                        };
+                        pre_barriers.push(transition_barrier(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            after,
+                        ));
+                    }
                     live_uploads.push(up);
                     live_defaults.push(tex.clone());
                     if slot.res_id != 0 {
@@ -1829,67 +2001,81 @@ impl ReplayDevice {
                     tex
                 };
                 let tdesc = unsafe { tex.GetDesc() };
-                let srv_mips = u32::from(tdesc.MipLevels.max(1))
-                    .saturating_sub(slot.mip_slice)
-                    .max(1);
-                let sd = match slot.view_dim {
-                    x if x == D3D12_SRV_DIMENSION_TEXTURE3D.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: DXGI_FORMAT(slot.view_fmt as i32),
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
-                        Shader4ComponentMapping: slot.srv_swizzle,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture3D: D3D12_TEX3D_SRV {
-                                MostDetailedMip: slot.mip_slice,
-                                MipLevels: srv_mips,
-                                ResourceMinLODClamp: 0.0,
+                if slot.is_uav {
+                    let uav_mip = if tdesc.MipLevels > 1 { slot.mip_slice } else { 0 };
+                    let ud = match slot.view_dim {
+                        x if x == D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT(slot.view_fmt as i32),
+                            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Texture3D: D3D12_TEX3D_UAV {
+                                    MipSlice: uav_mip,
+                                    FirstWSlice: slot.first_slice,
+                                    WSize: u32::from(slot.depth_or_array.max(1)),
+                                },
                             },
                         },
-                    },
-                    x if x == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: DXGI_FORMAT(slot.view_fmt as i32),
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                        Shader4ComponentMapping: slot.srv_swizzle,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                                MostDetailedMip: slot.mip_slice,
-                                MipLevels: srv_mips,
-                                FirstArraySlice: slot.first_slice,
-                                ArraySize: u32::from(slot.depth_or_array.max(1))
-                                    .saturating_sub(slot.first_slice)
-                                    .max(1),
-                                PlaneSlice: slot.plane_slice,
-                                ResourceMinLODClamp: 0.0,
+                        _ => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT(slot.view_fmt as i32),
+                            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_UAV {
+                                    MipSlice: uav_mip,
+                                    PlaneSlice: slot.plane_slice,
+                                },
                             },
                         },
-                    },
-                    x if x == D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32 => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: DXGI_FORMAT(slot.view_fmt as i32),
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE1D,
-                        Shader4ComponentMapping: slot.srv_swizzle,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture1D: D3D12_TEX1D_SRV {
-                                MostDetailedMip: slot.mip_slice,
-                                MipLevels: srv_mips,
-                                ResourceMinLODClamp: 0.0,
-                            },
-                        },
-                    },
-                    _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: DXGI_FORMAT(slot.view_fmt as i32),
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                        Shader4ComponentMapping: slot.srv_swizzle,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV {
-                                MostDetailedMip: slot.mip_slice,
-                                MipLevels: srv_mips,
-                                PlaneSlice: slot.plane_slice,
-                                ResourceMinLODClamp: 0.0,
-                            },
-                        },
-                    },
-                };
-                unsafe { self.device.CreateShaderResourceView(Some(&tex), Some(&sd), h_cpu) };
+                    };
+                    unsafe { self.device.CreateUnorderedAccessView(Some(&tex), None, Some(&ud), h_cpu) };
+                    let mut rb_fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                    let mut rb_total = 0u64;
+                    unsafe {
+                        self.device.GetCopyableFootprints(
+                            &tdesc,
+                            uav_mip,
+                            1,
+                            0,
+                            Some(&mut rb_fp),
+                            None,
+                            None,
+                            Some(&mut rb_total),
+                        );
+                    }
+                    let rb_bytes = rb_total.max(256);
+                    let rb = self.create_buffer(
+                        D3D12_HEAP_TYPE_READBACK,
+                        rb_bytes,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )?;
+                    uav_readbacks.push((slot.clone(), tex, rb, rb_total as usize, uav_mip));
+                } else {
+                    let sd = build_texture_srv_desc(slot, &tdesc);
+                    unsafe { self.device.CreateShaderResourceView(Some(&tex), Some(&sd), h_cpu) };
+                }
             }
+        }
+
+        // Upload optional root SRV buffers for VS/PS
+        let mut root_srv_vas: BTreeMap<u8, u64> = BTreeMap::new();
+        for rsrv in &snap.root_srvs {
+            let bytes = std::fs::read(&rsrv.data_file)
+                .with_context(|| format!("reading gfx root SRV bin {}", rsrv.data_file.display()))?;
+            let up = self.create_buffer(
+                D3D12_HEAP_TYPE_UPLOAD,
+                bytes.len().max(256) as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            unsafe {
+                let mut p = ptr::null_mut();
+                up.Map(0, None, Some(&mut p))?;
+                ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
+                up.Unmap(0, None);
+            }
+            let va = unsafe { up.GetGPUVirtualAddress() };
+            root_srv_vas.insert(rsrv.slot, va);
+            live_uploads.push(up);
         }
 
         // Upload pre-draw RTV textures + allocate readback buffers
@@ -2007,7 +2193,9 @@ impl ReplayDevice {
             rtv_readbacks.push((rtv.rtv_idx, tex, rb, total_bytes as usize));
         }
 
-        // Upload optional read-only DSV texture
+        // Upload optional DSV texture (writable DEPTH_WRITE + plane-0 readback for 0-RTV DSV-only / SV_Depth PS,
+        // or read-only DEPTH_READ when only depth testing)
+        let mut dsv_readback: Option<(ID3D12Resource, ID3D12Resource, usize)> = None;
         let dsv_handle = if let (Some(dsv), Some(dh)) = (&snap.dsv, &dsv_heap) {
             let rd = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -2048,6 +2236,20 @@ impl ReplayDevice {
                     Some(&mut total_bytes),
                 );
             }
+            let mut plane0_bytes = 0u64;
+            let mut fp0 = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            unsafe {
+                self.device.GetCopyableFootprints(
+                    &rd,
+                    0,
+                    1,
+                    0,
+                    Some(&mut fp0),
+                    None,
+                    None,
+                    Some(&mut plane0_bytes),
+                );
+            }
             let pre_bytes = std::fs::read(&dsv.pre_file)
                 .with_context(|| format!("reading dsv pre {}", dsv.pre_file.display()))?;
             let up_sz = total_bytes.max(pre_bytes.len() as u64).max(256);
@@ -2079,12 +2281,19 @@ impl ReplayDevice {
                 drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
                 drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
             }
+            let dsv_after_state = if dsv_is_writable {
+                D3D12_RESOURCE_STATE_DEPTH_WRITE
+            } else {
+                D3D12_RESOURCE_STATE_DEPTH_READ
+            };
             pre_barriers.push(transition_barrier(
                 &tex,
                 D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_DEPTH_READ,
+                dsv_after_state,
             ));
-            let dsv_flags = if n_planes > 1 {
+            let dsv_flags = if dsv_is_writable {
+                D3D12_DSV_FLAG_NONE
+            } else if n_planes > 1 {
                 D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL
             } else {
                 D3D12_DSV_FLAG_READ_ONLY_DEPTH
@@ -2099,6 +2308,15 @@ impl ReplayDevice {
             };
             let h = unsafe { dh.GetCPUDescriptorHandleForHeapStart() };
             unsafe { self.device.CreateDepthStencilView(Some(&tex), Some(&dsv_d), h) };
+            if dsv_is_writable {
+                let rb = self.create_buffer(
+                    D3D12_HEAP_TYPE_READBACK,
+                    plane0_bytes.max(256),
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                dsv_readback = Some((tex.clone(), rb, plane0_bytes as usize));
+            }
             live_uploads.push(up);
             live_defaults.push(tex);
             Some(h)
@@ -2153,15 +2371,24 @@ impl ReplayDevice {
             }
         }
 
+        let (fallback_w, fallback_h) = if let Some(r0) = snap.rtvs.first() {
+            (r0.width as f32, r0.height as f32)
+        } else if let Some(dsv) = &snap.dsv {
+            (dsv.width as f32, dsv.height as f32)
+        } else if let Some(u0) = snap.slots.iter().find(|s| s.is_uav && s.res_dim >= 3) {
+            (u0.width.max(1) as f32, u0.height.max(1) as f32)
+        } else {
+            (1.0, 1.0)
+        };
         let vp_w = if snap.viewport[2] > 0.0 {
             snap.viewport[2]
         } else {
-            snap.rtvs[0].width as f32
+            fallback_w
         };
         let vp_h = if snap.viewport[3] > 0.0 {
             snap.viewport[3]
         } else {
-            snap.rtvs[0].height as f32
+            fallback_h
         };
         let vp = D3D12_VIEWPORT {
             TopLeftX: snap.viewport[0],
@@ -2179,6 +2406,13 @@ impl ReplayDevice {
         };
         let rtv_start = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_cpu_base };
 
+        let mut gfx_srv_order: Vec<u8> = Vec::new();
+        for &reg in vs.root_srvs.iter().chain(ps.root_srvs.iter()) {
+            if !gfx_srv_order.contains(&reg) {
+                gfx_srv_order.push(reg);
+            }
+        }
+
         unsafe {
             self.cl
                 .SetDescriptorHeaps(&[Some(view_heap.clone()), Some(samp_heap.clone())]);
@@ -2186,29 +2420,70 @@ impl ReplayDevice {
             self.cl.SetPipelineState(&pso);
             self.cl
                 .SetGraphicsRoot32BitConstants(0, 36, snap.root_words.as_ptr().cast(), 0);
+            for (i, &reg) in gfx_srv_order.iter().enumerate() {
+                if let Some(&va) = root_srv_vas.get(&reg) {
+                    if va != 0 {
+                        self.cl.SetGraphicsRootShaderResourceView(1 + i as u32, va);
+                    }
+                }
+            }
             self.cl.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             if let Some(ref v) = vb_view {
                 self.cl.IASetVertexBuffers(0, Some(std::slice::from_ref(v)));
             }
             self.cl.RSSetViewports(&[vp]);
             self.cl.RSSetScissorRects(&[sc]);
-            self.cl.OMSetRenderTargets(
-                num_rtvs as u32,
-                Some(&rtv_start),
-                true,
-                dsv_handle.as_ref().map(|h| h as *const D3D12_CPU_DESCRIPTOR_HANDLE),
-            );
+            if num_rtvs > 0 {
+                self.cl.OMSetRenderTargets(
+                    num_rtvs as u32,
+                    Some(&rtv_start),
+                    true,
+                    dsv_handle.as_ref().map(|h| h as *const D3D12_CPU_DESCRIPTOR_HANDLE),
+                );
+            } else {
+                self.cl.OMSetRenderTargets(
+                    0,
+                    None,
+                    false,
+                    dsv_handle.as_ref().map(|h| h as *const D3D12_CPU_DESCRIPTOR_HANDLE),
+                );
+            }
             self.cl.DrawInstanced(vertex_count, 1, 0, 0);
         }
 
-        // Transition RTVs -> COPY_SOURCE and read back
-        let mut post_barriers = Vec::with_capacity(rtv_readbacks.len());
+        // Transition RTVs + writable DSV + GFX UAVs -> COPY_SOURCE and read back
+        let mut post_barriers =
+            Vec::with_capacity(rtv_readbacks.len() + usize::from(dsv_readback.is_some()) + uav_readbacks.len());
         for (_, tex, _, _) in &rtv_readbacks {
             post_barriers.push(transition_barrier(
                 tex,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             ));
+        }
+        if let Some((ref dtex, _, _)) = dsv_readback {
+            post_barriers.push(transition_barrier(
+                dtex,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ));
+        }
+        let mut seen_post_uav: BTreeSet<(usize, u32)> = BTreeSet::new();
+        for (_, def, _, _, rb_sub) in &uav_readbacks {
+            let raw = def.as_raw() as usize;
+            let sub = if res_mixed_sub.get(&raw).copied().unwrap_or(false) {
+                *rb_sub
+            } else {
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+            };
+            if seen_post_uav.insert((raw, sub)) {
+                post_barriers.push(transition_barrier_sub(
+                    def,
+                    sub,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+            }
         }
         if !post_barriers.is_empty() {
             unsafe { self.cl.ResourceBarrier(&post_barriers) };
@@ -2245,13 +2520,77 @@ impl ReplayDevice {
             drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
             drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
         }
+        if let Some((ref dtex, ref drb, _)) = dsv_readback {
+            let tdesc = unsafe { dtex.GetDesc() };
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            unsafe {
+                self.device.GetCopyableFootprints(
+                    &tdesc,
+                    0,
+                    1,
+                    0,
+                    Some(&mut fp),
+                    None,
+                    None,
+                    None,
+                );
+            }
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(drb.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(dtex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            unsafe { self.cl.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
+            drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
+            drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
+        }
+        for (slot, def, rb, byte_len, rb_sub) in &uav_readbacks {
+            if slot.res_dim == 1 {
+                unsafe { self.cl.CopyBufferRegion(rb, 0, def, 0, *byte_len as u64) };
+            } else {
+                let tdesc = unsafe { def.GetDesc() };
+                let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                unsafe {
+                    self.device.GetCopyableFootprints(
+                        &tdesc,
+                        *rb_sub,
+                        1,
+                        0,
+                        Some(&mut footprint),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(def.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *rb_sub },
+                };
+                unsafe { self.cl.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
+                drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
+                drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
+            }
+        }
 
         // Optional isolated hardware GPU timestamp benchmark (after verification readback copy)
         let mut ts_qh: Option<ID3D12QueryHeap> = None;
         let mut ts_rb: Option<ID3D12Resource> = None;
         let ts_iters = bench_iters;
         if ts_iters > 0 {
-            let mut back_barriers = Vec::with_capacity(rtv_readbacks.len());
+            let mut back_barriers = Vec::with_capacity(
+                rtv_readbacks.len() + usize::from(dsv_readback.is_some()) + uav_readbacks.len(),
+            );
             for (_, tex, _, _) in &rtv_readbacks {
                 back_barriers.push(transition_barrier(
                     tex,
@@ -2259,9 +2598,35 @@ impl ReplayDevice {
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                 ));
             }
-            unsafe { self.cl.ResourceBarrier(&back_barriers) };
-            for mut b in back_barriers {
-                unsafe { std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition) };
+            if let Some((ref dtex, _, _)) = dsv_readback {
+                back_barriers.push(transition_barrier(
+                    dtex,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                ));
+            }
+            let mut seen_back_uav: BTreeSet<(usize, u32)> = BTreeSet::new();
+            for (_, def, _, _, rb_sub) in &uav_readbacks {
+                let raw = def.as_raw() as usize;
+                let sub = if res_mixed_sub.get(&raw).copied().unwrap_or(false) {
+                    *rb_sub
+                } else {
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+                };
+                if seen_back_uav.insert((raw, sub)) {
+                    back_barriers.push(transition_barrier_sub(
+                        def,
+                        sub,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                }
+            }
+            if !back_barriers.is_empty() {
+                unsafe { self.cl.ResourceBarrier(&back_barriers) };
+                for mut b in back_barriers {
+                    unsafe { std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition) };
+                }
             }
             let qh_desc = D3D12_QUERY_HEAP_DESC {
                 Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
@@ -2346,7 +2711,481 @@ impl ReplayDevice {
             }
             results.insert(rtv_idx, out);
         }
+        if let Some((_, rb, byte_len)) = dsv_readback {
+            let mut out = vec![0u8; byte_len];
+            unsafe {
+                let mut p = ptr::null_mut();
+                rb.Map(0, None, Some(&mut p))?;
+                ptr::copy_nonoverlapping(p as *const u8, out.as_mut_ptr(), byte_len);
+                rb.Unmap(0, None);
+            }
+            results.insert(DSV_OUTPUT_KEY, out);
+        }
+        for (slot, _, rb, byte_len, _) in uav_readbacks {
+            let mut out = vec![0u8; byte_len];
+            unsafe {
+                let mut p = ptr::null_mut();
+                rb.Map(0, None, Some(&mut p))?;
+                ptr::copy_nonoverlapping(p as *const u8, out.as_mut_ptr(), byte_len);
+                rb.Unmap(0, None);
+            }
+            results.insert(slot.heap_slot, out);
+        }
         Ok((results, gpu_median_ms))
+    }
+
+    /// Replays a Vertex Shader (VS) or Geometry Shader (GS) via shared D3D12 Stream-Out
+    /// (`D3D12_STREAM_OUTPUT_DESC` + `SOSetTargets` + `D3D12_SO_NO_RASTERIZED_STREAM`),
+    /// returning `[8B filled_size_u64 || raw_so_bytes]` under `SO_OUTPUT_KEY` plus any UAV readbacks.
+    pub fn replay_stream_out(
+        &mut self,
+        snap: &CaptureSnapshot,
+        vs: &LoadedG6dxShader,
+        gs: Option<&LoadedG6dxShader>,
+        contract: &StreamOutContract,
+        bench_iters: u32,
+    ) -> Result<(BTreeMap<u32, Vec<u8>>, Option<f64>)> {
+        ensure!(snap.is_stream_out, "replay_stream_out requires a vs_so/gs_so snapshot");
+        ensure!(snap.so_vertex_count > 0, "so_vertex_count must be > 0");
+        let allow_ia = snap.so_input_vb_file.is_some();
+        let rs = self.build_gfx_root_signature(vs, None, gs, allow_ia, true)?;
+
+        // Keep CStrings alive while D3D12_SO_DECLARATION_ENTRY pointers reference them
+        let c_names: Vec<std::ffi::CString> = contract
+            .entries
+            .iter()
+            .map(|e| {
+                std::ffi::CString::new(e.semantic_name.as_str())
+                    .with_context(|| format!("invalid SO semantic name {:?}", e.semantic_name))
+            })
+            .collect::<Result<_>>()?;
+        let so_decls: Vec<D3D12_SO_DECLARATION_ENTRY> = contract
+            .entries
+            .iter()
+            .zip(c_names.iter())
+            .map(|(e, cn)| D3D12_SO_DECLARATION_ENTRY {
+                Stream: e.stream,
+                SemanticName: PCSTR(cn.as_ptr().cast()),
+                SemanticIndex: e.semantic_index,
+                StartComponent: e.start_component,
+                ComponentCount: e.component_count,
+                OutputSlot: e.output_slot,
+            })
+            .collect();
+        let strides = [contract.vertex_stride_bytes as u32];
+        let so_desc = D3D12_STREAM_OUTPUT_DESC {
+            pSODeclaration: so_decls.as_ptr(),
+            NumEntries: so_decls.len() as u32,
+            pBufferStrides: strides.as_ptr(),
+            NumStrides: 1,
+            RasterizedStream: D3D12_SO_NO_RASTERIZED_STREAM,
+        };
+
+        let (topo_type, ia_topo) = match snap.so_topology.as_str() {
+            "point" | "pointlist" => (
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+                D3D_PRIMITIVE_TOPOLOGY_POINTLIST,
+            ),
+            "line" | "linelist" => (
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+                D3D_PRIMITIVE_TOPOLOGY_LINELIST,
+            ),
+            _ => (
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            ),
+        };
+
+        // Derive optional IA InputLayout from VS ISG1 when an input vertex buffer is supplied
+        let mut ia_c_names: Vec<std::ffi::CString> = Vec::new();
+        let mut ia_elems: Vec<D3D12_INPUT_ELEMENT_DESC> = Vec::new();
+        if allow_ia {
+            let vs_info = crate::preflight::inspect_dxbc_static(&vs.dxil)?;
+            let mut offset = 0u32;
+            for e in &vs_info.isg1 {
+                if e.sys_val != 0 || e.register == u32::MAX {
+                    continue;
+                }
+                let comps = (e.mask & 0x0F).count_ones();
+                let fmt = match (e.comp_type, comps) {
+                    (1, 1) => DXGI_FORMAT_R32_UINT,
+                    (1, 2) => DXGI_FORMAT_R32G32_UINT,
+                    (1, 3) => DXGI_FORMAT_R32G32B32_UINT,
+                    (1, _) => DXGI_FORMAT_R32G32B32A32_UINT,
+                    (2, 1) => DXGI_FORMAT_R32_SINT,
+                    (2, 2) => DXGI_FORMAT_R32G32_SINT,
+                    (2, 3) => DXGI_FORMAT_R32G32B32_SINT,
+                    (2, _) => DXGI_FORMAT_R32G32B32A32_SINT,
+                    (_, 1) => DXGI_FORMAT_R32_FLOAT,
+                    (_, 2) => DXGI_FORMAT_R32G32_FLOAT,
+                    (_, 3) => DXGI_FORMAT_R32G32B32_FLOAT,
+                    _ => DXGI_FORMAT_R32G32B32A32_FLOAT,
+                };
+                ia_c_names.push(std::ffi::CString::new(e.semantic_name.as_str())?);
+                ia_elems.push(D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: PCSTR::null(), // patched below once ia_c_names is fixed
+                    SemanticIndex: e.semantic_index,
+                    Format: fmt,
+                    InputSlot: 0,
+                    AlignedByteOffset: offset,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                });
+                offset += comps * 4;
+            }
+            for (el, cn) in ia_elems.iter_mut().zip(ia_c_names.iter()) {
+                el.SemanticName = PCSTR(cn.as_ptr().cast());
+            }
+        }
+
+        let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs.dxil.as_ptr().cast(),
+                BytecodeLength: vs.dxil.len(),
+            },
+            GS: match gs {
+                Some(g) => D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: g.dxil.as_ptr().cast(),
+                    BytecodeLength: g.dxil.len(),
+                },
+                None => D3D12_SHADER_BYTECODE::default(),
+            },
+            PS: D3D12_SHADER_BYTECODE::default(),
+            StreamOutput: so_desc,
+            BlendState: D3D12_BLEND_DESC::default(),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: TRUE,
+                ..Default::default()
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: FALSE,
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+                DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                StencilEnable: FALSE,
+                ..Default::default()
+            },
+            InputLayout: if !ia_elems.is_empty() {
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: ia_elems.as_ptr(),
+                    NumElements: ia_elems.len() as u32,
+                }
+            } else {
+                D3D12_INPUT_LAYOUT_DESC::default()
+            },
+            PrimitiveTopologyType: topo_type,
+            NumRenderTargets: 0,
+            RTVFormats: [DXGI_FORMAT_UNKNOWN; 8],
+            DSVFormat: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = unsafe { self.device.CreateGraphicsPipelineState(&pso_desc) }
+            .context("CreateGraphicsPipelineState(StreamOut)")?;
+        drop(std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature));
+
+        let view_heap: ID3D12DescriptorHeap = unsafe {
+            self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: VIEW_HEAP_TOTAL,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }?;
+        let samp_heap: ID3D12DescriptorHeap = unsafe {
+            self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: SAMPLER_HEAP_TOTAL,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }?;
+        let view_inc = unsafe {
+            self.device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        } as usize;
+        let samp_inc = unsafe {
+            self.device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+        } as usize;
+        let view_cpu_base = unsafe { view_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let samp_cpu_base = unsafe { samp_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        self.populate_typed_nulls(view_cpu_base, view_inc);
+
+        for smp in &snap.samplers {
+            if smp.slot < SAMPLER_HEAP_TOTAL {
+                let d = D3D12_SAMPLER_DESC {
+                    Filter: D3D12_FILTER(smp.filter as i32),
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(smp.addr_u as i32),
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(smp.addr_v as i32),
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(smp.addr_w as i32),
+                    MipLODBias: smp.mip_lod_bias,
+                    MaxAnisotropy: smp.max_anisotropy,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC(smp.comparison as i32),
+                    BorderColor: smp.border_color,
+                    MinLOD: smp.min_lod,
+                    MaxLOD: smp.max_lod,
+                };
+                let h = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: samp_cpu_base + (smp.slot as usize) * samp_inc,
+                };
+                unsafe { self.device.CreateSampler(&d, h) };
+            }
+        }
+
+        self.reset_cl()?;
+
+        let mut live_uploads: Vec<ID3D12Resource> = Vec::new();
+        let mut live_defaults: Vec<ID3D12Resource> = Vec::new();
+        let mut pre_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+
+        // Upload snapshot SRV slots (buffers & textures)
+        for slot in &snap.slots {
+            ensure!(slot.heap_slot < VIEW_HEAP_LIMIT, "heap_slot {} OOB", slot.heap_slot);
+            let h_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: view_cpu_base + (slot.heap_slot as usize) * view_inc,
+            };
+            let pre_bytes = std::fs::read(&slot.pre_file)
+                .with_context(|| format!("reading SO slot pre {}", slot.pre_file.display()))?;
+            if slot.res_dim == 1 {
+                let sz = (slot.width.max(pre_bytes.len() as u64)).max(256);
+                let up = self.create_buffer(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    sz,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                )?;
+                unsafe {
+                    let mut p = ptr::null_mut();
+                    up.Map(0, None, Some(&mut p))?;
+                    ptr::copy_nonoverlapping(pre_bytes.as_ptr(), p as *mut u8, pre_bytes.len());
+                    up.Unmap(0, None);
+                }
+                let def = self.create_buffer(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    sz,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                unsafe { self.cl.CopyBufferRegion(&def, 0, &up, 0, pre_bytes.len() as u64) };
+                pre_barriers.push(transition_barrier(
+                    &def,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                ));
+                let sd = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT(slot.view_fmt as i32),
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: slot.srv_swizzle,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: slot.first_elem,
+                            NumElements: slot.num_elems.max(1),
+                            StructureByteStride: slot.stride,
+                            Flags: D3D12_BUFFER_SRV_FLAGS(slot.raw_flags as i32),
+                        },
+                    },
+                };
+                unsafe { self.device.CreateShaderResourceView(Some(&def), Some(&sd), h_cpu) };
+                live_uploads.push(up);
+                live_defaults.push(def);
+            }
+        }
+
+        // Upload optional root SRV buffers
+        let mut root_srv_vas: BTreeMap<u8, u64> = BTreeMap::new();
+        for rsrv in &snap.root_srvs {
+            let bytes = std::fs::read(&rsrv.data_file)?;
+            let up = self.create_buffer(
+                D3D12_HEAP_TYPE_UPLOAD,
+                bytes.len().max(256) as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            unsafe {
+                let mut p = ptr::null_mut();
+                up.Map(0, None, Some(&mut p))?;
+                ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
+                up.Unmap(0, None);
+            }
+            root_srv_vas.insert(rsrv.slot, unsafe { up.GetGPUVirtualAddress() });
+            live_uploads.push(up);
+        }
+
+        // Upload optional input vertex buffer
+        let mut vb_view: Option<D3D12_VERTEX_BUFFER_VIEW> = None;
+        if let Some(vb_p) = &snap.so_input_vb_file {
+            let bytes = std::fs::read(vb_p)?;
+            let vb = self.create_buffer(
+                D3D12_HEAP_TYPE_UPLOAD,
+                bytes.len().max(256) as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            unsafe {
+                let mut p = ptr::null_mut();
+                vb.Map(0, None, Some(&mut p))?;
+                ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
+                vb.Unmap(0, None);
+            }
+            vb_view = Some(D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: unsafe { vb.GetGPUVirtualAddress() },
+                SizeInBytes: bytes.len() as u32,
+                StrideInBytes: snap.so_input_stride,
+            });
+            live_uploads.push(vb);
+        }
+
+        // Allocate zero-initialized SO output buffer + 8B filled-size counter buffer
+        let so_cap = snap.so_max_output_bytes.max(contract.vertex_stride_bytes as u64).max(256);
+        let so_zero_up = self.create_buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            so_cap,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        )?;
+        unsafe {
+            let mut p = ptr::null_mut();
+            so_zero_up.Map(0, None, Some(&mut p))?;
+            ptr::write_bytes(p as *mut u8, 0, so_cap as usize);
+            so_zero_up.Unmap(0, None);
+        }
+        let so_buf = self.create_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            so_cap,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        let so_cnt_buf = self.create_buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        unsafe {
+            self.cl.CopyBufferRegion(&so_buf, 0, &so_zero_up, 0, so_cap);
+            self.cl.CopyBufferRegion(&so_cnt_buf, 0, &so_zero_up, 0, 8);
+        }
+        pre_barriers.push(transition_barrier(
+            &so_buf,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_STREAM_OUT,
+        ));
+        pre_barriers.push(transition_barrier(
+            &so_cnt_buf,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_STREAM_OUT,
+        ));
+        let so_rb = self.create_buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            so_cap,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        let so_cnt_rb = self.create_buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        live_uploads.push(so_zero_up);
+        live_defaults.push(so_buf.clone());
+        live_defaults.push(so_cnt_buf.clone());
+
+        if !pre_barriers.is_empty() {
+            unsafe { self.cl.ResourceBarrier(&pre_barriers) };
+            for mut b in pre_barriers {
+                unsafe { std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition) };
+            }
+        }
+
+        let so_view = D3D12_STREAM_OUTPUT_BUFFER_VIEW {
+            BufferLocation: unsafe { so_buf.GetGPUVirtualAddress() },
+            SizeInBytes: so_cap,
+            BufferFilledSizeLocation: unsafe { so_cnt_buf.GetGPUVirtualAddress() },
+        };
+        let mut srv_order: Vec<u8> = Vec::new();
+        for &reg in vs
+            .root_srvs
+            .iter()
+            .chain(gs.into_iter().flat_map(|g| g.root_srvs.iter()))
+        {
+            if !srv_order.contains(&reg) {
+                srv_order.push(reg);
+            }
+        }
+
+        unsafe {
+            self.cl
+                .SetDescriptorHeaps(&[Some(view_heap.clone()), Some(samp_heap.clone())]);
+            self.cl.SetGraphicsRootSignature(&rs);
+            self.cl.SetPipelineState(&pso);
+            self.cl
+                .SetGraphicsRoot32BitConstants(0, 36, snap.root_words.as_ptr().cast(), 0);
+            for (i, &reg) in srv_order.iter().enumerate() {
+                if let Some(&va) = root_srv_vas.get(&reg) {
+                    if va != 0 {
+                        self.cl.SetGraphicsRootShaderResourceView(1 + i as u32, va);
+                    }
+                }
+            }
+            self.cl.IASetPrimitiveTopology(ia_topo);
+            if let Some(ref v) = vb_view {
+                self.cl.IASetVertexBuffers(0, Some(std::slice::from_ref(v)));
+            }
+            self.cl.SOSetTargets(0, Some(std::slice::from_ref(&so_view)));
+            self.cl.DrawInstanced(snap.so_vertex_count, 1, 0, 0);
+        }
+
+        let mut post_barriers = vec![
+            transition_barrier(
+                &so_buf,
+                D3D12_RESOURCE_STATE_STREAM_OUT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+            transition_barrier(
+                &so_cnt_buf,
+                D3D12_RESOURCE_STATE_STREAM_OUT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ),
+        ];
+        unsafe {
+            self.cl.ResourceBarrier(&post_barriers);
+            for b in &mut post_barriers {
+                std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition);
+            }
+            self.cl.CopyBufferRegion(&so_rb, 0, &so_buf, 0, so_cap);
+            self.cl.CopyBufferRegion(&so_cnt_rb, 0, &so_cnt_buf, 0, 8);
+        }
+
+        let _ = bench_iters; // Timestamp bench optional; primary goal is deterministic SO readback
+        self.execute_and_wait()?;
+        self.assert_zero_debug_errors("replay_stream_out")?;
+
+        drop(live_uploads);
+        drop(live_defaults);
+
+        let mut filled_raw = [0u8; 8];
+        unsafe {
+            let mut p = ptr::null_mut();
+            so_cnt_rb.Map(0, None, Some(&mut p))?;
+            ptr::copy_nonoverlapping(p as *const u8, filled_raw.as_mut_ptr(), 8);
+            so_cnt_rb.Unmap(0, None);
+        }
+        let filled_bytes = u64::from_le_bytes(filled_raw);
+        let mut payload = vec![0u8; so_cap as usize];
+        unsafe {
+            let mut p = ptr::null_mut();
+            so_rb.Map(0, None, Some(&mut p))?;
+            ptr::copy_nonoverlapping(p as *const u8, payload.as_mut_ptr(), so_cap as usize);
+            so_rb.Unmap(0, None);
+        }
+        let mut results = BTreeMap::new();
+        results.insert(SO_OUTPUT_KEY, pack_stream_out_readback(filled_bytes, &payload));
+        Ok((results, None))
     }
 }
 

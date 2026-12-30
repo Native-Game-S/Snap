@@ -372,18 +372,33 @@ void CS_TAA2_Resolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
     float3 clipped_hist = (max_r > 1.0f) ? mad(h_off, rcp(max_r), mean_c) : hist_ycocg;
 
     // 6. Wave-guarded 3x3 thin-feature / flicker detector
-    const uint4 reset_pack = cb_taa.Load<uint4>(96u); // .x = reset_flag, .z = pack_r9g9b9e5
-    const bool  is_sky     = (center_d == 0.0f);
-    const float react_z10  = saturate(10.0f * reactive_s.z);
-    const float vel_ctr_len = saturate(max(1e-6f, length(mv_ctr * float2(2560.0f, 1440.0f) * in_dim.zw)));
-    const float reset_f    = max(0.0f, float(reset_pack.x));
+    const uint4 reset_pack  = cb_taa.Load<uint4>(96u); // .x = reset_flag, .z = pack_r9g9b9e5
+    const bool  is_sky      = (center_d == 0.0f);
+    const float react_z10   = saturate(10.0f * reactive_s.z);
+    const float vel_raw_px  = max(1e-6f, length(mv_ctr * float2(2560.0f, 1440.0f) * in_dim.zw));
+    const float vel_ctr_len = saturate(vel_raw_px);
+    const float reset_f     = max(0.0f, float(reset_pack.x));
+
+    // Native PC live toggle (`g_rage_reserved.x & 1`, 0 = 0-ULP Xbox Oracle exact path):
+    // Strict distant static non-disoccluded thin-line gate (zero ghosting on moving objects/near-field).
+    const bool  pc_thin_aa      = (g_rage_reserved.x & 1u) != 0u;
+    const bool  is_static_clean = pc_thin_aa
+        && !is_sky
+        && !is_react3
+        && (disocc_m <= 0.0f)
+        && (reactive_s.x <= 0.0f)
+        && (obj_mv_len < 0.15f)
+        && (hist_w_tex > 0.9f)
+        && (lin_z > 20.0f);
+    const float vel_eff       = is_static_clean ? saturate(vel_raw_px * (1.0f / 3.0f)) : vel_ctr_len;
+    const float react_z10_eff = is_static_clean ? min(react_z10, 0.35f) : react_z10;
 
     float flicker_out  = 0.0f;
     float hist_alpha   = 0.0f;
     float hist_lerp_w  = reset_f;
     float flicker_hit  = 0.0f;
 
-    bool run_flicker = (flick_en != 0u) && wave32_half_any(vel_ctr_len < 1.0f) && wave32_half_any(!is_sky);
+    bool run_flicker = (flick_en != 0u) && wave32_half_any(vel_eff < 1.0f) && wave32_half_any(!is_sky);
     if (run_flicker)
     {
         float2 mv_ctr_uv = mad(in_dim.zw, mv_ctr, curr_uv);
@@ -440,8 +455,8 @@ void CS_TAA2_Resolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
 
         bool cam_moved = (abs(cam_pos.x) > 0.0f) || (abs(cam_pos.y) > 0.0f) || (abs(cam_pos.z) > 0.0f) || (abs(cam_pos.w) > 0.0f);
         float sky_sup  = (is_sky && cam_moved) ? 1.0f : 0.0f;
-        float suppress = max(max(max(0.1f * (is_thin ? 1.0f : 0.0f), react_z10), (disocc_m > 0.0f) ? 1.0f : 0.0f),
-                             max(max(vel_ctr_len, sky_sup), (reactive_s.x > 0.0f) ? 1.0f : 0.0f));
+        float suppress = max(max(max(0.1f * (is_thin ? 1.0f : 0.0f), react_z10_eff), (disocc_m > 0.0f) ? 1.0f : 0.0f),
+                             max(max(vel_eff, sky_sup), (reactive_s.x > 0.0f) ? 1.0f : 0.0f));
 
         hist_alpha  = (1.0f - suppress) * (hist_raw.a + (1.0f / 3.0f));
         flicker_out = saturate(hist_alpha) * fl_accum;
@@ -458,10 +473,18 @@ void CS_TAA2_Resolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint
         float max_b = mad(vel_fade * depth_fade, clip_p.y - clip_p.x, clip_p.x);
         float cur_b = clip_p.w * eff_conf;
         float b_cap = mad(mad(0.98f, cur_b, -max_b), flicker_hit, max_b);
+        if (is_static_clean && vel_raw_px > 0.05f)
+        {
+            b_cap = min(b_cap, 0.94f);
+        }
         float blend_w = clamp(cur_b, 0.0f, b_cap);
 
         float3 curr_blend = mad(cur_b, filt_c - mean_c, mean_c);
         float  h_unclip_w = (hist_lerp_w * eff_conf) * saturate(mad(obj_mv_len, -2.0f, 1.0f));
+        if (is_static_clean && vel_raw_px > 0.05f)
+        {
+            h_unclip_w = min(h_unclip_w, 0.65f * (1.0f - vel_eff));
+        }
         float3 hist_final = mad(h_unclip_w, hist_ycocg - clipped_hist, clipped_hist);
         resolved_ycocg = mad(blend_w, hist_final - curr_blend, curr_blend);
     }

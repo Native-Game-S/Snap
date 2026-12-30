@@ -2226,6 +2226,8 @@ pub struct DlssInputs {
     pub exposure: Option<Texture>,
     pub output: Texture,
     pub render: (u32, u32),
+    pub depth_dims: (u32, u32),
+    pub mvec_dims: (u32, u32),
     pub upscale: (u32, u32),
     pub jitter: (f32, f32),
     pub mv_scale: (f32, f32),
@@ -2233,6 +2235,20 @@ pub struct DlssInputs {
     pub pre_exposure: f32,
     pub hdr: bool,
     pub reset: bool,
+}
+
+fn validate_dlss_input_dims(
+    render: (u32, u32),
+    depth: (u32, u32),
+    mvec: (u32, u32),
+    upscale: (u32, u32),
+) -> bool {
+    render.0 > 0
+        && render.1 > 0
+        && depth == render
+        && mvec == render
+        && upscale.0 >= render.0
+        && upscale.1 >= render.1
 }
 
 fn dlss_options(mode: u32, preset: DlssPreset, i: &DlssInputs) -> DlssOptions {
@@ -2306,11 +2322,28 @@ pub fn evaluate_dlss(i: &DlssInputs) -> bool {
 fn try_evaluate_dlss(i: &DlssInputs) -> Option<()> {
     let s = session()?;
     let d = s.dlss.as_ref()?;
-    if i.render.0 == 0
-        || i.render.1 == 0
-        || i.color.resource.is_null()
+    if i.color.resource.is_null()
+        || i.depth.resource.is_null()
+        || i.motion_vectors.resource.is_null()
         || i.output.resource.is_null()
     {
+        return None;
+    }
+    if !validate_dlss_input_dims(i.render, i.depth_dims, i.mvec_dims, i.upscale) {
+        static LOGGED_MISMATCH: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_MISMATCH.swap(true, Ordering::AcqRel) {
+            safety::log_line(&format!(
+                "[Streamline] ERROR: DLSS input dimension mismatch — refusing dispatch (color={}x{} depth={}x{} mvec={}x{} output={}x{})",
+                i.render.0,
+                i.render.1,
+                i.depth_dims.0,
+                i.depth_dims.1,
+                i.mvec_dims.0,
+                i.mvec_dims.1,
+                i.upscale.0,
+                i.upscale.1
+            ));
+        }
         return None;
     }
     let scale = (
@@ -2958,5 +2991,48 @@ mod tests {
         assert!(render_tracking_needed_impl(true, false, true, false, false));
         // Once ExecuteDeviceReset destroys DLSS context (`dlss_live = false`), tracking stops.
         assert!(!render_tracking_needed_impl(true, false, false, false, false));
+    }
+
+    #[test]
+    fn dlss_input_dims_validation_rejects_mismatched_depth_or_mvec() {
+        // Consistent 16:10 Balanced (1506x940 -> 2560x1600) and 16:9 Balanced (1506x846 -> 2560x1440)
+        assert!(validate_dlss_input_dims(
+            (1506, 940),
+            (1506, 940),
+            (1506, 940),
+            (2560, 1600)
+        ));
+        assert!(validate_dlss_input_dims(
+            (1506, 846),
+            (1506, 846),
+            (1506, 846),
+            (2560, 1440)
+        ));
+        // Exact failing 16:10 split signature: color/depth=1506x846, mvec=1506x940 -> MUST reject
+        assert!(!validate_dlss_input_dims(
+            (1506, 846),
+            (1506, 846),
+            (1506, 940),
+            (2560, 1440)
+        ));
+        // Depth mismatch or zero dims or output < render -> MUST reject
+        assert!(!validate_dlss_input_dims(
+            (1506, 846),
+            (1506, 940),
+            (1506, 846),
+            (2560, 1440)
+        ));
+        assert!(!validate_dlss_input_dims(
+            (0, 846),
+            (0, 846),
+            (0, 846),
+            (2560, 1440)
+        ));
+        assert!(!validate_dlss_input_dims(
+            (2560, 1600),
+            (2560, 1600),
+            (2560, 1600),
+            (2560, 1440)
+        ));
     }
 }

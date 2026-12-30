@@ -135,6 +135,7 @@ pub fn flush_platform_input_on_exit(reason_code: u32) {
     crate::buffer::d1_audit::flush_summary();
     crate::mem_support::d2_audit::flush_summary();
     crate::cmdlist::log_t2_upscale_summary();
+    crate::cmdlist::log_t1_material_depth_summary();
     crate::fsr::log_summary();
     crate::framegen::shutdown_and_log_summary("exit");
     type FnFlush = extern "system" fn(u32);
@@ -1295,6 +1296,175 @@ const RVA_ENG_RENDER_W: usize = 0x099f_ecf8;
 const RVA_ENG_RENDER_H: usize = 0x099f_ecfc;
 const RVA_ENG_MAX_RENDER_W: usize = 0x08fd_c558;
 const RVA_ENG_MAX_RENDER_H: usize = 0x08fd_c55c;
+const RVA_RAGE_HEAP_ALLOC: usize = 0x04f9_7130;
+const RVA_RAGE_SC_DIM_W: usize = 0x075e_6fe0;
+const RVA_RAGE_SC_DIM_H: usize = 0x075e_6fe4;
+const RVA_RAGE_G_SC_W: usize = 0x0a94_38cc;
+const RVA_RAGE_G_SC_H: usize = 0x0a94_38d0;
+const RVA_RAGE_ASPECT_RATIO: usize = 0x0a94_3960;
+
+/// Collects deduplicated, even-aligned PC display modes for RAGE's native output mode table
+/// (`0x05a38910`), ensuring non-16:9 panels (16:10 `2560x1600`, 21:9 `3440x1440`, etc.) and any
+/// configured custom resolution always match exactly in `FindClosestDisplayMode` (`0x05c46eb0`).
+fn collect_rage_display_modes(
+    enumerated: &[(u32, u32)],
+    active: (u32, u32),
+    desktop: Option<(u32, u32)>,
+) -> Vec<(u32, u32)> {
+    const BASELINE_MODES: [(u32, u32); 8] = [
+        (1280, 720),
+        (1664, 936),
+        (1920, 1080),
+        (1920, 1200),
+        (2560, 1440),
+        (2560, 1600),
+        (3440, 1440),
+        (3840, 2160),
+    ];
+    let mut modes = Vec::with_capacity(enumerated.len() + BASELINE_MODES.len() + 2);
+    let mut push_valid = |(w, h): (u32, u32)| {
+        let ew = w & !1;
+        let eh = h & !1;
+        if (640..=7680).contains(&ew) && (360..=4320).contains(&eh) {
+            modes.push((ew, eh));
+        }
+    };
+    for &m in enumerated {
+        push_valid(m);
+    }
+    for m in BASELINE_MODES {
+        push_valid(m);
+    }
+    if let Some(d) = desktop {
+        push_valid(d);
+    }
+    push_valid(active);
+    modes.sort_unstable();
+    modes.dedup();
+    modes
+}
+
+/// Replaces Xbox's hardcoded 5-mode 16:9 TV table builder (`0x05a38910`) at build time with real
+/// Windows PC display mode enumeration so RAGE's `CVideoSettings::PopulateSgaInitParams`
+/// (`0x01e0fb30 -> 0x05c46eb0`) never snaps 16:10 / 21:9 / custom PC resolutions back to 16:9.
+pub unsafe fn enum_display_modes_rage(adapter: *mut u8) {
+    if adapter.is_null() {
+        return;
+    }
+    let base = crate::big0::exe_base();
+    if base == 0 {
+        return;
+    }
+    let active = display_size();
+    let desktop = desktop_physical_size();
+    let (desk_w, desk_h) = desktop.unwrap_or(active);
+    let enumerated: Vec<(u32, u32)> = enumerate_dxgi_outputs_and_modes()
+        .into_iter()
+        .flat_map(|o| o.modes)
+        .collect();
+    let modes = collect_rage_display_modes(&enumerated, active, desktop);
+
+    const MODE_STRIDE: usize = 0x2c;
+    const DXGI_FMT_R8G8B8A8_UNORM: u8 = 0x1c;
+    let total_bytes = modes.len() * MODE_STRIDE;
+
+    unsafe {
+        // Exact adapter/output[0] header fields initialized by original 0x05a38910:
+        //   +0x154 = output count (1), +0x4cc = 1, +0x158..0x298 = output[0] (0x140 bytes).
+        *(adapter.add(0x154) as *mut u32) = 1;
+        *(adapter.add(0x4cc) as *mut u32) = 1;
+        std::ptr::write_bytes(adapter.add(0x158), 0, 0x140);
+
+        // output[0].DeviceName (WCHAR[32] at +0x158): "PC\0"
+        let name_ptr = adapter.add(0x158) as *mut u16;
+        *name_ptr.add(0) = b'P' as u16;
+        *name_ptr.add(1) = b'C' as u16;
+        *name_ptr.add(2) = 0;
+
+        // output[0].DesktopCoordinates (RECT at output+0x40 = adapter+0x198): (0, 0, desk_w, desk_h)
+        // Read by FindClosestDisplayMode Pass 3 (0x05c47036) & DisplayAdapter::vt[0] (0x02475ce1).
+        *(adapter.add(0x198) as *mut i32) = 0;
+        *(adapter.add(0x19c) as *mut i32) = 0;
+        *(adapter.add(0x1a0) as *mut i32) = desk_w as i32;
+        *(adapter.add(0x1a4) as *mut i32) = desk_h as i32;
+
+        // Allocate via RAGE's native heap allocator (0x04f97130) so DisplayAdapter::~DisplayAdapter
+        // (0x02475f1f -> 0x04d9c130) frees it cleanly on shutdown.
+        let rage_alloc: unsafe extern "C" fn(usize) -> *mut u8 =
+            std::mem::transmute(base + RVA_RAGE_HEAP_ALLOC);
+        let buf = if total_bytes > 0 {
+            rage_alloc(total_bytes)
+        } else {
+            std::ptr::null_mut()
+        };
+        if !buf.is_null() {
+            std::ptr::write_bytes(buf, 0, total_bytes);
+            for (i, &(w, h)) in modes.iter().enumerate() {
+                let entry = buf.add(i * MODE_STRIDE);
+                *(entry.add(0x00) as *mut u32) = w;
+                *(entry.add(0x04) as *mut u32) = h;
+                *(entry.add(0x08) as *mut u32) = 60;
+                *(entry.add(0x0c) as *mut u32) = 1;
+                *entry.add(0x10) = DXGI_FMT_R8G8B8A8_UNORM;
+            }
+            *(adapter.add(0x26c) as *mut u32) = modes.len() as u32;
+            *(adapter.add(0x288) as *mut *mut u8) = buf;
+        } else {
+            *(adapter.add(0x26c) as *mut u32) = 0;
+            *(adapter.add(0x288) as *mut *mut u8) = std::ptr::null_mut();
+        }
+    }
+    safety::log_line(&format!(
+        "[NativeDisplayModes] enumerated {} PC modes for RAGE output (active={}x{}, desktop={}x{})",
+        modes.len(),
+        active.0,
+        active.1,
+        desk_w,
+        desk_h
+    ));
+}
+
+/// Reads RAGE's live SwapChain dimensions (`SC_DIM` at `exe+0x075e6fe0/fe4`), returning `None`
+/// before `sga::Device::Init` (`0x02478481 -> 0x05eb24f0`) populates them.
+pub fn read_engine_swapchain_dims() -> Option<(u32, u32)> {
+    let base = crate::big0::exe_base();
+    if base == 0 {
+        return None;
+    }
+    let (w, h) = unsafe {
+        (
+            std::ptr::read_volatile((base + RVA_RAGE_SC_DIM_W) as *const u32),
+            std::ptr::read_volatile((base + RVA_RAGE_SC_DIM_H) as *const u32),
+        )
+    };
+    (w >= 640 && h >= 360).then_some((w, h))
+}
+
+/// Reads RAGE's live SwapChain global dimensions (`G_SC` at `exe+0x0a9438cc/d0`).
+pub fn read_engine_g_sc_dims() -> Option<(u32, u32)> {
+    let base = crate::big0::exe_base();
+    if base == 0 {
+        return None;
+    }
+    let (w, h) = unsafe {
+        (
+            std::ptr::read_volatile((base + RVA_RAGE_G_SC_W) as *const u32),
+            std::ptr::read_volatile((base + RVA_RAGE_G_SC_H) as *const u32),
+        )
+    };
+    (w >= 640 && h >= 360).then_some((w, h))
+}
+
+/// Reads RAGE's live rendered aspect ratio (`exe+0x0a943960`, set by `0x01e0fcc4`/`0x0224357a`/
+/// `0x01eb9b1b`), falling back to `None` when not yet initialized.
+pub fn read_engine_aspect_ratio() -> Option<f32> {
+    let base = crate::big0::exe_base();
+    if base == 0 {
+        return None;
+    }
+    let aspect = unsafe { std::ptr::read_volatile((base + RVA_RAGE_ASPECT_RATIO) as *const f32) };
+    (aspect.is_finite() && (0.5..=5.0).contains(&aspect)).then_some(aspect)
+}
 
 static LAST_ENG_3D_DIMS: AtomicU64 = AtomicU64::new(0);
 static ENG_3D_SIZE_CHANGES: AtomicU64 = AtomicU64::new(0);
@@ -1366,6 +1536,11 @@ pub fn log_render_1to1_verify(frame: u64, wf_cur: u64, stage: &str) {
         "RENDER_1TO1_VERIFY[{stage} f=#{frame} wf=#{wf_cur}]: output={ow}x{oh} 3d_render={rw}x{rh} 3d_max={mw}x{mh} main_3d_depth={depth_str} main_3d_color={q_w}x{q_h}(rts={c_cnt},fmts={c_fmts:?}) sub_2_3_targets({sub_w}x{sub_h})={} size_changes_in_3d={total_changes}",
         sub_d_cnt + sub_c_cnt
     ));
+    if dw_3d > 0 && q_w > 0 && (dw_3d != q_w || dh_3d != q_h) {
+        safety::log_line(&format!(
+            "WARN: RENDER_1TO1_VERIFY[{stage}] RenderGraph depth/color dimension split detected! main_3d_depth={dw_3d}x{dh_3d} != main_3d_color={q_w}x{q_h} (output={ow}x{oh})"
+        ));
+    }
 }
 
 /// Uncapped per-ID and per-(ID, resource-name) D3D12 Debug Layer error tracker
@@ -6387,5 +6562,34 @@ mod tests {
         assert!(!should_swallow_syscommand(0xF120)); // SC_RESTORE
         assert!(!should_swallow_syscommand(0xF010)); // SC_MOVE
         assert!(!should_swallow_syscommand(0xF000)); // SC_SIZE
+    }
+
+    #[test]
+    fn collect_rage_display_modes_includes_16_10_21_9_and_custom_resolutions() {
+        let modes = collect_rage_display_modes(
+            &[(1920, 1080), (2560, 1600), (2560, 1600), (1365, 767)],
+            (2560, 1600),
+            Some((2560, 1600)),
+        );
+        // Native 16:10 laptop panel, 21:9, and original 5 Xbox 16:9 modes must all exist verbatim
+        assert!(modes.contains(&(2560, 1600)));
+        assert!(modes.contains(&(1920, 1200)));
+        assert!(modes.contains(&(3440, 1440)));
+        assert!(modes.contains(&(1280, 720)));
+        assert!(modes.contains(&(1664, 936)));
+        assert!(modes.contains(&(1920, 1080)));
+        assert!(modes.contains(&(2560, 1440)));
+        assert!(modes.contains(&(3840, 2160)));
+        // Odd Win32 mode even-aligned and duplicates removed
+        assert!(modes.contains(&(1364, 766)));
+        let mut deduped = modes.clone();
+        deduped.sort_unstable();
+        deduped.dedup();
+        assert_eq!(modes, deduped);
+
+        // Arbitrary custom windowed/env resolution (e.g. 1600x1000) when Win32 list is empty
+        let custom = collect_rage_display_modes(&[], (1600, 1000), None);
+        assert!(custom.contains(&(1600, 1000)));
+        assert!(custom.contains(&(2560, 1600)));
     }
 }

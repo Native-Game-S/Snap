@@ -17,7 +17,6 @@
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -25,10 +24,12 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, 
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
-    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_TYPE_BUFFER,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BUFFER_BARRIER,
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0, D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -43,11 +44,13 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_TRANSITION_BARRIER,
     D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator,
     ID3D12CommandList, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList4,
     ID3D12GraphicsCommandList7, ID3D12Resource,
@@ -584,19 +587,44 @@ struct BlasGeomMetaArena {
 }
 unsafe impl Send for BlasGeomMetaArena {}
 
-struct InstMetaSlot {
-    dst_base_cpu: usize,
-    inst_gpu_va: u64,
-    cpu_u32: *mut u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InstMetaStagingEntry {
+    slot_idx: usize,
+    count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InstMetaCopyPlan {
+    primary_src_off: u64,
+    primary_bytes: u64,
+    tail_dst_off: u64,
+    tail_src_off: u64,
+    tail_bytes: u64,
+}
+
+struct TlasDefaultMeta {
+    res: ID3D12Resource,
     gpu_va: u64,
 }
-unsafe impl Send for InstMetaSlot {}
+unsafe impl Send for TlasDefaultMeta {}
 
 struct InstMetaRing {
-    slots: Vec<InstMetaSlot>,
-    cursor: usize,
+    /// Single persistent-mapped `UPLOAD` staging buffer:
+    /// slices `0..INST_META_RING_SLOTS` are sequential per-write staging slots (`256 KiB` each),
+    /// slice `INST_META_RING_SLOTS` is an immutable all-`0xFF` (`u32::MAX`) fallback slice.
+    upload_res: ID3D12Resource,
+    upload_cpu_u32: *mut u32,
+    empty_slice_off: u64,
     empty_fallback_gpu_va: u64,
-    tlas_to_inst_meta_va: FxHashMap<u64, u64>,
+    cursor: usize,
+    /// Maps RAGE's TLAS instance-desc buffer GPU VA -> latest sequential staging slice written
+    /// by `gta6_native_tlas_write_all_instances`.
+    inst_va_to_staging: FxHashMap<u64, InstMetaStagingEntry>,
+    /// 1:1 permanent local-VRAM `DEFAULT` `InstMeta` buffer per live TLAS `dest_va`.
+    /// Because its GPU VA is immutable for the TLAS's lifetime and updated on the GPU timeline
+    /// inside `gta6_native_cl_build_rtas` (`CopyBufferRegion`), parallel CL recording on `q=0`
+    /// (`CS_RaytraceVBuffer` etc.) and `q=2` (`BuildRTAS`) can never race or bind stale metadata.
+    tlas_default_meta: FxHashMap<u64, TlasDefaultMeta>,
 }
 unsafe impl Send for InstMetaRing {}
 
@@ -611,9 +639,58 @@ struct BlasMetaEntry {
 static BLAS_GEOM_META_ARENA: OnceLock<Mutex<Option<BlasGeomMetaArena>>> = OnceLock::new();
 static BLAS_META_OFF_MAP: OnceLock<RwLock<FxHashMap<u64, BlasMetaEntry>>> = OnceLock::new();
 static INST_META_RING: OnceLock<Mutex<Option<InstMetaRing>>> = OnceLock::new();
+static TLAS_META_VA_CACHE: OnceLock<RwLock<FxHashMap<u64, u64>>> = OnceLock::new();
+static EMPTY_INST_META_VA: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    static LAST_INST_META_SLOT: Cell<(usize, *mut u32)> = const { Cell::new((0, std::ptr::null_mut())) };
+#[inline]
+fn tlas_meta_va_cache() -> &'static RwLock<FxHashMap<u64, u64>> {
+    TLAS_META_VA_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+#[inline]
+fn alloc_staging_slot_index(cursor: &mut usize, cap: usize) -> usize {
+    let idx = *cursor % cap;
+    *cursor = cursor.wrapping_add(1);
+    idx
+}
+
+#[inline]
+fn inst_meta_copy_plan(
+    num_descs: u32,
+    staging: Option<InstMetaStagingEntry>,
+    empty_slice_off: u64,
+) -> InstMetaCopyPlan {
+    let total_elems = (num_descs as usize).min(INST_META_MAX_INSTANCES);
+    if total_elems == 0 {
+        return InstMetaCopyPlan {
+            primary_src_off: 0,
+            primary_bytes: 0,
+            tail_dst_off: 0,
+            tail_src_off: empty_slice_off,
+            tail_bytes: 0,
+        };
+    }
+    if let Some(st) = staging {
+        let valid_elems = (st.count as usize).min(total_elems);
+        let primary_src_off = (st.slot_idx as u64) * INST_META_SLOT_BYTES;
+        let primary_bytes = (valid_elems as u64) * 4;
+        let tail_elems = total_elems.saturating_sub(valid_elems);
+        InstMetaCopyPlan {
+            primary_src_off,
+            primary_bytes,
+            tail_dst_off: primary_bytes,
+            tail_src_off: empty_slice_off,
+            tail_bytes: (tail_elems as u64) * 4,
+        }
+    } else {
+        InstMetaCopyPlan {
+            primary_src_off: empty_slice_off,
+            primary_bytes: (total_elems as u64) * 4,
+            tail_dst_off: 0,
+            tail_src_off: empty_slice_off,
+            tail_bytes: 0,
+        }
+    }
 }
 
 #[inline]
@@ -644,48 +721,173 @@ fn ensure_blas_geom_meta_arena() -> &'static Mutex<Option<BlasGeomMetaArena>> {
     })
 }
 
+fn create_tlas_inst_meta_default_buf(
+    g: &device::NativeGpu,
+    tlas_va: u64,
+) -> Option<TlasDefaultMeta> {
+    let hp = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let rd = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: INST_META_SLOT_BYTES,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    unsafe {
+        g.device
+            .CreateCommittedResource(
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &rd,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut out,
+            )
+            .ok()?;
+    }
+    let res = out?;
+    if crate::diag_ar::prio_enabled() {
+        crate::diag_ar::maybe_prio(&g.device, &res, &hp, rd.Flags);
+    }
+    if crate::vram_ledger::enabled() {
+        crate::vram_ledger::track_resource(&g.device, &res, crate::vram_ledger::Cat::DxrRtas);
+    }
+    let gpu_va = unsafe { res.GetGPUVirtualAddress() };
+    if gpu_va == 0 {
+        return None;
+    }
+    if g.debug_enabled {
+        let name = format!("NativeDxr_TlasInstMeta_tlas{tlas_va:#x}_va{gpu_va:#x}");
+        let mut w: Vec<u16> = name.encode_utf16().collect();
+        w.push(0);
+        unsafe {
+            let _ = res.SetName(windows_core::PCWSTR(w.as_ptr()));
+        }
+    }
+    Some(TlasDefaultMeta { res, gpu_va })
+}
+
 fn ensure_inst_meta_ring() -> &'static Mutex<Option<InstMetaRing>> {
     INST_META_RING.get_or_init(|| {
-        let Some((_es, _eo, _ea, empty_cpu, empty_gpu, _erel)) =
-            buffer::alloc_upload_slab_raw(INST_META_SLOT_BYTES, 256)
-        else {
+        let Some(g) = device::gpu() else {
             return Mutex::new(None);
         };
-        unsafe {
-            std::ptr::write_bytes(empty_cpu as *mut u8, 0xFF, INST_META_SLOT_BYTES as usize);
+        let total_slices = (INST_META_RING_SLOTS + 1) as u64;
+        let total_bytes = total_slices * INST_META_SLOT_BYTES;
+        let hp = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let rd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: total_bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        let ok = unsafe {
+            g.device
+                .CreateCommittedResource(
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &rd,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut out,
+                )
+                .is_ok()
+        };
+        let Some(upload_res) = out.filter(|_| ok) else {
+            return Mutex::new(None);
+        };
+        if crate::vram_ledger::enabled() {
+            crate::vram_ledger::track_resource(
+                &g.device,
+                &upload_res,
+                crate::vram_ledger::Cat::DxrRtas,
+            );
         }
-        let mut slots = Vec::with_capacity(INST_META_RING_SLOTS);
-        for _ in 0..INST_META_RING_SLOTS {
-            let Some((_s, _o, _a, cptr, gva, _srel)) =
-                buffer::alloc_upload_slab_raw(INST_META_SLOT_BYTES, 256)
-            else {
-                break;
-            };
-            unsafe {
-                std::ptr::write_bytes(cptr as *mut u8, 0xFF, INST_META_SLOT_BYTES as usize);
-            }
-            slots.push(InstMetaSlot {
-                dst_base_cpu: 0,
-                inst_gpu_va: 0,
-                cpu_u32: cptr as *mut u32,
-                gpu_va: gva,
-            });
-        }
-        if slots.is_empty() {
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        if unsafe { upload_res.Map(0, None, Some(&mut mapped)) }.is_err() || mapped.is_null() {
             return Mutex::new(None);
         }
+        let base_va = unsafe { upload_res.GetGPUVirtualAddress() };
+        if base_va == 0 {
+            return Mutex::new(None);
+        }
+        if g.debug_enabled {
+            let name = format!("NativeDxr_InstMetaStagingRing_va{base_va:#x}");
+            let mut w: Vec<u16> = name.encode_utf16().collect();
+            w.push(0);
+            unsafe {
+                let _ = upload_res.SetName(windows_core::PCWSTR(w.as_ptr()));
+            }
+        }
+        unsafe {
+            std::ptr::write_bytes(mapped as *mut u8, 0xFF, total_bytes as usize);
+        }
+        let empty_slice_off = (INST_META_RING_SLOTS as u64) * INST_META_SLOT_BYTES;
+        let empty_fallback_gpu_va = base_va + empty_slice_off;
+        EMPTY_INST_META_VA.store(empty_fallback_gpu_va, Ordering::Release);
         safety::log_line(&format!(
-            "NativeDXR R-04 InstMeta companion ring allocated: {} slots ({:.1} MiB)",
-            slots.len(),
-            (slots.len() as f64 * INST_META_SLOT_BYTES as f64) / (1024.0 * 1024.0)
+            "NativeDXR R-04 InstMeta staging ring + per-TLAS DEFAULT backend initialized: {} slots ({:.2} MiB UPLOAD, gpu_va={base_va:#x})",
+            INST_META_RING_SLOTS,
+            (total_bytes as f64) / (1024.0 * 1024.0)
         ));
         Mutex::new(Some(InstMetaRing {
-            slots,
+            upload_res,
+            upload_cpu_u32: mapped as *mut u32,
+            empty_slice_off,
+            empty_fallback_gpu_va,
             cursor: 0,
-            empty_fallback_gpu_va: empty_gpu,
-            tlas_to_inst_meta_va: FxHashMap::default(),
+            inst_va_to_staging: FxHashMap::default(),
+            tlas_default_meta: FxHashMap::default(),
         }))
     })
+}
+
+fn ensure_tlas_default_meta(tlas_va: u64) -> Option<(ID3D12Resource, u64)> {
+    if tlas_va == 0 {
+        return None;
+    }
+    {
+        let guard = ensure_inst_meta_ring().lock();
+        let ring = guard.as_ref()?;
+        if let Some(ent) = ring.tlas_default_meta.get(&tlas_va) {
+            return Some((ent.res.clone(), ent.gpu_va));
+        }
+    }
+    let g = device::gpu()?;
+    let created = create_tlas_inst_meta_default_buf(g, tlas_va)?;
+    let mut guard = ensure_inst_meta_ring().lock();
+    let ring = guard.as_mut()?;
+    let entry = ring.tlas_default_meta.entry(tlas_va).or_insert(created);
+    let res = entry.res.clone();
+    let gpu_va = entry.gpu_va;
+    drop(guard);
+    tlas_meta_va_cache().write().insert(tlas_va, gpu_va);
+    Some((res, gpu_va))
 }
 
 #[inline]
@@ -707,16 +909,22 @@ pub fn blas_geom_meta_gpu_va() -> u64 {
 
 #[inline]
 pub fn tlas_inst_meta_gpu_va(tlas_va: u64) -> u64 {
-    let guard = ensure_inst_meta_ring().lock();
-    let Some(ring) = guard.as_ref() else {
-        return 0;
-    };
-    if tlas_va != 0
-        && let Some(&va) = ring.tlas_to_inst_meta_va.get(&tlas_va)
-    {
-        return va;
+    if tlas_va != 0 {
+        if let Some(&va) = tlas_meta_va_cache().read().get(&tlas_va) {
+            return va;
+        }
+        if let Some((_, va)) = ensure_tlas_default_meta(tlas_va) {
+            return va;
+        }
     }
-    ring.empty_fallback_gpu_va
+    let empty = EMPTY_INST_META_VA.load(Ordering::Acquire);
+    if empty != 0 {
+        return empty;
+    }
+    ensure_inst_meta_ring()
+        .lock()
+        .as_ref()
+        .map_or(0, |r| r.empty_fallback_gpu_va)
 }
 
 fn alloc_blas_meta_block(arena: &mut BlasGeomMetaArena, size: u32) -> Option<u32> {
@@ -1368,45 +1576,172 @@ fn clone_blas_geom_meta(src_off: u32, src_bytes: u32) -> (u32, u32) {
     (dst_off, src_bytes)
 }
 
-fn resolve_inst_meta_cpu_ptr(dst_base_cpu: usize, inst_gpu_va: u64) -> *mut u32 {
-    let cached = LAST_INST_META_SLOT.with(|c| c.get());
-    if cached.0 == dst_base_cpu && !cached.1.is_null() {
-        return cached.1;
-    }
+fn alloc_inst_meta_staging_slot() -> (usize, *mut u32) {
     let mut guard = ensure_inst_meta_ring().lock();
     let Some(ring) = guard.as_mut() else {
-        return std::ptr::null_mut();
+        return (0, std::ptr::null_mut());
     };
-    if let Some(slot) = ring.slots.iter_mut().find(|s| s.dst_base_cpu == dst_base_cpu) {
-        if slot.inst_gpu_va == 0 && inst_gpu_va != 0 {
-            slot.inst_gpu_va = inst_gpu_va;
-        }
-        let p = slot.cpu_u32;
-        LAST_INST_META_SLOT.with(|c| c.set((dst_base_cpu, p)));
-        return p;
-    }
-    let idx = ring.cursor % ring.slots.len();
-    ring.cursor = ring.cursor.wrapping_add(1);
-    let slot = &mut ring.slots[idx];
-    slot.dst_base_cpu = dst_base_cpu;
-    slot.inst_gpu_va = inst_gpu_va;
-    let p = slot.cpu_u32;
-    LAST_INST_META_SLOT.with(|c| c.set((dst_base_cpu, p)));
-    p
+    let idx = alloc_staging_slot_index(&mut ring.cursor, INST_META_RING_SLOTS);
+    let ptr = unsafe { ring.upload_cpu_u32.add(idx * INST_META_MAX_INSTANCES) };
+    (idx, ptr)
 }
 
-fn bind_tlas_to_inst_meta(tlas_va: u64, inst_va: u64) {
+fn publish_inst_meta_staging_slot(inst_gpu_va: u64, slot_idx: usize, count: u32) {
+    if inst_gpu_va == 0 {
+        return;
+    }
     let mut guard = ensure_inst_meta_ring().lock();
-    let Some(ring) = guard.as_mut() else {
+    if let Some(ring) = guard.as_mut() {
+        ring.inst_va_to_staging
+            .insert(inst_gpu_va, InstMetaStagingEntry { slot_idx, count });
+    }
+}
+
+fn copy_tlas_inst_meta_on_cl(
+    cl: &ID3D12GraphicsCommandList,
+    tlas_va: u64,
+    inst_va: u64,
+    num_descs: u32,
+) {
+    if tlas_va == 0 || num_descs == 0 {
+        return;
+    }
+    let Some((dst_res, _)) = ensure_tlas_default_meta(tlas_va) else {
         return;
     };
-    if inst_va != 0
-        && let Some(slot) = ring.slots.iter().find(|s| s.inst_gpu_va == inst_va)
-    {
-        ring.tlas_to_inst_meta_va.insert(tlas_va, slot.gpu_va);
+    let (upload_res, plan) = {
+        let guard = ensure_inst_meta_ring().lock();
+        let Some(ring) = guard.as_ref() else {
+            return;
+        };
+        let staging = if inst_va != 0 {
+            ring.inst_va_to_staging.get(&inst_va).copied()
+        } else {
+            None
+        };
+        let plan = inst_meta_copy_plan(num_descs, staging, ring.empty_slice_off);
+        (ring.upload_res.clone(), plan)
+    };
+    if plan.primary_bytes == 0 && plan.tail_bytes == 0 {
+        return;
+    }
+    if let Ok(cl7) = cl.cast::<ID3D12GraphicsCommandList7>() {
+        let pre_bb = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+            pResource: std::mem::ManuallyDrop::new(Some(dst_res.clone())),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let pre_grp = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &pre_bb,
+            },
+        };
+        unsafe {
+            cl7.Barrier(std::slice::from_ref(&pre_grp));
+        }
+        drop(std::mem::ManuallyDrop::into_inner(pre_bb.pResource));
+
+        unsafe {
+            if plan.primary_bytes > 0 {
+                cl.CopyBufferRegion(
+                    &dst_res,
+                    0,
+                    &upload_res,
+                    plan.primary_src_off,
+                    plan.primary_bytes,
+                );
+            }
+            if plan.tail_bytes > 0 {
+                cl.CopyBufferRegion(
+                    &dst_res,
+                    plan.tail_dst_off,
+                    &upload_res,
+                    plan.tail_src_off,
+                    plan.tail_bytes,
+                );
+            }
+        }
+
+        let post_bb = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            pResource: std::mem::ManuallyDrop::new(Some(dst_res)),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let post_grp = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &post_bb,
+            },
+        };
+        unsafe {
+            cl7.Barrier(std::slice::from_ref(&post_grp));
+        }
+        drop(std::mem::ManuallyDrop::into_inner(post_bb.pResource));
     } else {
-        ring.tlas_to_inst_meta_va
-            .insert(tlas_va, ring.empty_fallback_gpu_va);
+        let pre_bar = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(dst_res.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COMMON,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
+                }),
+            },
+        };
+        unsafe {
+            cl.ResourceBarrier(std::slice::from_ref(&pre_bar));
+            if plan.primary_bytes > 0 {
+                cl.CopyBufferRegion(
+                    &dst_res,
+                    0,
+                    &upload_res,
+                    plan.primary_src_off,
+                    plan.primary_bytes,
+                );
+            }
+            if plan.tail_bytes > 0 {
+                cl.CopyBufferRegion(
+                    &dst_res,
+                    plan.tail_dst_off,
+                    &upload_res,
+                    plan.tail_src_off,
+                    plan.tail_bytes,
+                );
+            }
+        }
+        let pre_tr = std::mem::ManuallyDrop::into_inner(unsafe { pre_bar.Anonymous.Transition });
+        drop(std::mem::ManuallyDrop::into_inner(pre_tr.pResource));
+
+        let post_bar = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(dst_res)),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                    StateAfter: D3D12_RESOURCE_STATE_COMMON,
+                }),
+            },
+        };
+        unsafe {
+            cl.ResourceBarrier(std::slice::from_ref(&post_bar));
+        }
+        let post_tr = std::mem::ManuallyDrop::into_inner(unsafe { post_bar.Anonymous.Transition });
+        drop(std::mem::ManuallyDrop::into_inner(post_tr.pResource));
     }
 }
 
@@ -1732,8 +2067,15 @@ fn real_free_rtas_va(addr: u64) -> bool {
     let _ = fast_set_blas_meta_off(addr, u32::MAX);
     if let Some(old) = blas_meta_off_map().write().remove(&addr) {
         retire_blas_meta_block(old.off, old.bytes);
-    } else if let Some(ring) = ensure_inst_meta_ring().lock().as_mut() {
-        ring.tlas_to_inst_meta_va.remove(&addr);
+    } else {
+        tlas_meta_va_cache().write().remove(&addr);
+        if let Some(old_meta) = ensure_inst_meta_ring()
+            .lock()
+            .as_mut()
+            .and_then(|ring| ring.tlas_default_meta.remove(&addr))
+        {
+            retire::enqueue_resource(old_meta.res);
+        }
     }
     match entry {
         RtasLiveAlloc::Slab {
@@ -4113,7 +4455,7 @@ pub unsafe extern "C" fn gta6_native_tlas_write_all_instances(
     } else {
         0
     };
-    let meta_cpu = resolve_inst_meta_cpu_ptr(dst_base as usize, inst_gpu_va);
+    let (staging_slot_idx, meta_cpu) = alloc_inst_meta_staging_slot();
     let empty_blas = empty_blas_va();
 
     let slab_cnt = FAST_RTAS_SLAB_COUNT.load(Ordering::Acquire).min(MAX_FAST_RTAS_SLABS);
@@ -4185,6 +4527,9 @@ pub unsafe extern "C" fn gta6_native_tlas_write_all_instances(
             }
         }
         out_idx += 1;
+    }
+    if !meta_cpu.is_null() {
+        publish_inst_meta_staging_slot(inst_gpu_va, staging_slot_idx, out_idx);
     }
     if empty_writes > 0 {
         RTAS_EMPTY_INST_WRITES.fetch_add(empty_writes, Ordering::Relaxed);
@@ -4364,7 +4709,7 @@ pub unsafe extern "C" fn gta6_native_cl_build_rtas(
         (0, 0)
     };
     let mut built = 0u64;
-    cmdlist::with_cl4(cmd_list, |_cl, cl4| {
+    cmdlist::with_cl4(cmd_list, |cl, cl4| {
         let trace_pend_in = if crate::vram_ledger::enabled() {
             crate::vram_ledger::game_pending()
         } else {
@@ -4425,7 +4770,7 @@ pub unsafe extern "C" fn gta6_native_cl_build_rtas(
             } else {
                 0
             };
-            bind_tlas_to_inst_meta(dest_va, inst_va);
+            copy_tlas_inst_meta_on_cl(cl, dest_va, inst_va, bd.Inputs.NumDescs);
         } else if (bd.Inputs.Flags.0 & 0x20) == 0 {
             if (bd.Inputs.Flags.0 & 0x01) == 0 {
                 RTAS_CNT_STATIC_BUILD.fetch_add(1, Ordering::Relaxed);
@@ -4985,5 +5330,56 @@ mod tests {
         bvh_wb_trim_tail(&mut fl, &mut cur);
         assert_eq!(cur, 0);
         assert!(fl.is_empty());
+    }
+
+    #[test]
+    fn inst_meta_staging_ring_is_strictly_sequential_and_copy_plan_exact() {
+        // Sequential staging allocation guarantees >12 frames before slot reuse (never overwrites
+        // an in-flight double-buffered TLAS instance slot on CPU).
+        let mut cursor = 0usize;
+        let seen: Vec<usize> = (0..INST_META_RING_SLOTS)
+            .map(|_| alloc_staging_slot_index(&mut cursor, INST_META_RING_SLOTS))
+            .collect();
+        assert_eq!(seen, (0..INST_META_RING_SLOTS).collect::<Vec<_>>());
+        assert_eq!(alloc_staging_slot_index(&mut cursor, INST_META_RING_SLOTS), 0);
+
+        let empty_off = (INST_META_RING_SLOTS as u64) * INST_META_SLOT_BYTES;
+
+        // 0-instance TLAS: skip GPU copy completely.
+        let p0 = inst_meta_copy_plan(
+            0,
+            Some(InstMetaStagingEntry { slot_idx: 3, count: 0 }),
+            empty_off,
+        );
+        assert_eq!(p0.primary_bytes, 0);
+        assert_eq!(p0.tail_bytes, 0);
+
+        // Normal TLAS build: exact primary copy from staging slice, 0 tail.
+        let p_norm = inst_meta_copy_plan(
+            5278,
+            Some(InstMetaStagingEntry { slot_idx: 7, count: 5278 }),
+            empty_off,
+        );
+        assert_eq!(p_norm.primary_src_off, 7 * INST_META_SLOT_BYTES);
+        assert_eq!(p_norm.primary_bytes, 5278 * 4);
+        assert_eq!(p_norm.tail_bytes, 0);
+
+        // Unmatched inst_va fallback: fill num_descs from immutable all-0xFF slice.
+        let p_miss = inst_meta_copy_plan(128, None, empty_off);
+        assert_eq!(p_miss.primary_src_off, empty_off);
+        assert_eq!(p_miss.primary_bytes, 128 * 4);
+        assert_eq!(p_miss.tail_bytes, 0);
+
+        // Defensive short-staging tail fill + clamp to INST_META_MAX_INSTANCES.
+        let p_short = inst_meta_copy_plan(
+            (INST_META_MAX_INSTANCES + 500) as u32,
+            Some(InstMetaStagingEntry { slot_idx: 2, count: 100 }),
+            empty_off,
+        );
+        assert_eq!(p_short.primary_src_off, 2 * INST_META_SLOT_BYTES);
+        assert_eq!(p_short.primary_bytes, 100 * 4);
+        assert_eq!(p_short.tail_dst_off, 100 * 4);
+        assert_eq!(p_short.tail_src_off, empty_off);
+        assert_eq!(p_short.tail_bytes, ((INST_META_MAX_INSTANCES - 100) as u64) * 4);
     }
 }

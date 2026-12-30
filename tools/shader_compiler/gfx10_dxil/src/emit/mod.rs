@@ -100,6 +100,7 @@ pub(crate) mod trailmap_stochastic_round;
 mod typed_int;
 pub(crate) mod weathering_stochastic_round;
 pub(crate) mod windnew_wake_dt;
+pub(crate) mod t1_material_depth;
 mod t2_depth_upscale;
 mod threading;
 #[cfg(windows)]
@@ -126,6 +127,10 @@ pub use sampler::StaticSampler;
 pub use lower::{set_fold_1d_x4, set_host_max_wave};
 pub(crate) use lower::host_max_wave;
 pub use rect::rect_list_gs;
+pub use t1_material_depth::{
+    T1_CS_GEN_MAT_MASKS_KEY, T1_CS_MAT_TILES_INIT_KEY, T1_PS_MATERIAL_DEPTH_KEY, T1StripRule,
+    build_t1_material_depth_ps, with_t1_strip_rule,
+};
 pub use t2_depth_upscale::{
     T2_CS_DEPTH_UPSCALE_KEY, T2_PS_DEPTH_UPSCALE_KEY, build_t2_depth_upscale_ps,
 };

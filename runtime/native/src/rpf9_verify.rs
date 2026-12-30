@@ -253,23 +253,51 @@ fn manifest() -> &'static FxHashMap<String, [u8; 32]> {
     })
 }
 
-fn normalize_root_rel_path(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/").to_ascii_lowercase();
-    let assets_prefix = std::env::var("GTA6_ASSETS_DIR")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
-        });
+fn strip_dir_prefix_ci(path_norm: &str, dir_raw: &str) -> Option<String> {
+    let mut ad = dir_raw
+        .trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(dir_raw.trim())
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    while ad.ends_with('/') {
+        ad.pop();
+    }
+    if ad.is_empty() {
+        return None;
+    }
+    if path_norm == ad {
+        return Some(String::new());
+    }
+    let with_slash = format!("{ad}/");
+    path_norm
+        .strip_prefix(&with_slash)
+        .map(|rest| rest.to_string())
+}
+
+fn normalize_root_rel_path_with_roots(
+    raw: &str,
+    assets_prefix: Option<&str>,
+    source_ro_prefix: Option<&str>,
+) -> String {
+    let trimmed = raw.trim();
+    let stripped_ext = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\"))
+        .unwrap_or(trimmed);
+    let mut s = stripped_ext.replace('\\', "/").to_ascii_lowercase();
+    let mut stripped_root = false;
     if let Some(assets_dir) = assets_prefix {
-        let mut ad = assets_dir.trim().replace('\\', "/").to_ascii_lowercase();
-        while ad.ends_with('/') {
-            ad.pop();
+        if let Some(rel) = strip_dir_prefix_ci(&s, assets_dir) {
+            s = rel;
+            stripped_root = true;
         }
-        if !ad.is_empty() && s.starts_with(&ad) {
-            s = s[ad.len()..].to_string();
+    }
+    if !stripped_root {
+        if let Some(source_ro_dir) = source_ro_prefix {
+            if let Some(rel) = strip_dir_prefix_ci(&s, source_ro_dir) {
+                s = rel;
+            }
         }
     }
     if let Some((scheme, rest)) = s.split_once(":/") {
@@ -301,6 +329,25 @@ fn normalize_root_rel_path(raw: &str) -> String {
         }
     }
     s
+}
+
+fn normalize_root_rel_path(raw: &str) -> String {
+    let assets_prefix = std::env::var("GTA6_ASSETS_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+        });
+    let source_ro_prefix = std::env::var("GTA6_SOURCE_RO_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    normalize_root_rel_path_with_roots(
+        raw,
+        assets_prefix.as_deref(),
+        source_ro_prefix.as_deref(),
+    )
 }
 
 /// Reconstructs the canonical archive relative path (`data.rpf`, `textures.rpf@0x18e000`, etc.)
@@ -498,5 +545,51 @@ pub unsafe fn verify_toc_or_rsa(toc_view: *const u8, caller_packfile: *const u8)
             "ERROR: RPF9 original RSA-2048 verification (0x028ce530) FAILED (#{n}) for '{key_display}' — refusing mount!"
         ));
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_both_assets_dir_and_source_ro_dir_to_identical_rpf9_keys() {
+        let assets = Some(r"D:\pc_install\assets");
+        let src_same = Some(r"D:\xbox_ro_source");
+        let src_cross = Some(r"E:\external_ro_source\");
+
+        assert_eq!(
+            normalize_root_rel_path_with_roots(r"D:\pc_install\assets\audio.rpf", assets, src_same),
+            "audio.rpf"
+        );
+        assert_eq!(
+            normalize_root_rel_path_with_roots(r"D:\xbox_ro_source\audio.rpf", assets, src_same),
+            "audio.rpf"
+        );
+        assert_eq!(
+            normalize_root_rel_path_with_roots(
+                r"\\?\E:\external_ro_source\pack\core_bvh4\core_bvh4.rpf",
+                assets,
+                src_cross
+            ),
+            "pack/core_bvh4/core_bvh4.rpf"
+        );
+        assert_eq!(
+            normalize_root_rel_path_with_roots(
+                r"E:/external_ro_source/pack/story000_bvh4/story000_bvh4.rpf",
+                assets,
+                src_cross
+            ),
+            "pack/story000_bvh4/story000_bvh4.rpf"
+        );
+        // Strict boundary: a sibling folder sharing a string prefix must NOT be stripped.
+        assert_eq!(
+            normalize_root_rel_path_with_roots(
+                r"D:\xbox_ro_source_other\audio.rpf",
+                assets,
+                src_same
+            ),
+            "d:/xbox_ro_source_other/audio.rpf"
+        );
     }
 }

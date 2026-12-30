@@ -1,6 +1,6 @@
 # NVIDIA DLSS / DLSS Frame Generation / Reflex 原生接入说明
 
-> 核心贡献者：[@ENiGMiST4X](https://github.com/ENiGMiST4X)（PR `Native-Game-S/doomsday#7`，`Co-authored-by: ENiGMiST4X <365728740+ENiGMiST4X@users.noreply.github.com>`）；项目在其工作基础上按 [AGENTS.md](../../AGENTS.md) 完成了部分架构适配（零桥、零 FFX 翻译、默认 3-OFF 零开销、按需惰性初始化、游戏原生「画质 → 超分」同页配置）。
+> 原始贡献者与致谢：`ENiGMiST4X`（`Native-Game-S/doomsday#7`，`Co-authored-by: ENiGMiST4X <365728740+ENiGMiST4X@users.noreply.github.com>`）完成了原生 NVIDIA DLSS / DLAA / DLSS-G / Reflex 集成核心方案；本仓在此基础上按 [AGENTS.md](../../AGENTS.md) 进一步重构为**零桥、零 FFX 翻译、默认 3-OFF 零开销、按需惰性初始化、游戏原生「图形 → 超分」同页配置**。
 
 ## 1. 架构设计（零运行时桥 / 零 FFX 翻译）
 
