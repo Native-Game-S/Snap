@@ -6302,7 +6302,7 @@ namespace GTA6Launcher {
             return manifestEntries;
         }
 
-        private SpaceBudgetPlan BuildCurrentBudgetPlan(bool allowLiveCowProbe) {
+        internal SpaceBudgetPlan BuildCurrentBudgetPlan(bool allowLiveCowProbe, string sourceDirOverride = null) {
             bool[] pending = new bool[9];
             bool anyDone = false;
             bool allDone = true;
@@ -6328,7 +6328,11 @@ namespace GTA6Launcher {
                 scen = InstallScenarioKind.ResumeInterrupted;
             }
 
-            string srcRaw = (_txtSource != null ? (_txtSource.Text ?? "").Trim() : "");
+            string srcRaw = sourceDirOverride != null
+                ? sourceDirOverride.Trim()
+                : ((_txtSource != null && _txtSource.Dispatcher != null && _txtSource.Dispatcher.CheckAccess())
+                    ? (_txtSource.Text ?? "").Trim()
+                    : "");
             bool sameLauncherOut = string.Equals(NormalizeDirPath(_rootDir), NormalizeDirPath(_outputDir), StringComparison.OrdinalIgnoreCase);
 
             bool existingRoActive = HasActiveRoReuseManifestStatic(_buildDir);
@@ -8497,8 +8501,9 @@ namespace GTA6Launcher {
             int preCleanCnt;
             CleanupStaleConversionFilesStatic(_assetsDir, _buildDir, _rootDir, wave, true, out preCleanCnt, AppendLog);
 
-            // Multi-volume pre-flight budget check (and live CoW probe only when opt-in Space-Saving mode is enabled)
-            SpaceBudgetPlan preflightPlan = BuildCurrentBudgetPlan(_spaceSavingInstall);
+            // Multi-volume pre-flight budget check (and live CoW probe only when opt-in Space-Saving mode is enabled).
+            // Pass UI-captured srcDir explicitly because RunPipeline runs on _workerThread (non-UI thread).
+            SpaceBudgetPlan preflightPlan = BuildCurrentBudgetPlan(_spaceSavingInstall, srcDir);
             _lastBudgetPlan = preflightPlan;
             if (preflightPlan != null && preflightPlan.OutputVolume != null) {
                 AppendLog(LauncherStrings.F("log.disk.mode",

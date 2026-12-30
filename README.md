@@ -4,7 +4,7 @@
 
 > **项目定位**：`doomsday` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.1.4`）**：**大版本更新（架构纯原生清零里程碑 + 59 支双波洁净室着色器 + 可选省 ~57.5 GiB 只读复用）** —— ① **运行时桥特征标记全面清零（`5 -> 0`，R2 剩余 `1 -> 0`）**：彻底拆除最后一个运行时桥 `DepthUavBlitter` / `DepthCompanion`，改为离线剥离 + 纯原生 SM 6.6 `PS_T1MaterialDepth` 直写 DSV；② **洁净室 HLSL 源码着色器扩容至 59 支（W64 + W32 双波启用）**：新增 25 支 GBuffer 材质 PS 与 9 支延迟光照 `TL_PS_*`，RX 9070 2560×1440 1:1 默认最高画质市中心 30 秒稳态达 **`15.16 ms / 65.98 fps`**（`>33.3 ms = 0`、`fg_fresh_pso = 0`、`d3d12_errors = 0`）；③ **可选 NTFS 原件只读复用（新装可省 ~57.50 GiB）**：默认关闭，原件永久原位只读、零修改、零硬链接/符号链接，支持同盘/跨盘 NTFS 复用 14 个原版 RPF9 并随时可一键恢复独立副本；④ **体验与首局修复**：修复非 16:9 显示器（16:10 / 21:9）分辨率枚举与宽高比、新增屏幕空间几何高光抗锯齿（SpecularAA）与远景细线稳定、修复键鼠瞄准误触掩体与强闯破门 R 键、补齐实驾 `S04` 冷 PSO 进离线清单（`106,698` 条）。`0.1.1–0.1.3b` 老用户升级自动跳过 Steps 1–5（约 290 GB），仅执行 Steps 6–8。详细说明见下方。
+> **当前状态（`0.1.4a`）**：**强制紧急热修（修复 `0.1.4` 启动器点击「开始转译/更新」立即崩溃，已全面下架破损 `0.1.4`；完整包含架构纯原生清零 + 59 支双波洁净室着色器 + 可选省 ~57.5 GiB 只读复用）** —— ① **启动器阻塞崩溃根治**：修复 `0.1.4` 后台转译线程直接读取 WPF 控件触发跨线程异常导致全卡新装/升级在 Step 1 前 100% 闪退的问题（已由真 WPF 后台线程回归单测锁死，已下载 `0.1.4` 的用户请立即点击「检查更新」或重新下载 `0.1.4a`）；② **运行时桥特征标记全面清零（`5 -> 0`，R2 剩余 `1 -> 0`）**：彻底拆除最后一个运行时桥 `DepthUavBlitter` / `DepthCompanion`，改为离线剥离 + 纯原生 SM 6.6 `PS_T1MaterialDepth` 直写 DSV；③ **洁净室 HLSL 源码着色器扩容至 59 支（W64 + W32 双波启用）**：新增 25 支 GBuffer 材质 PS 与 9 支延迟光照 `TL_PS_*`，RX 9070 2560×1440 1:1 默认最高画质市中心 30 秒稳态达 **`15.16 ms / 65.98 fps`**（`>33.3 ms = 0`、`fg_fresh_pso = 0`、`d3d12_errors = 0`）；④ **可选 NTFS 原件只读复用（新装省 ~57.50 GiB）与体验修复**：默认关闭、原件永久原位只读、随时一键恢复独立副本；同步修复非 16:9 显示器枚举、新增 SpecularAA、修复键鼠掩体与破门 R 键、补齐实驾 `S04` 冷 PSO（`106,698` 条）。`0.1.1–0.1.3b` 升级自动跳过 Steps 1–5（约 290 GB），仅执行 Steps 6–8。
 >
 > **开源声明（GNU GPL v3.0）**：本项目的**核心原生运行库源码（`runtime/native/`、`runtime/platform/`）与离线转译工具链源码（`tools/pe_relinker/`、`tools/rpf9_cooker/`、`tools/bink_cooker/`、`tools/pso_prewarm/`、`tools/shader_compiler/`、`tools/arch_guard/` 等）现已全面以 GNU GPL v3.0 开源**，欢迎任何人审阅源码、运行 `bridge_guard.py` 并自行从源码构建，独立验证“零运行时转发、零翻译、纯原生 D3D12”。
 > - GitHub 仓库：https://github.com/Native-Game-S/doomsday
@@ -52,9 +52,12 @@
 
 ---
 
-## 更新公告（`0.1.4`）
+## 更新公告（`0.1.4a`）
 
-### doomsday 0.1.4 更新（桥特征标记清零 + 59 支双波洁净室着色器 + 可选 NTFS 只读复用省 ~57.5 GiB + 显示/高光抗锯齿/键鼠/S04 PSO 修复）
+### doomsday 0.1.4a 强制更新（修复 `0.1.4` 启动器转译/升级跨线程崩溃 + 完整保留 `0.1.4` 全部纯原生大版本特性）
+
+- **紧急热修（`0.1.4a` 强制升级，原 `0.1.4` 已全面下架）**：
+  - 修复 `0.1.4` 启动器点击「开始转译 / 开始更新」后，后台转译线程直接访问 WPF 界面文本框触发 `Dispatcher.VerifyAccess` 跨线程异常导致全卡 100% 立即报错闪退的问题；所有已下载 `0.1.4` 的用户请立即在启动器点击「检查更新」升级至 `0.1.4a`，或重新下载 `0.1.4a` 压缩包覆盖。
 
 - **纯原生架构里程碑（R2-07 彻底拆除，桥特征标记 `5 -> 0`、R2 剩余 `1 -> 0`）**：
   - 彻底移除最后一个运行时桥 `DepthUavBlitter` / `DepthCompanion` / `InternalDsvHeap`，改为构建期离线剥离 `T1_DEPTH_UAV` 写入 + 原生 SM 6.6 `PS_T1MaterialDepth` 直接写入纯原生 DSV，并启用全量 `assert_no_dsv_uav` 门禁。
@@ -589,7 +592,7 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | **`doomsday-0.1.0`**（`seq=1055`，[`v0.1.0`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.0)） | `FB5FEC8BA516A7782FF6021E3F5A1AD321B458C21066439CB1F42522A1012754` | [`shader-compiler-3d13fd6`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-3d13fd6) | 新增 `sr_fullres.rs`（`gi=3` 全分辨率光追镜面反射修复，`BTreeSet` 确定性构建）与 NVIDIA 通用性能第 1 轮离线 `lane_pairs`/DXIL 优化及 `split_lds` 加固；全部 0.1.0 核心源码与首批 16 支洁净室 HLSL 源码着色器同步于 `main`/`source` 与 `v0.1.0`（GPL-3.0）。 |
 | `doomsday-0.1.1`~`0.1.2`（`seq=1083`~`1091`） | `F258E35C53328BD7A116C205C0A7455BF853AE3D9D7BE38E1B16CC18D8D6DF2D` | [`shader-compiler-afe7ad9`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-afe7ad9) | 离线修复 FSR/FG 8×8 暗块与泊松黑斑（BUG #30）及经典 RT 局部阴影，0.1.2 逐字节复用。 |
 | `doomsday-0.1.3`~`0.1.3b`（`seq=1122`~`1126`，[`v0.1.3b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.3b)） | `6345430FBAFF6FF385D2A94D27281383350400BD9D9E3BF0F1313C7035C65322` | [`shader-compiler-249288f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-249288f) | 离线修复车漆闪烁与 `GI=3` 水面反射，0.1.3a/0.1.3b 逐字节复用。 |
-| **`doomsday-0.1.4`**（`seq=1200`，[`v0.1.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4)） | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ae1bfb) | 新增 `t1_material_depth.rs`（R2-07 离线剥离 `T1_DEPTH_UAV` 并生成原生 SM 6.6 `PS_T1MaterialDepth`，运行时桥特征标记全面归零 `5 -> 0`）与 `opt.rs` 回归单测；全部 0.1.4 核心源码与 59 支洁净室 HLSL 着色器同步于 `main`/`source` 与 `v0.1.4`（GPL-3.0）。 |
+| **`doomsday-0.1.4a`**（`seq=1201`，[`v0.1.4a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4a)） | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ae1bfb) | 仅修复启动器跨线程崩溃（原 `0.1.4` 已下架），包内 `tools/shader_compiler.exe` 及全部原生 Rust 二进制与 `0.1.4` 逐字节一致；含 `t1_material_depth.rs`（桥特征标记清零 `5 -> 0`）与 59 支洁净室 HLSL 着色器（GPL-3.0）。 |
 
 ---
 
@@ -599,7 +602,7 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 .
 ├── Cargo.toml                        # 完整 11-crate Rust 工作区（runtime + 全部离线工具）
 ├── Cargo.lock                        # 锁定 Rust 依赖版本，支持离线/可复现构建
-├── VERSION                           # 当前语义化版本号（0.1.4）
+├── VERSION                           # 当前语义化版本号（0.1.4a）
 ├── COPYING                           # GNU GPL v3.0 完整正文
 ├── LICENSE                           # 组件许可边界总览（核心 GPL-3.0 / 启动器 MIT）
 ├── THIRD_PARTY_NOTICES.txt           # 第三方宽松许可与微软/AMD 可再分发组件声明

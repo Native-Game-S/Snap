@@ -4573,6 +4573,74 @@ namespace GTA6Launcher
             return "";
         }
 
+        private static void TestWorkerThreadBudgetPlanAnd014CanonicalSha(string workDir) {
+            Console.WriteLine("=== Regression: 0.1.4a Worker-Thread BuildCurrentBudgetPlan WPF Safety + 0.1.4 Cooker SHA ===");
+            // 1. 0.1.4 / 0.1.4a workspace rpf9_cooker & bink_cooker canonical SHA mapping (Steps 2-5 skip)
+            Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.T1MatDepth014Rpf9CookerSha256)
+                == LauncherForm.Legacy0018Rpf9CookerSha256,
+                "v014a_rpf9_cooker_sha_canonicalizes_to_legacy0018");
+            Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Rebuild014BinkCookerSha256)
+                == LauncherForm.LegacyByteIdenticalBinkCookerSha256,
+                "v014a_bink_cooker_sha_canonicalizes_to_legacy_bink");
+
+            // 2. Real STA WPF LauncherForm + real non-UI background thread calling BuildCurrentBudgetPlan
+            string xtDir = Path.Combine(workDir, "v014a_xthread");
+            string xtSrc = Path.Combine(xtDir, "src_ro");
+            string xtOut = Path.Combine(xtDir, "out_pc");
+            string xtLa = Path.Combine(xtDir, "localapp");
+            if (Directory.Exists(xtDir)) Directory.Delete(xtDir, true);
+            Directory.CreateDirectory(xtSrc);
+            Directory.CreateDirectory(xtOut);
+            Directory.CreateDirectory(xtLa);
+
+            string prevLa = Environment.GetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA");
+            Exception staErr = null;
+            var sta = new Thread(delegate() {
+                try {
+                    Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", xtLa);
+                    var form = new LauncherForm(xtSrc, xtOut, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                    try {
+                        Exception bgErr1 = null;
+                        Exception bgErr2 = null;
+                        bool bgWasNonUi = false;
+                        SpaceBudgetPlan bgPlanWithOverride = null;
+                        SpaceBudgetPlan bgPlanFallback = null;
+                        var bg = new Thread(delegate() {
+                            bgWasNonUi = !form.Dispatcher.CheckAccess();
+                            try {
+                                bgPlanWithOverride = form.BuildCurrentBudgetPlan(false, xtSrc);
+                            } catch (Exception ex) {
+                                bgErr1 = ex;
+                            }
+                            try {
+                                bgPlanFallback = form.BuildCurrentBudgetPlan(false);
+                            } catch (Exception ex) {
+                                bgErr2 = ex;
+                            }
+                        });
+                        bg.IsBackground = true;
+                        bg.Start();
+                        bg.Join(15000);
+                        Assert(bgWasNonUi && bgErr1 == null && bgPlanWithOverride != null && bgPlanWithOverride.OutputVolume != null,
+                            "v014a_worker_thread_budget_plan_with_override_no_dispatcher_exception",
+                            bgErr1 != null ? bgErr1.ToString() : "ok");
+                        Assert(bgWasNonUi && bgErr2 == null && bgPlanFallback != null && bgPlanFallback.OutputVolume != null,
+                            "v014a_worker_thread_budget_plan_defensive_checkaccess_no_exception",
+                            bgErr2 != null ? bgErr2.ToString() : "ok");
+                    } finally {
+                        form.Close();
+                    }
+                } catch (Exception ex) {
+                    staErr = ex;
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join(20000);
+            Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", prevLa);
+            Assert(staErr == null, "v014a_worker_thread_budget_plan_sta_clean", staErr != null ? staErr.ToString() : "");
+        }
+
         public static int Main(string[] args) {
             Console.OutputEncoding = Encoding.UTF8;
             if (args != null && args.Length > 0 && args[0] == "--step5-worker-double") {
@@ -4618,6 +4686,7 @@ namespace GTA6Launcher
             TestDiskCleanupAndDuplicateCookedGuard(workDir);
             TestPlayerDiskFootprintRound2(workDir);
             TestRound4NtfsRoReuseWiring(workDir);
+            TestWorkerThreadBudgetPlanAnd014CanonicalSha(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "LAUNCHER_REGRESSION_SUMMARY passed={0} failed={1}", _passed, _failed));

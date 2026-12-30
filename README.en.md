@@ -4,7 +4,7 @@
 
 > **What this is**: `doomsday` is an in-progress **native Windows D3D12 port**. No runtime compatibility layer or translator, no engine function hooks: the game executable is re-linked into a native program at build time, the console graphics platform layer is replaced wholesale with a native D3D12 implementation, and Xbox GFX10 shaders are translated offline by our own shader compiler to SM 6.6 DXIL (both Wave64 and Wave32 targets). Nothing is forwarded, translated, or emulated at runtime.
 >
-> **Status (`0.1.4`)**: **Major Native Milestone (Zero Runtime Bridge Markers + 59 Dual-Wave Clean-Room HLSL Shaders + Optional ~57.5 GiB NTFS RO Reuse)** — (1) **Zero Runtime Bridge Markers (`5 -> 0`, R2 remaining `1 -> 0`)**: removed the final runtime bridge (`DepthUavBlitter` / `DepthCompanion`) via offline `T1_DEPTH_UAV` stripping + native SM 6.6 `PS_T1MaterialDepth` writing directly to native DSV; (2) **59 Active Clean-Room HLSL Shaders (W64 + W32)**: added 25 GBuffer material PS (`nv_gbuf_clean25`) + 9 deferred tiled lighting `TL_PS_*` (`nv_lighting`) shaders; RX 9070 2560×1440 1:1 Series X default steady-state reaches **`15.16 ms / 65.98 fps`** (`>33.3 ms = 0`, `fg_fresh_pso = 0`, `d3d12_errors = 0`); (3) **Optional NTFS Read-Only Source Reuse (~57.50 GiB Saved on New Installs)**: opt-in (default OFF) same/cross-volume NTFS reuse of the 14 unmodified original RPF9 archives via build-time static IAT rewiring (0 runtime hooks, source permanently read-only & untouched, one-click revert to independent copy anytime); (4) **Display, Visual, KBM & S04 PSO Fixes**: fixed non-16:9 (16:10 / 21:9) display-mode enumeration & aspect ratio, added deferred screen-space SpecularAA & distant-line stability, fixed KBM aim-triggers-cover & kick-door `R`, and added S04 driving cold mesh PSOs to the shipped manifest (`106,698` rows). Upgrades from `0.1.1–0.1.3b` automatically skip Steps 1–5 (~290 GB) and only run Steps 6–8.
+> **Status (`0.1.4a`)**: **Mandatory Hotfix (Fixes `0.1.4` Launcher Crash on Convert/Upgrade; Broken `0.1.4` Pulled — Includes Full Zero-Bridge Milestone + 59 Dual-Wave Clean-Room HLSL Shaders + Optional ~57.5 GiB NTFS RO Reuse)** — (1) **Launcher Crash Fix**: fixed a cross-thread WPF `Dispatcher.VerifyAccess` crash in `0.1.4` when clicking Convert/Upgrade on all GPUs (locked by real STA+worker-thread regression tests; anyone on `0.1.4` must click **Check Updates** or re-download `0.1.4a`); (2) **Zero Runtime Bridge Markers (`5 -> 0`, R2 remaining `1 -> 0`)**: removed the final runtime bridge (`DepthUavBlitter` / `DepthCompanion`) via offline `T1_DEPTH_UAV` stripping + native SM 6.6 `PS_T1MaterialDepth` writing directly to native DSV; (3) **59 Active Clean-Room HLSL Shaders (W64 + W32)**: added 25 GBuffer material PS + 9 deferred tiled lighting `TL_PS_*` shaders; RX 9070 2560×1440 1:1 Series X default reaches **`15.16 ms / 65.98 fps`** (`>33.3 ms = 0`, `fg_fresh_pso = 0`, `d3d12_errors = 0`); (4) **Optional ~57.50 GiB NTFS RO Source Reuse & Quality Fixes**: opt-in read-only reuse of 14 unmodified RPF9s (zero source writes, one-click revert), plus non-16:9 display fix, SpecularAA, KBM aim/cover & kick-door `R` fix, and S04 driving cold mesh PSOs (`106,698` rows). Upgrades from `0.1.1–0.1.3b` skip Steps 1–5 (~290 GB).
 >
 > **Open-Source Release (GNU GPL v3.0)**: The **core native runtime source (`runtime/native/`, `runtime/platform/`) and full offline toolchain (`tools/pe_relinker/`, `tools/rpf9_cooker/`, `tools/bink_cooker/`, `tools/pso_prewarm/`, `tools/shader_compiler/`, `tools/arch_guard/`, etc.) are now open-source under GNU GPL v3.0**. Anyone can inspect the code, run `bridge_guard.py`, and build directly from source to independently verify our zero-forwarding, zero-translation native D3D12 architecture.
 > - GitHub: https://github.com/Native-Game-S/doomsday
@@ -52,9 +52,12 @@ This is the complete open-source repository for `doomsday` (a native Windows / D
 
 ---
 
-## Release Notes (`0.1.4`)
+## Release Notes (`0.1.4a`)
 
-### doomsday 0.1.4 Update (Zero Bridge Markers + 59 Dual-Wave Clean-Room HLSL Shaders + Optional ~57.5 GiB NTFS RO Reuse + Display / SpecularAA / KBM / S04 PSO Fixes)
+### doomsday 0.1.4a Mandatory Hotfix (Fixes `0.1.4` Launcher Worker-Thread Crash + Full `0.1.4` Native Release)
+
+- **Urgent Mandatory Hotfix (`0.1.4a` supersedes pulled `0.1.4`)**:
+  - Fixed a 100% crash in `0.1.4` when clicking **Start Convert / Upgrade**, caused by the background worker thread accessing a WPF textbox directly (`Dispatcher.VerifyAccess` `InvalidOperationException`). Broken `0.1.4` releases have been pulled across all mirrors — anyone who downloaded `0.1.4` must click **Check Updates** in the launcher or re-download `0.1.4a` immediately.
 
 - **Zero Runtime Bridge Milestone (`R2-07` Removed — Bridge Markers `5 -> 0`, R2 Remaining `1 -> 0`)**:
   - Removed the last remaining runtime bridge (`DepthUavBlitter` / `DepthCompanion` / `InternalDsvHeap`), replaced with build-time offline stripping of `T1_DEPTH_UAV` writes + native SM 6.6 `PS_T1MaterialDepth` writing straight to native DSV, with unconditional `assert_no_dsv_uav` enforcement.
@@ -589,7 +592,7 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 | **`doomsday-0.1.0`** (`seq=1055`, [`v0.1.0`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.0)) | `FB5FEC8BA516A7782FF6021E3F5A1AD321B458C21066439CB1F42522A1012754` | [`shader-compiler-3d13fd6`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-3d13fd6) | Added `sr_fullres.rs` (`gi=3` full-resolution RT specular reflections with deterministic `BTreeSet`), NVIDIA Generic Perf R1 offline `lane_pairs`/DXIL passes, and `split_lds` hardening; full 0.1.0 core source & first 16 clean-room HLSL shaders synced on `main`/`source` & `v0.1.0` (GPL-3.0). |
 | `doomsday-0.1.1`–`0.1.2` (`seq=1083`–`1091`) | `F258E35C53328BD7A116C205C0A7455BF853AE3D9D7BE38E1B16CC18D8D6DF2D` | [`shader-compiler-afe7ad9`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-afe7ad9) | Fixed FSR/FG 8×8 dark blocks & Poisson blotches (BUG #30) and classic RT local shadows offline; byte-identical in `0.1.2`. |
 | `doomsday-0.1.3`–`0.1.3b` (`seq=1122`–`1126`, [`v0.1.3b`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.3b)) | `6345430FBAFF6FF385D2A94D27281383350400BD9D9E3BF0F1313C7035C65322` | [`shader-compiler-249288f`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-249288f) | Fixed DXR/helper-lane car-paint flicker and `GI=3` water reflections offline; byte-identical in `0.1.3a`/`0.1.3b`. |
-| **`doomsday-0.1.4`** (`seq=1200`, [`v0.1.4`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4)) | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ae1bfb) | Added `t1_material_depth.rs` (`R2-07` offline `T1_DEPTH_UAV` stripping + native SM 6.6 `PS_T1MaterialDepth`, driving runtime bridge markers to `0`) and `opt.rs` regression tests; full 0.1.4 core source & 59 active clean-room HLSL shaders synced on `main`/`source` & `v0.1.4` (GPL-3.0). |
+| **`doomsday-0.1.4a`** (`seq=1201`, [`v0.1.4a`](https://github.com/Native-Game-S/doomsday/releases/tag/v0.1.4a)) | `109A04787BC0B4593AF5B56C04112C160D7F10DB62EF1BBA2F5D45D38BC148C9` | [`shader-compiler-7ae1bfb`](https://github.com/Native-Game-S/doomsday/tree/shader-compiler-7ae1bfb) | Launcher-only hotfix (broken `0.1.4` pulled); `tools/shader_compiler.exe` and all native Rust binaries are byte-identical to `0.1.4`, including `t1_material_depth.rs` (zero bridge markers) and 59 active clean-room HLSL shaders (GPL-3.0). |
 
 ---
 
@@ -599,14 +602,14 @@ Every distributed `tools/shader_compiler.exe` binary maps directly to an exact s
 .
 ├── Cargo.toml                        # Complete 11-crate Rust workspace (runtime + all offline tools)
 ├── Cargo.lock                        # Locked Rust dependencies for offline/reproducible builds
-├── VERSION                           # Current semantic version (0.1.0)
+├── VERSION                           # Current semantic version (0.1.4a)
 ├── COPYING                           # Full GNU GPL v3.0 license text
 ├── LICENSE                           # License overview & component boundaries (GPL-3.0 core / MIT launcher)
 ├── THIRD_PARTY_NOTICES.txt           # Third-party permissive & Microsoft/AMD redistributable notices
 ├── AGENTS.md                         # Zero-bridge native architecture rules & verification standards
 ├── README.md / README.en.md          # Bilingual documentation, build instructions & release history
 ├── mods_sdk/ / examples/             # GNU GPL v3.0: native Mod pure-C ABI header & sample mods
-├── shaders_src/                      # GNU GPL v3.0: clean-room HLSL source shaders (first 16 + manifest)
+├── shaders_src/                      # GNU GPL v3.0: clean-room HLSL source shaders (59 active + manifest)
 ├── runtime/                          # GNU GPL v3.0: core native runtime libraries
 │   ├── minidump.rs                   # BlackBox crash minidump helper
 │   ├── native/                       # doomsday_native.dll (D3D12 native graphics/memory/sync/DXR/OSD)
