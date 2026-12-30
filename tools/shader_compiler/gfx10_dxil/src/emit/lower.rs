@@ -7528,7 +7528,7 @@ impl<'a> Lower<'a> {
             let one = self.s.m.i32(1);
             let lim = self.s.m.i32(cap.min(1 << 16));
             let next = self.s.m.bin(lp, Bin::Add, cnt, one);
-            let over = self.s.m.cmp(lp, pred::UGE, next, lim);
+            let over = self.s.m.cmp(lp, pred::IUGE, next, lim);
             self.s.m.set_phi(cnt, vec![(zero, pre), (next, lp)]);
             done = self.s.m.bin(lp, Bin::Or, done, over);
         }

@@ -34,8 +34,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Rmw, Term, Ty, TypeDef, V, for_each_operand,
+    pred, successors,
 };
 
 /// Dead-code elimination.
@@ -625,6 +625,243 @@ impl Module {
             }
             self.blocks[b].body = new_body;
         }
+    }
+
+    /// If `v` is a runtime (non-constant) 32-bit two's-complement negation of
+    /// `x`, returns `Some(x)`:
+    /// - `sub i32 0, %x`
+    /// - `mul i32 %x, -1` / `mul i32 -1, %x`
+    /// - `add i32 (xor i32 %x, -1), 1` (either operand order on `add` / `xor`)
+    fn match_i32_negation(&self, v: V) -> Option<V> {
+        if self.int_value(v).is_some() {
+            return None;
+        }
+        let V::Inst(id) = v else {
+            return None;
+        };
+        let is_zero = |x: V| self.int_value(x).is_some_and(|k| k as u32 == 0);
+        let is_one = |x: V| self.int_value(x).is_some_and(|k| k as u32 == 1);
+        let is_neg_one = |x: V| self.int_value(x).is_some_and(|k| k as u32 == u32::MAX);
+        let bitnot_of = |cand: V| -> Option<V> {
+            let (Bin::Xor, c, d) = self.bin_operands(cand)? else {
+                return None;
+            };
+            if is_neg_one(c) && self.int_value(d).is_none() {
+                Some(d)
+            } else if is_neg_one(d) && self.int_value(c).is_none() {
+                Some(c)
+            } else {
+                None
+            }
+        };
+        match self.insts[id as usize].op {
+            Op::Bin(Bin::Sub, a, b) | Op::BinStrict(Bin::Sub, a, b) => {
+                if is_zero(a) && self.int_value(b).is_none() {
+                    Some(b)
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) | Op::BinStrict(Bin::Mul, a, b) => {
+                if is_neg_one(a) && self.int_value(b).is_none() {
+                    Some(b)
+                } else if is_neg_one(b) && self.int_value(a).is_none() {
+                    Some(a)
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Add, a, b) | Op::BinStrict(Bin::Add, a, b) => {
+                if is_one(a) {
+                    bitnot_of(b)
+                } else if is_one(b) {
+                    bitnot_of(a)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// NVIDIA Blackwell (RTX 50-series Windows D3D12 drivers 617.42–621.40)
+    /// compiler `E_OUTOFMEMORY (0x8007000E)` guard (GH #6-B):
+    ///
+    /// Native Windows NVIDIA D3D12 drivers deterministically reject LDS
+    /// (`addrspace(3)`) `atomicrmw sub` and `atomicrmw add` with a runtime
+    /// negated operand (`0 - x`, `x * -1`, `~x + 1`) during pipeline creation
+    /// even when `dxil.dll` validates cleanly and tens of GiB of RAM are free.
+    ///
+    /// Rewrites:
+    /// - `atomicrmw sub i32 addrspace(3)* %p, <const k>` ->
+    ///   `atomicrmw add i32 addrspace(3)* %p, <0 - k>` (zero-overhead exact
+    ///   two's-complement identity).
+    /// - `atomicrmw sub i32 addrspace(3)* %p, %x` (non-constant `%x`) and
+    ///   `atomicrmw add i32 addrspace(3)* %p, (-%x)` ->
+    ///   lock-free `cmpxchg` loop computing `new = sub i32 %old, %x` and
+    ///   returning `%old` (same bounded-retry pattern as
+    ///   `Lower::lds_float_min_max`).
+    ///
+    /// Pure IR-pattern transform (no shader hash allowlist, no GPU vendor
+    /// branch). Returns the number of rewritten LDS atomic sites.
+    pub(crate) fn rewrite_lds_atomic_sub_to_cmpxchg(
+        &mut self,
+        loop_limit: u32,
+        run_dce: bool,
+    ) -> usize {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        // Only inspect reachable blocks from entry (block 0).
+        let nb = self.blocks.len();
+        let mut reach = vec![false; nb];
+        let mut todo = vec![0usize];
+        while let Some(b) = todo.pop() {
+            if reach[b] {
+                continue;
+            }
+            reach[b] = true;
+            if let Some(t) = self.blocks[b].term {
+                match t {
+                    Term::Br(x) => todo.push(x),
+                    Term::CondBr(_, x, y) => {
+                        todo.push(x);
+                        todo.push(y);
+                    }
+                    Term::Ret => {}
+                }
+            }
+        }
+
+        let mut const_sub_sites: Vec<(u32, V, u32)> = Vec::new();
+        let mut cas_sites: Vec<(usize, usize, u32, V, V)> = Vec::new();
+        for blk_idx in 0..nb {
+            if !reach[blk_idx] || self.blocks[blk_idx].term.is_none() {
+                continue;
+            }
+            for (pos, &inst_id) in self.blocks[blk_idx].body.iter().enumerate() {
+                let inst = &self.insts[inst_id as usize];
+                let Op::AtomicRmw(op, ptr, val) = inst.op else {
+                    continue;
+                };
+                if !matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) {
+                    continue;
+                }
+                if !matches!(self.types[self.type_of(ptr).0 as usize], TypeDef::Ptr(_, 3)) {
+                    continue;
+                }
+                match op {
+                    Rmw::Sub => {
+                        if let Some(k) = self.int_value(val) {
+                            const_sub_sites.push((inst_id, ptr, k as u32));
+                        } else {
+                            cas_sites.push((blk_idx, pos, inst_id, ptr, val));
+                        }
+                    }
+                    Rmw::Add => {
+                        if let Some(subtrahend) = self.match_i32_negation(val) {
+                            cas_sites.push((blk_idx, pos, inst_id, ptr, subtrahend));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let total = const_sub_sites.len() + cas_sites.len();
+        if total == 0 {
+            return 0;
+        }
+
+        for (inst_id, ptr, k) in const_sub_sites {
+            let neg_k = self.i32(0u32.wrapping_sub(k));
+            self.insts[inst_id as usize].op = Op::AtomicRmw(Rmw::Add, ptr, neg_k);
+        }
+
+        if !cas_sites.is_empty() {
+            let i32t = self.int(32);
+            let mut value_repl: HashMap<u32, V> = HashMap::with_capacity(cas_sites.len());
+
+            // Split in reverse (blk_idx, pos) order so multiple sites in the same
+            // block cleanly chain `blk -> lp1 -> cont1 -> lp2 -> cont2 -> orig_term`
+            // and Phi remapping preserves every incoming edge (including self-loops).
+            for (blk_idx, pos, inst_id, ptr, subtrahend) in cas_sites.into_iter().rev() {
+                let tail = self.blocks[blk_idx].body.split_off(pos + 1);
+                let popped = self.blocks[blk_idx].body.pop();
+                debug_assert_eq!(popped, Some(inst_id));
+                let orig_term = self.blocks[blk_idx].term.take();
+
+                let lp = self.new_block();
+                let cont = self.new_block();
+                self.blocks[cont].body = tail;
+                self.blocks[cont].term = orig_term;
+
+                // Remap every existing Phi predecessor referencing `blk_idx` to `cont`,
+                // because `blk_idx` now exclusively branches to `lp` and `cont` owns `orig_term`.
+                for inst in &mut self.insts {
+                    if let Op::Phi(ref mut incoming) = inst.op {
+                        for &mut (_, ref mut pred_blk) in incoming.iter_mut() {
+                            if *pred_blk == blk_idx {
+                                *pred_blk = cont;
+                            }
+                        }
+                    }
+                }
+
+                // Pre-header load in `blk_idx` -> branch to `lp`.
+                let init = self.load(blk_idx, ptr);
+                self.terminate(blk_idx, Term::Br(lp));
+
+                // Lock-free CAS loop in `lp`:
+                //   old = phi [init, blk_idx], [prev, lp]
+                //   new = sub i32 old, subtrahend
+                //   prev = extractvalue (cmpxchg ptr, old, new), 0
+                //   done = (prev == old) [|| (cnt + 1 >= min(loop_limit, 65536))]
+                //   br i1 done, label cont, label lp
+                let old = self.phi(lp, i32t);
+                let cnt_phi = (loop_limit != 0).then(|| self.phi(lp, i32t));
+                let new_val = self.bin(lp, Bin::Sub, old, subtrahend);
+                let prev = self.cmpxchg(lp, ptr, old, new_val);
+                let mut done = self.cmp(lp, pred::EQ, prev, old);
+                if let Some(cnt) = cnt_phi {
+                    let zero = self.i32(0);
+                    let one = self.i32(1);
+                    let lim = self.i32(loop_limit.min(1 << 16));
+                    let next = self.bin(lp, Bin::Add, cnt, one);
+                    let over = self.cmp(lp, pred::IUGE, next, lim);
+                    self.set_phi(cnt, vec![(zero, blk_idx), (next, lp)]);
+                    done = self.bin(lp, Bin::Or, done, over);
+                }
+                self.set_phi(old, vec![(init, blk_idx), (prev, lp)]);
+                self.terminate(lp, Term::CondBr(done, cont, lp));
+
+                value_repl.insert(inst_id, old);
+            }
+
+            // Replace every use of each removed `AtomicRmw` result with its CAS-loop `%old`.
+            let remap_v = |v: V| -> V {
+                if let V::Inst(id) = v
+                    && let Some(&rep) = value_repl.get(&id)
+                {
+                    rep
+                } else {
+                    v
+                }
+            };
+            for inst in &mut self.insts {
+                map_operands(&mut inst.op, remap_v);
+            }
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(ref mut c, _, _)) = blk.term {
+                    *c = remap_v(*c);
+                }
+            }
+            if run_dce {
+                self.drop_dead();
+            }
+        }
+
+        total
     }
 
     /// Lowering gives every forward edge into a join its own empty
@@ -8392,5 +8629,138 @@ mod tests {
         let b1_nonunif_false = b1_heap_pairs.iter().filter(|(ha, _)| ha[3] == f_bool).count();
         assert_eq!(b1_nonunif_true, 1, "non-entry getDimensions must retain dedicated nonUniform=true handle");
         assert_eq!(b1_nonunif_false, 2, "b1 uniform sample + localized rawBufferLoad must keep 2 nonUniform=false handles");
+    }
+
+    #[test]
+    fn rewrite_lds_atomic_neg_add_and_sub_handles_all_spellings_and_multi_site_self_loop() {
+        use super::{Bin, Op, Rmw, Term, V, pred};
+
+        // Helper: build a minimal compute-like module with `@lds = [16 x i32] addrspace(3)`
+        // and a single runtime `i32` input (`dx.op.threadId.i32`) so `x` is non-constant.
+        let make_base = || {
+            let mut m = Module::default();
+            let void = m.void();
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let i32t = m.int(32);
+            let arr = m.array(16, i32t);
+            let lds = m.global("lds", arr, 3);
+            let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+            let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(super::Attr::ReadNone), false);
+            let b0 = m.new_block();
+            let c93 = m.i32(93);
+            let c0 = m.i32(0);
+            let x = m.call(b0, tid_fn, vec![c93, c0]);
+            let ptr = m.element(b0, lds, c0);
+            (m, b0, i32t, lds, ptr, x)
+        };
+
+        // Case 1: `atomicrmw add @lds[0], (0 - x)` + `atomicrmw add @lds[0], (x * -1)` +
+        //         `atomicrmw add @lds[0], (~x + 1)` + `atomicrmw sub @lds[0], x` in ONE self-loop block,
+        //         plus `atomicrmw sub @lds[0], 7` (const -> `add -7`), plus untouched `atomicrmw add @lds[0], x`
+        //         and `atomicrmw add @lds[0], -5`.
+        let (mut m, b0, i32t, _lds, ptr, x) = make_base();
+        let b_loop = m.new_block();
+        let b_exit = m.new_block();
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c7 = m.i32(7);
+        let c_m1 = m.i32(u32::MAX);
+        let c_m5 = m.i32(0u32.wrapping_sub(5));
+        m.terminate(b0, Term::Br(b_loop));
+
+        let acc_phi = m.phi(b_loop, i32t);
+        let neg_sub = m.bin(b_loop, Bin::Sub, c0, x);
+        let r1 = m.atomic(b_loop, Rmw::Add, ptr, neg_sub);
+        let neg_mul = m.bin(b_loop, Bin::Mul, x, c_m1);
+        let r2 = m.atomic(b_loop, Rmw::Add, ptr, neg_mul);
+        let not_x = m.bin(b_loop, Bin::Xor, x, c_m1);
+        let neg_twos = m.bin(b_loop, Bin::Add, not_x, c1);
+        let r3 = m.atomic(b_loop, Rmw::Add, ptr, neg_twos);
+        let r4 = m.atomic(b_loop, Rmw::Sub, ptr, x);
+        let r5 = m.atomic(b_loop, Rmw::Sub, ptr, c7);
+        let r6 = m.atomic(b_loop, Rmw::Add, ptr, x);
+        let r7 = m.atomic(b_loop, Rmw::Add, ptr, c_m5);
+
+        let s1 = m.bin(b_loop, Bin::Add, acc_phi, r1);
+        let s2 = m.bin(b_loop, Bin::Add, s1, r2);
+        let s3 = m.bin(b_loop, Bin::Add, s2, r3);
+        let s4 = m.bin(b_loop, Bin::Add, s3, r4);
+        let s5 = m.bin(b_loop, Bin::Add, s4, r5);
+        let s6 = m.bin(b_loop, Bin::Add, s5, r6);
+        let s7 = m.bin(b_loop, Bin::Add, s6, r7);
+        m.set_phi(acc_phi, vec![(c0, b0), (s7, b_loop)]);
+        let done = m.cmp(b_loop, pred::EQ, s7, c0);
+        m.terminate(b_loop, Term::CondBr(done, b_exit, b_loop));
+
+        let exit_phi = m.phi(b_exit, i32t);
+        m.set_phi(exit_phi, vec![(s7, b_loop)]);
+        m.store(b_exit, ptr, exit_phi);
+        m.terminate(b_exit, Term::Ret);
+
+        let rewritten = m.rewrite_lds_atomic_sub_to_cmpxchg(1 << 20, true);
+        assert_eq!(rewritten, 5, "4 CAS-loop rewrites + 1 const Rmw::Sub->Add rewrite");
+
+        let mut remaining_rmw = Vec::new();
+        let mut cmpxchg_cnt = 0usize;
+        for blk in &m.blocks {
+            for &id in &blk.body {
+                match m.insts[id as usize].op {
+                    Op::AtomicRmw(op, _, val) => remaining_rmw.push((op, m.int_value(val))),
+                    Op::CmpXchg(_, _, _) => cmpxchg_cnt += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(cmpxchg_cnt, 4, "4 runtime negated-add / sub atomics become cmpxchg loops");
+        assert_eq!(
+            remaining_rmw,
+            vec![
+                (Rmw::Add, Some(-7)),
+                (Rmw::Add, None),
+                (Rmw::Add, Some(-5)),
+            ],
+            "const sub becomes add -7; plain add x and add -5 stay untouched"
+        );
+
+        // Verify dead negation instructions (`0 - x`, `x * -1`, `~x + 1`) were removed by DCE.
+        for blk in &m.blocks {
+            for &id in &blk.body {
+                assert_ne!(V::Inst(id), neg_sub, "dead `0 - x` must be removed");
+                assert_ne!(V::Inst(id), neg_mul, "dead `x * -1` must be removed");
+                assert_ne!(V::Inst(id), neg_twos, "dead `~x + 1` must be removed");
+            }
+        }
+
+        // Verify self-loop & exit Phis were remapped to the final continuation block and
+        // bitcode serialization (`m.write()`) succeeds with zero dominance / forward-ref panics.
+        let V::Inst(acc_id) = acc_phi else { unreachable!() };
+        let V::Inst(exit_id) = exit_phi else { unreachable!() };
+        let back_blk = match &m.insts[acc_id as usize].op {
+            Op::Phi(inc) => {
+                assert_eq!(inc[0].1, b0);
+                assert_ne!(inc[1].1, b_loop, "self-loop Phi must point to final continuation block");
+                inc[1].1
+            }
+            _ => panic!("expected phi"),
+        };
+        match &m.insts[exit_id as usize].op {
+            Op::Phi(inc) => assert_eq!(inc[0].1, back_blk, "exit Phi must match final continuation block"),
+            _ => panic!("expected phi"),
+        }
+        let bc = m.write();
+        assert!(!bc.is_empty(), "bitcode serialization must succeed");
+
+        // Case 2: `loop_limit == 0` emits 0 counter phis and still serializes cleanly.
+        let (mut m0, b0_0, _i32t, _lds, ptr0, x0) = make_base();
+        let z0 = m0.i32(0);
+        let neg0 = m0.bin(b0_0, Bin::Sub, z0, x0);
+        let old0 = m0.atomic(b0_0, Rmw::Add, ptr0, neg0);
+        m0.store(b0_0, ptr0, old0);
+        m0.terminate(b0_0, Term::Ret);
+        assert_eq!(m0.rewrite_lds_atomic_sub_to_cmpxchg(0, true), 1);
+        let total_phis: usize = m0.blocks.iter().map(|b| b.phis.len()).sum();
+        assert_eq!(total_phis, 1, "loop_limit=0 emits only the `old` phi, no counter phi");
+        assert!(!m0.write().is_empty());
     }
 }

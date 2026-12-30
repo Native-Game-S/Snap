@@ -195,6 +195,9 @@
   提交内存降低约 5.8 GiB，按需原生 PSO 驻留上限 4,096）。
 - 新增跨厂商原生 D3D12 硬件视频编码（ID3D12VideoEncoder + Agility SDK 1.621.0，支持 NVIDIA NVENC /
   AMD VCN / Intel QSV 并自动回退 MF HW/SW）、全盘 RPF 扫描提速 ~11x 与按像素帧加权实时进度条。
+- 0.1.4b 热修（离线修复 NVIDIA RTX 50 系 Blackwell 驱动第 8 步 weatherParticle 着色器误报 0x8007000E 阻断；老用户自动跳过第 1–5 步，第 8 步仅重编 1 支着色器）：
+  * 离线着色器编译器新增通用 IR 改写（不按哈希/显卡厂商分支）：将所有 LDS（groupshared）上的原子减（atomicrmw sub）与带运行时取负操作数的原子加（atomicrmw add 0-x / x*-1 / ~x+1）统一改写为无锁 cmpxchg 循环（同时修复 ds_min_f32/ds_max_f32 循环计数整数谓词 pred::IUGE），根治 RTX 50 系（Blackwell，驱动 617.42–621.40）在第 8 步预热 weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped 时被驱动编译器拒绝并返回假 E_OUTOFMEMORY (0x8007000E) 的安装阻断；
+  * 全包 25,906 支双波着色器精确比对确认仅该 1 支着色器发生变化，其余 25,905 支逐字节不变；0.1.1~0.1.4a 老用户升级自动跳过约 290 GB 第 1–5 步，仅需运行第 6 步着色器与第 8 步增量重编该 1 支 PSO 即可。
 - 0.1.4a 紧急热修（修复 0.1.4 点击转译跨线程闪退，所有 0.1.4 用户请立即升级；基于 0.1.4 零重译）：
   * 修复 0.1.4 启动器在后台转译线程调用 BuildCurrentBudgetPlan 读取 WPF 文本框触发 InvalidOperationException（“调用线程无法访问此对象”）导致新装与升级无法进入第 1–8 步的严重 Bug；
   * 完整保留 0.1.4 全部内容（R2-07 桥特征标记清零 5->0、59 支双波洁净室 HLSL 着色器、可选 NTFS 原件只读复用省 ~57.50 GiB、非 16:9 显示修复、SpecularAA、键鼠与 S04 PSO 修复）；0.1.1~0.1.3b 老用户升级仍自动跳过约 290 GB 第 1–5 步，仅执行第 6–8 步。

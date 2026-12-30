@@ -117,7 +117,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
-        vgprs: 8,
+        vgprs: 12,
         layout: vec![
             RootParam {
                 root: RootType::Constants,
@@ -125,7 +125,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
                 sgprs: 4,
                 base_register: 0,
                 user_data: 0,
-                slot: 0,
+                slot: 1,
             },
             RootParam {
                 root: RootType::Table,
@@ -133,7 +133,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
                 sgprs: 1,
                 base_register: 0,
                 user_data: 4,
-                slot: 1,
+                slot: 0,
             },
         ],
         used: vec![UsedResource {
@@ -144,7 +144,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
             stride: 0,
             dwords: 4,
             user_data: 4,
-            slot: 1,
+            slot: 0,
         }],
         io: StageIo::Cs(ComputeIo {
             rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
@@ -230,8 +230,8 @@ fn run_cases_on(
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
             for u in &shader.user_data {
                 ud[u.index as usize] = match (u.root, u.slot) {
-                    (RootType::Constants, 0) => inputs[u.dword as usize],
-                    (RootType::Table, 1) => 0,
+                    (RootType::Constants, 1) => inputs[u.dword as usize],
+                    (RootType::Table, 0) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }
@@ -1147,9 +1147,13 @@ const fn ds(op: u8, vdst: u8, addr: u8, data0: u8) -> [u32; 2] {
     ]
 }
 
+const DS_ADD_U32: u8 = 0x00;
+const DS_SUB_U32: u8 = 0x01;
 const DS_WRITE_B32: u8 = 0x0D;
 const DS_MIN_F32: u8 = 0x12;
 const DS_MAX_F32: u8 = 0x13;
+const DS_ADD_RTN_U32: u8 = 0x20;
+const DS_SUB_RTN_U32: u8 = 0x21;
 const DS_MIN_RTN_F32: u8 = 0x32;
 const DS_MAX_RTN_F32: u8 = 0x33;
 const DS_READ_B32: u8 = 0x36;
@@ -1296,6 +1300,92 @@ fn ds_min_max_f32_are_atomic_across_waves() {
                 );
             },
         );
+    }
+}
+
+#[test]
+fn ds_add_negated_and_ds_sub_are_atomic_across_waves() {
+    // Regression test for NVIDIA Blackwell GH #6-B (`weatherParticle:CS_BeginUpdate`):
+    // 64 threads (two host waves of 32 or one of 64) contend on LDS[0]:
+    //   1) exact `v_sub_nc_u32 v6, 0, v2` + `ds_add_rtn_u32` (returns old value),
+    //   2) direct `ds_sub_rtn_u32` (returns old value),
+    //   3) non-returning `ds_sub_u32`.
+    // Verifies BOTH final LDS[0] (`init - 64*delta` and `init - sum(1..=64)`) AND
+    // the exact sum of all 64 returned `old` values (`64*init - delta * 64*63/2`),
+    // on both WARP and hardware D3D12 devices.
+    // Input vector per case: [init, delta, mode_unused, 0] -> v1=init, v2=delta.
+
+    // Mode A & B: uniform runtime delta (`v2`), verify sum of all 64 returned `old`
+    // values in LDS[4] AND final LDS[0] value.
+    for (use_neg_add, label) in [(true, "ds_add_rtn_u32(0 - x)"), (false, "ds_sub_rtn_u32(x)")] {
+        for check_old_sum in [false, true] {
+            let mut body = vec![
+                vop1(0x001, 5, 0x80), // v5 = 0 (byte offset of LDS[0])
+                vop1(0x001, 8, 0x84), // v8 = 4 (byte offset of LDS[1])
+                vop1(0x001, 9, 0x80), // v9 = 0
+            ];
+            // Thread group init: every thread writes same init/0, then barrier.
+            body.extend(ds(DS_WRITE_B32, 0, 5, 1));
+            body.extend(ds(DS_WRITE_B32, 0, 8, 9));
+            body.push(S_BARRIER);
+            if use_neg_add {
+                body.push(vop2(0x26, 6, 0x80, 2)); // v_sub_nc_u32 v6, 0, v2
+                body.extend(ds(DS_ADD_RTN_U32, 7, 5, 6));
+            } else {
+                body.extend(ds(DS_SUB_RTN_U32, 7, 5, 2));
+            }
+            // Accumulate every thread's returned `old` value into LDS[1] (offset 4).
+            body.extend(ds(DS_ADD_U32, 0, 8, 7));
+            body.push(S_BARRIER);
+            body.extend(ds(DS_READ_B32, 0, if check_old_sum { 8 } else { 5 }, 0));
+
+            let shader = build_cs(&body, 64, 512);
+            let cases = [
+                [10_000u32, 7, 0, 0],
+                [100u32, 13, 0, 0], // exercises unsigned wraparound below 0
+                [0u32, 0, 0, 0],    // zero subtrahend edge case
+            ];
+            run_cases(&shader, &cases, |backend, _, inp, got| {
+                let (init, delta) = (inp[0], inp[1]);
+                let want = if check_old_sum {
+                    // Sum_{k=0}^{63} (init - k * delta) mod 2^32
+                    64u32
+                        .wrapping_mul(init)
+                        .wrapping_sub(delta.wrapping_mul(64 * 63 / 2))
+                } else {
+                    init.wrapping_sub(64u32.wrapping_mul(delta))
+                };
+                assert_eq!(
+                    got,
+                    want,
+                    "{backend}: {label} ({}) init={init} delta={delta} got={got:#x} want={want:#x}",
+                    if check_old_sum { "sum_old" } else { "final_lds" }
+                );
+            });
+        }
+    }
+
+    // Mode C: per-thread varying subtrahend `delta_t = tid + 1` (`1..=64`, sum = 2080)
+    // via both `ds_add_u32(0 - delta_t)` and `ds_sub_u32(delta_t)`.
+    for (use_neg_add, label) in [(true, "varying_ds_add(0 - (tid+1))"), (false, "varying_ds_sub(tid+1)")] {
+        let mut body = vec![vop1(0x001, 5, 0x80)];
+        body.extend(ds(DS_WRITE_B32, 0, 5, 1));
+        body.push(S_BARRIER);
+        body.push(vop2(0x25, 6, 0x81, 0)); // v_add_nc_u32 v6, 1, v0  (tid + 1)
+        if use_neg_add {
+            body.push(vop2(0x26, 6, 0x80, 6)); // v_sub_nc_u32 v6, 0, v6  (-(tid + 1))
+            body.extend(ds(DS_ADD_U32, 0, 5, 6));
+        } else {
+            body.extend(ds(DS_SUB_U32, 0, 5, 6));
+        }
+        body.push(S_BARRIER);
+        body.extend(ds(DS_READ_B32, 0, 5, 0));
+
+        let shader = build_cs(&body, 64, 512);
+        run_cases(&shader, &[[10_000, 0, 0, 0], [500, 0, 0, 0]], |backend, _, inp, got| {
+            let want = inp[0].wrapping_sub(64 * 65 / 2);
+            assert_eq!(got, want, "{backend}: {label} init={} got={got:#x} want={want:#x}", inp[0]);
+        });
     }
 }
 
@@ -1595,8 +1685,8 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
             let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
             for u in &shader.user_data {
                 ud[u.index as usize] = match (u.root, u.slot) {
-                    (RootType::Constants, 0) => inputs[u.dword as usize],
-                    (RootType::Table, 1) => 0,
+                    (RootType::Constants, 1) => inputs[u.dword as usize],
+                    (RootType::Table, 0) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }

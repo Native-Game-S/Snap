@@ -579,6 +579,10 @@ impl Shader {
                     self.m.optimise(passes);
                 }
             }
+            self.m.rewrite_lds_atomic_sub_to_cmpxchg(
+                super::loop_limit(),
+                passes & super::bitcode::opt::DEAD != 0,
+            );
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -594,6 +598,8 @@ impl Shader {
             }
         } else {
             self.m.localize_heap_handles();
+            self.m
+                .rewrite_lds_atomic_sub_to_cmpxchg(super::loop_limit(), false);
         }
         if !self.pixel && (self.threads.is_none() || self.mesh.is_some()) {
             let pos_sig_ids: Vec<u32> = self
