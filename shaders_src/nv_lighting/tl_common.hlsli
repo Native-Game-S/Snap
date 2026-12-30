@@ -173,9 +173,9 @@ static inline uint tl_lookup_room_id(ByteAddressBuffer buf_ent, uint id16)
 // ---- Caustics bilateral upsample + animated dual-layer wave sample (shared by Channel A and B) ----
 static inline float2 tl_eval_caustics_channel(
     uint ud0,
-    ByteAddressBuffer cb_def,
+    RageCBV cb_def,
     ByteAddressBuffer cb_global,
-    ByteAddressBuffer cb_gi,
+    RageCBV cb_gi,
     Texture2D<float4> t_half_depth,
     uint2 px,
     float2 px_f,
@@ -375,7 +375,7 @@ static inline float tl_acos_poly(float x)
 
 // ---- Shadow mask evaluation (coarse tile + fine packed 4-bit/8-bit atlas) ----
 static inline float tl_eval_shadow_mask(
-    ByteAddressBuffer cb_def,
+    RageCBV cb_def,
     ByteAddressBuffer buf_sh_off,
     Texture2D<float4> t_sh_coarse,
     Texture2D<float4> t_sh_fine,
@@ -862,7 +862,7 @@ static inline void tl_eval_brdf_sheen(
 // ---- Directional shadow 13-tap depth-aware bilateral filter (Dir variants) ----
 static inline float tl_eval_dir_shadow_vis(
     uint ud0,
-    ByteAddressBuffer cb_def,
+    RageCBV cb_def,
     Texture2D<float4> t_half_depth,
     uint2 px,
     int2 px_i,
@@ -921,7 +921,7 @@ static inline float tl_eval_dir_cloud_trans(
     ByteAddressBuffer cb_22,
     float3 P_rel)
 {
-    ByteAddressBuffer cb_dir11 = rage_raw_srv(ud1, 11u);
+    RageCBV cb_dir11 = rage_cbv(ud1, 11u);
     float4 m0 = asfloat(cb_dir11.Load4(528u));
     float4 m1 = asfloat(cb_dir11.Load4(544u));
     float4 m2 = asfloat(cb_dir11.Load4(560u));

@@ -1642,7 +1642,7 @@ fn dump_all_tsv_with_abort(build_dir: &Path, abort_reason: Option<&str>) {
         let _ = writeln!(kv, "dt_f_over_dt_game_ratio\t{dt_ratio:.5}");
         let _ = writeln!(
             kv,
-            "normal_solver_effective_dt_source\tg_inst_buf[+0x3c]=real_f16_dt_step(k=1 if dt<=1/30 else ceil(dt/(1/30))); cb1[0]=0 outside preroll (0x055b5d70/DXIL select)"
+            "normal_solver_effective_dt_source\tg_inst_buf[+0x3c]=real_f16_dt_step(k=1 across [1/3000,1/15]s, Galilean-synced with M_frame); cb1[0]=0 outside preroll (0x055b5d70/DXIL select)"
         );
         let _ = writeln!(kv, "direct_smh_sim_dispatches\t{direct_smh_total}");
         let _ = writeln!(kv, "indirect_smh_sim_dispatches\t{indirect_smh_total}");

@@ -4,7 +4,7 @@
 
 > **项目定位**：`Snap` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.1.5a`）**：**存档保险箱（Save Vault）与老用户无感继承热修（`0.1.5` 零重译跳过第 1–8 步；`0.1.0–0.1.4c` 无感继承旧配置与目录并跳过约 290 GB 第 1–5 步）** —— ① **独立存档保险箱（Save Vault）**：新增 `%UserProfile%\Saved Games\Snap\SaveVault\` 独立安全区（与 `build\`、`assets\`、启动器目录彻底隔离）；配置页右栏新增「04 // 存档保险箱」卡片与一键 `[备份存档]` / `[恢复存档]` / `[打开目录]` + `退出游戏后自动备份存档` 开关（默认开启，指纹去重、滚动保留 10 份；手动备份永久保留）；恢复弹窗支持快照浏览与导入老版本目录/ZIP，全流程 SHA-256 校验、强制恢复前留底、同卷原子切换与故障自动回滚/断电自愈；② **根治 3 类换版/清理导致存档丢失或误重建 `build\` 问题**：清理旧转译目录前强制先备份旧存档至保险箱并迁移到空的新 `build\saves\`；启动器与 Rust 运行时（`settings.json` / `kbm_config.json` / `mods_state.json`）支持从 `0.1.0–0.1.4c` 旧 `%LocalAppData%` 目录一次性只读静默迁移；扩大旧转译目录自动探测深度（`<= 3` / `1200ms`）并在主舞台新增静默一键恢复提示条；③ **验证与零重译**：`gta6_native` `193/193` + `gta6_platform` `141/141` + 启动器回归 `441/441` + 隐藏桌面 `4/4` PASS，`bridge_guard` 桥特征标记 `= 0`；全部离线工具与 `0.1.5` 逐字节一致（`0.1.5 -> 0.1.5a` 跳过全部第 1–8 步，`shader_compiler.exe` 继续复用 GPL 标签 [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888)）。
+> **当前状态（`0.1.6`）**：**三厂全系原生超分/帧生成/低延迟 + 119 支洁净室 HLSL & 离线编译器大提速 + 5 大画面/硬件/稳定性根治（`0.1.1–0.1.5a` 老用户跳过约 290 GB 第 1–5 步，仅更新第 6–8 步）** —— ① **全系显卡原生超分、帧生成与低延迟**：随包集成官方签名 **Intel XeSS 3.0.2**（跨 A/N/I 通用超分 + XeSS-FG 帧生成 + XeLL 低延迟）、**AMD FidelityFX SDK v2.4.0**（FSR 4.1.2 / FG 4.0.2）+ **AMD Radeon Anti-Lag 2.0** 及 **NVIDIA Streamline v2.14.16**（DLSS / DLSS-G / Reflex），全量 `WinVerifyTrust` 校验并并入原生画质设置页；② **GPU/CPU 原生深度优化**：原生 D3D12 `CreateConstantBufferView` + `cbufferLoadLegacy`、洁净室源码着色器增至 **119 支**（新增 12 支阴影/材质/级联/辐照度计算着色器 + 低 VGPR 植被/草地/树干 Mesh Shader）、离线编译器落地 BoolOp DAG / Mesh 输出前置 / 菱形空边折叠 / FTZ `-0.0` 消除 / `lane_pairs` 内存合批，CPU 启用 `x86-64-v3` + 原生 `WaitOnAddress` `sysDependency`；③ **5 大疑难根治与生态扩展**：根治 AMD Wave64 显卡下 146 支主机 Wave32 PS（蓝棚等表面）`y % 8` 4 帧条纹闪烁（`v_mbcnt_lo(-1, b)` 保留全波通道号）；根治未开启 Resizable BAR 显卡 `StagedDefault` 跨队列 `0x887A0007` 竞态与跨队列 GPU 死锁（RX 9070 `GTA6_TEST_NO_REBAR=1` 实测 `67.62 fps / 0 错`）；根治男性主角低帧与高速骑车 `StrandMeshHair` 头发消失/翻转；新增原生托管 VISE 生命周期接口与长按 `R` 原生载具撬锁/钥匙复制；④ **全门禁与干净首局实测**：单测全通（`pe_relinker 49/49`、`gta6_platform 147/147`、`gta6_native 213/213`、`gfx10_dxil 288/288`、启动器 `443/443`），双波 25,906 支着色器 0 错，`bridge_guard` 桥特征标记 `= 0`；WARP 75s Debug+GBV（含 `NoReBAR`）0 错；RX 9070 干净 Step 8（`96,581/96,581 failed=0, PASS_FAST`）后干净首局 1440p 1:1 最高画质重负载暴雨 `downtown_night_rain` **`18.86 ms / 53.03 fps`**（`1% low 23.32 ms / 42.89 fps`，`>33.3 ms = 0`）、商业夜街 `downtown_night_ave` **`19.83 ms / 50.43 fps`**、`mark_002` **`14.84 ms / 67.37 fps`**，全程 `cold_compile = 0 / load_miss = 0 / fg_disk_hit = 0`；新 GPL-3.0 着色器编译器源码标签 [`shader-compiler-e2f2973`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-e2f2973)。
 >
 > **开源声明（GNU GPL v3.0）**：本项目的**核心原生运行库源码（`runtime/native/`、`runtime/platform/`）与离线转译工具链源码（`tools/pe_relinker/`、`tools/rpf9_cooker/`、`tools/bink_cooker/`、`tools/pso_prewarm/`、`tools/shader_compiler/`、`tools/arch_guard/` 等）现已全面以 GNU GPL v3.0 开源**，欢迎任何人审阅源码、运行 `bridge_guard.py` 并自行从源码构建，独立验证“零运行时转发、零翻译、纯原生 D3D12”。
 > - GitHub 仓库：https://github.com/Native-Game-S/Snap
@@ -52,7 +52,37 @@
 
 ---
 
-## 更新公告（`0.1.5a`）
+## 更新公告（`0.1.6`）
+
+### Snap 0.1.6 大版本更新（三厂全系超分/帧生成/低延迟 + 119 支洁净室 HLSL & 离线编译器大提速 + 蓝棚闪烁/未开 ReBAR/头发翻转 5 大根治；`0.1.1–0.1.5a` 老用户跳过约 290 GB 第 1–5 步）
+
+- **全系显卡原生超分辨率、帧生成与低延迟集成（AMD / NVIDIA / Intel 三厂全支持）**：
+  - 随包新增官方签名 **Intel XeSS 3 SDK v3.0.2**（`libxess.dll`、`libxess_fg.dll`、`libxell.dll`），支持 A/N/I 全系显卡原生开启 XeSS 超分、XeSS-FG 帧生成与 XeLL 低延迟；
+  - 同步升级 **AMD FidelityFX SDK v2.4.0**（FSR 4.1.2 / FSR 3.1 + FG 4.0.2）并新增 **AMD Radeon Anti-Lag 2.0**（按需直连 `amdxc64.dll`，零额外 DLL），保留 **NVIDIA Streamline v2.14.16**（DLSS / DLSS-G / Reflex，致谢 **ENiGMiST4X**）；
+  - 全部第三方闭源库启动期经 `WinVerifyTrust` Authenticode 验签按需加载，并完整接入原生「画质设置」页与实时 OSD 状态显示。
+- **GPU & CPU 原生深度优化（洁净室 HLSL 增至 119 支 + 离线编译器新架构）**：
+  - **原生 D3D12 CBV 路径**：落地 `CreateConstantBufferView` + DXIL `cbufferLoadLegacy`；
+  - **洁净室 HLSL 增至 119 支**：新增 12 支 `nv_cs`（材质遮罩 `CS_GenerateMaterialMasks`、接触/立方阴影 `CS_GenerateShadowMasks`、8 支级联阴影 `CS_ShadowRenderTiledCascades`、辐照度拷贝 `CS_IrradianceCache_ShadeCopy`），重构低 VGPR 植被/草地/树干/阴影 Mesh Shader，优化 RTGI/TAA2/体积云；
+  - **离线 GFX10 → DXIL 编译器重大优化**（新 GPL-3.0 源码标签 [`shader-compiler-e2f2973`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-e2f2973)）：新增通用 BoolOp DAG 消除（全包净减 191 万条指令）、Mesh 输出前置与活跃区间压缩、菱形空边折叠、FTZ `-0.0` 消除、`lane_pairs` 内存合批与 Wave32 UNORM/SNORM 优化；
+  - **CPU 原生优化**：启用 `x86-64-v3` 代码生成、原生 `WaitOnAddress` `sysDependency` 同步后端、根签名状态去重、Job1 分块预取、音频池融合与 `<=12` 线程 CPU Core 0 回收。
+- **5 大画面、硬件兼容性与稳定性根治**：
+  - **根治 AMD 显卡（Wave64）蓝棚等表面 `y % 8` 4 帧条纹闪烁**：修复离线编译器对 146 支主机 Wave32 像素着色器（`PS_*_Eight*`）独立 `v_mbcnt_lo_u32_b32(-1, b)` 误夹紧 `UMin(lane, 32)` 的根因，改为保留完整宿主机波通道号；RX 9070 高/中画质逐帧实测条纹与闪烁彻底归零；
+  - **根治未开启 Resizable BAR（`ReBAR = OFF`）显卡崩溃与跨队列 GPU 死锁**：重构 `StagedDefault` 非 ReBAR 显存缓冲同步，仅对已关闭 Present 纪元与着色器读取队列施加反向 GPU Wait，消除 `0x887A0007` 竞态与 3 队列硬件死锁环；WARP Debug+GBV 与 RX 9070 `GTA6_TEST_NO_REBAR=1` 均通过（`67.62 fps`，`0` D3D12 错误）；
+  - **根治男性主角 `StrandMeshHair` 头发消失/穿头翻转**：同步修复低帧率（`<28 fps`）单帧消失与高速骑行伽利略时间步长翻转（3 处 EXE 补丁 + `k=1` 步进）；
+  - **键鼠操控、画质设置与 Mod 生态增强**：载具撬锁条与钥匙复制升级为长按 `R` 键原生实现、`F` 键砸窗与打火分离；对齐 16 项 Series X 默认画质回退并修复 Expert SLOD2/3/4 UI 夹紧；新增原生 VISE 核心生命周期托管接口（`vise_core_bootstrap`/`shutdown` + SEH 隔离）；
+  - **冷 PSO 欠债清零与新重负载开放世界基准**：合并全部实机捕获冷 PSO（暴雨 +22、NoReBAR +32、头发 +60、`mark_002` +19，`gfx_pso_manifest` 达 `106,739` 条，内置热集 `HOT_PSO_RAGE_HASHES = 4,913` / `HOT_PREWARM_MANIFEST_KEYS_HI64 = 3,824`）；旧版贴墙 `city_center` 基准替换为 4 个真实重负载开放世界场景。
+- **全量验证与实机基准（1440p 1:1 无升采样，Series X 最高画质）**：
+  - 单测：`pe_relinker 49/49`、`gta6_platform 147/147`、`gta6_native 213/213`、`gfx10_dxil 288/288`、启动器回归 `443/443` + 隐藏桌面 `4/4` PASS；双波 25,906 支着色器 `dxil.dll` 校验 0 错，`bridge_guard` 桥特征标记 `= 0`（`runtime/` `200,197` 行）；
+  - WARP 75s Debug+GBV（含 `GTA6_TEST_NO_REBAR=1`）：`0` D3D12 错误/警告；
+  - RX 9070 干净 Step 8（清空本地缓存与热键，`96,581/96,581 failed=0`，`PASS_FAST 60/60`）后干净首局实测：
+    - 重负载夜间暴雨 `downtown_night_rain`（32s 稳态）：**`18.86 ms/f (53.03 fps)`**，`1% low = 23.32 ms (42.89 fps)`，`>33.3 ms = 0`，`cold_compile = 0 / load_miss = 0 / fg_disk_hit = 0`；
+    - 重负载商业夜街 `downtown_night_ave`（32s 稳态）：**`19.83 ms/f (50.43 fps)`**，`1% low = 27.86 ms (35.89 fps)`，`>33.3 ms = 0`；
+    - `mark_002` 高画质：**`14.84 ms/f (67.37 fps)`**（`NoReBAR=1` 实测 `14.79 ms / 67.62 fps`），`cold_compile = 0 / load_miss = 0 / fg_disk_hit = 0`。
+- **增量升级与 GPL-3.0 声明**：
+  - **`0.1.1–0.1.5a` 老用户**：登记 `0.1.6` `x86-64-v3` 版 `rpf9_cooker.exe`/`bink_cooker.exe` 规范哈希，升级后**自动跳过约 290 GB 第 1–5 步**，仅自动运行第 6 步着色器、第 7 步主程序重链接与第 8 步 PSO 预热；`0.1.5`/`0.1.5a` 用户可直接在启动器内点击「检查更新」一键升级；
+  - 包内独立 GPL-3.0 `tools/shader_compiler.exe`（`4,691,456 B`，`SHA-256 = C69DF0C380B8529AF6E128549BD2D6C6B9C5A9EAEA9AD5870CD00DA5C9BA519B`）对应完整源码标签：**[`shader-compiler-e2f2973`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-e2f2973)**。
+
+### 历史版本摘要（`0.1.5a`）
 
 ### Snap 0.1.5a 热修更新（独立存档保险箱 Save Vault + 老用户配置/目录无感继承 + 根治换版丢存档；`0.1.5` 全跳过第 1–8 步）
 
@@ -663,7 +693,8 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 | `snap-0.1.4b`（`seq=1202`，[`v0.1.4b`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4b)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 新增通用 LDS 原子减/取负原子加改写无锁 `cmpxchg` 循环 Pass（`opt.rs::rewrite_lds_atomic_sub_to_cmpxchg`，修复 NVIDIA Blackwell 驱动 `0x8007000E`，全包 25,906 支中仅 `weatherParticle:CS_BeginUpdate_f7374ac1_Wrapped` 1 支变化）并修复 `lower.rs` `pred::IUGE` 整数谓词（GPL-3.0）。 |
 | `v0.1.4c`（`seq=1205`，[`v0.1.4c`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.4c)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 及全部离线工具与 `0.1.4b` 逐字节一致（复用标签 `shader-compiler-bb08888`）；新增 14 支洁净室 HLSL `rtdirectionalshadows` 着色器（活跃源码着色器 59 -> 73 支，根治金属杆/围栏 alpha-cutout 光追阴影缺失）并补齐随包内置 PSO 热集（GPL-3.0）。 |
 | `v0.1.5`（`seq=1210`，[`v0.1.5`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.5)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 与 `0.1.4b`/`0.1.4c` 逐字节一致（复用标签 `shader-compiler-bb08888`）；全面更名 Snap，新增无限手套呼吸光效与 60fps 破碎粒子特效启动器，完成 73 支洁净室 HLSL 全量 0-RED 性能优化与台账登记（GPL-3.0）。 |
-| **`snap-0.1.5a`**（`seq=1212`，[`v0.1.5a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.5a)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 及全部离线工具与 `0.1.5` 逐字节一致（复用标签 `shader-compiler-bb08888`）；新增独立存档保险箱（Save Vault 备份/事务恢复/退出自动备份）与 `0.1.0–0.1.4c` 老用户配置/路径只读静默继承，修复换版丢存档根因（GPL-3.0）。 |
+| `v0.1.5a`（`seq=1212`，[`v0.1.5a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.5a)） | `553E587BE35DFB1474A1AF75137FFE6DD53E81F3298D4D9B6E60F02D3CBE9AB6` | [`shader-compiler-bb08888`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-bb08888) | 包内 `tools/shader_compiler.exe` 及全部离线工具与 `0.1.5` 逐字节一致（复用标签 `shader-compiler-bb08888`）；新增独立存档保险箱（Save Vault 备份/事务恢复/退出自动备份）与 `0.1.0–0.1.4c` 老用户配置/路径只读静默继承，修复换版丢存档根因（GPL-3.0）。 |
+| **`snap-0.1.6`**（`seq=1283`，[`v0.1.6`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.6)） | `C69DF0C380B8529AF6E128549BD2D6C6B9C5A9EAEA9AD5870CD00DA5C9BA519B` | [`shader-compiler-e2f2973`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-e2f2973) | 离线编译器新增 Wave32 PS `v_mbcnt_lo(-1,b)` 全波通道保留（根治蓝棚等 146 支 PS 4 帧条纹闪烁）、BoolOp DAG、Mesh 输出前置与活跃区间压缩、菱形空边折叠、FTZ `-0.0` 消除、`lane_pairs` 合批与 Wave32 UNORM/SNORM 优化；原生层集成 XeSS 3.0.2 + Anti-Lag 2 + 119 支洁净室 HLSL + 根治 NoReBAR 崩溃与头发翻转（GPL-3.0）。 |
 
 ---
 
@@ -673,7 +704,7 @@ cargo test --release --locked -p gfx10_dxil rayquery_gi_tests
 .
 ├── Cargo.toml                        # 完整 11-crate Rust 工作区（runtime + 全部离线工具）
 ├── Cargo.lock                        # 锁定 Rust 依赖版本，支持离线/可复现构建
-├── VERSION                           # 当前语义化版本号（0.1.5a）
+├── VERSION                           # 当前语义化版本号（0.1.6）
 ├── COPYING                           # GNU GPL v3.0 完整正文
 ├── LICENSE                           # 组件许可边界总览（核心 GPL-3.0 / 启动器 MIT）
 ├── THIRD_PARTY_NOTICES.txt           # 第三方宽松许可与微软/AMD 可再分发组件声明

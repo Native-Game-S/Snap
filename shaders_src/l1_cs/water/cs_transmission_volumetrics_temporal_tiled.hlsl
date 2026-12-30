@@ -65,7 +65,7 @@ static inline uint pack_r9g9b9e5(float3 rgb)
     return ((exp_bits << 4) + 0x10000000u) | (bb << 18) | (gb << 9) | rb;
 }
 
-static inline void write_output(uint t1, ByteAddressBuffer cb_water, uint2 px, float3 rgb)
+static inline void write_output(uint t1, RageCBV cb_water, uint2 px, float3 rgb)
 {
     if (cb_water.Load<uint>(236u) != 0u)
     {
@@ -92,7 +92,7 @@ void CS_TransmissionVolumetricsTemporal_Tiled(uint3 gid : SV_GroupID, uint3 gtid
     const uint t1        = g_rage_table_base_bytes.y;
     const uint mode_flag = g_rage_inline_1.z;
 
-    ByteAddressBuffer cb_water = rage_raw_srv(t1, 14u);
+    RageCBV cb_water = rage_cbv(t1, 14u);
     const float4 dim     = cb_water.Load<float4>(16u); // w, h, inv_w, inv_h
     const float  sub_thr = cb_water.Load<float>(48u);
 
@@ -209,7 +209,7 @@ void CS_TransmissionVolumetricsTemporal_Tiled(uint3 gid : SV_GroupID, uint3 gtid
     const float vy = asfloat(asuint(safe_mul(ry, lin_z)) | opaque_zero);
     const float vz = asfloat(asuint(safe_mul(rz, lin_z)) | opaque_zero);
 
-    ByteAddressBuffer cb_prev = rage_raw_srv(t1, 13u);
+    RageCBV cb_prev = rage_cbv(t1, 13u);
     const float4 m0 = cb_prev.Load<float4>(416u);
     const float4 m1 = cb_prev.Load<float4>(432u);
     const float4 m2 = cb_prev.Load<float4>(448u);

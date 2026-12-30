@@ -190,6 +190,7 @@ EXPORTS
     gta6_pc_mods_on_post_init
     gta6_pc_mods_on_world_ready
     gta6_pc_mods_on_frame_tick
+    gta6_pc_mods_on_shutdown
 
     ; Native Settings Mod Management Tab & Phase 3 Native Phone Mod Entry
     gta6_pc_settings_build_categories

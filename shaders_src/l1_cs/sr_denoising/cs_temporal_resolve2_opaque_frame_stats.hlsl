@@ -147,7 +147,7 @@ void CS_TemporalResolve2_Opaque_FrameStatistics(uint3 gid : SV_GroupID, uint gid
     const int  px      = int(tile_x + quad_x + local_x);
     const int  py      = int(tile_y + quad_y + local_y);
 
-    ByteAddressBuffer cb_sr = rage_raw_srv(ud0, 129u);
+    RageCBV cb_sr = rage_cbv(ud0, 129u);
     const float2 rt_dims   = asfloat(cb_sr.Load2(0u));
     const float4 full_dims = asfloat(cb_sr.Load4(48u)); // (w, h, inv_w, inv_h)
     const float  k144      = asfloat(cb_sr.Load(144u));
@@ -249,7 +249,7 @@ void CS_TemporalResolve2_Opaque_FrameStatistics(uint3 gid : SV_GroupID, uint gid
             rage_table_view_slot(ud1, 2u, RAGE_NULL_SRV_TEX2D)];
         Texture2D<float4> t_cur_norm = ResourceDescriptorHeap[
             rage_table_view_slot(ud1, 11u, RAGE_NULL_SRV_TEX2D)];
-        ByteAddressBuffer cb_prev_vp = rage_raw_srv(ud1, 19u);
+        RageCBV cb_prev_vp = rage_cbv(ud1, 19u);
 
         const float  cur_depth = t_cur_depth.Load(int3(px, py, 0)).x;
         const uint2  jitter    = cb_sr.Load2(512u);

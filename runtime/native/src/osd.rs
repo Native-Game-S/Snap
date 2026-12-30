@@ -1345,6 +1345,8 @@ pub fn format_osd_lines_with_mode_and_fg(
 ) -> Vec<OsdLine> {
     let (fg_tag, fg_mult) = if fg.dlssg_shown > 0 {
         ("DLSSG", fg.dlssg_shown)
+    } else if fg.xefg_shown > 0 {
+        ("XeFG", fg.xefg_shown)
     } else {
         (fg_osd_short_tag(fg.ver_major), 2)
     };
@@ -1423,6 +1425,20 @@ pub fn format_osd_lines_with_mode_and_fg(
                 format!("ERR {:#x}", fg.dlssg_status)
             };
             format!(" gen={} shown/frame {avg} status {status}", fg.generated_frames)
+        } else if fg.xefg_shown > 0 {
+            let avg = if fg.xefg_shown_avg > 0.0 {
+                format!("{:.2}", fg.xefg_shown_avg)
+            } else {
+                "--".to_string()
+            };
+            let status = if fg.xefg_status == 0 {
+                "OK".to_string()
+            } else if fg.xefg_status > 0 {
+                format!("WARN {}", fg.xefg_status)
+            } else {
+                format!("ERR {}", fg.xefg_status)
+            };
+            format!(" gen={} shown/frame {avg} status {status}", fg.generated_frames)
         } else {
             format!(
                 " gen={} disp {:.1}ms pace_err {:.1}ms",
@@ -1437,18 +1453,34 @@ pub fn format_osd_lines_with_mode_and_fg(
     lines
 }
 
-/// NVIDIA Reflex row of the detailed OSD; `None` while Reflex is off.
+/// Low-latency row of the detailed OSD (`REFLEX`, `AL2`, or `XELL`); `None` while inactive.
 fn reflex_osd_line(mode: crate::streamline::ReflexMode) -> Option<OsdLine> {
     use crate::streamline::ReflexMode;
-    let value = match mode {
-        ReflexMode::Off => return None,
-        ReflexMode::On => " On",
-        ReflexMode::Boost => " On+Boost",
-    };
-    Some(OsdLine {
-        label: "REFLEX".to_string(),
-        value: value.to_string(),
-    })
+    match mode {
+        ReflexMode::On => Some(OsdLine {
+            label: "REFLEX".to_string(),
+            value: " On".to_string(),
+        }),
+        ReflexMode::Boost => Some(OsdLine {
+            label: "REFLEX".to_string(),
+            value: " On+Boost".to_string(),
+        }),
+        ReflexMode::Off => {
+            if crate::xess::xell_active() {
+                Some(OsdLine {
+                    label: "XELL  ".to_string(),
+                    value: " On".to_string(),
+                })
+            } else if crate::antilag2::is_active() {
+                Some(OsdLine {
+                    label: "AL2   ".to_string(),
+                    value: " On".to_string(),
+                })
+            } else {
+                None
+            }
+        }
+    }
 }
 
 pub fn format_osd_lines(fs: &FrameWindowStats, hw: &HardwareTelemetry) -> Vec<OsdLine> {
@@ -2251,6 +2283,10 @@ pub fn record_draw(
                     };
                     format!(" {tag}{preset} {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
                 }
+                crate::fsr::UpscaleMode::Xess => {
+                    let tag = if (rw, rh) == (width, height) { "XeAA" } else { "XeSS" };
+                    format!(" {tag} {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
+                }
                 crate::fsr::UpscaleMode::Taa2 => {
                     format!(" TAA2 {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
                 }
@@ -2512,6 +2548,7 @@ mod tests {
             last_dispatch_ms: 0.7,
             last_pacing_err_ms: 0.3,
             ver_major: 0,
+            ..Default::default()
         };
         let fg_compact = format_osd_lines_with_mode_and_fg(&fs, &hw_core, OsdMode::Compact, None, fg_on);
         assert_eq!(fg_compact.len(), 2);

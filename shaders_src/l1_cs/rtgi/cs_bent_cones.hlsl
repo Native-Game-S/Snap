@@ -213,7 +213,7 @@ void CS_ScreenSpaceBentConesCheckerboard(uint3 gid : SV_GroupID, uint3 gtid : SV
     const uint px_other = px ^ 1u;
 
     ByteAddressBuffer cb_proj = rage_raw_srv(t1, 1u);
-    ByteAddressBuffer cb_gtao = rage_raw_srv(t1, 9u);
+    RageCBV cb_gtao = rage_cbv(t1, 9u);
 
     float4 dims     = cb_gtao.Load<float4>(16u); // w, h, inv_w, inv_h
     float2 z_params = cb_proj.Load<float2>(8u);  // z_num, z_den_m1
@@ -235,7 +235,7 @@ void CS_ScreenSpaceBentConesCheckerboard(uint3 gid : SV_GroupID, uint3 gtid : SV
     bool is_skipped = (raw_d == 0.0f);
     if (!is_skipped)
     {
-        uint2 tile_en = rage_raw_srv(t0, 123u).Load<uint2>(2520u);
+        uint2 tile_en = rage_cbv(t0, 123u).Load<uint2>(2520u);
         if (tile_en.x != 0u && tile_en.y != 0u)
         {
             uint mask_v = asuint(rage_tex2d_f4(t0, 56u).Load(int3(depth_coord >> 4, 0)).x);
@@ -252,7 +252,7 @@ void CS_ScreenSpaceBentConesCheckerboard(uint3 gid : SV_GroupID, uint3 gtid : SV
         float  max_radius = cb_gtao.Load<float>(208u);
         float  thick_inv  = cb_gtao.Load<float>(252u);
 
-        ByteAddressBuffer cb_view = rage_raw_srv(t1, 8u);
+        RageCBV cb_view = rage_cbv(t1, 8u);
         float3 inv_v0  = cb_view.Load<float3>(0u);
         float3 inv_v1  = cb_view.Load<float3>(16u);
         float3 inv_v2  = cb_view.Load<float3>(32u);

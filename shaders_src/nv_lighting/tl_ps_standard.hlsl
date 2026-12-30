@@ -63,9 +63,9 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
     // ------------------------------------------------------------------------
     ByteAddressBuffer cb_view   = rage_raw_srv(ud1, 4u);
     ByteAddressBuffer cb_global = rage_raw_srv(ud0, 24u);
-    ByteAddressBuffer cb_12     = rage_raw_srv(ud1, 12u);
-    ByteAddressBuffer cb_gi     = rage_raw_srv(ud0, 177u);
-    ByteAddressBuffer cb_def    = rage_raw_srv(ud0, 178u);
+    RageCBV cb_12     = rage_cbv(ud1, 12u);
+    RageCBV cb_gi     = rage_cbv(ud0, 177u);
+    RageCBV cb_def    = rage_cbv(ud0, 178u);
     ByteAddressBuffer buf_ent   = rage_raw_srv(ud0, 42u);
     ByteAddressBuffer buf_room  = rage_raw_srv(ud0, 7u);
     ByteAddressBuffer buf_lgt   = rage_raw_srv(ud0, 27u);
@@ -217,7 +217,7 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
     float3 ext_cur_b = ext_b;
     if ((ext_flags & 8u) != 0u)
     {
-        ByteAddressBuffer cb_180 = rage_raw_srv(ud0, 180u);
+        RageCBV cb_180 = rage_cbv(ud0, 180u);
         float4 b_outer = asfloat(cb_180.Load4(0u));
         float4 b_inner = asfloat(cb_180.Load4(16u));
 

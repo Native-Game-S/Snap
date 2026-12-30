@@ -2,11 +2,6 @@
 # Schema v1: maps 16-byte DXBC MD5 keys to clean-room HLSL sources compiled
 # offline by tools/shader_src_compiler (zero GPL dependency, zero runtime bridge).
 
-# Optimization seal tags (added 2026-12-30 after 146/146 RGA gfx1201 0-RED audit + RX 9070 A/B):
-#   opt_status = "ceiling_sealed"  -> Near hardware ceiling (0 RED, 0 Scratch, 0 .rodata; sealed — do not churn)
-#   opt_status = "minor_headroom"  -> 0 RED, minor ~0.05-0.10 ms total GI bandwidth/locality headroom left
-#   Full ledger: docs/native/HLSL_73_OPTIMIZATION_LEDGER.md
-
 schema_version = 1
 
 [compiler]
@@ -104,12 +99,70 @@ enabled = true
 tier = "L1-B"
 owner_subsystem = "tiled_lighting_nv_lighting"
 
+[families.nv_foliage_prop_deferred]
+enabled = true
+tier = "L2"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_octa_slod]
+enabled = true
+tier = "L2"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_tree_wind]
+enabled = true
+tier = "L2"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_skin_deferred]
+enabled = true
+tier = "L2"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_grass_batch]
+enabled = true
+tier = "L2"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_tree_cs]
+enabled = true
+tier = "L2"
+owner_subsystem = "foliage_ms"
+
+[families.nv_foliage_trunk_deferred]
+enabled = true
+tier = "L2"
+owner_subsystem = "foliage_ms"
+
+# --- Stage B.0 (#0 Pure Dispatch) ---
+
 [families.rtdirectionalshadows]
 enabled = true
 tier = "L1"
 owner_subsystem = "rtdirectionalshadows"
 
 # --- Stage B.0 (#0 Pure Dispatch) ---
+
+[families.nv_shadowmask]
+enabled = true
+tier = "L1"
+owner_subsystem = "shadowmask"
+
+[families.nv_tiled_lighting]
+enabled = true
+tier = "L1"
+owner_subsystem = "tiled_lighting"
+
+[families.nv_cascadeshadows]
+enabled = true
+tier = "L1"
+owner_subsystem = "cascadeshadows_rendering"
+
+[families.nv_irradiance_cache]
+enabled = true
+tier = "L1"
+owner_subsystem = "indirect_light_probes"
+
 [[shaders]]
 key = "aeafbb31c67774f6624689cd4d4fc337"
 name = "BilateralGrid:CS_ComputeLuminanceBilateralGrid_fd055897_Wrapped"
@@ -263,7 +316,7 @@ verify_gate = "rtgi_lighting"
 key = "a3ab37da548ffa811c937735c8fe8058"
 name = "indirect_diffuse_lighting:CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c_Wrapped"
 family = "rtgi_screen_probes"
-enabled = false
+enabled = true
 source = "l1_cs/rtgi/cs_screen_probes_temporal_resolve.hlsl"
 entry = "CS_ScreenProbes_TemporalResolve"
 stage = "CS"
@@ -665,12 +718,73 @@ verify_gate = "vfx_proj_decal"
 key = "b5c2446f9cb3135c1f04c42ac6ce8a36"
 name = "scattering_transmittance_system:CS_Gather_Classified_0_255b235d_Wrapped"
 family = "scattering_deferred"
-enabled = false
+enabled = true
 source = "l1_cs/scattering/cs_gather_classified_0.hlsl"
 entry = "CS_Gather_Classified_0"
 stage = "CS"
 profile = "cs_6_6"
 defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "scattering_9bit_tiley_consumer"
+wave_policy = "no_wave_define"
+
+[[shaders]]
+key = "d9c4384c7b90a0169e02c303d0a6bd90"
+name = "scattering_transmittance_system:CS_Gather_Classified_2_255b235d_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_gather_classified_0.hlsl"
+entry = "CS_Gather_Classified_0"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["SCAT_TILE_CLASS=2u", "SCAT_HAS_VOL_CLOUDS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "scattering_9bit_tiley_consumer"
+wave_policy = "no_wave_define"
+
+[[shaders]]
+key = "a7f1dfbcb6da569deab3643417f22c27"
+name = "scattering_transmittance_system:CS_Gather_Classified_18_255b235d_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_gather_classified_0.hlsl"
+entry = "CS_Gather_Classified_0"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["SCAT_TILE_CLASS=18u", "SCAT_HAS_VOL_CLOUDS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "scattering_9bit_tiley_consumer"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+[[shaders]]
+key = "601bf49777b5f7e48b0a31d8eb096bdf"
+name = "scattering_transmittance_system:CS_Gather_Classified_19_255b235d_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_gather_classified_0.hlsl"
+entry = "CS_Gather_Classified_0"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["SCAT_TILE_CLASS=19u", "SCAT_HAS_VOL_CLOUDS=1", "SCAT_HAS_LOCAL_FOG=1"]
 extra_flags = []
 user_data_dwords = 4
 root_cbvs = []
@@ -692,7 +806,7 @@ verify_gate = "scattering"
 key = "24126c14dc7619b082ef571296038890"
 name = "water_shading:CS_TransmissionVolumetrics_Tiled_ff333313_Wrapped"
 family = "water_volumetrics"
-enabled = false
+enabled = true
 source = "l1_cs/water/cs_transmission_volumetrics_tiled.hlsl"
 entry = "CS_TransmissionVolumetrics_Tiled"
 stage = "CS"
@@ -1404,6 +1518,95 @@ pc_semantic_contract = "none"
 wave_policy = "no_wave_define"
 verify_gate = "gbuffer_material_ps_r3"
 
+# Unblocked 4 dirt/PXM GBuffer keys (TEXCOORD1 linear centroid matches upstream MS OSG1 r4 mask=0x7 + r6.w TEXCOORD9)
+[[shaders]]
+
+key = "935e03a9f29c97024764c9310426d0ca"
+name = "standard_dirt:PS_DeferredTextured_c5fd36bb_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = true
+source = "nv_gbuf/ps_deferred_standard_dirt.hlsl"
+entry = "PS_DeferredTextured_StandardDirt"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_SIMPLIFY_DIRT=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps"
+
+[[shaders]]
+
+key = "30bc832803f9ca7f926456cb65c02fa7"
+name = "prop_batch_dirt:PS_DeferredTextured_942fcba4_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = true
+source = "nv_gbuf/ps_deferred_prop_batch_dirt.hlsl"
+entry = "PS_DeferredTextured_PropBatchDirt"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["NV_GBUF_R2_SIMPLIFY_PBDIRT=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+[[shaders]]
+
+key = "75833c1659e797f90a645beb1658ff15"
+name = "standard_dirt_pxm_ground:PS_DeferredTextured_5defd7c1_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = true
+source = "nv_gbuf/ps_deferred_dirt_pxm.hlsl"
+entry = "PS_DeferredTextured_DirtPxm"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["PXM_GROUND=1", "NV_GBUF_R2_SIMPLIFY_DPXM=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
+[[shaders]]
+
+key = "95ce9f47e05e9a75a059b11df530fbb1"
+name = "standard_dirt_pxm:PS_DeferredTextured_5defd7c1_Wrapped"
+family = "nv_gbuf_clean25"
+enabled = true
+source = "nv_gbuf/ps_deferred_dirt_pxm.hlsl"
+entry = "PS_DeferredTextured_DirtPxm"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["PXM_GROUND=0", "NV_GBUF_R2_SIMPLIFY_DPXM=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "gbuffer_material_ps_r2"
+
 # --- Stage B.7 (0.1.4 Deferred Tiled Lighting TL_PS_*: 9 keys, W64+W32 enabled) ---
 [[shaders]]
 
@@ -1611,6 +1814,512 @@ flags_override = { fold_1d_x4 = false }
 pc_semantic_contract = "none"
 wave_policy = "no_wave_define"
 verify_gate = "nv_lighting_offline"
+
+# --- NV Foliage Mesh Shaders (20 verified clean-room MS keys from nv_foliage/manifest_nv_foliage.toml) ---
+
+[[shaders]]
+key = "f3736f0570336d2b7a31c874c1421e77"
+name = "trees:MS_VS_PropFoliageDeferred_7cf79608_Wrapped"
+family = "nv_foliage_prop_deferred"
+enabled = true
+source = "nv_foliage/ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=1", "NV_FOLIAGE_HAS_TEXCOORD5=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "b1ef3d9cc32a41c4eb872a0dc832caec"
+name = "trees:MS_VS_PropFoliageDeferred_7cf79608_noTC5_Wrapped"
+family = "nv_foliage_prop_deferred"
+enabled = true
+source = "nv_foliage/ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=1", "NV_FOLIAGE_HAS_TEXCOORD5=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "bc54e20034ab7aa5ab7922cdb2a9f2c9"
+name = "trees:MS_VS_PropFoliageDeferred_7cf79608_noTC5_alias_Wrapped"
+family = "nv_foliage_prop_deferred"
+enabled = true
+source = "nv_foliage/ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=1", "NV_FOLIAGE_HAS_TEXCOORD5=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "a1354373e8ed0031e4f386f8c6c02a36"
+name = "trees:MS_VS_PropFoliageDeferred_fec46121_Wrapped"
+family = "nv_foliage_prop_deferred"
+enabled = true
+source = "nv_foliage/ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=0", "NV_FOLIAGE_HAS_TEXCOORD5=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "2398d65169826b853492ab7c8a876bce"
+name = "grass_imposter_slod:MS_VS_OctaSLOD_5fd19871_Wrapped"
+family = "nv_foliage_octa_slod"
+enabled = true
+source = "nv_foliage/ms_octa_slod.hlsl"
+entry = "MS_VS_OctaSLOD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_OCTA_HAS_WIND=0", "NV_OCTA_HAS_FIRE=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "91814e4f837d2f64e4c5d5fbb9840d7f"
+name = "grass_imposter_slod:MS_VS_OctaSLODWind_5fd19871_Wrapped"
+family = "nv_foliage_octa_slod"
+enabled = true
+source = "nv_foliage/ms_octa_slod.hlsl"
+entry = "MS_VS_OctaSLOD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_OCTA_HAS_WIND=1", "NV_OCTA_HAS_FIRE=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "062541d10b7ef6deea9b9739ec4ec12d"
+name = "grass_imposter_slod:MS_VS_OctaSLODFire_5fd19871_Wrapped"
+family = "nv_foliage_octa_slod"
+enabled = true
+source = "nv_foliage/ms_octa_slod.hlsl"
+entry = "MS_VS_OctaSLOD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_OCTA_HAS_WIND=0", "NV_OCTA_HAS_FIRE=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "d3cbf6e04c982ccedf5952b9baecb30f"
+name = "grass_imposter_slod:MS_VS_OctaSLODWindFire_5fd19871_Wrapped"
+family = "nv_foliage_octa_slod"
+enabled = true
+source = "nv_foliage/ms_octa_slod.hlsl"
+entry = "MS_VS_OctaSLOD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_OCTA_HAS_WIND=1", "NV_OCTA_HAS_FIRE=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "fea815e9d5c02b2e6ea411d06b48078d"
+name = "trees:MS_VS_TreeWindDeferred_Dynamic_Wrapped"
+family = "nv_foliage_tree_wind"
+enabled = true
+source = "nv_foliage/ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "2683a6cf7947c7a9b0fc5c8277c032bf"
+name = "trees:MS_VS_TreeWindDeferred_Static_Wrapped"
+family = "nv_foliage_tree_wind"
+enabled = true
+source = "nv_foliage/ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=0", "NV_TREE_BILLBOARD_MODE=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "41a8ec10e19f9c05e351cc1a5f684e5d"
+name = "trees:MS_VS_TreeWindDeferred_BillboardCyl_Wrapped"
+family = "nv_foliage_tree_wind"
+enabled = true
+source = "nv_foliage/ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "a680ea5a7776ab16d0a546b4cab0fba0"
+name = "trees:MS_VS_TreeWindDeferred_BillboardSph_Wrapped"
+family = "nv_foliage_tree_wind"
+enabled = true
+source = "nv_foliage/ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=2"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "472dc0d47412d41188a464ae19f6b7a1"
+name = "trees:MSNC_VS_TreeWindSkinDeferred_Dynamic_Wrapped"
+family = "nv_foliage_skin_deferred"
+enabled = true
+source = "nv_foliage/ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=0", "NV_TREE_HAS_SKINNING=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "4c03ec808f0973066b7a2f23f4d0f29d"
+name = "trees:MSNC_VS_TreeWindSkinDeferred_BillboardSph_Wrapped"
+family = "nv_foliage_skin_deferred"
+enabled = true
+source = "nv_foliage/ms_tree_wind_deferred.hlsl"
+entry = "MS_VS_TreeWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_HAS_DYNAMIC_WIND=1", "NV_TREE_BILLBOARD_MODE=2", "NV_TREE_HAS_SKINNING=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "623534af5b462cab53723bfbcba36814"
+name = "trees:MSNC_VS_PropFoliageSkinDeferred_Wrapped"
+family = "nv_foliage_skin_deferred"
+enabled = true
+source = "nv_foliage/ms_prop_foliage_deferred.hlsl"
+entry = "MS_VS_PropFoliageDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_FOLIAGE_HAS_TANGENT=1", "NV_FOLIAGE_HAS_TEXCOORD5=1", "NV_FOLIAGE_HAS_SKINNING=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "0a2843cebe7e068266aeb272f23d18a5"
+name = "grass_batch:MS_VS_GrassBatch_Minimal_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "nv_foliage/ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=0", "NV_GRASS_HAS_TRAMPLE=0", "NV_GRASS_HAS_FLUTTER=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "068d14cfd88b7d17db5420aa315731d5"
+name = "grass_batch:MS_VS_GrassBatch_StaticWindTrample_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "nv_foliage/ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=1", "NV_GRASS_HAS_TRAMPLE=1", "NV_GRASS_HAS_FLUTTER=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "09a644b693691cd694361a8c5c4fd5f2"
+name = "grass_batch:MS_VS_GrassBatch_DynWindNoTrample_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "nv_foliage/ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=3", "NV_GRASS_HAS_TRAMPLE=0", "NV_GRASS_HAS_FLUTTER=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "0a3418f14723342d19c0037512ff76c9"
+name = "grass_batch:MS_VS_GrassBatch_ProcWindTrample_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "nv_foliage/ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=2", "NV_GRASS_HAS_TRAMPLE=1", "NV_GRASS_HAS_FLUTTER=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "25631bb4765317b4ee9f25a79ab621a6"
+name = "grass_batch:MS_VS_GrassBatch_FullDynWindTrample_Wrapped"
+family = "nv_foliage_grass_batch"
+enabled = true
+source = "nv_foliage/ms_grass_batch.hlsl"
+entry = "MS_VS_GrassBatch"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_GRASS_WIND_MODE=3", "NV_GRASS_HAS_TRAMPLE=1", "NV_GRASS_HAS_FLUTTER=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "839a4b0e8e4cbe0582eb32e1c44b6cf8"
+name = "trees:MSNC_VS_CascadeShadows_drawskinnedTexture_a14f0f80_Wrapped"
+family = "nv_foliage_tree_cs"
+enabled = true
+source = "nv_foliage/ms_tree_wind_cascade_shadows.hlsl"
+entry = "MS_VS_TreeWindCascadeShadows"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_CS_HAS_FLUTTER=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "54b302b5bfc3967f63a62f97455a7280"
+name = "trunk:MSNC_VS_CascadeShadows_drawskinnedTexture_a14f0f80_Wrapped"
+family = "nv_foliage_tree_cs"
+enabled = true
+source = "nv_foliage/ms_tree_wind_cascade_shadows.hlsl"
+entry = "MS_VS_TreeWindCascadeShadows"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TREE_CS_HAS_FLUTTER=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "a410298d402051238645e76da533a160"
+name = "trunk:MS_VS_TransformD_c5fd36bb_Wrapped"
+family = "nv_foliage_trunk_deferred"
+enabled = true
+source = "nv_foliage/ms_trunk_wind_deferred.hlsl"
+entry = "MS_VS_TrunkWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TRUNK_HAS_SKINNING=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
+
+[[shaders]]
+key = "728311fabccf6f6b454c72e7d7e08cdd"
+name = "trunk:MSNC_VS_TransformSkinD_9e3a1555_Wrapped"
+family = "nv_foliage_trunk_deferred"
+enabled = true
+source = "nv_foliage/ms_trunk_wind_deferred.hlsl"
+entry = "MS_VS_TrunkWindDeferred"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["NV_TRUNK_HAS_SKINNING=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_rtx4060ti_veg_pass"
 
 # --- Clean-Room RT Directional Shadows (14 CS: Near+Far _Tiled/_0c84 + Distant _Tiled) ---
 # Fixes missing shadows on all non-opaque alpha-cutout geometry (mat.w0 & 0x100, cls=0:
@@ -1927,3 +2636,262 @@ flags_override = { fold_1d_x4 = false }
 pc_semantic_contract = "none"
 wave_policy = "no_wave_define"
 verify_gate = "rtdirectionalshadows"
+
+# --- Clean-Room NV-P03 Shadow / Material / Cascade / Irradiance CS (12 Shaders) ---
+
+# --- Unit 1A: shadowmask:CS_GenerateShadowMasks_Checkerboard_NoHair (Wave32 native) ---
+[[shaders]]
+key = "b690dcdb564a9e2589e317b5f33c6962"
+name = "shadowmask:CS_GenerateShadowMasks_Checkerboard_NoHair_5e982407_Wrapped"
+family = "nv_shadowmask"
+enabled = true
+source = "nv_cs/cs_generate_shadow_masks.hlsl"
+entry = "CS_GenerateShadowMasks_Checkerboard_NoHair"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["SHADOW_CHECKERBOARD=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_shadowmask"
+
+# --- Unit 1B: shadowmask:CS_GenerateShadowMasks_HairOnly (Wave64 / Wave32 dual) ---
+[[shaders]]
+key = "ee48bcb1aac85b7a51a61c237a4e104b"
+name = "shadowmask:CS_GenerateShadowMasks_HairOnly_cb39821f_Wrapped"
+family = "nv_shadowmask"
+enabled = true
+source = "nv_cs/cs_generate_shadow_masks.hlsl"
+entry = "CS_GenerateShadowMasks_HairOnly"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["SHADOW_CHECKERBOARD=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_shadowmask"
+
+# --- Unit 2: tiled_lighting:CS_GenerateMaterialMasks (Wave64 / Wave32 native 1px/thread) ---
+[[shaders]]
+key = "e006fc6e5e9cd5ed601132d81d76bfc2"
+name = "tiled_lighting:CS_GenerateMaterialMasks_5305082e_Wrapped"
+family = "nv_tiled_lighting"
+enabled = true
+source = "nv_cs/cs_generate_material_masks.hlsl"
+entry = "CS_GenerateMaterialMasks"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 12
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_tiled_lighting"
+
+# --- Unit 3: cascadeshadows_rendering:CS_ShadowRenderTiledCascades* (8 orthogonal variants) ---
+[[shaders]]
+key = "c143868fdbb12d366ee2e01f76e4593d"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascades_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "nv_cs/cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=0", "USE_CHECKERBOARD=0", "USE_PPPC=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "c50e8d3d5edda2655e8d0b8a6ea28049"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlpha_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "nv_cs/cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=1", "USE_CHECKERBOARD=0", "USE_PPPC=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "5e9fcef8720eceee9ccd9aa1ee0b1a8a"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesCB_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "nv_cs/cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=0", "USE_CHECKERBOARD=1", "USE_PPPC=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "80fc24c85c813dec7ee633d1ce451293"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlphaCB_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "nv_cs/cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=1", "USE_CHECKERBOARD=1", "USE_PPPC=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "39d2983b3f1a41e093907e218a8d1177"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesPPPC_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "nv_cs/cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=0", "USE_CHECKERBOARD=0", "USE_PPPC=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "77510107217bb5ff15b06a510ed1ea3c"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlphaPPPC_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "nv_cs/cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=1", "USE_CHECKERBOARD=0", "USE_PPPC=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "96145550a0c67e48d3e75f0b06011f7e"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesCBPPPC_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "nv_cs/cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=0", "USE_CHECKERBOARD=1", "USE_PPPC=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "e387b84fdc0cf22389a6f89195b72176"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlphaCBPPPC_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "nv_cs/cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=1", "USE_CHECKERBOARD=1", "USE_PPPC=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+# --- Unit 4A: indirect_light_probes:CS_IrradianceCache_ShadeCopy (32x1x1 wave-agnostic) ---
+[[shaders]]
+key = "52e3c7ab1e49cdc15823cce73a702cf7"
+name = "indirect_light_probes:CS_IrradianceCache_ShadeCopy_2762fde6_Wrapped"
+family = "nv_irradiance_cache"
+enabled = true
+source = "nv_cs/cs_irradiance_cache_shade_copy.hlsl"
+entry = "CS_IrradianceCache_ShadeCopy"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_irradiance_cache"

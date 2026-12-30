@@ -1857,6 +1857,23 @@ const RVA_PLAYER_ACTION_PROMPT_IS_ACTIVE: usize = 0x04f9_fed0;
 /// `prompts.meta` (`F444`) `KICK_DOOR` prompt hash (`action = 308`, label `0xfc97a913` "硬闯"/"Break Open",
 /// `TriggerType = 1`, `DOOR_GROUP 0xbe138e1d`).
 pub(crate) const HASH_PROMPT_KICK_DOOR: u32 = 0xbec8_7661;
+/// `prompts.meta` (`F444`) Vehicle Break-In prompt hashes (verified in `game_scarlett_master.exe`
+/// v1.0.2.1 `0x040f9c40..0x040fa8f1`, `0x037026b0`, `0x03703010`, `0x00d2215a`, `0x03702ac0`,
+/// `0x03700f50`):
+/// - `0x3d2c_2c78`: Slim Jim (`撬锁条`, `aid = 50 INPUT_ENTER`, spawns `T1 ltype 1/2`)
+/// - `0xe2a0_2fc1`: Key Cloner (`复制钥匙`, `aid = 50 INPUT_ENTER`, spawns `T4 ltype 3`)
+/// - `0x0e90_df14`: Scripted Key Cloner (`~BLIP~复制钥匙`, `aid = 694`, spawns `T4 ltype 3`)
+/// - `0xb9f6_d487`: Smash Window during selection (`砸窗`, `aid = 211 INPUT_VEH_SMASH_WINDOW`)
+/// - `0x4b43_269e`: Smash Window during active `T1`/`T4` (`砸窗`, `aid = 211 INPUT_VEH_SMASH_WINDOW`)
+pub(crate) const HASH_PROMPT_VEH_SLIM_JIM: u32 = 0x3d2c_2c78;
+pub(crate) const HASH_PROMPT_VEH_CLONE_KEY: u32 = 0xe2a0_2fc1;
+pub(crate) const HASH_PROMPT_VEH_CLONE_KEY_694: u32 = 0x0e90_df14;
+pub(crate) const HASH_PROMPT_VEH_SMASH_SELECT: u32 = 0xb9f6_d487;
+pub(crate) const HASH_PROMPT_VEH_SMASH_ACTIVE: u32 = 0x4b43_269e;
+/// Atomic prompt-mask bits published to `pc_kbm_icons.rs` so ONLY active vehicle break-in tool
+/// prompts (`50` Slim Jim / Key Cloner, `694` Scripted Key Cloner) display `[R]`.
+pub(crate) const VEH_BREAKIN_TOOL_50_BIT: u8 = 1 << 0;
+pub(crate) const VEH_BREAKIN_TOOL_694_BIT: u8 = 1 << 1;
 /// Hash-only `data.rpf` `P.bin`/`M.bin` live `ActionNode` hashes (allocated inside `ActionMapper`'s
 /// `RVA_ACTION_NODES_PTR` pool outside the static `0..857` enum handle table):
 /// - `0xbd38_566b`: Phone AI Peek / Camera (`DPAD_UP`, `SequenceBinding` 250ms sustained hold, `arb=1`)
@@ -2778,16 +2795,27 @@ fn wheel_radial() -> &'static Mutex<WheelRadialSelector> {
 // ============================================================================
 
 // ============================================================================
-// Native Car Hotwire Hold-R State Machine (`CTaskHotwireVehicle` type 5 / 6)
-// & Single-Stick Non-Hotwire Door/Safe Lockpick (`type 1..4, 7..10`)
+// Native Vehicle Hold-R Lockpick State Machines:
+// - Exterior Vehicle Break-In: Slim Jim (`type 1 / 2`) & Key Cloner (`type 3`)
+// - Interior Car Hotwire: `CTaskHotwireVehicle` (`type 5 / 6`)
+// Non-Vehicle World Door / Safe Lockpick (`type 7 / 9`) stays untouched on
+// `SingleStickLockpickController` (Mouse 2D / keyboard directional).
 // ============================================================================
 
+/// `Lockpick + 0x78` type IDs spawned by Exterior Vehicle Break-In tasks ONLY:
+/// - `1` / `2`: Traditional Vehicle Door Slim Jim (`0x036f43e0` / `0x04303bc0`)
+/// - `3`: Keyless / Keycard Vehicle Key Cloner (`0x036f5ee0` / `CTaskCloneVehicleKey 0x046b5220`)
+/// Strictly disjoint from Interior Car Hotwire (`5/6`) and non-vehicle world door/safe (`7/9`).
+pub const LOCKPICK_TYPE_VEH_SLIM_JIM: u32 = 1;
+pub const LOCKPICK_TYPE_VEH_SLIM_JIM_SIMPLE: u32 = 2;
+pub const LOCKPICK_TYPE_VEH_KEY_CLONER: u32 = 3;
 /// `Lockpick + 0x78` type IDs spawned exclusively by `CTaskHotwireVehicle` (`0x020c4187` -> `0x036f4b00`):
 /// `5` = normal dual-stick hotwire, `6` = accessibility single-stick hotwire.
-/// Disjoint from vehicle door (`1/2`), trunk (`3/4`), and world door/safe (`7..10`).
 pub const LOCKPICK_TYPE_CAR_HOTWIRE_DUAL: u32 = 5;
 pub const LOCKPICK_TYPE_CAR_HOTWIRE_SIMPLE: u32 = 6;
-/// Continuous `R` hold duration (seconds) required to complete Car Hotwire ignition (`1800 ms`).
+/// Continuous `R` hold duration (seconds) required to complete Exterior Vehicle Lockpick / Key Cloner (`2000 ms`).
+pub const VEH_LOCKPICK_HOLD_DURATION_SEC: f32 = 2.00;
+/// Continuous `R` hold duration (seconds) required to complete Interior Car Hotwire ignition (`1800 ms`).
 pub const HOTWIRE_HOLD_DURATION_SEC: f32 = 1.80;
 /// Progress decay rate (`1/s`) when `R` is released early (matches RAGE `0x0615d484 = 2.5f`).
 pub const HOTWIRE_DECAY_PER_SEC: f32 = 2.50;
@@ -2796,11 +2824,29 @@ pub const HOTWIRE_DECAY_PER_SEC: f32 = 2.50;
 pub const HOTWIRE_HUD_ACTION_ID: u32 = 351;
 
 #[inline]
+pub fn is_veh_breakin_lockpick_type(ltype: u32) -> bool {
+    matches!(
+        ltype,
+        LOCKPICK_TYPE_VEH_SLIM_JIM
+            | LOCKPICK_TYPE_VEH_SLIM_JIM_SIMPLE
+            | LOCKPICK_TYPE_VEH_KEY_CLONER
+    )
+}
+
+#[inline]
 pub fn is_car_hotwire_type(ltype: u32) -> bool {
     matches!(
         ltype,
         LOCKPICK_TYPE_CAR_HOTWIRE_DUAL | LOCKPICK_TYPE_CAR_HOTWIRE_SIMPLE
     )
+}
+
+/// Returns `true` iff `ltype` uses native Hold-`R` in PC KBM mode (vehicles ONLY: exterior
+/// Slim Jim `1/2`, Key Cloner `3`, and interior Car Hotwire `5/6`). Non-vehicle world door/safe
+/// lockpicks (`7/9`) return `false` and stay on `SingleStickLockpickController`.
+#[inline]
+pub fn is_hold_r_lockpick_type(ltype: u32) -> bool {
+    is_veh_breakin_lockpick_type(ltype) || is_car_hotwire_type(ltype)
 }
 
 /// Pure device-arbitration predicate for Car Hotwire: returns `true` when Xbox Gamepad must
@@ -2921,7 +2967,7 @@ pub fn is_suppressed_in_partner_menu(action_id: u32, suppress_mask: u8) -> bool 
         return false;
     }
     if (suppress_mask & PM_KEY_F) != 0
-        && matches!(action_id, 50 | 150 | 169 | 537 | 701 | 830 | 831)
+        && matches!(action_id, 50 | 150 | 169 | 211 | 537 | 701 | 830 | 831)
     {
         return true;
     }
@@ -2980,7 +3026,6 @@ pub fn is_suppressed_in_partner_menu(action_id: u32, suppress_mask: u8) -> bool 
                 | 149
                 | 311
                 | 324
-                | 211
                 | 836
                 | 765
                 | 667
@@ -3606,17 +3651,24 @@ unsafe fn scan_partner_switch_prompts(base: usize) -> (bool, bool) {
     (prompt_41_visible, prompt_703_is_switch)
 }
 
-/// Pure native Car Hotwire Hold-`R` progress step.
+/// Pure native Hold-`R` progress step shared by Exterior Vehicle Lockpick (`2.00 s`) and
+/// Interior Car Hotwire (`1.80 s`).
 /// Returns `(next_progress, completed)`:
-/// - While `hold_r` is true, advances linearly at `1.0 / HOTWIRE_HOLD_DURATION_SEC` (`1.80 s` full hold).
+/// - While `hold_r` is true, advances linearly at `1.0 / duration_sec`.
 /// - While `hold_r` is false, decays back to `0.0` at `HOTWIRE_DECAY_PER_SEC` (`2.50 / s`).
-/// - Short taps (`< 1.80 s`) never complete and decay cleanly to `0.0` on release.
+/// - Short taps (`< duration_sec`) never complete and decay cleanly to `0.0` on release.
 #[inline]
-pub fn step_car_hotwire_hold_r(cur_progress: f32, hold_r: bool, dt_sec: f32) -> (f32, bool) {
+pub fn step_lockpick_hold_r(
+    cur_progress: f32,
+    hold_r: bool,
+    dt_sec: f32,
+    duration_sec: f32,
+) -> (f32, bool) {
     let dt = dt_sec.clamp(0.0, 0.05);
     let cur = cur_progress.clamp(0.0, 1.0);
+    let dur = duration_sec.max(0.10);
     if hold_r {
-        let next = (cur + dt / HOTWIRE_HOLD_DURATION_SEC).min(1.0);
+        let next = (cur + dt / dur).min(1.0);
         let done = next >= 1.0 - 1e-4;
         (if done { 1.0 } else { next }, done)
     } else {
@@ -3624,8 +3676,21 @@ pub fn step_car_hotwire_hold_r(cur_progress: f32, hold_r: bool, dt_sec: f32) -> 
     }
 }
 
-/// Timestamp (`QPC`) of the latest active KBM Car Hotwire tick so `eval_and_commit` suppresses
-/// conflicting vehicle `R`-bound actions (`164/765/149/299`) strictly while hotwiring in KBM mode.
+/// Pure native Interior Car Hotwire Hold-`R` progress step (`1.80 s` full hold, `2.50 / s` decay).
+#[inline]
+pub fn step_car_hotwire_hold_r(cur_progress: f32, hold_r: bool, dt_sec: f32) -> (f32, bool) {
+    step_lockpick_hold_r(cur_progress, hold_r, dt_sec, HOTWIRE_HOLD_DURATION_SEC)
+}
+
+/// Pure native Exterior Vehicle Lockpick / Key Cloner Hold-`R` progress step (`2.00 s` full hold, `2.50 / s` decay).
+#[inline]
+pub fn step_veh_breakin_hold_r(cur_progress: f32, hold_r: bool, dt_sec: f32) -> (f32, bool) {
+    step_lockpick_hold_r(cur_progress, hold_r, dt_sec, VEH_LOCKPICK_HOLD_DURATION_SEC)
+}
+
+/// Timestamp (`QPC`) of the latest active KBM Interior Car Hotwire tick (`ltype 5/6`) so
+/// `eval_and_commit` suppresses conflicting vehicle `R`-bound actions (`164/765/149/299`)
+/// strictly while hotwiring in KBM mode.
 static HOTWIRE_KBM_ACTIVE_QPC: AtomicI64 = AtomicI64::new(0);
 
 #[inline]
@@ -3649,9 +3714,36 @@ fn is_car_hotwire_kbm_active() -> bool {
     elapsed_ms <= 120.0
 }
 
+/// Separate timestamp (`QPC`) of the latest active Exterior Vehicle Lockpick / Key Cloner tick
+/// (`ltype 1/2/3`, strictly distinct from Interior Car Hotwire `ltype 5/6` and world doors/safes
+/// `ltype 7/9`) used by `eval_and_commit`, `pc_kbm_icons`, and `pc_settings_ui`.
+static VEH_BREAKIN_LOCKPICK_KBM_ACTIVE_QPC: AtomicI64 = AtomicI64::new(0);
+
+#[inline]
+fn mark_veh_breakin_lockpick_kbm_active() {
+    VEH_BREAKIN_LOCKPICK_KBM_ACTIVE_QPC.store(query_qpc(), Ordering::Release);
+}
+
+#[inline]
+fn clear_veh_breakin_lockpick_kbm_active() {
+    VEH_BREAKIN_LOCKPICK_KBM_ACTIVE_QPC.store(0, Ordering::Release);
+}
+
+#[inline]
+pub fn is_veh_breakin_lockpick_kbm_active() -> bool {
+    let last = VEH_BREAKIN_LOCKPICK_KBM_ACTIVE_QPC.load(Ordering::Acquire);
+    if last <= 0 {
+        return false;
+    }
+    let now = query_qpc();
+    let elapsed_ms = (((now.saturating_sub(last)) as f64) * 1000.0) / qpc_freq_hz();
+    elapsed_ms <= 120.0
+}
+
 #[derive(Default)]
 struct HotwireRuntimeState {
     hud_instance: usize,
+    hud_ltype: u32,
     hud_is_kbm: bool,
     last_hold_r: bool,
     diag_ticks: u32,
@@ -3662,6 +3754,7 @@ struct HotwireRuntimeState {
 impl HotwireRuntimeState {
     fn reset(&mut self) {
         self.hud_instance = 0;
+        self.hud_ltype = 0;
         self.hud_is_kbm = false;
         self.last_hold_r = false;
         self.diag_ticks = 0;
@@ -4238,6 +4331,9 @@ fn reset_state_machines_on_focus_lost() {
     cover_prompt_suppressor().lock().reset();
     kick_door_r_suppressor().lock().reset();
     KICK_DOOR_PROMPT_ACTIVE.store(false, Ordering::Release);
+    veh_breakin_guard().lock().reset();
+    VEH_BREAKIN_TOOL_PROMPT_MASK.store(0, Ordering::Release);
+    clear_veh_breakin_lockpick_kbm_active();
     map_mouse().lock().on_focus_lost();
     menu_mouse().lock().reset();
     let mut wr = wheel_radial().lock();
@@ -5917,10 +6013,109 @@ pub fn is_kick_door_prompt_active() -> bool {
     KICK_DOOR_PROMPT_ACTIVE.load(Ordering::Acquire)
 }
 
-/// Queries RAGE's native `g_PlayerActionPromptManager` (`0x0a9b3e18`) via self-locking leaf
-/// `0x00040480(mgr, 0xbec87661)` + `0x04f9fed0(prompt)` to check whether `KICK_DOOR` ("硬闯")
-/// is currently active. Guarded by `module_covers_rva` for unit-test safety.
-unsafe fn query_kick_door_prompt_active(base: usize) -> bool {
+/// Pure, unit-testable release-latch guard for Exterior Vehicle Break-In (`Slim Jim` / `Key Cloner`
+/// + `Smash Window`), ensuring:
+/// 1. Holding `F` from Step 1 (door-handle check) into the break-in choice screen NEVER fires
+///    `211 INPUT_VEH_SMASH_WINDOW` (`F`) until `F` is physically released first.
+/// 2. Holding `R` to select & run Slim Jim / Key Cloner suppresses conflicting `R`-bound world
+///    actions (`89/149/164/311/324/703/765/836` & `UNNAMED_X`) until `R` is physically released.
+/// 3. Completing Exterior Vehicle Lockpick (`ltype 1/2/3`) arms `hotwire_require_r_release` until
+///    `R` is physically released so entering the driver seat NEVER auto-starts Interior Car Hotwire
+///    (`ltype 5/6`) on the same unbroken `R` press.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehBreakinGuardState {
+    pub prev_breakin_prompt_active: bool,
+    pub smash_f_require_release: bool,
+    pub r_suppress_require_release: bool,
+    pub hotwire_require_r_release: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehBreakinGuardOut {
+    pub suppress_smash_f: bool,
+    pub suppress_r_conflicts: bool,
+    pub block_hotwire_until_r_release: bool,
+}
+
+impl VehBreakinGuardState {
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    pub fn arm_hotwire_release_latch(&mut self) {
+        self.hotwire_require_r_release = true;
+    }
+
+    #[inline]
+    pub fn step(
+        &mut self,
+        any_breakin_prompt_active: bool,
+        r_owned_by_veh_breakin: bool,
+        f_down: bool,
+        r_down: bool,
+    ) -> VehBreakinGuardOut {
+        if any_breakin_prompt_active && !self.prev_breakin_prompt_active && f_down {
+            self.smash_f_require_release = true;
+        }
+        if !f_down {
+            self.smash_f_require_release = false;
+        }
+        self.prev_breakin_prompt_active = any_breakin_prompt_active;
+
+        if !r_down {
+            self.r_suppress_require_release = false;
+            self.hotwire_require_r_release = false;
+        } else if r_owned_by_veh_breakin {
+            self.r_suppress_require_release = true;
+        }
+
+        VehBreakinGuardOut {
+            suppress_smash_f: self.smash_f_require_release && f_down,
+            suppress_r_conflicts: r_down
+                && (r_owned_by_veh_breakin || self.r_suppress_require_release),
+            block_hotwire_until_r_release: self.hotwire_require_r_release,
+        }
+    }
+}
+
+/// Returns `true` iff `action_id` is an `R`-bound world/vehicle action that must yield to
+/// Vehicle Break-In Hold-`R` (`Slim Jim` / `Key Cloner`) while `veh_breakin_r_suppressed` is latched.
+/// Custom non-`R` user rebinds are never suppressed.
+#[inline]
+pub fn is_veh_breakin_r_suppressed_action(
+    action_id: u32,
+    active_cond: InputCond,
+    veh_breakin_r_suppressed: bool,
+) -> bool {
+    veh_breakin_r_suppressed
+        && active_cond == InputCond::Key(b'R' as u16)
+        && matches!(action_id, 89 | 149 | 164 | 311 | 324 | 703 | 765 | 836)
+}
+
+static VEH_BREAKIN_GUARD: OnceLock<Mutex<VehBreakinGuardState>> = OnceLock::new();
+fn veh_breakin_guard() -> &'static Mutex<VehBreakinGuardState> {
+    VEH_BREAKIN_GUARD.get_or_init(|| Mutex::new(VehBreakinGuardState::default()))
+}
+
+static VEH_BREAKIN_TOOL_PROMPT_MASK: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+pub fn veh_breakin_tool_prompt_mask() -> u8 {
+    VEH_BREAKIN_TOOL_PROMPT_MASK.load(Ordering::Acquire)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VehBreakinPrompts {
+    tool_50: bool,
+    tool_694: bool,
+    smash_211: bool,
+}
+
+/// Read-only self-locking lookup against RAGE's native `g_PlayerActionPromptManager` (`0x0a9b3e18`).
+/// Guarded by `module_covers_rva` for unit-test safety.
+unsafe fn query_player_action_prompt_active(base: usize, prompt_hash: u32) -> bool {
     if !unsafe { crate::pc_kbm_icons::module_covers_rva(base, RVA_PLAYER_ACTION_PROMPT_MGR + 8) } {
         return false;
     }
@@ -5930,13 +6125,45 @@ unsafe fn query_kick_door_prompt_active(base: usize) -> bool {
     }
     let find_fn: unsafe extern "C" fn(*mut u8, u32) -> *const u8 =
         unsafe { std::mem::transmute(base + RVA_PLAYER_ACTION_PROMPT_FIND) };
-    let prompt = unsafe { find_fn(mgr, HASH_PROMPT_KICK_DOOR) };
+    let prompt = unsafe { find_fn(mgr, prompt_hash) };
     if prompt.is_null() {
         return false;
     }
     let is_active_fn: unsafe extern "C" fn(*const u8) -> u8 =
         unsafe { std::mem::transmute(base + RVA_PLAYER_ACTION_PROMPT_IS_ACTIVE) };
     unsafe { is_active_fn(prompt) != 0 }
+}
+
+/// Queries RAGE's native `g_PlayerActionPromptManager` (`0x0a9b3e18`) via self-locking leaf
+/// `0x00040480(mgr, 0xbec87661)` + `0x04f9fed0(prompt)` to check whether `KICK_DOOR` ("硬闯")
+/// is currently active. Guarded by `module_covers_rva` for unit-test safety.
+unsafe fn query_kick_door_prompt_active(base: usize) -> bool {
+    unsafe { query_player_action_prompt_active(base, HASH_PROMPT_KICK_DOOR) }
+}
+
+/// Queries RAGE's native `g_PlayerActionPromptManager` (`0x0a9b3e18`) for all 5 Vehicle Break-In
+/// prompts (`Slim Jim`, `Key Cloner`, `Scripted Key Cloner`, `Smash Window` select/active).
+unsafe fn query_veh_breakin_prompts(base: usize) -> VehBreakinPrompts {
+    if !unsafe { crate::pc_kbm_icons::module_covers_rva(base, RVA_PLAYER_ACTION_PROMPT_MGR + 8) } {
+        return VehBreakinPrompts::default();
+    }
+    let mgr = unsafe { *((base + RVA_PLAYER_ACTION_PROMPT_MGR) as *const *mut u8) };
+    if mgr.is_null() {
+        return VehBreakinPrompts::default();
+    }
+    let find_fn: unsafe extern "C" fn(*mut u8, u32) -> *const u8 =
+        unsafe { std::mem::transmute(base + RVA_PLAYER_ACTION_PROMPT_FIND) };
+    let is_active_fn: unsafe extern "C" fn(*const u8) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_PLAYER_ACTION_PROMPT_IS_ACTIVE) };
+    let active = |h: u32| -> bool {
+        let p = unsafe { find_fn(mgr, h) };
+        !p.is_null() && unsafe { is_active_fn(p) != 0 }
+    };
+    VehBreakinPrompts {
+        tool_50: active(HASH_PROMPT_VEH_SLIM_JIM) || active(HASH_PROMPT_VEH_CLONE_KEY),
+        tool_694: active(HASH_PROMPT_VEH_CLONE_KEY_694),
+        smash_211: active(HASH_PROMPT_VEH_SMASH_SELECT) || active(HASH_PROMPT_VEH_SMASH_ACTIVE),
+    }
 }
 
 #[inline]
@@ -6988,7 +7215,16 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
         && !cursor_ui_active
         && !phone_open
         && !wheel_open;
+    let veh_breakin_lp_active = is_veh_breakin_lockpick_kbm_active()
+        && !pause_open
+        && !map_open
+        && !sys_ui
+        && !settings_open
+        && !cursor_ui_active
+        && !phone_open
+        && !wheel_open;
     let single_lockpick_lmb_guard = single_lockpick_ring_active
+        || veh_breakin_lp_active
         || (last_input_device() != ActiveInputDevice::Gamepad
             && !is_car_hotwire_kbm_active()
             && !pause_open
@@ -7367,6 +7603,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
         PARTNER_MOUSE_WAS_ACTIVE.store(false, Ordering::Release);
         kick_door_r_suppressor().lock().reset();
         KICK_DOOR_PROMPT_ACTIVE.store(false, Ordering::Release);
+        veh_breakin_guard().lock().reset();
+        VEH_BREAKIN_TOOL_PROMPT_MASK.store(0, Ordering::Release);
+        clear_veh_breakin_lockpick_kbm_active();
         single_lockpick_ctrl().lock().reset();
         clear_single_lockpick_kbm_active();
         LOCKPICK_MOUSE_WAS_ACTIVE.store(false, Ordering::Release);
@@ -7533,6 +7772,35 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
                 u8::from(kick_door_active),
                 u8::from(has_ranged_weapon_obj),
                 u8::from(attack_51_enabled),
+            );
+        }
+
+        // Live Vehicle Break-In prompt detection (`Slim Jim` 0x3d2c2c78, `Key Cloner` 0xe2a02fc1 /
+        // `0x0e90df14`, `Smash Window` 0xb9f6d487 / 0x4b43269e): routes vehicle break-in tool prompts
+        // (`50`/`694`) to Hold-`R` (`[R]`) and `Smash Window` (`211`) to tap `F` (`[F]`), leaving
+        // normal Enter Vehicle (`50` = `[F]`), non-vehicle door/safe lockpick, and Gamepad untouched.
+        let veh_breakin_prompts = if pause_open
+            || map_open
+            || phone_open
+            || wheel_open
+            || in_vehicle
+            || partner_menu_active
+            || ped_ptr == 0
+        {
+            VehBreakinPrompts::default()
+        } else {
+            unsafe { query_veh_breakin_prompts(base) }
+        };
+        let veh_tool_mask = (u8::from(veh_breakin_prompts.tool_50) * VEH_BREAKIN_TOOL_50_BIT)
+            | (u8::from(veh_breakin_prompts.tool_694) * VEH_BREAKIN_TOOL_694_BIT);
+        let prev_veh_tool_mask = VEH_BREAKIN_TOOL_PROMPT_MASK.swap(veh_tool_mask, Ordering::AcqRel);
+        if diag_on && veh_tool_mask != prev_veh_tool_mask {
+            pc_log!(
+                "[KBM_DIAG] veh_breakin_prompts tool50={} tool694={} smash211={} lp_active={}",
+                u8::from(veh_breakin_prompts.tool_50),
+                u8::from(veh_breakin_prompts.tool_694),
+                u8::from(veh_breakin_prompts.smash_211),
+                u8::from(veh_breakin_lp_active),
             );
         }
 
@@ -7889,6 +8157,28 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             suppressed
         };
 
+        // 4a-1b. Vehicle Break-In release-latch guard (`Smash Window F` after Step 1 door check,
+        //        conflicting `R`-key world suppression during Slim Jim / Key Cloner, and
+        //        exterior-lockpick -> interior-hotwire `R` release-latch separation).
+        let veh_breakin_out = {
+            let f_enter_down = eval_input_cond(cfg.special.enter_exit_veh, &snap)
+                || eval_input_cond(cfg.special.enter_exit_veh_alt, &snap);
+            let alt_down = snap.keys[KEY_LALT as usize] || snap.keys[KEY_RALT as usize];
+            let r_down = !alt_down && eval_input_cond(InputCond::Key(b'R' as u16), &snap);
+            let any_breakin_prompt = veh_breakin_prompts.tool_50
+                || veh_breakin_prompts.tool_694
+                || veh_breakin_prompts.smash_211;
+            let r_owned_by_veh_breakin = veh_breakin_prompts.tool_50
+                || veh_breakin_prompts.tool_694
+                || veh_breakin_lp_active;
+            veh_breakin_guard().lock().step(
+                any_breakin_prompt,
+                r_owned_by_veh_breakin,
+                f_enter_down,
+                r_down,
+            )
+        };
+
         #[derive(Clone, Copy)]
         struct DigitalCandidate {
             cond: InputCond,
@@ -7967,7 +8257,21 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             let Some((cond, phys_down)) = active_cond else {
                 continue;
             };
-            if is_kick_door_r_suppressed_action(b.action_id, cond, kick_door_r_suppressed) {
+            if is_kick_door_r_suppressed_action(b.action_id, cond, kick_door_r_suppressed)
+                || is_veh_breakin_r_suppressed_action(
+                    b.action_id,
+                    cond,
+                    veh_breakin_out.suppress_r_conflicts,
+                )
+            {
+                continue;
+            }
+            // Prevent holding `F` from Step 1 (door-handle check) from auto-firing `211` Smash Window
+            // on the first frame break-in options appear; custom non-`F` rebinds on `211` pass through.
+            if b.action_id == 211
+                && veh_breakin_out.suppress_smash_f
+                && (cond == cfg.special.enter_exit_veh || cond == cfg.special.enter_exit_veh_alt)
+            {
                 continue;
             }
             // On the live Big Map canvas, LMB/MMB click-vs-drag arbitration owns 517/526 so
@@ -8101,6 +8405,55 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             }
         }
 
+        // 4a-4. Scoped Vehicle Break-In tool prompt routing (`0x3d2c2c78` Slim Jim / `0xe2a02fc1`
+        //       Key Cloner on `ActionNode 50`; `0x0e90df14` Scripted Key Cloner on `ActionNode 694`):
+        //       routes strictly to `R` (`KeyNoAlt('R')`, `World3D`, 0 ms latency) so pressing and
+        //       continuously holding `R` both selects the tool AND seamlessly fills the native
+        //       360-degree `[R]` lockpick/cloner ring without ever lifting `R`, while tapping `F`
+        //       remains dedicated exclusively to `211 INPUT_VEH_SMASH_WINDOW`.
+        if (veh_breakin_prompts.tool_50 || veh_breakin_prompts.tool_694)
+            && !partner_menu_active
+            && !in_vehicle
+            && eval_ctx.allows(ContextGate::World3D)
+        {
+            let tool_cond = InputCond::KeyNoAlt(b'R' as u16);
+            let tool_down = eval_input_cond(tool_cond, &snap);
+            if tool_down || is_tracked(tool_cond) {
+                if veh_breakin_prompts.tool_50 {
+                    if let Some((node, handle_u32)) = unsafe { resolve_action_node(base, 50) } {
+                        if unsafe { is_action_node_enabled(base, node) } {
+                            let spec = unsafe { read_node_native_binding_spec(base, node) };
+                            digital_cands.push(DigitalCandidate {
+                                cond: tool_cond,
+                                node,
+                                handle_u32,
+                                diag_id: 50,
+                                name: "INPUT_VEH_BREAKIN_TOOL_50",
+                                src: cond_source_tag(tool_cond),
+                                spec,
+                            });
+                        }
+                    }
+                }
+                if veh_breakin_prompts.tool_694 {
+                    if let Some((node, handle_u32)) = unsafe { resolve_action_node(base, 694) } {
+                        if unsafe { is_action_node_enabled(base, node) } {
+                            let spec = unsafe { read_node_native_binding_spec(base, node) };
+                            digital_cands.push(DigitalCandidate {
+                                cond: tool_cond,
+                                node,
+                                handle_u32,
+                                diag_id: 694,
+                                name: "INPUT_VEH_BREAKIN_TOOL_694",
+                                src: cond_source_tag(tool_cond),
+                                spec,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         // 4b. Unified `Esc` / `Backspace` arbiter (`394` Pause tap, UI cancel `397/426/387`,
         // `650` Minigame/TV Quit, `704` Script B, `460` 1000ms Hold Quit, and `UNNAMED_B`) with
         // context-transition release-required latching so safehouse TV quit and Rest never collide.
@@ -8226,7 +8579,8 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             if is_unnamed_group_suppressed_in_partner_menu(grp.tag, pm_out.suppress_world_key_mask)
                 || (single_lockpick_lmb_guard
                     && is_unnamed_group_suppressed_in_single_lockpick(grp.tag))
-                || (kick_door_r_suppressed && grp.tag == "UNNAMED_X")
+                || ((kick_door_r_suppressed || veh_breakin_out.suppress_r_conflicts)
+                    && grp.tag == "UNNAMED_X")
             {
                 continue;
             }
@@ -8277,6 +8631,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             }
             let src = cond_source_tag(cond);
             for &aid in grp.ids {
+                if aid == 694 && veh_breakin_prompts.tool_694 {
+                    continue;
+                }
                 if let Some((node, handle_u32)) = unsafe { resolve_action_node(base, aid) } {
                     if unsafe { is_action_node_enabled(base, node) } {
                         let spec = unsafe { read_node_native_binding_spec(base, node) };
@@ -8781,7 +9138,13 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
 
         // 7. Shared-key disambiguation: F (50/169), G (784/102/832/91/106/109), H (168/851 vs 191)
         if eval_ctx.allows(ContextGate::NotUiOverlay) {
+            let veh_breakin_f_enter_blocked = !in_vehicle
+                && (veh_breakin_prompts.tool_50
+                    || veh_breakin_prompts.tool_694
+                    || veh_breakin_prompts.smash_211
+                    || veh_breakin_lp_active);
             let f_down = !wheel_open
+                && !veh_breakin_f_enter_blocked
                 && (pm_out.suppress_world_key_mask & PM_KEY_F) == 0
                 && (eval_input_cond(cfg.special.enter_exit_veh, &snap)
                     || eval_input_cond(cfg.special.enter_exit_veh_alt, &snap));
@@ -9236,11 +9599,13 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_read_sticks(
         unsafe { std::mem::transmute(base + RVA_LOCKPICK_READ_STICKS_ORIG) };
     unsafe { orig(this_ptr, ped_ptr) };
 
-    // Car Hotwire (`type 5/6`) runs pure native Hold-R in `gta6_pc_kbm_lockpick_update_progress`
-    // with zero synthesized stick vectors and zero legacy LMB/Space/Enter path.
+    // Vehicle Hold-R Lockpicks (`type 1/2` Slim Jim, `type 3` Key Cloner, `type 5/6` Car Hotwire)
+    // run pure native Hold-R in `gta6_pc_kbm_lockpick_update_progress` with zero synthesized stick
+    // vectors and zero legacy LMB/Space/Enter path. Non-vehicle world doors/safes (`type 7/9`)
+    // continue into `SingleStickLockpickController` untouched!
     let ltype = unsafe { *(this_ptr.add(0x78) as *const u32) };
     let stick_mode = unsafe { *(this_ptr.add(0x7c) as *const u32) };
-    if is_car_hotwire_type(ltype) || stick_mode == 2 {
+    if is_hold_r_lockpick_type(ltype) || stick_mode == 2 {
         return;
     }
 
@@ -9347,11 +9712,14 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_read_sticks(
 }
 
 /// Build-time replacement for `0x036f1a2d: call 0x036f2920` (`Lockpick::UpdateSweetSpotAndProgress`).
-/// - For **Car Hotwire (`type 5/6`) in KBM mode**: drives native RAGE `Lockpick` progress fields
-///   directly from keyboard **Hold `R`** (`HOTWIRE_HOLD_DURATION_SEC = 1.80 s`, decay `2.50 / s`),
-///   writing zero fake stick vectors and completely rejecting legacy `LMB` / `Space` / `Enter`.
+/// - For **Vehicle Break-In (`type 1/2` Slim Jim, `type 3` Key Cloner) and Interior Car Hotwire
+///   (`type 5/6`) in KBM mode**: drives native RAGE `Lockpick` progress fields directly from
+///   keyboard **Hold `R`** (`2.00 s` exterior vehicle lockpick/cloner, `1.80 s` interior hotwire,
+///   decay `2.50 / s`), writing zero fake stick vectors and completely rejecting legacy
+///   `LMB` / `Space` / `Enter`. Exterior lockpick completion arms a physical `R` release-latch so
+///   entering the driver seat never auto-starts Interior Car Hotwire on the same hold.
 /// - For **Xbox Gamepad mode** (`last_input_device() == Gamepad` or any pad stick deflection) and
-///   all non-hotwire lockpick types (`1..4, 7..10`): calls original `0x036f2920` 100% untouched.
+///   all non-vehicle world door/safe lockpick types (`7/9`): calls original `0x036f2920` 100% untouched.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_progress(
     this_ptr: *mut u8,
@@ -9365,10 +9733,33 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_progress(
         unsafe { std::mem::transmute(base + RVA_LOCKPICK_UPDATE_PROGRESS_ORIG) };
 
     let ltype = unsafe { *(this_ptr.add(0x78) as *const u32) };
-    if !is_car_hotwire_type(ltype) {
+    if !is_hold_r_lockpick_type(ltype) {
         unsafe { orig(this_ptr, ped_ptr) };
         return;
     }
+
+    let is_veh_breakin = is_veh_breakin_lockpick_type(ltype);
+    let diag_tag = if ltype == LOCKPICK_TYPE_VEH_KEY_CLONER {
+        "key_cloner_hold_r"
+    } else if is_veh_breakin {
+        "veh_lockpick_hold_r"
+    } else {
+        "hotwire_hold_r"
+    };
+    let mark_session = || {
+        if is_veh_breakin {
+            mark_veh_breakin_lockpick_kbm_active();
+        } else {
+            mark_car_hotwire_kbm_active();
+        }
+    };
+    let clear_session = || {
+        if is_veh_breakin {
+            clear_veh_breakin_lockpick_kbm_active();
+        } else {
+            clear_car_hotwire_kbm_active();
+        }
+    };
 
     let num_stages = unsafe { *(this_ptr.add(0x144) as *const u32) };
     let stage = unsafe { *(this_ptr.add(0x10) as *const u32) };
@@ -9380,12 +9771,12 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_progress(
     let pad_mag2 = unsafe { *(this_ptr.add(0x120) as *const f32) };
     let dev = last_input_device();
     if hotwire_should_use_gamepad(dev, pad_mag1, pad_mag2) {
-        // Keep session flag armed while hotwire is running so hot-switching from Gamepad to
-        // keyboard Hold-R never leaks `R` into `164/765` on the very first KBM frame.
+        // Keep session flag armed while vehicle lockpick/hotwire is running so hot-switching from
+        // Gamepad to keyboard Hold-R never leaks `R` into conflicting actions on the first KBM frame.
         if session_in_progress {
-            mark_car_hotwire_kbm_active();
+            mark_session();
         } else {
-            clear_car_hotwire_kbm_active();
+            clear_session();
         }
         if kbm_diag_enabled() {
             let mut rt = hotwire_rt().lock();
@@ -9393,7 +9784,7 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_progress(
                 rt.gamepad_logged = true;
                 drop(rt);
                 pc_log!(
-                    "[KBM_DIAG] hotwire_gamepad_passthrough type={ltype} dev={dev:?} pad_mag=({pad_mag1:.2},{pad_mag2:.2})"
+                    "[KBM_DIAG] {diag_tag}_gamepad_passthrough type={ltype} dev={dev:?} pad_mag=({pad_mag1:.2},{pad_mag2:.2})"
                 );
             }
         }
@@ -9405,11 +9796,11 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_progress(
     let cfg_0x160 = unsafe { *(this_ptr.add(0x160) as *const *const u8) };
     let cfg_0x168 = unsafe { *(this_ptr.add(0x168) as *const *const u8) };
     if cfg_0x160.is_null() || cfg_0x168.is_null() || !session_in_progress {
-        clear_car_hotwire_kbm_active();
+        clear_session();
         return;
     }
 
-    mark_car_hotwire_kbm_active();
+    mark_session();
 
     let (has_focus, hold_r_raw, legacy_held) = {
         let col = collector().lock();
@@ -9426,12 +9817,27 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_progress(
         || unsafe { is_system_ui_showing(base) }
         || unsafe { is_pause_menu_open(base) }
         || unsafe { is_map_menu_active(base) };
-    let hold_r = hold_r_raw && !ui_blocked;
+    // Enforce strict two-action separation: after exterior vehicle lockpick completes, interior
+    // hotwire (`type 5/6`) requires `R` to be physically released and pressed again.
+    let hotwire_latched = if !is_veh_breakin {
+        let mut g = veh_breakin_guard().lock();
+        if !hold_r_raw {
+            g.hotwire_require_r_release = false;
+        }
+        g.hotwire_require_r_release
+    } else {
+        false
+    };
+    let hold_r = hold_r_raw && !ui_blocked && !hotwire_latched;
 
     let dt_sec = unsafe { *((base + RVA_FRAME_DT) as *const f32) };
     let cur_p = unsafe { *(this_ptr.add(0x50) as *const f32) };
     let prev_prog = unsafe { *(this_ptr.add(0x40) as *const f32) };
-    let (next_p, completed) = step_car_hotwire_hold_r(cur_p, hold_r, dt_sec);
+    let (next_p, completed) = if is_veh_breakin {
+        step_veh_breakin_hold_r(cur_p, hold_r, dt_sec)
+    } else {
+        step_car_hotwire_hold_r(cur_p, hold_r, dt_sec)
+    };
 
     // Directly update RAGE's native `Lockpick` progress, audio/spark VFX, and completion fields.
     unsafe {
@@ -9469,10 +9875,13 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_progress(
             let game_ms = *((base + RVA_GAME_TIME_MS) as *const u32);
             *(this_ptr.add(0x88) as *mut u32) = finish_ms;
             *(this_ptr.add(0x8c) as *mut u32) = game_ms;
-            clear_car_hotwire_kbm_active();
+            clear_session();
+            if is_veh_breakin {
+                veh_breakin_guard().lock().arm_hotwire_release_latch();
+            }
             if kbm_diag_enabled() {
                 pc_log!(
-                    "[KBM_DIAG] hotwire_hold_r COMPLETE type={ltype} stages={num_stages} finish_ms={finish_ms} prog=1.000"
+                    "[KBM_DIAG] {diag_tag} COMPLETE type={ltype} stages={num_stages} finish_ms={finish_ms} prog=1.000"
                 );
             }
         } else {
@@ -9498,23 +9907,25 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_progress(
         drop(rt);
         if should_log_prog {
             pc_log!(
-                "[KBM_DIAG] hotwire_hold_r type={ltype} hold_r={} prog={next_p:.3} dt={dt_sec:.4} tick={ticks}",
+                "[KBM_DIAG] {diag_tag} type={ltype} hold_r={} prog={next_p:.3} dt={dt_sec:.4} tick={ticks}",
                 u8::from(hold_r)
             );
         }
         if log_legacy {
             pc_log!(
-                "[KBM_DIAG] hotwire_legacy_ignored type={ltype} prog={next_p:.3} (LMB/Space/Enter disabled in KBM)"
+                "[KBM_DIAG] {diag_tag}_legacy_ignored type={ltype} prog={next_p:.3} (LMB/Space/Enter disabled in KBM)"
             );
         }
     }
 }
 
 /// Build-time replacement for `Lockpick::ShowHud (0x036f3660)` at `0x036f3f8d` and `0x036f1a67`.
-/// - For **Car Hotwire (`type 5/6`) in PC icon mode**: invokes RAGE's native single Hold-Button
-///   circular ring (`0x02271f20(351)` centered via `0x02271ff0(hud_mgr, 0)`), whose icon resolves
-///   via single-source-of-truth `gta6_pc_kbm_resolve_action_id_icon(351)` -> `PC_ICON_KEY_R` (`[R]`).
-/// - For **Xbox Gamepad mode** or non-hotwire lockpick: calls original `0x036f3660` 100% untouched.
+/// - For **Vehicle Break-In (`type 1/2/3`) & Interior Car Hotwire (`type 5/6`) in PC icon mode**:
+///   invokes RAGE's native single Hold-Button circular ring (`0x02271f20(351)` centered via
+///   `0x02271ff0(hud_mgr, 0)`), whose icon resolves via single-source-of-truth
+///   `gta6_pc_kbm_resolve_action_id_icon(351)` -> `PC_ICON_KEY_R` (`[R]`).
+/// - For **Xbox Gamepad mode** or non-vehicle world door/safe lockpick (`type 7/9`): calls
+///   original `0x036f3660` 100% untouched.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_pc_kbm_lockpick_show_hud(this_ptr: *mut u8) {
     let base = exe_base();
@@ -9522,7 +9933,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_show_hud(this_ptr: *mut u8) {
         return;
     }
     let ltype = unsafe { *(this_ptr.add(0x78) as *const u32) };
-    let use_kbm_hud = is_car_hotwire_type(ltype) && should_show_pc_icons();
+    let is_hold_r_veh = is_hold_r_lockpick_type(ltype);
+    let is_veh_breakin = is_veh_breakin_lockpick_type(ltype);
+    let use_kbm_hud = is_hold_r_veh && should_show_pc_icons();
     if use_kbm_hud {
         let show_hold_ring: unsafe extern "C" fn(u32) =
             unsafe { std::mem::transmute(base + RVA_HUD_SHOW_HOLD_RING) };
@@ -9544,27 +9957,36 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_show_hud(this_ptr: *mut u8) {
         unsafe {
             *(this_ptr.add(0x38) as *mut u8) = 0;
         }
-        mark_car_hotwire_kbm_active();
+        if is_veh_breakin {
+            mark_veh_breakin_lockpick_kbm_active();
+        } else {
+            mark_car_hotwire_kbm_active();
+        }
         {
             let mut rt = hotwire_rt().lock();
             rt.hud_instance = this_ptr as usize;
+            rt.hud_ltype = ltype;
             rt.hud_is_kbm = true;
+            rt.diag_ticks = 0;
         }
         if kbm_diag_enabled() {
+            let hud_tag = if is_veh_breakin { "veh_lockpick_hud_show" } else { "hotwire_hud_show" };
             pc_log!(
-                "[KBM_DIAG] hotwire_hud_show mode=kbm_hold_r type={ltype} action_id={HOTWIRE_HUD_ACTION_ID} icon=Key_R"
+                "[KBM_DIAG] {hud_tag} mode=kbm_hold_r type={ltype} action_id={HOTWIRE_HUD_ACTION_ID} icon=Key_R"
             );
         }
         return;
     }
 
-    if is_car_hotwire_type(ltype) {
+    if is_hold_r_veh {
         let mut rt = hotwire_rt().lock();
         rt.hud_instance = this_ptr as usize;
+        rt.hud_ltype = ltype;
         rt.hud_is_kbm = false;
         if kbm_diag_enabled() {
+            let hud_tag = if is_veh_breakin { "veh_lockpick_hud_show" } else { "hotwire_hud_show" };
             drop(rt);
-            pc_log!("[KBM_DIAG] hotwire_hud_show mode=xbox_native type={ltype}");
+            pc_log!("[KBM_DIAG] {hud_tag} mode=xbox_native type={ltype}");
         }
     }
     let orig: unsafe extern "C" fn(*mut u8) =
@@ -9573,8 +9995,10 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_show_hud(this_ptr: *mut u8) {
 }
 
 /// Build-time replacement for `Lockpick::UpdateHud (0x036f36b0)` at `0x036f1a76`.
-/// Hot-swaps Car Hotwire HUD live on KBM <-> Xbox Gamepad switches; in KBM mode updates slot 0
-/// circular ring fill (`0.0..1.0`) and `[R]` active highlight natively without stick vectors.
+/// Hot-swaps Vehicle Lockpick / Key Cloner (`type 1/2/3`) & Car Hotwire (`type 5/6`) HUD live on
+/// KBM <-> Xbox Gamepad switches; in KBM mode updates slot 0 circular ring fill (`0.0..1.0`) and
+/// `[R]` active highlight natively without stick vectors. Non-vehicle lockpick (`type 7/9`) passes
+/// 100% untouched to `0x036f36b0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_hud(this_ptr: *mut u8) {
     let base = exe_base();
@@ -9582,11 +10006,13 @@ pub unsafe extern "system" fn gta6_pc_kbm_lockpick_update_hud(this_ptr: *mut u8)
         return;
     }
     let ltype = unsafe { *(this_ptr.add(0x78) as *const u32) };
-    if is_car_hotwire_type(ltype) {
+    if is_hold_r_lockpick_type(ltype) {
         let want_kbm = should_show_pc_icons();
         let need_resync = {
             let rt = hotwire_rt().lock();
-            rt.hud_instance != (this_ptr as usize) || rt.hud_is_kbm != want_kbm
+            rt.hud_instance != (this_ptr as usize)
+                || rt.hud_ltype != ltype
+                || rt.hud_is_kbm != want_kbm
         };
         if need_resync {
             unsafe { gta6_pc_kbm_lockpick_show_hud(this_ptr) };
@@ -11064,7 +11490,7 @@ mod tests {
         assert_eq!(cfg.lookup_action_cond(836), Some(InputCond::Key(b'R' as u16)));
         assert_eq!(lookup_unnamed_fallback_cond(299), Some(InputCond::Key(b'R' as u16)));
         assert_eq!(lookup_unnamed_fallback_cond(683), Some(InputCond::Key(b'R' as u16)));
-        assert_eq!(cfg.lookup_action_cond(211), Some(InputCond::Key(b'R' as u16)));
+        assert_eq!(cfg.lookup_action_cond(211), Some(InputCond::Key(b'F' as u16)));
         assert_eq!(cfg.lookup_action_cond(831), Some(InputCond::Key(b'F' as u16)));
     }
 
@@ -11463,10 +11889,10 @@ mod tests {
             "Xbox Gamepad mode must pass original CText string untouched"
         );
 
-        // 7. Existing R key bindings on foot & combat/vehicle remain 100% intact.
+        // 7. Existing R key bindings on foot & combat/vehicle remain 100% intact (211 Smash Window moved to F).
         let cfg = KbmConfig::defaults();
         let key_r = crate::pc_kbm_icons::PC_ICON_KEY_R;
-        for aid in [89u32, 149, 164, 211, 311, 324, 765, 836] {
+        for aid in [89u32, 149, 164, 311, 324, 765, 836] {
             assert_eq!(
                 cfg.lookup_action_cond(aid),
                 Some(InputCond::Key(b'R' as u16)),
@@ -11477,6 +11903,7 @@ mod tests {
                 Some(key_r)
             );
         }
+        assert_eq!(cfg.lookup_action_cond(211), Some(InputCond::Key(b'F' as u16)));
         for aid in [299u32, 683] {
             assert_eq!(
                 lookup_unnamed_fallback_cond(aid),
@@ -13576,11 +14003,11 @@ mod tests {
         assert_eq!(protagonist_from_partner_model_hash(HASH_PLAYER_LUCIA), Some(ProtagonistSlot::Jason));
         assert_eq!(protagonist_from_partner_model_hash(HASH_PLAYER_JASON), Some(ProtagonistSlot::Lucia));
         for &aid in &[
-            50u32, 150, 169, 537, 701, 830, 831, // F (incl. Always-gated 830/831 race respawn/quit!)
+            50u32, 150, 169, 211, 537, 701, 830, 831, // F (incl. 211 Smash Window & Always-gated 830/831!)
             706, 77, 101, 147, 153, 533, 535, 542, 108, 177, 261, 236, 344, 754, 757, 809, 401,
             408, 434, 454, // E (incl. 706!)
             86, 87, 148, 532, 541, 547, 208, 235, 343, 705, 733, 753, 755, 400, 433, 453, // Q
-            89, 164, 149, 311, 324, 211, 836, 765, 667, 703, 729, 732, 749, 755, 413, // R
+            89, 164, 149, 311, 324, 836, 765, 667, 703, 729, 732, 749, 755, 413, // R
             51, 53, 152, 708, 308, 309, 310, 312, 313, 317, 321, 322, 323, 163, 187, 296, 282,
             230, 232, 348, 750, 517, 565, // LMB
         ] {
@@ -14227,5 +14654,279 @@ mod tests {
         let (ev, _) = arb.eval_key(r_key, true, 1000, &r_cands, &mut out);
         assert_eq!(ev, GestureEvent::None);
         assert!(out.contains(&308));
+    }
+
+    #[test]
+    fn test_r18_veh_lockpick_and_key_cloner_hold_r_and_smash_window_f() {
+        use crate::pc_input_icons_def::{PC_ICON_KEY_A, PC_ICON_MOUSE_MOVE};
+        use crate::pc_kbm_config::{CONFIG_VERSION, parse_config_json};
+        use crate::pc_kbm_icons::{PC_ICON_KEY_R, resolve_pc_icon_for_action_id_with_cfg_ext};
+
+        // 1. Disjoint Lockpick `ltype` classification: vehicles ONLY (`1/2/3` exterior break-in,
+        //    `5/6` interior hotwire); non-vehicle world doors/safes (`7/9`) stay 100% untouched!
+        for t in [
+            LOCKPICK_TYPE_VEH_SLIM_JIM,
+            LOCKPICK_TYPE_VEH_SLIM_JIM_SIMPLE,
+            LOCKPICK_TYPE_VEH_KEY_CLONER,
+        ] {
+            assert!(is_veh_breakin_lockpick_type(t));
+            assert!(!is_car_hotwire_type(t));
+            assert!(is_hold_r_lockpick_type(t));
+        }
+        for t in [LOCKPICK_TYPE_CAR_HOTWIRE_DUAL, LOCKPICK_TYPE_CAR_HOTWIRE_SIMPLE] {
+            assert!(!is_veh_breakin_lockpick_type(t));
+            assert!(is_car_hotwire_type(t));
+            assert!(is_hold_r_lockpick_type(t));
+        }
+        for non_veh in [0u32, 4, 7, 8, 9, 10] {
+            assert!(!is_veh_breakin_lockpick_type(non_veh));
+            assert!(!is_car_hotwire_type(non_veh));
+            assert!(
+                !is_hold_r_lockpick_type(non_veh),
+                "non-vehicle lockpick type {non_veh} must stay on SingleStickLockpickController"
+            );
+        }
+
+        // 2. Distinct Hold-R progress timing: Exterior Vehicle Lockpick/Key Cloner (`2.00 s`) vs
+        //    Interior Car Hotwire (`1.80 s`), plus short-tap decay back to 0.0.
+        let dt = 1.0f32 / 60.0;
+        let mut p_veh = 0.0f32;
+        let mut p_hot = 0.0f32;
+        for _ in 0..12 {
+            // 200 ms short tap R
+            let (nv, dv) = step_veh_breakin_hold_r(p_veh, true, dt);
+            assert!(!dv, "200ms short tap R must NOT complete vehicle lockpick");
+            p_veh = nv;
+        }
+        for _ in 0..20 {
+            let (nv, dv) = step_veh_breakin_hold_r(p_veh, false, dt);
+            assert!(!dv);
+            p_veh = nv;
+        }
+        assert_eq!(p_veh, 0.0, "released short tap must decay cleanly to 0.0");
+
+        let mut hot_done = false;
+        let mut veh_done_at_108 = false;
+        for _ in 0..108 {
+            // 1.80 s @ 60 fps
+            let (nh, dh) = step_car_hotwire_hold_r(p_hot, true, dt);
+            let (nv, dv) = step_veh_breakin_hold_r(p_veh, true, dt);
+            p_hot = nh;
+            p_veh = nv;
+            if dh {
+                hot_done = true;
+            }
+            if dv {
+                veh_done_at_108 = true;
+            }
+        }
+        assert!(hot_done, "1.80s hold must complete interior hotwire");
+        assert!(
+            !veh_done_at_108 && p_veh > 0.88 && p_veh < 0.93,
+            "2.00s exterior lockpick must still be ~0.90 at 1.80s, got {p_veh}"
+        );
+        let mut veh_done = false;
+        for _ in 0..15 {
+            let (nv, dv) = step_veh_breakin_hold_r(p_veh, true, dt);
+            p_veh = nv;
+            if dv {
+                veh_done = true;
+                break;
+            }
+        }
+        assert!(veh_done && p_veh == 1.0, "2.00s hold must complete exterior vehicle lockpick");
+
+        // 3. `VehBreakinGuardState`:
+        //    (a) Holding `F` from Step 1 (handle check) into break-in choices suppresses `211`
+        //        Smash Window until `F` is physically released; fresh `F` tap passes immediately.
+        let mut g = VehBreakinGuardState::default();
+        let o0 = g.step(false, false, true, false);
+        assert!(!o0.suppress_smash_f);
+        // Break-in options appear while Step-1 `F` is still held -> MUST suppress Smash Window!
+        let o1 = g.step(true, true, true, false);
+        assert!(o1.suppress_smash_f);
+        let o2 = g.step(true, true, true, false);
+        assert!(o2.suppress_smash_f);
+        // Lift `F` -> latch clears immediately!
+        let o3 = g.step(true, true, false, false);
+        assert!(!o3.suppress_smash_f);
+        // Tap `F` fresh -> Smash Window fires unblocked!
+        let o4 = g.step(true, true, true, false);
+        assert!(!o4.suppress_smash_f);
+
+        //    (b) Seamless Hold-`R` conflict suppression + two-action separation latch
+        //        (`Exterior Lockpick` -> `Interior Hotwire`):
+        let o5 = g.step(true, true, false, true);
+        assert!(o5.suppress_r_conflicts);
+        assert!(!o5.block_hotwire_until_r_release);
+        // Prompts vanish when T1/T4 finishes while `R` is still held -> arm hotwire release latch!
+        g.arm_hotwire_release_latch();
+        let o6 = g.step(false, false, false, true);
+        assert!(
+            o6.suppress_r_conflicts,
+            "conflicting R actions must stay suppressed until physical R release"
+        );
+        assert!(
+            o6.block_hotwire_until_r_release,
+            "interior car hotwire MUST NOT auto-start on the same unbroken R press"
+        );
+        // Physical release of `R` clears BOTH latches cleanly!
+        let o7 = g.step(false, false, false, false);
+        assert!(!o7.suppress_r_conflicts);
+        assert!(!o7.block_hotwire_until_r_release);
+        // Next fresh press of `R` inside car can start hotwire normally!
+        let o8 = g.step(false, false, false, true);
+        assert!(!o8.block_hotwire_until_r_release);
+
+        // Selective `R` conflict suppression preserves custom non-`R` rebinds & `50/211/694`!
+        let r_key = InputCond::Key(b'R' as u16);
+        let t_key = InputCond::Key(b'T' as u16);
+        for aid in [89u32, 149, 164, 311, 324, 703, 765, 836] {
+            assert!(is_veh_breakin_r_suppressed_action(aid, r_key, true));
+            assert!(!is_veh_breakin_r_suppressed_action(aid, r_key, false));
+            assert!(!is_veh_breakin_r_suppressed_action(aid, t_key, true));
+        }
+        for aid in [50u32, 211, 694] {
+            assert!(!is_veh_breakin_r_suppressed_action(aid, r_key, true));
+        }
+
+        // 4. `CONFIG_VERSION == 4` default & in-place v3 -> v4 migration for `211` Smash Window:
+        assert_eq!(CONFIG_VERSION, 4);
+        let def_cfg = KbmConfig::defaults();
+        assert_eq!(def_cfg.lookup_action_cond(211), Some(InputCond::Key(b'F' as u16)));
+
+        let v3_default_211 = r#"{
+  "version": 3,
+  "bindings": {
+    "89": ["T", "NONE"],
+    "211": ["R", "NONE"]
+  }
+}"#;
+        let mut c_mig = KbmConfig::defaults();
+        parse_config_json(v3_default_211, &mut c_mig).unwrap();
+        assert_eq!(c_mig.version, 4);
+        assert_eq!(c_mig.lookup_action_cond(211), Some(InputCond::Key(b'F' as u16)));
+        assert_eq!(c_mig.lookup_action_cond(89), Some(InputCond::Key(b'T' as u16)));
+
+        let v3_custom_211 = r#"{
+  "version": 3,
+  "bindings": {
+    "211": ["V", "NONE"]
+  }
+}"#;
+        let mut c_custom = KbmConfig::defaults();
+        parse_config_json(v3_custom_211, &mut c_custom).unwrap();
+        assert_eq!(c_custom.version, 4);
+        assert_eq!(c_custom.lookup_action_cond(211), Some(InputCond::Key(b'V' as u16)));
+
+        let v4_explicit_r = r#"{
+  "version": 4,
+  "bindings": {
+    "211": ["R", "NONE"]
+  }
+}"#;
+        let mut c_v4 = KbmConfig::defaults();
+        parse_config_json(v4_explicit_r, &mut c_v4).unwrap();
+        assert_eq!(c_v4.lookup_action_cond(211), Some(InputCond::Key(b'R' as u16)));
+
+        // 5. Single-source-of-truth 1:1 icon parity for vehicle break-in vs normal vs world doors:
+        let key_f = PC_ICON_KEY_A + 5;
+        // Normal state: Enter Vehicle (`50`) = `[F]`, Smash Window (`211`) = `[F]`, `694` = `[F]`,
+        // non-vehicle single-stick (`840/841`) = `[Mouse]`.
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(&def_cfg, 50, false, false, false, 0, false),
+            Some(key_f)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(&def_cfg, 211, false, false, false, 0, false),
+            Some(key_f)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(&def_cfg, 694, false, false, false, 0, false),
+            Some(key_f)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(&def_cfg, 840, false, false, false, 0, false),
+            Some(PC_ICON_MOUSE_MOVE)
+        );
+        // Slim Jim / Key Cloner (`50`) prompt active: `50` -> `[R]`, `211` -> `[F]`, `694` -> `[F]`!
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(
+                &def_cfg,
+                50,
+                false,
+                false,
+                false,
+                VEH_BREAKIN_TOOL_50_BIT,
+                false
+            ),
+            Some(PC_ICON_KEY_R)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(
+                &def_cfg,
+                211,
+                false,
+                false,
+                false,
+                VEH_BREAKIN_TOOL_50_BIT,
+                false
+            ),
+            Some(key_f)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(
+                &def_cfg,
+                694,
+                false,
+                false,
+                false,
+                VEH_BREAKIN_TOOL_50_BIT,
+                false
+            ),
+            Some(key_f)
+        );
+        // Scripted Key Cloner (`694`) prompt active: `694` -> `[R]`, `50` stays `[F]`!
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(
+                &def_cfg,
+                694,
+                false,
+                false,
+                false,
+                VEH_BREAKIN_TOOL_694_BIT,
+                false
+            ),
+            Some(PC_ICON_KEY_R)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(
+                &def_cfg,
+                50,
+                false,
+                false,
+                false,
+                VEH_BREAKIN_TOOL_694_BIT,
+                false
+            ),
+            Some(key_f)
+        );
+        // Active Vehicle Break-In Lockpick (`ltype 1/2/3`): `840/841` -> `[R]`, Partner Menu never collides!
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(&def_cfg, 840, false, false, false, 0, true),
+            Some(PC_ICON_KEY_R)
+        );
+        assert_eq!(
+            resolve_pc_icon_for_action_id_with_cfg_ext(
+                &def_cfg,
+                50,
+                true,
+                false,
+                false,
+                VEH_BREAKIN_TOOL_50_BIT,
+                false
+            ),
+            Some(key_f)
+        );
     }
 }

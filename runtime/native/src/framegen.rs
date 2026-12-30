@@ -269,6 +269,11 @@ pub enum FrameGenMode {
     DlssG4 = 4,
     DlssG5 = 5,
     DlssG6 = 6,
+    /// Intel XeSS Frame Generation, 1 generated frame (all SM 6.4 GPUs: AMD / NVIDIA / Intel).
+    XeFg2 = 7,
+    /// Intel XeSS Multi-Frame Generation, 2 to 3 generated frames (bounded by hardware properties).
+    XeFg3 = 8,
+    XeFg4 = 9,
 }
 
 impl FrameGenMode {
@@ -282,6 +287,9 @@ impl FrameGenMode {
             "dlssg_x4" => Some(Self::DlssG4),
             "dlssg_x5" => Some(Self::DlssG5),
             "dlssg_x6" => Some(Self::DlssG6),
+            "xefg" | "xefg_x2" | "xess_fg" | "xess_fg_x2" | "xessfg" => Some(Self::XeFg2),
+            "xefg_x3" | "xess_fg_x3" => Some(Self::XeFg3),
+            "xefg_x4" | "xess_fg_x4" => Some(Self::XeFg4),
             _ => None,
         }
     }
@@ -295,6 +303,9 @@ impl FrameGenMode {
             Self::DlssG4 => "dlssg_x4",
             Self::DlssG5 => "dlssg_x5",
             Self::DlssG6 => "dlssg_x6",
+            Self::XeFg2 => "xefg_x2",
+            Self::XeFg3 => "xefg_x3",
+            Self::XeFg4 => "xefg_x4",
         }
     }
 
@@ -306,6 +317,9 @@ impl FrameGenMode {
             4 => Self::DlssG4,
             5 => Self::DlssG5,
             6 => Self::DlssG6,
+            7 => Self::XeFg2,
+            8 => Self::XeFg3,
+            9 => Self::XeFg4,
             _ => Self::Off,
         }
     }
@@ -314,15 +328,29 @@ impl FrameGenMode {
         self.dlssg_generated_frames() > 0
     }
 
+    pub fn is_xefg(self) -> bool {
+        self.xefg_interpolated_frames() > 0
+    }
+
     /// Generated frames per rendered frame (0 unless a DLSS-G mode).
     pub fn dlssg_generated_frames(self) -> u32 {
         match self {
-            Self::Off | Self::Fsr3Fg => 0,
             Self::DlssG2 => 1,
             Self::DlssG3 => 2,
             Self::DlssG4 => 3,
             Self::DlssG5 => 4,
             Self::DlssG6 => 5,
+            _ => 0,
+        }
+    }
+
+    /// Interpolated frames per rendered frame (0 unless an Intel XeSS-FG mode).
+    pub fn xefg_interpolated_frames(self) -> u32 {
+        match self {
+            Self::XeFg2 => 1,
+            Self::XeFg3 => 2,
+            Self::XeFg4 => 3,
+            _ => 0,
         }
     }
 }
@@ -356,12 +384,18 @@ impl FrameGenUnavailReason {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameGenOsdSnapshot {
     pub active: bool,
-    /// DLSS Frame Generation: frames shown per rendered frame as reported by the driver (0 = FSR).
+    /// DLSS Frame Generation: frames shown per rendered frame as reported by the driver (0 = not DLSS-G).
     pub dlssg_shown: u32,
     /// DLSS Frame Generation: average shown/rendered over the last half second.
     pub dlssg_shown_avg: f64,
     /// DLSS Frame Generation: `sl::DLSSGStatus` bits (0 = OK).
     pub dlssg_status: u32,
+    /// Intel XeSS Frame Generation: frames shown per rendered frame (0 = not XeFG).
+    pub xefg_shown: u32,
+    /// Intel XeSS Frame Generation: average shown/rendered over the last half second.
+    pub xefg_shown_avg: f64,
+    /// Intel XeSS Frame Generation: last `xefg_swapchain_result_t` (0 = OK).
+    pub xefg_status: i32,
     pub display_fps_05s: Option<f64>,
     pub generated_frames: u64,
     pub last_dispatch_ms: f64,
@@ -1651,13 +1685,29 @@ pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
     let orig: unsafe extern "C" fn(*mut c_void, *const u8) =
         unsafe { std::mem::transmute(base + RVA_UPSCALER_DISPATCH_WRAP) };
 
-    if !crate::streamline::render_tracking_needed() || params.is_null() {
+    let need_nv = crate::streamline::render_tracking_needed();
+    let need_xe = crate::xess::render_tracking_needed();
+    if (!need_nv && !need_xe) || params.is_null() {
         unsafe { dispatch_with_ffx_fg(base, orig, out_result, params) };
         return;
     }
-    let sl = unsafe { nv_before_upscaler(base, params) };
+    let sl = if need_nv {
+        unsafe { nv_before_upscaler(base, params) }
+    } else {
+        None
+    };
+    let xe = if need_xe {
+        unsafe { xe_before_upscaler(base, params) }
+    } else {
+        None
+    };
     unsafe { dispatch_with_ffx_fg(base, orig, out_result, params) };
-    unsafe { nv_after_upscaler(base, params, sl) };
+    if need_nv {
+        unsafe { nv_after_upscaler(base, params, sl) };
+    }
+    if need_xe {
+        unsafe { xe_after_upscaler(base, params, xe) };
+    }
 }
 
 type FnUpscalerDispatch = unsafe extern "C" fn(*mut c_void, *const u8);
@@ -1850,6 +1900,98 @@ unsafe fn nv_after_upscaler(base: usize, params: *const u8, frame: Option<NvFram
         return;
     };
     crate::streamline::end_render_frame(Some(crate::streamline::FrameGenInputs {
+        command_list,
+        depth,
+        motion_vectors,
+        state: (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32,
+        render,
+        jitter: frame.jitter,
+        interpolate: true,
+    }));
+    unsafe { rage_restore_cl_state(base, ctx) };
+}
+
+unsafe fn xe_before_upscaler(base: usize, params: *const u8) -> Option<NvFrame> {
+    static PREV: Mutex<(Option<(CameraBasis, f32)>, bool)> = Mutex::new((None, false));
+    let tls0 = unsafe { read_rage_tls_slot0() };
+    let basis = unsafe { read_rage_camera_basis(base) }?;
+    let bypass = unsafe { *params.add(0x3c) } != 0;
+    let rage_reset = unsafe { *params.add(0x3d) } != 0;
+    let (c0, c1, fov) = unsafe {
+        (
+            *(params.add(0x40) as *const f32),
+            *(params.add(0x44) as *const f32),
+            *(params.add(0x48) as *const f32),
+        )
+    };
+    let fov = clamp_fov(fov);
+    let (near, far) = sorted_near_far(c0, c1);
+    let aspect = resolve_nv_camera_aspect(
+        crate::present::read_engine_aspect_ratio(),
+        crate::present::read_engine_g_sc_dims(),
+        crate::present::display_size(),
+    );
+    let (paused, faded) = unsafe { read_rage_pause_and_fade(base) };
+    let reset = {
+        let mut p = PREV.lock();
+        let cut = p.0.is_none() || detect_camera_discontinuity(p.0, basis, fov);
+        let resumed = p.1 && !paused;
+        *p = (Some((basis, fov)), paused);
+        rage_reset || cut || resumed
+    };
+    crate::xess::begin_render_frame(
+        crate::xess::XeCamera {
+            basis,
+            near,
+            far,
+            fov_y: fov,
+            aspect,
+        },
+        reset,
+    );
+    Some(NvFrame {
+        tls0,
+        jitter: unsafe { read_rage_jitter(base, tls0) },
+        interpolate: !(bypass || paused || faded),
+    })
+}
+
+unsafe fn xe_after_upscaler(base: usize, params: *const u8, frame: Option<NvFrame>) {
+    let Some(frame) = frame else { return };
+    if !(requested_mode().is_xefg()
+        && crate::xess::xefg_swapchain_active()
+        && frame.interpolate
+        && !frame.tls0.is_null())
+    {
+        crate::xess::end_render_frame(None);
+        return;
+    }
+    let inputs = (|| {
+        let (depth, mv) = unsafe {
+            (
+                image_view_resource(*(params.add(0x08) as *const *const u8)),
+                image_view_resource(*(params.add(0x28) as *const *const u8)),
+            )
+        };
+        if depth.is_null() || mv.is_null() {
+            return None;
+        }
+        let d = unsafe { std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(depth)).GetDesc() };
+        let m = unsafe { std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(mv)).GetDesc() };
+        let render = (d.Width as u32, d.Height);
+        let mv_dims = (m.Width as u32, m.Height);
+        if render.0 < 320 || render.1 < 180 || mv_dims != render {
+            return None;
+        }
+        let (ctx, cl) = unsafe { rage_open_direct_cl(base, frame.tls0) }?;
+        Some((ctx, depth, mv, render, cl))
+    })();
+    let Some((ctx, depth, motion_vectors, render, command_list)) = inputs else {
+        crate::xess::end_render_frame(None);
+        return;
+    };
+    crate::xess::end_render_frame(Some(crate::xess::XeFgRenderInputs {
         command_list,
         depth,
         motion_vectors,
@@ -2414,6 +2556,19 @@ pub fn osd_snapshot() -> FrameGenOsdSnapshot {
             ..FrameGenOsdSnapshot::default()
         };
     }
+    if let Some(x) = crate::xess::xefg_stats() {
+        if crate::xess::xefg_live().0 {
+            return FrameGenOsdSnapshot {
+                active: true,
+                xefg_shown: x.shown.max(2),
+                xefg_shown_avg: x.rate.map_or(0.0, |r| r.1),
+                xefg_status: x.status,
+                display_fps_05s: x.rate.map(|r| r.0),
+                generated_frames: x.generated_frames,
+                ..FrameGenOsdSnapshot::default()
+            };
+        }
+    }
     let active = FG_ACTIVE_GENERATING.load(Ordering::Acquire);
     if !active {
         return FrameGenOsdSnapshot::default();
@@ -2422,14 +2577,12 @@ pub fn osd_snapshot() -> FrameGenOsdSnapshot {
     let (ver_major, _) = detected_fg_version();
     FrameGenOsdSnapshot {
         active: true,
-        dlssg_shown: 0,
-        dlssg_shown_avg: 0.0,
-        dlssg_status: 0,
         display_fps_05s: disp_fps,
         generated_frames: FG_GENERATED_FRAMES.load(Ordering::Relaxed),
         last_dispatch_ms: FG_DISPATCH_US_LAST.load(Ordering::Relaxed) as f64 / 1000.0,
         last_pacing_err_ms: FG_PACING_ERR_US_LAST.load(Ordering::Relaxed) as f64 / 1000.0,
         ver_major,
+        ..FrameGenOsdSnapshot::default()
     }
 }
 
@@ -2545,6 +2698,8 @@ pub fn shutdown_and_log_summary(reason: &str) {
         std::thread::sleep(Duration::from_millis(5));
     }
     crate::streamline::log_summary();
+    crate::xess::log_summary();
+    crate::antilag2::log_summary();
     let req = requested_mode();
     let gen_frames = FG_GENERATED_FRAMES.load(Ordering::Relaxed);
     let disp_ok = FG_DISPATCH_OK.load(Ordering::Relaxed);

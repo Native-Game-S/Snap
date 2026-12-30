@@ -809,6 +809,15 @@ fn analyze_final_shader(shader: &Shader, cap: &LoweringCapture) -> Wave32Audit {
                             } else {
                                 Uniformity::WaveUniform
                             }
+                        } else if matches!(name, "dx.op.waveAnyTrue" | "dx.op.waveAllTrue") {
+                            let cond_u = args
+                                .get(1)
+                                .map_or(Uniformity::WaveUniform, |&a| val_u(&unif, a));
+                            if single_host_wave || cond_u == Uniformity::GroupUniform {
+                                Uniformity::GroupUniform
+                            } else {
+                                Uniformity::WaveUniform
+                            }
                         } else if name == "dx.op.waveActiveBallot" {
                             let cond_u = args
                                 .get(1)
@@ -1421,6 +1430,184 @@ fn find_console_spin_loops(p: &Program, st: &Structured, multi_host_wave: bool) 
     out
 }
 
+/// Returns the set of blocks belonging to natural loops that are pure read-only
+/// `WaveActiveBit(Op::Or)` bitmask-scalarization loops (`wave_mask = WaveActiveBitOr(lane_mask);
+/// while (wave_mask != 0) { bit = ff1(WaveReadLaneFirst(wave_mask)); ... wave_mask ^= 1<<bit; }`).
+/// Because the loop body contains zero memory/LDS/barrier side effects and every lane only processes
+/// its own bits, running these loops per-Wave32 is safe and never triggers Risk C.
+pub(crate) fn readonly_bitor_scalarization_loops(p: &Program, st: &Structured) -> HashSet<usize> {
+    use super::wave::{Op as WOp, Shape};
+    let loops = console_natural_loops(p, st);
+    if loops.is_empty() {
+        return HashSet::new();
+    }
+    let defs = build_def_map(p);
+    // Collect all SSA Values produced by `Shape::Active(Op::Or, ...)` across whole-wave sections.
+    let mut bitor_vals: HashSet<Value> = HashSet::new();
+    for b in 0..p.blocks.len() {
+        for sec in super::wave::sections(p, b).values() {
+            for (&w, shape) in &sec.shapes {
+                if matches!(shape, Shape::Active(WOp::Or, _, _, _)) {
+                    bitor_vals.insert(w);
+                }
+            }
+        }
+    }
+    if bitor_vals.is_empty() {
+        return HashSet::new();
+    }
+    let is_effect = |inst: &IrInst| -> bool {
+        let n = inst.name();
+        matches!(inst.fields, Fields::Exp { .. })
+            || matches!(inst.fields, Fields::Flat { .. }) && !n.starts_with("global_load_")
+            || n.contains("store")
+            || n.contains("atomic")
+            || n == "s_barrier"
+            || n == "s_sendmsg"
+            || matches!(inst.fields, Fields::Ds { .. })
+                && !(n.starts_with("ds_read")
+                    || n.starts_with("ds_swizzle")
+                    || n.contains("permute"))
+    };
+    let traces_to_bitor = |seed: Value| -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![seed];
+        let mut found = false;
+        while let Some(v) = stack.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if bitor_vals.contains(&v) {
+                found = true;
+                continue;
+            }
+            let Some(&(b, ii)) = defs.get(&v) else {
+                continue;
+            };
+            match ii {
+                None => {
+                    if let Some(phi) = p.blocks[b].phis.iter().find(|ph| ph.value == v) {
+                        for &a in &phi.args {
+                            stack.push(a);
+                        }
+                    }
+                }
+                Some(idx) => {
+                    let inst = &p.blocks[b].insts[idx];
+                    let n = inst.name();
+                    if matches!(
+                        n,
+                        "v_mov_b32"
+                            | "s_mov_b32"
+                            | "v_readfirstlane_b32"
+                            | "s_xor_b32"
+                            | "v_xor_b32"
+                            | "s_andn2_b32"
+                            | "s_and_b32"
+                            | "v_and_b32"
+                    ) {
+                        for &(r, rv) in &inst.reads {
+                            if !matches!(r, Reg::S(c) if c == crate::ir::EXEC || c == crate::ir::EXEC + 1) {
+                                stack.push(rv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
+    };
+    let mut out = HashSet::new();
+    for (header, body) in &loops {
+        let has_effect = body.iter().any(|&b| p.blocks[b].insts.iter().any(&is_effect));
+        if has_effect {
+            continue;
+        }
+        // Verify at least one header phi traces back to a `Shape::Active(Op::Or, ...)` value
+        // AND the loop exit condition traces to that BitOr mask (bit-clearing scalarization).
+        let header_has_bitor_phi = p.blocks[*header]
+            .phis
+            .iter()
+            .any(|ph| traces_to_bitor(ph.value));
+        if !header_has_bitor_phi {
+            continue;
+        }
+        let mut exit_seeds = Vec::new();
+        for &b in body {
+            if let LaneExit::Branch { taken, not_taken, .. } = st.exits[b] {
+                if !body.contains(&taken) || !body.contains(&not_taken) {
+                    exit_seeds.extend(exit_seed_values(st, b));
+                }
+            }
+        }
+        // Confirm every `v_readfirstlane_b32` reached from `exit_seeds` reads a BitOr mask.
+        let mut seen = HashSet::new();
+        let mut stack = exit_seeds;
+        let mut any_bitor_rfl = false;
+        let mut other_width_op = false;
+        while let Some(v) = stack.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            let Some(&(b, ii)) = defs.get(&v) else {
+                continue;
+            };
+            match ii {
+                None => {
+                    if let Some(phi) = p.blocks[b].phis.iter().find(|ph| ph.value == v) {
+                        for &a in &phi.args {
+                            stack.push(a);
+                        }
+                    }
+                }
+                Some(idx) => {
+                    let inst = &p.blocks[b].insts[idx];
+                    let n = inst.name();
+                    if n == "v_readfirstlane_b32" {
+                        let src_ok = match &inst.fields {
+                            Fields::Valu(vf) => match vf.src.first() {
+                                Some(&Operand::Vector { reg, .. }) => {
+                                    inst.read(Reg::V(reg)).is_some_and(&traces_to_bitor)
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        };
+                        if src_ok {
+                            any_bitor_rfl = true;
+                            continue;
+                        } else {
+                            other_width_op = true;
+                            break;
+                        }
+                    }
+                    if n.starts_with("v_mbcnt")
+                        || n == "s_bcnt1_i32_b64"
+                        || n == "s_ff1_i32_b64"
+                        || n == "s_flbit_i32_b64"
+                        || n == "v_readlane_b32"
+                        || n == "v_writelane_b32"
+                        || n.starts_with("ds_permute")
+                        || n.starts_with("ds_bpermute")
+                    {
+                        other_width_op = true;
+                        break;
+                    }
+                    for &(r, rv) in &inst.reads {
+                        if !matches!(r, Reg::S(c) if c == crate::ir::EXEC || c == crate::ir::EXEC + 1) {
+                            stack.push(rv);
+                        }
+                    }
+                }
+            }
+        }
+        if any_bitor_rfl && !other_width_op {
+            out.extend(body.iter().copied());
+        }
+    }
+    out
+}
+
 /// Risk C: When wave width changed (64 -> 32 without exact 64-lane emulation),
 /// find any loop whose exit condition depends on a wave-width-sensitive op.
 pub(crate) fn find_console_width_dependent_loops(
@@ -1436,9 +1623,13 @@ pub(crate) fn find_console_width_dependent_loops(
     let defs = build_def_map(p);
     let uniform_info = super::lower::lane_pairs::wave_uniform_info(native, p, st);
     let uniform = &uniform_info.all_lanes;
+    let bitor_blocks = readonly_bitor_scalarization_loops(p, st);
     let mut out = Vec::new();
 
     for (header, body) in &loops {
+        if bitor_blocks.contains(header) {
+            continue;
+        }
         let mut exit_seeds = Vec::new();
         for &b in body {
             if let LaneExit::Branch { taken, not_taken, .. } = st.exits[b] {
@@ -1494,6 +1685,32 @@ pub(crate) fn find_console_width_dependent_loops(
                         || n.starts_with("ds_permute")
                         || n.starts_with("ds_bpermute");
                     if width_sensitive {
+                        if non_uniform_firstlane && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                            if let Fields::Valu(vf) = &inst.fields
+                                && let Some(&Operand::Vector { reg, .. }) = vf.src.first()
+                                && let Some(sv) = inst.read(Reg::V(reg))
+                            {
+                                let phi_info = p.blocks[b]
+                                    .phis
+                                    .iter()
+                                    .find(|ph| ph.value == sv)
+                                    .map(|ph| {
+                                        ph.args
+                                            .iter()
+                                            .map(|a| (*a, uniform.contains(a), defs.get(a).copied()))
+                                            .collect::<Vec<_>>()
+                                    });
+                                eprintln!(
+                                    "WAVE32-WLOOP-RFL hdr=bb{header} blk=bb{b} off=0x{:x} guard={:?} sv={:?} def={:?} preds={:?} phi={:?}",
+                                    inst.machine.offset,
+                                    st.guards[b][idx],
+                                    sv,
+                                    defs.get(&sv),
+                                    p.blocks[b].preds,
+                                    phi_info
+                                );
+                            }
+                        }
                         hit = Some(format!("{n}@0x{:x}(hdr=bb{header})", inst.machine.offset));
                         break;
                     }

@@ -26,7 +26,7 @@ void CS_2GBufFixupAndClearTemp(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
     Texture2D<float4> t_depth = ResourceDescriptorHeap[
         rage_table_view_slot(ud1, 1u, RAGE_NULL_SRV_TEX2D)];
     ByteAddressBuffer cb_mat  = rage_raw_srv(ud0, 50u);
-    ByteAddressBuffer cb_off  = rage_raw_srv(ud1, 7u);
+    RageCBV cb_off  = rage_cbv(ud1, 7u);
     Texture2D<float4> t_wet   = ResourceDescriptorHeap[
         rage_table_view_slot(ud0, 98u, RAGE_NULL_SRV_TEX2D)];
 

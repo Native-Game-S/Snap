@@ -257,15 +257,27 @@ fn decode_2x_coord(m: &Module, v: V) -> Option<(V, bool)> {
 /// `full_w = extract(rawBufferLoad(cb, 48), 0)`), and materializes `is_full_res` in block `0`
 /// right after the later of the two extracts so it dominates every block in the shader.
 fn materialize_is_full_res_in_entry(s: &mut Shader) -> Result<V, ShaderError> {
-    let is_cb_load_off = |m: &Module, v: V, expected_off: i64| -> bool {
+    let is_cb_load_off = |m: &Module, mut v: V, expected_off: i64| -> bool {
+        if let V::Inst(cid) = v
+            && let Op::Cast(Cast::Bitcast, inner) = m.insts()[cid as usize].op
+        {
+            v = inner;
+        }
         let V::Inst(ext_id) = v else { return false };
-        let Op::Extract(V::Inst(ld_id), 0) = m.insts()[ext_id as usize].op else {
+        let Op::Extract(V::Inst(ld_id), col) = m.insts()[ext_id as usize].op else {
             return false;
         };
-        matches!(
-            call_dxop(m, ld_id),
-            Some((139, args)) if args.len() >= 3 && m.int_value(args[2]) == Some(expected_off)
-        )
+        match call_dxop(m, ld_id) {
+            Some((139, args)) if col == 0 && args.len() >= 3 => {
+                m.int_value(args[2]) == Some(expected_off)
+            }
+            Some((59, args))
+                if col == (((expected_off >> 2) & 3) as u32) && args.len() >= 3 =>
+            {
+                m.int_value(args[2]) == Some(expected_off >> 4)
+            }
+            _ => false,
+        }
     };
 
     let mut pair: Option<(u32, u32)> = None;

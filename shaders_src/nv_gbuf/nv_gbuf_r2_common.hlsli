@@ -43,7 +43,7 @@ static inline float nv_gbuf_r2_overlay_delta(float m, float h)
 // --- Unpack 6-bit detail Texture2DArray slice index from 3x2-bit packed LUT ---
 
 static inline float nv_gbuf_r2_unpack_detail_slice(
-    ByteAddressBuffer cb_mat,
+    RageCBV cb_mat,
     uint lut_offset_bytes,
     float mask_y)
 {

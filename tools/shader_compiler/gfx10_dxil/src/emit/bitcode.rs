@@ -224,6 +224,12 @@ enum MdDef {
 #[derive(Default, Clone)]
 pub(crate) struct Module {
     pub(crate) pixel: bool,
+    /// True when targeting a 32-lane host (`host_max_wave() == 32`, e.g. NVIDIA Ada/Ampere).
+    /// Disables AMD RDNA2/RDNA4 `amdxc64.dll`-specific heap-handle workarounds
+    /// (`localize_heap_handles` cross-block cloning and forced non-entry `getDimensions`
+    /// `nonUniformIndex = true`) and treats `getDimensions` as `Effect::Pure` for
+    /// cross-block GVN, while keeping raw heap handle exclusivity (`heap_uses <= 1`).
+    pub(crate) wave32_uniform_handles: bool,
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
@@ -242,6 +248,14 @@ pub(crate) struct Module {
     precise: HashSet<u32>,
     /// Metadata node `!{i32 1}` used for `!dx.precise` attachments, if any.
     precise_md: Option<Md>,
+    /// Geometry-stage `v_mad_f32` / `v_mac_f32` / `v_madak_f32` / `v_madmk_f32`
+    /// instructions lowered as fused `dx.op.tertiary.f32(FMad)` so non-`SV_Position`
+    /// attributes (normals, UVs, skinning tangents, wind) compile to single-cycle
+    /// hardware `FFMA`, while any candidate in the backward dataflow slice of
+    /// `SV_Position` is split back into strict 2-rounding `fmul + fadd` with
+    /// `!dx.precise` in [`Self::mark_sv_position_precise`] for bit-exact Early-Z
+    /// Depth-Prepass vs G-Buffer invariance.
+    pub(crate) unfused_mad_candidates: HashSet<u32>,
 }
 
 impl Module {
@@ -690,15 +704,28 @@ impl Module {
         live
     }
 
+    /// Record a geometry-stage `dx.op.tertiary.f32(FMad=46)` emitted from an
+    /// unfused RDNA `v_mad_f32`/`v_mac_f32`/`v_madak_f32`/`v_madmk_f32` so
+    /// [`Self::mark_sv_position_precise`] splits it back into strict 2-rounding
+    /// `fmul + fadd` if (and only if) it feeds `SV_Position`.
+    pub(crate) fn mark_unfused_mad_candidate(&mut self, v: V) {
+        if let V::Inst(id) = v {
+            self.unfused_mad_candidates.insert(id);
+        }
+    }
+
     /// Marks every floating-point `dx.op.*` arithmetic call in the backward
-    /// dataflow slice of `SV_Position` (`pos_sig_ids`) with `!dx.precise !{i32 1}`
-    /// and removes the `arcp` FastMathFlag from any `FDivArcp` in that slice.
+    /// dataflow slice of `SV_Position` (`pos_sig_ids`) with `!dx.precise !{i32 1}`,
+    /// removes the `arcp` FastMathFlag from any `FDivArcp` in that slice, and
+    /// splits any `unfused_mad_candidates` in that slice back into strict
+    /// 2-rounding `fmul + fadd` (`round(a * b) + c`).
     ///
-    /// Without `!dx.precise`, DXIL permits drivers (notably NVIDIA `nvwgf2umx`)
-    /// to reassociate, contract, or split `FMad` (`dx.op.tertiary.f32(46)`) and
-    /// `fdiv arcp` differently between a compact Depth-Prepass VS/MS and a large
-    /// G-Buffer VS/MS, causing ±1–3 ULP depth mismatch and Early-Z Z-fighting on
-    /// multi-bone skinned geometry.
+    /// Without `!dx.precise` and 2-rounding on `v_mad_f32`/`v_mac_f32`, DXIL
+    /// permits drivers (notably NVIDIA `nvwgf2umx`) to reassociate, contract, or
+    /// fuse `PositionOnly` Depth-Prepass `v_mac_f32` to 1-rounding `FFMA` while
+    /// keeping G-Buffer `v_mul_f32 + v_add_f32` as 2-rounding `FMUL+FADD`, causing
+    /// ±1–20 ULP reverse-Z depth mismatch and Early-Z black blotches on skinned
+    /// geometry. Non-`SV_Position` attributes remain fused `FMad` (`FFMA`).
     pub(crate) fn mark_sv_position_precise(&mut self, pos_sig_ids: &[u32]) {
         if pos_sig_ids.is_empty() {
             return;
@@ -775,14 +802,42 @@ impl Module {
         }
 
         let mut marked_any = false;
-        for id in 0..self.insts.len() {
+        let orig_len = self.insts.len();
+        let mut split_mul_before: HashMap<u32, u32> = HashMap::new();
+        for id in 0..orig_len {
             if !in_slice[id] {
                 continue;
             }
+            let inst_ty = self.insts[id].ty;
             let is_fp_ty = matches!(
-                self.types[self.insts[id].ty.0 as usize],
+                self.types[inst_ty.0 as usize],
                 TypeDef::Float | TypeDef::Double
             );
+            if self.unfused_mad_candidates.contains(&(id as u32)) {
+                let split_operands = match &self.insts[id].op {
+                    Op::Call(fid, args)
+                        if self.funcs[*fid as usize].name == "dx.op.tertiary.f32"
+                            && args.len() >= 4
+                            && self.int_value(args[0]) == Some(46) =>
+                    {
+                        Some((args[1], args[2], args[3]))
+                    }
+                    _ => None,
+                };
+                if let Some((a, b, c)) = split_operands {
+                    let mul_id = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: inst_ty,
+                        op: Op::BinStrict(Bin::Mul, a, b),
+                    });
+                    self.insts[id].op = Op::BinStrict(Bin::Add, V::Inst(mul_id), c);
+                    self.precise.insert(mul_id);
+                    self.precise.insert(id as u32);
+                    split_mul_before.insert(id as u32, mul_id);
+                    marked_any = true;
+                    continue;
+                }
+            }
             match &self.insts[id].op {
                 Op::FDivArcp(a, b) => {
                     let (a, b) = (*a, *b);
@@ -824,6 +879,25 @@ impl Module {
                 }
                 _ => {}
             }
+        }
+
+        if !split_mul_before.is_empty() {
+            for blk in &mut self.blocks {
+                if blk.body.iter().any(|i| split_mul_before.contains_key(i)) {
+                    let mut new_body = Vec::with_capacity(blk.body.len() + split_mul_before.len());
+                    for &i in &blk.body {
+                        if let Some(&mul_id) = split_mul_before.get(&i) {
+                            new_body.push(mul_id);
+                        }
+                        new_body.push(i);
+                    }
+                    blk.body = new_body;
+                }
+            }
+            // Splitting all `SV_Position` `unfused_mad_candidates` can remove the
+            // last call to `dx.op.tertiary.f32` (common in PositionOnly VS/MS);
+            // DXIL validation rejects unused external function declarations.
+            self.drop_unused_functions();
         }
 
         if marked_any && self.precise_md.is_none() {

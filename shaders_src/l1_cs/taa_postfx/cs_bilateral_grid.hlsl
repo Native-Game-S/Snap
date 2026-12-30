@@ -30,7 +30,7 @@ void CS_ComputeLuminanceBilateralGrid(
     Texture2D<float4> scene_tex   = ResourceDescriptorHeap[rage_table_view_slot(g_rage_table_base_bytes.y, 1u, RAGE_NULL_SRV_TEX2D)];
     Texture2D<float4> blend_tex   = ResourceDescriptorHeap[rage_table_view_slot(g_rage_table_base_bytes.y, 2u, RAGE_NULL_SRV_TEX2D)];
     RWTexture3D<float4> out_grid  = ResourceDescriptorHeap[rage_table_view_slot(g_rage_table_base_bytes.y, 3u, RAGE_NULL_UAV_TEX3D)];
-    ByteAddressBuffer params_cb   = rage_raw_srv(g_rage_table_base_bytes.y, 4u);
+    RageCBV params_cb   = rage_cbv(g_rage_table_base_bytes.y, 4u);
 
     // Load loop-invariant adaptation bounds & parameters once per thread
     const float4 adapt4  = adapt_tex.Load(int3(4, 0, 0));

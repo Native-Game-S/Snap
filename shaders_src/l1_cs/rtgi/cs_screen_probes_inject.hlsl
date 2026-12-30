@@ -256,8 +256,8 @@ void CS_ScreenProbes_Inject(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
     Buffer<float4>    ray_rad_buf  = rage_tbuf_f4(t1, 4u);
     Buffer<float4>    ray_dist_buf = rage_tbuf_f4(t1, 5u);
     ByteAddressBuffer cb_gi_grid   = rage_raw_srv(t0, 28u);
-    ByteAddressBuffer cb_gi_misc   = rage_raw_srv(t1, 17u);
-    ByteAddressBuffer cb_rain_misc = rage_raw_srv(t0, 123u);
+    RageCBV cb_gi_misc   = rage_cbv(t1, 17u);
+    RageCBV cb_rain_misc = rage_cbv(t0, 123u);
 
     uint  local_valid_cnt = 0u;
     float local_max_rain  = 0.0f;
@@ -511,7 +511,7 @@ void CS_ScreenProbes_Inject(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
                 if (t_rain < hit_dist)
                 {
                     const float3 sun_dir   = cb_gi_grid.Load<float3>(236u);
-                    const float  hg_g      = rage_raw_srv(t1, 18u).Load<float>(476u);
+                    const float  hg_g      = rage_cbv(t1, 18u).Load<float>(476u);
                     const float3 rain_bnds = rage_raw_srv(t0, 31u).Load<float3>(836u);
                     const float3 rpos      = mad(t_rain, ray_dir, probe_pos);
 
@@ -535,7 +535,7 @@ void CS_ScreenProbes_Inject(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
                     }
 
                     // Cloud shadow map
-                    ByteAddressBuffer cb_csm = rage_raw_srv(t1, 16u);
+                    RageCBV cb_csm = rage_cbv(t1, 16u);
                     const float4 cm0 = cb_csm.Load<float4>(528u);
                     const float4 cm1 = cb_csm.Load<float4>(544u);
                     const float4 cm2 = cb_csm.Load<float4>(560u);
@@ -745,7 +745,7 @@ void CS_ScreenProbes_Inject(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
         ((probe_id >> 5) & 134217720u) + gtid.y
     );
 
-    if (rage_raw_srv(t1, 18u).Load<uint>(44u) != 0u)
+    if (rage_cbv(t1, 18u).Load<uint>(44u) != 0u)
     {
         float p = asfloat(pack_r9g9b9e5(out_rad));
         rage_rwtex2d_f4(t1, 15u)[atlas_px] = float4(p, p, p, p);

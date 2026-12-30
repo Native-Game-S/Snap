@@ -5504,7 +5504,7 @@ fn load_or_create_bp_pso_eager(
                     }
                     static BG_GFX_MISS_LOGGED: AtomicU64 = AtomicU64::new(0);
                     let n = BG_GFX_MISS_LOGGED.fetch_add(1, Ordering::Relaxed);
-                    if n < 32 || (n + 1) % 1000 == 0 {
+                    if n < 128 || (n + 1) % 1000 == 0 {
                         safety::log_line(&format!(
                             "PSO_CREATE_BG_COLD_MISS kind={} prio={prio:?} key={} rage_hash={:#018x} size={slen} db={} compile_ms={ms} (#{})",
                             if *is_mesh { "mesh" } else { "gfx" },

@@ -121,7 +121,7 @@ void CS_AlphTransmissionPrefilterMip(
     const uint t0 = g_rage_table_base_bytes.x;
     const uint t1 = g_rage_table_base_bytes.y;
 
-    ByteAddressBuffer cb_params = rage_raw_srv(t1, 9u);
+    RageCBV cb_params = rage_cbv(t1, 9u);
     float luma_exp_scale = 0.0f;
     if (cb_params.Load<uint>(56u) != 0u)
     {

@@ -52,9 +52,9 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_HAIR(float4 sv_pos : SV_Position)
     // ------------------------------------------------------------------------
     ByteAddressBuffer cb_view   = rage_raw_srv(ud1, 4u);
     ByteAddressBuffer cb_global = rage_raw_srv(ud0, 24u);
-    ByteAddressBuffer cb_def    = rage_raw_srv(ud0, 178u);
-    ByteAddressBuffer cb_gi     = rage_raw_srv(ud0, 177u);
-    ByteAddressBuffer cb_cam    = rage_raw_srv(ud1, 12u);
+    RageCBV cb_def    = rage_cbv(ud0, 178u);
+    RageCBV cb_gi     = rage_cbv(ud0, 177u);
+    RageCBV cb_cam    = rage_cbv(ud1, 12u);
     ByteAddressBuffer cb_sun    = rage_raw_srv(ud1, 0u);
     ByteAddressBuffer buf_ent   = rage_raw_srv(ud0, 42u);
     ByteAddressBuffer buf_room  = rage_raw_srv(ud0, 7u);
@@ -265,7 +265,7 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_HAIR(float4 sv_pos : SV_Position)
     float3 ext_b_eff = ext_b;
     if ((ext_flg & 8u) != 0u)
     {
-        ByteAddressBuffer cb_ext = rage_raw_srv(ud0, 180u);
+        RageCBV cb_ext = rage_cbv(ud0, 180u);
         float4 r_outer = asfloat(cb_ext.Load4(0u));
         float4 r_inner = asfloat(cb_ext.Load4(16u));
 

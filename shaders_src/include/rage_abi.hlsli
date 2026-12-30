@@ -24,6 +24,7 @@
 #define RAGE_NULL_SRV_TEXCUBE_ARR    (RAGE_TYPED_NULL_BASE + 9u)
 #define RAGE_NULL_SRV_TYPED_BUF      (RAGE_TYPED_NULL_BASE + 10u)  // TypedBuffer<float4>
 #define RAGE_NULL_SRV_RAW_BUF        (RAGE_TYPED_NULL_BASE + 11u)  // DXIL ResourceKind::RawBuffer = 11 (997931)
+#define RAGE_NULL_CBV                (RAGE_TYPED_NULL_BASE + 13u)  // DXIL ResourceKind::CBuffer = 13 (997933)
 #define RAGE_NULL_SRV_RTAS           (RAGE_TYPED_NULL_BASE + 15u)  // RaytracingAccelerationStructure
 #define RAGE_NULL_UAV_TYPED_UINT     (RAGE_TYPED_NULL_BASE + 16u)  // RWTypedBuffer<UINT>
 #define RAGE_NULL_UAV_TEX1D          (RAGE_TYPED_NULL_BASE + 17u)
@@ -72,7 +73,76 @@ inline uint rage_bindless_sampler_slot(uint raw_slot)
     return min(raw_slot, RAGE_SAMPLER_HEAP_MAX);
 }
 
-// Route A core: all heap CBVs and StructuredBuffers are RAW ByteAddressBuffers
+// Route A core: native D3D12 CBVs (`ConstantBuffer<RageCBData>` -> cbufferLoadLegacy / LDC)
+// and RAW ByteAddressBuffer SRVs/UAVs.
+struct RageCBData { uint4 d[4096]; };
+
+struct RageCBV
+{
+    uint slot;
+
+    uint Load(uint off)
+    {
+        ConstantBuffer<RageCBData> cb = ResourceDescriptorHeap[slot];
+        return cb.d[off >> 4][(off >> 2) & 3u];
+    }
+
+    uint2 Load2(uint off)
+    {
+        ConstantBuffer<RageCBData> cb = ResourceDescriptorHeap[slot];
+        uint r = off >> 4;
+        uint c = (off >> 2) & 3u;
+        if (c == 0u) return cb.d[r].xy;
+        if (c == 1u) return cb.d[r].yz;
+        if (c == 2u) return cb.d[r].zw;
+        return uint2(cb.d[r].w, cb.d[r + 1u].x);
+    }
+
+    uint3 Load3(uint off)
+    {
+        ConstantBuffer<RageCBData> cb = ResourceDescriptorHeap[slot];
+        uint r = off >> 4;
+        uint c = (off >> 2) & 3u;
+        if (c == 0u) return cb.d[r].xyz;
+        if (c == 1u) return cb.d[r].yzw;
+        if (c == 2u) return uint3(cb.d[r].zw, cb.d[r + 1u].x);
+        return uint3(cb.d[r].w, cb.d[r + 1u].xy);
+    }
+
+    uint4 Load4(uint off)
+    {
+        ConstantBuffer<RageCBData> cb = ResourceDescriptorHeap[slot];
+        uint r = off >> 4;
+        uint c = (off >> 2) & 3u;
+        if (c == 0u) return cb.d[r];
+        if (c == 1u) return uint4(cb.d[r].yzw, cb.d[r + 1u].x);
+        if (c == 2u) return uint4(cb.d[r].zw, cb.d[r + 1u].xy);
+        return uint4(cb.d[r].w, cb.d[r + 1u].xyz);
+    }
+
+    template<typename T> T Load(uint off);
+};
+
+template<> float  RageCBV::Load<float>(uint off)  { return asfloat(Load(off)); }
+template<> int    RageCBV::Load<int>(uint off)    { return asint(Load(off)); }
+template<> uint   RageCBV::Load<uint>(uint off)   { return Load(off); }
+template<> float2 RageCBV::Load<float2>(uint off) { return asfloat(Load2(off)); }
+template<> int2   RageCBV::Load<int2>(uint off)   { return asint(Load2(off)); }
+template<> uint2  RageCBV::Load<uint2>(uint off)  { return Load2(off); }
+template<> float3 RageCBV::Load<float3>(uint off) { return asfloat(Load3(off)); }
+template<> int3   RageCBV::Load<int3>(uint off)   { return asint(Load3(off)); }
+template<> uint3  RageCBV::Load<uint3>(uint off)  { return Load3(off); }
+template<> float4 RageCBV::Load<float4>(uint off) { return asfloat(Load4(off)); }
+template<> int4   RageCBV::Load<int4>(uint off)   { return asint(Load4(off)); }
+template<> uint4  RageCBV::Load<uint4>(uint off)  { return Load4(off); }
+
+inline RageCBV rage_cbv(uint table_base_bytes, uint slot_in_table)
+{
+    RageCBV r;
+    r.slot = rage_table_view_slot(table_base_bytes, slot_in_table, RAGE_NULL_CBV);
+    return r;
+}
+
 inline ByteAddressBuffer rage_raw_srv(uint table_base_bytes, uint slot_in_table)
 {
     return ResourceDescriptorHeap[rage_table_view_slot(table_base_bytes, slot_in_table, RAGE_NULL_SRV_RAW_BUF)];
@@ -85,6 +155,12 @@ inline RWByteAddressBuffer rage_raw_uav(uint table_base_bytes, uint slot_in_tabl
 
 template<typename T>
 inline T rage_load_cbv(ByteAddressBuffer buf, uint byte_offset)
+{
+    return buf.Load<T>(byte_offset);
+}
+
+template<typename T>
+inline T rage_load_cbv(RageCBV buf, uint byte_offset)
 {
     return buf.Load<T>(byte_offset);
 }

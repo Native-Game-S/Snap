@@ -2025,15 +2025,15 @@ impl NativeSettingsState {
                     if self.has_unapplied() {
                         tr_lang(
                             lang,
-                            "当前有未保存的键鼠修改。按 Enter 立即生效并原子保存到 %LocalAppData%\\snap\\kbm_config.json（退出设置页也会弹出原生应用确认框）。",
-                            "You have unsaved KBM changes. Press Enter to apply now and save atomically to %LocalAppData%\\snap\\kbm_config.json (exiting Settings also prompts to apply).",
+                            "当前有未保存的键鼠修改。按 Enter 立即生效并原子保存到 %LocalAppData%\\Snap\\kbm_config.json（退出设置页也会弹出原生应用确认框）。",
+                            "You have unsaved KBM changes. Press Enter to apply now and save atomically to %LocalAppData%\\Snap\\kbm_config.json (exiting Settings also prompts to apply).",
                         )
                         .to_string()
                     } else {
                         tr_lang(
                             lang,
-                            "所有键鼠设置已应用并同步至 %LocalAppData%\\snap\\kbm_config.json。",
-                            "All KBM settings are applied and saved to %LocalAppData%\\snap\\kbm_config.json.",
+                            "所有键鼠设置已应用并同步至 %LocalAppData%\\Snap\\kbm_config.json。",
+                            "All KBM settings are applied and saved to %LocalAppData%\\Snap\\kbm_config.json.",
                         )
                         .to_string()
                     }
@@ -3043,20 +3043,35 @@ pub fn poll_ui_refresh_on_game_thread() {
 // Exported Native Hook Entry Points (called via pe_relinker direct call sites)
 // ============================================================================
 
-/// Car Hotwire idle help prompt override (`CTaskHotwireVehicle @ 0x036f4f0e`).
-/// In PC KBM mode, replaces the Xbox dual-stick help sentence (identified unambiguously by the
-/// simultaneous presence of both `INPUTGROUP_LOCKPICK_LSTICK_ALL` and
-/// `INPUTGROUP_LOCKPICK_RSTICK_ALL` tokens in the localized CText string) with a native Hold-`R`
-/// prompt while still embedding `~INPUTGROUP_LOCKPICK_LSTICK_ALL~` so the `[R]` keycap icon comes
-/// from `pc_kbm_icons` single source of truth. In Xbox Gamepad mode, passes original text untouched.
+/// Vehicle Lockpick / Key Cloner / Car Hotwire idle help prompt overrides (`0x8f1b645e`,
+/// `0x70cfaa70`, `0x5b3a34a6`, and `0x1cea3606`/`0x5356edc7` strictly while Vehicle Break-In
+/// Lockpick `ltype 1/2/3` is active).
+/// In PC KBM mode, replaces the Xbox stick help sentences with native Hold-`R` prompts embedding
+/// `~INPUTGROUP_LOCKPICK_LSTICK_ALL~` so the `[R]` keycap icon comes from `pc_kbm_icons` single
+/// source of truth. In Xbox Gamepad mode or non-vehicle world door/safe lockpick (`ltype 7/9`),
+/// passes original localized text 100% untouched.
 const HOTWIRE_HELP_ZH_NUL: &[u8] =
     "长按 ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ 搭线启动载具。\0".as_bytes();
 const HOTWIRE_HELP_EN_NUL: &[u8] =
     b"Hold ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ to hotwire the vehicle.\0";
+const KEY_CLONER_HELP_ZH_NUL: &[u8] =
+    "长按 ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ 复制钥匙并闯入车内。\0".as_bytes();
+const KEY_CLONER_HELP_EN_NUL: &[u8] =
+    b"Hold ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ to clone the key and break into the car.\0";
+const VEH_LOCKPICK_HELP_ZH_NUL: &[u8] =
+    "长按 ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ 撬开锁定的车门。\0".as_bytes();
+const VEH_LOCKPICK_HELP_EN_NUL: &[u8] =
+    b"Hold ~INPUTGROUP_LOCKPICK_LSTICK_ALL~ to pick the vehicle lock.\0";
 const TOK_LOCKPICK_LSTICK_NAME: &[u8] = b"INPUTGROUP_LOCKPICK_LSTICK_ALL";
 const TOK_LOCKPICK_RSTICK_NAME: &[u8] = b"INPUTGROUP_LOCKPICK_RSTICK_ALL";
+const TOK_LOCKPICK_SINGLE_NAME: &[u8] = b"INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL";
 const TOK_LOCKPICK_LSTICK_HASH: &[u8] = b"INPUTGROUPHC_0xc5d72e5d";
 const TOK_LOCKPICK_RSTICK_HASH: &[u8] = b"INPUTGROUPHC_0x4f6b0e92";
+const TOK_LOCKPICK_SINGLE_HASH: &[u8] = b"INPUTGROUPHC_0x54be5b81";
+const HASH_TXT_KEY_CLONER_HELP: u32 = 0x5b3a_34a6;
+const HASH_TXT_HOTWIRE_SINGLE_HELP: u32 = 0x70cf_aa70;
+const HASH_TXT_LOCKPICK_SINGLE_HELP_1: u32 = 0x1cea_3606;
+const HASH_TXT_LOCKPICK_SINGLE_HELP_2: u32 = 0x5356_edc7;
 
 #[inline]
 fn bytes_contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
@@ -3068,33 +3083,97 @@ fn bytes_contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-/// Pure resolver for the dual-stick Car Hotwire help prompt across both CText pathways
-/// (`CText::Get 0x00b85cf0` and `LocalizedText::ExpandTokens 0x00c3fa80`).
-pub fn resolve_hotwire_help_text_override(
+#[inline]
+fn text_is_cjk(orig_bytes: &[u8]) -> bool {
+    std::str::from_utf8(orig_bytes)
+        .map(|s| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)))
+        .unwrap_or(false)
+}
+
+/// Pure resolver for Vehicle Lockpick / Key Cloner / Car Hotwire help prompts across both CText
+/// pathways (`CText::Get 0x00b85cf0` and `LocalizedText::ExpandTokens 0x00c3fa80`).
+/// Non-vehicle door/safe lockpick strings stay 100% untouched when `veh_breakin_lockpick_active`
+/// is `false`, and all strings stay 100% untouched in Xbox Gamepad mode (`!show_pc_icons`).
+pub fn resolve_veh_lockpick_help_text_override(
+    label_hash: u32,
     orig_bytes: &[u8],
     show_pc_icons: bool,
+    veh_breakin_lockpick_active: bool,
 ) -> Option<&'static [u8]> {
     if !show_pc_icons || !orig_bytes.contains(&b'~') {
         return None;
     }
     let has_lstick = bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_LSTICK_NAME)
         || bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_LSTICK_HASH);
-    if !has_lstick {
-        return None;
-    }
     let has_rstick = bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_RSTICK_NAME)
         || bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_RSTICK_HASH);
-    if !has_rstick {
+    if has_lstick && has_rstick {
+        return Some(if text_is_cjk(orig_bytes) {
+            HOTWIRE_HELP_ZH_NUL
+        } else {
+            HOTWIRE_HELP_EN_NUL
+        });
+    }
+    let has_single = bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_SINGLE_NAME)
+        || bytes_contains_ascii_ci(orig_bytes, TOK_LOCKPICK_SINGLE_HASH);
+    if !has_single {
         return None;
     }
-    let is_cjk = std::str::from_utf8(orig_bytes)
-        .map(|s| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)))
-        .unwrap_or(false);
-    Some(if is_cjk {
-        HOTWIRE_HELP_ZH_NUL
-    } else {
-        HOTWIRE_HELP_EN_NUL
-    })
+    let is_cjk = text_is_cjk(orig_bytes);
+    // 1. Key Cloner (`0x5b3a34a6`, strictly vehicle!)
+    let is_key_cloner = label_hash == HASH_TXT_KEY_CLONER_HELP
+        || bytes_contains_ascii_ci(orig_bytes, b"clone the key")
+        || std::str::from_utf8(orig_bytes)
+            .is_ok_and(|s| s.contains("复制钥匙") || s.contains("複製車鑰匙"));
+    if is_key_cloner {
+        return Some(if is_cjk {
+            KEY_CLONER_HELP_ZH_NUL
+        } else {
+            KEY_CLONER_HELP_EN_NUL
+        });
+    }
+    // 2. Accessibility single-stick Car Hotwire (`0x70cfaa70`, strictly vehicle; exclude multi-paragraph tutorial)
+    let is_single_hotwire = label_hash == HASH_TXT_HOTWIRE_SINGLE_HELP
+        || (!bytes_contains_ascii_ci(orig_bytes, b"BLIP_STYLE_VEH_STAT_KEY_OFF")
+            && (bytes_contains_ascii_ci(orig_bytes, b"hotwire")
+                || std::str::from_utf8(orig_bytes)
+                    .is_ok_and(|s| s.contains("搭线启动") || s.contains("短路發動"))));
+    if is_single_hotwire {
+        return Some(if is_cjk {
+            HOTWIRE_HELP_ZH_NUL
+        } else {
+            HOTWIRE_HELP_EN_NUL
+        });
+    }
+    // 3. Single-stick lockpick help (`0x1cea3606` / `0x5356edc7`): override ONLY while Vehicle
+    //    Break-In Lockpick (`ltype 1/2/3`) is active so non-vehicle doors/safes (`ltype 7/9`) keep
+    //    their original Mouse-2D help text 100% untouched.
+    if veh_breakin_lockpick_active {
+        let is_lockpick_help =
+            matches!(label_hash, HASH_TXT_LOCKPICK_SINGLE_HELP_1 | HASH_TXT_LOCKPICK_SINGLE_HELP_2)
+                || bytes_contains_ascii_ci(orig_bytes, b"break the lock")
+                || bytes_contains_ascii_ci(orig_bytes, b"pick the lock")
+                || std::str::from_utf8(orig_bytes)
+                    .is_ok_and(|s| s.contains("撬锁") || s.contains("撬開鎖"));
+        if is_lockpick_help {
+            return Some(if is_cjk {
+                VEH_LOCKPICK_HELP_ZH_NUL
+            } else {
+                VEH_LOCKPICK_HELP_EN_NUL
+            });
+        }
+    }
+    None
+}
+
+/// Backward-compatible pure resolver for Car Hotwire / Key Cloner help prompts (with
+/// `veh_breakin_lockpick_active = false`, leaving non-vehicle lockpick strings untouched).
+#[allow(dead_code)]
+pub fn resolve_hotwire_help_text_override(
+    orig_bytes: &[u8],
+    show_pc_icons: bool,
+) -> Option<&'static [u8]> {
+    resolve_veh_lockpick_help_text_override(0, orig_bytes, show_pc_icons, false)
 }
 
 /// Hook for `CText::Get (0x00b85cf0)` (all 4 call/jmp sites).
@@ -3133,15 +3212,15 @@ pub unsafe extern "system" fn gta6_pc_settings_ctext_get(
     let orig_ptr = unsafe { orig(text_db, label_hash, fallback_empty) };
     if !orig_ptr.is_null() && crate::pc_kbm_icons::should_show_pc_icons() {
         let bytes = unsafe { std::ffi::CStr::from_ptr(orig_ptr).to_bytes() };
-        if let Some(nul_bytes) = resolve_hotwire_help_text_override(bytes, true) {
+        let veh_lp_active = crate::pc_kbm::is_veh_breakin_lockpick_kbm_active();
+        if let Some(nul_bytes) =
+            resolve_veh_lockpick_help_text_override(label_hash, bytes, true, veh_lp_active)
+        {
             if kbm_diag_enabled() {
-                let lang = if nul_bytes.as_ptr() == HOTWIRE_HELP_ZH_NUL.as_ptr() {
-                    "zh"
-                } else {
-                    "en"
-                };
+                let lang = if text_is_cjk(nul_bytes) { "zh" } else { "en" };
                 pc_log!(
-                    "[KBM_DIAG] hotwire_help_text_override path=ctext hash=0x{label_hash:08x} lang={lang}"
+                    "[KBM_DIAG] veh_lockpick_help_text_override path=ctext hash=0x{label_hash:08x} veh_lp={} lang={lang}",
+                    u8::from(veh_lp_active)
                 );
             }
             return nul_bytes.as_ptr() as *const c_char;
@@ -3164,20 +3243,20 @@ pub unsafe extern "system" fn gta6_pc_settings_expand_tokens(
 ) -> *const c_char {
     if !raw_str.is_null() && crate::pc_kbm_icons::should_show_pc_icons() {
         let bytes = unsafe { std::ffi::CStr::from_ptr(raw_str).to_bytes() };
-        if let Some(nul_bytes) = resolve_hotwire_help_text_override(bytes, true) {
+        let label_hash = if !loc_text.is_null() {
+            unsafe { *(loc_text.add(0x28) as *const u32) }
+        } else {
+            0
+        };
+        let veh_lp_active = crate::pc_kbm::is_veh_breakin_lockpick_kbm_active();
+        if let Some(nul_bytes) =
+            resolve_veh_lockpick_help_text_override(label_hash, bytes, true, veh_lp_active)
+        {
             if kbm_diag_enabled() {
-                let label_hash = if !loc_text.is_null() {
-                    unsafe { *(loc_text.add(0x28) as *const u32) }
-                } else {
-                    0
-                };
-                let lang = if nul_bytes.as_ptr() == HOTWIRE_HELP_ZH_NUL.as_ptr() {
-                    "zh"
-                } else {
-                    "en"
-                };
+                let lang = if text_is_cjk(nul_bytes) { "zh" } else { "en" };
                 pc_log!(
-                    "[KBM_DIAG] hotwire_help_text_override path=expand hash=0x{label_hash:08x} lang={lang}"
+                    "[KBM_DIAG] veh_lockpick_help_text_override path=expand hash=0x{label_hash:08x} veh_lp={} lang={lang}",
+                    u8::from(veh_lp_active)
                 );
             }
             return nul_bytes.as_ptr() as *const c_char;
@@ -4943,6 +5022,65 @@ mod tests {
             resolve_hotwire_help_text_override(b"Plain UI string without tokens", true),
             None
         );
+
+        // Vehicle Key Cloner (`0x5b3a34a6`, strictly vehicle): Hold-R in PC mode, untouched on Gamepad.
+        let kc_zh = "使用~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~找准位置并填充圆环，以复制钥匙并闯入车内。".as_bytes();
+        let kc_tw = "使用 ~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~ 對齊並填滿圓圈計量條，以複製車鑰匙晶片並強行進入車內。".as_bytes();
+        let kc_en = b"Use ~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~ to line up and fill the circle to clone the key and break into the car.";
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(HASH_TXT_KEY_CLONER_HELP, kc_zh, true, false),
+            Some(KEY_CLONER_HELP_ZH_NUL)
+        );
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(0, kc_tw, true, false),
+            Some(KEY_CLONER_HELP_ZH_NUL)
+        );
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(HASH_TXT_KEY_CLONER_HELP, kc_en, true, false),
+            Some(KEY_CLONER_HELP_EN_NUL)
+        );
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(HASH_TXT_KEY_CLONER_HELP, kc_zh, false, true),
+            None
+        );
+
+        // Accessibility single-stick Hotwire (`0x70cfaa70`): Hold-R in PC mode; multi-paragraph tutorial untouched.
+        let hw1_zh = "使用~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~填满半圆，以此来搭线启动载具。".as_bytes();
+        let hw1_tut = "如果闯入锁定的载具~BLIP_STYLE_VEH_STAT_KEY_OFF~，则需要搭线启动引擎。~n~~n~使用~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~填充半圆并发动引擎。".as_bytes();
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(HASH_TXT_HOTWIRE_SINGLE_HELP, hw1_zh, true, false),
+            Some(HOTWIRE_HELP_ZH_NUL)
+        );
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(0, hw1_tut, true, false),
+            None
+        );
+
+        // Single-stick lockpick help (`0x1cea3606`/`0x5356edc7`):
+        // - Active Vehicle Break-In Lockpick (`veh_breakin_lockpick_active = true`) -> Hold-R!
+        // - Non-vehicle world door/safe (`veh_breakin_lockpick_active = false`) -> 100% untouched!
+        let lp_zh = "使用~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~找到合适位置，快速填满圆圈并撬锁。".as_bytes();
+        let lp_en = b"Use ~INPUTGROUP_LOCKPICK_SINGLE_STICK_ALL~ to find the right spot, quickly fill the circle and break the lock.";
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(HASH_TXT_LOCKPICK_SINGLE_HELP_1, lp_zh, true, false),
+            None
+        );
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(HASH_TXT_LOCKPICK_SINGLE_HELP_2, lp_en, true, false),
+            None
+        );
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(HASH_TXT_LOCKPICK_SINGLE_HELP_1, lp_zh, true, true),
+            Some(VEH_LOCKPICK_HELP_ZH_NUL)
+        );
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(HASH_TXT_LOCKPICK_SINGLE_HELP_2, lp_en, true, true),
+            Some(VEH_LOCKPICK_HELP_EN_NUL)
+        );
+        assert_eq!(
+            resolve_veh_lockpick_help_text_override(HASH_TXT_LOCKPICK_SINGLE_HELP_1, lp_zh, false, true),
+            None
+        );
     }
 
     #[test]
@@ -4951,15 +5089,15 @@ mod tests {
         st.mods.snapshot = ModManagerSnapshot {
             bypassed: false,
             bypass_reason: String::new(),
-            mods_dir: r"C:\Games\snap\Mods".to_owned(),
+            mods_dir: r"D:\Snap\Mods".to_owned(),
             pending_restart_count: 1,
             unloaded_new_count: 1,
             items: vec![
                 ModUiSnapshotItem {
                     id: "mod_hello".to_owned(),
-                    name: "snap 示例 Mod".to_owned(),
+                    name: "Snap 示例 Mod".to_owned(),
                     version: "1.0.0".to_owned(),
-                    author: "snap".to_owned(),
+                    author: "Snap".to_owned(),
                     description: "示例说明".to_owned(),
                     license: "MIT".to_owned(),
                     load_stage: "post_init".to_owned(),
@@ -4984,7 +5122,7 @@ mod tests {
                     id: "mod_fault_test".to_owned(),
                     name: "SEH 故障测试".to_owned(),
                     version: "1.0.0".to_owned(),
-                    author: "snap".to_owned(),
+                    author: "Snap".to_owned(),
                     description: "崩溃测试".to_owned(),
                     license: "MIT".to_owned(),
                     load_stage: "post_init".to_owned(),
@@ -5019,7 +5157,7 @@ mod tests {
 
         // Verify item formatting includes name, version, author, status, and ZERO missing glyphs 「」
         let row0 = st.format_text_for_hash_lang(st.mods.item_name_hash(0), UiLang::ZhHans).unwrap();
-        assert!(row0.contains("snap 示例 Mod") && row0.contains("1.0.0") && row0.contains("已装载/已开启"), "got {row0}");
+        assert!(row0.contains("Snap 示例 Mod") && row0.contains("1.0.0") && row0.contains("已装载/已开启"), "got {row0}");
         let row1 = st.format_text_for_hash_lang(st.mods.item_name_hash(1), UiLang::ZhHans).unwrap();
         assert!(row1.contains("SEH 故障测试") && row1.contains("已隔离"), "got {row1}");
         let desc1 = st.format_text_for_hash_lang(st.mods.item_desc_hash(1), UiLang::ZhHans).unwrap();

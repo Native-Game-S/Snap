@@ -61,7 +61,7 @@ static inline float ray_jitter_24bit(float3 dir)
 }
 
 static inline float eval_cloud_layer_density(
-    ByteAddressBuffer cb_cloud,
+    RageCBV cb_cloud,
     uint base_off,
     float cov,
     float alt_norm,
@@ -105,7 +105,7 @@ static inline float eval_cloud_layer_density(
 }
 
 static inline float eval_clouds_4layers(
-    ByteAddressBuffer cb_cloud,
+    RageCBV cb_cloud,
     Texture3D<float4> cloud_map_3d,
     Texture3D<float4> cloud_noise_3d,
     float px_a,
@@ -171,8 +171,8 @@ void CS_SkyRadianceCache(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint py = (gid.y << 3) + gtid.y;
 
     ByteAddressBuffer cb_cam   = rage_raw_srv(t0, 8u);
-    ByteAddressBuffer cb_atmo  = rage_raw_srv(t0, 99u);
-    ByteAddressBuffer cb_cloud = rage_raw_srv(t0, 101u);
+    RageCBV cb_atmo  = rage_cbv(t0, 99u);
+    RageCBV cb_cloud = rage_cbv(t0, 101u);
 
     float2 cam_yx = cb_cam.Load<float2>(600u); // .x subtracted from pos_b, .y subtracted from pos_a
 
@@ -292,12 +292,12 @@ void CS_SkyRadianceCache(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const float3 phase_w_s    = cb_cloud.Load<float3>(2080u);
         const float3 phase_w_b    = cb_cloud.Load<float3>(2096u);
 
-        ByteAddressBuffer cb_t1_4 = rage_raw_srv(t1, 4u);
+        RageCBV cb_t1_4 = rage_cbv(t1, 4u);
         const uint   atmo_w_flag = cb_t1_4.Load<uint>(60u);
         const float4 shad_m0     = cb_t1_4.Load<float4>(528u);
         const float4 shad_m1     = cb_t1_4.Load<float4>(544u);
         const float4 shad_m2     = cb_t1_4.Load<float4>(560u);
-        const float3 world_off   = rage_raw_srv(t1, 5u).Load<float3>(192u);
+        const float3 world_off   = rage_cbv(t1, 5u).Load<float3>(192u);
         const float  sun_scale   = rage_raw_srv(t0, 11u).Load<float>(156u);
         const float  max_inscat  = rage_raw_srv(t0, 9u).Load<float>(1224u);
         const float  amb_scale   = rage_raw_srv(t0, 6u).Load<float>(8u);

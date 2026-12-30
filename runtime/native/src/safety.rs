@@ -1008,6 +1008,7 @@ pub fn on_present_complete(frame: u64) {
     CPU_DECOMP_CALLS_SINCE_PRESENT.store(0, Ordering::Relaxed);
     DSTORAGE_IO_SINCE_PRESENT.store(0, Ordering::Relaxed);
     crate::present::set_loading_title(None);
+    record_present_queue_fvs(frame);
 }
 
 /// Called when the engine window enters a Win32 modal menu loop, interactive drag/resize
@@ -1998,6 +1999,140 @@ pub fn capture_all_queue_fvs() -> AllQueueFvs {
     snap
 }
 
+const PRESENT_FVS_RING_LEN: usize = 16;
+
+#[derive(Clone, Copy)]
+struct PresentFvsSlot {
+    seq: u64,
+    fvs: AllQueueFvs,
+}
+
+struct PresentFvsRing {
+    last_seq: u64,
+    slots: [PresentFvsSlot; PRESENT_FVS_RING_LEN],
+}
+
+impl PresentFvsRing {
+    const fn new() -> Self {
+        Self {
+            last_seq: 0,
+            slots: [PresentFvsSlot {
+                seq: 0,
+                fvs: [0u64; MAX_WATCHED_QUEUES],
+            }; PRESENT_FVS_RING_LEN],
+        }
+    }
+
+    fn record(&mut self, seq: u64, fvs: AllQueueFvs) {
+        if seq == 0 {
+            return;
+        }
+        let idx = (seq as usize) & (PRESENT_FVS_RING_LEN - 1);
+        self.slots[idx] = PresentFvsSlot { seq, fvs };
+        if seq > self.last_seq {
+            self.last_seq = seq;
+        }
+    }
+
+    /// Returns the recorded `AllQueueFvs` for `target_seq`, or if `target_seq` has aged out of
+    /// the 16-frame ring (`last_seq >= target_seq + 16`), returns the oldest entry still in the
+    /// ring (which is monotonically `>= FVS[target_seq]` and still 15 frames older than `last_seq`).
+    /// Returns `None` if `target_seq == 0` or `target_seq > last_seq`.
+    fn lookup_at_or_newer(&self, target_seq: u64) -> Option<AllQueueFvs> {
+        if target_seq == 0 || target_seq > self.last_seq {
+            return None;
+        }
+        let idx = (target_seq as usize) & (PRESENT_FVS_RING_LEN - 1);
+        let ent = self.slots[idx];
+        if ent.seq == target_seq {
+            return Some(ent.fvs);
+        }
+        let oldest_seq = self
+            .last_seq
+            .saturating_sub((PRESENT_FVS_RING_LEN - 1) as u64)
+            .max(1);
+        let oldest_idx = (oldest_seq as usize) & (PRESENT_FVS_RING_LEN - 1);
+        let oldest = self.slots[oldest_idx];
+        if oldest.seq >= target_seq {
+            Some(oldest.fvs)
+        } else {
+            None
+        }
+    }
+}
+
+static PRESENT_FVS_RING: Mutex<PresentFvsRing> = Mutex::new(PresentFvsRing::new());
+static COMPLETED_PRESENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn completed_present_seq() -> u64 {
+    COMPLETED_PRESENT_SEQ.load(Ordering::Acquire)
+}
+
+fn record_present_queue_fvs(frame: u64) {
+    if frame == 0 {
+        return;
+    }
+    let mut snap = [0u64; MAX_WATCHED_QUEUES];
+    {
+        let slots = queue_registry().slots.lock();
+        for (i, q) in slots.iter().enumerate().take(MAX_WATCHED_QUEUES) {
+            snap[i] = q.submitted.load(Ordering::Acquire);
+        }
+    }
+    PRESENT_FVS_RING.lock().record(frame, snap);
+    COMPLETED_PRESENT_SEQ.fetch_max(frame, Ordering::Release);
+}
+
+#[inline]
+pub fn present_queue_fvs_at_or_newer(target_seq: u64) -> Option<AllQueueFvs> {
+    PRESENT_FVS_RING.lock().lookup_at_or_newer(target_seq)
+}
+
+/// Collects `(ID3D12Fence, target_fv, src_slot)` pairs that still require a GPU-side `Wait`
+/// before another queue (e.g. `Q_COPY_0`) safely overwrites a shared `DEFAULT` buffer.
+/// - Skips any queue slot whose bit is set in `skip_mask` (e.g. `Q_COPY_0`, `Q_UPLOAD`,
+///   `Q_TEX_COPY` — only shader reader queues `Q_DIRECT_0` & `Q_COMPUTE_0..3` are waited on).
+/// - Clamps `target_fv <= q.submitted` so a GPU `Wait` can never target an unsignaled value.
+/// - Elides already-completed waits when `!debug_layer` (0 WDDM Wait overhead on steady path;
+///   kept explicit under Debug Layer + GBV so validation tracks every cross-queue edge).
+pub fn collect_pending_queue_waits(
+    need_fvs: &AllQueueFvs,
+    skip_mask: u32,
+    debug_layer: bool,
+) -> Vec<(ID3D12Fence, u64, u16)> {
+    let mut out = Vec::new();
+    if is_submission_frozen() {
+        return out;
+    }
+    let slots = queue_registry().slots.lock();
+    for (i, q) in slots.iter().enumerate().take(MAX_WATCHED_QUEUES) {
+        if (skip_mask & (1u32 << i)) != 0 {
+            continue;
+        }
+        let raw_need = need_fvs[i];
+        if raw_need == 0 {
+            continue;
+        }
+        let submitted = q.submitted.load(Ordering::Acquire);
+        let eff_need = raw_need.min(submitted);
+        if eff_need == 0 {
+            continue;
+        }
+        let done = unsafe { q.fence.GetCompletedValue() };
+        if done == u64::MAX {
+            drop(slots);
+            trip_device_removed(0x887A_0005u32 as i32, "buf_upload_reader_fence");
+            return Vec::new();
+        }
+        if !debug_layer && done >= eff_need {
+            continue;
+        }
+        out.push((q.fence.clone(), eff_need, i as u16));
+    }
+    out
+}
+
 /// Checks whether EVERY queue in `snap` has completed its recorded fence value.
 /// Returns `None` if any fence reports `u64::MAX` (`DeviceRemoved`).
 pub fn all_queues_completed(snap: &AllQueueFvs) -> Option<bool> {
@@ -2315,9 +2450,9 @@ fn spawn_watchdog_thread() {
                                     if is_pso_compiling_notice {
                                         let shown_n = pso_progress_n_now.saturating_add(hot_done);
                                         let title = if crate::overlay_is_zh_hans() {
-                                            format!("snap — 正在编译着色器 ({shown_n} 条)")
+                                            format!("Snap — 正在编译着色器 ({shown_n} 条)")
                                         } else {
-                                            format!("snap - Compiling shaders ({shown_n})")
+                                            format!("Snap - Compiling shaders ({shown_n})")
                                         };
                                         crate::present::set_loading_title(Some(&title));
                                         let since_last_pso = if last_pso_ms_now > 0 {
@@ -3475,5 +3610,32 @@ mod tests {
         );
         assert!(!gpu_watchdog_should_poll_fences(0, false));
         assert!(!gpu_watchdog_should_poll_fences(0, true));
+    }
+
+    #[test]
+    fn present_fvs_ring_tracks_exact_and_aged_out_epochs() {
+        use super::{MAX_WATCHED_QUEUES, PresentFvsRing};
+        let mut ring = PresentFvsRing::new();
+        assert_eq!(ring.lookup_at_or_newer(0), None);
+        assert_eq!(ring.lookup_at_or_newer(1), None);
+        for seq in 1u64..=20 {
+            let mut fvs = [0u64; MAX_WATCHED_QUEUES];
+            fvs[0] = seq * 10;
+            fvs[3] = seq * 100;
+            ring.record(seq, fvs);
+        }
+        // Exact hits for recent frames (5..=20)
+        let f18 = ring.lookup_at_or_newer(18).expect("seq 18 in ring");
+        assert_eq!(f18[0], 180);
+        assert_eq!(f18[3], 1800);
+        let f5 = ring.lookup_at_or_newer(5).expect("oldest seq 5 in ring");
+        assert_eq!(f5[0], 50);
+        assert_eq!(f5[3], 500);
+        // Aged-out epoch (seq 2 < oldest 5): monotonically upgrades to oldest valid slot (seq 5)
+        let f2 = ring.lookup_at_or_newer(2).expect("aged-out seq 2 upgrades to oldest");
+        assert_eq!(f2[0], 50);
+        assert_eq!(f2[3], 500);
+        // Future epoch not yet presented returns None
+        assert_eq!(ring.lookup_at_or_newer(21), None);
     }
 }

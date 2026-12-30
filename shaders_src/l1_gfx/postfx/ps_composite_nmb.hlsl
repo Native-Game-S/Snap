@@ -46,7 +46,7 @@ static inline Buffer<float4> rage_tbuf_f4(uint table_base_bytes, uint slot)
     return ResourceDescriptorHeap[rage_table_view_slot(table_base_bytes, slot, RAGE_NULL_SRV_TYPED_BUF)];
 }
 
-static inline float eval_soft_ellipse_mask(ByteAddressBuffer cb_postfx, float2 uv)
+static inline float eval_soft_ellipse_mask(RageCBV cb_postfx, float2 uv)
 {
     float4 e0 = cb_postfx.Load<float4>(592u);
     float4 e1 = cb_postfx.Load<float4>(624u);
@@ -63,7 +63,7 @@ static inline float eval_soft_ellipse_mask(ByteAddressBuffer cb_postfx, float2 u
 }
 
 static inline float eval_auto_ev(
-    ByteAddressBuffer cb_postfx,
+    RageCBV cb_postfx,
     Texture1D<float4> ev_curve_tex,
     float lum_val,
     bool use_auto_ev_buf,
@@ -132,7 +132,7 @@ float4 PS_CompositeNMB(PSInput inp) : SV_Target0
     const float  base_ev = inp.tc1;
     const float3 kLuma = float3(0.21250000596046448f, 0.715399980545044f, 0.07209999859333038f);
 
-    ByteAddressBuffer cb_postfx = rage_raw_srv(t1, 42u);
+    RageCBV cb_postfx = rage_cbv(t1, 42u);
     uint use_lut_pipeline = cb_postfx.Load<uint>(1300u);
     bool use_1d_shaper = (use_lut_pipeline != 0u) && (cb_postfx.Load<uint>(1280u) != 0u);
     bool use_auto_ev_buf = (cb_postfx.Load<uint>(1040u) != 0u);
@@ -270,7 +270,7 @@ float4 PS_CompositeNMB(PSInput inp) : SV_Target0
         float2 bloom_p = cb_postfx.Load<float2>(64u);
         uint pow_enable = cb_postfx.Load<uint>(1316u);
         float lut_size = cb_postfx.Load<float>(1320u);
-        float2 inv_res = rage_raw_srv(t1, 41u).Load<float2>(64u);
+        float2 inv_res = rage_cbv(t1, 41u).Load<float2>(64u);
 
         Texture2DArray<float4> bn_tex = rage_tex2darr_f4(t0, 21u);
         int bn_slice = int(frame_idx & 31u);
@@ -372,7 +372,7 @@ float4 PS_CompositeNMB(PSInput inp) : SV_Target0
     }
 
     // Stage 8: OETF (only for legacy filmic path)
-    ByteAddressBuffer cb_oetf = rage_raw_srv(t1, 40u);
+    RageCBV cb_oetf = rage_cbv(t1, 40u);
     if (use_lut_pipeline == 0u)
     {
         float lin_slope = cb_oetf.Load<float>(44u);

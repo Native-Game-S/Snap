@@ -170,7 +170,7 @@ void CS_SceneColorTemporalResolveDualOutputWithLumaDOFAware(
 
     float luma_exp_scale = rage_tex2d_f4(t0, 18u).Load(int3(0, 0, 0)).x;
 
-    ByteAddressBuffer cb_taa = rage_raw_srv(t1, 13u);
+    RageCBV cb_taa = rage_cbv(t1, 13u);
     float4 res_inv = cb_taa.Load<float4>(0u);
     float2 res = res_inv.xy;
     float2 inv_res = res_inv.zw;
@@ -180,7 +180,7 @@ void CS_SceneColorTemporalResolveDualOutputWithLumaDOFAware(
         int max_x = int(res.x) - 1;
         int max_y = int(res.y) - 1;
 
-        ByteAddressBuffer cb_dof_proj = rage_raw_srv(t1, 12u);
+        RageCBV cb_dof_proj = rage_cbv(t1, 12u);
         float2 depth_proj = cb_dof_proj.Load<float2>(8u);
         float4 coc_ranges = cb_dof_proj.Load<float4>(80u);
         float2 coc_radii  = cb_dof_proj.Load<float2>(144u);

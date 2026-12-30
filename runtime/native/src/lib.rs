@@ -941,8 +941,10 @@ pub extern "C" fn gta6_native_diag_main_sync(wait_flag: u8) -> u64 {
         orig(wait_flag)
     };
     pc_settings::on_main_sync();
-    // Real main-thread Reflex sleep + PCL_SIMULATION_START (0 overhead when inactive).
+    // Real main-thread low-latency sleeps & simulation-start markers (0 overhead when inactive).
     streamline::on_simulation_start();
+    xess::on_simulation_start();
+    antilag2::on_simulation_start();
     ret
 }
 
@@ -1336,4 +1338,29 @@ pub unsafe extern "C" fn gta6_native_heat_haze_check(params: *const u8) -> u8 {
 }
 
 mod keybind_hud;
+mod diag_capture_inputs;
+mod diag_foliage_ms_capture;
 mod diag_shader_capture;
+mod antilag2;
+mod xess;
+mod sysdep;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_sysdep_signal(sched: *mut u8, desired: i32) {
+    unsafe { sysdep::sysdep_signal(sched, desired) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_sysdep_wait(worker: *mut u8, sched: *mut u8) -> *mut c_void {
+    unsafe { sysdep::sysdep_wait(worker, sched) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_sysdep_shutdown_wake(worker: *mut u8) {
+    unsafe { sysdep::sysdep_shutdown_wake(worker) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_job1_drain_bucket(bucket: *mut u8) {
+    unsafe { sysdep::job1_drain_bucket(bucket) }
+}

@@ -1,0 +1,287 @@
+# Isolated NV-P03 Shadow & Lighting CS Candidate Manifest
+# Strictly scoped to shaders_src/nv_cs/ (never modifies global shaders_src/manifest.toml).
+# Candidates remain offline-only until strict behavior equivalence + HW A/B pass.
+
+schema_version = 1
+
+[compiler]
+preferred_dxc_version = "1.8.2502.11"
+extra_include_dirs = ["include"]
+default_flags = ["-O3", "-HV", "2021", "-enable-16bit-types", "-WX"]
+
+[families.nv_shadowmask]
+enabled = true
+tier = "L1"
+owner_subsystem = "shadowmask"
+
+# --- Unit 1A: shadowmask:CS_GenerateShadowMasks_Checkerboard_NoHair (Wave32 native) ---
+[[shaders]]
+key = "b690dcdb564a9e2589e317b5f33c6962"
+name = "shadowmask:CS_GenerateShadowMasks_Checkerboard_NoHair_5e982407_Wrapped"
+family = "nv_shadowmask"
+enabled = true
+source = "cs_generate_shadow_masks.hlsl"
+entry = "CS_GenerateShadowMasks_Checkerboard_NoHair"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["SHADOW_CHECKERBOARD=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_shadowmask"
+
+# --- Unit 1B: shadowmask:CS_GenerateShadowMasks_HairOnly (Wave64 / Wave32 dual) ---
+[[shaders]]
+key = "ee48bcb1aac85b7a51a61c237a4e104b"
+name = "shadowmask:CS_GenerateShadowMasks_HairOnly_cb39821f_Wrapped"
+family = "nv_shadowmask"
+enabled = true
+source = "cs_generate_shadow_masks.hlsl"
+entry = "CS_GenerateShadowMasks_HairOnly"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["SHADOW_CHECKERBOARD=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_shadowmask"
+
+[families.nv_tiled_lighting]
+enabled = true
+tier = "L1"
+owner_subsystem = "tiled_lighting"
+
+# --- Unit 2: tiled_lighting:CS_GenerateMaterialMasks (Wave64 / Wave32 native 1px/thread) ---
+[[shaders]]
+key = "e006fc6e5e9cd5ed601132d81d76bfc2"
+name = "tiled_lighting:CS_GenerateMaterialMasks_5305082e_Wrapped"
+family = "nv_tiled_lighting"
+enabled = true
+source = "cs_generate_material_masks.hlsl"
+entry = "CS_GenerateMaterialMasks"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 12
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_tiled_lighting"
+
+[families.nv_cascadeshadows]
+enabled = true
+tier = "L1"
+owner_subsystem = "cascadeshadows_rendering"
+
+# --- Unit 3: cascadeshadows_rendering:CS_ShadowRenderTiledCascades* (8 orthogonal variants) ---
+[[shaders]]
+key = "c143868fdbb12d366ee2e01f76e4593d"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascades_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=0", "USE_CHECKERBOARD=0", "USE_PPPC=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "c50e8d3d5edda2655e8d0b8a6ea28049"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlpha_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=1", "USE_CHECKERBOARD=0", "USE_PPPC=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "5e9fcef8720eceee9ccd9aa1ee0b1a8a"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesCB_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=0", "USE_CHECKERBOARD=1", "USE_PPPC=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "80fc24c85c813dec7ee633d1ce451293"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlphaCB_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=1", "USE_CHECKERBOARD=1", "USE_PPPC=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "39d2983b3f1a41e093907e218a8d1177"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesPPPC_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=0", "USE_CHECKERBOARD=0", "USE_PPPC=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "77510107217bb5ff15b06a510ed1ea3c"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlphaPPPC_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=1", "USE_CHECKERBOARD=0", "USE_PPPC=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "96145550a0c67e48d3e75f0b06011f7e"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesCBPPPC_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=0", "USE_CHECKERBOARD=1", "USE_PPPC=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[[shaders]]
+key = "e387b84fdc0cf22389a6f89195b72176"
+name = "cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlphaCBPPPC_9945271c_Wrapped"
+family = "nv_cascadeshadows"
+enabled = true
+source = "cs_shadow_render_tiled_cascades.hlsl"
+entry = "CS_ShadowRenderTiledCascades"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["USE_ALPHA=1", "USE_CHECKERBOARD=1", "USE_PPPC=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "auto_wave64_32"
+verify_gate = "nv_cascadeshadows"
+
+[families.nv_irradiance_cache]
+enabled = true
+tier = "L1"
+owner_subsystem = "indirect_light_probes"
+
+# --- Unit 4A: indirect_light_probes:CS_IrradianceCache_ShadeCopy (32x1x1 wave-agnostic) ---
+[[shaders]]
+key = "52e3c7ab1e49cdc15823cce73a702cf7"
+name = "indirect_light_probes:CS_IrradianceCache_ShadeCopy_2762fde6_Wrapped"
+family = "nv_irradiance_cache"
+enabled = true
+source = "cs_irradiance_cache_shade_copy.hlsl"
+entry = "CS_IrradianceCache_ShadeCopy"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_irradiance_cache"

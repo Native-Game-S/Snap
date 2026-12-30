@@ -148,7 +148,7 @@ pub(crate) fn wave_uniform_info(
     }
 
     let order = crate::ir::reverse_postorder(&p.blocks);
-    let all = super::all_lane_blocks(st).unwrap_or_else(|| vec![false; p.blocks.len()]);
+    let regions = super::lane_regions(st);
 
     for _iter in 0..8 {
         let before = (
@@ -158,9 +158,79 @@ pub(crate) fn wave_uniform_info(
             low_zero_uniform.len(),
             shifted_uniform.len(),
         );
+        // Recompute which blocks are executed by all 64 lanes, ignoring branches whose
+        // lane atoms are already proven unconditionally wave-uniform in `same`.
+        let all: Vec<bool> = if let Some(regs) = regions.as_ref() {
+            let n = st.exits.len();
+            let mut a = vec![true; n];
+            for (d, reg) in regs {
+                let branch_uniform = matches!(
+                    st.exits[*d],
+                    crate::structure::LaneExit::Branch { when, .. }
+                        if st.bools.support(when).iter().all(|at| match *at {
+                            crate::structure::Atom::Uniform(_) => true,
+                            crate::structure::Atom::Lane(v) => same.contains(&v),
+                            _ => false,
+                        })
+                );
+                if branch_uniform {
+                    continue;
+                }
+                for b in 0..n {
+                    if reg[b] {
+                        a[b] = false;
+                    }
+                }
+            }
+            a
+        } else {
+            vec![false; p.blocks.len()]
+        };
         for &b in &order {
             let block = &p.blocks[b];
-            let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
+            let branch_is_uniform = |d: usize| -> bool {
+                matches!(
+                    st.exits[d],
+                    crate::structure::LaneExit::Branch { when, .. }
+                        if st.bools.support(when).iter().all(|at| match *at {
+                            crate::structure::Atom::Uniform(_) => true,
+                            crate::structure::Atom::Lane(v) => same.contains(&v),
+                            _ => false,
+                        })
+                )
+            };
+            // True when all lanes entering `b` must have come from the exact same predecessor
+            // (either all preds are `all_lane_blocks`, or `preds` is a pure 2-way uniform
+            // if-then / if-then-else diamond whose branch condition is proven wave-uniform).
+            let uniform_diamond_merge = block.preds.len() == 2 && {
+                let (p0, p1) = (block.preds[0], block.preds[1]);
+                let is_if_then = |head: usize, body: usize| -> bool {
+                    p.blocks[body].preds.as_slice() == [head]
+                        && matches!(st.exits[body], crate::structure::LaneExit::Jump(t) if t == b)
+                        && branch_is_uniform(head)
+                        && matches!(
+                            st.exits[head],
+                            crate::structure::LaneExit::Branch { taken, not_taken, .. }
+                                if (taken == body && not_taken == b) || (taken == b && not_taken == body)
+                        )
+                };
+                let is_if_else = p.blocks[p0].preds.len() == 1
+                    && p.blocks[p1].preds.as_slice() == p.blocks[p0].preds.as_slice()
+                    && matches!(st.exits[p0], crate::structure::LaneExit::Jump(t) if t == b)
+                    && matches!(st.exits[p1], crate::structure::LaneExit::Jump(t) if t == b)
+                    && {
+                        let root = p.blocks[p0].preds[0];
+                        branch_is_uniform(root)
+                            && matches!(
+                                st.exits[root],
+                                crate::structure::LaneExit::Branch { taken, not_taken, .. }
+                                    if (taken == p0 && not_taken == p1) || (taken == p1 && not_taken == p0)
+                            )
+                    };
+                is_if_then(p0, p1) || is_if_then(p1, p0) || is_if_else
+            };
+            let whole =
+                uniform_diamond_merge || block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
             for phi in &block.phis {
                 if matches!(phi.reg, Reg::V(_)) && !phi.args.is_empty() {
                     let non_self: Vec<Value> = phi
@@ -267,14 +337,22 @@ pub(crate) fn wave_uniform_info(
                     }
                 };
                 if alike {
-                    if let Some(g) = guard {
+                    let guard_is_uniform = guard.is_none_or(|g| {
+                        all[b]
+                            && st.bools.support(g).iter().all(|at| match *at {
+                                crate::structure::Atom::Uniform(_) => true,
+                                crate::structure::Atom::Lane(v) => same.contains(&v),
+                                _ => false,
+                            })
+                    });
+                    if guard_is_uniform {
+                        same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+                    } else if let Some(g) = guard {
                         for &(r, w) in &inst.writes {
                             if r != Reg::Scc && !same.contains(&w) {
                                 same_under.entry(w).or_insert(g);
                             }
                         }
-                    } else {
-                        same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
                     }
                 }
                 // Bounded-range and ThreadID shift-cancel propagation (unguarded only).
@@ -570,7 +648,7 @@ pub(crate) fn wave_uniform_info(
 /// True when a `<= 64`-thread, zero-cross-lane compute shader with LDS can lower
 /// directly on its unmodified CFG as two 32-lane host waves with `split_lds`
 /// (zero CFG stripping, zero `widen`, zero `fence_only` barriers, zero A1/A2/A3 risk).
-fn can_split_lds_cleanly(p: &Program, st: &Structured) -> bool {
+pub(crate) fn can_split_lds_cleanly(p: &Program, st: &Structured) -> bool {
     let Some(all) = super::all_lane_blocks(st) else {
         return false;
     };
@@ -1880,7 +1958,7 @@ impl<'a> Lower<'a> {
 
         let has_dead = matches!(guard_lo, HalfGuard::Dead) || matches!(guard_hi, HalfGuard::Dead);
         let both_full = matches!((guard_lo, guard_hi), (HalfGuard::Full, HalfGuard::Full));
-        let allow_mem = has_dead || both_full;
+        let allow_mem = true;
         if first_mem && !allow_mem {
             return Ok(None);
         }
@@ -1906,16 +1984,15 @@ impl<'a> Lower<'a> {
         // Batch when:
         // - a half is statically `Dead` (100% dead-half elision),
         // - both halves are statically `Full` (`len >= 4`, halves peak live temps), or
-        // - pure VALU (`mem_count == 0`, `len >= 2`) with `Cond` guard(s): each half runs
-        //   contiguously unguarded in the same block and emits `select(g, new, old)`
-        //   ONLY on escaping writes, eliminating intermediate guard selects and float
-        //   bitcast roundtrips while halving peak live VGPR range with zero extra blocks.
+        // - `Cond` guard(s) (`len >= 2`): pure VALU (`mem_count == 0`) runs contiguously
+        //   unguarded in the same block with `select(g, new, old)` only on escaping writes;
+        //   mixed `mem + VALU` (`mem_count >= 1`) shares a single `if (g)` guard block per
+        //   half instead of emitting one guarded branch + phi merge per memory instruction.
         let should_batch = if has_dead {
             true
         } else if both_full {
             len >= 4
         } else {
-            debug_assert_eq!(mem_count, 0);
             len >= 2
         };
         if !should_batch {

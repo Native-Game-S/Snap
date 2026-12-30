@@ -77,7 +77,7 @@ void CS_Disocclusion(
     const int2 pix = group_origin + int2(tid.xy);
     const uint flat_tid = (tid.y << 3) + tid.x;
 
-    ByteAddressBuffer cb_params = rage_raw_srv(t1, 8u);
+    RageCBV cb_params = rage_cbv(t1, 8u);
     float4 res_and_inv = cb_params.Load<float4>(0u);
     float2 res = res_and_inv.xy;
     float2 inv_res = res_and_inv.zw;

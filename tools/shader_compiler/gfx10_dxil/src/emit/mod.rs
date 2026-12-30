@@ -448,12 +448,26 @@ pub fn emit(
                         || matches!(&i.fields, crate::gfx10::Fields::Valu(v) if v.dpp.is_some())
                 })
             });
-            if lds_dwords == 0
-                && !has_barrier
+            let lds_and_bar_ok = if lds_dwords == 0 && !has_barrier {
+                true
+            } else {
+                group > 32 && lower::lane_pairs::can_split_lds_cleanly(p, st)
+            };
+            let lane_const_out = lower::lane_constant_masks_outside_sections(p, st);
+            let width_loops = wave32_audit::find_console_width_dependent_loops(native, p, st, res);
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some()
+                && !(lds_and_bar_ok && has_wave_alloc_op && st.wide.is_empty() && !lane_const_out && width_loops.is_empty())
+            {
+                eprintln!(
+                    "WAVE32-LOCAL-SKIP: lds_ok={lds_and_bar_ok}(lds={lds_dwords},bar={has_barrier},grp={group}) alloc_op={has_wave_alloc_op} wide={} lane_const={lane_const_out} width_loops={width_loops:?}",
+                    st.wide.len()
+                );
+            }
+            if lds_and_bar_ok
                 && has_wave_alloc_op
                 && st.wide.is_empty()
-                && !lower::lane_constant_masks_outside_sections(p, st)
-                && wave32_audit::find_console_width_dependent_loops(native, p, st, res).is_empty()
+                && !lane_const_out
+                && width_loops.is_empty()
             {
                 let wl = lower::wave_local(p, st);
                 if wl.is_ok() {

@@ -3520,6 +3520,29 @@ dsv=44,45,2560,1440,0,10240,2,dsv_pre.bin
             vec![(1354, VIEW_DIM_TEX2D), (1503, VIEW_DIM_TEX2D_ARRAY), (10430, VIEW_DIM_TEX2D), (10431, VIEW_DIM_TEX2D)]
         );
 
+        // Regression: real GTA VI `table0+0` unused placeholder caster entries (`w0 == 0`, `pool0 == 32`)
+        // bind RAGE's persistent dummy `Texture2D` (`view_dim=4`), NOT `Texture2DArray`.
+        let mut cas_w0_dummy = vec![0u8; 272];
+        cas_w0_dummy[0..4].copy_from_slice(&0u32.to_le_bytes()); // unused caster -> dummy Tex2D
+        cas_w0_dummy[4..8].copy_from_slice(&32u32.to_le_bytes());
+        cas_w0_dummy[136..140].copy_from_slice(&1u32.to_le_bytes()); // active cube caster -> Tex2DArray
+        cas_w0_dummy[140..144].copy_from_slice(&1503u32.to_le_bytes());
+        let dummy_pool0 = vec![
+            "slot=32,0,3,39,4,41,4,4,1,1,0,0,0,0,0,0,0,256,1024,p0_1354_pre.bin,-,5768,20".to_string(),
+            "slot=1503,0,3,39,5,41,4,4,4,1,0,0,0,0,0,0,0,256,1024,p0_1503_pre.bin,-,5768,21".to_string(),
+            "slot=10430,0,3,39,4,41,4,4,1,1,0,0,0,0,0,0,0,256,1024,p0_10430_pre.bin,-,5768,22".to_string(),
+            "slot=10431,0,3,39,4,41,4,4,1,1,0,0,0,0,0,0,0,256,1024,p0_10431_pre.bin,-,5768,23".to_string(),
+        ];
+        let snap_dummy = root.join("snap_w0_dummy32");
+        build_snap(&snap_dummy, &dummy_pool0, Some(cas_w0_dummy), None, None);
+        let parsed_dummy = CaptureSnapshot::load(&snap_dummy).unwrap();
+        let reqs_dummy = resolve_shadowmask_b690_pool0_requirements(&parsed_dummy).unwrap();
+        let bindings_dummy = validate_selective_pool0_bindings(&parsed_dummy, &reqs_dummy.all_required, true).unwrap();
+        assert_eq!(
+            bindings_dummy.iter().map(|b| (b.heap_slot, b.view_dim)).collect::<Vec<_>>(),
+            vec![(32, VIEW_DIM_TEX2D), (1503, VIEW_DIM_TEX2D_ARRAY), (10430, VIEW_DIM_TEX2D), (10431, VIEW_DIM_TEX2D)]
+        );
+
         // Wire through batch preflight-only -> PENDING_COMPARE (exit 4, never PASS without execution)
         let xspec = "name=b690_r2,idx=uav3,id_base=256,cnt=uav0+0,payload=uav1:atlas2d:4x8,payload=uav2:atlas2d:4x8,pool0_profile=shadowmask_b690,strict_pool0=1".to_string();
         let mk_item = |id: &str, snap: PathBuf| BatchItemSpec {

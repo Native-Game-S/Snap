@@ -1415,6 +1415,10 @@ struct DspWorkerPool {
     ready_streams: Mutex<VecDeque<usize>>,
     work_cv: Condvar,
     drain_cv: Condvar,
+    /// Number of DSP workers currently blocked in `work_cv.wait` (guarded by `ready_streams`).
+    sleeping_workers: AtomicU32,
+    /// Number of callers currently blocked in `drain_cv.wait` (guarded by `ready_streams`).
+    drain_waiters: AtomicU32,
 }
 
 static DSP_WORKER_POOL: OnceLock<DspWorkerPool> = OnceLock::new();
@@ -1425,6 +1429,8 @@ fn dsp_worker_pool() -> &'static DspWorkerPool {
             ready_streams: Mutex::new(VecDeque::with_capacity(64)),
             work_cv: Condvar::new(),
             drain_cv: Condvar::new(),
+            sleeping_workers: AtomicU32::new(0),
+            drain_waiters: AtomicU32::new(0),
         };
         for idx in 0..DSP_WORKER_THREADS {
             let _ = std::thread::Builder::new()
@@ -1507,55 +1513,107 @@ fn dsp_execute_job(s: &PcDspStream, job: &DspJob) {
     s.status.completed.store(job.ticket, Ordering::Release);
 }
 
+fn try_pop_ready_dsp_job(
+    pool: &DspWorkerPool,
+    ready: &mut VecDeque<usize>,
+    notify_drain: &mut bool,
+) -> Option<(usize, DspJob)> {
+    while let Some(sp) = ready.pop_front() {
+        let s = unsafe { &*(sp as *const PcDspStream) };
+        let mut q = s.queue.lock();
+        if q.closing {
+            q.jobs.clear();
+            q.queued_or_running = false;
+            if pool.drain_waiters.load(Ordering::Relaxed) > 0 {
+                *notify_drain = true;
+            }
+            continue;
+        }
+        if let Some(job) = q.jobs.pop_front() {
+            return Some((sp, job));
+        }
+        q.queued_or_running = false;
+    }
+    None
+}
+
 fn dsp_worker_loop() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    let _ = apply_bg_worker_affinity();
     let pool = dsp_worker_pool();
+    let mut next_work: Option<(usize, DspJob)> = None;
     loop {
         // Lock ordering is strictly `ready_streams` -> `stream.queue` everywhere (deadlock-free).
-        let (stream_ptr, job) = {
-            let mut ready = pool.ready_streams.lock();
-            loop {
-                if let Some(sp) = ready.pop_front() {
-                    let s = unsafe { &*(sp as *const PcDspStream) };
-                    let mut q = s.queue.lock();
-                    if q.closing {
-                        q.jobs.clear();
-                        q.queued_or_running = false;
-                        drop(q);
+        let (stream_ptr, job) = match next_work.take() {
+            Some(w) => w,
+            None => {
+                let mut ready = pool.ready_streams.lock();
+                loop {
+                    let mut notify_drain = false;
+                    if let Some(w) = try_pop_ready_dsp_job(pool, &mut ready, &mut notify_drain) {
+                        drop(ready);
+                        if notify_drain {
+                            pool.drain_cv.notify_all();
+                        }
+                        break w;
+                    }
+                    if notify_drain {
+                        drop(ready);
                         pool.drain_cv.notify_all();
+                        ready = pool.ready_streams.lock();
                         continue;
                     }
-                    if let Some(job) = q.jobs.pop_front() {
-                        break (sp, job);
-                    }
-                    q.queued_or_running = false;
-                    continue;
+                    pool.sleeping_workers.fetch_add(1, Ordering::Relaxed);
+                    pool.work_cv.wait(&mut ready);
+                    pool.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
                 }
-                pool.work_cv.wait(&mut ready);
             }
         };
 
         let s = unsafe { &*(stream_ptr as *const PcDspStream) };
         dsp_execute_job(s, &job);
 
-        let mut ready = pool.ready_streams.lock();
-        let mut q = s.queue.lock();
-        if !q.closing && !job.input.is_empty() && q.free_bufs.len() < 8 {
-            q.free_bufs.push(job.input);
+        let mut notify_drain = false;
+        let mut notify_work = false;
+        {
+            let mut ready = pool.ready_streams.lock();
+            {
+                let mut q = s.queue.lock();
+                if !q.closing && !job.input.is_empty() && q.free_bufs.len() < 8 {
+                    q.free_bufs.push(job.input);
+                }
+                if q.closing {
+                    q.jobs.clear();
+                    q.queued_or_running = false;
+                    if pool.drain_waiters.load(Ordering::Relaxed) > 0 {
+                        notify_drain = true;
+                    }
+                } else if q.jobs.is_empty() {
+                    q.queued_or_running = false;
+                } else if ready.is_empty() {
+                    // Direct same-stream continuation avoids queue push + wake ping-pong.
+                    next_work = q.jobs.pop_front().map(|j| (stream_ptr, j));
+                    if next_work.is_none() {
+                        q.queued_or_running = false;
+                    }
+                } else {
+                    // Round-robin re-enqueue keeps strict per-stream FIFO while sharing workers fairly.
+                    ready.push_back(stream_ptr);
+                    if pool.sleeping_workers.load(Ordering::Relaxed) > 0 {
+                        notify_work = true;
+                    }
+                }
+            }
+            if next_work.is_none() {
+                next_work = try_pop_ready_dsp_job(pool, &mut ready, &mut notify_drain);
+            }
         }
-        if q.closing {
-            q.jobs.clear();
-            q.queued_or_running = false;
-            drop(q);
-            drop(ready);
+        if notify_drain {
             pool.drain_cv.notify_all();
-        } else if q.jobs.is_empty() {
-            q.queued_or_running = false;
-        } else {
-            // Round-robin re-enqueue keeps strict per-stream FIFO while sharing workers fairly.
-            ready.push_back(stream_ptr);
+        }
+        if notify_work {
             pool.work_cv.notify_one();
         }
     }
@@ -1757,7 +1815,9 @@ pub unsafe extern "system" fn gta6_pc_dsp_deactivate(stream: *mut PcDspStream) -
                 break;
             }
             drop(q);
+            pool.drain_waiters.fetch_add(1, Ordering::Relaxed);
             pool.drain_cv.wait(&mut ready);
+            pool.drain_waiters.fetch_sub(1, Ordering::Relaxed);
         }
     }
     let s = unsafe { Box::from_raw(stream) };
@@ -1825,6 +1885,7 @@ pub unsafe extern "system" fn gta6_pc_dsp_submit(
 
     let next;
     let q_depth;
+    let mut wake_worker = false;
     {
         let mut ready = pool.ready_streams.lock();
         let mut q = s.queue.lock();
@@ -1844,9 +1905,12 @@ pub unsafe extern "system" fn gta6_pc_dsp_submit(
         if !q.queued_or_running {
             q.queued_or_running = true;
             ready.push_back(stream as usize);
-            pool.work_cv.notify_one();
+            wake_worker = pool.sleeping_workers.load(Ordering::Relaxed) > 0;
         }
         q_depth = ready.len();
+    }
+    if wake_worker {
+        pool.work_cv.notify_one();
     }
 
     if submit_t.is_some() {
@@ -1885,8 +1949,39 @@ struct PcOpusMem {
     mem_layout: Option<Layout>,
 }
 
+const OPUS_INLINE_PKT_CAP: usize = 512;
+
+enum OpusPktBuf {
+    Inline { len: u16, buf: [u8; OPUS_INLINE_PKT_CAP] },
+    Heap(Vec<u8>),
+}
+
+impl OpusPktBuf {
+    #[inline]
+    fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= OPUS_INLINE_PKT_CAP {
+            let mut buf = [0u8; OPUS_INLINE_PKT_CAP];
+            buf[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                len: src.len() as u16,
+                buf,
+            }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..(*len as usize)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 struct OpusJob {
-    pkt: Vec<u8>,
+    pkt: OpusPktBuf,
     entry_base: usize,
     out_ptr: usize,
     first_frame: usize,
@@ -1918,7 +2013,6 @@ impl OpusStreamInst {
 struct OpusSlotCtrl {
     inst: Option<Arc<OpusStreamInst>>,
     pending: Option<OpusJob>,
-    free_pkt: Vec<u8>,
     /// Whether the *current* `epoch` already has a queued or actively running worker entry.
     current_active: bool,
     /// Total active worker executions across current + retired detached epochs (for `shutdown`).
@@ -1936,6 +2030,10 @@ struct OpusWorkerPool {
     ready: Mutex<VecDeque<(usize, u64)>>,
     work_cv: Condvar,
     drain_cv: Condvar,
+    /// Number of Opus workers currently blocked in `work_cv.wait` (guarded by `ready`).
+    sleeping_workers: AtomicU32,
+    /// Number of callers currently blocked in `drain_cv.wait` (guarded by `ready`).
+    drain_waiters: AtomicU32,
 }
 
 static PC_OPUS_MEM: OnceLock<Mutex<PcOpusMem>> = OnceLock::new();
@@ -1960,7 +2058,6 @@ fn opus_streams() -> &'static [OpusSlot] {
                 ctrl: Mutex::new(OpusSlotCtrl {
                     inst: None,
                     pending: None,
-                    free_pkt: Vec::new(),
                     current_active: false,
                     total_active: 0,
                     epoch: 0,
@@ -1977,6 +2074,8 @@ fn opus_worker_pool() -> &'static OpusWorkerPool {
             ready: Mutex::new(VecDeque::with_capacity(128)),
             work_cv: Condvar::new(),
             drain_cv: Condvar::new(),
+            sleeping_workers: AtomicU32::new(0),
+            drain_waiters: AtomicU32::new(0),
         };
         for idx in 0..OPUS_WORKER_THREADS {
             let _ = std::thread::Builder::new()
@@ -2001,11 +2100,7 @@ fn retire_opus_slot(sidx: usize, new_inst: Option<Arc<OpusStreamInst>>) -> bool 
         let mut ctrl = slot.ctrl.lock();
         ctrl.epoch = ctrl.epoch.wrapping_add(1);
         ctrl.current_active = false;
-        if let Some(old_job) = ctrl.pending.take() {
-            if ctrl.free_pkt.capacity() < old_job.pkt.capacity() && old_job.pkt.capacity() <= 4096 {
-                ctrl.free_pkt = old_job.pkt;
-            }
-        }
+        let _ = ctrl.pending.take();
         let old = std::mem::replace(&mut ctrl.inst, new_inst);
         if let Some(ref o) = old {
             o.cancelled.store(true, Ordering::Release);
@@ -2033,13 +2128,7 @@ fn drain_opus_slot_blocking(sidx: usize) {
             let mut ctrl = slot.ctrl.lock();
             ctrl.epoch = ctrl.epoch.wrapping_add(1);
             ctrl.current_active = false;
-            if let Some(old_job) = ctrl.pending.take() {
-                if ctrl.free_pkt.capacity() < old_job.pkt.capacity()
-                    && old_job.pkt.capacity() <= 4096
-                {
-                    ctrl.free_pkt = old_job.pkt;
-                }
-            }
+            let _ = ctrl.pending.take();
             let old = ctrl.inst.take();
             if let Some(ref o) = old {
                 o.cancelled.store(true, Ordering::Release);
@@ -2052,7 +2141,9 @@ fn drain_opus_slot_blocking(sidx: usize) {
             old
         };
         drop(old_inst);
+        pool.drain_waiters.fetch_add(1, Ordering::Relaxed);
         pool.drain_cv.wait(&mut ready);
+        pool.drain_waiters.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -2070,7 +2161,7 @@ fn opus_decode_to_scratch(
     let t0 = if diag { Some(Instant::now()) } else { None };
     let ch = (inst.channels as usize).clamp(1, 2);
     let mut dec = inst.dec.lock();
-    match dec.decode(&job.pkt, MAX_OPUS_FRAMES, &mut pcm[..MAX_OPUS_FRAMES * ch]) {
+    match dec.decode(job.pkt.as_slice(), MAX_OPUS_FRAMES, &mut pcm[..MAX_OPUS_FRAMES * ch]) {
         Ok(frames) => {
             let work_us = t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
             let lat_us = job
@@ -2088,46 +2179,57 @@ fn opus_decode_to_scratch(
     }
 }
 
+fn try_pop_ready_opus_job(
+    streams: &[OpusSlot],
+    ready: &mut VecDeque<(usize, u64)>,
+) -> Option<(usize, OpusJob, Arc<OpusStreamInst>)> {
+    while let Some((idx, req_epoch)) = ready.pop_front() {
+        let slot = &streams[idx];
+        let mut ctrl = slot.ctrl.lock();
+        if req_epoch != ctrl.epoch {
+            // Stale queue entry from an already-retired stream epoch.
+            continue;
+        }
+        if let Some(job) = ctrl.pending.take() {
+            if job.epoch == ctrl.epoch {
+                if let Some(inst) = ctrl.inst.clone() {
+                    ctrl.total_active = ctrl.total_active.saturating_add(1);
+                    return Some((idx, job, inst));
+                } else if diag_audio_enabled() {
+                    DIAG_RT.opus_drop_no_inst.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        ctrl.current_active = false;
+    }
+    None
+}
+
 fn opus_worker_loop() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    let _ = apply_bg_worker_affinity();
     let pool = opus_worker_pool();
     let streams = opus_streams();
     thread_local! {
         static TL_PCM: RefCell<Vec<f32>> = RefCell::new(vec![0.0f32; MAX_OPUS_FRAMES * 2]);
     }
+    let mut next_work: Option<(usize, OpusJob, Arc<OpusStreamInst>)> = None;
     loop {
         // Strict lock order: `pool.ready` -> `slot.ctrl` everywhere (deadlock-free).
-        let (sidx, job, inst) = {
-            let mut ready = pool.ready.lock();
-            loop {
-                if let Some((idx, req_epoch)) = ready.pop_front() {
-                    let slot = &streams[idx];
-                    let mut ctrl = slot.ctrl.lock();
-                    if req_epoch != ctrl.epoch {
-                        // Stale queue entry from an already-retired stream epoch.
-                        continue;
+        let (sidx, job, inst) = match next_work.take() {
+            Some(w) => w,
+            None => {
+                let mut ready = pool.ready.lock();
+                loop {
+                    if let Some(w) = try_pop_ready_opus_job(streams, &mut ready) {
+                        break w;
                     }
-                    if let Some(job) = ctrl.pending.take() {
-                        if job.epoch == ctrl.epoch {
-                            if let Some(inst) = ctrl.inst.clone() {
-                                ctrl.total_active = ctrl.total_active.saturating_add(1);
-                                break (idx, job, inst);
-                            } else if diag_audio_enabled() {
-                                DIAG_RT.opus_drop_no_inst.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        if ctrl.free_pkt.capacity() < job.pkt.capacity()
-                            && job.pkt.capacity() <= 4096
-                        {
-                            ctrl.free_pkt = job.pkt;
-                        }
-                    }
-                    ctrl.current_active = false;
-                    continue;
+                    pool.sleeping_workers.fetch_add(1, Ordering::Relaxed);
+                    pool.work_cv.wait(&mut ready);
+                    pool.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
                 }
-                pool.work_cv.wait(&mut ready);
             }
         };
 
@@ -2137,77 +2239,95 @@ fn opus_worker_loop() {
             let decoded = opus_decode_to_scratch(&inst, &job, &mut pcm);
 
             let mut diag_sample: Option<(usize, usize, usize, u64, u64, f64, f64, u64)> = None;
-            let notify_drain = {
+            let mut notify_drain = false;
+            {
                 let mut ready = pool.ready.lock();
-                let mut ctrl = slot.ctrl.lock();
-                ctrl.total_active = ctrl.total_active.saturating_sub(1);
+                let mut continued_same = false;
+                {
+                    let mut ctrl = slot.ctrl.lock();
+                    ctrl.total_active = ctrl.total_active.saturating_sub(1);
 
-                // Write `job.out_ptr` and publish state 4 -> 5 ONLY while holding `slot.ctrl`
-                // and ONLY if this stream was not reset/closed/shutdown mid-decode. Because
-                // `retire_opus_slot` bumps `ctrl.epoch` under `slot.ctrl` BEFORE RAGE frees the
-                // work slot or stream, retired workers can never touch reused `out_ptr` memory.
-                if job.epoch == ctrl.epoch && !inst.cancelled.load(Ordering::Acquire) {
-                    let mut out_bytes = 0u32;
-                    if let Some((frames, ch, work_us, lat_us)) = decoded {
-                        let first = job.first_frame.min(frames);
-                        let want = 0x3C0usize.min(frames - first);
-                        let max_out_frames = job.max_out_bytes / (4 * ch);
-                        let copy_frames = want.min(max_out_frames);
-                        if copy_frames > 0 && job.out_ptr != 0 {
-                            let out_f32 = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (job.out_ptr as *mut u8).cast::<f32>(),
-                                    copy_frames * ch,
-                                )
-                            };
-                            if job.deinterleaved && ch == 2 {
-                                for i in 0..copy_frames {
-                                    out_f32[i] = pcm[(first + i) * 2];
-                                    out_f32[copy_frames + i] = pcm[(first + i) * 2 + 1];
+                    // Write `job.out_ptr` and publish state 4 -> 5 ONLY while holding `slot.ctrl`
+                    // and ONLY if this stream was not reset/closed/shutdown mid-decode. Because
+                    // `retire_opus_slot` bumps `ctrl.epoch` under `slot.ctrl` BEFORE RAGE frees the
+                    // work slot or stream, retired workers can never touch reused `out_ptr` memory.
+                    if job.epoch == ctrl.epoch && !inst.cancelled.load(Ordering::Acquire) {
+                        let mut out_bytes = 0u32;
+                        if let Some((frames, ch, work_us, lat_us)) = decoded {
+                            let first = job.first_frame.min(frames);
+                            let want = 0x3C0usize.min(frames - first);
+                            let max_out_frames = job.max_out_bytes / (4 * ch);
+                            let copy_frames = want.min(max_out_frames);
+                            if copy_frames > 0 && job.out_ptr != 0 {
+                                let out_f32 = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (job.out_ptr as *mut u8).cast::<f32>(),
+                                        copy_frames * ch,
+                                    )
+                                };
+                                if job.deinterleaved && ch == 2 {
+                                    for i in 0..copy_frames {
+                                        out_f32[i] = pcm[(first + i) * 2];
+                                        out_f32[copy_frames + i] = pcm[(first + i) * 2 + 1];
+                                    }
+                                } else {
+                                    out_f32.copy_from_slice(
+                                        &pcm[first * ch..(first + copy_frames) * ch],
+                                    );
+                                }
+                                out_bytes = (copy_frames * ch * 4) as u32;
+                                if diag_audio_enabled() {
+                                    let (mut oe, mut ode, mut on) = (0.0f64, 0.0f64, 0u64);
+                                    diag_accum_signal(out_f32, &mut oe, &mut ode, &mut on);
+                                    diag_sample = Some((frames, ch, first, work_us, lat_us, oe, ode, on));
+                                }
+                            }
+                        }
+                        if job.entry_base != 0 {
+                            unsafe {
+                                let state_atom = &*(job.entry_base as *const AtomicU32);
+                                if state_atom.load(Ordering::Acquire) == 4 {
+                                    *((job.entry_base + 4) as *mut u32) = out_bytes;
+                                    let _ = state_atom.compare_exchange(
+                                        4,
+                                        5,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    );
+                                }
+                            }
+                        }
+                        if diag_audio_enabled() && sidx < RAGE_OPUS_STREAMS {
+                            DIAG_OPUS_STREAM_DECS[sidx].fetch_add(1, Ordering::Relaxed);
+                        }
+                        if let Some(pending_job) = ctrl.pending.take() {
+                            if pending_job.epoch == ctrl.epoch {
+                                if let Some(next_inst) = ctrl.inst.clone() {
+                                    ctrl.total_active = ctrl.total_active.saturating_add(1);
+                                    next_work = Some((sidx, pending_job, next_inst));
+                                    continued_same = true;
+                                } else {
+                                    if diag_audio_enabled() {
+                                        DIAG_RT.opus_drop_no_inst.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    ctrl.current_active = false;
                                 }
                             } else {
-                                out_f32.copy_from_slice(
-                                    &pcm[first * ch..(first + copy_frames) * ch],
-                                );
+                                ctrl.current_active = false;
                             }
-                            out_bytes = (copy_frames * ch * 4) as u32;
-                            if diag_audio_enabled() {
-                                let (mut oe, mut ode, mut on) = (0.0f64, 0.0f64, 0u64);
-                                diag_accum_signal(out_f32, &mut oe, &mut ode, &mut on);
-                                diag_sample = Some((frames, ch, first, work_us, lat_us, oe, ode, on));
-                            }
+                        } else {
+                            ctrl.current_active = false;
                         }
                     }
-                    if job.entry_base != 0 {
-                        unsafe {
-                            let state_atom = &*(job.entry_base as *const AtomicU32);
-                            if state_atom.load(Ordering::Acquire) == 4 {
-                                *((job.entry_base + 4) as *mut u32) = out_bytes;
-                                let _ = state_atom.compare_exchange(
-                                    4,
-                                    5,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                );
-                            }
-                        }
-                    }
-                    if diag_audio_enabled() && sidx < RAGE_OPUS_STREAMS {
-                        DIAG_OPUS_STREAM_DECS[sidx].fetch_add(1, Ordering::Relaxed);
-                    }
-                    if ctrl.pending.is_some() {
-                        ready.push_back((sidx, ctrl.epoch));
-                        pool.work_cv.notify_one();
-                    } else {
-                        ctrl.current_active = false;
-                    }
-                }
 
-                if job.pkt.capacity() <= 4096 && ctrl.free_pkt.capacity() < job.pkt.capacity() {
-                    ctrl.free_pkt = job.pkt;
+                    if ctrl.total_active == 0 && pool.drain_waiters.load(Ordering::Relaxed) > 0 {
+                        notify_drain = true;
+                    }
                 }
-                ctrl.total_active == 0
-            };
+                if !continued_same && !notify_drain {
+                    next_work = try_pop_ready_opus_job(streams, &mut ready);
+                }
+            }
 
             if notify_drain {
                 pool.drain_cv.notify_all();
@@ -2539,14 +2659,9 @@ pub unsafe extern "system" fn gta6_pc_opus_decode_packet(req: *const u8) {
     };
 
     let pool = opus_worker_pool();
-    let mut pkt_buf = {
-        let mut ctrl = slot.ctrl.lock();
-        std::mem::take(&mut ctrl.free_pkt)
-    };
-    pkt_buf.clear();
-    pkt_buf.extend_from_slice(pkt_slice);
+    let pkt_buf = OpusPktBuf::from_slice(pkt_slice);
 
-    let q_depth = {
+    let (q_depth, wake_worker) = {
         let mut ready = pool.ready.lock();
         let mut ctrl = slot.ctrl.lock();
         let epoch = ctrl.epoch;
@@ -2560,13 +2675,17 @@ pub unsafe extern "system" fn gta6_pc_opus_decode_packet(req: *const u8) {
             epoch,
             submit_t,
         });
+        let mut wake = false;
         if !ctrl.current_active {
             ctrl.current_active = true;
             ready.push_back((sidx, epoch));
-            pool.work_cv.notify_one();
+            wake = pool.sleeping_workers.load(Ordering::Relaxed) > 0;
         }
-        ready.len()
+        (ready.len(), wake)
     };
+    if wake_worker {
+        pool.work_cv.notify_one();
+    }
 
     if submit_t.is_some() {
         DIAG_RT.opus_q_max.fetch_max(q_depth as u64, Ordering::Relaxed);
@@ -2843,10 +2962,10 @@ fn clamp_affinity_mask_impl(requested: usize, available: usize, legacy_xbox: boo
     }
     if !legacy_xbox && requested.count_ones() >= 2 && requested != 0x0003 {
         let avail_cnt = available.count_ones();
-        if avail_cnt >= 8 {
-            // Reserve both the TIME_CRITICAL audio mixer thread and physical Core 0's SMT pair
-            // (`0x0003`, Main Thread) on >= 8-thread CPUs so task worker pools never contend
-            // with Main Thread or Audio Mixer L1/L2 caches.
+        if avail_cnt >= 14 {
+            // Reserve TIME_CRITICAL audio + Core 0 SMT (`0x0003`) on >=14T CPUs (e.g. 8C/16T);
+            // on 4..=13T (6C/12T), Main Thread is <2% CPU so reserve only audio (reclaim Core 0)
+            // rather than starving the 19 render+job workers across 16.7% fewer physical cores.
             let excluded = audio_reserved_affinity_bit(available) | (available & 0x0003);
             let trimmed = available & !excluded;
             if trimmed != 0 {
@@ -3476,20 +3595,20 @@ mod tests {
         // Default PC mode: multi-thread Xbox pool masks expand across PC cores EXCEPT:
         // - the single logical CPU reserved for the `TIME_CRITICAL` audio mixer (`0x2000` on >=14T,
         //   highest bit on 4..13T), AND
-        // - physical Core 0 SMT pair (`0x0003`, Main Thread) on >= 8T CPUs (unless explicitly 0x0003).
-        assert_eq!(clamp_affinity_mask_impl(0x3f00, 0x0fff, false), 0x07fc);
-        assert_eq!(clamp_affinity_mask_impl(0x1f00, 0x0fff, false), 0x07fc);
-        assert_eq!(clamp_affinity_mask_impl(0x00ff, 0x0fff, false), 0x07fc);
-        assert_eq!(clamp_affinity_mask_impl(0x3f00, 0xffff, false), 0xdffc);
+        // - physical Core 0 SMT pair (`0x0003`, Main Thread) on >= 14T CPUs (unless explicitly 0x0003).
+        assert_eq!(clamp_affinity_mask_impl(0x3f00, 0x0fff, false), 0x07ff); // 12T: audio only (reclaim Core 0)
+        assert_eq!(clamp_affinity_mask_impl(0x1f00, 0x0fff, false), 0x07ff);
+        assert_eq!(clamp_affinity_mask_impl(0x00ff, 0x0fff, false), 0x07ff);
+        assert_eq!(clamp_affinity_mask_impl(0x3f00, 0xffff, false), 0xdffc); // 16T: audio + Core 0 reserved
         assert_eq!(clamp_affinity_mask_impl(0x1f00, 0xffff, false), 0xdffc);
         assert_eq!(clamp_affinity_mask_impl(0x00ff, 0xffff, false), 0xdffc);
         assert_eq!(clamp_affinity_mask_impl(0x3fff, 0xffff, false), 0xdffc);
-        assert_eq!(clamp_affinity_mask_impl(0x3f00, 0x00ff, false), 0x007c);
+        assert_eq!(clamp_affinity_mask_impl(0x3f00, 0x00ff, false), 0x007f); // 8T: audio only
         assert_eq!(clamp_affinity_mask_impl(0x3f00, 0x003f, false), 0x001f); // 6T: audio only
         assert_eq!(clamp_affinity_mask_impl(0x3f00, 0x000f, false), 0x0007); // 4T: audio only
         assert_eq!(clamp_affinity_mask_impl(0x0003, 0xffff, false), 0x0003); // explicit Core 0 pair preserved
         assert_eq!(clamp_affinity_mask_impl(0x0003, 0x0003, false), 0x0003); // <4 threads untouched
-        // Audio mixer & Main Thread single-bit pins have zero overlap with worker pools on >=8T.
+        // Audio mixer pin never overlaps worker pools; Core 0 reserved on >=14T.
         let audio_16t = clamp_affinity_mask_impl(0x2000, 0xffff, false);
         assert_eq!(audio_16t, 0x2000);
         assert_eq!(audio_16t & clamp_affinity_mask_impl(0x3fff, 0xffff, false), 0);
@@ -3497,7 +3616,6 @@ mod tests {
         let audio_12t = clamp_affinity_mask_impl(0x2000, 0x0fff, false);
         assert_eq!(audio_12t, 0x0800);
         assert_eq!(audio_12t & clamp_affinity_mask_impl(0x3f00, 0x0fff, false), 0);
-        assert_eq!(0x0003 & clamp_affinity_mask_impl(0x3f00, 0x0fff, false), 0);
         assert_eq!(clamp_affinity_mask_impl(0x0001, 0x00ff, false), 0x0001);
         // Legacy Xbox clamp diagnostic mode (`GTA6_XBOX_AFFINITY=1`):
         assert_eq!(clamp_affinity_mask_impl(0x3f00, 0x0fff, true), 0x0fc0);
@@ -3577,7 +3695,7 @@ mod tests {
             let mut ctrl = slot.ctrl.lock();
             let epoch = ctrl.epoch;
             ctrl.pending = Some(OpusJob {
-                pkt: vec![0xFC, 0xFF, 0xFE], // minimal valid Opus CELT 20ms silent packet
+                pkt: OpusPktBuf::from_slice(&[0xFC, 0xFF, 0xFE]), // minimal valid Opus CELT 20ms silent packet
                 entry_base: (&mut entry as *mut FakeEntry) as usize,
                 out_ptr: out_buf.as_mut_ptr() as usize,
                 first_frame: 0,
@@ -3614,7 +3732,7 @@ mod tests {
             let mut ctrl = slot.ctrl.lock();
             let epoch = ctrl.epoch;
             ctrl.pending = Some(OpusJob {
-                pkt: vec![0xFC, 0xFF, 0xFE],
+                pkt: OpusPktBuf::from_slice(&[0xFC, 0xFF, 0xFE]),
                 entry_base: (&mut stale_entry as *mut FakeEntry) as usize,
                 out_ptr: stale_out.as_mut_ptr() as usize,
                 first_frame: 0,
@@ -3652,7 +3770,7 @@ mod tests {
             let mut ctrl = slot.ctrl.lock();
             let epoch = ctrl.epoch;
             ctrl.pending = Some(OpusJob {
-                pkt: vec![0xFC, 0xFF, 0xFE],
+                pkt: OpusPktBuf::from_slice(&[0xFC, 0xFF, 0xFE]),
                 entry_base: (&mut fresh_entry as *mut FakeEntry) as usize,
                 out_ptr: fresh_out.as_mut_ptr() as usize,
                 first_frame: 0,

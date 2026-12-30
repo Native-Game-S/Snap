@@ -132,6 +132,7 @@ pub static TELEPORT_SETTLED_ANC_US: AtomicU64 = AtomicU64::new(0);
 /// `WATCHDOG_MAX_SECONDS`). No-op (one atomic load inside platform) when recording/replay is OFF.
 pub fn flush_platform_input_on_exit(reason_code: u32) {
     release_mouse_capture_on_exit();
+    notify_platform_mods_shutdown();
     crate::buffer::d1_audit::flush_summary();
     crate::mem_support::d2_audit::flush_summary();
     crate::cmdlist::log_t2_upscale_summary();
@@ -356,8 +357,11 @@ pub fn active_fps_cap() -> Option<f64> {
 }
 
 fn diag_present_pacer_wait(wf_cur: u64) -> f64 {
-    // Reflex applies the same FPS cap before simulation/input instead of right before Present.
-    if crate::streamline::reflex_limits_fps() {
+    // Low-latency SDKs apply the same FPS cap before simulation/input instead of right before Present.
+    if crate::streamline::reflex_limits_fps()
+        || crate::xess::xell_limits_fps()
+        || crate::antilag2::limits_fps()
+    {
         return 0.0;
     }
     let live_cap = LIVE_FPS_CAP_OVERRIDE.load(Ordering::Acquire);
@@ -2190,7 +2194,7 @@ pub fn set_loading_title(status: Option<&str>) {
             if !TITLE_CUSTOM_ACTIVE.swap(false, Ordering::AcqRel) {
                 return;
             }
-            "snap".to_string()
+            "Snap".to_string()
         }
     };
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -2400,7 +2404,7 @@ pub unsafe extern "system" fn gta6_native_create_engine_window(
             rc.bottom - rc.top,
         )
     };
-    let title = c"snap";
+    let title = c"Snap";
     let hwnd = unsafe {
         CreateWindowExA(
             dw_ex_style,
@@ -3151,12 +3155,13 @@ fn release_back_buffers(sc: &mut SwapChainState) {
     crate::keybind_hud::invalidate_backbuffer_views();
 }
 
-/// Handles lazy Streamline activation, full deactivation back to pure native DXGI swapchain, and
-/// live DLSS-G plugin load/unload by cleanly releasing and rebuilding the swapchain when idle.
+/// Handles lazy NVIDIA Streamline and Intel XeSS-FG swapchain proxy transitions (activation,
+/// clean deactivation back to pure native DXGI swapchain, and live switching between proxies)
+/// by draining the GPU and releasing all swapchain/backbuffer COM refs before teardown.
 fn switch_streamline_swap_chain(g: &device::NativeGpu) -> Option<(u32, u32)> {
-    if !crate::streamline::swapchain_transition_pending()
-        || ENGINE_MINIMIZED.load(Ordering::Acquire)
-    {
+    let sl_pending = crate::streamline::swapchain_transition_pending();
+    let xe_pending = crate::xess::swapchain_transition_pending();
+    if (!sl_pending && !xe_pending) || ENGINE_MINIMIZED.load(Ordering::Acquire) {
         return None;
     }
     let mut sc_guard = SWAP_CHAIN.lock();
@@ -3166,6 +3171,7 @@ fn switch_streamline_swap_chain(g: &device::NativeGpu) -> Option<(u32, u32)> {
         }
         let sz = (sc.width, sc.height);
         crate::streamline::stop_generation(false);
+        crate::xess::stop_fg_generation();
         release_back_buffers(sc);
         let waitable = sc.waitable_obj;
         *sc_guard = None;
@@ -3176,11 +3182,36 @@ fn switch_streamline_swap_chain(g: &device::NativeGpu) -> Option<(u32, u32)> {
     } else {
         None
     };
-    crate::streamline::apply_swapchain_transition(&g.device, g.caps.vendor_id, g.caps.is_warp);
+    // Deactivate outgoing proxy first so at most one proxy owns a swapchain at a time.
+    let want_xefg = crate::framegen::requested_mode().is_xefg();
+    if want_xefg {
+        if sl_pending {
+            crate::streamline::apply_swapchain_transition(
+                &g.device,
+                g.caps.vendor_id,
+                g.caps.is_warp,
+            );
+        }
+        if xe_pending {
+            crate::xess::apply_swapchain_transition_after_release(&g.device);
+        }
+    } else {
+        if xe_pending {
+            crate::xess::apply_swapchain_transition_after_release(&g.device);
+        }
+        if sl_pending {
+            crate::streamline::apply_swapchain_transition(
+                &g.device,
+                g.caps.vendor_id,
+                g.caps.is_warp,
+            );
+        }
+    }
     if let Some((w, h)) = size {
         safety::log_line(&format!(
-            "NativeSingleWindow: swapchain {w}x{h} released for Streamline transition (active={})",
-            crate::streamline::session_live()
+            "NativeSingleWindow: swapchain {w}x{h} released for vendor proxy transition (streamline={} xefg={})",
+            crate::streamline::session_live(),
+            crate::xess::xefg_swapchain_active()
         ));
     }
     size
@@ -3192,6 +3223,7 @@ fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
     }
     crate::framegen::on_resize_or_mode_change("resize_buffers", sc.width, sc.height);
     crate::streamline::stop_generation(true);
+    crate::xess::stop_fg_generation();
     release_back_buffers(sc);
     let sc_flags = swap_chain_flags(sc.allow_tearing, sc.use_waitable);
     let hr = unsafe {
@@ -3276,16 +3308,17 @@ fn ensure_swap_chain(g: &device::NativeGpu, width: u32, height: u32) -> bool {
         Flags: sc_flags,
     };
     unsafe {
-        let sc1 = match crate::streamline::create_swap_chain(
-            &g.factory,
-            &g.direct_queue,
-            hwnd,
-            &desc,
-        ) {
-            Some(proxy) => Ok(proxy),
-            None => g
-                .factory
-                .CreateSwapChainForHwnd(&g.direct_queue, hwnd, &desc, None, None),
+        let sc1 = if let Some(proxy) =
+            crate::xess::create_swap_chain(&g.factory, &g.direct_queue, hwnd, &desc)
+        {
+            Ok(proxy)
+        } else if let Some(proxy) =
+            crate::streamline::create_swap_chain(&g.factory, &g.direct_queue, hwnd, &desc)
+        {
+            Ok(proxy)
+        } else {
+            g.factory
+                .CreateSwapChainForHwnd(&g.direct_queue, hwnd, &desc, None, None)
         };
         let Ok(sc1) = sc1 else {
             safety::log_line("WARN: CreateSwapChainForHwnd failed");
@@ -5354,30 +5387,35 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         let mut pres_ts_q0: Option<u32> = None;
         let mut fg_cap_pair_wf: Option<u64> = None;
         let draw_keybind_hud = crate::keybind_hud::poll_visible();
-        // Active Streamline session only (1 relaxed atomic false when all 3 NVIDIA features OFF).
+        // Active Streamline / XeSS-FG sessions only (1 relaxed atomic false when all OFF).
         let nv_frame = crate::streamline::begin_present();
+        let xe_frame = crate::xess::begin_present();
         let vsync_ok_for_dlssg = crate::streamline::dlssg_vsync_compatible(
             crate::pc_settings::vsync_interval(),
             crate::streamline::dlssg_vsync_supported(),
         );
-        let nv_generate = nv_frame.as_ref().is_some_and(|f| {
-            f.wants_generation(
-                wf_cur >= 2
-                    && !minimized
-                    && vsync_ok_for_dlssg
-                    && (ui.is_none() || sc.ui_comp.is_some())
-                    && src.is_some_and(|s| {
-                        let d = unsafe { s.GetDesc() };
-                        d.Width == u64::from(sc.width)
-                            && d.Height == sc.height
-                            && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM
-                    }),
-            )
-        });
-        if nv_generate && ui.is_some() && sc.dlssg_ui[idx].is_none() {
+        let fg_surface_ok = wf_cur >= 2
+            && !minimized
+            && (ui.is_none() || sc.ui_comp.is_some())
+            && src.is_some_and(|s| {
+                let d = unsafe { s.GetDesc() };
+                d.Width == u64::from(sc.width)
+                    && d.Height == sc.height
+                    && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+            });
+        let nv_generate = nv_frame
+            .as_ref()
+            .is_some_and(|f| f.wants_generation(fg_surface_ok && vsync_ok_for_dlssg));
+        let xe_generate = xe_frame
+            .as_ref()
+            .is_some_and(|f| f.wants_generation(fg_surface_ok));
+        let fg_ui_needed = nv_generate || xe_generate;
+        if fg_ui_needed && ui.is_some() && sc.dlssg_ui[idx].is_none() {
             sc.dlssg_ui[idx] = create_dlssg_ui_target(&g.device, sc.width, sc.height);
         }
         let nv_generate = nv_generate && (ui.is_none() || sc.dlssg_ui[idx].is_some());
+        let xe_generate = xe_generate && (ui.is_none() || sc.dlssg_ui[idx].is_some());
+        let mut al2_fsrfg_present = false;
         if let Some(src_res) = src {
             if sc.width >= 3840 && sc.height >= 2160 && wf_cur >= 1 {
                 if let Some(ui_res) = ui {
@@ -5402,6 +5440,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             if crate::framegen::requested_mode() == crate::framegen::FrameGenMode::Fsr3Fg
                 && wf_cur >= 2
                 && !crate::streamline::dlssg_loaded()
+                && !crate::xess::xefg_swapchain_active()
             {
                 // Strictly enforce max_inflight = 1 before starting FG interpolation.
                 let inflight_max = sc.present_fences.iter().copied().max().unwrap_or(0);
@@ -5610,6 +5649,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                         fg_cap_pair_wf = Some(wf_cur);
                     }
                     // Present interpolated frame N-0.5 (NEVER touches watchdog or §4 frame_times_3d.tsv!).
+                    crate::antilag2::mark_end_of_frame_rendering();
+                    crate::antilag2::set_frame_gen_frame_type(true);
+                    al2_fsrfg_present = true;
                     let vsync_iv = crate::pc_settings::vsync_interval();
                     let pres_flags = if vsync_iv == 0 && sc.allow_tearing {
                         DXGI_PRESENT_ALLOW_TEARING
@@ -5786,8 +5828,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                     if crate::diag_gpu_audit::enabled() {
                         crate::diag_gpu_audit::note_present_ui_comp();
                     }
-                    if let (true, Some(t)) = (nv_generate, sc.dlssg_ui[idx].as_ref()) {
-                        // Draw UI color+alpha onto this slot's dedicated transparent target.
+                    if let (true, Some(t)) = (nv_generate || xe_generate, sc.dlssg_ui[idx].as_ref()) {
+                        // Draw UI color+alpha onto this slot's dedicated transparent target
+                        // (shared between DLSS-G and Intel XeSS-FG).
                         let (common, rt) =
                             (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
                         push_transition_barrier(plist, &t.tex, common, rt, 0, 2);
@@ -6156,6 +6199,20 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             );
             f.mark_present_start();
         }
+        if let Some(f) = &xe_frame {
+            f.configure_generation(
+                xe_generate,
+                src,
+                ui.and(sc.dlssg_ui[idx].as_ref()).map(|t| &t.tex),
+                (sc.width, sc.height),
+            );
+            f.mark_present_start();
+        }
+        if al2_fsrfg_present {
+            crate::antilag2::set_frame_gen_frame_type(false);
+        } else {
+            crate::antilag2::mark_end_of_frame_rendering();
+        }
         let t_dxgi = st_on.then(Instant::now);
         let hr = {
             let _bb_pres = crate::blackbox::ScopedThreadOp::enter_fmt(
@@ -6181,6 +6238,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             unsafe { sc.swap_chain.Present(vsync_iv, pres_flags) }
         };
         if let Some(f) = &nv_frame {
+            f.mark_present_end();
+        }
+        if let Some(f) = &xe_frame {
             f.mark_present_end();
         }
         crate::sync_ring::record(
@@ -6495,6 +6555,25 @@ fn notify_platform_mods_lifecycle(frame: u64, wf_cur: u64, draws_per_frame: u64,
     });
     if let Some(f) = f_opt {
         f(delta_sec);
+    }
+}
+
+/// Clean exit notification to `snap_platform.dll!gta6_pc_mods_on_shutdown` so active mods
+/// (including `vise_core_shutdown`, `ws_stop`, and `Gta6ModStop`) tear down outside Loader Lock.
+#[cold]
+fn notify_platform_mods_shutdown() {
+    type FnVoid = extern "C" fn();
+    static FN_SHUTDOWN: OnceLock<Option<FnVoid>> = OnceLock::new();
+    let f_opt = *FN_SHUTDOWN.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"gta6_pc_mods_on_shutdown\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnVoid>(p))
+    });
+    if let Some(f) = f_opt {
+        f();
     }
 }
 

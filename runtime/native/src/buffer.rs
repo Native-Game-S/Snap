@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW,
-    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_FENCE_FLAG_NONE,
+    D3D12_BARRIER_LAYOUT_UNDEFINED,
+    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_FENCE_FLAG_NONE,
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
@@ -33,8 +33,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS,
     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
     ID3D12CommandAllocator, ID3D12CommandList, ID3D12Device, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Heap, ID3D12QueryHeap, ID3D12Resource,
 };
@@ -122,15 +122,128 @@ static STAGED_CLASS_A_DMA_BYTES: AtomicU64 = AtomicU64::new(0);
 static STAGED_CLASS_A_DMA_WIN_OPS: AtomicU64 = AtomicU64::new(0);
 static STAGED_CLASS_A_DMA_WIN_BYTES: AtomicU64 = AtomicU64::new(0);
 static STAGED_CLASS_A_MAP_WAITS: AtomicU64 = AtomicU64::new(0);
+static STAGED_READER_GPU_WAITS: AtomicU64 = AtomicU64::new(0);
 
 /// Minimum logical allocation size (16 KiB) for migrating non-UAV Class-A (`cpu_access == 1`,
-/// `!is_cbv`) buffers into independent native `DEFAULT` VRAM resources (`PlacedDefaultBufPool`)
-/// with lazy persistent-mapped `UPLOAD` staging on non-ReBAR (`!gpu_upload_heap_supported`) GPUs.
+/// SRV-only, non-CBV, non-VB/IB) buffers into independent native `DEFAULT` VRAM resources
+/// (`PlacedDefaultBufPool`) with lazy persistent-mapped `UPLOAD` staging on non-ReBAR
+/// (`!gpu_upload_heap_supported`) GPUs.
 const STAGED_CLASS_A_MIN_BYTES: u64 = 16 * 1024;
+/// Dynamic CBV (`0x0004`) and dynamic Vertex/Index buffers (`0x0001` VB, `0x0002` IB — including
+/// single-instance `Scaleform::Render::MeshCache` `MAP_WRITE_NO_OVERWRITE` sub-allocated VB/IBs)
+/// must remain in persistent-mapped `UploadSlab` so CPU sub-range writes never trigger full-buffer
+/// `Q_COPY_0` overwrites while in-flight draws fetch earlier vertices/indices.
+const USAGE_VB_IB_CBV_MASK: u16 = 0x0001 | 0x0002 | 0x0004;
 
 #[inline]
-fn should_stage_class_a(is_cbv: bool, cpu_access: u8, alloc_size: u64, staged_vram: bool) -> bool {
-    staged_vram && !is_cbv && cpu_access == 1 && alloc_size >= STAGED_CLASS_A_MIN_BYTES
+fn should_stage_class_a(
+    usage_flags: u16,
+    cpu_access: u8,
+    alloc_size: u64,
+    staged_vram: bool,
+) -> bool {
+    staged_vram
+        && (usage_flags & USAGE_VB_IB_CBV_MASK) == 0
+        && cpu_access == 1
+        && alloc_size >= STAGED_CLASS_A_MIN_BYTES
+}
+
+const STAGED_UNMAP_NEVER: u64 = u64::MAX;
+/// Bit 63 in `StagedUavState::last_unmap_present_seq`: set when the previous DMA batch flushed
+/// off `SubmissionThread` (e.g. early 8 MiB / 1024-op overflow) or before flush ran, so
+/// `completed_present_seq()` may lag Render Thread by up to 1 frame. Cleared to `false` when
+/// `pending_upload_fence` flushes the batch on `SubmissionThread` immediately before the consuming
+/// frame's command lists execute.
+const STAGED_UNMAP_LAGGED_BIT: u64 = 1u64 << 63;
+
+#[inline]
+fn pack_staged_unmap_epoch(seq: u64, lagged: bool) -> u64 {
+    (seq & !STAGED_UNMAP_LAGGED_BIT) | if lagged { STAGED_UNMAP_LAGGED_BIT } else { 0 }
+}
+
+#[inline]
+fn unpack_staged_unmap_epoch(raw: u64) -> Option<(u64, bool)> {
+    if raw == STAGED_UNMAP_NEVER {
+        None
+    } else {
+        Some((
+            raw & !STAGED_UNMAP_LAGGED_BIT,
+            (raw & STAGED_UNMAP_LAGGED_BIT) != 0,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StagedBackwardWait {
+    /// First-ever upload of a zero-initialized `StagedDefault` buffer (or pre-Present#1 startup):
+    /// no prior completed frame GPU readers exist.
+    None,
+    /// Wait strictly on a CLOSED `Present` epoch (`target_seq <= cur_seq`) recorded in
+    /// `PresentFvsRing`. Waiting ONLY on closed `Present` boundaries (never mid-frame
+    /// `q.submitted` fences) guarantees mathematical DAG acyclicity: no command submitted at or
+    /// before `Present(P)` can depend on a `Q_COPY_0` batch flushed after `Present(P)`, preventing
+    /// `Q_DIRECT_0 -> Q_COMPUTE -> Q_COPY_0 -> Q_DIRECT_0` cross-queue GPU Wait deadlocks.
+    PresentSeq(u64),
+}
+
+#[inline]
+fn select_staged_backward_wait(
+    prev_raw: u64,
+    cur_seq: u64,
+    is_update_thread: bool,
+) -> StagedBackwardWait {
+    if cur_seq == 0 {
+        return StagedBackwardWait::None;
+    }
+    let Some((prev_seq, prev_lagged)) = unpack_staged_unmap_epoch(prev_raw) else {
+        return StagedBackwardWait::None;
+    };
+    let delta = cur_seq.saturating_sub(prev_seq);
+    let extra = u64::from(prev_lagged);
+    if is_update_thread {
+        // 3-slot Update+Render DynamicBuffer: flushed at `prev_seq` (+1 if lagged), consumed by
+        // Render in the following frame and submitted by `Present #(prev_seq + 2 + extra)`.
+        // Clamped `<= cur_seq` so we NEVER wait on an open, half-submitted mid-frame queue.
+        let need_seq = prev_seq.saturating_add(2 + extra).min(cur_seq);
+        StagedBackwardWait::PresentSeq(need_seq)
+    } else if delta <= 1 {
+        // Same-frame (`delta == 0`) or consecutive-frame (`delta == 1`) reuse: wait on the latest
+        // closed `Present` epoch `cur_seq` (covers all prior-frame GPU readers with zero mid-frame
+        // cross-queue cycle risk).
+        StagedBackwardWait::PresentSeq(cur_seq)
+    } else if delta == 2 {
+        // 2-slot Render-only buffer:
+        // - Normal (`!prev_lagged`): consumed in `Present #(prev_seq + 1)` (< `cur_seq`).
+        // - Lagged early flush: conservatively cover `Present #(prev_seq + 2)` (== `cur_seq`).
+        StagedBackwardWait::PresentSeq(prev_seq.saturating_add(1 + extra).min(cur_seq))
+    } else {
+        // 3+ slot Render buffer: cover up to `Present #(prev_seq + 2 + extra)` while staying
+        // strictly `< cur_seq` (zero stall on the currently executing GPU frame).
+        StagedBackwardWait::PresentSeq(
+            prev_seq
+                .saturating_add(2 + extra)
+                .min(cur_seq.saturating_sub(1)),
+        )
+    }
+}
+
+/// Resolves the exact closed-`Present` GPU reader-queue fence values that `Q_COPY_0` must wait on
+/// before overwriting `meta.res` (`BufClass::StagedDefault`). Never reads mid-frame `q.submitted`.
+fn resolve_staged_reader_wait_fvs(
+    _g: &device::NativeGpu,
+    st: &StagedUavState,
+) -> Option<safety::AllQueueFvs> {
+    let cur_seq = safety::completed_present_seq();
+    let prev_raw = st
+        .last_unmap_present_seq
+        .swap(pack_staged_unmap_epoch(cur_seq, true), Ordering::AcqRel);
+    let is_upd = st.is_update_thread.load(Ordering::Acquire);
+    match select_staged_backward_wait(prev_raw, cur_seq, is_upd) {
+        StagedBackwardWait::None => None,
+        StagedBackwardWait::PresentSeq(target_seq) => {
+            safety::present_queue_fvs_at_or_newer(target_seq)
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -361,7 +474,7 @@ fn append_prof_up_class_a_report(out: &mut String, nf: f64) {
     let staged_mode = device::try_gpu().is_some_and(use_staged_default_uav);
     let _ = writeln!(
         out,
-        "\n  [2F] Class-A Upload Buffer (`UploadSlab` + `DED_KIND_UP` + `StagedDefault`) Census (total_created={}, live={}, slab={} / {:.2}MiB, ded={} / {:.2}MiB, staged_vram={} / {:.2}MiB, live_0map={} / {:.2}MiB, cbv_cpu0={} / {:.2}MiB, win_map={:.2}/f, win_unmap={:.2}/f, ReBAR={}, staged_mode={staged_mode}, dma_win={:.2} ops/f {:.2} MiB/f, dma_tot={} ops / {:.1} MiB, map_waits={}):",
+        "\n  [2F] Class-A Upload Buffer (`UploadSlab` + `DED_KIND_UP` + `StagedDefault`) Census (total_created={}, live={}, slab={} / {:.2}MiB, ded={} / {:.2}MiB, staged_vram={} / {:.2}MiB, live_0map={} / {:.2}MiB, cbv_cpu0={} / {:.2}MiB, win_map={:.2}/f, win_unmap={:.2}/f, ReBAR={}, staged_mode={staged_mode}, dma_win={:.2} ops/f {:.2} MiB/f, dma_tot={} ops / {:.1} MiB, map_waits={}, rdr_gpu_waits={}):",
         st.total_created,
         st.live.len(),
         live_slab_cnt,
@@ -382,6 +495,7 @@ fn append_prof_up_class_a_report(out: &mut String, nf: f64) {
         STAGED_CLASS_A_DMA_OPS.load(Ordering::Relaxed),
         STAGED_CLASS_A_DMA_BYTES.load(Ordering::Relaxed) as f64 / 1048576.0,
         STAGED_CLASS_A_MAP_WAITS.load(Ordering::Relaxed),
+        STAGED_READER_GPU_WAITS.load(Ordering::Relaxed),
     );
     let mut by_bytes: Vec<_> = grouped.iter().collect();
     by_bytes.sort_by(|a, b| {
@@ -948,6 +1062,12 @@ pub(crate) fn sys_raw_srv_rel_for_buf_obj(buf_ptr: *const u8) -> u16 {
 struct StagedUavState {
     staging: OnceLock<Option<(ID3D12Resource, u64)>>,
     last_copy_fv: AtomicU64,
+    /// `safety::completed_present_seq()` recorded on the previous `res_unmap` (or `init_data` seed),
+    /// or `STAGED_UNMAP_NEVER` before this buffer has ever been populated.
+    last_unmap_present_seq: AtomicU64,
+    /// Set when `sga::DynamicBuffer::Map` (`0x05121597`) mapped this buffer on the Update thread
+    /// (1 frame ahead of Render Thread).
+    is_update_thread: AtomicBool,
 }
 unsafe impl Send for StagedUavState {}
 unsafe impl Sync for StagedUavState {}
@@ -957,6 +1077,8 @@ impl StagedUavState {
         Self {
             staging: OnceLock::new(),
             last_copy_fv: AtomicU64::new(0),
+            last_unmap_present_seq: AtomicU64::new(STAGED_UNMAP_NEVER),
+            is_update_thread: AtomicBool::new(false),
         }
     }
 }
@@ -975,7 +1097,7 @@ pub(crate) struct NativeBufferMeta {
     mem_flags: u16,
     backing_heap: Option<Arc<ID3D12Heap>>,
     sys_raw_srv_rel: AtomicU16,
-    staged_uav: Option<Box<StagedUavState>>,
+    staged_uav: Option<Arc<StagedUavState>>,
 }
 unsafe impl Send for NativeBufferMeta {}
 unsafe impl Sync for NativeBufferMeta {}
@@ -1147,6 +1269,13 @@ struct UploadDmaSlot {
     pending_fv: u64,
     active_writers: u32,
     keep_alive: Vec<ID3D12Resource>,
+    /// Elementwise max of already-signaled GPU reader-queue fences that `Q_COPY_0` must `Wait` on
+    /// before executing this batch's `StagedDefault` `CopyBufferRegion`s.
+    wait_fvs: safety::AllQueueFvs,
+    has_wait_fvs: bool,
+    /// `StagedDefault` buffers whose copies were recorded into this open batch; stamped with the
+    /// exact `completed_present_seq()` when `flush_open_batch` runs on `SubmissionThread`.
+    staged_flush_targets: Vec<Arc<StagedUavState>>,
 }
 
 struct UploadDmaRing {
@@ -2964,6 +3093,9 @@ fn ensure_upload_dma(g: &device::NativeGpu) -> Option<&'static Mutex<Option<Uplo
                     pending_fv: 0,
                     active_writers: 0,
                     keep_alive: Vec::with_capacity(64),
+                    wait_fvs: [0u64; safety::MAX_WATCHED_QUEUES],
+                    has_wait_fvs: false,
+                    staged_flush_targets: Vec::new(),
                 });
             }
             *guard = Some(UploadDmaRing {
@@ -3045,7 +3177,7 @@ impl UploadDmaRing {
         false
     }
 
-    fn flush_open_batch(&mut self, g: &device::NativeGpu) {
+    fn flush_open_batch(&mut self, g: &device::NativeGpu, from_submission_thread: bool) {
         let Some(idx) = self.open_slot.take() else {
             return;
         };
@@ -3054,6 +3186,7 @@ impl UploadDmaRing {
         self.open_off = 0;
         self.open_ops = 0;
         let slot = &mut self.slots[idx];
+        let staged_targets = std::mem::take(&mut slot.staged_flush_targets);
         unsafe {
             let seg_id = std::mem::take(&mut slot.diag_seg_id);
             if seg_id != 0 && crate::diag_hang::enabled() {
@@ -3080,8 +3213,49 @@ impl UploadDmaRing {
                 }
                 return;
             }
+            if !staged_targets.is_empty() {
+                let packed = pack_staged_unmap_epoch(
+                    safety::completed_present_seq(),
+                    !from_submission_thread,
+                );
+                for st in staged_targets {
+                    st.last_unmap_present_seq.store(packed, Ordering::Release);
+                }
+            }
             if let Ok(cl) = slot.list.cast::<ID3D12CommandList>() {
+                let pending_waits = if slot.has_wait_fvs {
+                    slot.has_wait_fvs = false;
+                    let wf = slot.wait_fvs;
+                    slot.wait_fvs = [0u64; safety::MAX_WATCHED_QUEUES];
+                    // Only wait on shader reader queues (`Q_DIRECT_0` & `Q_COMPUTE_0..3`); skip
+                    // copy/upload queues (`Q_COPY_0`, `Q_UPLOAD`, `Q_TEX_COPY`).
+                    let skip_mask = (1u32 << g.copy_queue_slot)
+                        | (1u32 << g.upload_queue_slot)
+                        | (1u32 << g.tex_copy_queue_slot);
+                    safety::collect_pending_queue_waits(
+                        &wf,
+                        skip_mask,
+                        safety::debug_layer_enabled(),
+                    )
+                } else {
+                    Vec::new()
+                };
                 let _cq = g.copy_queue_lock.lock();
+                if !pending_waits.is_empty() {
+                    STAGED_READER_GPU_WAITS
+                        .fetch_add(pending_waits.len() as u64, Ordering::Relaxed);
+                    for (wf, wv, src_slot) in &pending_waits {
+                        let _ = g.copy_queue.Wait(wf, *wv);
+                        crate::sync_ring::record(
+                            g.copy_queue_slot as usize,
+                            crate::sync_ring::OP_WAIT,
+                            crate::sync_ring::TAG_BUF_DMA_READER_WAIT,
+                            wf.as_raw(),
+                            *wv,
+                            *src_slot,
+                        );
+                    }
+                }
                 if seg_id != 0 {
                     crate::diag_hang::note_seg_submitted(seg_id, 0, 0);
                 }
@@ -3141,6 +3315,9 @@ impl UploadDmaRing {
         if !ka.is_empty() {
             crate::retire::drop_resources_async(ka);
         }
+        slot.wait_fvs = [0u64; safety::MAX_WATCHED_QUEUES];
+        slot.has_wait_fvs = false;
+        slot.staged_flush_targets.clear();
         unsafe {
             if slot.alloc.Reset().is_err() || slot.list.Reset(&slot.alloc, None).is_err() {
                 return None;
@@ -3164,6 +3341,7 @@ impl UploadDmaRing {
 fn flush_open_batch_wait(
     guard: &mut parking_lot::MutexGuard<'_, Option<UploadDmaRing>>,
     g: &device::NativeGpu,
+    from_submission_thread: bool,
 ) {
     loop {
         let busy = match guard.as_ref() {
@@ -3179,7 +3357,7 @@ fn flush_open_batch_wait(
         }
     }
     if let Some(ring) = guard.as_mut() {
-        ring.flush_open_batch(g);
+        ring.flush_open_batch(g, from_submission_thread);
     }
 }
 
@@ -3205,7 +3383,7 @@ fn submit_buffer_upload_dma_range(
         .as_ref()
         .is_some_and(|r| r.open_ops >= BUF_UPLOAD_MAX_OPS)
     {
-        flush_open_batch_wait(&mut guard, g);
+        flush_open_batch_wait(&mut guard, g, false);
     }
     let Some(ring) = guard.as_mut() else {
         return;
@@ -3223,7 +3401,7 @@ fn submit_buffer_upload_dma_range(
     }
     ring.open_ops += 1;
     CNT_UPLOAD_OPS.fetch_add(1, Ordering::Relaxed);
-    flush_open_batch_wait(&mut guard, g);
+    flush_open_batch_wait(&mut guard, g, false);
 }
 
 /// Records a `CopyBufferRegion` (`src_upload -> dst_default`) into the open batched `UploadDmaRing`
@@ -3238,6 +3416,8 @@ fn enqueue_buffer_upload_dma_batched(
     src_off: u64,
     len: u64,
     is_uav: bool,
+    wait_fvs: Option<&safety::AllQueueFvs>,
+    staged_target: Option<Arc<StagedUavState>>,
 ) -> u64 {
     if len == 0 || safety::is_submission_frozen() {
         return 0;
@@ -3266,7 +3446,7 @@ fn enqueue_buffer_upload_dma_batched(
         .as_ref()
         .is_some_and(|r| r.open_ops >= BUF_UPLOAD_MAX_OPS)
     {
-        flush_open_batch_wait(&mut guard, g);
+        flush_open_batch_wait(&mut guard, g, false);
     }
     let Some(ring) = guard.as_mut() else {
         return 0;
@@ -3276,6 +3456,17 @@ fn enqueue_buffer_upload_dma_batched(
     };
     {
         let slot = &mut ring.slots[idx];
+        if let Some(wf) = wait_fvs {
+            for i in 0..safety::MAX_WATCHED_QUEUES {
+                if wf[i] > slot.wait_fvs[i] {
+                    slot.wait_fvs[i] = wf[i];
+                    slot.has_wait_fvs = true;
+                }
+            }
+        }
+        if let Some(st) = staged_target {
+            slot.staged_flush_targets.push(st);
+        }
         unsafe {
             slot.list.CopyBufferRegion(dst, dst_off, src, src_off, len);
         }
@@ -3285,7 +3476,7 @@ fn enqueue_buffer_upload_dma_batched(
     ring.open_ops += 1;
     CNT_UPLOAD_OPS.fetch_add(1, Ordering::Relaxed);
     if ring.open_ops >= BUF_UPLOAD_MAX_OPS {
-        flush_open_batch_wait(&mut guard, g);
+        flush_open_batch_wait(&mut guard, g, false);
         guard.as_ref().map_or(0, |r| r.last_fv)
     } else {
         ring.next_fv.saturating_add(1)
@@ -3318,7 +3509,7 @@ fn wait_upload_dma_fv(g: &device::NativeGpu, fv: u64, is_uav: bool) {
             .as_ref()
             .is_some_and(|r| r.open_slot.is_some() && r.last_fv < fv)
         {
-            flush_open_batch_wait(&mut guard, g);
+            flush_open_batch_wait(&mut guard, g, false);
         }
     }
     let Some(cell) = UPLOAD_DMA.get() else {
@@ -3439,7 +3630,7 @@ fn upload_cpu_bytes_to_default(
                 None => return,
             };
             if need_flush {
-                flush_open_batch_wait(&mut guard, g);
+                flush_open_batch_wait(&mut guard, g, false);
                 continue;
             }
             let Some(ring) = guard.as_mut() else {
@@ -3483,7 +3674,7 @@ fn upload_cpu_bytes_to_default(
             false
         };
         if should_flush {
-            flush_open_batch_wait(&mut guard, g);
+            flush_open_batch_wait(&mut guard, g, false);
         }
         return;
     }
@@ -3592,7 +3783,7 @@ pub fn flush_open_upload_dma() {
     let mut guard = cell.lock();
     if guard.as_ref().is_some_and(|r| r.open_slot.is_some()) {
         if let Some(g) = device::gpu() {
-            flush_open_batch_wait(&mut guard, g);
+            flush_open_batch_wait(&mut guard, g, false);
         }
     }
 }
@@ -3633,7 +3824,7 @@ pub fn pending_upload_fence(out_fence: *mut *mut c_void, out_fv: *mut u64) -> u3
     let mut guard = cell.lock();
     if guard.as_ref().is_some_and(|r| r.open_slot.is_some()) {
         if let Some(g) = device::gpu() {
-            flush_open_batch_wait(&mut guard, g);
+            flush_open_batch_wait(&mut guard, g, true);
         }
     }
     let Some(ring) = guard.as_mut() else {
@@ -3968,7 +4159,7 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
             // (`PlacedDefaultBufPool`) with lazy `UPLOAD` staging + batched `Q_COPY_0` DMA on `Unmap`.
             CNT_CLASS_A.fetch_add(1, Ordering::Relaxed);
             let has_init = init_data != 0 && init_size > 0;
-            if should_stage_class_a(is_cbv, cpu_access, alloc_size, use_staged_default_uav(g)) {
+            if should_stage_class_a(usage_flags, cpu_access, alloc_size, use_staged_default_uav(g)) {
                 let ded_sz = page_ded_sz;
                 let Ok(r) = create_default_buffer_pooled(g, ded_sz, D3D12_RESOURCE_FLAG_NONE)
                 else {
@@ -4105,7 +4296,7 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
 
     let mut init_staged_cpu: Option<(u64, u64)> = None;
     let staged_uav = if let BufClass::StagedDefault { is_uav } = class {
-        let st = Box::new(StagedUavState::new());
+        let st = Arc::new(StagedUavState::new());
         if src_ptr != 0 && src_len > 0 && src_ready {
             // Pre-populate the persistent-mapped `UPLOAD` staging buffer with `init_data` so any
             // subsequent partial `res_map` overwrite preserves untouched initial bytes on `Unmap`.
@@ -4138,8 +4329,20 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
                 let copy_len = raw_size.max(src_len).min(eff_alloc_size);
                 UPLOAD_DMA_BUF_INIT_CALLS.fetch_add(1, Ordering::Relaxed);
                 UPLOAD_DMA_BUF_INIT_BYTES.fetch_add(copy_len, Ordering::Relaxed);
+                st.last_unmap_present_seq.store(
+                    pack_staged_unmap_epoch(safety::completed_present_seq(), true),
+                    Ordering::Release,
+                );
                 let fv = enqueue_buffer_upload_dma_batched(
-                    g, &res, 0, &stg_r, 0, copy_len, is_uav,
+                    g,
+                    &res,
+                    0,
+                    &stg_r,
+                    0,
+                    copy_len,
+                    is_uav,
+                    None,
+                    Some(Arc::clone(&st)),
                 );
                 st.last_copy_fv.store(fv, Ordering::Release);
                 let _ = st.staging.set(Some((stg_r, stg_cpu)));
@@ -4152,6 +4355,10 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
                 upload_cpu_bytes_to_default(g, &res, 0, src_ptr, src_len, is_ext_src);
                 st.last_copy_fv
                     .store(capture_upload_dma_fv(), Ordering::Release);
+                st.last_unmap_present_seq.store(
+                    pack_staged_unmap_epoch(safety::completed_present_seq(), true),
+                    Ordering::Release,
+                );
             }
         }
         Some(st)
@@ -4306,30 +4513,34 @@ pub extern "C" fn buf_init(buf: *mut u8, init_desc: *const u8) -> u8 {
 
         if is_cbv {
             // Allocate persistent CBV descriptor handle directly from native sidecar Pool 0
+            // and populate it with a real native PC `CreateConstantBufferView` matching
+            // DXIL `cbufferLoadLegacy` (`(13, 0x1_0000)`).
+            //
+            // Both `gpu_va` (256B-aligned slab/dedicated base) and `eff_alloc_size` (256B-aligned)
+            // satisfy D3D12 CBV alignment requirements natively at creation time.
+            //
+            //
+            //
+            //
+            //
+            //
+            //
+            //
+            //
+            //
+            //
+            //
+            //
             let mut cbv_handle: u64 = 0;
             crate::descriptors::pool0_alloc(&mut cbv_handle);
             *(buf.add(0x38) as *mut u64) = cbv_handle;
             if cbv_handle != 0 {
-                let buf_byte_off = match class {
-                    BufClass::UploadSlab { slab_off, .. }
-                    | BufClass::DefaultSlab { slab_off, .. } => slab_off,
-                    _ => 0,
-                };
-                let cbv_bytes = eff_alloc_size.min(65536);
-                let sd = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            FirstElement: (buf_byte_off & !15) / 4,
-                            NumElements: ((cbv_bytes + 3) / 4).max(1) as u32,
-                            StructureByteStride: 0,
-                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                        },
-                    },
-                };
-                crate::descriptors::create_srv(res_raw as *mut c_void, &sd, cbv_handle, 0);
+                crate::descriptors::create_cbv(
+                    res_raw as *mut c_void,
+                    gpu_va,
+                    eff_alloc_size,
+                    cbv_handle,
+                );
             }
         }
     }
@@ -4776,6 +4987,9 @@ unsafe fn clear_map_ctx(map_ctx: *mut u8) {
 
 /// Replaces `0x05121690` (`sga::Map(map_ctx) -> bool`).
 pub extern "C" fn res_map(map_ctx: *mut u8) -> u8 {
+    // Always consume the one-shot Update-thread DynamicBuffer::Map hint right at entry so it can
+    // never leak across unrelated maps on the same thread.
+    let is_upd_dynbuf_map = crate::frame_ring::take_update_thread_dynbuf_map_hint();
     if map_ctx.is_null() {
         return 0;
     }
@@ -4803,8 +5017,11 @@ pub extern "C" fn res_map(map_ctx: *mut u8) -> u8 {
         } else {
             sub_off
         };
-        // Verified from 0x05121690 / 0x04e8abe0 disassembly: map_ctx has NO access field at +0x3c!
-        // Read/write intent comes directly from mem_flags cpu_access: 1=WRITE, 2=READ, 3=RW, 0=WRITE.
+        // Note: RAGE callers such as `sga::DynamicBuffer::Map` (`0x051215c6`, mode=2) and
+        // `Scaleform::Render::MeshBuffer::Lock` (`0x007063d1`, mode=5 `MAP_WRITE_NO_OVERWRITE`)
+        // write a map mode at `[map_ctx+0x3c]`, whereas some raw stack callers leave `+0x3c`
+        // uninitialized; read/write direction always comes deterministically from `mem_flags`
+        // (`cpu_access`: 1=WRITE, 2=READ, 3=RW, 0=WRITE).
         let cpu_access = ((meta.mem_flags >> 3) & 3) as u8;
         let want_read = cpu_access == 2 || cpu_access == 3;
         let want_write = cpu_access != 2;
@@ -4892,6 +5109,9 @@ pub extern "C" fn res_map(map_ctx: *mut u8) -> u8 {
                     return 0;
                 };
                 if let Some(st) = meta.staged_uav.as_deref() {
+                    if is_upd_dynbuf_map {
+                        st.is_update_thread.store(true, Ordering::Release);
+                    }
                     let prev_fv = st.last_copy_fv.load(Ordering::Acquire);
                     if prev_fv != 0 {
                         wait_upload_dma_fv(g, prev_fv, is_uav);
@@ -4979,7 +5199,7 @@ pub extern "C" fn res_unmap(map_ctx: *mut u8) {
         }
         let meta_opt = { registry().read().by_buf.get(&(obj as usize)).cloned() };
         if let Some(meta) = meta_opt {
-            if let (Some(g), Some(st)) = (device::gpu(), meta.staged_uav.as_deref()) {
+            if let (Some(g), Some(st)) = (device::gpu(), meta.staged_uav.as_ref()) {
                 if let Some(Some((stg_res, _))) = st.staging.get() {
                     let is_uav = matches!(meta.class, BufClass::StagedDefault { is_uav: true });
                     let wb = unsafe { *(map_ctx.add(0x20) as *const usize) } as u64;
@@ -4996,6 +5216,7 @@ pub extern "C" fn res_unmap(map_ctx: *mut u8) {
                         we.saturating_add(sub_off),
                     );
                     if copy_len > 0 {
+                        let wait_fvs = resolve_staged_reader_wait_fvs(g, st);
                         let fv = enqueue_buffer_upload_dma_batched(
                             g,
                             &meta.res,
@@ -5004,6 +5225,8 @@ pub extern "C" fn res_unmap(map_ctx: *mut u8) {
                             copy_off,
                             copy_len,
                             is_uav,
+                            wait_fvs.as_ref(),
+                            Some(Arc::clone(st)),
                         );
                         if fv != 0 {
                             st.last_copy_fv.store(fv, Ordering::Release);
@@ -5706,13 +5929,50 @@ mod tests {
         // Out-of-bounds or inverted written range falls back safely to logical size
         assert_eq!(compute_staged_uav_copy_range(4096, 65536, 512, 256), (0, 4096));
         assert_eq!(compute_staged_uav_copy_range(4096, 65536, 0, 131072), (0, 4096));
-        // Non-ReBAR Class-A staging policy: >= 16 KiB non-CBV cpu_access==1 only when staged_vram=true
-        assert!(should_stage_class_a(false, 1, 16384, true));
-        assert!(should_stage_class_a(false, 1, 2_621_440, true));
-        assert!(!should_stage_class_a(false, 1, 16384, false)); // ReBAR=ON stays on GPU_UPLOAD
-        assert!(!should_stage_class_a(true, 1, 65536, true));  // CBV stays on UploadSlab
-        assert!(!should_stage_class_a(false, 0, 65536, true)); // cpu_access==0 stays Class B
-        assert!(!should_stage_class_a(false, 1, 8192, true));  // < 16 KiB stays tightly packed in UploadSlab
+        // Non-ReBAR Class-A staging policy: >= 16 KiB non-CBV/non-VB/non-IB cpu_access==1 only when staged_vram=true
+        assert!(should_stage_class_a(0x0008, 1, 16384, true));      // SRV >= 16 KiB -> StagedDefault
+        assert!(should_stage_class_a(0x0108, 1, 2_621_440, true));  // SRV+CopySrc >= 16 KiB -> StagedDefault
+        assert!(!should_stage_class_a(0x0008, 1, 16384, false));    // ReBAR=ON stays on GPU_UPLOAD
+        assert!(!should_stage_class_a(0x0004, 1, 65536, true));     // CBV stays on UploadSlab
+        assert!(!should_stage_class_a(0x0001, 1, 1_179_648, true)); // Scaleform VB stays on UploadSlab
+        assert!(!should_stage_class_a(0x0002, 1, 393_216, true));   // Scaleform IB stays on UploadSlab
+        assert!(!should_stage_class_a(0x0009, 1, 1_048_576, true)); // Dynamic VB+SRV stays on UploadSlab
+        assert!(!should_stage_class_a(0x000a, 1, 131_072, true));   // Dynamic IB+SRV stays on UploadSlab
+        assert!(!should_stage_class_a(0x0008, 0, 65536, true));     // cpu_access==0 stays Class B
+        assert!(!should_stage_class_a(0x0008, 1, 8192, true));      // < 16 KiB stays tightly packed in UploadSlab
+
+        // StagedDefault GPU reader-queue backward wait epoch selection (normal SubmissionThread flush
+        // + rare early off-SubmissionThread flush skew guard):
+        let exact = |s: u64| pack_staged_unmap_epoch(s, false);
+        let lagged = |s: u64| pack_staged_unmap_epoch(s, true);
+        // First upload of zero-init buffer or pre-Present#1 startup -> no prior GPU readers
+        assert_eq!(select_staged_backward_wait(STAGED_UNMAP_NEVER, 100, false), StagedBackwardWait::None);
+        assert_eq!(select_staged_backward_wait(STAGED_UNMAP_NEVER, 100, true), StagedBackwardWait::None);
+        assert_eq!(select_staged_backward_wait(exact(0), 0, false), StagedBackwardWait::None);
+        // Same-frame (delta=0) & consecutive-frame reuse (delta=1) -> strictly closed Present #cur_seq
+        // (never mid-frame q.submitted, preventing Q_DIRECT_0 -> Q_COMPUTE -> Q_COPY_0 cycles)
+        assert_eq!(select_staged_backward_wait(exact(100), 100, false), StagedBackwardWait::PresentSeq(100));
+        assert_eq!(select_staged_backward_wait(lagged(100), 100, false), StagedBackwardWait::PresentSeq(100));
+        assert_eq!(select_staged_backward_wait(exact(100), 101, false), StagedBackwardWait::PresentSeq(101));
+        assert_eq!(select_staged_backward_wait(exact(100), 101, true), StagedBackwardWait::PresentSeq(101));
+        // 2-slot Render-only buffer (exact SubmissionThread flush at 100 -> read in Present #101 ->
+        // reused at cur_seq=102): waits strictly on Present #101 (< cur_seq, 0 overlap stall with #102)
+        assert_eq!(select_staged_backward_wait(exact(100), 102, false), StagedBackwardWait::PresentSeq(101));
+        // 2-slot Render-only buffer with rare early off-SubmissionThread flush (prev=99, lagged=true,
+        // reused at cur_seq=101): covers Present #101 (never misses Frame #101!)
+        assert_eq!(select_staged_backward_wait(lagged(99), 101, false), StagedBackwardWait::PresentSeq(101));
+        // 3-slot Render buffer (delta=3): stays strictly < cur_seq
+        assert_eq!(select_staged_backward_wait(exact(100), 103, false), StagedBackwardWait::PresentSeq(102));
+        assert_eq!(select_staged_backward_wait(lagged(99), 102, false), StagedBackwardWait::PresentSeq(101));
+        // 3-slot Update+Render buffer:
+        // - exact flush at 100 -> read in Present #102 -> reused at cur_seq=102 or 103 -> Present #102
+        assert_eq!(select_staged_backward_wait(exact(100), 102, true), StagedBackwardWait::PresentSeq(102));
+        assert_eq!(select_staged_backward_wait(exact(100), 103, true), StagedBackwardWait::PresentSeq(102));
+        // - early lagged flush at 99 -> clamped to closed Present #cur_seq (101) before #102 completes,
+        //   then Present #102 once #102 completes
+        assert_eq!(select_staged_backward_wait(lagged(99), 101, true), StagedBackwardWait::PresentSeq(101));
+        assert_eq!(select_staged_backward_wait(lagged(99), 102, true), StagedBackwardWait::PresentSeq(102));
+        assert_eq!(select_staged_backward_wait(lagged(99), 103, true), StagedBackwardWait::PresentSeq(102));
     }
 
     #[test]
@@ -5758,5 +6018,224 @@ mod tests {
         assert_eq!(tls.get(1, 0x1000, 0x5000_0000), Some(42));
         assert_eq!(tls.get(1, 0x1000, 0x6000_0000), None);
         assert_eq!(tls.get(2, 0x1000, 0x5000_0000), None);
+    }
+
+    #[test]
+    fn warp_debug_staged_default_cross_queue_backward_wait_preserves_reader_data() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12CreateDevice, D3D12GetDebugInterface, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
+            D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_CORRUPTION,
+            D3D12_MESSAGE_SEVERITY_ERROR, D3D12_MESSAGE_SEVERITY_WARNING, ID3D12CommandQueue,
+            ID3D12Debug, ID3D12InfoQueue,
+        };
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        unsafe {
+            let mut dbg: Option<ID3D12Debug> = None;
+            let _ = D3D12GetDebugInterface(&mut dbg);
+            if let Some(d) = dbg {
+                d.EnableDebugLayer();
+            }
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().expect("WARP adapter");
+            let mut dev_opt: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev_opt).expect("WARP device");
+            let dev = dev_opt.expect("ID3D12Device");
+            let iq: Option<ID3D12InfoQueue> = dev.cast().ok();
+            if let Some(ref q) = iq {
+                q.ClearStoredMessages();
+            }
+
+            let mk_q = |ty| -> ID3D12CommandQueue {
+                let qd = D3D12_COMMAND_QUEUE_DESC {
+                    Type: ty,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                    Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                    NodeMask: 0,
+                };
+                dev.CreateCommandQueue(&qd).expect("CreateCommandQueue")
+            };
+            let q_direct = mk_q(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            let q_compute = mk_q(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            let q_copy = mk_q(D3D12_COMMAND_LIST_TYPE_COPY);
+
+            let f_direct: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("f_direct");
+            let f_compute: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("f_compute");
+            let f_copy: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("f_copy");
+
+            const SZ: u64 = 4096;
+            let dst_default = create_d3d_buffer(
+                &dev,
+                SZ,
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                false,
+            )
+            .expect("dst_default");
+            let src_a = create_d3d_buffer(
+                &dev,
+                SZ,
+                D3D12_HEAP_TYPE_UPLOAD,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                false,
+            )
+            .expect("src_a");
+            let src_b = create_d3d_buffer(
+                &dev,
+                SZ,
+                D3D12_HEAP_TYPE_UPLOAD,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                false,
+            )
+            .expect("src_b");
+            let rb1 = create_d3d_buffer(
+                &dev,
+                SZ,
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                false,
+            )
+            .expect("rb1");
+            let rb2 = create_d3d_buffer(
+                &dev,
+                SZ,
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                false,
+            )
+            .expect("rb2");
+
+            let fill_upload = |res: &ID3D12Resource, byte: u8| {
+                let mut mp: *mut c_void = std::ptr::null_mut();
+                res.Map(0, None, Some(&mut mp)).expect("map upload");
+                std::ptr::write_bytes(mp.cast::<u8>(), byte, SZ as usize);
+                res.Unmap(0, None);
+            };
+            fill_upload(&src_a, 0xAA);
+            fill_upload(&src_b, 0xBB);
+
+            let mk_cl = |ty| -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+                let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).expect("alloc");
+                let l: ID3D12GraphicsCommandList =
+                    dev.CreateCommandList(0, ty, &a, None).expect("cl");
+                (a, l)
+            };
+
+            // 1. Q_COPY_0 uploads Frame N payload (0xAA) -> DEFAULT | UAV
+            let (_a_c1, l_c1) = mk_cl(D3D12_COMMAND_LIST_TYPE_COPY);
+            l_c1.CopyBufferRegion(&dst_default, 0, &src_a, 0, SZ);
+            l_c1.Close().expect("close c1");
+            q_copy.ExecuteCommandLists(&[Some(l_c1.cast::<ID3D12CommandList>().unwrap())]);
+            q_copy.Signal(&f_copy, 1).expect("sig copy 1");
+
+            // 2. Q_DIRECT_0 & Q_COMPUTE_0 wait on Q_COPY_0 and read Frame N payload
+            let (_a_d1, l_d1) = mk_cl(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            l_d1.CopyBufferRegion(&rb1, 0, &dst_default, 0, SZ);
+            l_d1.Close().expect("close d1");
+            q_direct.Wait(&f_copy, 1).expect("direct wait copy 1");
+            q_direct.ExecuteCommandLists(&[Some(l_d1.cast::<ID3D12CommandList>().unwrap())]);
+            q_direct.Signal(&f_direct, 1).expect("sig direct 1");
+
+            let (_a_comp1, l_comp1) = mk_cl(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            l_comp1.Close().expect("close comp1");
+            q_compute.Wait(&f_copy, 1).expect("compute wait copy 1");
+            q_compute.ExecuteCommandLists(&[Some(l_comp1.cast::<ID3D12CommandList>().unwrap())]);
+            q_compute.Signal(&f_compute, 1).expect("sig compute 1");
+
+            // 3. Q_COPY_0 backward reader-queue waits on Q_DIRECT_0 & Q_COMPUTE_0 before overwriting
+            //    `dst_default` with Frame N+2 payload (0xBB) — exact cross-queue DAG emitted by
+            //    `UploadDmaRing::flush_open_batch`.
+            let (_a_c2, l_c2) = mk_cl(D3D12_COMMAND_LIST_TYPE_COPY);
+            l_c2.CopyBufferRegion(&dst_default, 0, &src_b, 0, SZ);
+            l_c2.Close().expect("close c2");
+            q_copy.Wait(&f_direct, 1).expect("copy wait direct 1");
+            q_copy.Wait(&f_compute, 1).expect("copy wait compute 1");
+            q_copy.ExecuteCommandLists(&[Some(l_c2.cast::<ID3D12CommandList>().unwrap())]);
+            q_copy.Signal(&f_copy, 2).expect("sig copy 2");
+
+            // 4. Q_DIRECT_0 waits on Q_COPY_0 and reads Frame N+2 payload (0xBB)
+            let (_a_d2, l_d2) = mk_cl(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            l_d2.CopyBufferRegion(&rb2, 0, &dst_default, 0, SZ);
+            l_d2.Close().expect("close d2");
+            q_direct.Wait(&f_copy, 2).expect("direct wait copy 2");
+            q_direct.ExecuteCommandLists(&[Some(l_d2.cast::<ID3D12CommandList>().unwrap())]);
+            q_direct.Signal(&f_direct, 2).expect("sig direct 2");
+
+            let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            assert!(!ev.is_null());
+            if f_direct.GetCompletedValue() < 2 {
+                f_direct.SetEventOnCompletion(2, HANDLE(ev)).expect("SetEventOnCompletion");
+                WaitForSingleObject(ev, 10_000);
+            }
+            CloseHandle(ev);
+            assert_eq!(f_direct.GetCompletedValue(), 2);
+
+            let check_rb = |res: &ID3D12Resource, expected: u8| {
+                let mut mp: *mut c_void = std::ptr::null_mut();
+                let r = D3D12_RANGE { Begin: 0, End: SZ as usize };
+                res.Map(0, Some(&r), Some(&mut mp)).expect("map rb");
+                let bytes = std::slice::from_raw_parts(mp.cast::<u8>(), SZ as usize);
+                assert!(
+                    bytes.iter().all(|&b| b == expected),
+                    "expected all bytes {expected:#x}, first mismatch: {:?}",
+                    bytes.iter().find(|&&b| b != expected)
+                );
+                let empty = D3D12_RANGE { Begin: 0, End: 0 };
+                res.Unmap(0, Some(&empty));
+            };
+            check_rb(&rb1, 0xAA);
+            check_rb(&rb2, 0xBB);
+
+            if let Some(ref q) = iq {
+                let n = q.GetNumStoredMessages();
+                let mut errs = Vec::new();
+                let mut buf = Vec::new();
+                for i in 0..n {
+                    let mut len = 0usize;
+                    if q.GetMessage(i, None, &mut len).is_ok() && len > 0 {
+                        buf.resize(len, 0);
+                        let mp = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if q.GetMessage(i, Some(mp), &mut len).is_ok() {
+                            let m = &*mp;
+                            if matches!(
+                                m.Severity,
+                                D3D12_MESSAGE_SEVERITY_CORRUPTION
+                                    | D3D12_MESSAGE_SEVERITY_ERROR
+                                    | D3D12_MESSAGE_SEVERITY_WARNING
+                            ) {
+                                let txt = String::from_utf8_lossy(std::slice::from_raw_parts(
+                                    m.pDescription,
+                                    m.DescriptionByteLength.saturating_sub(1),
+                                ))
+                                .into_owned();
+                                // Parallel `pipeline::tests` run `ReportLiveDeviceObjects` against
+                                // the process-wide WARP singleton device; ignore those RLDO lines.
+                                let is_rldo_summary = m.Severity == D3D12_MESSAGE_SEVERITY_WARNING
+                                    && (txt.trim_start().starts_with("Live ")
+                                        || txt.contains("ReportLiveDeviceObjects"));
+                                if !is_rldo_summary {
+                                    errs.push(txt);
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(errs.is_empty(), "D3D12 WARP Debug Layer reported errors/warnings: {errs:?}");
+            }
+        }
     }
 }

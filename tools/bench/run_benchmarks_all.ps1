@@ -1,45 +1,44 @@
 param(
-    [string]$OutRoot = ""
+    [string]$OutRoot = "",
+    [string]$GfxPreset = "series_x"
 )
 $ErrorActionPreference = "Stop"
 # Repo root = two levels up from this script (tools/bench -> tools -> <repo>).
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $runner = Join-Path $PSScriptRoot "run_teleport_run.ps1"
-$caps = "1.0,2.5,7.5,12.5,17.5,22.5,27.5,31.5,33.0"
-$moveRoute = Join-Path $RepoRoot "tools\routes\city_center_move.txt"
+$caps = "3.0,15.0,30.0"
 
+# Interim heavy open-world benchmark matrix (replaces legacy wall-facing city_center / indoor living_room
+# until Benchmark v2 1A deterministic 30s driving director lands; see docs/native/BENCHMARK_V2_1A_DESIGN.md).
 $jobs = @(
-    # 1. Living room (living_room preset: PROF=0 x2 + PROF=1 x1 with corrected ExecuteIndirect count)
-    @{ Name = "lr_prof0_r1";         Preset = "living_room";      Prof = "0"; Caps = "";    Route = "" },
-    @{ Name = "lr_prof0_r2";         Preset = "living_room";      Prof = "0"; Caps = $caps; Route = "" },
-    @{ Name = "lr_prof1";            Preset = "living_room";      Prof = "1"; Caps = $caps; Route = "" },
+    # 1. Downtown Commercial Avenue Night (real playtest 43-47 fps load: traffic headlights, neon palms, peds, local-light volumetrics)
+    @{ Name = "downtown_night_ave_prof0";        Preset = "downtown_night_ave";       Prof = "0"; Caps = $caps; Route = "" },
+    @{ Name = "downtown_night_ave_prof1";        Preset = "downtown_night_ave";       Prof = "1"; Caps = "";    Route = "" },
 
-    # 2. A1 Standing: keys_stop_corner (30s steady window)
-    @{ Name = "keys_prof0_r1";       Preset = "keys_stop_corner"; Prof = "0"; Caps = "";    Route = "" },
-    @{ Name = "keys_prof0_r2";       Preset = "keys_stop_corner"; Prof = "0"; Caps = $caps; Route = "" },
-    @{ Name = "keys_prof1";          Preset = "keys_stop_corner"; Prof = "1"; Caps = $caps; Route = "" },
+    # 2. Downtown Commercial Avenue Rainstorm Night (wet reflections + puddles + rain + night local lights)
+    @{ Name = "downtown_night_rain_prof0";       Preset = "downtown_night_rain";      Prof = "0"; Caps = $caps; Route = "" },
+    @{ Name = "downtown_night_rain_prof1";       Preset = "downtown_night_rain";      Prof = "1"; Caps = "";    Route = "" },
 
-    # 3. A2 Standing: city_center (30s steady window)
-    @{ Name = "city_stand_prof0_r1"; Preset = "city_center";      Prof = "0"; Caps = "";    Route = "" },
-    @{ Name = "city_stand_prof0_r2"; Preset = "city_center";      Prof = "0"; Caps = $caps; Route = "" },
-    @{ Name = "city_stand_prof1";    Preset = "city_center";      Prof = "1"; Caps = $caps; Route = "" },
+    # 3. Bayside Waterfront Dusk/Night (water reflections + warm light sea + lit skyline)
+    @{ Name = "bayside_waterfront_dusk_prof0";   Preset = "bayside_waterfront_dusk";  Prof = "0"; Caps = $caps; Route = "" },
+    @{ Name = "bayside_waterfront_dusk_prof1";   Preset = "bayside_waterfront_dusk";  Prof = "1"; Caps = "";    Route = "" },
 
-    # 4. B Moving: city_center + city_center_move.txt (30s street run + 360-deg camera pan)
-    @{ Name = "city_move_prof0_r1";  Preset = "city_center";      Prof = "0"; Caps = "";    Route = $moveRoute },
-    @{ Name = "city_move_prof0_r2";  Preset = "city_center";      Prof = "0"; Caps = $caps; Route = $moveRoute },
-    @{ Name = "city_move_prof1";     Preset = "city_center";      Prof = "1"; Caps = $caps; Route = $moveRoute }
+    # 4. Peacock Bay Highway Overlook (multi-lane viaduct traffic + dense foliage + downtown skyline)
+    @{ Name = "peacock_highway_overlook_prof0";  Preset = "peacock_highway_overlook"; Prof = "0"; Caps = $caps; Route = "" },
+    @{ Name = "peacock_highway_overlook_prof1";  Preset = "peacock_highway_overlook"; Prof = "1"; Caps = "";    Route = "" }
 )
 
 foreach ($j in $jobs) {
     Write-Host "=================================================================="
-    Write-Host ">>> Benchmark Run: $($j.Name) (preset=$($j.Preset), PROF=$($j.Prof))"
+    Write-Host ">>> Heavy Benchmark Run: $($j.Name) (preset=$($j.Preset), GfxPreset=$GfxPreset, PROF=$($j.Prof))"
     Write-Host "=================================================================="
     $p = @{
         RunName         = $j.Name
         Teleport        = $j.Preset
+        GfxPreset       = $GfxPreset
         PrintPos        = "1"
-        ProfAfterSettle = "2.0:30.0"
-        ExitAfterSettle = "34.2"
+        ProfAfterSettle = "2.0:32.0"
+        ExitAfterSettle = "34.0"
         ProfileOn       = $j.Prof
         MaxSeconds      = 200
     }
@@ -48,4 +47,4 @@ foreach ($j in $jobs) {
     if ($OutRoot -ne "")  { $p["OutRoot"]        = $OutRoot }
     & $runner @p
 }
-Write-Host "=== ALL 12 BENCHMARK RUNS SUCCEEDED ==="
+Write-Host "=== ALL HEAVY BENCHMARK RUNS SUCCEEDED ==="

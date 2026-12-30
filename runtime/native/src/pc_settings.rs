@@ -365,6 +365,8 @@ pub struct PcSettingsV2 {
     pub frame_generation: FrameGenSettings,
     /// `nvidia.reflex`: off / on / boost.
     pub reflex: Option<ReflexMode>,
+    /// Unified low-latency mode (`low_latency.mode`): 0=off, 1=reflex, 2=reflex_boost, 3=antilag2, 4=xell.
+    pub low_latency_mode: Option<u32>,
     /// `nvidia.dlss_preset`: default / j / k / l / m.
     pub dlss_preset: Option<DlssPreset>,
     pub graphics: GraphicsSettings,
@@ -379,6 +381,7 @@ impl Default for PcSettingsV2 {
             upscaling: UpscalingSettings::default(),
             frame_generation: FrameGenSettings::default(),
             reflex: None,
+            low_latency_mode: None,
             dlss_preset: None,
             graphics: GraphicsSettings::default(),
             osd: OsdSettings::default(),
@@ -728,6 +731,7 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
                 "native_taa" | "taa2" | "native" | "off" => Some(UpscaleMode::Taa2),
                 "fsr3" | "fsr" | "fsr31" | "fsr3.1" | "fsr4" => Some(UpscaleMode::Fsr),
                 "dlss" | "dlaa" => Some(UpscaleMode::Dlss),
+                "xess" | "xess2" | "xess3" | "xess_sr" | "xess-sr" => Some(UpscaleMode::Xess),
                 _ => None,
             };
         }
@@ -761,9 +765,33 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
     if let Some(nv) = root.get("nvidia") {
         if let Some(s) = nv.get("reflex").and_then(JsonVal::as_str) {
             cfg.reflex = ReflexMode::parse(s);
+            if let Some(r) = cfg.reflex {
+                cfg.low_latency_mode = Some(r as u32);
+            }
         }
         if let Some(s) = nv.get("dlss_preset").and_then(JsonVal::as_str) {
             cfg.dlss_preset = DlssPreset::parse(s);
+        }
+    }
+
+    if let Some(ll) = root.get("low_latency") {
+        if let Some(s) = ll.get("mode").and_then(JsonVal::as_str) {
+            let parsed = match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+                "off" | "0" | "none" => Some(0u32),
+                "reflex" | "reflex_on" | "1" => Some(1u32),
+                "reflex_boost" | "boost" | "2" => Some(2u32),
+                "antilag2" | "anti_lag_2" | "al2" | "3" => Some(3u32),
+                "xell" | "intel_xell" | "4" => Some(4u32),
+                _ => None,
+            };
+            if let Some(m) = parsed {
+                cfg.low_latency_mode = Some(m);
+                cfg.reflex = match m {
+                    1 => Some(ReflexMode::On),
+                    2 => Some(ReflexMode::Boost),
+                    _ => None,
+                };
+            }
         }
     }
 
@@ -1169,6 +1197,17 @@ pub fn serialize_settings_json(cfg: &PcSettingsV2) -> String {
         s.push_str("  \"nvidia\": {\n");
         push_kv_list(&mut s, "    ", &nv);
         s.push_str("  },\n");
+    }
+
+    // low_latency (written for cross-vendor Anti-Lag 2 / Intel XeLL; Reflex also mirrors nvidia.reflex)
+    if let Some(ll) = cfg.low_latency_mode {
+        if ll == 3 || ll == 4 {
+            let mode_str = if ll == 3 { "antilag2" } else { "xell" };
+            let ll_kv = vec![("mode".to_string(), json_str_lit(mode_str))];
+            s.push_str("  \"low_latency\": {\n");
+            push_kv_list(&mut s, "    ", &ll_kv);
+            s.push_str("  },\n");
+        }
     }
 
     // graphics
@@ -1979,6 +2018,11 @@ pub fn reflex_mode_from_settings() -> Option<ReflexMode> {
     active_settings().reflex
 }
 
+pub fn low_latency_mode_from_settings() -> Option<u32> {
+    let cfg = active_settings();
+    cfg.low_latency_mode.or_else(|| cfg.reflex.map(|r| r as u32))
+}
+
 pub fn dlss_preset_from_settings() -> Option<DlssPreset> {
     active_settings().dlss_preset
 }
@@ -2586,7 +2630,7 @@ unsafe fn apply_single_cfg_to_raw(settings: *mut u8, cfg: &PcSettingsV2) {
 // Phase 3: Cross-DLL C-ABI, Live Apply Queue, 15s Rollback & DXGI VRAM Budget
 // =============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 6;
+pub const PC_SETTINGS_CABI_VER: u32 = 7;
 
 pub const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 pub const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
@@ -2616,11 +2660,11 @@ pub struct PcSettingsFlatC {
     pub heat_haze: u8, // 0=Off, 1=On (default 1 = Series X original)
     pub _pad_disp: u8,
     // Upscaling, Frame Generation & Preset (6)
-    pub upscale_mode: u32,      // `UpscaleMode`: 0=Taa2, 1=Fsr, 2=Dlss
+    pub upscale_mode: u32,      // `UpscaleMode`: 0=Taa2, 1=Fsr, 2=Dlss, 3=Xess
     pub upscale_quality: u32,   // 0=NativeAa..5=Custom
     pub render_scale_pct: u32,  // 50..=100
     pub fsr_sharpness_pct: u32, // 0..=100
-    pub frame_gen_mode: u32,    // `FrameGenMode`: 0=Off (default), 1=Fsr3Fg, 2..=6=DLSS-G x2..x6
+    pub frame_gen_mode: u32,    // `FrameGenMode`: 0=Off, 1=Fsr3Fg, 2..=6=DLSS-G x2..x6, 7..=9=XeFG x2..x4
     pub preset_id: u32,         // 0=Custom, 1=Low, 2=Med, 3=HighSeriesX, 4=Ultra
     // Antialiasing & Sharpen (4)
     pub taa_quality: i32,
@@ -2715,8 +2759,8 @@ pub struct PcSettingsFlatC {
     pub exp_slod4: f32,
     pub exp_small_cull: f32,
     pub exp_max_upgrades: i32,
-    // NVIDIA Streamline (2; defaults Off / Default)
-    pub reflex_mode: u32, // `ReflexMode`: 0=Off, 1=On, 2=On+Boost
+    // Low Latency & DLSS Preset (2; defaults Off / Default)
+    pub reflex_mode: u32, // Unified Low Latency: 0=Off, 1=ReflexOn, 2=ReflexBoost, 3=AntiLag2, 4=XeLL
     pub dlss_preset: u32, // `DlssPreset`: 0=Default, 1=J, 2=K, 3=L, 4=M
 }
 
@@ -2746,7 +2790,7 @@ pub struct PcSettingsRuntimeStatusC {
     pub _pad_ffx_ver: [u8; 2],
     pub fsr_ver_str: [u8; 16],
     pub fg_ver_str: [u8; 16],
-    // NVIDIA Streamline runtime status (8 bytes -> total 92 bytes, 4B aligned)
+    // NVIDIA Streamline runtime status (8 bytes)
     pub is_nvidia_gpu: u8,
     pub dlss_available: u8,
     pub dlssg_available: u8,
@@ -2755,6 +2799,20 @@ pub struct PcSettingsRuntimeStatusC {
     pub dlssg_unavail_reason: u8, // `streamline::Unavail` for DLSS-G (incl. 6=HagsDisabled)
     pub dlssg_max_generated: u8,
     pub dlssg_vsync_supported: u8,
+    // Intel XeSS 3 & AMD Anti-Lag 2 runtime status (+44 bytes -> total 136 bytes, 4B aligned)
+    pub is_amd_gpu: u8,
+    pub is_intel_gpu: u8,
+    pub xess_sr_available: u8,
+    pub xefg_available: u8,
+    pub xess_sr_unavail_reason: u8,
+    pub xefg_unavail_reason: u8,
+    pub xefg_max_interpolated: u8,
+    pub xell_available: u8,
+    pub antilag2_available: u8,
+    pub antilag2_unavail_reason: u8,
+    pub _pad_tri_vendor: [u8; 2],
+    pub xess_ver_str: [u8; 16],
+    pub xefg_ver_str: [u8; 16],
 }
 
 fn encode_cstr_fixed_16(s: &str) -> [u8; 16] {
@@ -2794,14 +2852,14 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         _pad_aa: [0; 2],
         taa_sharpen_intensity: 1.0,
         global_illumination_quality: 1,
-        ambient_lighting_quality: 2,
-        lighting_quality: 2,
-        timecycle_quality: 2,
+        ambient_lighting_quality: 1,
+        lighting_quality: 1,
+        timecycle_quality: 1,
         csm_quality: 2,
         loc_shad_quality: 2,
         soft_shad: 2,
-        ss_shad_quality: 0.5,
-        world_height_shad_quality: 0.5,
+        ss_shad_quality: 0.0,
+        world_height_shad_quality: 0.0,
         grass_shad: 1,
         alpha_shad_quality: 1,
         alpha_tinted_shad: 1,
@@ -2811,7 +2869,7 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         rt_dir_shad: 0,
         rt_loc_shad: 0,
         bvh_quality: 2,
-        reflection_quality: 2,
+        reflection_quality: 0,
         mirror_quality: 2,
         water_lighting_quality: 2,
         water_reflection_res_x: 512,
@@ -2823,14 +2881,14 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         volumetrics_raymarch_quality: 1,
         volumetrics_raymarch_res_unclamped: 0,
         _pad_vol: [0; 3],
-        particle_quality: 2,
+        particle_quality: 1,
         particle_lighting_quality: 2,
         texture_streaming_quality: 1,
         anisotropic_filtering: 0, // GameDefault
-        ped_prop_max_texture_quality: 2,
+        ped_prop_max_texture_quality: 3,
         vehicle_max_texture_quality: 3,
         vehicle_hd_count: 2,
-        weapon_max_texture_quality: 2,
+        weapon_max_texture_quality: 1,
         manual_mip_bias: 0.0,
         tex_lod_scale_global: 1.0,
         lod_scale: 1.0,
@@ -2858,18 +2916,18 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         motion_blur_scale: 1.0,
         motion_blur_limit: 16.0,
         lens_flares_res_div_exp: 2,
-        exp_mat_high: 1.0,
-        exp_mat_med: 1.0,
+        exp_mat_high: 0.25,
+        exp_mat_med: 0.50,
         exp_mat_low: 1.0,
         exp_buildings: 1.0,
         exp_objects: 1.0,
         exp_hd: 1.0,
         exp_orphan_hd: 1.0,
-        exp_lod: 1.0,
-        exp_slod1: 1.0,
-        exp_slod2: 1.0,
-        exp_slod3: 1.0,
-        exp_slod4: 1.0,
+        exp_lod: 2.0,
+        exp_slod1: 4.0,
+        exp_slod2: 8.0,
+        exp_slod3: 16.0,
+        exp_slod4: 32.0,
         exp_small_cull: 1.0,
         exp_max_upgrades: 5,
         reflex_mode: 0,
@@ -3077,8 +3135,21 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
         .unwrap_or_else(crate::framegen::requested_mode);
     f.frame_gen_mode = fg_m as u32;
     f.reflex_mode = cfg
-        .reflex
-        .unwrap_or_else(crate::streamline::requested_reflex_mode) as u32;
+        .low_latency_mode
+        .or_else(|| cfg.reflex.map(|r| r as u32))
+        .unwrap_or_else(|| {
+            let rx = crate::streamline::requested_reflex_mode() as u32;
+            if rx != 0 {
+                rx
+            } else if crate::antilag2::is_active() {
+                3
+            } else if crate::xess::is_intel_gpu() && crate::xess::xell_active() {
+                4
+            } else {
+                0
+            }
+        })
+        .min(4);
     f.dlss_preset = cfg
         .dlss_preset
         .unwrap_or_else(crate::streamline::requested_dlss_preset) as u32;
@@ -3181,12 +3252,12 @@ pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.osd_enabled = u8::from(f.osd_enabled != 0);
     f.osd_mode = f.osd_mode.min(1);
     f.heat_haze = u8::from(f.heat_haze != 0);
-    f.upscale_mode = f.upscale_mode.min(2);
+    f.upscale_mode = f.upscale_mode.min(3);
     f.upscale_quality = f.upscale_quality.min(5);
     f.render_scale_pct = f.render_scale_pct.clamp(50, 100); // NO >100% SSAA
     f.fsr_sharpness_pct = f.fsr_sharpness_pct.min(100);
-    f.frame_gen_mode = f.frame_gen_mode.min(6);
-    f.reflex_mode = f.reflex_mode.min(2);
+    f.frame_gen_mode = f.frame_gen_mode.min(9);
+    f.reflex_mode = f.reflex_mode.min(4);
     f.dlss_preset = f.dlss_preset.min(4);
     f.preset_id = f.preset_id.min(4);
     f.taa_quality = f.taa_quality.clamp(1, 2);
@@ -3200,8 +3271,8 @@ pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.csm_quality = f.csm_quality.clamp(0, 3);
     f.loc_shad_quality = f.loc_shad_quality.clamp(0, 3);
     f.soft_shad = f.soft_shad.clamp(0, 3);
-    f.ss_shad_quality = if f.ss_shad_quality.is_finite() { f.ss_shad_quality.clamp(0.0, 1.0) } else { 0.5 };
-    f.world_height_shad_quality = if f.world_height_shad_quality.is_finite() { f.world_height_shad_quality.clamp(0.0, 1.0) } else { 0.5 };
+    f.ss_shad_quality = if f.ss_shad_quality.is_finite() { f.ss_shad_quality.clamp(0.0, 1.0) } else { 0.0 };
+    f.world_height_shad_quality = if f.world_height_shad_quality.is_finite() { f.world_height_shad_quality.clamp(0.0, 1.0) } else { 0.0 };
     f.grass_shad = f.grass_shad.clamp(0, 2);
     f.alpha_shad_quality = f.alpha_shad_quality.clamp(0, 2);
     f.alpha_tinted_shad = u8::from(f.alpha_tinted_shad != 0);
@@ -3253,20 +3324,20 @@ pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.motion_blur_scale = if f.motion_blur_scale.is_finite() { f.motion_blur_scale.clamp(0.0, 4.0) } else { 1.0 };
     f.motion_blur_limit = if f.motion_blur_limit.is_finite() { f.motion_blur_limit.clamp(8.0, 32.0) } else { 16.0 };
     f.lens_flares_res_div_exp = f.lens_flares_res_div_exp.clamp(0, 8);
-    let cf = |x: f32, lo: f32, hi: f32| if x.is_finite() { x.clamp(lo, hi) } else { 1.0 };
-    f.exp_mat_high = cf(f.exp_mat_high, 0.1, 100.0);
-    f.exp_mat_med = cf(f.exp_mat_med, 0.1, 100.0);
-    f.exp_mat_low = cf(f.exp_mat_low, 1.0, 100.0);
-    f.exp_buildings = cf(f.exp_buildings, 1.0, 100.0);
-    f.exp_objects = cf(f.exp_objects, 1.0, 100.0);
-    f.exp_hd = cf(f.exp_hd, 1.0, 100.0);
-    f.exp_orphan_hd = cf(f.exp_orphan_hd, 1.0, 100.0);
-    f.exp_lod = cf(f.exp_lod, 1.0, 100.0);
-    f.exp_slod1 = cf(f.exp_slod1, 1.0, 100.0);
-    f.exp_slod2 = cf(f.exp_slod2, 1.0, 100.0);
-    f.exp_slod3 = cf(f.exp_slod3, 1.0, 100.0);
-    f.exp_slod4 = cf(f.exp_slod4, 1.0, 100.0);
-    f.exp_small_cull = cf(f.exp_small_cull, 1.0, 100.0);
+    let cf = |x: f32, lo: f32, hi: f32, def: f32| if x.is_finite() { x.clamp(lo, hi) } else { def };
+    f.exp_mat_high = cf(f.exp_mat_high, 0.1, 100.0, 0.25);
+    f.exp_mat_med = cf(f.exp_mat_med, 0.1, 100.0, 0.50);
+    f.exp_mat_low = cf(f.exp_mat_low, 1.0, 100.0, 1.0);
+    f.exp_buildings = cf(f.exp_buildings, 1.0, 100.0, 1.0);
+    f.exp_objects = cf(f.exp_objects, 1.0, 100.0, 1.0);
+    f.exp_hd = cf(f.exp_hd, 1.0, 100.0, 1.0);
+    f.exp_orphan_hd = cf(f.exp_orphan_hd, 1.0, 100.0, 1.0);
+    f.exp_lod = cf(f.exp_lod, 1.0, 100.0, 2.0);
+    f.exp_slod1 = cf(f.exp_slod1, 1.0, 100.0, 4.0);
+    f.exp_slod2 = cf(f.exp_slod2, 1.0, 100.0, 8.0);
+    f.exp_slod3 = cf(f.exp_slod3, 1.0, 100.0, 16.0);
+    f.exp_slod4 = cf(f.exp_slod4, 1.0, 100.0, 32.0);
+    f.exp_small_cull = cf(f.exp_small_cull, 1.0, 100.0, 1.0);
     f.exp_max_upgrades = f.exp_max_upgrades.clamp(5, 10);
 }
 
@@ -3293,8 +3364,12 @@ pub fn flat_to_settings_v2(flat: &PcSettingsFlatC, defaults: &PcSettingsFlatC) -
     cfg.upscaling.fsr_sharpness_pct = Some(flat.fsr_sharpness_pct);
     cfg.frame_generation.mode =
         Some(FrameGenMode::from_u32(flat.frame_gen_mode).as_str().to_string());
-    cfg.reflex = (flat.reflex_mode != defaults.reflex_mode)
-        .then(|| ReflexMode::from_u32(flat.reflex_mode));
+    cfg.low_latency_mode = (flat.reflex_mode != defaults.reflex_mode).then_some(flat.reflex_mode);
+    cfg.reflex = match flat.reflex_mode {
+        1 => Some(ReflexMode::On),
+        2 => Some(ReflexMode::Boost),
+        _ => None,
+    };
     cfg.dlss_preset = (flat.dlss_preset != defaults.dlss_preset)
         .then(|| DlssPreset::from_u32(flat.dlss_preset));
 
@@ -3485,18 +3560,28 @@ pub fn estimate_vram_delta_mb(draft: &PcSettingsFlatC, baseline: &PcSettingsFlat
 /// Resolution-aware VRAM estimate for Frame Generation:
 /// - AMD FSR FG (`1`): ~120 MiB
 /// - NVIDIA DLSS-G (`2..=6`): Streamline 2.14 empirical table (~272 MiB @ 1080p, ~489 MiB @ 1440p, ~725 MiB @ 4K).
+/// - Intel XeSS-FG (`7..=9`): ~220 MiB @ 1080p, ~360 MiB @ 1440p, ~580 MiB @ 4K.
 fn estimate_fg_vram_mb(fg_mode: u32, width: u32, height: u32) -> f32 {
+    let px = u64::from(width) * u64::from(height);
     match fg_mode {
         0 => 0.0,
         1 => 120.0,
-        _ => {
-            let px = u64::from(width) * u64::from(height);
+        2..=6 => {
             if px <= 1920 * 1080 {
                 272.0
             } else if px <= 2560 * 1440 {
                 489.0
             } else {
                 725.0
+            }
+        }
+        _ => {
+            if px <= 1920 * 1080 {
+                220.0
+            } else if px <= 2560 * 1440 {
+                360.0
+            } else {
+                580.0
             }
         }
     }
@@ -3988,22 +4073,33 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     }
     clamp_flat_safety(&mut flat);
 
-    // If FSR DLLs are unavailable, honestly fall back to native TAA2.
+    // If FSR / DLSS / XeSS DLLs are unavailable, honestly fall back to native TAA2.
     if flat.upscale_mode == 1 && !crate::fsr::is_available() {
         flat.upscale_mode = 0;
     }
     if flat.upscale_mode == 2 && !streamline::selectable(NvFeature::Dlss).0 {
         flat.upscale_mode = 0;
     }
-    // If AMD FFX Frame Generation is unavailable (missing DLL, WARP, 4K no UI split, init fail),
-    // honestly force OFF with zero fake/duplicate frames.
+    if flat.upscale_mode == 3 && !crate::xess::selectable_sr().0 {
+        flat.upscale_mode = 0;
+    }
+    // If requested Frame Generation backend is unavailable, honestly force OFF with zero fake frames.
     if flat.frame_gen_mode == 1 && !crate::framegen::is_available() {
         flat.frame_gen_mode = 0;
     }
-    if flat.frame_gen_mode >= 2 && !streamline::selectable(NvFeature::DlssFrameGen).0 {
+    if (2..=6).contains(&flat.frame_gen_mode) && !streamline::selectable(NvFeature::DlssFrameGen).0 {
         flat.frame_gen_mode = 0;
     }
-    if flat.reflex_mode != 0 && !streamline::selectable(NvFeature::Reflex).0 {
+    if (7..=9).contains(&flat.frame_gen_mode) && !crate::xess::selectable_fg().0 {
+        flat.frame_gen_mode = 0;
+    }
+    if (1..=2).contains(&flat.reflex_mode) && !streamline::selectable(NvFeature::Reflex).0 {
+        flat.reflex_mode = 0;
+    }
+    if flat.reflex_mode == 3 && !crate::antilag2::selectable().0 {
+        flat.reflex_mode = 0;
+    }
+    if flat.reflex_mode == 4 && !crate::xess::selectable_xell_standalone().0 {
         flat.reflex_mode = 0;
     }
 
@@ -4060,9 +4156,15 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     );
     crate::osd::set_visible(flat.osd_enabled != 0, "settings_ui");
 
-    // Apply live Frame Generation, Reflex, and DLSS preset immediately (zero restart required).
+    // Apply live Frame Generation, Low Latency (Reflex / Anti-Lag 2 / XeLL), and DLSS preset immediately.
     crate::framegen::set_live_mode(FrameGenMode::from_u32(flat.frame_gen_mode));
-    streamline::set_live_reflex_mode(ReflexMode::from_u32(flat.reflex_mode));
+    streamline::set_live_reflex_mode(match flat.reflex_mode {
+        1 => ReflexMode::On,
+        2 => ReflexMode::Boost,
+        _ => ReflexMode::Off,
+    });
+    crate::antilag2::set_live_enabled(flat.reflex_mode == 3);
+    crate::xess::set_live_xell_standalone(flat.reflex_mode == 4);
     streamline::set_live_dlss_preset(DlssPreset::from_u32(flat.dlss_preset));
 
     // Update live FSR / DLSS / render scale config
@@ -4220,6 +4322,12 @@ pub fn c_abi_query_status(
     let (dlss_ok, nv_reason) = streamline::selectable(NvFeature::Dlss);
     let (dlssg_ok, dlssg_reason) = streamline::selectable(NvFeature::DlssFrameGen);
     let (reflex_ok, _) = streamline::selectable(NvFeature::Reflex);
+    let (xess_sr_ok, xess_sr_reason) = crate::xess::selectable_sr();
+    let (xefg_ok, xefg_reason) = crate::xess::selectable_fg();
+    let (xell_ok, _) = crate::xess::selectable_xell_standalone();
+    let (al2_ok, al2_reason) = crate::antilag2::selectable();
+    let xess_ver_name = if xess_sr_ok { crate::xess::sr_version_str() } else { String::new() };
+    let xefg_ver_name = if xefg_ok { crate::xess::fg_version_str() } else { String::new() };
     let st = PcSettingsRuntimeStatusC {
         abi_version: PC_SETTINGS_CABI_VER,
         struct_size: std::mem::size_of::<PcSettingsRuntimeStatusC>() as u32,
@@ -4252,6 +4360,19 @@ pub fn c_abi_query_status(
         dlssg_unavail_reason: dlssg_reason as u8,
         dlssg_max_generated: streamline::dlssg_max_generated().min(5) as u8,
         dlssg_vsync_supported: u8::from(streamline::dlssg_vsync_supported()),
+        is_amd_gpu: u8::from(crate::antilag2::is_amd_gpu()),
+        is_intel_gpu: u8::from(crate::xess::is_intel_gpu()),
+        xess_sr_available: u8::from(xess_sr_ok),
+        xefg_available: u8::from(xefg_ok),
+        xess_sr_unavail_reason: xess_sr_reason as u8,
+        xefg_unavail_reason: xefg_reason as u8,
+        xefg_max_interpolated: crate::xess::xefg_max_interpolated().min(3) as u8,
+        xell_available: u8::from(xell_ok),
+        antilag2_available: u8::from(al2_ok),
+        antilag2_unavail_reason: al2_reason as u8,
+        _pad_tri_vendor: [0; 2],
+        xess_ver_str: encode_cstr_fixed_16(&xess_ver_name),
+        xefg_ver_str: encode_cstr_fixed_16(&xefg_ver_name),
     };
     unsafe { *out_status = st };
     1
@@ -4361,10 +4482,36 @@ mod tests {
         assert_eq!(estimate_vram_delta_mb(&flat, &defs), 120);
         flat.frame_gen_mode = 99;
         clamp_flat_safety(&mut flat);
-        assert_eq!(flat.frame_gen_mode, 6);
+        assert_eq!(flat.frame_gen_mode, 9);
         flat.frame_gen_mode = 1;
         let back = flat_to_settings_v2(&flat, &defs);
         assert_eq!(back.frame_generation.mode.as_deref(), Some("fsr3_fg"));
+
+        // Intel XeSS 3 + XeFG x2..x4 + AMD Anti-Lag 2 + Intel XeLL roundtrip & live apply.
+        let mut x = defs;
+        x.width = 2560;
+        x.height = 1440;
+        x.upscale_mode = 3; // XeSS
+        x.frame_gen_mode = 7; // XeFG x2
+        x.reflex_mode = 3; // Anti-Lag 2
+        let xjson = serialize_settings_json(&flat_to_settings_v2(&x, &defs));
+        assert!(xjson.contains("\"mode\": \"xess\""));
+        assert!(xjson.contains("\"mode\": \"xefg_x2\""));
+        assert!(xjson.contains("\"mode\": \"antilag2\""));
+        let (xp, _) = parse_settings_json(&xjson).expect("xess+al2 json must parse");
+        let xf = settings_v2_to_flat(&xp, &defs);
+        assert_eq!((xf.upscale_mode, xf.frame_gen_mode, xf.reflex_mode), (3, 7, 3));
+        assert!(!compute_restart_required(&xf, &defs));
+        assert_eq!(estimate_vram_delta_mb(&xf, &defs), 360);
+
+        x.frame_gen_mode = 9; // XeFG x4
+        x.reflex_mode = 4; // Intel XeLL
+        let xjson4 = serialize_settings_json(&flat_to_settings_v2(&x, &defs));
+        assert!(xjson4.contains("\"mode\": \"xefg_x4\""));
+        assert!(xjson4.contains("\"mode\": \"xell\""));
+        let (xp4, _) = parse_settings_json(&xjson4).expect("xefg4+xell json must parse");
+        let xf4 = settings_v2_to_flat(&xp4, &defs);
+        assert_eq!((xf4.frame_gen_mode, xf4.reflex_mode), (9, 4));
     }
 
     #[test]
@@ -4811,8 +4958,8 @@ mod tests {
 
     #[test]
     fn runtime_status_cabi_layout_and_fixed_cstr() {
-        assert_eq!(PC_SETTINGS_CABI_VER, 6);
-        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 92);
+        assert_eq!(PC_SETTINGS_CABI_VER, 7);
+        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 136);
         let b = encode_cstr_fixed_16("4.1.2");
         assert_eq!(&b[..6], b"4.1.2\0");
         let long = encode_cstr_fixed_16("12345678901234567890");
@@ -4944,5 +5091,60 @@ mod tests {
         assert_eq!(reloaded.display.heat_haze, Some(true));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn series_x_defaults_flat_matches_csettings_orig_117_and_persists_zero_diff() {
+        let defs = series_x_defaults_flat();
+        assert_eq!(defs.ambient_lighting_quality, 1);
+        assert_eq!(defs.lighting_quality, 1);
+        assert_eq!(defs.timecycle_quality, 1);
+        assert_eq!(defs.ss_shad_quality, 0.0);
+        assert_eq!(defs.world_height_shad_quality, 0.0);
+        assert_eq!(defs.reflection_quality, 0);
+        assert_eq!(defs.particle_quality, 1);
+        assert_eq!(defs.ped_prop_max_texture_quality, 3);
+        assert_eq!(defs.weapon_max_texture_quality, 1);
+        assert_eq!(defs.exp_mat_high, 0.25);
+        assert_eq!(defs.exp_mat_med, 0.50);
+        assert_eq!(defs.exp_lod, 2.0);
+        assert_eq!(defs.exp_slod1, 4.0);
+        assert_eq!(defs.exp_slod2, 8.0);
+        assert_eq!(defs.exp_slod3, 16.0);
+        assert_eq!(defs.exp_slod4, 32.0);
+
+        // NaN safety fallbacks restore exact Xbox Series X defaults rather than legacy guesses.
+        let mut nan_flat = defs;
+        nan_flat.ss_shad_quality = f32::NAN;
+        nan_flat.world_height_shad_quality = f32::NAN;
+        nan_flat.exp_mat_high = f32::NAN;
+        nan_flat.exp_mat_med = f32::NAN;
+        nan_flat.exp_lod = f32::NAN;
+        nan_flat.exp_slod1 = f32::NAN;
+        nan_flat.exp_slod2 = f32::NAN;
+        nan_flat.exp_slod3 = f32::NAN;
+        nan_flat.exp_slod4 = f32::NAN;
+        clamp_flat_safety(&mut nan_flat);
+        assert_eq!(nan_flat, defs);
+
+        // Unmodified defaults persist zero graphics/expert overrides.
+        let v2 = flat_to_settings_v2(&defs, &defs);
+        assert_eq!(v2.display.heat_haze, Some(true));
+        assert_eq!(v2.graphics.ambient_lighting_quality, None);
+        assert_eq!(v2.graphics.lighting_quality, None);
+        assert_eq!(v2.graphics.timecycle_quality, None);
+        assert_eq!(v2.graphics.ss_shad_quality, None);
+        assert_eq!(v2.graphics.world_height_shad_quality, None);
+        assert_eq!(v2.graphics.reflection_quality, None);
+        assert_eq!(v2.graphics.particle_quality, None);
+        assert_eq!(v2.graphics.ped_prop_max_texture_quality, None);
+        assert_eq!(v2.graphics.weapon_max_texture_quality, None);
+        assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_mat_high, None);
+        assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_mat_med, None);
+        assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_lod, None);
+        assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_slod1, None);
+        assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_slod2, None);
+        assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_slod3, None);
+        assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_slod4, None);
     }
 }

@@ -20,7 +20,8 @@
 
 SamplerState g_linear_clamp : register(s0, space0);
 
-groupshared uint gs_disocc_accum[2]; // [0] = total weight (2047/thread), [1] = disoccluded weight
+groupshared uint   gs_disocc_accum[2]; // [0] = total weight (2047/thread), [1] = disoccluded weight
+groupshared float3 gs_rad[8][8];       // Cached center_rad for zero-tex-load Pass 3 3x3 moments
 
 static inline Texture2D<float4> rage_tex2d_f4(uint table_base_bytes, uint slot)
 {
@@ -55,10 +56,7 @@ static inline float3 decode_probe_normal8(uint packed)
         float((packed >> 16) & 255u));
     n = mad(n, 0.007843137718737125f, -1.0f);
     float inv_len = rsqrt(dot3_mad(n, n));
-    return float3(
-        (n.x == 0.0f) ? 0.0f : (n.x * inv_len),
-        (n.y == 0.0f) ? 0.0f : (n.y * inv_len),
-        (n.z == 0.0f) ? 0.0f : (n.z * inv_len));
+    return n * inv_len;
 }
 
 // Duff et al. orthonormal basis around unit normal N (matching RAGE convention)
@@ -66,9 +64,9 @@ static inline void build_probe_onb(float3 n, out float3 b1, out float3 b2)
 {
     float s = (n.z >= 0.0f) ? 1.0f : -1.0f;
     float inv_a = rcp(n.z + s);
-    float nx_a = (n.x == 0.0f) ? 0.0f : (n.x * inv_a);
-    float ny_a = (n.y == 0.0f) ? 0.0f : (n.y * inv_a);
-    float nxy_a = (n.x == 0.0f) ? 0.0f : (n.x * ny_a);
+    float nx_a = n.x * inv_a;
+    float ny_a = n.y * inv_a;
+    float nxy_a = n.x * ny_a;
     b1 = float3(mad(nx_a, n.x * s, -1.0f), s * nxy_a, n.x * s);
     b2 = float3(nxy_a, mad(ny_a, n.y, -s), n.y);
 }
@@ -232,7 +230,7 @@ void CS_ScreenProbes_RadianceSpatialFilter(
     uint probe_spacing = grid_info.z;
     float2 inv_atlas_res = cb_grid.Load<float2>(1812u);
 
-    ByteAddressBuffer cb_sp = rage_raw_srv(t1, 16u);
+    RageCBV cb_sp = rage_cbv(t1, 16u);
     float tonemap_k       = cb_sp.Load<float>(84u);
     float min_reproj_cos  = cb_sp.Load<float>(112u);
     float prev_z_bias     = cb_sp.Load<float>(268u);
@@ -264,18 +262,12 @@ void CS_ScreenProbes_RadianceSpatialFilter(
         inv_reproj_denom = abs(inv_reproj_denom);
 
     ByteAddressBuffer prev_probes_buf = rage_raw_srv(t1, 4u);
-    Buffer<float4> prev_irrad_buf     = rage_tbuf_f4(t1, 0u);
     Buffer<float4> prev_frames_buf    = rage_tbuf_f4(t1, 1u);
-    Buffer<float4> prev_age_buf       = rage_tbuf_f4(t1, 2u);
     Texture2D<float4> prev_rad_tex     = rage_tex2d_f4(t1, 7u);
     Texture2D<float4> prev_hitdist_tex = rage_tex2d_f4(t1, 9u);
 
-    float3 prev_irr_sum = float3(0.0f, 0.0f, 0.0f);
-    float  prev_irr_wsum = 0.0f;
     float3 hist_rad_sum = float3(0.0f, 0.0f, 0.0f);
     float  hist_rad_wsum = 0.0f;
-    float  age_wsum = 0.0f;
-    float  age_sum = 0.0f;
     float  hist_frames_sum = 0.0f;
     float  hist_frames_wsum = 0.0f;
 
@@ -297,63 +289,56 @@ void CS_ScreenProbes_RadianceSpatialFilter(
                 if (pz < 0.0f)
                     break;
 
-                uint ppx = pr.x & 8191u;
-                uint ppy = (pr.x >> 13) & 8191u;
                 uint pflags = pr.x >> 26;
-                float2 p_uv = (float2(float(ppx), float(ppy)) + 0.5f) * inv_res;
-                float3 prev_N = decode_probe_normal8(pr.z);
-                float3 prev_b1, prev_b2;
-                build_probe_onb(prev_N, prev_b1, prev_b2);
-
-                float p_age = float(asuint(prev_age_buf.Load(int(prev_idx)).x));
                 float rel_dz = min(abs(pz - curr_z) * inv_curr_z, abs((pz + prev_z_bias) - curr_z) * inv_curr_z);
                 float w_depth = saturate(mad(-4.0f, rel_dz, 1.0f));
-
-                float2 duv = (curr_uv - p_uv) * float2(float(grid_w), float(grid_h));
-                float w_dist = rcp(mad(0.25f, mad(duv.y, duv.y, duv.x * duv.x), 1.0f));
-                float w_comb = w_dist * w_depth;
-
-                age_wsum += w_depth;
-                age_sum = mad(p_age, w_depth, age_sum);
-
+                float3 prev_N = decode_probe_normal8(pr.z);
                 float ndot = max(0.0f, dot3_mad(curr_N, prev_N));
-                if (layer == 0 && (pflags & 1u) != 0u)
+
+                if (w_depth > 0.0f && ndot > 0.0f)
                 {
-                    float w_irr = w_comb * ndot;
-                    prev_irr_wsum += w_irr;
-                    prev_irr_sum = mad(unpack_rgb9e5(asuint(prev_irrad_buf.Load(int(prev_idx)).x)), w_irr, prev_irr_sum);
+                    uint ppx = pr.x & 8191u;
+                    uint ppy = (pr.x >> 13) & 8191u;
+                    float2 p_uv = (float2(float(ppx), float(ppy)) + 0.5f) * inv_res;
+                    float3 prev_b1, prev_b2;
+                    build_probe_onb(prev_N, prev_b1, prev_b2);
+
+                    float2 duv = (curr_uv - p_uv) * float2(float(grid_w), float(grid_h));
+                    float w_dist = rcp(mad(0.25f, mad(duv.y, duv.y, duv.x * duv.x), 1.0f));
+                    float w_comb = w_dist * w_depth;
+
+                    float3 prev_ldir = world_to_probe_local(prev_N, prev_b1, prev_b2, world_dir);
+                    float prev_frames = float(asuint(prev_frames_buf.Load(int(prev_idx)).x));
+                    hist_frames_sum  = mad(prev_frames, ndot * w_depth, hist_frames_sum);
+                    hist_frames_wsum = mad(ndot, w_depth, hist_frames_wsum);
+
+                    if (prev_ldir.z > 0.0f)
+                    {
+                        float2 prev_oct = encode_equal_area_oct(prev_ldir);
+                        uint poct_x = min(7u, uint(mad(prev_oct.x, 4.0f, 4.0f)));
+                        uint poct_y = min(7u, uint(mad(prev_oct.y, 4.0f, 4.0f)));
+                        uint pat_x = ((prev_idx << 3) & 2040u) | poct_x;
+                        uint pat_y = ((prev_idx >> 5) & 134217720u) | poct_y;
+
+                        float prev_hit = prev_hitdist_tex.Load(int3(int(pat_x), int(pat_y), 0)).x;
+                        float3 prev_rad = prev_rad_tex.Load(int3(int(pat_x), int(pat_y), 0)).xyz;
+
+                        float3 prev_pos = reconstruct_pos(prev_cam_rx, prev_cam_ry, prev_cam_rz, p_uv, pz + prev_z_bias);
+                        float hit_d = min(curr_hitdist, prev_hit);
+                        float3 reproj_vec = mad(hit_d, world_dir, prev_pos - curr_pos);
+                        float inv_rlen = rsqrt(dot3_mad(reproj_vec, reproj_vec));
+                        float3 reproj_dir = float3(
+                            (reproj_vec.x == 0.0f) ? 0.0f : (reproj_vec.x * inv_rlen),
+                            (reproj_vec.y == 0.0f) ? 0.0f : (reproj_vec.y * inv_rlen),
+                            (reproj_vec.z == 0.0f) ? 0.0f : (reproj_vec.z * inv_rlen));
+                        float cos_err = dot3_mad(reproj_dir, world_dir);
+                        float w_par = saturate((cos_err - min_reproj_cos) * inv_reproj_denom);
+                        float w_rad = (w_comb * w_par) * ndot;
+
+                        hist_rad_wsum   += w_rad;
+                        hist_rad_sum     = mad(w_rad, prev_rad, hist_rad_sum);
+                    }
                 }
-
-                float3 prev_ldir = world_to_probe_local(prev_N, prev_b1, prev_b2, world_dir);
-                float2 prev_oct = encode_equal_area_oct(prev_ldir);
-                uint poct_x = min(7u, uint(mad(prev_oct.x, 4.0f, 4.0f)));
-                uint poct_y = min(7u, uint(mad(prev_oct.y, 4.0f, 4.0f)));
-                uint pat_x = ((prev_idx << 3) & 2040u) | poct_x;
-                uint pat_y = ((prev_idx >> 5) & 134217720u) | poct_y;
-
-                float prev_frames = float(asuint(prev_frames_buf.Load(int(prev_idx)).x));
-                float prev_hit = prev_hitdist_tex.Load(int3(int(pat_x), int(pat_y), 0)).x;
-                float3 prev_rad = prev_rad_tex.Load(int3(int(pat_x), int(pat_y), 0)).xyz;
-
-                float3 prev_pos = reconstruct_pos(prev_cam_rx, prev_cam_ry, prev_cam_rz, p_uv, pz + prev_z_bias);
-                float hit_d = min(curr_hitdist, prev_hit);
-                float3 reproj_vec = mad(hit_d, world_dir, prev_pos - curr_pos);
-                float inv_rlen = rsqrt(dot3_mad(reproj_vec, reproj_vec));
-                float3 reproj_dir = float3(
-                    (reproj_vec.x == 0.0f) ? 0.0f : (reproj_vec.x * inv_rlen),
-                    (reproj_vec.y == 0.0f) ? 0.0f : (reproj_vec.y * inv_rlen),
-                    (reproj_vec.z == 0.0f) ? 0.0f : (reproj_vec.z * inv_rlen));
-                float cos_err = dot3_mad(reproj_dir, world_dir);
-                float w_par = saturate((cos_err - min_reproj_cos) * inv_reproj_denom);
-                float w_hemi = (prev_ldir.z > 0.0f) ? 1.0f : 0.0f;
-                // Gate temporal radiance by normal agreement (matching prev_irr and hist_frames)
-                // to prevent cross-face light bleeding across thin opposite surfaces.
-                float w_rad = (w_comb * w_par) * (w_hemi * ndot);
-
-                hist_frames_sum  = mad(prev_frames, ndot * w_depth, hist_frames_sum);
-                hist_frames_wsum = mad(ndot, w_depth, hist_frames_wsum);
-                hist_rad_wsum   += w_rad;
-                hist_rad_sum     = mad(w_rad, prev_rad, hist_rad_sum);
 
                 if ((pflags & 32u) == 0u)
                     break;
@@ -366,27 +351,10 @@ void CS_ScreenProbes_RadianceSpatialFilter(
     if (hist_rad_wsum > 0.0f)
     {
         float inv_w = rcp(hist_rad_wsum);
-        hist_rad = float3(
-            (hist_rad_sum.x == 0.0f) ? 0.0f : (hist_rad_sum.x * inv_w),
-            (hist_rad_sum.y == 0.0f) ? 0.0f : (hist_rad_sum.y * inv_w),
-            (hist_rad_sum.z == 0.0f) ? 0.0f : (hist_rad_sum.z * inv_w));
-        hist_rad = (prev_scale == 0.0f) ? float3(0.0f, 0.0f, 0.0f) : (hist_rad * prev_scale);
+        hist_rad = (hist_rad_sum * inv_w) * prev_scale;
     }
 
     uint hist_frames = (hist_frames_wsum > 0.0f) ? uint(mad(hist_frames_sum, rcp(hist_frames_wsum), 0.5f)) : 0u;
-    float3 prev_irr = prev_irr_sum;
-    float  prev_irr_valid = prev_irr_wsum;
-    if (prev_irr_wsum > 0.0f)
-    {
-        float inv_w = rcp(prev_irr_wsum);
-        prev_irr = float3(
-            (prev_irr_sum.x == 0.0f) ? 0.0f : (prev_irr_sum.x * inv_w),
-            (prev_irr_sum.y == 0.0f) ? 0.0f : (prev_irr_sum.y * inv_w),
-            (prev_irr_sum.z == 0.0f) ? 0.0f : (prev_irr_sum.z * inv_w));
-        prev_irr = (prev_scale == 0.0f) ? float3(0.0f, 0.0f, 0.0f) : (prev_irr * prev_scale);
-        prev_irr_valid = 1.0f;
-    }
-    float avg_age = (age_wsum > 0.0f) ? ((age_sum == 0.0f) ? 0.0f : (age_sum * rcp(age_wsum))) : age_sum;
 
     // =========================================================================
     // Pass 2: Spatial filtering across neighboring current-frame probes
@@ -399,31 +367,21 @@ void CS_ScreenProbes_RadianceSpatialFilter(
 
     Texture2D<float4> curr_rad_tex = rage_tex2d_f4(t1, 8u);
     float3 center_rad = curr_rad_tex.Load(int3(int(atlas_x), int(atlas_y), 0)).xyz * curr_scale;
+    gs_rad[oct_x][oct_y] = center_rad;
     float center_tm_w = rcp(mad(luma_rec709(center_rad), tm_scale, 1.0f));
 
     float  sp_rad_wsum = center_tm_w;
-    float3 sp_rad_sum  = float3(
-        (center_rad.x == 0.0f) ? 0.0f : (center_rad.x * center_tm_w),
-        (center_rad.y == 0.0f) ? 0.0f : (center_rad.y * center_tm_w),
-        (center_rad.z == 0.0f) ? 0.0f : (center_rad.z * center_tm_w));
+    float3 sp_rad_sum  = center_rad * center_tm_w;
 
     float  m1_w = 1.0f;
     float3 m1_sum = center_rad;
     float3 m2_sum = center_rad * center_rad;
-
-    float  irr_wsum = 0.0f;
-    float3 irr_sum  = float3(0.0f, 0.0f, 0.0f);
-    float  irr_m1_w = 0.0f;
-    float3 irr_m1_sum = float3(0.0f, 0.0f, 0.0f);
-    float3 irr_m2_sum = float3(0.0f, 0.0f, 0.0f);
 
     const int radius = (probe_idx >= (grid_w * grid_h)) ? 1 : 2;
     const int center_cell_x = int(px / probe_spacing);
     const int center_cell_y = int(py / probe_spacing);
     const float sp_dist_scale = (hist_frames == 0u) ? 0.0625f : 0.5f;
     const float2 grid_sp_scale = float2(float(grid_w), float(grid_h)) * sp_dist_scale;
-    const bool curr_has_irr = (curr_flags & 1u) != 0u;
-    Buffer<float4> curr_irrad_buf = rage_tbuf_f4(t1, 5u);
 
     for (int dx = -radius; dx <= radius; ++dx)
     {
@@ -439,9 +397,6 @@ void CS_ScreenProbes_RadianceSpatialFilter(
 
             for (int layer = 0; layer < max_layers; ++layer)
             {
-                // Allow depth-overflow layers (L1..L3) within the inner 3x3 so thin foreground
-                // geometry (e.g. lamp posts, poles, foliage edges) shares same-depth spatial support,
-                // while keeping the outer 5x5 ring on layer 0 for bounded cost.
                 if (is_outer_ring && layer > 0)
                     break;
 
@@ -451,88 +406,65 @@ void CS_ScreenProbes_RadianceSpatialFilter(
                 if (nz < 0.0f)
                     break;
 
-                uint npx = nr.x & 8191u;
-                uint npy = (nr.x >> 13) & 8191u;
                 uint nflags = nr.x >> 26;
-
-                float3 nb_N = decode_probe_normal8(nr.z);
-                float3 nb_b1, nb_b2;
-                build_probe_onb(nb_N, nb_b1, nb_b2);
-
                 float w_z = saturate(mad(-4.0f, abs(nz - curr_z) * inv_curr_z, 1.0f));
-                float2 nb_uv = (float2(float(npx), float(npy)) + 0.5f) * inv_res;
-                float3 nb_pos = reconstruct_pos(cam_rx, cam_ry, cam_rz, nb_uv, nz);
 
-                float2 dgrid = (nb_uv - curr_uv) * grid_sp_scale;
-                float w_sp = w_z * rcp(mad(dgrid.y, dgrid.y, mad(dgrid.x, dgrid.x, 1.0f)));
-
-                if (layer == 0 && curr_has_irr && (nflags & 1u) != 0u)
+                if (nb_idx != probe_idx && w_z > 0.0f)
                 {
-                    float3 nb_irr = unpack_rgb9e5(asuint(curr_irrad_buf.Load(int(nb_idx)).x)) * curr_scale;
-                    float w_n = saturate(dot3_mad(curr_N, nb_N));
-                    float w_i = w_sp * w_n;
-                    float irr_tm = rcp(mad(luma_rec709(nb_irr), tm_scale, 1.0f));
-                    float3 nb_irr_tm = float3(
-                        (nb_irr.x == 0.0f) ? 0.0f : (nb_irr.x * irr_tm),
-                        (nb_irr.y == 0.0f) ? 0.0f : (nb_irr.y * irr_tm),
-                        (nb_irr.z == 0.0f) ? 0.0f : (nb_irr.z * irr_tm));
-
-                    irr_wsum   += w_i;
-                    irr_sum     = mad(w_i, nb_irr_tm, irr_sum);
-                    irr_m1_w   += w_i;
-                    irr_m1_sum  = mad(w_i, nb_irr_tm, irr_m1_sum);
-                    irr_m2_sum  = mad(w_i, nb_irr_tm * nb_irr_tm, irr_m2_sum);
-                }
-
-                if (nb_idx != probe_idx)
-                {
+                    float3 nb_N = decode_probe_normal8(nr.z);
+                    float3 nb_b1, nb_b2;
+                    build_probe_onb(nb_N, nb_b1, nb_b2);
                     float3 nb_ldir = world_to_probe_local(nb_N, nb_b1, nb_b2, world_dir);
-                    float2 nb_oct = encode_equal_area_oct(nb_ldir);
-                    float2 tile_xy = mad(nb_oct, 4.0f, 4.0f);
-                    uint nb_ax_base = (nb_idx << 3) & 2040u;
-                    uint nb_ay_base = (nb_idx >> 5) & 134217720u;
 
-                    float2 clamped_xy = clamp(tile_xy, 0.5f, 7.5f);
-                    float2 sample_uv = float2(
-                        (float(nb_ax_base) + clamped_xy.x) * inv_atlas_res.x,
-                        (float(nb_ay_base) + clamped_xy.y) * inv_atlas_res.y);
-                    float3 nb_rad = curr_rad_tex.SampleLevel(g_linear_clamp, sample_uv, 0.0f).xyz * curr_scale;
+                    if (nb_ldir.z > 0.0f)
+                    {
+                        uint npx = nr.x & 8191u;
+                        uint npy = (nr.x >> 13) & 8191u;
+                        float2 nb_uv = (float2(float(npx), float(npy)) + 0.5f) * inv_res;
+                        float2 dgrid = (nb_uv - curr_uv) * grid_sp_scale;
+                        float w_sp = w_z * rcp(mad(dgrid.y, dgrid.y, mad(dgrid.x, dgrid.x, 1.0f)));
 
-                    // Conservative min hit distance across the exact 2x2 bilinear footprint of nb_rad
-                    // so bright near-occluder texels blended by SampleLevel cannot inherit a far sky hit_dist.
-                    uint nb_x0 = min(7u, uint(max(0.0f, floor(clamped_xy.x - 0.5f))));
-                    uint nb_y0 = min(7u, uint(max(0.0f, floor(clamped_xy.y - 0.5f))));
-                    uint nb_x1 = min(7u, nb_x0 + 1u);
-                    uint nb_y1 = min(7u, nb_y0 + 1u);
-                    float h00 = curr_hitdist_tex.Load(int3(int(nb_ax_base + nb_x0), int(nb_ay_base + nb_y0), 0)).x;
-                    float h10 = curr_hitdist_tex.Load(int3(int(nb_ax_base + nb_x1), int(nb_ay_base + nb_y0), 0)).x;
-                    float h01 = curr_hitdist_tex.Load(int3(int(nb_ax_base + nb_x0), int(nb_ay_base + nb_y1), 0)).x;
-                    float h11 = curr_hitdist_tex.Load(int3(int(nb_ax_base + nb_x1), int(nb_ay_base + nb_y1), 0)).x;
-                    float nb_hit = min(min(h00, h10), min(h01, h11));
+                        float2 nb_oct = encode_equal_area_oct(nb_ldir);
+                        float2 tile_xy = mad(nb_oct, 4.0f, 4.0f);
+                        uint nb_ax_base = (nb_idx << 3) & 2040u;
+                        uint nb_ay_base = (nb_idx >> 5) & 134217720u;
 
-                    float hit_d = min(curr_hitdist, nb_hit);
-                    float3 rvec = mad(hit_d, world_dir, nb_pos - curr_pos);
-                    float inv_rl = rsqrt(dot3_mad(rvec, rvec));
-                    float3 rdir = float3(
-                        (rvec.x == 0.0f) ? 0.0f : (rvec.x * inv_rl),
-                        (rvec.y == 0.0f) ? 0.0f : (rvec.y * inv_rl),
-                        (rvec.z == 0.0f) ? 0.0f : (rvec.z * inv_rl));
-                    float cos_e = dot3_mad(rdir, world_dir);
-                    float w_ang = saturate(19.999996185302734f * (cos_e - 0.949999988079071f));
-                    float w_hemi = (nb_ldir.z > 0.0f) ? 1.0f : 0.0f;
-                    float nb_ndot = saturate(dot3_mad(curr_N, nb_N));
+                        float2 clamped_xy = clamp(tile_xy, 0.5f, 7.5f);
+                        float2 sample_uv = float2(
+                            (float(nb_ax_base) + clamped_xy.x) * inv_atlas_res.x,
+                            (float(nb_ay_base) + clamped_xy.y) * inv_atlas_res.y);
+                        float3 nb_rad = curr_rad_tex.SampleLevel(g_linear_clamp, sample_uv, 0.0f).xyz * curr_scale;
 
-                    float nb_tm = rcp(mad(luma_rec709(nb_rad), tm_scale, 1.0f));
-                    float w_r = (w_sp * w_ang) * (w_hemi * nb_ndot);
-                    float w_rtm = (w_r == 0.0f) ? 0.0f : (w_r * nb_tm);
+                        // Single GatherRed replaces 4x curr_hitdist_tex.Load across exact 2x2 bilinear footprint
+                        float4 h4 = curr_hitdist_tex.GatherRed(g_linear_clamp, sample_uv);
+                        float nb_hit = min(min(h4.x, h4.y), min(h4.z, h4.w));
 
-                    sp_rad_wsum = mad(w_r, nb_tm, sp_rad_wsum);
-                    sp_rad_sum  = mad(w_rtm, nb_rad, sp_rad_sum);
+                        float nb_ndot = saturate(dot3_mad(curr_N, nb_N));
+                        if (nb_ndot > 0.0f)
+                        {
+                            float3 nb_pos = reconstruct_pos(cam_rx, cam_ry, cam_rz, nb_uv, nz);
+                            float hit_d = min(curr_hitdist, nb_hit);
+                            float3 rvec = mad(hit_d, world_dir, nb_pos - curr_pos);
+                            float inv_rl = rsqrt(dot3_mad(rvec, rvec));
+                            float3 rdir = float3(
+                                (rvec.x == 0.0f) ? 0.0f : (rvec.x * inv_rl),
+                                (rvec.y == 0.0f) ? 0.0f : (rvec.y * inv_rl),
+                                (rvec.z == 0.0f) ? 0.0f : (rvec.z * inv_rl));
+                            float cos_e = dot3_mad(rdir, world_dir);
+                            float w_ang = saturate(19.999996185302734f * (cos_e - 0.949999988079071f));
 
-                    float w_mom = w_z * w_hemi;
-                    m1_w  += w_mom;
-                    m1_sum = mad(w_mom, nb_rad, m1_sum);
-                    m2_sum = mad(w_mom, nb_rad * nb_rad, m2_sum);
+                            float nb_tm = rcp(mad(luma_rec709(nb_rad), tm_scale, 1.0f));
+                            float w_r = (w_sp * w_ang) * nb_ndot;
+                            float w_rtm = w_r * nb_tm;
+
+                            sp_rad_wsum = mad(w_r, nb_tm, sp_rad_wsum);
+                            sp_rad_sum  = mad(w_rtm, nb_rad, sp_rad_sum);
+                        }
+
+                        m1_w  += w_z;
+                        m1_sum = mad(w_z, nb_rad, m1_sum);
+                        m2_sum = mad(w_z, nb_rad * nb_rad, m2_sum);
+                    }
                 }
 
                 if ((nflags & 32u) == 0u)
@@ -541,25 +473,7 @@ void CS_ScreenProbes_RadianceSpatialFilter(
         }
     }
 
-    float3 spatial_rad = sp_rad_sum;
-    if (sp_rad_wsum > 0.0f)
-    {
-        float inv_w = rcp(sp_rad_wsum);
-        spatial_rad = float3(
-            (sp_rad_sum.x == 0.0f) ? 0.0f : (sp_rad_sum.x * inv_w),
-            (sp_rad_sum.y == 0.0f) ? 0.0f : (sp_rad_sum.y * inv_w),
-            (sp_rad_sum.z == 0.0f) ? 0.0f : (sp_rad_sum.z * inv_w));
-    }
-
-    float3 spatial_irr = irr_sum;
-    if (irr_wsum > 0.0f)
-    {
-        float inv_w = rcp(irr_wsum);
-        spatial_irr = float3(
-            (irr_sum.x == 0.0f) ? 0.0f : (irr_sum.x * inv_w),
-            (irr_sum.y == 0.0f) ? 0.0f : (irr_sum.y * inv_w),
-            (irr_sum.z == 0.0f) ? 0.0f : (irr_sum.z * inv_w));
-    }
+    float3 spatial_rad = (sp_rad_wsum > 0.0f) ? (sp_rad_sum * rcp(sp_rad_wsum)) : sp_rad_sum;
 
     // =========================================================================
     // Pass 3: 3x3 local octahedral neighborhood moments inside this probe
@@ -582,7 +496,7 @@ void CS_ScreenProbes_RadianceSpatialFilter(
             // Exact match to Oracle: skips (nx, ny) == (0, 0) for dy in {-1, 0} as well as out-of-range [0..7]
             if ((nx | ny) < 0 || nx > 7 || ny > 7 || (dy <= 0 && (nx | ny) == 0))
                 continue;
-            float3 c = curr_rad_tex.Load(int3(int(atlas_base_x) + nx, int(atlas_base_y) + ny, 0)).xyz * curr_scale;
+            float3 c = gs_rad[nx][ny];
             m1_w += 1.0f;
             m1_sum += c;
             m2_sum = mad(c, c, m2_sum);
@@ -663,6 +577,114 @@ void CS_ScreenProbes_RadianceSpatialFilter(
     // Thread (0, 0) updates per-probe metadata, irradiance, and effective frame count
     if (oct_x != 0u || oct_y != 0u)
         return;
+
+    // Evaluate per-probe age & irradiance exclusively on thread (0, 0) — saves 17 VGPRs & 98.4% buffer reads
+    Buffer<float4> prev_irrad_buf = rage_tbuf_f4(t1, 0u);
+    Buffer<float4> prev_age_buf   = rage_tbuf_f4(t1, 2u);
+    float3 prev_irr_sum = float3(0.0f, 0.0f, 0.0f);
+    float  prev_irr_wsum = 0.0f;
+    float  age_wsum = 0.0f;
+    float  age_sum = 0.0f;
+    for (int ox0 = 0; ox0 < 2; ++ox0)
+    {
+        int cx0 = base_prev_cell.x + ox0;
+        for (int oy0 = 0; oy0 < 2; ++oy0)
+        {
+            int cy0 = base_prev_cell.y + oy0;
+            if ((cx0 | cy0) < 0 || uint(cx0) >= grid_w || uint(cy0) >= grid_h || max_layers <= 0)
+                continue;
+            uint base_ci = uint(cy0) * grid_w + uint(cx0);
+            for (int lay0 = 0; lay0 < max_layers; ++lay0)
+            {
+                uint pi = uint(lay0) * (grid_w * grid_h) + base_ci;
+                uint3 pr0 = prev_probes_buf.Load3(pi * 12u);
+                float pz0 = asfloat(pr0.y);
+                if (pz0 < 0.0f)
+                    break;
+                uint pf0 = pr0.x >> 26;
+                float rdz0 = min(abs(pz0 - curr_z) * inv_curr_z, abs((pz0 + prev_z_bias) - curr_z) * inv_curr_z);
+                float wd0 = saturate(mad(-4.0f, rdz0, 1.0f));
+                if (wd0 > 0.0f)
+                {
+                    float p_age0 = float(asuint(prev_age_buf.Load(int(pi)).x));
+                    age_wsum += wd0;
+                    age_sum = mad(p_age0, wd0, age_sum);
+                    if (lay0 == 0 && (pf0 & 1u) != 0u)
+                    {
+                        float3 pN0 = decode_probe_normal8(pr0.z);
+                        float nd0 = max(0.0f, dot3_mad(curr_N, pN0));
+                        if (nd0 > 0.0f)
+                        {
+                            uint ppx0 = pr0.x & 8191u;
+                            uint ppy0 = (pr0.x >> 13) & 8191u;
+                            float2 puv0 = (float2(float(ppx0), float(ppy0)) + 0.5f) * inv_res;
+                            float2 duv0 = (curr_uv - puv0) * float2(float(grid_w), float(grid_h));
+                            float w_irr0 = (rcp(mad(0.25f, mad(duv0.y, duv0.y, duv0.x * duv0.x), 1.0f)) * wd0) * nd0;
+                            prev_irr_wsum += w_irr0;
+                            prev_irr_sum = mad(unpack_rgb9e5(asuint(prev_irrad_buf.Load(int(pi)).x)), w_irr0, prev_irr_sum);
+                        }
+                    }
+                }
+                if ((pf0 & 32u) == 0u)
+                    break;
+            }
+        }
+    }
+    float3 prev_irr = prev_irr_sum;
+    float  prev_irr_valid = prev_irr_wsum;
+    if (prev_irr_wsum > 0.0f)
+    {
+        prev_irr = (prev_irr_sum * rcp(prev_irr_wsum)) * prev_scale;
+        prev_irr_valid = 1.0f;
+    }
+    float avg_age = (age_wsum > 0.0f) ? (age_sum * rcp(age_wsum)) : age_sum;
+
+    float  irr_wsum = 0.0f;
+    float3 irr_sum  = float3(0.0f, 0.0f, 0.0f);
+    float  irr_m1_w = 0.0f;
+    float3 irr_m1_sum = float3(0.0f, 0.0f, 0.0f);
+    float3 irr_m2_sum = float3(0.0f, 0.0f, 0.0f);
+    if ((curr_flags & 1u) != 0u && max_layers > 0)
+    {
+        Buffer<float4> curr_irrad_buf = rage_tbuf_f4(t1, 5u);
+        for (int dx0 = -radius; dx0 <= radius; ++dx0)
+        {
+            int cx0 = center_cell_x + dx0;
+            for (int dy0 = -radius; dy0 <= radius; ++dy0)
+            {
+                int cy0 = center_cell_y + dy0;
+                if ((cx0 | cy0) < 0 || uint(cx0) >= grid_w || uint(cy0) >= grid_h)
+                    continue;
+                uint nbi = uint(cy0) * grid_w + uint(cx0);
+                uint3 nr0 = curr_probes_buf.Load3(nbi * 12u);
+                float nz0 = asfloat(nr0.y);
+                uint nf0 = nr0.x >> 26;
+                if (nz0 < 0.0f || (nf0 & 1u) == 0u)
+                    continue;
+                float wz0 = saturate(mad(-4.0f, abs(nz0 - curr_z) * inv_curr_z, 1.0f));
+                if (wz0 <= 0.0f)
+                    continue;
+                float3 nbN0 = decode_probe_normal8(nr0.z);
+                float wn0 = saturate(dot3_mad(curr_N, nbN0));
+                if (wn0 <= 0.0f)
+                    continue;
+                uint npx0 = nr0.x & 8191u;
+                uint npy0 = (nr0.x >> 13) & 8191u;
+                float2 nbuv0 = (float2(float(npx0), float(npy0)) + 0.5f) * inv_res;
+                float2 dg0 = (nbuv0 - curr_uv) * grid_sp_scale;
+                float wi0 = (wz0 * rcp(mad(dg0.y, dg0.y, mad(dg0.x, dg0.x, 1.0f)))) * wn0;
+                float3 nbirr0 = unpack_rgb9e5(asuint(curr_irrad_buf.Load(int(nbi)).x)) * curr_scale;
+                float irrtm0 = rcp(mad(luma_rec709(nbirr0), tm_scale, 1.0f));
+                float3 nbirrtm0 = nbirr0 * irrtm0;
+                irr_wsum   += wi0;
+                irr_sum     = mad(wi0, nbirrtm0, irr_sum);
+                irr_m1_w   += wi0;
+                irr_m1_sum  = mad(wi0, nbirrtm0, irr_m1_sum);
+                irr_m2_sum  = mad(wi0, nbirrtm0 * nbirrtm0, irr_m2_sum);
+            }
+        }
+    }
+    float3 spatial_irr = (irr_wsum > 0.0f) ? (irr_sum * rcp(irr_wsum)) : irr_sum;
 
     float rad_disocc = 0.0f;
     uint disocc_num = gs_disocc_accum[1];
