@@ -221,3 +221,6 @@ EXPORTS
     gta6_pc_ro_get_file_attrs_ex_w
     gta6_pc_ro_find_first_file_w
     gta6_pc_ro_find_first_file_ex_w
+
+    ; Default-OFF Deterministic Performance Benchmark Director (Route 1A, `GTA6_BENCH_SCENE`)
+    gta6_pc_bench_script_tick

@@ -413,6 +413,10 @@ namespace GTA6Launcher {
             Add("cfg.lang.auto", "跟随系统", "System Auto");
             Add("cfg.lang.zh", "简体中文", "Chinese (ZH)");
             Add("cfg.lang.en", "English", "English");
+            Add("cfg.diag.crash_mode", "GPU 崩溃诊断模式（闪退排障）", "GPU Crash Diagnostics (Troubleshoot)");
+            Add("cfg.diag.crash_mode_tip",
+                "默认关闭（零额外开销）。遇到 0xDEAD6900 或显卡挂死闪退时可临时开启：仅在正式启动游戏时开启 GPU 指令面包屑、跨队列围栏环、DRED 与 12 秒 TDR 等待（不影响第 8 步预热）。复现后点击「导出日志」提交反馈，排查完毕请关闭。",
+                "Off by default (zero overhead). Enable temporarily when reproducing GPU hangs (0xDEAD6900 / TDR): activates GPU breadcrumbs, cross-queue sync ring, DRED, and 12s TDR wait for gameplay only (never affects Step 8 prewarm). Click Export Logs after reproducing, then turn back off.");
 
             Add("cfg.upd.auto", "自动更新", "Auto-Update");
             Add("cfg.upd.check", "检查更新", "Check Updates");
@@ -1053,6 +1057,7 @@ namespace GTA6Launcher {
             Add("log.s8.selfcheck_warn", "WARN: 独立进程 PSO 跨进程自检返回非零退出码 0x{0:X8}（详情见 {1}；不阻断已完成缓存）", "WARN: Standalone PSO cross-process self-check exited 0x{0:X8} (see {1}; non-blocking)");
             Add("log.s8.selfcheck_ok", "独立进程 PSO 跨进程自检完成，耗时 {0:F1}s（详情已写入 pso_prewarm.log 与 pso_selfcheck_standalone.log）", "Standalone PSO cross-process self-check finished in {0:F1}s (details in pso_prewarm.log & pso_selfcheck_standalone.log)");
             Add("log.game.launch", "=== 启动游戏: {0} | 分辨率={1} (桌面={2}) | 鼠标灵敏度={3:F2}°/格 | 反转Y={4} | 会话目录={5} ===", "=== Launching game: {0} | Res={1} (Desktop={2}) | MouseSens={3:F2}°/ct | InvertY={4} | Session={5} ===");
+            Add("log.game.crash_diag_on", "[崩溃诊断] GPU 崩溃诊断模式已开启：启用 GPU 面包屑 / 跨队列围栏环 / DRED / 12s TDR 等待（仅本次游戏生效，不影响第 8 步预热；排查完毕请在配置页关闭）", "[CRASH_DIAG] GPU Crash Diagnostics enabled: GPU breadcrumbs / cross-queue sync ring / DRED / 12s TDR wait (gameplay only, Step 8 unaffected; turn off in Config after reproducing)");
             Add("log.game.exit", "=== 游戏已退出，退出码={0} ({1}) | CPU版本={2} | 本次崩溃转储={3} ===", "=== Game exited, code={0} ({1}) | CPU={2} | NewDumps={3} ===");
             Add("log.wer.ok", "已收集 Windows TDR / WER LiveKernelEvent 记录: {0}", "Collected Windows TDR / WER LiveKernelEvent records: {0}");
             Add("log.wer.fail", "WARN: 写入 wer_events.txt 失败: {0}", "WARN: failed to write wer_events.txt: {0}");

@@ -9547,6 +9547,21 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             symbol: "gta6_native_job1_drain_bucket",
         },
     },
+    // Default-OFF Deterministic Benchmark v2 (Route 1A) main-thread script tick (`0x022a2370 -> 0x051f20f0`).
+    // Immediately forwards to original `scrThread::Tick (0x051f20f0)` and returns on a single relaxed atomic
+    // load when `GTA6_BENCH_SCENE` is unset (zero overhead on normal gameplay).
+    FnPatchSpec {
+        label: "bench_v2_script_tick_0x22a2374",
+        phase: "Plat",
+        rva: 0x022a_2374,
+        expected: &[0xe8, 0x77, 0xfd, 0xf4, 0x02],
+        action: PatchAction::CallExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_bench_script_tick",
+            prefix: &[],
+            suffix: &[],
+        },
+    },
 ];
 
 mod agility_exports;

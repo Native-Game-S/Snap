@@ -1594,6 +1594,7 @@ namespace GTA6Launcher {
             bool autoUpdateApply = false;
             bool cliSpaceSaving = false;
             bool cliRoReuse = false;
+            bool cliCrashDiag = false;
             string cliUpdateFeed = null;
             string postUpdateMarker = null;
             string simBinkVendor = null;
@@ -1610,6 +1611,8 @@ namespace GTA6Launcher {
                     cliSpaceSaving = true;
                 } else if (string.Equals(args[i], "--ro-reuse", StringComparison.OrdinalIgnoreCase)) {
                     cliRoReuse = true;
+                } else if (string.Equals(args[i], "--crash-diag", StringComparison.OrdinalIgnoreCase)) {
+                    cliCrashDiag = true;
                 } else if (string.Equals(args[i], "--expand-log", StringComparison.OrdinalIgnoreCase)) {
                     expandLog = true;
                 } else if (string.Equals(args[i], "--auto-exit", StringComparison.OrdinalIgnoreCase)) {
@@ -1638,7 +1641,7 @@ namespace GTA6Launcher {
 
             var app = new System.Windows.Application();
             app.ShutdownMode = ShutdownMode.OnMainWindowClose;
-            var form = new LauncherForm(autoSource, autoOutput, autoConvert, expandLog, autoExit, toolPriority, simBinkVendor, autoUpdateApply, cliUpdateFeed, postUpdateMarker, cliSpaceSaving, cliRoReuse);
+            var form = new LauncherForm(autoSource, autoOutput, autoConvert, expandLog, autoExit, toolPriority, simBinkVendor, autoUpdateApply, cliUpdateFeed, postUpdateMarker, cliSpaceSaving, cliRoReuse, cliCrashDiag);
             app.MainWindow = form;
             app.Run(form);
             return form.AutoExitCode;
@@ -1936,6 +1939,8 @@ namespace GTA6Launcher {
         private readonly bool _cliSpaceSaving;
         private bool _roReuseInstall = false;
         private readonly bool _cliRoReuse;
+        private bool _crashDiagMode = false;
+        private readonly bool _cliCrashDiag;
         private SpaceBudgetPlan _lastBudgetPlan;
         private bool _autoUpdateEnabled = false;
         private bool _autoBackupSaves = true;
@@ -1956,7 +1961,12 @@ namespace GTA6Launcher {
         {
         }
 
-        public LauncherForm(string autoSource, string autoOutput, bool autoConvert, bool initExpandLog, bool autoExit, ProcessPriorityClass toolPriority, string simBinkVendor, bool autoUpdateApply, string cliUpdateFeed, string postUpdateMarker, bool cliSpaceSaving, bool cliRoReuse) {
+        public LauncherForm(string autoSource, string autoOutput, bool autoConvert, bool initExpandLog, bool autoExit, ProcessPriorityClass toolPriority, string simBinkVendor, bool autoUpdateApply, string cliUpdateFeed, string postUpdateMarker, bool cliSpaceSaving, bool cliRoReuse)
+            : this(autoSource, autoOutput, autoConvert, initExpandLog, autoExit, toolPriority, simBinkVendor, autoUpdateApply, cliUpdateFeed, postUpdateMarker, cliSpaceSaving, cliRoReuse, false)
+        {
+        }
+
+        public LauncherForm(string autoSource, string autoOutput, bool autoConvert, bool initExpandLog, bool autoExit, ProcessPriorityClass toolPriority, string simBinkVendor, bool autoUpdateApply, string cliUpdateFeed, string postUpdateMarker, bool cliSpaceSaving, bool cliRoReuse, bool cliCrashDiag) {
             _autoSource = autoSource;
             _autoOutput = autoOutput;
             _autoConvert = autoConvert;
@@ -1971,6 +1981,8 @@ namespace GTA6Launcher {
             if (cliSpaceSaving) _spaceSavingInstall = true;
             _cliRoReuse = cliRoReuse;
             if (cliRoReuse) _roReuseInstall = true;
+            _cliCrashDiag = cliCrashDiag;
+            if (cliCrashDiag) _crashDiagMode = true;
 
             _rootDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
             _toolsDir = Path.Combine(_rootDir, "tools");
@@ -3893,6 +3905,7 @@ namespace GTA6Launcher {
             public bool SpaceSavingInstall = false;
             public bool RoReuseInstall = false;
             public bool AutoBackupSaves = true;
+            public bool CrashDiagMode = false;
         }
 
         internal static LauncherPrefsData ParseLauncherPrefsStatic(string content) {
@@ -3959,6 +3972,16 @@ namespace GTA6Launcher {
                         string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
                         p.AutoBackupSaves = false;
                     }
+                } else if (k == "crash_diag_mode") {
+                    if (string.Equals(v, "1", StringComparison.Ordinal) ||
+                        string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "on", StringComparison.OrdinalIgnoreCase)) {
+                        p.CrashDiagMode = true;
+                    } else if (string.Equals(v, "0", StringComparison.Ordinal) ||
+                        string.Equals(v, "false", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
+                        p.CrashDiagMode = false;
+                    }
                 }
             }
             return p;
@@ -3981,6 +4004,7 @@ namespace GTA6Launcher {
             sb.AppendFormat(CultureInfo.InvariantCulture, "space_saving_install={0}\n", prefs.SpaceSavingInstall ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "ro_reuse_install={0}\n", prefs.RoReuseInstall ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "auto_backup_saves={0}\n", prefs.AutoBackupSaves ? 1 : 0);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "crash_diag_mode={0}\n", prefs.CrashDiagMode ? 1 : 0);
             if (!string.IsNullOrWhiteSpace(prefs.UpdateFeed)) {
                 sb.AppendFormat(CultureInfo.InvariantCulture, "update_feed={0}\n", prefs.UpdateFeed.Trim());
             }
@@ -4073,6 +4097,7 @@ namespace GTA6Launcher {
             _spaceSavingInstall = _cliSpaceSaving || p.SpaceSavingInstall;
             _roReuseInstall = _cliRoReuse || p.RoReuseInstall;
             _autoBackupSaves = p.AutoBackupSaves;
+            _crashDiagMode = _cliCrashDiag || p.CrashDiagMode;
 
             string envLang = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_LANG");
             LauncherLanguagePref loadedLangPref = !string.IsNullOrWhiteSpace(envLang)
@@ -4090,6 +4115,8 @@ namespace GTA6Launcher {
                 if (_chkSpaceSaving != null) _chkSpaceSaving.IsChecked = _spaceSavingInstall;
                 if (_chkRoReuse != null) _chkRoReuse.IsChecked = _roReuseInstall;
                 if (_chkAutoBackupSaves != null) _chkAutoBackupSaves.IsChecked = _autoBackupSaves;
+                if (_chkCrashDiagMode != null) _chkCrashDiagMode.IsChecked = _crashDiagMode;
+                if (_lblCrashDiagTitle != null) _lblCrashDiagTitle.Foreground = FreezeBrush(_crashDiagMode ? ColGoldBright : ColPlat2);
                 if (_chkAutoUpdate != null) _chkAutoUpdate.IsChecked = _autoUpdateEnabled;
                 if (_cmbLanguage != null) _cmbLanguage.SelectedIndex = (int)_languagePref;
                 SyncDisplayModeUiFromState();
@@ -4151,7 +4178,8 @@ namespace GTA6Launcher {
                 Language = LauncherStrings.FormatLanguagePref(_languagePref),
                 SpaceSavingInstall = _spaceSavingInstall,
                 RoReuseInstall = _roReuseInstall,
-                AutoBackupSaves = _autoBackupSaves
+                AutoBackupSaves = _autoBackupSaves,
+                CrashDiagMode = _crashDiagMode
             };
             string body = FormatLauncherPrefsStatic(p);
             try {
@@ -4176,6 +4204,29 @@ namespace GTA6Launcher {
 
         internal bool SpaceSavingValue { get { return _spaceSavingInstall; } }
         internal bool AutoBackupSavesValue { get { return _autoBackupSaves; } }
+        internal bool CrashDiagModeValue { get { return _crashDiagMode; } }
+
+        private void OnCrashDiagModeUiChanged(object sender, EventArgs e) {
+            if (_loadingKbmPrefs) return;
+            _crashDiagMode = (_chkCrashDiagMode != null && _chkCrashDiagMode.IsChecked == true);
+            if (_lblCrashDiagTitle != null) {
+                _lblCrashDiagTitle.Foreground = FreezeBrush(_crashDiagMode ? ColGoldBright : ColPlat2);
+            }
+            SaveLauncherPrefs();
+        }
+
+        internal void SetCrashDiagModeForTest(bool enabled) {
+            _crashDiagMode = enabled;
+            if (_chkCrashDiagMode != null) {
+                bool prev = _loadingKbmPrefs;
+                _loadingKbmPrefs = true;
+                try { _chkCrashDiagMode.IsChecked = enabled; } finally { _loadingKbmPrefs = prev; }
+            }
+            if (_lblCrashDiagTitle != null) {
+                _lblCrashDiagTitle.Foreground = FreezeBrush(enabled ? ColGoldBright : ColPlat2);
+            }
+            SaveLauncherPrefs();
+        }
 
         private void OnAutoBackupSavesUiChanged(object sender, EventArgs e) {
             if (_loadingKbmPrefs) return;
@@ -7660,6 +7711,7 @@ namespace GTA6Launcher {
             if (_btnApplyCustomRes != null) _btnApplyCustomRes.IsEnabled = !_busy;
             if (_chkSpaceSaving != null) _chkSpaceSaving.IsEnabled = !_busy;
             if (_chkRoReuse != null) _chkRoReuse.IsEnabled = !_busy;
+            if (_chkCrashDiagMode != null) _chkCrashDiagMode.IsEnabled = !_busy;
             if (_chkAutoBackupSaves != null) _chkAutoBackupSaves.IsEnabled = !_busy;
             if (_btnBackupSaves != null) _btnBackupSaves.IsEnabled = !_busy && _outputValid;
             if (_btnRestoreSaves != null) _btnRestoreSaves.IsEnabled = !_busy;
@@ -10181,7 +10233,8 @@ namespace GTA6Launcher {
             double mouseSensDegPerCount,
             bool mouseInvertY,
             string sessionDir,
-            string sourceRoDir = null)
+            string sourceRoDir = null,
+            bool crashDiagMode = false)
         {
             if (setEnv == null) return;
             setEnv("GTA6_ASSETS_DIR", assetsDir ?? "");
@@ -10191,13 +10244,14 @@ namespace GTA6Launcher {
             } else {
                 setEnv("GTA6_SOURCE_RO_DIR", "");
             }
+            bool enableCrashDiag = !forPrewarm && crashDiagMode;
             setEnv("GTA6_D3D12_DEBUG", "0");
             setEnv("GTA6_CRASH_LOG", "1");
             setEnv("GTA6_MINIDUMP", "1");
-            setEnv("GTA6_DRED", "0");
-            setEnv("GTA6_DIAG_HANG", "0");
-            setEnv("GTA6_DIAG_SYNC_RING", "0");
-            setEnv("GTA6_TDR_WAIT_MS", "0");
+            setEnv("GTA6_DRED", enableCrashDiag ? "1" : "0");
+            setEnv("GTA6_DIAG_HANG", enableCrashDiag ? "1" : "0");
+            setEnv("GTA6_DIAG_SYNC_RING", enableCrashDiag ? "1" : "0");
+            setEnv("GTA6_TDR_WAIT_MS", enableCrashDiag ? "12000" : "0");
             setEnv("GTA6_LOG_PSO_COMPILE", "1");
             if (forPrewarm) {
                 setEnv("GTA6_NO_MODS", "1");
@@ -10552,6 +10606,9 @@ namespace GTA6Launcher {
             SaveLauncherPrefs();
             AppendLog(LauncherStrings.F("log.game.launch",
                 gameExe, launchDisplayMode, deskMode, _mouseSensDegPerCount, _mouseInvertY ? 1 : 0, sessionDir));
+            if (_crashDiagMode) {
+                AppendLog(LauncherStrings.T("log.game.crash_diag_on"));
+            }
 
             RunOnUi(delegate {
                 if (_isClosingOrClosed) return;
@@ -10579,7 +10636,8 @@ namespace GTA6Launcher {
                 _mouseSensDegPerCount,
                 _mouseInvertY,
                 sessionDir,
-                resolvedSourceRoDir);
+                resolvedSourceRoDir,
+                _crashDiagMode);
 
             DateTime launchUtc = DateTime.UtcNow.AddSeconds(-2);
             int exitCode = 0;
