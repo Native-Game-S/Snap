@@ -2174,15 +2174,20 @@ pub fn capture_completed_queue_fvs() -> Option<AllQueueFvs> {
 }
 
 /// Waits on the dedicated per-queue fence of `slot_id` until `target_fv` completes
-/// (bounded 2000ms timeout; trips DeviceRemoved breaker on `u64::MAX`).
-pub fn wait_queue_slot(slot_id: usize, target_fv: u64) {
-    if target_fv == 0 || is_submission_frozen() {
-        return;
+/// (indefinite native wait; returns `false` only on `DeviceRemoved`, `is_submission_frozen()`,
+/// or unknown slot — callers must not reset command allocators when `false` is returned).
+#[must_use]
+pub fn wait_queue_slot(slot_id: usize, target_fv: u64) -> bool {
+    if target_fv == 0 {
+        return true;
+    }
+    if is_submission_frozen() {
+        return false;
     }
     let (fence, queue_for_flush) = {
         let slots = queue_registry().slots.lock();
         let Some(q) = slots.get(slot_id) else {
-            return;
+            return false;
         };
         let need_flush = target_fv > q.submitted.load(Ordering::Acquire)
             && q.dirty_unflushed.load(Ordering::Acquire);
@@ -2197,10 +2202,10 @@ pub fn wait_queue_slot(slot_id: usize, target_fv: u64) {
     let done = unsafe { fence.GetCompletedValue() };
     if done == u64::MAX {
         trip_device_removed(0x887A_0005u32 as i32, "wait_queue_slot");
-        return;
+        return false;
     }
     if done >= target_fv {
-        return;
+        return true;
     }
     crate::stutter::deep_event(
         crate::stutter::DEV_WAIT_QSLOT_IN,
@@ -2222,51 +2227,18 @@ pub fn wait_queue_slot(slot_id: usize, target_fv: u64) {
         },
     );
     let t_wait = crate::stutter::io_tex_enabled().then(Instant::now);
-    unsafe extern "system" {
-        fn CreateEventW(
-            attrs: *const c_void,
-            manual_reset: i32,
-            initial_state: i32,
-            name: *const u16,
-        ) -> *mut c_void;
-        fn ResetEvent(h_event: *mut c_void) -> i32;
-    }
-    struct TlsEvent(*mut c_void);
-    impl Drop for TlsEvent {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    windows_sys::Win32::Foundation::CloseHandle(self.0);
-                }
-            }
-        }
-    }
-    thread_local! {
-        static WAIT_EVENT: TlsEvent = TlsEvent(unsafe {
-            CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())
-        });
-    }
-    WAIT_EVENT.with(|tev| {
-        if !tev.0.is_null() {
-            unsafe {
-                // Clear any stale signal left by a prior timed-out WaitForSingleObject before
-                // SetEventOnCompletion (D3D12 signals tev.0 immediately inside SetEventOnCompletion
-                // if target_fv is already completed, so ResetEvent first is race-free).
-                let _ = ResetEvent(tev.0);
-                if fence
-                    .SetEventOnCompletion(target_fv, windows::Win32::Foundation::HANDLE(tev.0))
-                    .is_ok()
-                {
-                    windows_sys::Win32::System::Threading::WaitForSingleObject(tev.0, 2000);
-                }
-            }
-        }
-    });
+    let ok = crate::device::wait_fence_until_complete(
+        &fence,
+        target_fv,
+        std::ptr::null_mut(),
+        "wait_queue_slot",
+    );
     if let Some(t0) = t_wait {
         let wus = t0.elapsed().as_micros() as u64;
         crate::stutter::deep_event(crate::stutter::DEV_WAIT_QSLOT_OUT, slot_id as u64, wus);
         crate::stutter::note_cpu_fence_wait_tagged(crate::stutter::FENCE_SRC_QUEUE, wus);
     }
+    ok
 }
 
 /// Pure gate for Thread 2 (`gta6-gpu-watchdog`): once an unhandled SEH crash,

@@ -29,7 +29,6 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::d3d12_video::{
     D3d12H264Encoder, DEFAULT_GOP_LEN, EncodedSlotPending, Mp4PacketRef, VIDEO_RING_SLOTS,
@@ -1361,12 +1360,15 @@ fn write_png_capture_to_path(
     main_fence: &ID3D12Fence,
     ev: HANDLE,
 ) -> bool {
+    if !device::wait_fence_until_complete(
+        main_fence,
+        cap.wait_main_fv,
+        ev.0,
+        "user_mark_png_capture",
+    ) {
+        return false;
+    }
     unsafe {
-        if !ev.0.is_null() && main_fence.GetCompletedValue() < cap.wait_main_fv {
-            if main_fence.SetEventOnCompletion(cap.wait_main_fv, ev).is_ok() {
-                WaitForSingleObject(ev.0, 5000);
-            }
-        }
         let mut ptr: *mut c_void = std::ptr::null_mut();
         if cap.rb.Map(0, None, Some(&mut ptr)).is_ok() && !ptr.is_null() {
             let slice = std::slice::from_raw_parts(ptr as *const u8, cap.pitch * cap.h as usize);

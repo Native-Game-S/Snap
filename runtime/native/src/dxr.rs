@@ -22,7 +22,6 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS_COPY_DEST,
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
@@ -63,20 +62,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 use windows_core::Interface;
-use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::{buffer, cmdlist, descriptors, device, present, retire, safety};
-
-unsafe extern "system" {
-    fn CreateEventW(
-        attrs: *const c_void,
-        manual_reset: i32,
-        initial_state: i32,
-        name: *const u16,
-    ) -> *mut c_void;
-}
 
 static RTAS_BUILD_CALLS: AtomicU64 = AtomicU64::new(0);
 static RTAS_COPY_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -442,14 +430,9 @@ fn build_permanent_empty_rtas(is_top: bool) -> Option<EmptyRtasHolder> {
             g.direct_queue.ExecuteCommandLists(&[Some(base_cl)]);
             let _ = g.direct_queue.Signal(&fence, 1);
         }
-        if fence.GetCompletedValue() < 1 {
-            let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
-            if !ev.is_null() {
-                if fence.SetEventOnCompletion(1, HANDLE(ev)).is_ok() {
-                    let _ = WaitForSingleObject(ev, 5000);
-                }
-                CloseHandle(ev);
-            }
+        if !device::wait_fence_until_complete(&fence, 1, std::ptr::null_mut(), "dxr_empty_rtas_init")
+        {
+            return None;
         }
         drop(scratch_res);
     }

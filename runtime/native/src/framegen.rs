@@ -707,14 +707,16 @@ const FFX_FG_PROBE_HEAP_LARGE: u32 = 475_136;
 /// Synchronously drains `Q_DIRECT_0` so all already-submitted Direct command lists (including any
 /// `PrepareV2` or `ffxDispatch(FG)`) finish executing on the GPU before `ffxDestroyContext` frees
 /// D3D12 heaps/resources. MUST be called WITHOUT holding `FG_RUNTIME`!
-fn drain_direct_queue_idle() {
+#[must_use]
+fn drain_direct_queue_idle() -> bool {
     if safety::is_submission_frozen() || device::try_gpu().is_none() {
-        return;
+        return false;
     }
     let fv = device::signal_main_fence();
     if fv > 0 {
-        device::wait_queue_fence_inner(0, fv, false);
+        return device::wait_queue_fence_inner(0, fv, false);
     }
+    true
 }
 
 // Independent FG diagnostics (NEVER mixed into AGENTS.md §4 native frame metrics!)
@@ -1475,8 +1477,8 @@ fn ensure_context_for_dispatch(
                     st.pending_destroy_reason
                 };
                 drop(st);
-                drain_direct_queue_idle();
-                if safety::is_submission_frozen()
+                if !drain_direct_queue_idle()
+                    || safety::is_submission_frozen()
                     || FG_SHUTTING_DOWN.load(Ordering::Acquire)
                     || requested_mode() != FrameGenMode::Fsr3Fg
                 {
@@ -2733,8 +2735,7 @@ pub fn poll_deferred_destroy(frame: u64) {
     if !ready {
         return;
     }
-    drain_direct_queue_idle();
-    if safety::is_submission_frozen() {
+    if !drain_direct_queue_idle() || safety::is_submission_frozen() {
         return;
     }
     let mut st = FG_RUNTIME.lock();
@@ -2865,7 +2866,7 @@ pub fn shutdown_and_log_summary(reason: &str) {
     if device::try_gpu().is_some() {
         let has_live = FG_RUNTIME.lock().has_live_resources();
         if has_live {
-            drain_direct_queue_idle();
+            let _ = drain_direct_queue_idle();
             let mut st = FG_RUNTIME.lock();
             if st.has_live_resources() {
                 st.destroy_context_locked(reason);

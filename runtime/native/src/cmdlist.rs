@@ -515,11 +515,12 @@ pub extern "system" fn gta6_native_alloc_reset(item: *mut u8) -> i32 {
     }
 
     // Bounded-cap fallback: wait on in-flight fences and reset in place (flushes deferred Signal).
+    // Never reset the command allocator unless every queue slot fence actually completed on GPU.
     ALLOC_SWAP_BLOCKED.fetch_add(1, Ordering::Relaxed);
     for (slot, fv_atom) in old_entry.fvs.iter().enumerate() {
         let need = fv_atom.load(Ordering::Acquire);
-        if need > 0 {
-            safety::wait_queue_slot(slot, need);
+        if need > 0 && !safety::wait_queue_slot(slot, need) {
+            return 0x887A_0005u32 as i32;
         }
     }
     clear_entry_after_complete(&old_entry);

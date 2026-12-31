@@ -99,7 +99,6 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows_core::Interface;
 use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 unsafe extern "system" {
     fn CreateEventW(
@@ -541,7 +540,7 @@ pub fn write_vfr_h264_mp4_refs(
     hdlr_pay.extend_from_slice(&0u32.to_be_bytes());
     hdlr_pay.extend_from_slice(b"vide");
     hdlr_pay.extend_from_slice(&[0u8; 12]);
-    hdlr_pay.extend_from_slice(b"snap Replay\0");
+    hdlr_pay.extend_from_slice(b"Snap Replay\0");
 
     // vmhd
     let vmhd_pay = [0u8; 8];
@@ -2097,16 +2096,18 @@ impl D3d12H264Encoder {
 
     /// Waits for `pending.rb_fv` on `rb_fence` and extracts the compressed H.264 Annex-B slice bytes.
     pub fn collect_encoded(&self, pending: &EncodedSlotPending) -> Result<EncodedVideoPacket, String> {
+        if !crate::device::wait_fence_until_complete(
+            &self.rb_fence,
+            pending.rb_fv,
+            self.rb_event.0,
+            "d3d12_video_rb_fence",
+        ) {
+            return Err(format!(
+                "rb_fence wait aborted (device removed or frozen) for {}",
+                pending.rb_fv
+            ));
+        }
         unsafe {
-            if self.rb_fence.GetCompletedValue() < pending.rb_fv {
-                self.rb_fence
-                    .SetEventOnCompletion(pending.rb_fv, self.rb_event)
-                    .map_err(|e| format!("SetEventOnCompletion: {e}"))?;
-                WaitForSingleObject(self.rb_event.0, 5000);
-            }
-            if self.rb_fence.GetCompletedValue() < pending.rb_fv {
-                return Err(format!("rb_fence timeout waiting for {}", pending.rb_fv));
-            }
 
             let mut mptr: *mut c_void = std::ptr::null_mut();
             self.resolved_meta_rb[pending.slot]

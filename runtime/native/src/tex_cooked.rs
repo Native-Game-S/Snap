@@ -2500,9 +2500,13 @@ impl AsyncTexStagingRing {
     }
 }
 
-/// Lock-free brief wait on `ASYNC_TEX_FENCE` (never holding `ring_mtx` or `pipe_mtx`) so a burst
-/// that wraps all 8 quarters of `AsyncTexStagingRing` reclaims the oldest SDMA quarter in ~0.5 ms
-/// instead of falling back to hundreds of synchronous `CreateCommittedResource(UPLOAD)` stalls.
+/// Lock-free opportunistic brief wait on `ASYNC_TEX_FENCE` (never holding `ring_mtx` or `pipe_mtx`)
+/// so a burst that wraps all 8 quarters of `AsyncTexStagingRing` reclaims the oldest SDMA quarter in
+/// ~0.5 ms instead of falling back to hundreds of `CreateCommittedResource(UPLOAD)` allocations.
+///
+/// Safety: strictly a non-destructive probe — if `timeout_ms` elapses before `target_fv` completes,
+/// this returns `false` and `reserve_async_staging` falls back to a brand-new `MappedUploadPool`
+/// staging buffer; it NEVER reuses an in-flight ring quarter or resets an in-flight allocator.
 fn wait_async_tex_fence_brief(g: &NativeGpu, target_fv: u64, timeout_ms: u32) -> bool {
     if target_fv == 0 || safety::is_submission_frozen() {
         return false;
@@ -2545,7 +2549,11 @@ fn wait_async_tex_fence_brief(g: &NativeGpu, target_fv: u64, timeout_ms: u32) ->
         );
     }
     let after = unsafe { fence.GetCompletedValue() };
-    after != u64::MAX && after >= target_fv
+    if after == u64::MAX {
+        check_hr_removed(g, 0x887A_0005_u32 as i32, "async_tex_ring_wait");
+        return false;
+    }
+    after >= target_fv
 }
 
 /// Lock-order-safe staging reservation (`ring_mtx` and `pipe_mtx` are NEVER held simultaneously):
@@ -2670,81 +2678,40 @@ impl AsyncTexPipe {
         if fv == 0 {
             return true;
         }
+        let done = unsafe { self.fence.GetCompletedValue() };
+        if done == u64::MAX {
+            check_hr_removed(g, 0x887A_0005_u32 as i32, "async_tex_wait");
+            return false;
+        }
+        if done >= fv {
+            return true;
+        }
         let _thr_st = crate::sync_ring::ScopedThreadState::enter(
             crate::sync_ring::THR_CPU_ASYNC_TEX_WAIT,
             self.fence.as_raw(),
             fv,
             0,
         );
-        unsafe {
-            let t_wait = crate::stutter::io_tex_enabled().then(std::time::Instant::now);
-            for attempt in 1..=3 {
-                let cur = self.fence.GetCompletedValue();
-                if cur == u64::MAX {
-                    check_hr_removed(g, 0x887A_0005_u32 as i32, "async_tex_wait");
-                    return false;
-                }
-                if cur >= fv {
-                    if let Some(t0) = t_wait {
-                        crate::stutter::note_cpu_fence_wait_tagged(
-                            crate::stutter::FENCE_SRC_TEX,
-                            t0.elapsed().as_micros() as u64,
-                        );
-                    }
-                    return true;
-                }
-                device::reset_win_event(self.event.0);
-                let cur2 = self.fence.GetCompletedValue();
-                if cur2 == u64::MAX {
-                    check_hr_removed(g, 0x887A_0005_u32 as i32, "async_tex_wait");
-                    return false;
-                }
-                if cur2 >= fv {
-                    if let Some(t0) = t_wait {
-                        crate::stutter::note_cpu_fence_wait_tagged(
-                            crate::stutter::FENCE_SRC_TEX,
-                            t0.elapsed().as_micros() as u64,
-                        );
-                    }
-                    return true;
-                }
-                if self.fence.SetEventOnCompletion(fv, self.event).is_err() {
-                    check_hr_removed(g, 0x887A_0005_u32 as i32, "async_tex_set_ev");
-                    return false;
-                }
-                let wait_res = WaitForSingleObject(self.event.0, 5000);
-                let now = self.fence.GetCompletedValue();
-                if now == u64::MAX {
-                    check_hr_removed(g, 0x887A_0006_u32 as i32, "async_tex_timeout");
-                    return false;
-                }
-                if now >= fv {
-                    if let Some(t0) = t_wait {
-                        crate::stutter::note_cpu_fence_wait_tagged(
-                            crate::stutter::FENCE_SRC_TEX,
-                            t0.elapsed().as_micros() as u64,
-                        );
-                    }
-                    return true;
-                }
-                if wait_res != 0 {
-                    let reason = g.device.GetDeviceRemovedReason();
-                    safety::log_line(&format!(
-                        "WARN: NativeTex AsyncTexPipe fence wait timeout #{attempt} (want={fv}, cur={now}, removed={reason:?})"
-                    ));
-                    if reason.is_err() {
-                        let hr = reason.err().map_or(0x887A_0006_u32 as i32, |e| e.code().0);
-                        check_hr_removed(g, hr, "async_tex_timeout");
-                        return false;
-                    }
-                }
-                if attempt == 3 {
-                    check_hr_removed(g, 0x887A_0006_u32 as i32, "async_tex_timeout3");
-                    return false;
-                }
+        let t_wait = crate::stutter::io_tex_enabled().then(std::time::Instant::now);
+        let ok = device::wait_fence_until_complete(
+            &self.fence,
+            fv,
+            self.event.0,
+            "async_tex_pipe_wait",
+        );
+        if let Some(t0) = t_wait {
+            crate::stutter::note_cpu_fence_wait_tagged(
+                crate::stutter::FENCE_SRC_TEX,
+                t0.elapsed().as_micros() as u64,
+            );
+        }
+        if !ok {
+            let reason = unsafe { g.device.GetDeviceRemovedReason() };
+            if let Err(e) = reason {
+                check_hr_removed(g, e.code().0, "async_tex_wait");
             }
         }
-        false
+        ok
     }
 
     fn flush_open_batch(&mut self, g: &NativeGpu) -> u64 {
@@ -3315,18 +3282,8 @@ fn acquire_direct_open_slot<'a>(
             (dp.slots[cand].pending_fv, dp.fence.clone(), dp.slots[cand].event)
         };
         let (pending, fence, slot_ev) = wait_info;
-        unsafe {
-            let cur = fence.GetCompletedValue();
-            if cur == u64::MAX || safety::is_submission_frozen() {
-                return None;
-            }
-            if cur < pending {
-                device::reset_win_event(slot_ev.0);
-                if fence.GetCompletedValue() < pending {
-                    let _ = fence.SetEventOnCompletion(pending, slot_ev);
-                    WaitForSingleObject(slot_ev.0, 5000);
-                }
-            }
+        if !device::wait_fence_until_complete(&fence, pending, slot_ev.0, "direct_tex_pipe_slot") {
+            return None;
         }
     }
 }
@@ -3864,45 +3821,35 @@ pub(crate) fn flush_pending_mapped_tex_direct_if_any(g: &NativeGpu) -> (u32, *mu
 /// write into a dynamic texture subresource's persistent `UPLOAD` backing buffer without racing a
 /// prior copy. If `target_fv` is still sitting in the unflushed open batch, flushes it first to
 /// prevent self-deadlock.
-pub(crate) fn wait_mapped_tex_direct_fence(g: &NativeGpu, target_fv: u64) {
-    if target_fv == 0 || safety::is_submission_frozen() {
-        return;
+#[must_use]
+pub(crate) fn wait_mapped_tex_direct_fence(g: &NativeGpu, target_fv: u64) -> bool {
+    if target_fv == 0 {
+        return true;
+    }
+    if safety::is_submission_frozen() {
+        return false;
     }
     let dev_raw = g.device.as_raw() as usize;
     let (fence, ev) = {
         let Some(mtx) = MAPPED_TEX_DIRECT_PIPE.get() else {
-            return;
+            return true;
         };
         let mut guard = mtx.lock();
         let Some(pipe) = guard.as_mut() else {
-            return;
+            return true;
         };
         if pipe.dev_raw != dev_raw {
-            return;
+            return true;
         }
         if target_fv > pipe.submitted_fv && pipe.open_slot.is_some() {
             let _ = pipe.flush_open_locked(g);
         }
         if target_fv > pipe.submitted_fv {
-            return;
+            return true;
         }
         (pipe.fence.clone(), pipe.wait_event)
     };
-    unsafe {
-        let done = fence.GetCompletedValue();
-        if done == u64::MAX {
-            safety::trip_device_removed(0x887A_0005u32 as i32, "tex_cooked::wait_mapped_tex_direct");
-            return;
-        }
-        if done >= target_fv {
-            return;
-        }
-        device::reset_win_event(ev.0);
-        if fence.GetCompletedValue() < target_fv {
-            let _ = fence.SetEventOnCompletion(target_fv, ev);
-            WaitForSingleObject(ev.0, 5000);
-        }
-    }
+    device::wait_fence_until_complete(&fence, target_fv, ev.0, "tex_cooked::wait_mapped_tex_direct")
 }
 
 /// Records a dynamic mapped texture update (`CopyTextureRegion`) into `Q_DIRECT_0`'s batched
@@ -3935,8 +3882,8 @@ pub(crate) fn submit_mapped_texture_direct(
     if guard.as_ref().map_or(true, |p| p.dev_raw != dev_raw) {
         *guard = init_mapped_tex_direct_pipe(g);
     }
-    let pipe = guard.as_mut()?;
-    if pipe.open_slot.is_none() {
+    let mut pipe = guard.as_mut()?;
+    while pipe.open_slot.is_none() {
         let done_now = unsafe { pipe.fence.GetCompletedValue() };
         if done_now == u64::MAX {
             safety::trip_device_removed(0x887A_0005u32 as i32, "tex_cooked::mapped_tex_direct");
@@ -3952,39 +3899,10 @@ pub(crate) fn submit_mapped_texture_direct(
                 break;
             }
         }
-        let idx = match chosen {
-            Some(i) => i,
-            None => {
-                let i = start;
-                let need = pipe.slots[i].pending_fv;
-                let fence = pipe.fence.clone();
-                let ev = pipe.slots[i].event;
-                drop(guard);
-                unsafe {
-                    if fence.GetCompletedValue() < need {
-                        device::reset_win_event(ev.0);
-                        if fence.GetCompletedValue() < need {
-                            let _ = fence.SetEventOnCompletion(need, ev);
-                            WaitForSingleObject(ev.0, 5000);
-                        }
-                    }
-                }
-                guard = mtx.lock();
-                if safety::is_submission_frozen() {
-                    return None;
-                }
-                let p2 = guard.as_mut().filter(|p| p.dev_raw == dev_raw)?;
-                if let Some(open_i) = p2.open_slot {
-                    open_i
-                } else {
-                    i
-                }
-            }
-        };
-        let pipe = guard.as_mut().filter(|p| p.dev_raw == dev_raw)?;
-        if pipe.open_slot.is_none() {
+        if let Some(idx) = chosen {
             pipe.cursor = idx.wrapping_add(1);
             let slot = &mut pipe.slots[idx];
+            slot.pending_fv = 0;
             slot.keep_alive.clear();
             if unsafe { slot.alloc.Reset().is_err() || slot.list.Reset(&slot.alloc, None).is_err() }
             {
@@ -3992,7 +3910,21 @@ pub(crate) fn submit_mapped_texture_direct(
             }
             pipe.open_slot = Some(idx);
             pipe.open_ops = 0;
+            break;
         }
+        let i = start;
+        let need = pipe.slots[i].pending_fv;
+        let fence = pipe.fence.clone();
+        let ev = pipe.slots[i].event;
+        drop(guard);
+        if !device::wait_fence_until_complete(&fence, need, ev.0, "mapped_tex_direct_slot") {
+            return None;
+        }
+        guard = mtx.lock();
+        if safety::is_submission_frozen() {
+            return None;
+        }
+        pipe = guard.as_mut().filter(|p| p.dev_raw == dev_raw)?;
     }
     let pipe = guard.as_mut().filter(|p| p.dev_raw == dev_raw)?;
     let idx = pipe.open_slot?;
@@ -8804,7 +8736,7 @@ mod freeze_safety_tests {
             )
             .expect("pass 1 batched direct copy");
             // `wait_mapped_tex_direct_fence` must auto-flush an unflushed batch without deadlocking.
-            wait_mapped_tex_direct_fence(&gpu, fv1);
+            assert!(wait_mapped_tex_direct_fence(&gpu, fv1));
 
             // Pass 2 (Map #2): rasterize ONLY Glyph B (8x8 block of 0xB2) at (36, 20), NEVER
             // touching Glyph A's pixels (exact Scaleform partial-atlas update contract).
@@ -8823,7 +8755,7 @@ mod freeze_safety_tests {
             let (flushed_ok, _, flushed_fv) = flush_pending_mapped_tex_direct_if_any(&gpu);
             assert_eq!(flushed_ok, 1);
             assert_eq!(flushed_fv, fv2);
-            wait_mapped_tex_direct_fence(&gpu, fv2);
+            assert!(wait_mapped_tex_direct_fence(&gpu, fv2));
 
             let img2 = readback_dst();
             for y in 0..64 {
@@ -8874,7 +8806,7 @@ mod freeze_safety_tests {
                 true,
             )
             .expect("pass 3 dirty row-band copy");
-            wait_mapped_tex_direct_fence(&gpu, fv3);
+            assert!(wait_mapped_tex_direct_fence(&gpu, fv3));
 
             let img3 = readback_dst();
             for y in 0..64 {

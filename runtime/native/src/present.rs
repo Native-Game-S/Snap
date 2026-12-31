@@ -3142,13 +3142,11 @@ fn drain_swap_chain(sc: &SwapChainState) -> bool {
         }
     }
     if drain_fv > 0 {
-        device::wait_queue_fence_inner(0, drain_fv, false);
-        if safety::is_submission_frozen() {
+        if !device::wait_queue_fence_inner(0, drain_fv, false) || safety::is_submission_frozen() {
             return false;
         }
     }
-    crate::streamline::wait_dlssg_inputs_fence();
-    true
+    crate::streamline::wait_dlssg_inputs_fence()
 }
 
 /// Drops every reference to the back buffers & per-slot UI targets (GPU must be idle).
@@ -3596,10 +3594,13 @@ fn probe_present_pixels(
                         0,
                     );
                 }
-                if pp.fence.GetCompletedValue() < wait_v {
-                    if pp.fence.SetEventOnCompletion(wait_v, pp.event).is_ok() {
-                        WaitForSingleObject(pp.event.0, 5000);
-                    }
+                if !device::wait_fence_until_complete(
+                    &pp.fence,
+                    wait_v,
+                    pp.event.0,
+                    "present_pixel_probe",
+                ) {
+                    return;
                 }
             }
         }
@@ -3923,12 +3924,15 @@ fn init_outdoor_cap_pipe(g: &device::NativeGpu, total_bytes: u64) -> Option<Outd
             let mut zbuf = Vec::<u8>::new();
             let mut png_out = Vec::<u8>::new();
             while let Ok(job) = rx.recv() {
-                unsafe {
-                    if !bg_ev.0.is_null() && bg_fence.GetCompletedValue() < job.wait_fv {
-                        if bg_fence.SetEventOnCompletion(job.wait_fv, bg_ev).is_ok() {
-                            WaitForSingleObject(bg_ev.0, 5000);
-                        }
-                    }
+                if !device::wait_fence_until_complete(
+                    &bg_fence,
+                    job.wait_fv,
+                    bg_ev.0,
+                    "present_outdoor_cap_bg",
+                ) {
+                    job.busy.store(false, Ordering::Release);
+                    OUTDOOR_CAP_INFLIGHT.fetch_sub(1, Ordering::Release);
+                    continue;
                 }
                 let mut ptr: *mut c_void = std::ptr::null_mut();
                 let mapped_ok =
@@ -4122,17 +4126,20 @@ fn try_prepare_outdoor_cap(
             let idx = cp.cursor;
             cp.cursor = (idx + 1) % OUTDOOR_CAP_RING;
             let wait_prev = cp.slot_fvs[idx];
-            unsafe {
-                if cp.fence.GetCompletedValue() < wait_prev {
-                    let _st = crate::sync_ring::ScopedThreadState::enter(
-                        crate::sync_ring::THR_CPU_OUTDOOR_CAP_WAIT,
-                        cp.fence.as_raw(),
-                        wait_prev,
-                        idx as u64,
-                    );
-                    if cp.fence.SetEventOnCompletion(wait_prev, cp.fg_event).is_ok() {
-                        WaitForSingleObject(cp.fg_event.0, 2000);
-                    }
+            if wait_prev > 0 {
+                let _st = crate::sync_ring::ScopedThreadState::enter(
+                    crate::sync_ring::THR_CPU_OUTDOOR_CAP_WAIT,
+                    cp.fence.as_raw(),
+                    wait_prev,
+                    idx as u64,
+                );
+                if !device::wait_fence_until_complete(
+                    &cp.fence,
+                    wait_prev,
+                    cp.fg_event.0,
+                    "present_outdoor_cap_wait",
+                ) {
+                    return None;
                 }
             }
             let deadline = Instant::now() + std::time::Duration::from_millis(500);
@@ -4146,16 +4153,18 @@ fn try_prepare_outdoor_cap(
         }
     };
 
+    if cp.slot_fvs[slot] > 0
+        && !device::wait_fence_until_complete(
+            &cp.fence,
+            cp.slot_fvs[slot],
+            cp.fg_event.0,
+            "present_outdoor_cap_slot",
+        )
+    {
+        cp.busy[slot].store(false, Ordering::Release);
+        return None;
+    }
     unsafe {
-        if cp.slot_fvs[slot] > 0 && cp.fence.GetCompletedValue() < cp.slot_fvs[slot] {
-            if cp
-                .fence
-                .SetEventOnCompletion(cp.slot_fvs[slot], cp.fg_event)
-                .is_ok()
-            {
-                WaitForSingleObject(cp.fg_event.0, 2000);
-            }
-        }
         let _ = cp.allocs[slot].Reset();
         let _ = cp.list.Reset(&cp.allocs[slot], None);
         push_transition_barrier(
@@ -4793,12 +4802,14 @@ fn init_vid_rec_pipe(
             };
 
             while let Ok(job) = rx.recv() {
-                unsafe {
-                    if !bg_ev.0.is_null() && bg_fence.GetCompletedValue() < job.wait_fv {
-                        if bg_fence.SetEventOnCompletion(job.wait_fv, bg_ev).is_ok() {
-                            WaitForSingleObject(bg_ev.0, 5000);
-                        }
-                    }
+                if !device::wait_fence_until_complete(
+                    &bg_fence,
+                    job.wait_fv,
+                    bg_ev.0,
+                    "present_video_rec_bg",
+                ) {
+                    job.busy.store(false, Ordering::Release);
+                    continue;
                 }
                 let ok_full = copy_rb(&job.rb, job.w, job.h, job.pitch, &mut cur_buf);
                 let ok_crop = if let Some(ref crb) = job.crop_rb {
@@ -5377,6 +5388,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         }
         let st_on = crate::stutter::io_tex_enabled();
         let mut st_waitable_us = 0u64;
+        // Optional DXGI frame-latency semaphore (off by default via `GTA6_SWAPCHAIN_WAITABLE`;
+        // NOT a GPU fence — backbuffer/allocator lifetime sync is strictly enforced via
+        // `sc.present_fences[idx]` in `wait_queue_fence_inner` below).
         if !sc.waitable_obj.0.is_null() {
             let _st = crate::sync_ring::ScopedThreadState::enter(
                 crate::sync_ring::THR_SUB_PRESENT_LATENCY,
@@ -5458,8 +5472,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                 // Strictly enforce max_inflight = 1 before starting FG interpolation.
                 let inflight_max = sc.present_fences.iter().copied().max().unwrap_or(0);
                 if inflight_max > 0 {
-                    device::wait_queue_fence_inner(0, inflight_max, false);
-                    if safety::is_submission_frozen() {
+                    if !device::wait_queue_fence_inner(0, inflight_max, false)
+                        || safety::is_submission_frozen()
+                    {
                         return;
                     }
                 }
@@ -5708,11 +5723,11 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                         frame,
                     );
                     let t_bb = st_on.then(Instant::now);
-                    device::wait_queue_fence_inner(0, need_fv, false);
+                    let wait_ok = device::wait_queue_fence_inner(0, need_fv, false);
                     if let Some(t0) = t_bb {
                         st_bb_wait_us = t0.elapsed().as_micros() as u64;
                     }
-                    if safety::is_submission_frozen() {
+                    if !wait_ok || safety::is_submission_frozen() {
                         return;
                     }
                 }

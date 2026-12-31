@@ -40,6 +40,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows_core::{Interface, PCWSTR};
+#[cfg(test)]
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::big0::exe_base;
@@ -3130,51 +3131,12 @@ impl UploadDmaRing {
             pending_fv,
             0,
         );
-        unsafe {
-            for attempt in 1..=3 {
-                let done = self.fence.GetCompletedValue();
-                if done == u64::MAX {
-                    safety::trip_device_removed(0x887A_0005_u32 as i32, "buf_upload_dma_fence");
-                    return false;
-                }
-                if done >= pending_fv {
-                    return true;
-                }
-                if safety::is_submission_frozen() {
-                    return false;
-                }
-                device::reset_win_event(self.event.0);
-                let cur = self.fence.GetCompletedValue();
-                if cur == u64::MAX {
-                    safety::trip_device_removed(0x887A_0005_u32 as i32, "buf_upload_dma_fence");
-                    return false;
-                }
-                if cur >= pending_fv {
-                    return true;
-                }
-                if self.fence.SetEventOnCompletion(pending_fv, self.event).is_err() {
-                    safety::trip_device_removed(0x887A_0005_u32 as i32, "buf_upload_dma_set_ev");
-                    return false;
-                }
-                let _ = WaitForSingleObject(self.event.0, 2000);
-                let after = self.fence.GetCompletedValue();
-                if after == u64::MAX {
-                    safety::trip_device_removed(0x887A_0005_u32 as i32, "buf_upload_dma_fence");
-                    return false;
-                }
-                if after >= pending_fv {
-                    return true;
-                }
-                if attempt == 3 {
-                    safety::log_line(&format!(
-                        "WARN: NativeBuf UploadDMA fence wait timeout (want={pending_fv}, cur={after})"
-                    ));
-                    device::check_device_removed_fast();
-                    return false;
-                }
-            }
-        }
-        false
+        device::wait_fence_until_complete(
+            &self.fence,
+            pending_fv,
+            self.event.0,
+            "buf_upload_dma_fence",
+        )
     }
 
     fn flush_open_batch(&mut self, g: &device::NativeGpu, from_submission_thread: bool) {
@@ -3485,13 +3447,22 @@ fn enqueue_buffer_upload_dma_batched(
 
 /// Ensures `UploadDmaRing` fence has completed `fv` (flushing an open batch first if `fv` has not
 /// yet been submitted). Lock-free fast path when `upload_dma_completed_fv() >= fv`.
-fn wait_upload_dma_fv(g: &device::NativeGpu, fv: u64, is_uav: bool) {
-    if fv == 0 || safety::is_submission_frozen() {
-        return;
+/// Returns `false` only on `DeviceRemoved` or `is_submission_frozen()`.
+#[must_use]
+fn wait_upload_dma_fv(g: &device::NativeGpu, fv: u64, is_uav: bool) -> bool {
+    if fv == 0 {
+        return true;
+    }
+    if safety::is_submission_frozen() {
+        return false;
     }
     let done = upload_dma_completed_fv();
-    if done == u64::MAX || done >= fv {
-        return;
+    if done == u64::MAX {
+        device::check_device_removed(0x887A_0005_u32 as i32, "buf_upload_dma_fence");
+        return false;
+    }
+    if done >= fv {
+        return true;
     }
     if is_uav {
         STAGED_UAV_MAP_WAITS.fetch_add(1, Ordering::Relaxed);
@@ -3502,7 +3473,7 @@ fn wait_upload_dma_fv(g: &device::NativeGpu, fv: u64, is_uav: bool) {
         && BUF_UPLOAD_LAST_FV.load(Ordering::Acquire) < fv
     {
         let Some(cell) = UPLOAD_DMA.get() else {
-            return;
+            return true;
         };
         let mut guard = cell.lock();
         if guard
@@ -3513,11 +3484,13 @@ fn wait_upload_dma_fv(g: &device::NativeGpu, fv: u64, is_uav: bool) {
         }
     }
     let Some(cell) = UPLOAD_DMA.get() else {
-        return;
+        return true;
     };
     let guard = cell.lock();
     if let Some(ring) = guard.as_ref() {
-        let _ = ring.wait_slot_fence(fv);
+        ring.wait_slot_fence(fv)
+    } else {
+        true
     }
 }
 
@@ -5113,8 +5086,9 @@ pub extern "C" fn res_map(map_ctx: *mut u8) -> u8 {
                         st.is_update_thread.store(true, Ordering::Release);
                     }
                     let prev_fv = st.last_copy_fv.load(Ordering::Acquire);
-                    if prev_fv != 0 {
-                        wait_upload_dma_fv(g, prev_fv, is_uav);
+                    if prev_fv != 0 && !wait_upload_dma_fv(g, prev_fv, is_uav) {
+                        unsafe { clear_map_ctx(map_ctx) };
+                        return 0;
                     }
                 }
                 let Some((_, stg_cpu)) = ensure_staged_uav_upload_buf(g, &meta) else {
