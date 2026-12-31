@@ -2744,7 +2744,15 @@ pub(super) fn lane_constant_masks(st: &Structured) -> bool {
         LaneExit::Branch { when, .. } => Some(when),
         _ => None,
     });
-    let mut work: Vec<Bool> = st.guards.iter().flatten().flatten().copied().chain(whens).collect();
+    let mut work: Vec<Bool> = st
+        .guards
+        .iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .chain(whens)
+        .chain(st.demote_kill.iter().flatten().copied())
+        .collect();
     // Through lane-mask joins too: an edge that brings a number or a constant lane set needs
     // the lane's own bit of it.
     // shortcut: masks only selects read (`v_cndmask_b32`, carries in) are not followed; such
@@ -2790,6 +2798,7 @@ pub(super) fn lane_constant_masks_outside_sections(p: &Program, st: &Structured)
             work.push(when);
         }
     }
+    work.extend(st.demote_kill.iter().flatten().copied());
     let (mut seen, mut joins) = (HashSet::new(), HashSet::new());
     while let Some(g) = work.pop() {
         if !seen.insert(g) {
@@ -4307,11 +4316,55 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        let live_by_exits: Option<Vec<bool>> =
+            if self.x.st.demote_kill.iter().any(Option::is_some) {
+                let mut live = vec![false; p.blocks.len()];
+                let mut q = VecDeque::new();
+                if let Some(&entry) = order.first() {
+                    live[entry] = true;
+                    q.push_back(entry);
+                }
+                while let Some(u) = q.pop_front() {
+                    if let Some(&wi) = self
+                        .rq_plan
+                        .as_ref()
+                        .and_then(|pl| pl.head_to_walk.get(&u))
+                    {
+                        let next = self.rq_plan.as_ref().unwrap().walks[wi].exit;
+                        if !live[next] {
+                            live[next] = true;
+                            q.push_back(next);
+                        }
+                        continue;
+                    }
+                    match self.x.st.exits[u] {
+                        LaneExit::Jump(t) => {
+                            if !live[t] {
+                                live[t] = true;
+                                q.push_back(t);
+                            }
+                        }
+                        LaneExit::Branch { taken, not_taken, .. } => {
+                            for next in [taken, not_taken] {
+                                if !live[next] {
+                                    live[next] = true;
+                                    q.push_back(next);
+                                }
+                            }
+                        }
+                        LaneExit::End | LaneExit::Indirect => {}
+                    }
+                }
+                Some(live)
+            } else {
+                None
+            };
         for (n, &b) in order.iter().enumerate() {
-            if self
-                .rq_plan
-                .as_ref()
-                .is_some_and(|pl| pl.skipped_blocks.contains(&b))
+            if live_by_exits.as_ref().is_some_and(|l| !l[b])
+                || self
+                    .rq_plan
+                    .as_ref()
+                    .is_some_and(|pl| pl.skipped_blocks.contains(&b))
             {
                 continue;
             }
@@ -4337,6 +4390,9 @@ impl<'a> Lower<'a> {
             let mut rev: Vec<Vec<usize>> = vec![Vec::new(); p.blocks.len()];
             let mut q = VecDeque::new();
             for &b in &order {
+                if self.block[b].is_none() {
+                    continue;
+                }
                 if self
                     .rq_plan
                     .as_ref()
@@ -4379,6 +4435,9 @@ impl<'a> Lower<'a> {
             Vec::new()
         };
         for &b in &order {
+            if self.block[b].is_none() {
+                continue;
+            }
             if self
                 .rq_plan
                 .as_ref()
@@ -4392,7 +4451,11 @@ impl<'a> Lower<'a> {
             let header = p.blocks[b]
                 .preds
                 .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+                .any(|&q| {
+                    self.block[q].is_some()
+                        && !self.is_removed_edge(q, b)
+                        && self.rpo[b] <= self.rpo[q]
+                });
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -4414,10 +4477,11 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
-            if self
-                .rq_plan
-                .as_ref()
-                .is_some_and(|pl| pl.skipped_blocks.contains(&b) || pl.multi_body_blocks.contains(&b))
+            if self.block[b].is_none()
+                || self
+                    .rq_plan
+                    .as_ref()
+                    .is_some_and(|pl| pl.skipped_blocks.contains(&b) || pl.multi_body_blocks.contains(&b))
             {
                 continue;
             }
@@ -4439,7 +4503,7 @@ impl<'a> Lower<'a> {
                 .preds
                 .iter()
                 .copied()
-                .filter(|&q| self.block[q].is_some())
+                .filter(|&q| self.block[q].is_some() && !self.is_removed_edge(q, b))
                 .collect();
             if num_walks > 0 {
                 if preds.len() == 1 {
@@ -11021,7 +11085,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let mut incoming = Vec::new();
         for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
-            if self.block[q].is_none() {
+            if self.block[q].is_none() || self.is_removed_edge(q, block) {
                 continue;
             }
             let tail = self.tail[q].ok_or("a descriptor phi with a later predecessor")?;
@@ -11210,7 +11274,7 @@ impl<'a> Lower<'a> {
                     self.block[*block].ok_or("a per-lane descriptor chosen by control flow")?;
                 let mut incoming = Vec::new();
                 for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
-                    if self.block[q].is_none() {
+                    if self.block[q].is_none() || self.is_removed_edge(q, *block) {
                         continue;
                     }
                     let tail =
@@ -14403,7 +14467,7 @@ impl<'a> Lower<'a> {
                 }
                 let mut incoming = Vec::new();
                 for (&q, arg) in preds.iter().zip(args) {
-                    if self.block[q].is_none() { continue; }
+                    if self.block[q].is_none() || self.is_removed_edge(q, *block) { continue; }
                     let tail = self.tail[q].ok_or("a sampler phi with a later predecessor")?;
                     let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
                     let here = std::mem::replace(&mut self.cur, at);
@@ -15869,8 +15933,16 @@ impl<'a> Lower<'a> {
         if e.compressed {
             return Err("a compressed export");
         }
-        let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
+        let gb = self.x.st.guards[b][i];
+        let already_demoted = !mesh
+            && self.s.pixel
+            && gb.is_some_and(|gb| self.x.st.bools.implies(self.x.st.alive[b], gb));
+        let guard = if already_demoted {
+            None
+        } else {
+            self.guard(b, i)?
+        };
         if mesh
             && self
                 .mesh_dyn_alloc
@@ -15885,13 +15957,34 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard
             && !mesh
         {
-            if !(e.done && self.s.pixel) {
+            if !self.s.pixel {
                 return Err("a conditional export");
             }
-            let t = self.s.m.bool(true);
-            let kill = self.s.m.bin(c, Bin::Xor, g, t);
-            self.s
-                .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            if e.done {
+                let t = self.s.m.bool(true);
+                let kill = self.s.m.bin(c, Bin::Xor, g, t);
+                self.s
+                    .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            } else {
+                // Allow a guarded non-`done` pixel export when block `b`'s `done`
+                // export enforces at least as strong a guard: D3D12 `discard`
+                // discards all MRTs and depth of the pixel together.
+                let covered_by_done = gb.is_some_and(|gb| {
+                    (0..self.x.p.blocks[b].insts.len()).any(|di| {
+                        self.exports.get(&(b, di)).is_some_and(|de| de.done)
+                            && self.x.st.guards[b][di].is_some_and(|done_gb| {
+                                !self.x.st.bools.meet(&[
+                                    (self.x.st.alive[b], true),
+                                    (done_gb, true),
+                                    (gb, false),
+                                ])
+                            })
+                    })
+                });
+                if !covered_by_done {
+                    return Err("a conditional export");
+                }
+            }
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(b, e, guard);
@@ -16235,6 +16328,15 @@ impl<'a> Lower<'a> {
             .insts
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
+        if let Some(kill_bool) = self.x.st.demote_kill[b]
+            && kill_bool != Bool::FALSE
+        {
+            let kill = self
+                .boolean(kill_bool, self.cur)
+                .map_err(|w| unsupported(offset, w))?;
+            self.s
+                .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+        }
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
@@ -16391,13 +16493,24 @@ impl<'a> Lower<'a> {
             .is_some_and(|&wi| from != self.rq_plan.as_ref().unwrap().walks[wi].ext_pred)
     }
 
+    /// True when `(from, to)` is a removed PS demote-to-helper edge (`b -> L_null`).
+    fn is_removed_demote_edge(&self, from: usize, to: usize) -> bool {
+        self.x.st.demote_kill[from].is_some()
+            && matches!(self.x.p.blocks[from].exit, Exit::Branch { taken, .. } if taken == to)
+    }
+
+    /// True when `(from, to)` is an IR CFG edge removed during lowering.
+    fn is_removed_edge(&self, from: usize, to: usize) -> bool {
+        self.is_removed_rq_backedge(from, to) || self.is_removed_demote_edge(from, to)
+    }
+
     /// The DXIL block a branch from IR block `from` to `to` goes to.
     fn edge(&mut self, from: usize, to: usize) -> usize {
         let target = self.block[to].expect("reachable");
         let preds = self.x.p.blocks[to]
             .preds
             .iter()
-            .filter(|&&q| self.block[q].is_some() && !self.is_removed_rq_backedge(q, to))
+            .filter(|&&q| self.block[q].is_some() && !self.is_removed_edge(q, to))
             .count();
         // Back edges stay as they are: the exiting block is the latch.
         if preds < 2 || self.rpo[to] <= self.rpo[from] {
@@ -16424,7 +16537,7 @@ impl<'a> Lower<'a> {
                 .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                if self.is_removed_rq_backedge(q, b) {
+                if self.is_removed_edge(q, b) {
                     continue;
                 }
                 let Some(qb) = self.tail[q] else { continue };
@@ -16476,7 +16589,7 @@ impl<'a> Lower<'a> {
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                if self.is_removed_rq_backedge(q, b) {
+                if self.is_removed_edge(q, b) {
                     continue;
                 }
                 let Some(qb) = self.tail[q] else { continue };
@@ -16565,7 +16678,7 @@ impl<'a> Lower<'a> {
         for (b, wi, slot, pv) in std::mem::take(&mut self.rq_comm_phis) {
             let mut incoming = Vec::new();
             for &q in &p.blocks[b].preds {
-                if self.is_removed_rq_backedge(q, b) {
+                if self.is_removed_edge(q, b) {
                     continue;
                 }
                 let Some(qb) = self.tail[q] else { continue };

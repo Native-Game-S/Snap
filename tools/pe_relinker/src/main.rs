@@ -9562,6 +9562,23 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             suffix: &[],
         },
     },
+    // Pure-native RAGE movie audio slot lookup (`0x00a104b0`, sole callee of `0x00a104a0` thunk
+    // used by `CVideoPlayerAudio::Start` `0x009f00f3` and `CVideoPlayerAudio::Update` `0x009efdb0`).
+    // Returns our permanently-allocated `RageMovieAudioSlot` backed by RAGE's native `audRingBuffer`,
+    // avoiding `BINKSND` (`0x1c0`), `0x01a9b300`, `BinkAlloc`/`BinkFree`, and `Bink2Scarlett.dll`.
+    FnPatchSpec {
+        label: "movie_audio_lookup_0xa104b0",
+        phase: "Plat",
+        rva: 0x00a1_04b0,
+        expected: &[
+            0x48, 0x85, 0xc9, 0x0f, 0x84, 0x8c, 0x00, 0x00, 0x00, 0x48, 0x39, 0x0d, 0x68, 0x5e,
+            0x3b, 0x09,
+        ],
+        action: PatchAction::JumpToExport {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_movie_audio_lookup",
+        },
+    },
 ];
 
 mod agility_exports;

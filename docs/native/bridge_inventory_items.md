@@ -2,7 +2,7 @@
 
 > 2026-12-18 自 `docs/native/BRIDGE_INVENTORY.md` 拆出，内容原样保留（当时的标题与行号未改）。`tools/arch_guard/bridge_guard.py --check-inventory` 逐条核对本文件的 4B / 5B 两节；更新 PE 导出或 EXE 补丁清单时改这里，不要把整表写回 `BRIDGE_INVENTORY.md`。摘要与 R2 表见 `docs/native/BRIDGE_INVENTORY.md`，更早的历史见 `docs/native/archive/bridge_inventory/`。
 
-## 4B. 运行时导出函数 440 条
+## 4B. 运行时导出函数 441 条
 
 | # | 位置 | 频率 | 定性 | 证据 | 处理与计划 |
 |---:|---|---|---|---|---|
@@ -279,21 +279,21 @@
 | 271 | `platform` `gta6_pc_xma2_update` (`.def:45` / `runtime/platform/src/pc_xma2.rs:1577`) | 每帧 | **原生** | 替 RAGE `audDecoderXma2::Update` (`0x00078120`)，字节移位组包 + 零分配缓冲经 `WMADMOD.DLL` 解码直写 `audRingBuffer` | 原生 Windows 音频服务，保留 | | | |
 | 272 | `platform` `gta6_pc_xma2_abort` (`.def:46` / `runtime/platform/src/pc_xma2.rs:1461`) | 偶发 | **原生** | 替 RAGE `audDecoderXma2::Abort` (`0x050f2ae0`)，清空队列并归还 DMO 槽 | 原生 Windows 音频服务，保留 | | | |
 | 273 | `platform` `gta6_pc_xma2_clear_buffer` (`.def:47` / `runtime/platform/src/pc_xma2.rs:1497`) | 偶发 | **原生** | 替 RAGE `audDecoderXma2::ClearBuffer` (`0x04ee89e0`)，重置 `audRingBuffer` 与待写 PCM 缓冲 | 原生 Windows 音频服务，保留 | | | |
-| 274 | `platform` `gta6_pc_video_open` (`.def:50` / `runtime/platform/src/pc_bink.rs:613`) | 每次创建 | **桥** | pc_bink.rs:420；替 BinkOpenWithOptions IAT，内部真 WMF 解码，但实现 Bink2Scarlett ABI+运行时 KB2 哈希映射 .mp4 | 剩余：需升至 RAGE BinkMovie 层原生替换以去掉 Bink2Scarlett 结构体边界 | | | |
-| 275 | `platform` `gta6_pc_video_close` (`.def:51` / `runtime/platform/src/pc_bink.rs:719`) | 每次创建 | **桥** | pc_bink.rs:523；替 BinkClose IAT，真释放 IMFSourceReader，Bink2Scarlett 边界 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
-| 276 | `platform` `gta6_pc_video_get_buffers_info` (`.def:52` / `runtime/platform/src/pc_bink.rs:764`) | 每次创建 | **桥** | pc_bink.rs:550；替 BinkGetFrameBuffersInfo IAT，复刻 Bink2Scarlett 0x108B 结构体 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
-| 277 | `platform` `gta6_pc_video_register_movie_planes` (`.def:53` / `runtime/platform/src/pc_bink.rs:835`) | 每次创建 | **原生** | pc_bink.rs:621；替 RAGE 0x0442f760，直接取 [sga::Image+0x20] 原生 ID3D12Resource* | 原生视频服务，保留 | | | |
-| 278 | `platform` `gta6_pc_video_do_frame` (`.def:54` / `runtime/platform/src/pc_bink.rs:890`) | 每帧 | **桥** | 原 0x002ef309 加四处同步读取并上传真实视频；调用仍传 BinkHandle。 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
-| 279 | `platform` `gta6_pc_movie_init` (`.def:55` / `runtime/platform/src/pc_bink.rs:145`) | 启动一次 | **原生** | 0x015e3c6d 调用 MFStartup，原登记假线程路径已删。 | `6db02df` 保留 MF 初始化。 | | | |
-| 280 | `platform` `gta6_pc_video_next_frame` (`.def:56` / `runtime/platform/src/pc_bink.rs:895`) | 每帧 | **桥** | pc_bink.rs:711；替 BinkNextFrame IAT，真推进帧号与循环 seek | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
-| 281 | `platform` `gta6_pc_video_wait` (`.def:57` / `runtime/platform/src/pc_bink.rs:922`) | 每帧 | **桥** | pc_bink.rs:737；替 BinkWait IAT，真实计时与暂停状态判断 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
-| 282 | `platform` `gta6_pc_video_goto` (`.def:58` / `runtime/platform/src/pc_bink.rs:947`) | 每次创建 | **桥** | pc_bink.rs:757；替 BinkGoto IAT，真 WMF SetCurrentPosition | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
-| 283 | `platform` `gta6_pc_video_pause` (`.def:59` / `runtime/platform/src/pc_bink.rs:969`) | 每次创建 | **桥** | pc_bink.rs:779；替 BinkPause IAT，真更新 paused 标志 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
-| 284 | `platform` `gta6_pc_video_set_will_loop` (`.def:60` / `runtime/platform/src/pc_bink.rs:992`) | 每次创建 | **桥** | pc_bink.rs:797；替 BinkSetWillLoop IAT，真更新循环标志 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
-| 285 | `platform` `gta6_pc_video_get_key_frame` (`.def:61` / `runtime/platform/src/pc_bink.rs:1003`) | 每次创建 | **伪造结果** | pc_bink.rs:808-810；仅 1 行 frame.max(1)，忽略流与标志（同时处于桥边界） | 剩余：后续核实调用方并实现真实关键帧查询或合理处理 | | | |
-| 286 | `platform` `gta6_pc_video_get_platform_info` (`.def:62` / `runtime/platform/src/pc_bink.rs:1018`) | 启动一次 | **桥** | pc_bink.rs (`dd05f1f`)；改调真实 Win32 `GetProcessAffinityMask` 替代硬编码 `u64::MAX`（Bink2Scarlett 边界） | 已拆伪造结果（`dd05f1f`）；Bink ABI 边界待上移 RAGE 层 | | | |
-| 287 | `platform` `gta6_pc_video_set_file_callbacks` (`.def:63` / `runtime/platform/src/pc_bink.rs:1033`) | 启动一次 | **桥** | pc_bink.rs:821；替 BinkSetOSFileCallbacks IAT，保存游戏文件回调读 KB2 头 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
-| 288 | `platform` `gta6_pc_video_set_volume` (`.def:64` / `runtime/platform/src/pc_bink.rs:1066`) | 每次创建 | **伪造结果** | pc_bink.rs:854；完全空函数 {} 静默忽略音量设置（同时处于桥边界） | 剩余：后续核实过场音频轨道路径并清理空桩 | | | |
+| 274 | `platform` `gta6_pc_video_open` (`.def:50` / `runtime/platform/src/pc_bink.rs:646`) | 每次创建 | **桥** | pc_bink.rs:420；替 BinkOpenWithOptions IAT，内部真 WMF 解码，但实现 Bink2Scarlett ABI+运行时 KB2 哈希映射 .mp4 | 剩余：需升至 RAGE BinkMovie 层原生替换以去掉 Bink2Scarlett 结构体边界 | | | |
+| 275 | `platform` `gta6_pc_video_close` (`.def:51` / `runtime/platform/src/pc_bink.rs:771`) | 每次创建 | **桥** | pc_bink.rs:523；替 BinkClose IAT，真释放 IMFSourceReader，Bink2Scarlett 边界 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
+| 276 | `platform` `gta6_pc_video_get_buffers_info` (`.def:52` / `runtime/platform/src/pc_bink.rs:818`) | 每次创建 | **桥** | pc_bink.rs:550；替 BinkGetFrameBuffersInfo IAT，复刻 Bink2Scarlett 0x108B 结构体 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
+| 277 | `platform` `gta6_pc_video_register_movie_planes` (`.def:53` / `runtime/platform/src/pc_bink.rs:889`) | 每次创建 | **原生** | pc_bink.rs:621；替 RAGE 0x0442f760，直接取 [sga::Image+0x20] 原生 ID3D12Resource* | 原生视频服务，保留 | | | |
+| 278 | `platform` `gta6_pc_video_do_frame` (`.def:54` / `runtime/platform/src/pc_bink.rs:944`) | 每帧 | **桥** | 原 0x002ef309 加四处同步读取并上传真实视频；调用仍传 BinkHandle。 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
+| 279 | `platform` `gta6_pc_movie_init` (`.def:55` / `runtime/platform/src/pc_bink.rs:151`) | 启动一次 | **原生** | 0x015e3c6d 调用 MFStartup，原登记假线程路径已删。 | `6db02df` 保留 MF 初始化。 | | | |
+| 280 | `platform` `gta6_pc_video_next_frame` (`.def:56` / `runtime/platform/src/pc_bink.rs:949`) | 每帧 | **桥** | pc_bink.rs:711；替 BinkNextFrame IAT，真推进帧号与循环 seek | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
+| 281 | `platform` `gta6_pc_video_wait` (`.def:57` / `runtime/platform/src/pc_bink.rs:977`) | 每帧 | **桥** | pc_bink.rs:737；替 BinkWait IAT，真实计时与暂停状态判断 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
+| 282 | `platform` `gta6_pc_video_goto` (`.def:58` / `runtime/platform/src/pc_bink.rs:1002`) | 每次创建 | **桥** | pc_bink.rs:757；替 BinkGoto IAT，真 WMF SetCurrentPosition | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
+| 283 | `platform` `gta6_pc_video_pause` (`.def:59` / `runtime/platform/src/pc_bink.rs:1025`) | 每次创建 | **桥** | pc_bink.rs:779；替 BinkPause IAT，真更新 paused 标志 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
+| 284 | `platform` `gta6_pc_video_set_will_loop` (`.def:60` / `runtime/platform/src/pc_bink.rs:1049`) | 每次创建 | **桥** | pc_bink.rs:797；替 BinkSetWillLoop IAT，真更新循环标志 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
+| 285 | `platform` `gta6_pc_video_get_key_frame` (`.def:61` / `runtime/platform/src/pc_bink.rs:1060`) | 每次创建 | **伪造结果** | pc_bink.rs:808-810；仅 1 行 frame.max(1)，忽略流与标志（同时处于桥边界） | 剩余：后续核实调用方并实现真实关键帧查询或合理处理 | | | |
+| 286 | `platform` `gta6_pc_video_get_platform_info` (`.def:62` / `runtime/platform/src/pc_bink.rs:1075`) | 启动一次 | **桥** | pc_bink.rs (`dd05f1f`)；改调真实 Win32 `GetProcessAffinityMask` 替代硬编码 `u64::MAX`（Bink2Scarlett 边界） | 已拆伪造结果（`dd05f1f`）；Bink ABI 边界待上移 RAGE 层 | | | |
+| 287 | `platform` `gta6_pc_video_set_file_callbacks` (`.def:63` / `runtime/platform/src/pc_bink.rs:1090`) | 启动一次 | **桥** | pc_bink.rs:821；替 BinkSetOSFileCallbacks IAT，保存游戏文件回调读 KB2 头 | 剩余：将句柄布局、帧号和流生命周期上移至 RAGE 电影对象，删除 BinkHandle。 | | | |
+| 288 | `platform` `gta6_pc_video_set_volume` (`.def:64` / `runtime/platform/src/pc_bink.rs:1126`) | 每次创建 | **伪造结果** | pc_bink.rs:854；完全空函数 {} 静默忽略音量设置（同时处于桥边界；注：Xbox 原 `0x00004380` 回调同为单指令 `ret`，音量由 RAGE `audExternalStream` 控制） | 剩余：后续核实过场音频轨道路径并清理空桩 | | | |
 | 289 | `platform` `gta6_pc_gs_close_container` (`.def:67` / `runtime/platform/src/pc_xgameruntime.rs:1398`) | 每次创建 | **桥** | pc_xgameruntime.rs:1130；替 XGameSaveCloseContainer(0x055df754) | 剩余：Xbox GDK 接口边界桥；需逐步上移至 RAGE 存档/任务系统层原生替换 | | | |
 | 290 | `platform` `gta6_pc_gs_close_provider` (`.def:68` / `runtime/platform/src/pc_xgameruntime.rs:1206`) | 启动一次 | **桥** | pc_xgameruntime.rs:991；替 XGameSaveCloseProvider(0x055df32c) | 剩余：Xbox GDK 接口边界桥；需逐步上移至 RAGE 存档/任务系统层原生替换 | | | |
 | 291 | `platform` `gta6_pc_gs_close_update` (`.def:69` / `runtime/platform/src/pc_xgameruntime.rs:1535`) | 每次创建 | **桥** | pc_xgameruntime.rs:1266；替 XGameSaveCloseUpdate(0x055dfaf4) | 剩余：Xbox GDK 接口边界桥；需逐步上移至 RAGE 存档/任务系统层原生替换 | | | |
@@ -411,7 +411,7 @@
 | 403 | `platform` `gta6_pc_mods_register_protected_rvas` (`.def:189`, `runtime/platform/src/pc_mods.rs:6501`) | 启动一次 | **原生** | pc_mods.rs；由 `.gta6pc` 入口登记 `pe_relinker` 受保护 RVA 禁区表（含 PE 头与 `.gta6pc`），防止原生 Mod 覆写底层补丁位点 | 原生 Mod 宿主基础设施，保留 | | | |
 | 404 | `platform` `gta6_pc_mods_on_post_init` (`.def:190`, `runtime/platform/src/pc_mods.rs:6515`) | 启动一次 | **原生** | pc_mods.rs；首次 Present 后边沿通知原生 Mod 加载器执行 `LoadLibraryExW` 与 SEH 保护 `Gta6ModStart`（`--prewarm-pso`/无 Mod 时零开销跳过） | 原生 Mod 宿主基础设施，保留 | | | |
 | 405 | `platform` `gta6_pc_mods_on_world_ready` (`.def:191`, `runtime/platform/src/pc_mods.rs:6538`) | 启动一次 | **原生** | pc_mods.rs；3D 活跃且本地 Ped 非空时派发 `Gta6ModOnWorldReady`（SEH 护罩保护） | 原生 Mod 宿主基础设施，保留 | | | |
-| 406 | `platform` `gta6_pc_mods_on_frame_tick` (`.def:192`, `runtime/platform/src/pc_mods.rs:6615`) | 每帧 | **原生** | pc_mods.rs；无 Mod 轮询需求时单次 relaxed 原子判零立即返回，有回调时在 SEH 护罩下派发帧 Tick | 原生 Mod 宿主基础设施，保留 | | | |
+| 406 | `platform` `gta6_pc_mods_on_frame_tick` (`.def:192`, `runtime/platform/src/pc_mods.rs:6616`) | 每帧 | **原生** | pc_mods.rs；无 Mod 轮询需求时单次 relaxed 原子判零立即返回，有回调时在 SEH 护罩下派发帧 Tick | 原生 Mod 宿主基础设施，保留 | | | |
 | 407 | `platform` `gta6_pc_settings_build_categories` (`.def:196`, `runtime/platform/src/pc_settings_ui.rs:3485`) | 偶发 | **原生** | pc_settings_ui.rs；挂接 `SettingsMenuDataProvider::BuildCategories (0x023a5590)`，在主菜单与暂停菜单原生设置页签末尾新增独立原生“Mod 管理”顶层页签（复用 Rockstar `0x023a5790`），零自绘叠加层 | 原生设置页扩展，保留 | | | |
 | 408 | `platform` `gta6_pc_settings_ctext_lookup_inner` (`.def:197`, `runtime/platform/src/pc_settings_ui.rs:3274`) | 偶发 | **原生** | pc_settings_ui.rs；挂接 `CText::LookupInner (0x0375d280)` 供 `DoesTextLabelExist*`（`0x012b7d00`/`0x01cd5270`/`0x0375e5f0`）识别 `0x7F00_0001..` 与 `0x7F20_0001..` 原生文本段（含顶栏“Mod 管理”页签测量与显示） | 原生设置页扩展，保留 | | | |
 | 409 | `platform` `gta6_pc_settings_find_value_converter` (`.def:198`, `runtime/platform/src/pc_settings_ui.rs:3355`) | 偶发 | **原生** | pc_settings_ui.rs；挂接 `fwuiValueConversionRegistry::Find (0x018748b0)` 全部 3 处调用点（`0x0100ba31`/`0x01874806`/`0x022e4c0e`），为显示/画质/键鼠步进器提供右对齐本地化选项转换并包装 `settings+transition_name (0x3f66df14)` 底部按钮提示，其余转换器 100% 透传原函数 | 原生设置页扩展，保留 | | | |
@@ -446,6 +446,7 @@
 | 438 | `platform` `gta6_pc_f9_replay_poll_dt_f32` (`.def:235` / `runtime/platform/src/diag_f9_replay.rs:3310`) | 每帧 | **原生** | diag_f9_replay.rs；默认关闭，仅 --replay 启用时向 fwTimer::Update 前同步点提供逐帧录制/固定 dt | 默认关闭 F9 重放诊断，保留 | | | |
 | 439 | `platform` `gta6_pc_f9_replay_poll_native_cmd` (`.def:236` / `runtime/platform/src/diag_f9_replay.rs:3317`) | 每帧 | **原生** | diag_f9_replay.rs；默认关闭，仅 --replay 启用时向 snap_native 派发关键帧 PNG/replay.mp4 录制命令 | 默认关闭 F9 重放诊断，保留 | | | |
 | 440 | `platform` `gta6_pc_f9_replay_notify_native_flushed` (`.def:237` / `runtime/platform/src/diag_f9_replay.rs:3370`) | 偶发 | **原生** | diag_f9_replay.rs；默认关闭，仅 --replay 启用时由 snap_native 通知回放视频与截图已刷盘以便干净退出 | 默认关闭 F9 重放诊断，保留 | | | |
+| 441 | `platform` `gta6_pc_movie_audio_lookup` (`.def:240` / `runtime/platform/src/pc_bink_audio.rs:338`) | 每帧 | **原生** | pc_bink_audio.rs；直替 RAGE `0x00a104b0`（`CVideoPlayerAudio::Start/Update` 唯一查询入口），无锁返回常驻 `RageMovieAudioSlot` 及原生 `audRingBuffer`（后台 Windows MF AAC `.m4a` 流式解码直写，零 `BINKSND` 模拟、零 `0x01a9b300`/`BinkAlloc`/`BinkFree`） | 原生影片音频服务，保留 | | | |
 
 ## 5B. EXE 补丁 1369 条（含全部常量与空返回）
 
@@ -1986,3 +1987,4 @@
 | 1533 | `tools/pe_relinker/src/main.rs:9525` `0x0221c412` `sysdep_shutdown_wake_0x221c412` | 退出一次 | **原生** | CallExport @ `0x0221_c412`；在 `sysDep_shutdown` 循环内以 `is_awake=1` + `WakeByAddressAll` 唤醒全部 `WaitOnAddress` 休眠工作线程，保证进程退出零死锁 | 原生平台服务改写，保留 | | | |
 | 1534 | `tools/pe_relinker/src/main.rs:9537` `0x04eea9a0` `job1_drain_bucket_0x4eea9a0` | 每帧 | **原生** | JumpToExport @ `0x04ee_a9a0`；以自适应分块原子认领（`16/4/1`）+ 两级软件预取替换 `sysDependency` Job#1 逐项 `lock xadd 1` 缓存行竞争循环，消除 DDR4 指针追踪停顿 | 原生 EXE 改写，保留 | | | |
 | 1535 | `tools/pe_relinker/src/main.rs:9553` `0x022a2374` `bench_v2_script_tick_0x22a2374` | 每帧 | **原生** | CallExport @ `0x022a_2374`（`scrThread::Tick` 唯一主循环调用点）；直通 `0x051f20f0` 并在 `GTA6_BENCH_SCENE` 开启时运行原生 1A 基准编排器，默认关闭单次 relaxed atomic 零开销 | 原生基准测试主循环入口（默认关闭），保留 | | | |
+| 1536 | `tools/pe_relinker/src/main.rs:9569` `0x00a104b0` `movie_audio_lookup_0xa104b0` | 每帧 | **原生** | JumpToExport @ `0x00a1_04b0` → `gta6_pc_movie_audio_lookup`；构建期直接将 RAGE `CVideoPlayerAudio::Start/Update` 音频槽位查询接入原生 PC `audRingBuffer` 池（零 `BINKSND`、`0x01a9b300`、`BinkAlloc`/`BinkFree` 与运行时翻译） | 原生影片音频改写，保留 | | | |

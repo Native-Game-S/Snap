@@ -163,6 +163,36 @@ enabled = true
 tier = "L1"
 owner_subsystem = "indirect_light_probes"
 
+[families.l1_ms_cascade_shadows]
+enabled = true
+tier = "L1"
+owner_subsystem = "csm_ms"
+
+[families.l1_ms_prop_batch]
+enabled = true
+tier = "L1"
+owner_subsystem = "gbuffer_ms"
+
+[families.l1_ms_standard_deferred]
+enabled = true
+tier = "L1"
+owner_subsystem = "gbuffer_ms"
+
+[families.l1_ms_terrain_lod]
+enabled = true
+tier = "L1"
+owner_subsystem = "terrain_ms"
+
+[families.l1_ps_foliage_deferred]
+enabled = true
+tier = "L1"
+owner_subsystem = "foliage_ps"
+
+[families.l1_ps_terrain_structure_lod]
+enabled = true
+tier = "L1"
+owner_subsystem = "gbuffer_lod_ps"
+
 [[shaders]]
 key = "aeafbb31c67774f6624689cd4d4fc337"
 name = "BilateralGrid:CS_ComputeLuminanceBilateralGrid_fd055897_Wrapped"
@@ -785,6 +815,27 @@ entry = "CS_Gather_Classified_0"
 stage = "CS"
 profile = "cs_6_6"
 defines = ["SCAT_TILE_CLASS=19u", "SCAT_HAS_VOL_CLOUDS=1", "SCAT_HAS_LOCAL_FOG=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "scattering_9bit_tiley_consumer"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+[[shaders]]
+key = "a2f46f589a59a357c0d61159bbb973e0"
+name = "scattering_transmittance_system:CS_Gather_Classified_3_255b235d_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_gather_classified_0.hlsl"
+entry = "CS_Gather_Classified_0"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["SCAT_TILE_CLASS=3u", "SCAT_HAS_VOL_CLOUDS=1", "SCAT_HAS_LOCAL_FOG=1"]
 extra_flags = []
 user_data_dwords = 4
 root_cbvs = []
@@ -3046,3 +3097,4243 @@ flags_override = { fold_1d_x4 = false }
 pc_semantic_contract = "none"
 wave_policy = "no_wave_define"
 verify_gate = "scattering"
+
+# --- L1 Hot Geometry & CascadeShadows Mesh Shaders Batch 1 (14 clusters / 183 exact keys) ---
+# Clean-room SM 6.6 ms_6_6 (Route A): hoisted WaveReadLaneFirst camera CBVs,
+# zero 64-bit div, single UV-xform & palette handle, 12.5x/11x TerrainLOD LDS reduction.
+
+# Cluster csm_t2_off0 (4 keys, ud=20, srvs=[2])
+[[shaders]]
+key = "53fdcf33980ff252cd50cfadc620589f"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "d355194ad651f8cb6594087f43846c40"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "e784dca8663e15b83bfa25eeeac17fdd"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "ecb5d181b956b1dd3c449946fe42e359"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster csm_t3_off0 (16 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "0b372dc18d6f59bb40e9cdf530b2f86d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "2b6811d92342868ef628c0a80ad2065b"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "352047879f705eb1ab942e73ef67ed14"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "4b298ce6a5db6eabbe114db24b04f949"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "639aa693010412d57afd0261314c2d3f"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "8a3966a702fe4ba1798a8dd6bab2cd48"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "8c1f205a4a1442430d89cbee233f10be"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "a5d2973d4c8c918eb82c430c73e9a478"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "b3c91ec75d70ce864f20a8e4f1afb5af"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "c01504cd7083d86c7152e10db2a29d2d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "d6307780ce7fd6179382bef8a24c9186"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "d7be26a15de48624956237649060ee1a"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "e30a8e27ecb1c02666a9a59ce22e4e67"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "f775ce375d166f22703893b778afb7f9"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "f847df4771b92d6e6ccd26eceed7728c"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "faee4433b5d71ba0103ee719f61fc7c3"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=0u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster csm_t2_off32 (70 keys, ud=20, srvs=[2])
+[[shaders]]
+key = "003efe0c498351adf959ce6ff4020360"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "05c43d020a30fa42f8f0d437609a7003"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "0c12f3bde1ac19841df0dd6a515e37b3"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "0cf82327b755b352745334cff53042b3"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "0e7d1b10171f207ce2195fc87a424beb"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "0edecf3a73c8a037de21c2d99315cb7d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "10a0fd85e7efd0d006f82c9f1c1da8fc"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "10b4b2799a10d3487ebde9011b53be6b"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "10fd915b4ce298da3fddc27199347a99"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "11194193a7d752905538b5cb5b4a17c6"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "1440f2d18b1139c3fa681f2cea3d7c47"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "149ae5fcd3f58f9d4ec2cc6917500d15"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "17abf6a3bea96fa31dabe646275314c1"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "1c2d58892a571a1da64853ef47a961a8"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "1eb68bf2abbeb7cc4e63ee3b6d841eaf"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "23b9d0e8e5f2bc414e51b87dc26fc0b7"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "24316064983b35896acc64f89c0679c3"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "26af31ad88d55b100a353288524652a3"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "27061c244f360b514bd4b35e27d087f8"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "2abcfcfc854122cb6b866ace5b0fa8d9"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "2f0bc222a3c57fbc747a4c1e38f14fe7"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "3b4a75b5d8b4058cfd39242163f0e31f"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "3cb69f07135f974217451b155c6b9bba"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "3d6a9c1bb22f2aad6d9d8a1f476c1333"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "3f6fe1c5a2d8c3189205fa071967765c"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "402ccf642e67345d1287f86a5bf91a8a"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "428e1dad3241621c2e0855b0bb4f364f"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "464afd7ece94971c326a7f96456cb8bf"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "48f5fb5b75b305f763512c95c12233a9"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "4bb0b6264fa1485b823dfed0081062f0"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "4c9da47f861bd698c9384c6152f9507a"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "57834dc0131589cc7801cca64b3c1564"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "57bceb9502f3db5caeca51919070dddb"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "5d8547135c7b4db1d29b84c68bbdae6a"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "6a64fc04d7eaf2c7a2a65b31ff89bf1a"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "6dca048ab5970af177d4a3887ee9b8c0"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "71c4bc607099f2ea44f98ad6a30b7cc1"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "7678fa2fac0064925f8b772accf42c18"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "77be55dd8577036e857647345a4de00d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "7db3a80791761c7ff3c5bb0c03569a7d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "8388b87dfe450ecb6e12dc80ea3dead3"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "84107f5201bcd543059de459bb7712a5"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "848cfaa20923fa83f97ffe5b90517bd2"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "8bb8533e6eec2df7078b287605242e69"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "93668ab2c0c990233af825a484c722e4"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "9884269a0e389ab08c04abeeb77d431d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "98eda4f77d5fb451feabd7666eab5949"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "a1ce4b67a13bcdc4af9ee87f378b89ec"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "a2e6e97242a0174d4c9ba5fcdc5e5590"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "a2e7a755411a1d83bac80a2ac407c266"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "b20915e615637d2fbacf642253d47fb9"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "b9b1a5bade193f67c769d2511a72d52c"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "ba134b3bd66d820fc5cca1ca502619f4"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "bbdaf6ac60fa8ebcab59d10528cb864d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "be73176fc3f9632941bad00df5f46e1a"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "c18c82ed162379e8ab5f70e60920920c"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "c3796b55fe460e6caf358d15aa09c858"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "cb0a27f1f7c348e2e50e688574784f01"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "d6c0ab987c78d94891de69b7bf39e9cc"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "df9435e08e618c65d006ec3e03b7419b"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "e274de606b433ccea53c80eaf640bf5a"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "eb31d52d5ab808767a875c2e7a24e1f0"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "ec030d3fe7561c6d076cd5a8f2f5f501"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "ec4fead5c5163704ef499feb98cff98d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "ed786ab9b980a09ab3e9abce31967e57"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "f060b884aaea1b94f9d5836b8ddecf0e"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "f80e61a3f62026ed9525f485852642e0"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "fcf90e0dea81dfd1c6b4c8feef2cac67"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "fdfa39b6e88cbed23a18ff6270c75cf0"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "fe929ead5f7b6b11a39f89571d2d410b"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=0", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = [2]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster csm_t3_off32 (55 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "05e5b6fe49b2114051f4b0b45f4ec014"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "0c105c7a7d14f616533a20115057f85c"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "0ef06cc5b062a7ad0eb07cfaec0c86c6"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "1a7332c0345efcf64cf4acd601eda141"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "1be14e3cc1803268ff864ebb34cf8171"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "24ef3d77814ba59c1568dbe7a9ce93ae"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "285c758210a907a2a26213fd2710eeaa"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "2884d72c9561e5d97b962120b5d4c0a5"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "2bdd5b8af8dd4e8c82ff5c5535635e0f"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "2d297ce78af8a881267df312156df44d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "2fe48c8377c48791243206a40aa7588a"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "30650eb690833428f9027d9687b09713"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "3c010f797df9a0866a2f4faabc2827ef"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "3d77ea6ed51c9e3cbb2809f9930908de"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "472b24f1386d65215d5cba64448444bb"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "502470a75cf0eae8299afba5a2dcaecd"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "57142ad4e851e3211d38d0dc829dfb66"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "587a6286b92d6cac8b9ce8f9509aa4ed"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "5d4286cd3164196c2b362a32a9b3d896"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "6781b007df3e968921166d9ad683c7b3"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "68ef01070ddc4f0ae804c11a3061fe1e"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "6ec7949c7062b7537e5c0febfd5cd09a"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "7720f6ba619224c54516143895608a79"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "81c7925d8cbf4431744b4392d9463f2e"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "828315333f3f222a90d77d4a98f00203"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "86bd51074a8cb87eb80b084e29c8813f"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "8decd3706df1c5f698757c3c4233b003"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "8e712bfd85f4c88ef9dba97dd48e67e4"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "94c9aa8a9569f02b7f8403d7dd0f9744"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "99ed4166076184b84d019a347fc79dee"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "9a7a9ed404057b46f54eef3b83766fd9"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "9abd8bcd76ece7480b53a3ee5dba1682"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "a39a19aed4e390a039ca79026e5ba3cf"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "a3e29c489e1f049444d47f7be388c4d1"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "a4ec8ff87ca3812c97105af1606fc16c"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "ab0d5378ac4fdafbdc1f70ee0c18c8c5"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "b27f00e92e915ba2ff4cba4f55e9c58d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "b92ea09acf16cf800c57dcd489c7b014"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "bce3c1a620c126f3b57f338b557ecc91"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "c252a3141f3749589e45a872fd2f2e00"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "cb8f3126267753f6c85cad2fad9f2161"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "cbe3860ba3feea21963d5a4be301b4c1"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "cd60e19755177c790d78e88f29ae016b"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "cd7a18d3fb460c62fa1edd90f23d412c"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "cded31b3d71195eca8050c79a51a9d25"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "d9680b71b7796b991523897ee5fa366c"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "db328768bba086a2f3d53432f95c0114"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "dbabe457cec379e5b3a1811a622501f7"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "dd4989e5456ba5f0620c9e6b5492c2be"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "e815212043e71bc546c9ada9182dd1d1"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "ec85d59c8f91c77ca665f3f2f5003773"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "eeef8d3510b0ea6b434a6c275df8b31e"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "ef8042c7fbbc87f8d33f5e9e56d23ac7"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "f119d7ae0d2ef71d3babc97967d7da9d"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "fc2ce824cf553d5d87f56670fd3c9075"
+name = "3"
+family = "l1_ms_cascade_shadows"
+enabled = true
+source = "l1_gfx/ms/ms_cascade_shadows_draw.hlsl"
+entry = "MS_VS_CascadeShadows_draw"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["CSM_USE_T3=1", "CSM_T1_BASE_OFF=32u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_01_prop (1 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "7b6d2d595413c2bc3b7fed0b07490638"
+name = "3"
+family = "l1_ms_prop_batch"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=1", "TD_HAS_COLOR2=1", "TD_HAS_DET_SCALE=1", "TD_UV_XFORM_CBV_OFF=44u", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_09_proplod (1 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "3f5a33ce418e00936aaf37ff9c03b1c8"
+name = "3"
+family = "l1_ms_prop_batch"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=1", "TD_HAS_COLOR2=0", "TD_HAS_DET_SCALE=0", "TD_UV_XFORM_CBV_OFF=36u", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_slod (3 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "172366edcc529721b2d7241a56640f55"
+name = "3"
+family = "l1_ms_prop_batch"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=2", "TD_HAS_DET_SCALE=0", "TD_PAL_UD23_OFF=4u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "4dc0aac852e77918d504b68205ddcda7"
+name = "3"
+family = "l1_ms_prop_batch"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=2", "TD_HAS_DET_SCALE=0", "TD_PAL_UD23_OFF=4u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "a2b24e94bf419d844d6c96ced147da63"
+name = "3"
+family = "l1_ms_prop_batch"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=2", "TD_HAS_DET_SCALE=0", "TD_PAL_UD23_OFF=4u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_03_std (12 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "1f7f366b2cb3383d45639478efb5f531"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "585a99a20ba802514c550a2a087b04e1"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "7ef3295df7184d124b14f6724c8866bd"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "81ff4ceff3a8073afef1442b237f3d2b"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "931673c9b01fb0852844a2c9c2292589"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "981ac604cd3c633f4b48d1c34c2b7308"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "aaf5aafd2aef851ee2282a019328cdce"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "b4e0ccb8d39508c07800d74413e3857b"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "bdafba86f07082769c407334473c0d54"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "c86647c739944752d952fb29dffa2177"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "eebec818e2276d30ccc7e8169dbb5817"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "fff53bfcaf4530a17eb949aaaf06346d"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=0", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_04_decal (7 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "068d89cb1a8b8b4834e6adc0daa4c377"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=0", "TD_PAL_UD23_OFF=20u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "21f3514d0dbcc582e1204dc5704828c3"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=0", "TD_PAL_UD23_OFF=20u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "614ed6829ce8dc99bc7829e99b363b60"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=0", "TD_PAL_UD23_OFF=20u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "6eacb1d3918182b3cba2f1464a5b90b6"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=0", "TD_PAL_UD23_OFF=20u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "753236d793309e560d6eb3412ce1dd8d"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=0", "TD_PAL_UD23_OFF=20u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "8cf4290a3429d39ba957eb69601aff8d"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=0", "TD_PAL_UD23_OFF=20u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "cf34dab5a139c0a7b5ddb345b3c914e5"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=0", "TD_HAS_MOTION_VEC=0", "TD_PAL_UD23_OFF=20u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_05_dirt (8 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "0ad024c123d3c7e9549d0a5a3904c8da"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=1", "TD_UV1_TOGGLE_CBV_OFF=92u", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "3a469c8857da6513b588573d19938cf1"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=1", "TD_UV1_TOGGLE_CBV_OFF=92u", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "422170c36e6a571c6dbf31d1d701d0b3"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=1", "TD_UV1_TOGGLE_CBV_OFF=92u", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "9c600b5db94a626d60cb7aac41e11c28"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=1", "TD_UV1_TOGGLE_CBV_OFF=92u", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "adea6c6087b5ecfe221b4da33ca51071"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=1", "TD_UV1_TOGGLE_CBV_OFF=92u", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "ee198b0b9e417abd67b764a73cb6064d"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=1", "TD_UV1_TOGGLE_CBV_OFF=92u", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "f6d2ffe70cca5efee6ad9f32a975c921"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=1", "TD_UV1_TOGGLE_CBV_OFF=92u", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "fc78ba8799250c52e361be2c6e6b4967"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=1", "TD_UV1_TOGGLE_CBV_OFF=92u", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_11_dirtpxm (1 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "8e877c030d736a38ef33faee3b4f7e8b"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=1", "TD_UV1_TOGGLE_CBV_OFF=96u", "TD_HAS_UV2_TC7=1", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_12_emis (3 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "564a5383bcb0de03f59ed14f930ea4f7"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=2", "TD_HAS_EMISSIVE_TC21=1", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "6c2a536d632f908a1074402db2411719"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=2", "TD_HAS_EMISSIVE_TC21=1", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+[[shaders]]
+key = "c6c92ba1382ebce32d777a36f0c1b6fd"
+name = "3"
+family = "l1_ms_standard_deferred"
+enabled = true
+source = "l1_gfx/ms/ms_transform_deferred.hlsl"
+entry = "MS_VS_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TD_MODE=0", "TD_HAS_COLOR0=1", "TD_HAS_DET_SCALE=1", "TD_UV1_MODE=2", "TD_HAS_EMISSIVE_TC21=1", "TD_HAS_MOTION_VEC=1", "TD_PAL_UD23_OFF=8u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_07_terr2 (1 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "92c0da06c73f9972d5252bf822955d42"
+name = "3"
+family = "l1_ms_terrain_lod"
+enabled = true
+source = "l1_gfx/ms/ms_terrain_lod_deferred.hlsl"
+entry = "MS_VS_TerrainLod_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TERRAIN_2LYR=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# Cluster ms_08_terr1 (1 keys, ud=24, srvs=[3])
+[[shaders]]
+key = "1933a2af98051dce59f72d3fe4311b0d"
+name = "3"
+family = "l1_ms_terrain_lod"
+enabled = true
+source = "l1_gfx/ms/ms_terrain_lod_deferred.hlsl"
+entry = "MS_VS_TerrainLod_TransformD"
+stage = "MS"
+profile = "ms_6_6"
+defines = ["TERRAIN_2LYR=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = [3]
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "l1_ms_batch1_rga_rx9070"
+
+# --- Priority 1A: Foliage 3-RTV GBuffer PS (18 keys) + Terrain/Structure LOD 6-RTV GBuffer PS (8 keys) ---
+
+[[shaders]]
+key = "7b9fcd29ac2b2b0c04de421608814ddc"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_7b9f_rigid"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "53f162a065b79d528d0e8017aaec47d1"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_53f1_skin"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_T1_FADE_SLOT=0u", "FOL_T1_ENT_SLOT=2u", "FOL_T1_CAM_SLOT=6u", "FOL_T1_WORLD_SLOT=10u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "8b5ac92d9f829988802b7530d4c8a643"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_8b5a_rigid"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_T1_FADE_SLOT=1u", "FOL_T1_ENT_SLOT=3u", "FOL_T1_CAM_SLOT=6u", "FOL_T1_WORLD_SLOT=10u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "c5502f4a016a13a4d21868ea95b7dab8"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_c550_skin"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_T1_FADE_SLOT=1u", "FOL_T1_ENT_SLOT=3u", "FOL_T1_CAM_SLOT=7u", "FOL_T1_WORLD_SLOT=12u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "d1576532ba460c87d4a90ba3e4aa7b23"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_d157_rigid"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_T1_FADE_SLOT=1u", "FOL_T1_ENT_SLOT=3u", "FOL_T1_CAM_SLOT=6u", "FOL_T1_WORLD_SLOT=10u", "FOL_OFF_BUMP=132u", "FOL_OFF_GRAZ_ROUGH=136u", "FOL_OFF_ALPHA_MUL=140u", "FOL_OFF_NEAR_EN=152u", "FOL_OFF_GRAZ_BIAS=156u", "FOL_OFF_GRAZ_POW=160u", "FOL_OFF_GRAZ_MAX=164u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "3b45750c2e36e8b3c31b8ba4c1fecb36"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_3b45_skin"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_T1_FADE_SLOT=1u", "FOL_T1_ENT_SLOT=3u", "FOL_T1_CAM_SLOT=7u", "FOL_T1_WORLD_SLOT=12u", "FOL_OFF_BUMP=132u", "FOL_OFF_GRAZ_ROUGH=136u", "FOL_OFF_ALPHA_MUL=140u", "FOL_OFF_NEAR_EN=152u", "FOL_OFF_GRAZ_BIAS=156u", "FOL_OFF_GRAZ_POW=160u", "FOL_OFF_GRAZ_MAX=164u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "41009357d31c045ab4e28036043dfab7"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_4100_rigid"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_OFF_GRAZ_BIAS=176u", "FOL_OFF_GRAZ_POW=180u", "FOL_OFF_GRAZ_MAX=184u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "19917d221310d56aafc8afb372b85748"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_1991_skin"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_T1_FADE_SLOT=0u", "FOL_T1_ENT_SLOT=2u", "FOL_T1_CAM_SLOT=6u", "FOL_T1_WORLD_SLOT=10u", "FOL_OFF_GRAZ_BIAS=176u", "FOL_OFF_GRAZ_POW=180u", "FOL_OFF_GRAZ_MAX=184u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "0d8e8fcd1d9de79e493c8e6aa1d25c21"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_0d8e_rigid"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_T1_FADE_SLOT=1u", "FOL_T1_ENT_SLOT=3u", "FOL_T1_CAM_SLOT=6u", "FOL_T1_WORLD_SLOT=10u", "FOL_OFF_BUMP=132u", "FOL_OFF_GRAZ_ROUGH=136u", "FOL_OFF_ALPHA_MUL=140u", "FOL_OFF_NEAR_EN=152u", "FOL_OFF_GRAZ_BIAS=160u", "FOL_OFF_GRAZ_POW=164u", "FOL_OFF_GRAZ_MAX=168u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "89d5b357d9463b4c1d39cb49d4c06fa8"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_89d5_skin"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_T1_FADE_SLOT=1u", "FOL_T1_ENT_SLOT=3u", "FOL_T1_CAM_SLOT=7u", "FOL_T1_WORLD_SLOT=12u", "FOL_OFF_BUMP=132u", "FOL_OFF_GRAZ_ROUGH=136u", "FOL_OFF_ALPHA_MUL=140u", "FOL_OFF_NEAR_EN=152u", "FOL_OFF_GRAZ_BIAS=160u", "FOL_OFF_GRAZ_POW=164u", "FOL_OFF_GRAZ_MAX=168u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "daf16982892d097f705da602f961b9a2"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_daf1_nocut"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_HAS_TC5=0", "FOL_HAS_VOXEL_CUTOUT=0"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "ef2e9bf7800f55396ecf39dca4744a33"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_ef2e_nocut_s"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_HAS_TC5=0", "FOL_HAS_VOXEL_CUTOUT=0", "FOL_T1_FADE_SLOT=0u", "FOL_T1_ENT_SLOT=2u", "FOL_T1_CAM_SLOT=6u", "FOL_T1_WORLD_SLOT=10u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "e682af705c6f1c0cd5b8a5bf7098892c"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_e682_nospec"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_HAS_TC5=0", "FOL_HAS_VOXEL_CUTOUT=0", "FOL_HAS_SPEC_MAP=0", "FOL_OFF_BUMP=140u", "FOL_OFF_GRAZ_ROUGH=144u", "FOL_OFF_ALPHA_MUL=148u", "FOL_OFF_NEAR_EN=160u", "FOL_OFF_GRAZ_BIAS=164u", "FOL_OFF_GRAZ_POW=168u", "FOL_OFF_GRAZ_MAX=172u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "727707d25656749750b7a50f833770f1"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_7277_nospec_s"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_HAS_TC5=0", "FOL_HAS_VOXEL_CUTOUT=0", "FOL_HAS_SPEC_MAP=0", "FOL_T1_FADE_SLOT=0u", "FOL_T1_ENT_SLOT=2u", "FOL_T1_CAM_SLOT=6u", "FOL_T1_WORLD_SLOT=10u", "FOL_OFF_BUMP=140u", "FOL_OFF_GRAZ_ROUGH=144u", "FOL_OFF_ALPHA_MUL=148u", "FOL_OFF_NEAR_EN=160u", "FOL_OFF_GRAZ_BIAS=164u", "FOL_OFF_GRAZ_POW=168u", "FOL_OFF_GRAZ_MAX=172u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "1b36da22e4eea6d75f09faf99403415c"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_1b36_nonrm"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_HAS_TC5=0", "FOL_HAS_VOXEL_CUTOUT=0", "FOL_HAS_SPEC_MAP=0", "FOL_HAS_NORMAL_MAP=0", "FOL_OFF_GRAZ_ROUGH=140u", "FOL_OFF_ALPHA_MUL=144u", "FOL_OFF_NEAR_EN=156u", "FOL_OFF_GRAZ_BIAS=160u", "FOL_OFF_GRAZ_POW=164u", "FOL_OFF_GRAZ_MAX=168u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "02d5916289fd556b25665d8a47eb2b38"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_02d5_nonrm_s"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_HAS_TC5=0", "FOL_HAS_VOXEL_CUTOUT=0", "FOL_HAS_SPEC_MAP=0", "FOL_HAS_NORMAL_MAP=0", "FOL_T1_FADE_SLOT=0u", "FOL_T1_ENT_SLOT=2u", "FOL_T1_CAM_SLOT=6u", "FOL_T1_WORLD_SLOT=10u", "FOL_OFF_GRAZ_ROUGH=140u", "FOL_OFF_ALPHA_MUL=144u", "FOL_OFF_NEAR_EN=156u", "FOL_OFF_GRAZ_BIAS=160u", "FOL_OFF_GRAZ_POW=164u", "FOL_OFF_GRAZ_MAX=168u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "2a8b532f7a772351e97e1819d3d2da64"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_2a8b_c0"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_HAS_TC5=0", "FOL_HAS_VOXEL_CUTOUT=0", "FOL_HAS_SPEC_MAP=0", "FOL_HAS_NORMAL_MAP=0", "FOL_HAS_COLOR0=1", "FOL_OFF_GRAZ_ROUGH=140u", "FOL_OFF_ALPHA_MUL=144u", "FOL_OFF_NEAR_EN=156u", "FOL_OFF_GRAZ_BIAS=160u", "FOL_OFF_GRAZ_POW=164u", "FOL_OFF_GRAZ_MAX=168u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "c0073aae9e6bbb09e66fbc7b2b35409d"
+name = "trees:PS_PropFoliageDeferredTo_GBuffer_c007_c0_s"
+family = "l1_ps_foliage_deferred"
+enabled = true
+source = "nv_foliage/ps_prop_foliage_deferred.hlsl"
+entry = "PS_PropFoliageDeferred"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["FOL_HAS_TC5=0", "FOL_HAS_VOXEL_CUTOUT=0", "FOL_HAS_SPEC_MAP=0", "FOL_HAS_NORMAL_MAP=0", "FOL_HAS_COLOR0=1", "FOL_T1_FADE_SLOT=0u", "FOL_T1_ENT_SLOT=2u", "FOL_T1_CAM_SLOT=6u", "FOL_T1_WORLD_SLOT=10u", "FOL_OFF_GRAZ_ROUGH=140u", "FOL_OFF_ALPHA_MUL=144u", "FOL_OFF_NEAR_EN=156u", "FOL_OFF_GRAZ_BIAS=160u", "FOL_OFF_GRAZ_POW=164u", "FOL_OFF_GRAZ_MAX=168u"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "0ac63a074d37776658830368e6951e64"
+name = "structure_lod_wetness:PS_0ac6"
+family = "l1_ps_terrain_structure_lod"
+enabled = true
+source = "nv_gbuf/ps_deferred_structure_lod.hlsl"
+entry = "PS_StructureLodWetness"
+stage = "PS"
+profile = "ps_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "e03dd01ce45c3bd4b4df032e79e729da"
+name = "structure_lod_wetness:PS_e03d_MirrorRefl"
+family = "l1_ps_terrain_structure_lod"
+enabled = true
+source = "nv_gbuf/ps_deferred_structure_lod.hlsl"
+entry = "PS_StructureLodWetness"
+stage = "PS"
+profile = "ps_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "949e74318ff36a53419aa5775a70c225"
+name = "terrain_lod:PS_949e_1lyr"
+family = "l1_ps_terrain_structure_lod"
+enabled = true
+source = "nv_gbuf/ps_deferred_terrain_lod.hlsl"
+entry = "PS_TerrainLod"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TER_NUM_LAYERS=1", "TER_HAS_WETNESS=0", "TER_HAS_TC4=0"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "f96bfcb2bd47c63b088ee8879f24aa28"
+name = "terrain_lod:PS_f96b_1lyr_MirrorRefl"
+family = "l1_ps_terrain_structure_lod"
+enabled = true
+source = "nv_gbuf/ps_deferred_terrain_lod.hlsl"
+entry = "PS_TerrainLod"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TER_NUM_LAYERS=1", "TER_HAS_WETNESS=0", "TER_HAS_TC4=0"]
+extra_flags = []
+user_data_dwords = 20
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "867d0aad37ee860875f50c6a0420c4d7"
+name = "terrain_lod_grass_wetness:PS_867d_1lyr"
+family = "l1_ps_terrain_structure_lod"
+enabled = true
+source = "nv_gbuf/ps_deferred_terrain_lod.hlsl"
+entry = "PS_TerrainLod"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TER_NUM_LAYERS=1", "TER_HAS_WETNESS=1", "TER_HAS_TC4=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "144ba36b5f2e718e88e42eb58559a12e"
+name = "terrain_lod_grass_wetness:PS_144b_MirrorRefl"
+family = "l1_ps_terrain_structure_lod"
+enabled = true
+source = "nv_gbuf/ps_deferred_terrain_lod.hlsl"
+entry = "PS_TerrainLod"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TER_NUM_LAYERS=1", "TER_HAS_WETNESS=1", "TER_HAS_TC4=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "ad7e3e30764f0e1276d25fb4aa90a8bf"
+name = "terrain_lod_2lyr_grass_wetness:PS_ad7e"
+family = "l1_ps_terrain_structure_lod"
+enabled = true
+source = "nv_gbuf/ps_deferred_terrain_lod.hlsl"
+entry = "PS_TerrainLod"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TER_NUM_LAYERS=2", "TER_HAS_WETNESS=1", "TER_HAS_TC4=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"
+
+[[shaders]]
+key = "e063e00d8ecf2b390ff761748518bbe9"
+name = "terrain_lod_2lyr_grass_wetness:PS_e063_Mirr"
+family = "l1_ps_terrain_structure_lod"
+enabled = true
+source = "nv_gbuf/ps_deferred_terrain_lod.hlsl"
+entry = "PS_TerrainLod"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TER_NUM_LAYERS=2", "TER_HAS_WETNESS=1", "TER_HAS_TC4=1"]
+extra_flags = []
+user_data_dwords = 24
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1a_ps_rga_rx9070"

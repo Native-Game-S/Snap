@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleA, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, Sleep};
 
 const TIMERR_NOERROR: u32 = 0;
@@ -45,11 +47,65 @@ struct ProcessPowerThrottlingState {
     state_mask: u32,
 }
 
-#[link(name = "winmm")]
-unsafe extern "system" {
-    fn timeGetDevCaps(ptc: *mut TimeCaps, cbtc: u32) -> u32;
-    fn timeBeginPeriod(uPeriod: u32) -> u32;
-    fn timeEndPeriod(uPeriod: u32) -> u32;
+type FnTimeGetDevCaps = unsafe extern "system" fn(*mut TimeCaps, u32) -> u32;
+type FnTimePeriod = unsafe extern "system" fn(u32) -> u32;
+
+struct SystemWinmmFns {
+    get_dev_caps: FnTimeGetDevCaps,
+    begin_period: FnTimePeriod,
+    end_period: FnTimePeriod,
+}
+
+static SYSTEM_WINMM_MOD: OnceLock<usize> = OnceLock::new();
+static SYSTEM_WINMM_FNS: OnceLock<Option<SystemWinmmFns>> = OnceLock::new();
+
+/// Loads the authentic Windows `%SystemRoot%\System32\winmm.dll` via
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32`, bypassing the application directory so third-party
+/// proxy DLLs placed alongside `snap.exe` (e.g. `assets\winmm.dll`) cannot hijack timer APIs
+/// or be implicitly pulled in via `snap_native.dll`'s static import table.
+pub(crate) fn load_system_winmm() -> *mut c_void {
+    *SYSTEM_WINMM_MOD.get_or_init(|| {
+        const WINMM_W: [u16; 10] = [
+            b'w' as u16,
+            b'i' as u16,
+            b'n' as u16,
+            b'm' as u16,
+            b'm' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        unsafe {
+            LoadLibraryExW(
+                WINMM_W.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            ) as usize
+        }
+    }) as *mut c_void
+}
+
+fn system_winmm_fns() -> Option<&'static SystemWinmmFns> {
+    SYSTEM_WINMM_FNS
+        .get_or_init(|| {
+            let hmod = load_system_winmm();
+            if hmod.is_null() {
+                return None;
+            }
+            unsafe {
+                let p_caps = GetProcAddress(hmod, b"timeGetDevCaps\0".as_ptr())?;
+                let p_begin = GetProcAddress(hmod, b"timeBeginPeriod\0".as_ptr())?;
+                let p_end = GetProcAddress(hmod, b"timeEndPeriod\0".as_ptr())?;
+                Some(SystemWinmmFns {
+                    get_dev_caps: std::mem::transmute(p_caps),
+                    begin_period: std::mem::transmute(p_begin),
+                    end_period: std::mem::transmute(p_end),
+                })
+            }
+        })
+        .as_ref()
 }
 
 unsafe extern "system" {
@@ -149,10 +205,13 @@ pub fn active_period_ms() -> u32 {
     ACTIVE_PERIOD_MS.load(Ordering::Acquire)
 }
 
-/// Queries WinMM `timeGetDevCaps`.
+/// Queries System32 WinMM `timeGetDevCaps`.
 pub fn query_dev_caps() -> Result<TimeCaps, u32> {
+    let Some(fns) = system_winmm_fns() else {
+        return Err(u32::MAX);
+    };
     let mut tc = TimeCaps::default();
-    let rc = unsafe { timeGetDevCaps(&mut tc, std::mem::size_of::<TimeCaps>() as u32) };
+    let rc = unsafe { (fns.get_dev_caps)(&mut tc, std::mem::size_of::<TimeCaps>() as u32) };
     if rc == TIMERR_NOERROR {
         Ok(tc)
     } else {
@@ -222,7 +281,10 @@ fn release_atomic(slot: &AtomicU32) -> Option<(u32, u32)> {
     if period == 0 {
         return None;
     }
-    let rc = unsafe { timeEndPeriod(period) };
+    let rc = match system_winmm_fns() {
+        Some(fns) => unsafe { (fns.end_period)(period) },
+        None => u32::MAX,
+    };
     Some((period, rc))
 }
 
@@ -274,7 +336,10 @@ pub fn init(mode: &str) {
         Err(err) => format!("skipped(err={err})"),
     };
 
-    let begin_rc = unsafe { timeBeginPeriod(eff_ms) };
+    let begin_rc = match system_winmm_fns() {
+        Some(fns) => unsafe { (fns.begin_period)(eff_ms) },
+        None => u32::MAX,
+    };
     let applied_ms = if begin_rc == TIMERR_NOERROR {
         ACTIVE_PERIOD_MS.store(eff_ms, Ordering::Release);
         let _ = unsafe { atexit(atexit_release_timer_res) };
@@ -378,7 +443,8 @@ mod tests {
 
         let eff = clamp_to_caps(1, Some(caps));
         let slot = AtomicU32::new(0);
-        let begin_rc = unsafe { timeBeginPeriod(eff) };
+        let fns = system_winmm_fns().expect("System32 winmm functions must resolve");
+        let begin_rc = unsafe { (fns.begin_period)(eff) };
         assert_eq!(begin_rc, TIMERR_NOERROR, "timeBeginPeriod({eff}) failed");
         slot.store(eff, Ordering::Release);
 
@@ -393,5 +459,20 @@ mod tests {
         // First release pairs timeEndPeriod; second release is a no-op.
         assert_eq!(release_atomic(&slot), Some((eff, TIMERR_NOERROR)));
         assert_eq!(release_atomic(&slot), None);
+    }
+
+    #[test]
+    fn system_winmm_resolves_from_system32() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+        let hmod = load_system_winmm();
+        assert!(!hmod.is_null(), "LOAD_LIBRARY_SEARCH_SYSTEM32 winmm.dll failed");
+        let mut buf = [0u16; 512];
+        let n = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        assert!(n > 0 && n < buf.len());
+        let path = String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase();
+        assert!(
+            path.contains("\\system32\\winmm.dll") || path.contains("\\syswow64\\winmm.dll"),
+            "winmm.dll must come from System32, got: {path}"
+        );
     }
 }

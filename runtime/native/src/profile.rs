@@ -3632,8 +3632,7 @@ fn start_cpu_sampler_once() {
         .spawn(|| {
             ensure_tsc_calibrated();
             type TimePeriodFn = unsafe extern "system" fn(u32) -> u32;
-            let winmm_w: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
-            let winmm = unsafe { LoadLibraryW(winmm_w.as_ptr()) };
+            let winmm = crate::timer_res::load_system_winmm();
             let time_begin: Option<TimePeriodFn> = if !winmm.is_null() {
                 unsafe {
                     GetProcAddress(winmm, b"timeBeginPeriod\0".as_ptr())

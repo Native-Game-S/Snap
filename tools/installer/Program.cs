@@ -857,6 +857,7 @@ namespace GTA6Launcher {
         public bool SourceValid = true;
         public long SourceTotalBytes = DiskSpaceBudgeter.SourceFullDirBytes;
         public long StaticCopyTotalBytes = DiskSpaceBudgeter.Step2StaticTotalBytes;
+        public long MovieAudioBytes = 0L;
         public bool OutputSharesLauncherDir = false;
         public CowCapability? CowCapabilityOverride = null;
         public bool AllowLiveCowProbe = false;
@@ -916,6 +917,7 @@ namespace GTA6Launcher {
         public const long Step4G6rgTotalBytes = 48269386752L;          // 44.954 GiB (7 .g6rg @ geom-level 1)
         public const long LargestG6rgBytes = 45875034512L;             // 42.724 GiB (levels.g6rg)
         public const long Step5MoviesTotalBytes = 11882716272L;        // 11.067 GiB (789 main + 54 alpha + index.bin)
+        public const long Step5MovieAudioMaxBytes = 500000000L;        // 476.8 MiB upper bound (measured 444.48 MiB = 466,073,686 B: 349 AAC .m4a + 63 .silent)
         public const long DefaultStep5LiveTempBytes = 1503238554L;     // 1.40 GiB (2 HW + up to 3 SW concurrent .tmp.mp4)
         public const long LowPeakStep5LiveTempBytes = 697932186L;      // 0.65 GiB (<= 2 concurrent active workers)
         public const long Step6ShadersFinalBytes = 682404828L;         // 0.636 GiB (shaders.rpf + emb_shaders)
@@ -1081,7 +1083,9 @@ namespace GTA6Launcher {
 
             long step3Final = EstimateClusterAllocatedBytes(Step3TtpfV2TotalBytes, outCluster, 57);
             long step4Final = EstimateClusterAllocatedBytes(Step4G6rgTotalBytes, outCluster, 8);
-            long step5Final = EstimateClusterAllocatedBytes(Step5MoviesTotalBytes, outCluster, 844);
+            long step5AudioBytes = Math.Max(0L, input.MovieAudioBytes);
+            long step5Logical = Step5MoviesTotalBytes + step5AudioBytes;
+            long step5Final = EstimateClusterAllocatedBytes(step5Logical, outCluster, step5AudioBytes > 0 ? 1256 : 844);
             long step6Final = EstimateClusterAllocatedBytes(Step6ShadersFinalBytes, outCluster, 5);
             long step7Base = input.OutputSharesLauncherDir ? Step7BinariesSharedLauncherBytes : Step7BinariesFinalBytes;
             long step7Final = EstimateClusterAllocatedBytes(step7Base, outCluster, 22);
@@ -1103,7 +1107,7 @@ namespace GTA6Launcher {
                 (pending[2] ? Math.Max(0L, Step2CookedRpfTotalBytes - existingStep2Rpf) + (effectiveCow ? 0L : missingStatic) : 0L) +
                 (pending[3] ? Math.Max(0L, Step3TtpfV2TotalBytes - existing[3]) : 0L) +
                 (pending[4] ? Math.Max(0L, Step4G6rgTotalBytes - existing[4]) : 0L) +
-                (pending[5] ? Math.Max(0L, Step5MoviesTotalBytes - existing[5]) : 0L) +
+                (pending[5] ? Math.Max(0L, step5Logical - existing[5]) : 0L) +
                 (pending[6] ? Math.Max(0L, Step6ShadersFinalBytes - existing[6]) : 0L) +
                 (pending[7] ? Math.Max(0L, step7Base - existing[7]) : 0L) +
                 (pending[8] ? Math.Max(0L, Step8BuildPsoFinalBytes - existing[8]) : 0L);
@@ -1729,7 +1733,7 @@ namespace GTA6Launcher {
                 existing[2] = DiskSpaceBudgeter.Step2CookedRpfTotalBytes + DiskSpaceBudgeter.Step2StaticTotalBytes;
                 existing[3] = DiskSpaceBudgeter.Step3TtpfV2TotalBytes;
                 existing[4] = DiskSpaceBudgeter.Step4G6rgTotalBytes;
-                existing[5] = DiskSpaceBudgeter.Step5MoviesTotalBytes;
+                existing[5] = DiskSpaceBudgeter.Step5MoviesTotalBytes + DiskSpaceBudgeter.Step5MovieAudioMaxBytes;
                 existing[6] = DiskSpaceBudgeter.Step6ShadersFinalBytes;
                 existing[7] = DiskSpaceBudgeter.Step7BinariesFinalBytes;
                 existing[8] = DiskSpaceBudgeter.Step8BuildPsoFinalBytes;
@@ -1741,7 +1745,7 @@ namespace GTA6Launcher {
                 existing[2] = DiskSpaceBudgeter.Step2CookedRpfTotalBytes + DiskSpaceBudgeter.Step2StaticTotalBytes;
                 existing[3] = DiskSpaceBudgeter.LegacyV1TtpfTotalBytes;
                 existing[4] = DiskSpaceBudgeter.Step4G6rgTotalBytes;
-                existing[5] = DiskSpaceBudgeter.Step5MoviesTotalBytes;
+                existing[5] = DiskSpaceBudgeter.Step5MoviesTotalBytes + DiskSpaceBudgeter.Step5MovieAudioMaxBytes;
                 existing[6] = DiskSpaceBudgeter.Step6ShadersFinalBytes;
                 existing[7] = DiskSpaceBudgeter.Step7BinariesFinalBytes;
                 existing[8] = DiskSpaceBudgeter.Step8BuildPsoFinalBytes;
@@ -1753,7 +1757,7 @@ namespace GTA6Launcher {
                 existing[2] = DiskSpaceBudgeter.Step2CookedRpfTotalBytes + DiskSpaceBudgeter.Step2StaticTotalBytes;
                 existing[3] = DiskSpaceBudgeter.Step3TtpfV2TotalBytes;
                 existing[4] = DiskSpaceBudgeter.Step4G6rgTotalBytes;
-                existing[5] = DiskSpaceBudgeter.Step5MoviesTotalBytes;
+                existing[5] = DiskSpaceBudgeter.Step5MoviesTotalBytes + DiskSpaceBudgeter.Step5MovieAudioMaxBytes;
                 existing[6] = DiskSpaceBudgeter.Step6ShadersFinalBytes;
                 existing[7] = DiskSpaceBudgeter.Step7BinariesFinalBytes;
                 existing[8] = DiskSpaceBudgeter.Step8BuildPsoFinalBytes;
@@ -1797,6 +1801,7 @@ namespace GTA6Launcher {
                 ExistingStaticReusableBytes = existingStatic,
                 CleanableStaleTempBytes = staleTmp,
                 SourceTotalBytes = srcTotal,
+                MovieAudioBytes = DiskSpaceBudgeter.Step5MovieAudioMaxBytes,
                 OutputSharesLauncherDir = sameLauncherOut,
                 AllowLiveCowProbe = false
             };
@@ -1815,6 +1820,7 @@ namespace GTA6Launcher {
                 ExistingStaticReusableBytes = existingStatic,
                 CleanableStaleTempBytes = staleTmp,
                 SourceTotalBytes = srcTotal,
+                MovieAudioBytes = DiskSpaceBudgeter.Step5MovieAudioMaxBytes,
                 OutputSharesLauncherDir = sameLauncherOut,
                 AllowLiveCowProbe = false
             };
@@ -2730,6 +2736,8 @@ namespace GTA6Launcher {
                    fileName.EndsWith(".input_icons_v2_tmp", StringComparison.OrdinalIgnoreCase) ||
                    fileName.EndsWith(".tmp.mp4", StringComparison.OrdinalIgnoreCase) ||
                    fileName.EndsWith(".alpha.tmp.mp4", StringComparison.OrdinalIgnoreCase) ||
+                   fileName.EndsWith(".tmp.m4a", StringComparison.OrdinalIgnoreCase) ||
+                   fileName.EndsWith(".tmp.wav", StringComparison.OrdinalIgnoreCase) ||
                    fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
         }
 
@@ -6661,6 +6669,7 @@ namespace GTA6Launcher {
                 ExistingStaticReusableBytes = existingStatic,
                 CleanableStaleTempBytes = staleTmp,
                 SourceValid = _sourceValid,
+                MovieAudioBytes = DiskSpaceBudgeter.Step5MovieAudioMaxBytes,
                 OutputSharesLauncherDir = sameLauncherOut,
                 AllowLiveCowProbe = allowLiveCowProbe,
                 ProbeTempDir = !string.IsNullOrEmpty(_buildDir) ? Path.Combine(_buildDir, "tools_tmp") : ""
@@ -7662,8 +7671,7 @@ namespace GTA6Launcher {
                     }
                     return true;
                 case 5: {
-                    string idxBin = Path.Combine(_assetsDir, "movies_pc", "index.bin");
-                    return File.Exists(idxBin) && new FileInfo(idxBin).Length >= 16;
+                    return CheckStep5OutputsCompleteStatic(_assetsDir, _sourceValid);
                 }
                 case 6: {
                     string cookedShaders = Path.Combine(_assetsDir, "shaders.rpf");
@@ -7709,6 +7717,48 @@ namespace GTA6Launcher {
             return GetStepToken(step);
         }
 
+        internal static bool CheckStep5OutputsCompleteStatic(string assetsDir, bool requireMovieAudio = true) {
+            if (string.IsNullOrEmpty(assetsDir)) return false;
+            string idxBin = Path.Combine(assetsDir, "movies_pc", "index.bin");
+            if (!File.Exists(idxBin) || new FileInfo(idxBin).Length < 16) return false;
+            if (!requireMovieAudio) return true;
+            string audioDone = Path.Combine(assetsDir, "movies_pc", "audio", "complete");
+            return File.Exists(audioDone);
+        }
+
+        internal static bool IsStep5DoneStatic(
+            string markerContent,
+            string expectedToken,
+            string legacyToken,
+            bool sourceValid,
+            string assetsDir)
+        {
+            if (string.IsNullOrEmpty(markerContent)) return false;
+            string actual = markerContent.TrimStart('\uFEFF').Trim();
+            if (string.Equals(actual, expectedToken, StringComparison.Ordinal)) {
+                if (CheckStep5OutputsCompleteStatic(assetsDir, true)) return true;
+                if (!sourceValid && CheckStep5OutputsCompleteStatic(assetsDir, false)) return true;
+                return false;
+            }
+            // Existing players who completed Step 5 on an earlier Snap build and deleted the 209 GB
+            // Xbox source folder must NOT be locked out of launching their cooked installation.
+            // Whenever a valid source folder is present, Step 5 runs audio-only (~15s) while
+            // skipping all 789 already-encoded .mp4 videos.
+            if (!sourceValid &&
+                !string.IsNullOrEmpty(legacyToken) &&
+                string.Equals(actual, legacyToken, StringComparison.Ordinal) &&
+                CheckStep5OutputsCompleteStatic(assetsDir, false)) {
+                return true;
+            }
+            return false;
+        }
+
+        private string ComputeLegacyStep5Token() {
+            return ComputeStepTokenStatic(
+                5, _inputsHash, 32, "", LegacyByteIdenticalBinkCookerSha256,
+                "", "", "", "", "", "", "", "", "", "", "", "");
+        }
+
         private bool IsStepDone(int step) {
             if (string.IsNullOrEmpty(_checkpointDir) || string.IsNullOrEmpty(_buildDir) || string.IsNullOrEmpty(_assetsDir)) {
                 return false;
@@ -7716,6 +7766,10 @@ namespace GTA6Launcher {
             string p = CheckpointPath(step);
             if (!File.Exists(p)) return false;
             try {
+                if (step == 5) {
+                    string marker = File.ReadAllText(p, Encoding.UTF8);
+                    return IsStep5DoneStatic(marker, ExpectedStepToken(5), ComputeLegacyStep5Token(), _sourceValid, _assetsDir);
+                }
                 if (step == 8) {
                     if (string.IsNullOrEmpty(GetCookedShadersRpfHash()) ||
                         string.IsNullOrEmpty(GetEmbShaderHash(0)) ||
@@ -8284,6 +8338,44 @@ namespace GTA6Launcher {
             StartWorker(false);
         }
 
+        private static readonly string[] KnownThirdPartyProxyFiles = new string[] {
+            "winmm.dll",
+            "dxgi.dll",
+            "version.dll",
+            "d3d12.dll",
+            "dinput8.dll",
+            "OptiScaler.dll",
+            "OptiScaler.ini",
+            "dlssg_to_fsr3_amd_is_better.dll",
+            "nvngx.dll"
+        };
+
+        private static readonly string[] KnownThirdPartyProxyDirs = new string[] {
+            "OptiScaler"
+        };
+
+        internal static List<string> ScanThirdPartyProxyDllsStatic(string assetsDir) {
+            var hits = new List<string>();
+            if (string.IsNullOrWhiteSpace(assetsDir) || !Directory.Exists(assetsDir)) return hits;
+            for (int i = 0; i < KnownThirdPartyProxyFiles.Length; i++) {
+                string name = KnownThirdPartyProxyFiles[i];
+                try {
+                    if (File.Exists(Path.Combine(assetsDir, name))) {
+                        hits.Add(name);
+                    }
+                } catch { }
+            }
+            for (int i = 0; i < KnownThirdPartyProxyDirs.Length; i++) {
+                string dirName = KnownThirdPartyProxyDirs[i];
+                try {
+                    if (Directory.Exists(Path.Combine(assetsDir, dirName))) {
+                        hits.Add(dirName + "\\");
+                    }
+                } catch { }
+            }
+            return hits;
+        }
+
         private void OnPlayClicked(object sender, EventArgs e) {
             if (_busy) return;
             HideError();
@@ -8310,6 +8402,25 @@ namespace GTA6Launcher {
                     return;
                 }
                 _resolvedExePath = sExe;
+            }
+            var proxyHits = ScanThirdPartyProxyDllsStatic(_assetsDir);
+            if (proxyHits.Count > 0) {
+                string hitList = string.Join(", ", proxyHits.ToArray());
+                AppendLog(LauncherStrings.F("log.proxy_dll.detected", hitList, _assetsDir));
+                if (!_autoExit) {
+                    var proxyAns = MessageBox.Show(
+                        this,
+                        LauncherStrings.F("msg.proxy_dll.body", hitList, _assetsDir),
+                        LauncherStrings.T("msg.proxy_dll.title"),
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Warning,
+                        MessageBoxResult.No);
+                    if (proxyAns != MessageBoxResult.Yes) {
+                        RefreshUiState();
+                        return;
+                    }
+                    AppendLog(LauncherStrings.F("log.proxy_dll.user_continued", hitList));
+                }
             }
             StartWorker(true);
         }
@@ -10014,18 +10125,52 @@ namespace GTA6Launcher {
             return args;
         }
 
+        internal static double ComputeStep5ProgressStatic(
+            bool videoAlreadyCooked,
+            string step,
+            long done,
+            long total,
+            long workDone,
+            long workTotal,
+            double prevFrac,
+            out string titleKey)
+        {
+            titleKey = null;
+            if (total <= 0) return prevFrac;
+            double raw = (workTotal > 0) ? ((double)workDone / workTotal) : ((double)done / total);
+            if (raw < 0.0) raw = 0.0;
+            if (raw > 1.0) raw = 1.0;
+            double frac;
+            if (step == "movie_audio") {
+                titleKey = "step.5.audio";
+                frac = videoAlreadyCooked ? raw : (0.05 * raw);
+            } else if (step == "movies") {
+                frac = videoAlreadyCooked ? 1.0 : (0.05 + 0.95 * raw);
+            } else {
+                return prevFrac;
+            }
+            if (frac < prevFrac) frac = prevFrac;
+            if (frac > 1.0) frac = 1.0;
+            return frac;
+        }
+
         private void RunStep5CookMoviesHybrid(string srcDir, string exePath, int totalWorkers, int hwWorkers, string swStartFlag, Step5SignalState signalState) {
             string moviesOut = Path.Combine(_assetsDir, "movies_pc");
             Directory.CreateDirectory(moviesOut);
-            long lastTotal = 789;
+            bool videoAlreadyCooked = CheckStep5OutputsCompleteStatic(_assetsDir, false);
+            long lastTotal = videoAlreadyCooked ? 375 : 789;
+            double lastFrac = 0.0;
             string statusTitle = LauncherStrings.T(hwWorkers > 0 ? "step.5.hwsw" : "step.5.sw");
-            SetProgress(5, statusTitle, 0, lastTotal, 0.0);
+            string initialTitle = videoAlreadyCooked ? LauncherStrings.T("step.5.audio") : statusTitle;
+            SetProgress(5, initialTitle, 0, lastTotal, 0.0);
             string args = BuildStep5BinkArgs(exePath, srcDir, moviesOut, Path.Combine(_buildDir, "tools_tmp"), totalWorkers, hwWorkers, swStartFlag);
             RunToolEx(5, "bink_cooker:cook", "bink_cooker.exe", args, null, null, null, signalState, delegate(string step, long d, long t, long wd, long wt) {
-                if (step == "movies" && t > 0) {
+                if ((step == "movies" || step == "movie_audio") && t > 0) {
                     lastTotal = t;
-                    double frac = (wt > 0) ? ((double)wd / wt) : ((double)d / t);
-                    SetProgress(5, statusTitle, d, t, frac);
+                    string stepTitleKey;
+                    lastFrac = ComputeStep5ProgressStatic(videoAlreadyCooked, step, d, t, wd, wt, lastFrac, out stepTitleKey);
+                    string curTitle = stepTitleKey != null ? LauncherStrings.T(stepTitleKey) : statusTitle;
+                    SetProgress(5, curTitle, d, t, lastFrac);
                 }
             });
             SetProgress(5, statusTitle, lastTotal, lastTotal, 1.0);
@@ -10739,6 +10884,10 @@ namespace GTA6Launcher {
 
         private void LaunchGameAndWait() {
             SyncRuntimeDllsToOutputAssets();
+            var launchProxyHits = ScanThirdPartyProxyDllsStatic(_assetsDir);
+            if (launchProxyHits.Count > 0) {
+                AppendLog(LauncherStrings.F("log.proxy_dll.detected", string.Join(", ", launchProxyHits.ToArray()), _assetsDir));
+            }
             string gameExe = Path.Combine(_assetsDir, "snap.exe");
             if (!File.Exists(gameExe)) {
                 throw new InvalidOperationException(LauncherStrings.T("err.missing_snap_exe"));

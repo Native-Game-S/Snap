@@ -1,6 +1,8 @@
 use crate::g6dx::{ENTRY_FLAG_FOLD_1D_X4, G6dxOracleMeta};
 use crate::manifest::{ShaderEntry, WavePolicy};
 use anyhow::{Result, bail, ensure};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PcContract {
@@ -570,5 +572,431 @@ pub fn enforce_abi_and_contract_guard(
         }
     }
 
+    // 9. Static DXIL CFG guard against DXC LoopUnrollPass/StructurizeCFG closed infinite trap loops
+    if let Err(msg) = verify_no_dxc_phi_trap_loops(disasm) {
+        bail!("ABI GUARD FAIL [{}]: {}", entry.key_hex, msg);
+    }
+
     Ok(())
+}
+
+#[derive(Debug, Default)]
+struct CfgBlock {
+    /// `%phi_name -> { pred_label -> Some(true|false) if literal constant, None if runtime }`
+    phi_i1: FxHashMap<String, FxHashMap<String, Option<bool>>>,
+    /// `%lhs -> %rhs` for `xor i1 %rhs, true` (or `xor i1 true, %rhs`) inside this block.
+    not_i1: FxHashMap<String, String>,
+    term: CfgTerm,
+}
+
+#[derive(Debug, Default)]
+enum CfgTerm {
+    #[default]
+    Other,
+    Uncond(String),
+    Cond {
+        cond: String,
+        t_lbl: String,
+        f_lbl: String,
+    },
+}
+
+fn parse_label_token(tok: &str) -> Option<String> {
+    let s = tok.trim().trim_end_matches(',').trim();
+    let rest = s.strip_prefix("label")?.trim();
+    let name = rest.strip_prefix('%')?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn parse_block_header_label(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    // Standard LLVM/DXIL unnamed block header: `; <label>:1304      ; preds = ...`
+    if let Some(rest) = trimmed.strip_prefix("; <label>:") {
+        let lbl = rest.split_whitespace().next()?;
+        if !lbl.is_empty() {
+            return Some(lbl.to_string());
+        }
+    }
+    // Named block header at column 0: `entry:` or `for.body: ; preds = ...`
+    if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.starts_with(';') {
+        let before_comment = trimmed.split(';').next().unwrap_or("").trim();
+        if let Some(lbl) = before_comment.strip_suffix(':') {
+            if !lbl.is_empty() && !lbl.contains(' ') && !lbl.contains('\t') {
+                return Some(lbl.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_phi_i1(trimmed: &str) -> Option<(String, FxHashMap<String, Option<bool>>)> {
+    // Example: `%1305 = phi i1 [ true, %1320 ], [ false, %1303 ]`
+    let (lhs, rhs) = trimmed.split_once(" = phi i1 ")?;
+    let lhs = lhs.trim();
+    if !lhs.starts_with('%') {
+        return None;
+    }
+    let mut incoming = FxHashMap::default();
+    let mut rest = rhs;
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let inside = &after_open[..close];
+        if let Some((val_raw, pred_raw)) = inside.split_once(',') {
+            let val = val_raw.trim();
+            let pred = pred_raw.trim().strip_prefix('%').unwrap_or("").trim();
+            if !pred.is_empty() {
+                let c = match val {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+                incoming.insert(pred.to_string(), c);
+            }
+        }
+        rest = &after_open[close + 1..];
+    }
+    Some((lhs.to_string(), incoming))
+}
+
+fn parse_xor_not_i1(trimmed: &str) -> Option<(String, String)> {
+    // Example: `%10 = xor i1 %9, true` or `%10 = xor i1 true, %9`
+    let (lhs, rhs) = trimmed.split_once(" = xor i1 ")?;
+    let lhs = lhs.trim();
+    if !lhs.starts_with('%') {
+        return None;
+    }
+    let (a, b) = rhs.split_once(',')?;
+    let a = a.trim();
+    let b = b.trim();
+    if b == "true" && a.starts_with('%') {
+        Some((lhs.to_string(), a.to_string()))
+    } else if a == "true" && b.starts_with('%') {
+        Some((lhs.to_string(), b.to_string()))
+    } else {
+        None
+    }
+}
+
+fn parse_branch_term(trimmed: &str) -> Option<CfgTerm> {
+    if let Some(rest) = trimmed.strip_prefix("br label ") {
+        let lbl = rest.trim().strip_prefix('%')?.split_whitespace().next()?;
+        return Some(CfgTerm::Uncond(lbl.trim_end_matches(',').to_string()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("br i1 ") {
+        let mut parts = rest.split(',');
+        let cond = parts.next()?.trim().to_string();
+        let t_lbl = parse_label_token(parts.next()?)?;
+        let f_lbl = parse_label_token(parts.next()?)?;
+        return Some(CfgTerm::Cond { cond, t_lbl, f_lbl });
+    }
+    None
+}
+
+fn eval_det_next<'a>(
+    blocks: &'a FxHashMap<String, CfgBlock>,
+    prev: &str,
+    cur: &str,
+) -> Option<&'a str> {
+    let blk = blocks.get(cur)?;
+    match &blk.term {
+        CfgTerm::Other => None,
+        CfgTerm::Uncond(dst) => Some(dst.as_str()),
+        CfgTerm::Cond { cond, t_lbl, f_lbl } => {
+            if cond == "true" {
+                return Some(t_lbl.as_str());
+            }
+            if cond == "false" {
+                return Some(f_lbl.as_str());
+            }
+            let (var, invert) = if let Some(inner) = blk.not_i1.get(cond) {
+                (inner.as_str(), true)
+            } else {
+                (cond.as_str(), false)
+            };
+            let phi_map = blk.phi_i1.get(var)?;
+            let val = (*phi_map.get(prev)?)?;
+            let effective = if invert { !val } else { val };
+            Some(if effective {
+                t_lbl.as_str()
+            } else {
+                f_lbl.as_str()
+            })
+        }
+    }
+}
+
+fn check_function_cfg(
+    fn_name: &str,
+    entry_label: &str,
+    blocks: &FxHashMap<String, CfgBlock>,
+) -> std::result::Result<(), String> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+
+    // 1. BFS reachability from entry block across all CFG successor edges.
+    let mut reachable: FxHashSet<&str> = FxHashSet::default();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    if let Some((k, _)) = blocks.get_key_value(entry_label) {
+        reachable.insert(k.as_str());
+        queue.push_back(k.as_str());
+    }
+    while let Some(u) = queue.pop_front() {
+        let Some(blk) = blocks.get(u) else { continue };
+        let mut push_succ = |dst: &str| {
+            if let Some((k, _)) = blocks.get_key_value(dst) {
+                if reachable.insert(k.as_str()) {
+                    queue.push_back(k.as_str());
+                }
+            }
+        };
+        match &blk.term {
+            CfgTerm::Uncond(dst) => push_succ(dst),
+            CfgTerm::Cond { t_lbl, f_lbl, .. } => {
+                push_succ(t_lbl);
+                push_succ(f_lbl);
+            }
+            CfgTerm::Other => {}
+        }
+    }
+
+    // 2. For every reachable directed edge (u -> v), follow deterministic constant-phi /
+    //    unconditional transitions. Any revisit proves an unconditional closed trap loop
+    //    with zero runtime exit condition (e.g. DXC nested-[unroll]+return miscompilation).
+    let mut trap_cycles: Vec<String> = Vec::new();
+    let mut seen_cycle_sigs: FxHashSet<String> = FxHashSet::default();
+
+    let mut edges: Vec<(&str, &str)> = Vec::new();
+    for &u in &reachable {
+        let Some(blk) = blocks.get(u) else { continue };
+        match &blk.term {
+            CfgTerm::Uncond(dst) => {
+                if let Some((k, _)) = blocks.get_key_value(dst.as_str()) {
+                    edges.push((u, k.as_str()));
+                }
+            }
+            CfgTerm::Cond { t_lbl, f_lbl, .. } => {
+                if let Some((k, _)) = blocks.get_key_value(t_lbl.as_str()) {
+                    edges.push((u, k.as_str()));
+                }
+                if let Some((k, _)) = blocks.get_key_value(f_lbl.as_str()) {
+                    edges.push((u, k.as_str()));
+                }
+            }
+            CfgTerm::Other => {}
+        }
+    }
+    edges.sort_unstable();
+
+    for (start_u, start_v) in edges {
+        let mut path: Vec<(&str, &str)> = Vec::new();
+        let mut in_path: FxHashMap<(&str, &str), usize> = FxHashMap::default();
+        let mut prev = start_u;
+        let mut cur = start_v;
+        loop {
+            if let Some(&idx) = in_path.get(&(prev, cur)) {
+                let cyc_blocks: Vec<&str> = path[idx..].iter().map(|&(_, b)| b).collect();
+                // Canonicalize cycle rotation for deduplicated diagnostics
+                if let Some((min_pos, _)) = cyc_blocks.iter().enumerate().min_by_key(|(_, b)| *b) {
+                    let mut rot = Vec::with_capacity(cyc_blocks.len() + 1);
+                    for i in 0..cyc_blocks.len() {
+                        rot.push(cyc_blocks[(min_pos + i) % cyc_blocks.len()]);
+                    }
+                    rot.push(rot[0]);
+                    let sig = rot.iter().map(|b| format!("%{b}")).collect::<Vec<_>>().join(" -> ");
+                    if seen_cycle_sigs.insert(sig.clone()) {
+                        trap_cycles.push(sig);
+                    }
+                }
+                break;
+            }
+            in_path.insert((prev, cur), path.len());
+            path.push((prev, cur));
+            let Some(next) = eval_det_next(blocks, prev, cur) else {
+                break;
+            };
+            prev = cur;
+            cur = next;
+        }
+    }
+
+    if !trap_cycles.is_empty() {
+        return Err(format!(
+            "DXC miscompilation guard: detected {} unconditional constant-phi/CFG infinite trap loop(s) in {}: {}",
+            trap_cycles.len(),
+            fn_name,
+            trap_cycles.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies that the disassembled DXIL contains no reachable unconditional infinite trap loop
+/// (such as DXC's `LoopUnrollPass`/`StructurizeCFG` constant `phi i1` 2-block ping-pong bug
+/// triggered by nested `[unroll]` loops with early `return`).
+pub fn verify_no_dxc_phi_trap_loops(disasm: &str) -> std::result::Result<(), String> {
+    let mut in_fn = false;
+    let mut fn_name = String::new();
+    let mut entry_label = String::new();
+    let mut cur_label = String::new();
+    let mut blocks: FxHashMap<String, CfgBlock> = FxHashMap::default();
+
+    for line in disasm.lines() {
+        let trimmed = line.trim();
+        if !in_fn {
+            if trimmed.starts_with("define ") && trimmed.ends_with('{') {
+                in_fn = true;
+                fn_name = trimmed
+                    .split('@')
+                    .nth(1)
+                    .and_then(|s| s.split('(').next())
+                    .map(|s| format!("@{s}"))
+                    .unwrap_or_else(|| "@unknown".to_string());
+                entry_label = "0".to_string();
+                cur_label = "0".to_string();
+                blocks.clear();
+                blocks.insert("0".to_string(), CfgBlock::default());
+            }
+            continue;
+        }
+
+        if trimmed == "}" {
+            check_function_cfg(&fn_name, &entry_label, &blocks)?;
+            in_fn = false;
+            blocks.clear();
+            continue;
+        }
+
+        if let Some(lbl) = parse_block_header_label(line) {
+            // If entry block "0" had no instructions yet and the first line of the function
+            // was an explicit named label (e.g. `entry:`), adopt it as the real entry block.
+            if blocks.len() == 1
+                && cur_label == "0"
+                && blocks
+                    .get("0")
+                    .is_some_and(|b| matches!(b.term, CfgTerm::Other) && b.phi_i1.is_empty())
+            {
+                blocks.remove("0");
+                entry_label = lbl.clone();
+            }
+            cur_label = lbl.clone();
+            blocks.entry(lbl).or_default();
+            continue;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+
+        let blk = blocks.entry(cur_label.clone()).or_default();
+        if let Some((lhs, incoming)) = parse_phi_i1(trimmed) {
+            blk.phi_i1.insert(lhs, incoming);
+        } else if let Some((lhs, rhs)) = parse_xor_not_i1(trimmed) {
+            blk.not_i1.insert(lhs, rhs);
+        } else if let Some(term) = parse_branch_term(trimmed) {
+            blk.term = term;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_exact_dxc_pppc_two_block_phi_trap_loop() {
+        // Exact DXIL IR fragment miscompiled by DXC from cs_shadow_render_tiled_cascades.hlsl
+        // (nested [unroll] + early return in test_pppc_interior -> test_portal_volume).
+        let miscompiled_ir = r#"
+define void @main() {
+  br label %1303
+
+; <label>:1303                                    ; preds = %0
+  br label %1304
+
+; <label>:1304                                    ; preds = %1320, %1303
+  %1305 = phi i1 [ true, %1320 ], [ false, %1303 ]
+  br i1 %1305, label %1320, label %1306
+
+; <label>:1306                                    ; preds = %1304
+  %1319 = fcmp fast olt float 0.000000e+00, 0.000000e+00
+  br label %1320
+
+; <label>:1320                                    ; preds = %1306, %1304
+  %1321 = phi i1 [ false, %1304 ], [ %1319, %1306 ]
+  br i1 %1321, label %4393, label %1304
+
+; <label>:4393                                    ; preds = %1320
+  ret void
+}
+"#;
+        let err = verify_no_dxc_phi_trap_loops(miscompiled_ir)
+            .expect_err("must reject 2-block constant phi i1 trap loop");
+        assert!(
+            err.contains("%1304 -> %1320 -> %1304"),
+            "unexpected diagnostic: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_inverted_xor_phi_trap_loop() {
+        let ir = r#"
+define void @main() {
+entry:
+  br label %a
+
+a:
+  %p = phi i1 [ false, %b ], [ true, %entry ]
+  %inv = xor i1 %p, true
+  br i1 %inv, label %b, label %work
+
+work:
+  %cmp = icmp eq i32 0, 1
+  br label %b
+
+b:
+  %q = phi i1 [ false, %a ], [ %cmp, %work ]
+  br i1 %q, label %exit, label %a
+
+exit:
+  ret void
+}
+"#;
+        let err = verify_no_dxc_phi_trap_loops(ir)
+            .expect_err("must reject inverted xor+phi trap loop");
+        assert!(err.contains("%a -> %b -> %a"), "unexpected diagnostic: {err}");
+    }
+
+    #[test]
+    fn accepts_clean_unrolled_and_runtime_bounded_loops() {
+        let clean_ir = r#"
+define void @main() {
+  br label %10
+
+; <label>:10                                      ; preds = %0
+  %11 = fcmp fast olt float 1.000000e+00, 0.000000e+00
+  br i1 %11, label %30, label %20
+
+; <label>:20                                      ; preds = %10, %20
+  %21 = phi i32 [ 0, %10 ], [ %22, %20 ]
+  %22 = add nuw nsw i32 %21, 1
+  %23 = icmp ult i32 %22, 4
+  br i1 %23, label %20, label %30
+
+; <label>:30                                      ; preds = %20, %10
+  ret void
+}
+"#;
+        verify_no_dxc_phi_trap_loops(clean_ir)
+            .expect("valid straight-line + runtime-bounded loop must pass");
+    }
 }

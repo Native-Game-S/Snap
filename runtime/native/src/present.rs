@@ -3246,12 +3246,13 @@ fn switch_streamline_swap_chain(g: &device::NativeGpu) -> Option<(u32, u32)> {
         None
     };
     // Deactivate outgoing proxy first so at most one proxy owns a swapchain at a time.
+    let eff_vendor = g.caps.effective_vendor_id();
     let want_xefg = crate::framegen::requested_mode().is_xefg();
     if want_xefg {
         if sl_pending {
             crate::streamline::apply_swapchain_transition(
                 &g.device,
-                g.caps.vendor_id,
+                eff_vendor,
                 g.caps.is_warp,
             );
         }
@@ -3265,7 +3266,7 @@ fn switch_streamline_swap_chain(g: &device::NativeGpu) -> Option<(u32, u32)> {
         if sl_pending {
             crate::streamline::apply_swapchain_transition(
                 &g.device,
-                g.caps.vendor_id,
+                eff_vendor,
                 g.caps.is_warp,
             );
         }

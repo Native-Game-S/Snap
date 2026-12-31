@@ -55,10 +55,30 @@ pub struct AdapterCaps {
     pub wave_max: u32,
     pub view_heap_hr: i32,
     pub driver: u64,
+    /// Hardware vendor ID after guarding against third-party DXGI vendor spoofing
+    /// (e.g. OptiScaler reporting NVIDIA `0x10de` over an AMD Wave64 `0x1002` driver).
+    pub effective_vendor_id: u32,
+    /// Non-`None` when DXGI adapter identity conflicts with loaded GPU UMD / wave invariants.
+    pub gpu_spoof_detail: Option<String>,
+    /// Loaded non-System32 proxy/injector DLLs detected in this process (pure read-only Win32 probe).
+    pub third_party_proxy_dlls: Vec<String>,
 }
 
 impl AdapterCaps {
     pub fn wave(&self) -> u32 { if self.wave_max >= 64 { 64 } else { 32 } }
+
+    /// Returns the true hardware vendor ID (corrected if a third-party injector spoofed DXGI).
+    pub fn effective_vendor_id(&self) -> u32 {
+        if self.effective_vendor_id != 0 {
+            self.effective_vendor_id
+        } else {
+            self.vendor_id
+        }
+    }
+
+    pub fn has_third_party_interference(&self) -> bool {
+        self.gpu_spoof_detail.is_some() || !self.third_party_proxy_dlls.is_empty()
+    }
 
     pub fn missing_requirements(&self, has_device10: bool) -> Vec<&'static str> {
         let mut missing = Vec::new();
@@ -252,6 +272,10 @@ pub fn probe_caps(adapter: &IDXGIAdapter3, device: &ID3D12Device, is_warp: bool)
         NumDescriptors: 1_000_000,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0,
     };
+    let wave_max = if wave.WaveOps.as_bool() { wave.WaveLaneCountMax } else { 0 };
+    let (effective_vendor_id, gpu_spoof_detail) =
+        probe_gpu_spoof(vendor_id, &name, wave_max, is_warp);
+    let third_party_proxy_dlls = probe_loaded_third_party_proxies();
     AdapterCaps {
         name,
         vendor_id,
@@ -275,16 +299,223 @@ pub fn probe_caps(adapter: &IDXGIAdapter3, device: &ID3D12Device, is_warp: bool)
         inc_rtv: increment(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
         inc_dsv: increment(D3D12_DESCRIPTOR_HEAP_TYPE_DSV),
         wave_min: wave.WaveLaneCountMin,
-        wave_max: if wave.WaveOps.as_bool() { wave.WaveLaneCountMax } else { 0 },
+        wave_max,
         view_heap_hr: unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&heap) }.err().map_or(0, |e| e.code().0),
         driver: if is_warp { 0 } else { unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.expect("DXGI driver version") as u64 },
+        effective_vendor_id,
+        gpu_spoof_detail,
+        third_party_proxy_dlls,
     }
+}
+
+pub const VENDOR_AMD: u32 = 0x1002;
+pub const VENDOR_NVIDIA: u32 = 0x10de;
+pub const VENDOR_INTEL: u32 = 0x8086;
+
+/// Pure-function classification of DXGI GPU vendor spoofing from hardware invariants
+/// (`wave_max` and loaded user-mode D3D12 driver DLLs).
+/// Safe for hybrid AMD/Intel iGPU + NVIDIA dGPU laptops because NVIDIA UMD presence
+/// (`has_nv_umd == true`) takes precedence over co-loaded iGPU drivers.
+pub fn classify_gpu_spoof(
+    reported_vendor_id: u32,
+    reported_name: &str,
+    wave_max: u32,
+    has_amd_umd: bool,
+    has_nv_umd: bool,
+    has_intel_umd: bool,
+    is_warp: bool,
+) -> (u32, Option<String>) {
+    if is_warp {
+        return (reported_vendor_id, None);
+    }
+    if reported_vendor_id == VENDOR_NVIDIA {
+        if has_amd_umd && !has_nv_umd {
+            return (
+                VENDOR_AMD,
+                Some(format!(
+                    "DXGI reported NVIDIA 0x10de ('{reported_name}', wave_max={wave_max}) while AMD UMD (amdxc64.dll) is loaded without NVIDIA UMD -> using true vendor 0x1002 (AMD)"
+                )),
+            );
+        }
+        if wave_max >= 64 && !has_nv_umd {
+            let inferred = if has_intel_umd && !has_amd_umd {
+                VENDOR_INTEL
+            } else {
+                VENDOR_AMD
+            };
+            return (
+                inferred,
+                Some(format!(
+                    "DXGI reported NVIDIA 0x10de ('{reported_name}') with impossible WaveLaneCountMax={wave_max} -> using effective vendor {inferred:#06x}"
+                )),
+            );
+        }
+    } else if reported_vendor_id == VENDOR_AMD && has_nv_umd && !has_amd_umd {
+        return (
+            VENDOR_NVIDIA,
+            Some(format!(
+                "DXGI reported AMD 0x1002 ('{reported_name}') while NVIDIA UMD (nvwgf2umx.dll) is loaded without AMD UMD -> using true vendor 0x10de (NVIDIA)"
+            )),
+        );
+    } else if reported_vendor_id == VENDOR_INTEL && !has_intel_umd {
+        if has_amd_umd && !has_nv_umd {
+            return (
+                VENDOR_AMD,
+                Some(format!(
+                    "DXGI reported Intel 0x8086 ('{reported_name}') while AMD UMD (amdxc64.dll) is loaded -> using true vendor 0x1002 (AMD)"
+                )),
+            );
+        }
+        if has_nv_umd && !has_amd_umd {
+            return (
+                VENDOR_NVIDIA,
+                Some(format!(
+                    "DXGI reported Intel 0x8086 ('{reported_name}') while NVIDIA UMD (nvwgf2umx.dll) is loaded -> using true vendor 0x10de (NVIDIA)"
+                )),
+            );
+        }
+    }
+    (reported_vendor_id, None)
+}
+
+fn loaded_module_path(name: &str) -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let hmod = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if hmod.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+fn module_is_loaded(name: &str) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null()
+}
+
+fn windows_system32_dir_lower() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let mut dir = if n > 0 && n < buf.len() {
+        String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase()
+    } else {
+        "c:\\windows\\system32".to_string()
+    };
+    if !dir.ends_with('\\') {
+        dir.push('\\');
+    }
+    dir
+}
+
+/// Pure helper determining whether a loaded system DLL path comes from authentic Windows
+/// System32 / SysWOW64 / WinSxS rather than a third-party proxy dropped in the game folder.
+pub fn is_system32_module_path(path: &str, system32_dir_lower: &str) -> bool {
+    let norm = path
+        .trim()
+        .trim_start_matches("\\\\?\\")
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let sys_norm = system32_dir_lower
+        .trim()
+        .trim_start_matches("\\\\?\\")
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let sys_prefix = if sys_norm.ends_with('\\') {
+        sys_norm
+    } else {
+        format!("{sys_norm}\\")
+    };
+    norm.starts_with(&sys_prefix)
+        || norm.contains("\\windows\\system32\\")
+        || norm.contains("\\windows\\syswow64\\")
+        || norm.contains("\\windows\\winsxs\\")
+}
+
+fn probe_gpu_spoof(
+    reported_vendor_id: u32,
+    reported_name: &str,
+    wave_max: u32,
+    is_warp: bool,
+) -> (u32, Option<String>) {
+    let has_amd_umd = module_is_loaded("amdxc64.dll") || module_is_loaded("amdxcffx64.dll");
+    let has_nv_umd = module_is_loaded("nvwgf2umx.dll") || module_is_loaded("nvgpucomp64.dll");
+    let has_intel_umd = module_is_loaded("igd12umd64.dll")
+        || module_is_loaded("igd12um64xel.dll")
+        || module_is_loaded("igd12um64kbl.dll")
+        || module_is_loaded("igd12um64.dll")
+        || module_is_loaded("igc64.dll");
+    classify_gpu_spoof(
+        reported_vendor_id,
+        reported_name,
+        wave_max,
+        has_amd_umd,
+        has_nv_umd,
+        has_intel_umd,
+        is_warp,
+    )
+}
+
+/// Pure read-only Win32 inspection for third-party proxy / upscaler-injector DLLs currently
+/// loaded in this process (zero hooks, zero DLL loads, zero runtime overhead after boot).
+pub fn probe_loaded_third_party_proxies() -> Vec<String> {
+    let sys32 = windows_system32_dir_lower();
+    let mut hits = Vec::new();
+    for sys_dll in [
+        "winmm.dll",
+        "dxgi.dll",
+        "version.dll",
+        "d3d12.dll",
+        "dinput8.dll",
+        "dbghelp.dll",
+    ] {
+        if let Some(path) = loaded_module_path(sys_dll) {
+            if !is_system32_module_path(&path, &sys32) {
+                hits.push(format!("{sys_dll} -> {path}"));
+            }
+        }
+    }
+    for injector in [
+        "OptiScaler.dll",
+        "dlssg_to_fsr3_amd_is_better.dll",
+        "nvngx.dll",
+    ] {
+        if let Some(path) = loaded_module_path(injector) {
+            hits.push(format!("{injector} -> {path}"));
+        }
+    }
+    if let Some(path) = loaded_module_path("amd_fidelityfx_loader_dx12.dll") {
+        if path.to_ascii_lowercase().contains("\\optiscaler\\") {
+            hits.push(format!("amd_fidelityfx_loader_dx12.dll (OptiScaler) -> {path}"));
+        }
+    }
+    hits
+}
+
+pub fn format_third_party_interference_lines(c: &AdapterCaps) -> String {
+    let mut out = String::new();
+    if let Some(ref detail) = c.gpu_spoof_detail {
+        out.push_str(&format!("[3P_GPU_SPOOF] {detail}\n"));
+    }
+    if !c.third_party_proxy_dlls.is_empty() {
+        out.push_str(&format!(
+            "[3P_PROXY_DLL] loaded non-System32 proxy/injector DLL(s): {}\n",
+            c.third_party_proxy_dlls.join(" | ")
+        ));
+    }
+    out
 }
 
 pub fn format_caps_report(c: &AdapterCaps) -> String {
     let (d, wave) = (c.driver, c.wave());
     let d3d12_core = format_d3d12_core_summary();
-    format!(
+    let mut report = format!(
         "AdapterCaps [{}]: '{}' (Vendor={:#06x}, Device={:#06x}, VRAM={:.2} GiB, Budget={:.2} GiB)\n\
          \x20 Tiers: ResourceBinding=Tier{} ResourceHeap=Tier{} TiledResources=Tier{} ShaderModel={:#x} MeshShader={} Raytracing={} MaxResVABits={}\n\
          \x20 Features: EnhancedBarriers={} RelaxedFormatCasting={} GPUUploadHeap(ReBAR)={} DepthBoundsTest={}\n\
@@ -299,7 +530,12 @@ pub fn format_caps_report(c: &AdapterCaps) -> String {
         c.relaxed_format_casting_supported, c.gpu_upload_heap_supported, c.depth_bounds_test_supported, c.inc_cbv_srv_uav, c.inc_sampler,
         c.inc_rtv, c.inc_dsv, c.view_heap_hr, c.wave_min, c.wave_max,
         d >> 48, (d >> 32) & 0xffff, (d >> 16) & 0xffff, d & 0xffff,
-    )
+    );
+    for line in format_third_party_interference_lines(c).lines() {
+        report.push_str("\n  ");
+        report.push_str(line);
+    }
+    report
 }
 
 #[derive(Debug, Clone)]
@@ -327,32 +563,81 @@ struct VsFixedFileInfo {
     dw_file_date_ls: u32,
 }
 
-#[link(name = "version")]
-unsafe extern "system" {
-    fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
-    fn GetFileVersionInfoW(
-        lptstr_filename: *const u16,
-        dw_handle: u32,
-        dw_len: u32,
-        lp_data: *mut std::ffi::c_void,
-    ) -> i32;
-    fn VerQueryValueW(
-        p_block: *const std::ffi::c_void,
-        lp_sub_block: *const u16,
-        lplp_buffer: *mut *mut std::ffi::c_void,
-        pu_len: *mut u32,
-    ) -> i32;
+type FnGetFileVersionInfoSizeW = unsafe extern "system" fn(*const u16, *mut u32) -> u32;
+type FnGetFileVersionInfoW =
+    unsafe extern "system" fn(*const u16, u32, u32, *mut std::ffi::c_void) -> i32;
+type FnVerQueryValueW = unsafe extern "system" fn(
+    *const std::ffi::c_void,
+    *const u16,
+    *mut *mut std::ffi::c_void,
+    *mut u32,
+) -> i32;
+
+struct SystemVersionFns {
+    get_size: FnGetFileVersionInfoSizeW,
+    get_info: FnGetFileVersionInfoW,
+    query_val: FnVerQueryValueW,
+}
+
+static SYSTEM_VERSION_FNS: std::sync::OnceLock<Option<SystemVersionFns>> =
+    std::sync::OnceLock::new();
+
+/// Resolves `version.dll` exclusively from `%SystemRoot%\System32` so `snap_native.dll`
+/// carries no static `version.dll` import table entry that third-party proxy DLLs can hijack.
+fn system_version_fns() -> Option<&'static SystemVersionFns> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    SYSTEM_VERSION_FNS
+        .get_or_init(|| {
+            const VER_W: [u16; 12] = [
+                b'v' as u16,
+                b'e' as u16,
+                b'r' as u16,
+                b's' as u16,
+                b'i' as u16,
+                b'o' as u16,
+                b'n' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            unsafe {
+                let hmod = LoadLibraryExW(
+                    VER_W.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if hmod.is_null() {
+                    return None;
+                }
+                let p_sz = GetProcAddress(hmod, b"GetFileVersionInfoSizeW\0".as_ptr())?;
+                let p_info = GetProcAddress(hmod, b"GetFileVersionInfoW\0".as_ptr())?;
+                let p_val = GetProcAddress(hmod, b"VerQueryValueW\0".as_ptr())?;
+                Some(SystemVersionFns {
+                    get_size: std::mem::transmute(p_sz),
+                    get_info: std::mem::transmute(p_info),
+                    query_val: std::mem::transmute(p_val),
+                })
+            }
+        })
+        .as_ref()
 }
 
 fn query_file_version_w(path_w: &[u16]) -> String {
+    let Some(vf) = system_version_fns() else {
+        return "unknown".to_string();
+    };
     unsafe {
         let mut handle = 0u32;
-        let sz = GetFileVersionInfoSizeW(path_w.as_ptr(), &mut handle);
+        let sz = (vf.get_size)(path_w.as_ptr(), &mut handle);
         if sz == 0 {
             return "unknown".to_string();
         }
         let mut buf = vec![0u8; sz as usize];
-        if GetFileVersionInfoW(path_w.as_ptr(), 0, sz, buf.as_mut_ptr().cast()) == 0 {
+        if (vf.get_info)(path_w.as_ptr(), 0, sz, buf.as_mut_ptr().cast()) == 0 {
             return "unknown".to_string();
         }
 
@@ -361,7 +646,7 @@ fn query_file_version_w(path_w: &[u16]) -> String {
         let trans_q: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
         let mut trans_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut trans_len = 0u32;
-        if VerQueryValueW(buf.as_ptr().cast(), trans_q.as_ptr(), &mut trans_ptr, &mut trans_len) != 0
+        if (vf.query_val)(buf.as_ptr().cast(), trans_q.as_ptr(), &mut trans_ptr, &mut trans_len) != 0
             && !trans_ptr.is_null()
             && trans_len >= 4
         {
@@ -375,7 +660,7 @@ fn query_file_version_w(path_w: &[u16]) -> String {
         let sfi_w: Vec<u16> = sfi_sub.encode_utf16().collect();
         let mut val_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut val_len = 0u32;
-        if VerQueryValueW(buf.as_ptr().cast(), sfi_w.as_ptr(), &mut val_ptr, &mut val_len) != 0
+        if (vf.query_val)(buf.as_ptr().cast(), sfi_w.as_ptr(), &mut val_ptr, &mut val_len) != 0
             && !val_ptr.is_null()
             && val_len > 1
         {
@@ -391,7 +676,7 @@ fn query_file_version_w(path_w: &[u16]) -> String {
         let root_w: [u16; 2] = [b'\\' as u16, 0];
         let mut ffi_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut ffi_len = 0u32;
-        if VerQueryValueW(buf.as_ptr().cast(), root_w.as_ptr(), &mut ffi_ptr, &mut ffi_len) != 0
+        if (vf.query_val)(buf.as_ptr().cast(), root_w.as_ptr(), &mut ffi_ptr, &mut ffi_len) != 0
             && !ffi_ptr.is_null()
             && (ffi_len as usize) >= std::mem::size_of::<VsFixedFileInfo>()
         {
@@ -595,6 +880,9 @@ mod tests {
             wave_max: 64,
             view_heap_hr: 0,
             driver: 0x0020_0000_7d1d_07da,
+            effective_vendor_id: 0x1002,
+            gpu_spoof_detail: None,
+            third_party_proxy_dlls: Vec::new(),
         }
     }
 
@@ -613,5 +901,76 @@ mod tests {
         let miss_no_dev10 = ok_caps.missing_requirements(false);
         assert_eq!(miss_no_dev10.len(), 1);
         assert!(miss_no_dev10[0].contains("Enhanced Barriers"));
+    }
+
+    #[test]
+    fn gpu_spoof_classifier_catches_optiscaler_and_preserves_hybrid_laptops() {
+        // OptiScaler spoofing AMD RX 9070 XT (Wave64 + amdxc64.dll) as RTX 5090 (0x10de)
+        let (eff, detail) = classify_gpu_spoof(
+            VENDOR_NVIDIA,
+            "NVIDIA GeForce RTX 5090",
+            64,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(eff, VENDOR_AMD);
+        assert!(detail.as_deref().unwrap_or("").contains("amdxc64.dll"));
+
+        // Wave64 + NVIDIA without any UMD loaded still trips impossible-wave guard
+        let (eff2, detail2) = classify_gpu_spoof(
+            VENDOR_NVIDIA,
+            "NVIDIA GeForce RTX 5090",
+            64,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(eff2, VENDOR_AMD);
+        assert!(detail2.as_deref().unwrap_or("").contains("WaveLaneCountMax=64"));
+
+        // Hybrid AMD iGPU + real NVIDIA RTX dGPU laptop (both UMDs loaded, Wave32): NO false positive
+        let (eff3, detail3) = classify_gpu_spoof(
+            VENDOR_NVIDIA,
+            "NVIDIA GeForce RTX 5070 Laptop GPU",
+            32,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(eff3, VENDOR_NVIDIA);
+        assert!(detail3.is_none());
+
+        // Authentic AMD RX 9070: NO false positive
+        let (eff4, detail4) = classify_gpu_spoof(
+            VENDOR_AMD,
+            "AMD Radeon RX 9070",
+            64,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(eff4, VENDOR_AMD);
+        assert!(detail4.is_none());
+
+        // WARP never flagged
+        let (eff5, detail5) =
+            classify_gpu_spoof(0x1414, "Microsoft Basic Render Driver", 64, true, false, false, true);
+        assert_eq!(eff5, 0x1414);
+        assert!(detail5.is_none());
+    }
+
+    #[test]
+    fn system32_module_path_distinguishes_os_from_game_proxy() {
+        let sys = "c:\\windows\\system32\\";
+        assert!(is_system32_module_path("C:\\Windows\\System32\\winmm.dll", sys));
+        assert!(is_system32_module_path("\\\\?\\C:\\Windows\\SYSTEM32\\dxgi.dll", sys));
+        assert!(is_system32_module_path("C:\\Windows\\SysWOW64\\version.dll", sys));
+        assert!(!is_system32_module_path("D:\\gta\\assets\\winmm.dll", sys));
+        assert!(!is_system32_module_path("D:\\gta\\assets\\dxgi.dll", sys));
     }
 }

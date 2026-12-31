@@ -510,7 +510,7 @@ impl Bools {
         Some(r)
     }
 
-    fn implies(&self, a: Bool, b: Bool) -> bool {
+    pub(crate) fn implies(&self, a: Bool, b: Bool) -> bool {
         let mut budget = usize::MAX;
         self.implies_ro(a, b, &mut Map::default(), &mut budget)
             .expect("unbounded implies_ro")
@@ -796,6 +796,15 @@ pub struct Structured {
     /// Per block: what holds in every lane that enters it (over forward
     /// edges; a loop header forgets what its loop redefines).
     pub reach: Vec<Bool>,
+    /// Per block: what holds in every non-demoted lane that enters it
+    /// (equals [`Self::reach`] when no block has [`Self::demote_kill`]).
+    pub alive: Vec<Bool>,
+    /// Per block: for a pixel-shader WQM demote-to-helper branch (`s_andn2` +
+    /// `s_cbranch_scc0 L_null` followed by `s_wqm` on the live mask), the
+    /// per-lane discard predicate simplified under `reach[b]`. The block's
+    /// exit becomes `LaneExit::Jump(not_taken)` so demoted lanes continue as
+    /// helper lanes for quad derivatives and quad reads.
+    pub demote_kill: Vec<Option<Bool>>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: HashMap<Value, Bool>,
     /// Per `(block, inst_index)` simplified lane mask for mask-reading VALU
@@ -923,6 +932,8 @@ struct Lanes<'a> {
     no_helpers: HashSet<Key>,
     /// Whether an `s_wqm` instruction has been observed in the current pass.
     saw_wqm: bool,
+    /// Per block: per-lane kill condition for detected PS WQM demote branches.
+    demote_kill: Vec<Option<Bool>>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -1006,6 +1017,7 @@ impl<'a> Lanes<'a> {
             entry_exec: HashSet::new(),
             no_helpers: HashSet::new(),
             saw_wqm: false,
+            demote_kill: vec![None; blocks.len()],
         })
     }
 
@@ -1026,6 +1038,7 @@ impl<'a> Lanes<'a> {
         self.entry_exec.clear();
         self.no_helpers.clear();
         self.saw_wqm = false;
+        self.demote_kill.fill(None);
     }
 
     /// Lane masks, branch conditions and forward-edge knowledge, block by
@@ -1079,8 +1092,13 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
-                self.wave_any[b] = self.wave_kind(last);
+                if let Some(kill) = self.detect_demote(b, last) {
+                    self.demote_kill[b] = Some(kill);
+                    self.when[b] = Some(Bool::FALSE);
+                } else {
+                    self.when[b] = Some(self.branch(last));
+                    self.wave_any[b] = self.wave_kind(last);
+                }
             }
         }
         execs
@@ -1180,6 +1198,7 @@ impl<'a> Lanes<'a> {
                 .collect();
             phi_masks.insert(pj.id, incoming);
         }
+        let alive = self.alive(cond)?;
         let blocks = &self.p.blocks;
         let b = &mut self.b;
         let guards = blocks
@@ -1201,6 +1220,12 @@ impl<'a> Lanes<'a> {
                     .collect()
             })
             .collect();
+        let demote_kill: Vec<Option<Bool>> = self
+            .demote_kill
+            .iter()
+            .enumerate()
+            .map(|(n, k)| k.map(|kb| b.given(kb, alive[n])))
+            .collect();
         let exits = blocks
             .iter()
             .enumerate()
@@ -1208,11 +1233,17 @@ impl<'a> Lanes<'a> {
                 Exit::Jump(t) => LaneExit::Jump(t),
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
-                Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
-                    taken,
-                    not_taken,
-                },
+                Exit::Branch { taken, not_taken } => {
+                    if self.demote_kill[n].is_some() {
+                        LaneExit::Jump(not_taken)
+                    } else {
+                        LaneExit::Branch {
+                            when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
+                            taken,
+                            not_taken,
+                        }
+                    }
+                }
             })
             .collect();
         // Exports go by low dword. A low dword read with two high dwords
@@ -1289,6 +1320,8 @@ impl<'a> Lanes<'a> {
             exits,
             guards,
             reach: cond.to_vec(),
+            alive,
+            demote_kill,
         })
     }
 
@@ -1629,12 +1662,14 @@ impl<'a> Lanes<'a> {
             }
             "wqm" => {
                 self.saw_wqm = true;
-                let a = arg(0, self)?;
-                let lo = dst.or(exec_out)?.0;
-                let born = self.born(lo);
-                let q = self.b.atom(Atom::Quad(lo), born);
-                let r = self.b.or(a, q);
-                (r, Some(r))
+                let _a = arg(0, self)?;
+                let _lo = dst.or(exec_out)?.0;
+                // Whole-quad mode activates every lane in any live 2x2 quad (including
+                // helper lanes demoted by `dx.op.discard`). Lowering already treats
+                // quad expansion as true (`Atom::Quad(_) => true`), while exports and
+                // side-effecting ops keep their own post-WQM `s_and exec, live` masks
+                // and `no_helpers` stays unset here so `Atom::Helper` detection works.
+                (Bool::TRUE, Some(Bool::TRUE))
             }
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
@@ -1939,6 +1974,183 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+    }
+
+    /// True when `b` is a dead-wave pixel-shader null-export exit block
+    /// (`exp null done` + `s_endpgm`, with only scalar setup and no side effects).
+    fn is_null_export_exit(&self, b: usize) -> bool {
+        let tb = &self.p.blocks[b];
+        if tb.exit != Exit::End {
+            return false;
+        }
+        let mut saw_null_done = false;
+        for inst in &tb.insts {
+            match inst.fields {
+                Fields::Sop { .. } | Fields::Sopp { .. } => {}
+                Fields::Exp {
+                    target: 9,
+                    done: true,
+                    ..
+                } => saw_null_done = true,
+                _ => return false,
+            }
+        }
+        saw_null_done
+    }
+
+    /// True when `not_taken` restores WQM from `live_key` before any vector
+    /// or memory work (`s_wqm_b64`/`s_wqm_b32` reading `live_key`, allowing
+    /// leading scalar moves such as unspilled lane saves).
+    fn starts_with_wqm_of(&self, not_taken: usize, from: usize, live_key: Key) -> bool {
+        let nb = &self.p.blocks[not_taken];
+        let map_phi = |v: Value| {
+            nb.preds
+                .iter()
+                .position(|&q| q == from)
+                .and_then(|pi| {
+                    nb.phis
+                        .iter()
+                        .find(|phi| phi.args.get(pi) == Some(&v))
+                        .map(|phi| phi.value)
+                })
+                .unwrap_or(v)
+        };
+        let mut aliases = vec![(map_phi(live_key.0), map_phi(live_key.1))];
+        let wqm_name = if self.p.wave64 { "s_wqm_b64" } else { "s_wqm_b32" };
+        let mov_name = if self.p.wave64 { "s_mov_b64" } else { "s_mov_b32" };
+        for inst in &nb.insts {
+            match &inst.fields {
+                Fields::Sopp { .. } => {}
+                Fields::Sop { dst, src, .. } => {
+                    if inst.name() == wqm_name {
+                        if let Some(Operand::Scalar { code, .. }) = src.first()
+                            && *code != NULL
+                            && let Some(k) = self.key(|r| inst.read(r), *code)
+                            && aliases.contains(&k)
+                        {
+                            return true;
+                        }
+                    } else if inst.name() == mov_name {
+                        if let (
+                            Some(Operand::Scalar { code: d, .. }),
+                            Some(Operand::Scalar { code: s, .. }),
+                        ) = (dst.as_ref(), src.first())
+                            && *d != NULL
+                            && *s != NULL
+                            && let (Some(dk), Some(sk)) = (
+                                self.key(|r| inst.write(r), *d),
+                                self.key(|r| inst.read(r), *s),
+                            )
+                            && aliases.contains(&sk)
+                            && !aliases.contains(&dk)
+                        {
+                            aliases.push(dk);
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// Detects a pixel-shader WQM demote-to-helper branch at the end of `b`:
+    /// `s_andn2_b{64,32} s[live], s[live], exec; s_cbranch_scc0 L_null`
+    /// where `L_null` is an `exp null done; s_endpgm` block and `not_taken`
+    /// immediately re-expands `s[live]` via `s_wqm_b{64,32}`.
+    ///
+    /// On RDNA2 this branch only exits when EVERY lane in the wave is dead;
+    /// individually discarded lanes stay active in `not_taken` as WQM helper
+    /// lanes so `ddx`/`ddy`, `Sample`, and `QuadReadLaneAt` see valid neighbor
+    /// values across 2x2 quads. Returning `Some(!live)` tells lowering to emit
+    /// inline `dx.op.discard(!live)` and fall through unconditionally.
+    fn detect_demote(&mut self, b: usize, last: &Inst) -> Option<Bool> {
+        if self.wide.contains(&b) || last.name() != "s_cbranch_scc0" {
+            return None;
+        }
+        let Exit::Branch { taken, not_taken } = self.p.blocks[b].exit else {
+            return None;
+        };
+        if taken == not_taken {
+            return None;
+        }
+        let scc = last.read(Reg::Scc)?;
+        if self.scc_every.contains(&scc) {
+            return None;
+        }
+        let &live = self.scc_lane.get(&scc)?;
+        let &(db, di) = self.defs.get(&scc)?;
+        if db != b {
+            return None;
+        }
+        let writer = &self.p.blocks[b].insts[di];
+        let andn2 = if self.p.wave64 { "s_andn2_b64" } else { "s_andn2_b32" };
+        if writer.name() != andn2 {
+            return None;
+        }
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code: dst_code, .. }),
+            ..
+        } = &writer.fields
+        else {
+            return None;
+        };
+        if *dst_code == NULL {
+            return None;
+        }
+        let live_key = self.key(|r| writer.write(r), *dst_code)?;
+        if !self.is_null_export_exit(taken) || !self.starts_with_wqm_of(not_taken, b, live_key) {
+            return None;
+        }
+        Some(self.b.not(live))
+    }
+
+    /// What a non-demoted lane knows on entering each block, to a fixpoint.
+    /// Identical to `cond` when no block has `demote_kill`.
+    fn alive(&mut self, cond: &[Bool]) -> Result<Vec<Bool>, ShaderError> {
+        if self.demote_kill.iter().all(Option::is_none) {
+            return Ok(cond.to_vec());
+        }
+        let n = self.p.blocks.len();
+        let mut alive = vec![Bool::FALSE; n];
+        if let Some(&entry) = self.order.first() {
+            alive[entry] = Bool::TRUE;
+        }
+        for _ in 0..MAX_ROUNDS {
+            let mut changed = false;
+            for i in 1..self.order.len() {
+                let s = self.order[i];
+                let mut c = Bool::FALSE;
+                for k in 0..self.incoming[s].len() {
+                    let (q, taken) = self.incoming[s][k];
+                    let mut e = self.edge(alive[q], q, taken);
+                    if !taken
+                        && let Some(kill) = self.demote_kill[q]
+                    {
+                        let keep = self.b.not(kill);
+                        e = self.b.and(e, keep);
+                    }
+                    if i <= self.index[q] {
+                        e = self.b.forget(e, i, &mut Map::default());
+                    }
+                    c = self.b.or(c, e);
+                }
+                if c != alive[s] {
+                    alive[s] = c;
+                    changed = true;
+                }
+            }
+            if self.b.overflow {
+                return Err(TOO_LARGE);
+            }
+            if !changed {
+                return Ok(alive);
+            }
+        }
+        Err(ShaderError::Isa {
+            offset: 0,
+            reason: "lane conditions do not settle",
+        })
     }
 
     /// What a lane knows on entering each block, to a fixpoint. A loop
@@ -2691,5 +2903,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ps_wqm_demote_keeps_helper_lanes_and_tracks_alive() {
+        // Canonical Xbox RDNA2 PS discard-in-WQM sequence:
+        //   0: s_mov_b64 s[2:3], exec
+        //   1: s_wqm_b64 exec, exec
+        //   2: s_mov_b64 s[4:5], exec
+        //   3: v_cmpx_lt_f32_e32 1.0, v0
+        //   4: s_andn2_b64 s[2:3], s[2:3], exec
+        //   5: s_cbranch_scc0 +9 (-> L_null at dw 15)
+        //   6: s_wqm_b64 s[6:7], s[2:3]
+        //   7: s_and_b64 exec, s[4:5], s[6:7]
+        //   8: v_add_f32_e32 v2, v0, v1
+        //   9..10: v_mov_b32_dpp v3, v2 quad_perm:[1,0,3,2]
+        //   11: s_and_b64 exec, exec, s[2:3]
+        //   12..13: exp mrt0 v2, v3, v0, v1 done vm
+        //   14: s_endpgm
+        //   15: s_mov_b64 exec, s[2:3]
+        //   16..17: exp null off, off, off, off done vm
+        //   18: s_endpgm
+        let p = build(
+            &[
+                0xBE82_047E,
+                0xBEFE_0A7E,
+                0xBE84_047E,
+                0x7C22_00F2,
+                0x8A82_7E02,
+                0xBF84_0009,
+                0xBE86_0A02,
+                0x87FE_0604,
+                0x0604_0300,
+                0x7E06_02FA,
+                0xFF00_B102,
+                0x87FE_027E,
+                0xF800_180F,
+                0x0100_0302,
+                S_ENDPGM,
+                0xBEFE_0402,
+                0xF800_1890,
+                0x0000_0000,
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        // Block 0 must demote inline and fall through to block 1 (never branch to L_null).
+        assert_eq!(s.exits[0], LaneExit::Jump(1), "{:?}", s.exits);
+        let kill = s.demote_kill[0].expect("demote_kill on block 0");
+        assert!(matches!(s.bools.support(kill)[..], [Atom::Lane(_)]));
+        // Helper lanes still enter block 1 (`reach[1] == TRUE`), so WQM work in
+        // block 1 has ZERO guards after `Atom::Quad` folding.
+        assert_eq!(s.reach[1], Bool::TRUE);
+        assert_eq!(s.guards[1][2], None, "v_add_f32 in WQM must be unguarded");
+        assert_eq!(s.guards[1][3], None, "v_mov_b32_dpp in WQM must be unguarded");
+        // Export after `s_and_b64 exec, exec, s[2:3]` has guard `live`, which is
+        // already implied by `alive[1]` (`!kill`).
+        let exp_guard = s.guards[1][5].expect("export guard after WQM exit");
+        assert!(
+            s.bools.implies(s.alive[1], exp_guard),
+            "alive[1] must imply export guard"
+        );
     }
 }

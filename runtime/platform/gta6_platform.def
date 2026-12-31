@@ -235,3 +235,6 @@ EXPORTS
     gta6_pc_f9_replay_poll_dt_f32
     gta6_pc_f9_replay_poll_native_cmd
     gta6_pc_f9_replay_notify_native_flushed
+
+    ; Native PC Movie Audio RAGE audRingBuffer registry (replaces exe+0x00a104b0)
+    gta6_pc_movie_audio_lookup

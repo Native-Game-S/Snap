@@ -31,8 +31,9 @@ fn translate_fixture(n: &NativeProgram) -> HostShader {
         usage: 15,
         half: false,
     };
+    let ps_pos = matches!(n.io, StageIo::Ps { input_addr, .. } if input_addr != 0);
     let input = container::signature(
-        if gs {
+        if gs || ps_pos {
             std::slice::from_ref(&position)
         } else {
             &[]
@@ -255,4 +256,56 @@ fn ps_unpack_half2_to_r16g16f_has_no_redundant_mask() {
         assert!((px[0] - 4.90625).abs() < 1e-4, "vx={}", px[0]);
         assert!((px[1] - 0.07550049).abs() < 1e-4, "vy={}", px[1]);
     }
+}
+
+#[test]
+fn ps_demote_preserves_quad_helpers_for_derivatives() {
+    // 2x2 pixel quad: discard right column (SV_Position.x > 1.0) via canonical
+    // Xbox RDNA2 WQM demote (`s_andn2_b64 + s_cbranch_scc0 L_null + s_wqm_b64`),
+    // then compute `v2 = x + y` across ALL 4 quad lanes and exchange across X
+    // via `v_mov_b32_dpp quad_perm:[1,0,3,2]` (`QuadReadAcrossX`).
+    // Surviving left-column pixels `(0,0)` and `(0,1)` MUST observe the demoted
+    // right-column neighbors' post-discard `v2` values (`2.0` and `3.0`), while
+    // right-column pixels themselves remain discarded (RT stays `[0; 4]`).
+    let mut n = program(
+        HwStage::Ps,
+        StageIo::Ps {
+            inputs: vec![],
+            input_addr: (1 << 8) | (1 << 9), // SV_Position.x -> v0, SV_Position.y -> v1
+            db_shader_control: 0,
+            ordered: None,
+            patches: vec![],
+        },
+        &[
+            0xBE82_047E, // s_mov_b64 s[2:3], exec
+            0xBEFE_0A7E, // s_wqm_b64 exec, exec
+            0xBE84_047E, // s_mov_b64 s[4:5], exec
+            0x7C22_00F2, // v_cmpx_lt_f32_e32 1.0, v0  (discard x > 1.0)
+            0x8A82_7E02, // s_andn2_b64 s[2:3], s[2:3], exec
+            0xBF84_0009, // s_cbranch_scc0 -> L_null
+            0xBE86_0A02, // s_wqm_b64 s[6:7], s[2:3]
+            0x87FE_0604, // s_and_b64 exec, s[4:5], s[6:7]
+            0x0604_0300, // v_add_f32_e32 v2, v0, v1
+            0x7E06_02FA,
+            0xFF00_B102, // v_mov_b32_dpp v3, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+            0x87FE_027E, // s_and_b64 exec, exec, s[2:3]
+            0xF800_180F,
+            0x0100_0302, // exp mrt0 v2, v3, v0, v1 done vm
+            0xBF81_0000, // s_endpgm
+            0xBEFE_0402, // L_null: s_mov_b64 exec, s[2:3]
+            0xF800_1890,
+            0x0000_0000, // exp null off, off, off, off done vm
+            0xBF81_0000, // s_endpgm
+        ],
+    );
+    n.wave64 = true;
+    let image = draw(&n, 1, 2);
+    // (0,0): x=0.5, y=0.5 -> v2=1.0, neighbor (1,0) had x=1.5, y=0.5 -> v3=2.0
+    assert_eq!(image[0], [1.0, 2.0, 0.5, 0.5], "pixel (0,0)={:?}", image[0]);
+    // (1,0): discarded
+    assert_eq!(image[1], [0.0, 0.0, 0.0, 0.0], "pixel (1,0)={:?}", image[1]);
+    // (0,1): x=0.5, y=1.5 -> v2=2.0, neighbor (1,1) had x=1.5, y=1.5 -> v3=3.0
+    assert_eq!(image[2], [2.0, 3.0, 0.5, 1.5], "pixel (0,1)={:?}", image[2]);
+    // (1,1): discarded
+    assert_eq!(image[3], [0.0, 0.0, 0.0, 0.0], "pixel (1,1)={:?}", image[3]);
 }

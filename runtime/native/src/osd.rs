@@ -864,7 +864,7 @@ struct AmdAdlSampler {
 impl AmdAdlSampler {
     fn try_open() -> Option<Self> {
         let g = device::try_gpu()?;
-        if g.caps.is_warp || g.caps.vendor_id != 0x1002 {
+        if g.caps.is_warp || g.caps.effective_vendor_id() != 0x1002 {
             return None;
         }
         let target_name = g.caps.name.to_ascii_lowercase();
@@ -1140,8 +1140,9 @@ pub fn query_gpu_hw_sensors_oneshot() -> GpuHwSensorSnapshot {
     let Some(g) = device::try_gpu() else {
         return snap;
     };
+    let eff_vendor = g.caps.effective_vendor_id();
     snap.adapter_name = g.caps.name.clone();
-    snap.vendor_id = g.caps.vendor_id;
+    snap.vendor_id = eff_vendor;
     let mut vmi = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     if unsafe {
         g.adapter
@@ -1156,7 +1157,7 @@ pub fn query_gpu_hw_sensors_oneshot() -> GpuHwSensorSnapshot {
         snap.source = "WARP (DXGI only)";
         return snap;
     }
-    if g.caps.vendor_id == 0x1002 {
+    if eff_vendor == 0x1002 {
         if let Some(adl) = AmdAdlSampler::try_open() {
             let (temp, clk, pwr, util) = adl.sample();
             snap.temp_c = temp;
@@ -1165,7 +1166,7 @@ pub fn query_gpu_hw_sensors_oneshot() -> GpuHwSensorSnapshot {
             snap.gpu_util_pct = util;
             snap.source = "DXGI + AMD ADL2 (read-only)";
         }
-    } else if g.caps.vendor_id == 0x10de {
+    } else if eff_vendor == 0x10de {
         let (temp, clk, mclk, util) = query_nvapi_sensors_readonly();
         snap.temp_c = temp;
         snap.gpu_clk_mhz = clk;

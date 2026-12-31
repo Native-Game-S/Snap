@@ -443,15 +443,18 @@ static inline float3 decode_gbuffer_surface(
 #if USE_PPPC == 1
 static inline bool test_portal_volume(ByteAddressBuffer b_y3, uint vol_idx, float3 wp)
 {
+    // Manually unrolled 4 frustum planes without [unroll]+early-return so DXC's
+    // LoopUnrollPass/StructurizeCFG cannot synthesize a closed phi-i1 infinite trap loop.
+    // Preserves exact Oracle `fcmp ule 0.0, dot(pl.xyz, wp) + pl.w` semantics (NaN-safe).
     uint base_off = vol_idx << 6;
-    [unroll]
-    for (uint p = 0u; p < 4u; ++p)
-    {
-        float4 pl = asfloat(b_y3.Load4(base_off + (p << 4)));
-        if (dot(pl.xyz, wp) + pl.w < 0.0f)
-            return false;
-    }
-    return true;
+    float4 p0 = asfloat(b_y3.Load4(base_off));
+    if (dot(p0.xyz, wp) + p0.w < 0.0f) return false;
+    float4 p1 = asfloat(b_y3.Load4(base_off + 16u));
+    if (dot(p1.xyz, wp) + p1.w < 0.0f) return false;
+    float4 p2 = asfloat(b_y3.Load4(base_off + 32u));
+    if (dot(p2.xyz, wp) + p2.w < 0.0f) return false;
+    float4 p3 = asfloat(b_y3.Load4(base_off + 48u));
+    return !(dot(p3.xyz, wp) + p3.w < 0.0f);
 }
 
 static inline bool test_pppc_interior(
@@ -468,31 +471,41 @@ static inline bool test_pppc_interior(
         uint total_vols = (y6_word >> 5) & 511u;
         uint bucket_sz  = (total_vols + 31u) >> 5;
         uint mask = portal_word;
+        [loop]
         while (mask != 0u)
         {
             uint bit = firstbitlow(mask);
             uint v_start = bit * bucket_sz;
             uint v_end   = min(v_start + bucket_sz, total_vols);
+            [loop]
             for (uint v = v_start; v < v_end; ++v)
             {
                 if (test_portal_volume(b_y3, v, world_pos))
                     return true;
             }
-            mask ^= (1u << bit);
+            mask ^= (1u << (bit & 31u));
         }
         return false;
     }
     else
     {
-        [unroll]
-        for (uint k = 0u; k < 4u; ++k)
-        {
-            uint idx = (portal_word >> (k << 3)) & 255u;
-            if (idx == 255u) return false;
-            if (test_portal_volume(b_y3, idx, world_pos))
-                return true;
-        }
-        return false;
+        // Manually unrolled 4 packed byte portal indices (0xFF terminator) to produce a
+        // straight-line CFG identical to Oracle and prevent DXC nested-[unroll]+return bugs.
+        uint idx0 = portal_word & 255u;
+        if (idx0 == 255u) return false;
+        if (test_portal_volume(b_y3, idx0, world_pos)) return true;
+
+        uint idx1 = (portal_word >> 8) & 255u;
+        if (idx1 == 255u) return false;
+        if (test_portal_volume(b_y3, idx1, world_pos)) return true;
+
+        uint idx2 = (portal_word >> 16) & 255u;
+        if (idx2 == 255u) return false;
+        if (test_portal_volume(b_y3, idx2, world_pos)) return true;
+
+        uint idx3 = (portal_word >> 24) & 255u;
+        if (idx3 == 255u) return false;
+        return test_portal_volume(b_y3, idx3, world_pos);
     }
 }
 #endif

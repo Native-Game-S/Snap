@@ -28,9 +28,11 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 
+use crate::pc_bink_audio::{MovieAudio, parse_kb2_track_metas};
 use crate::{pc_log, pc_platform};
 
 const BINKFROMMEMORY: u32 = 0x0400_0000;
+const BINKSNDTRACK: u32 = 0x0000_4000;
 const BINKALPHA: u32 = 0x0010_0000;
 const BINKHDR: u32 = 0x0000_0004;
 const BINKTRIPLEBUFFER: u32 = 0x0000_0008;
@@ -97,7 +99,9 @@ pub struct BinkHandle {
     pub frame_rate_div: u32,                  // +0x18 (read at exe+0x442ec30)
     pub read_error: u32,                      // +0x1c
     pub open_flags: u32,                      // +0x20
-    pub _pad0a: [u8; 0x3c],                   // +0x24..+0x60
+    pub _pad0a: [u8; 0x14],                   // +0x24..+0x38
+    pub num_tracks: u32,                      // +0x38 (sound tracks in file, read at exe+0x18beaec)
+    pub _pad0a2: [u8; 0x24],                  // +0x3c..+0x60
     pub color_space: [f32; 16],               // +0x60..+0xa0 (YUV->RGB matrix read by GTA VI Bink shader!)
     pub _pad0b: [u8; 0x10],                   // +0xa0..+0xb0
     pub frame_buffers: *mut BinkFrameBuffers, // +0xb0 (matches Bink2Scarlett.dll)
@@ -106,10 +110,12 @@ pub struct BinkHandle {
     pub _pad2: [u8; 0x100],                   // +0x120..+0x220 (safety tail past Bink2 header fields)
     pub state: *mut BinkPlayerState,          // +0x220 internal native MF decoder state
 }
+const _: () = assert!(std::mem::offset_of!(BinkHandle, num_tracks) == 0x38);
 const _: () = assert!(std::mem::offset_of!(BinkHandle, color_space) == 0x60);
 const _: () = assert!(std::mem::offset_of!(BinkHandle, frame_buffers) == 0xb0);
 const _: () = assert!(std::mem::offset_of!(BinkHandle, paused) == 0x11c);
 const _: () = assert!(std::mem::offset_of!(BinkHandle, state) == 0x220);
+const _: () = assert!(std::mem::size_of::<BinkHandle>() == 0x228);
 
 // =============================================================================
 // GTA VI Registered OS File Callbacks (`BinkSetOSFileCallbacks`)
@@ -476,6 +482,7 @@ impl BinkPacing {
 pub struct BinkPlayerState {
     video: Mutex<LazyMfTrack>,
     alpha: Option<Mutex<LazyMfTrack>>,
+    audio: MovieAudio,
     d3d_planes: Mutex<[[usize; 5]; 3]>,
     fp_short: String,
     paused: AtomicBool,
@@ -600,9 +607,35 @@ fn decode_current_frame(bink: &mut BinkHandle) {
         }
     }
     bink.last_frame_num = bink.frame_num;
+    let shown = f64::from(bink.frame_num.saturating_sub(1)) * st.frame_period.as_secs_f64();
+    st.audio.shown(shown, st.will_loop.load(Ordering::Relaxed));
     st.pacing
         .lock()
         .on_frame_decoded(Instant::now(), st.frame_period);
+}
+
+/// Audio track IDs requested by RAGE (`exe+0x0442ed75`: `opts+0x1c` count, `opts+0x20` IDs;
+/// empty when RAGE explicitly requests a muted movie).
+unsafe fn requested_audio_tracks(opts: *const c_void, flags: u32, hdr4k: &[u8]) -> Vec<u32> {
+    if (flags & BINKSNDTRACK) == 0 || opts.is_null() {
+        return parse_kb2_track_metas(hdr4k)
+            .first()
+            .map(|m| vec![m.id])
+            .unwrap_or_else(|| vec![0]);
+    }
+    let p = opts.cast::<u8>();
+    let (count, ids) = unsafe {
+        (
+            p.add(0x1c).cast::<u32>().read_unaligned(),
+            p.add(0x20).cast::<*const u32>().read_unaligned(),
+        )
+    };
+    if count == 0 || ids.is_null() {
+        return Vec::new();
+    }
+    (0..count.min(32) as usize)
+        .map(|i| unsafe { ids.add(i).read_unaligned() })
+        .collect()
 }
 
 // =============================================================================
@@ -612,7 +645,7 @@ fn decode_current_frame(bink: &mut BinkHandle) {
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_pc_video_open(
     name: *const u8,
-    _opts: *const c_void,
+    opts: *const c_void,
     flags: u32,
 ) -> *mut BinkHandle {
     let Some(hdr4k) = read_kb2_header_4k(name, flags) else {
@@ -630,6 +663,7 @@ pub extern "C" fn gta6_pc_video_open(
     let fps_num = u32::from_le_bytes(hdr4k[0x1c..0x20].try_into().unwrap()).max(1);
     let fps_den = u32::from_le_bytes(hdr4k[0x20..0x24].try_into().unwrap()).max(1);
     let kb2_flags = u32::from_le_bytes(hdr4k[0x24..0x28].try_into().unwrap());
+    let audio_tracks = u32::from_le_bytes(hdr4k[0x28..0x2c].try_into().unwrap());
 
     let hash = blake3::hash(&hdr4k);
     let mut fp_hex = String::with_capacity(32);
@@ -665,9 +699,15 @@ pub extern "C" fn gta6_pc_video_open(
             0
         });
     let period_secs = (fps_den as f64 / fps_num as f64).clamp(1.0 / 240.0, 1.0);
-    let state = Box::new(BinkPlayerState {
+    let audio_ids = if audio_tracks > 0 {
+        unsafe { requested_audio_tracks(opts, flags, &hdr4k) }
+    } else {
+        Vec::new()
+    };
+    let mut state = Box::new(BinkPlayerState {
         video: Mutex::new(LazyMfTrack::new(mp4_path)),
         alpha,
+        audio: MovieAudio::default(),
         d3d_planes: Mutex::new([[0; 5]; 3]),
         fp_short: fp_hex[..12].to_string(),
         paused: AtomicBool::new(false),
@@ -683,7 +723,7 @@ pub extern "C" fn gta6_pc_video_open(
     });
 
     let open_flags = flags | (kb2_flags & (BINKALPHA | BINKHDR));
-    let handle = Box::new(BinkHandle {
+    let mut handle = Box::new(BinkHandle {
         width,
         height,
         frames,
@@ -693,22 +733,34 @@ pub extern "C" fn gta6_pc_video_open(
         frame_rate_div: fps_den,
         read_error: 0,
         open_flags,
-        _pad0a: [0; 0x3c],
+        _pad0a: [0; 0x14],
+        num_tracks: audio_tracks,
+        _pad0a2: [0; 0x24],
         color_space: BINK_COLORSPACE_BT601_TV,
         _pad0b: [0; 0x10],
         frame_buffers: std::ptr::null_mut(),
         _pad1: [0; 0x64],
         paused: 0,
         _pad2: [0; 0x100],
-        state: Box::into_raw(state),
+        state: std::ptr::null_mut(),
     });
+    let bink_ptr: *mut BinkHandle = &mut *handle;
+    state.audio = MovieAudio::open(
+        &movies_dir.join("audio"),
+        &fp_hex,
+        &hdr4k,
+        &audio_ids,
+        bink_ptr.cast(),
+    );
+    let sounding = state.audio.track_count();
+    handle.state = Box::into_raw(state);
 
     let n = BINK_OPEN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     let live = BINK_LIVE_HANDLES.fetch_add(1, Ordering::Relaxed) + 1;
     BINK_LIVE_MF_TRACKS.fetch_add(mf_tracks, Ordering::Relaxed);
     BINK_LIVE_IYUV_FRAME_BYTES.fetch_add(iyuv_1f_bytes, Ordering::Relaxed);
     pc_log!(
-        "BinkOpenWithOptions #{n} (live={live}): REAL MF decoder opened {}.mp4 ({width}x{height}, {frames}f @ {:.2}fps, alpha={has_alpha})",
+        "BinkOpenWithOptions #{n} (live={live}): REAL MF decoder opened {}.mp4 ({width}x{height}, {frames}f @ {:.2}fps, alpha={has_alpha}, audio_tracks={audio_tracks} wanted={audio_ids:?} sounding={sounding})",
         &fp_hex[..12],
         fps_num as f64 / fps_den as f64
     );
@@ -727,7 +779,8 @@ pub unsafe extern "C" fn gta6_pc_video_close(bink: *mut BinkHandle) {
     static CLOSE_LOG: AtomicU64 = AtomicU64::new(0);
     let h = unsafe { Box::from_raw(bink) };
     if !h.state.is_null() {
-        let st = unsafe { Box::from_raw(h.state) };
+        let mut st = unsafe { Box::from_raw(h.state) };
+        let sound = st.audio.close();
         let dec_cnt = st.decoded_count.load(Ordering::Relaxed);
         if dec_cnt > 0 {
             let dur_s = st
@@ -736,14 +789,15 @@ pub unsafe extern "C" fn gta6_pc_video_close(bink: *mut BinkHandle) {
                 .map(|t| t.elapsed().as_secs_f64())
                 .unwrap_or(0.0);
             pc_log!(
-                "BinkClose({} {}x{}, last_frame={}/{}, decoded={}, dur={:.3}s)",
+                "BinkClose({} {}x{}, last_frame={}/{}, decoded={}, dur={:.3}s, audio_s/realign={:.2?})",
                 st.fp_short,
                 h.width,
                 h.height,
                 h.last_frame_num,
                 h.frames,
                 dec_cnt,
-                dur_s
+                dur_s,
+                sound
             );
         } else if CLOSE_LOG.fetch_add(1, Ordering::Relaxed) < 6 {
             pc_log!("BinkClose({}x{}, last_frame={})", h.width, h.height, h.last_frame_num);
@@ -908,6 +962,7 @@ pub unsafe extern "C" fn gta6_pc_video_next_frame(bink: *mut BinkHandle) {
             if let Some(ref at) = st.alpha {
                 at.lock().seek_100ns(0);
             }
+            st.audio.looped();
             st.pacing.lock().reset_deadline();
         }
     }
@@ -961,6 +1016,7 @@ pub unsafe extern "C" fn gta6_pc_video_goto(bink: *mut BinkHandle, frame: u32, _
         if let Some(ref at) = st.alpha {
             at.lock().seek_100ns(pos_100ns);
         }
+        st.audio.seek(f64::from(target.saturating_sub(1)) * st.frame_period.as_secs_f64());
         st.pacing.lock().reset_deadline();
     }
 }
@@ -976,6 +1032,7 @@ pub unsafe extern "C" fn gta6_pc_video_pause(bink: *mut BinkHandle, pause: i32) 
     if !h.state.is_null() {
         let st = unsafe { &*h.state };
         let was_paused = st.paused.swap(is_paused, Ordering::AcqRel);
+        st.audio.set_paused(is_paused);
         if is_paused {
             release_state_idle_tracks(st);
         } else if was_paused {
@@ -1062,6 +1119,9 @@ pub unsafe extern "C" fn gta6_pc_video_set_file_callbacks(
     );
 }
 
+/// In the original Xbox binary, RAGE's movie sound volume callback (`exe+0x00004380`) is a bare
+/// `ret`: RAGE's native `audExternalStream` handles distance attenuation, spatialization and TV
+/// remote volume directly when consuming the `audRingBuffer`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gta6_pc_video_set_volume(_bink: *mut BinkHandle, _track: u32, _vol: i32) {}
 
@@ -1075,6 +1135,7 @@ mod tests {
         let state = Box::new(BinkPlayerState {
             video: Mutex::new(LazyMfTrack::new(PathBuf::new())),
             alpha: None,
+            audio: MovieAudio::default(),
             d3d_planes: Mutex::new([[0; 5]; 3]),
             fp_short: "test12345678".to_string(),
             paused: AtomicBool::new(false),
@@ -1098,7 +1159,9 @@ mod tests {
             frame_rate_div: fps_den,
             read_error: 0,
             open_flags: 0,
-            _pad0a: [0; 0x3c],
+            _pad0a: [0; 0x14],
+            num_tracks: 0,
+            _pad0a2: [0; 0x24],
             color_space: BINK_COLORSPACE_BT601_TV,
             _pad0b: [0; 0x10],
             frame_buffers: std::ptr::null_mut(),
@@ -1188,5 +1251,27 @@ mod tests {
             "after stall clamp, next frame must still wait ~33.3ms instead of bursting"
         );
         assert!(!p.should_wait(after_stall + Duration::from_millis(34)));
+    }
+
+    #[test]
+    fn audio_tracks_follow_rage_open_options() {
+        let ids = [3u32, 1];
+        let mut opts = [0u8; 0x30];
+        opts[0x1c..0x20].copy_from_slice(&2u32.to_le_bytes());
+        opts[0x20..0x28].copy_from_slice(&(ids.as_ptr() as u64).to_le_bytes());
+        let p = opts.as_ptr().cast::<c_void>();
+        let mut hdr = vec![0u8; 0x3c];
+        hdr[0..4].copy_from_slice(b"KB2n");
+        hdr[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+        hdr[0x34..0x38].copy_from_slice(&(48_000u32 | (1 << 29)).to_le_bytes());
+        hdr[0x38..0x3c].copy_from_slice(&5u32.to_le_bytes());
+        unsafe {
+            assert_eq!(requested_audio_tracks(p, BINKSNDTRACK, &hdr), [3, 1]);
+            assert_eq!(requested_audio_tracks(p, 0, &hdr), [5]);
+            assert_eq!(requested_audio_tracks(std::ptr::null(), BINKSNDTRACK, &hdr), [5]);
+            opts[0x1c..0x20].copy_from_slice(&0u32.to_le_bytes());
+            opts[0x20..0x28].copy_from_slice(&0u64.to_le_bytes());
+            assert!(requested_audio_tracks(p, BINKSNDTRACK, &hdr).is_empty());
+        }
     }
 }

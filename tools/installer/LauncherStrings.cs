@@ -254,7 +254,7 @@ namespace GTA6Launcher {
             Add("fil.2", "02 RPF9", "02 RPF9");
             Add("fil.3", "03 TTPF", "03 TTPF");
             Add("fil.4", "04 G6RG", "04 G6RG");
-            Add("fil.5", "05 视频", "05 Video");
+            Add("fil.5", "05 视频+声音", "05 Video + Audio");
             Add("fil.6", "06 着色器", "06 Shader");
             Add("fil.7", "07 重链接", "07 Relink");
             Add("fil.8", "08 PSO", "08 PSO");
@@ -1019,6 +1019,7 @@ namespace GTA6Launcher {
             Add("step.4.sigs", "生成光追几何签名清单（SHA-NI）", "Building RT geometry signatures (SHA-NI)");
             Add("step.5.hwsw", "转换游戏视频（D3D12 硬件编码 HW+SW）", "Converting videos (D3D12 HW+SW)");
             Add("step.5.sw", "转换游戏视频（MF H.264 软件编码）", "Converting videos (MF H.264 SW)");
+            Add("step.5.audio", "提取游戏视频声音（AAC）", "Extracting video audio (AAC)");
             Add("step.6.compile", "着色器编译（Wave{0}）", "Compiling shaders (Wave{0})");
             Add("step.6.hlsl", "编译源码化 HLSL 着色器（Wave{0}）", "Compiling HLSL source shaders (Wave{0})");
             Add("step.6.cook", "烘焙 G6PR shaders.rpf 与内嵌 Sh#1/Sh#2", "Cooking G6PR shaders.rpf & embedded Sh#1/Sh#2");
@@ -1240,6 +1241,19 @@ namespace GTA6Launcher {
             Add("demo.vault.t1", "2026-12-30 21:40:12", "2026-12-30 21:40:12");
             Add("demo.vault.t2", "2026-12-30 19:15:08", "2026-12-30 19:15:08");
             Add("demo.vault.t3", "2026-12-29 23:02:45", "2026-12-29 23:02:45");
+
+            Add("msg.proxy_dll.title",
+                "检测到第三方注入 / 代理 DLL",
+                "Third-Party Proxy / Injector DLL Detected");
+            Add("msg.proxy_dll.body",
+                "在游戏目录中检测到非官方第三方代理或注入文件：\n{0}\n\n目录：{1}\n\n• Snap 已原生内置 AMD FSR 4、Intel XeSS 3、NVIDIA DLSS 与帧生成，无需外挂 OptiScaler 或其它代理 DLL\n• 第三方代理 DLL（如 winmm.dll / dxgi.dll）会劫持系统库或伪造显卡厂商，极易导致画面异常与显卡挂死闪退\n\n建议点击「否」先移除上述文件后再启动；是否仍要强制启动游戏？",
+                "Unofficial third-party proxy or injector file(s) were detected in the game folder:\n{0}\n\nFolder: {1}\n\n- Snap already includes native AMD FSR 4, Intel XeSS 3, NVIDIA DLSS, and Frame Generation; external injectors such as OptiScaler are not needed\n- Proxy DLLs (e.g. winmm.dll / dxgi.dll) hijack system libraries or spoof GPU vendors and frequently cause visual glitches or GPU hang crashes\n\nClick No to cancel and remove these files first, or Yes to launch anyway.");
+            Add("log.proxy_dll.detected",
+                "[3P_PROXY_DETECTED] 在游戏目录检测到第三方代理/注入文件：{0}（目录：{1}）",
+                "[3P_PROXY_DETECTED] Third-party proxy/injector file(s) detected: {0} (dir: {1})");
+            Add("log.proxy_dll.user_continued",
+                "[3P_PROXY_DETECTED] 用户忽略警告继续启动（文件：{0}）",
+                "[3P_PROXY_DETECTED] User chose to launch anyway despite detected file(s): {0}");
         }
     }
 }

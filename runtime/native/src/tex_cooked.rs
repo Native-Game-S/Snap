@@ -4988,6 +4988,20 @@ impl SparseTexState {
             self.packed_mapped.get(s as usize).copied().unwrap_or(false)
         }
     }
+
+    fn all_uploaded_from(&self, first_mip: u32) -> bool {
+        for s in 0..self.slices {
+            let base = (s * self.mips) as usize;
+            for mip in first_mip..self.mips {
+                if !self.is_sub_mapped(s, mip)
+                    || !self.sub_uploaded.get(base + mip as usize).copied().unwrap_or(false)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 // =============================================================================
@@ -5433,8 +5447,13 @@ pub fn create_for_image_with_owner_ex(
                     last_src_addr: src_cpu_addr,
                 }));
                 let sp_res_us = t_sp_res.map_or(0, |t| t.elapsed().as_micros() as u64);
+                // Do NOT gate sparse upload on offset-0 `readable_src`: for PC v2 sparse textures
+                // without a packed tail (`canon_packed == 0`, e.g. 284 terrain/map `mips=3`
+                // textures), offset 0 holds the coarsest standard mip which R6 may decommit
+                // after upload; `upload_sparse_pc_v2_cooked_texture_timed` checks each mip
+                // individually at `src_cpu_addr + disk.mip_off_in_slice[mip]`.
                 let (init_fv, sp_alloc_us, sp_map_us, sp_stg_us) =
-                    if readable_src && (is_mip_rewrite || req_first_mip > 0) {
+                    if is_mip_rewrite || req_first_mip > 0 {
                         if let Some(ref disk) = pc_v2_sparse_opt {
                             upload_sparse_pc_v2_cooked_texture_timed(
                                 g,
@@ -6934,8 +6953,22 @@ fn update_sparse_mips_with_owner_impl(
         }
     }
 
-    if src_cpu_addr == 0 || pool1_or_full_len(src_cpu_addr, 64) < 64 {
+    // Do NOT probe offset 0 (`pool1_or_full_len(src_cpu_addr, 64)`) before uploading:
+    // for PC v2 sparse textures without a packed tail (`canon_packed == 0`, e.g. 284
+    // terrain/map `mips=3` BC1 textures such as 4096x2048/2048x2048 in `ttdb_terrain_*`),
+    // offset 0 holds the coarsest standard mip (`mip = mips - 1`). Once that mip is
+    // uploaded and released by R6 (`MEM_DECOMMIT`), offset 0 is uncommitted even while
+    // promoted finer mips `0..mips-1` ARE committed at `src_cpu_addr + disk.mip_off_in_slice[mip]`.
+    // Each requested mip is checked individually inside `upload_sparse_pc_v2_cooked_texture_timed`.
+    if src_cpu_addr == 0 {
         return SparseUpdateReady::Ready(state.lock().max_ready_fv_from(req_first_mip));
+    }
+    {
+        let mut sp = state.lock();
+        sp.last_src_addr = src_cpu_addr;
+        if sp.all_uploaded_from(req_first_mip) {
+            return SparseUpdateReady::Ready(sp.max_ready_fv_from(req_first_mip));
+        }
     }
     let async_atom = allow_async_offload.then(|| Arc::new(AtomicU64::new(u64::MAX)));
     if handle.spec.layout != LAYOUT_PC_V2_SPARSE {
@@ -6947,10 +6980,6 @@ fn update_sparse_mips_with_owner_impl(
     let Ok(disk) = crate::pc_v2_tex::cached_pc_v2_sparse(&pdesc) else {
         return SparseUpdateReady::Ready(state.lock().max_ready_fv_from(req_first_mip));
     };
-    {
-        let mut sp = state.lock();
-        sp.last_src_addr = src_cpu_addr;
-    }
     let t_reup = crate::stutter::io_tex_enabled().then(std::time::Instant::now);
     let up_opt = upload_sparse_pc_v2_cooked_texture_timed(
         g,
@@ -7040,7 +7069,9 @@ fn upload_sparse_pc_v2_cooked_texture_timed(
             let sfp = disk.linear.slice0_sub(mip);
             let exact_bytes = sfp.sub_exact_bytes as usize;
             let src_mip_off = slice_base + disk.mip_off_in_slice[mip as usize];
-            let mip_avail = if in_stream_pool {
+            let mip_avail = if mip < min_mip {
+                0
+            } else if in_stream_pool {
                 pool1_or_full_len(
                     src_cpu_addr.saturating_add(src_mip_off as u64),
                     exact_bytes.max(16),
@@ -8160,6 +8191,9 @@ mod freeze_safety_tests {
             wave_max: 4,
             view_heap_hr: 0,
             driver: 0,
+            effective_vendor_id: 0x1414,
+            gpu_spoof_detail: None,
+            third_party_proxy_dlls: Vec::new(),
         };
         let direct_queue = mk_q(D3D12_COMMAND_LIST_TYPE_DIRECT);
         let upload_queue = mk_q(D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -8882,5 +8916,82 @@ mod freeze_safety_tests {
 
         // DirectLinearPipe quarter >= 8 MiB covers 4K Bink Y-plane (3840x2160 = 7.91 MiB).
         assert!(DIRECT_TEX_QUARTER_BYTES >= 3840 * 2160);
+    }
+
+    #[test]
+    fn sparse_canon_packed_zero_layout_and_state_after_offset0_r6_decommit() {
+        // Regression test for distant terrain/cliff texture blackout (`ttdb_terrain_*.ttpf`
+        // 4096x2048 & 2048x2048 BC1 mips=3, canon_packed=0):
+        // Coarsest standard mip (`mip 2`) resides at byte offset 0 and is released by R6
+        // after initial upload; subsequent promotions to `mip 1` / `mip 0` MUST NOT be
+        // gated on offset-0 residency, while `all_uploaded_from` fast-paths resident views.
+        for (w, h, fmt) in [(4096u32, 2048u32, 72u32), (2048u32, 2048u32, 71u32), (4096u32, 4096u32, 72u32)] {
+            let pdesc = crate::pc_v2_layout::PcTexDesc {
+                dimension: crate::pc_v2_layout::PcTexDim::Tex2d,
+                width: w,
+                height: h,
+                depth_or_array: 1,
+                mips: 3,
+                format: fmt,
+                samples: 1,
+            };
+            let disk = crate::pc_v2_tex::cached_pc_v2_sparse(&pdesc)
+                .expect("canonical PC v2 sparse layout");
+            assert_eq!(disk.canon_num_packed, 0, "{w}x{h} fmt={fmt} has no packed tail");
+            assert_eq!(disk.canon_num_std, 3);
+            assert_eq!(
+                disk.mip_off_in_slice[2], 0,
+                "coarsest std mip 2 sits at offset 0 (R6-decommitted after first upload)"
+            );
+            assert!(disk.mip_off_in_slice[1] >= 65536);
+            assert!(disk.mip_off_in_slice[0] > disk.mip_off_in_slice[1]);
+            assert!(
+                disk.total_bytes >= 2 * 1024 * 1024,
+                "qualifies for want_sparse (>= 2 MiB)"
+            );
+        }
+
+        // Verify SparseTexState::all_uploaded_from across initial mip2 -> promote mip0 -> demote mip2.
+        let mut st = SparseTexState {
+            num_tiles_total: 84,
+            num_std_mips: 3,
+            num_packed_mips: 0,
+            packed_tiles: 0,
+            mips: 3,
+            slices: 1,
+            sub_tile_counts: vec![64, 16, 4],
+            std_mapped: vec![false, false, true],
+            std_owned: vec![None, None, None],
+            packed_mapped: vec![false],
+            owned_tiles: Vec::new(),
+            sub_uploaded: vec![false, false, true],
+            sub_map_gen: vec![0, 0, 1],
+            sub_ready_fv: vec![0, 0, 10],
+            last_src_addr: 0x1_c380_0000,
+        };
+        assert!(st.all_uploaded_from(2));
+        assert!(!st.all_uploaded_from(1));
+        assert!(!st.all_uploaded_from(0));
+        assert_eq!(st.max_ready_fv_from(2), 10);
+
+        // After promoting mip 0 & mip 1:
+        st.std_mapped[0] = true;
+        st.std_mapped[1] = true;
+        st.sub_uploaded[0] = true;
+        st.sub_uploaded[1] = true;
+        st.sub_ready_fv[0] = 25;
+        st.sub_ready_fv[1] = 25;
+        assert!(st.all_uploaded_from(0));
+        assert_eq!(st.max_ready_fv_from(0), 25);
+
+        // After demoting mip 0 & mip 1 back to req_first_mip = 2:
+        st.std_mapped[0] = false;
+        st.std_mapped[1] = false;
+        st.sub_uploaded[0] = false;
+        st.sub_uploaded[1] = false;
+        st.sub_ready_fv[0] = 0;
+        st.sub_ready_fv[1] = 0;
+        assert!(st.all_uploaded_from(2));
+        assert!(!st.all_uploaded_from(0));
     }
 }

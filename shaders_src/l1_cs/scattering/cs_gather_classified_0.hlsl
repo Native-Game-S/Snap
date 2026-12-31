@@ -1,10 +1,11 @@
-// Clean-room HLSL rewrite of scattering_transmittance_system:CS_Gather_Classified_{0,2,18,19}_255b235d_Wrapped
+// Clean-room HLSL rewrite of scattering_transmittance_system:CS_Gather_Classified_{0,2,3,18,19}_255b235d_Wrapped
 // Keys:
 //   - b5c2446f9cb3135c1f04c42ac6ce8a36 (Class  0: SCAT_TILE_CLASS=0,  SCAT_HAS_VOL_CLOUDS=0)
 //   - d9c4384c7b90a0169e02c303d0a6bd90 (Class  2: SCAT_TILE_CLASS=2,  SCAT_HAS_VOL_CLOUDS=1)
+//   - a2f46f589a59a357c0d61159bbb973e0 (Class  3: SCAT_TILE_CLASS=3,  SCAT_HAS_VOL_CLOUDS=1, SCAT_HAS_LOCAL_FOG=1)
 //   - a7f1dfbcb6da569deab3643417f22c27 (Class 18: SCAT_TILE_CLASS=18, SCAT_HAS_VOL_CLOUDS=1)
 //   - 601bf49777b5f7e48b0a31d8eb096bdf (Class 19: SCAT_TILE_CLASS=19, SCAT_HAS_VOL_CLOUDS=1, SCAT_HAS_LOCAL_FOG=1)
-// Route A ABI: b0 (4 dwords), static samplers s0..s6 (Class 0) or s0..s7 (Class 2/18/19), 0 bridge slots.
+// Route A ABI: b0 (4 dwords), static samplers s0..s6 (Class 0) or s0..s7 (Class 2/3/18/19), 0 bridge slots.
 // PC Semantic Contract: scattering_9bit_tiley_consumer (rage_scat_unpack_tile_y_9bit).
 
 #include "rage_abi.hlsli"

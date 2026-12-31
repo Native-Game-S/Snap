@@ -1692,17 +1692,24 @@ pub fn write_env_snapshot(caps: &AdapterCaps) {
                 gib(ms.ullTotalPageFile),
             );
         }
+        let eff_vendor = caps.effective_vendor_id();
         let _ = writeln!(
             s,
-            "Adapter     : '{}' (Vendor={:#06x}, Device={:#06x}, WARP={}, Driver={drv_ver}, Wave={})",
-            caps.name, caps.vendor_id, caps.device_id, caps.is_warp, caps.wave()
+            "Adapter     : '{}' (Vendor={:#06x}, EffectiveVendor={:#06x}, Device={:#06x}, WARP={}, Driver={drv_ver}, Wave={})",
+            caps.name, caps.vendor_id, eff_vendor, caps.device_id, caps.is_warp, caps.wave()
         );
+        let third_party = crate::adapter::format_third_party_interference_lines(caps);
+        if !third_party.is_empty() {
+            for line in third_party.lines() {
+                let _ = writeln!(s, "ThirdParty  : {line}");
+            }
+        }
         let _ = writeln!(s, "Config      : {}", safety::format_effective_config());
 
         // Driver shader cache directories & app v6 pipeline library size/mtime
         let _ = writeln!(s);
         let _ = writeln!(s, "[DriverShaderCacheDirs]");
-        let cache_dirs = vendor_shader_cache_dirs(caps.vendor_id, caps.is_warp);
+        let cache_dirs = vendor_shader_cache_dirs(eff_vendor, caps.is_warp);
         if cache_dirs.is_empty() {
             let _ = writeln!(s, "  <LOCALAPPDATA unset>");
         } else {
@@ -1739,9 +1746,9 @@ pub fn write_env_snapshot(caps: &AdapterCaps) {
         // Read-only driver shader cache cap (NVAPI only on NVIDIA hardware adapters)
         let _ = writeln!(s);
         let _ = writeln!(s, "[DriverShaderCacheLimit (Read-Only)]");
-        if !caps.is_warp && caps.vendor_id == 0x10de {
+        if !caps.is_warp && eff_vendor == 0x10de {
             s.push_str(&query_nvidia_cache_limit_readonly());
-        } else if !caps.is_warp && caps.vendor_id == 0x1002 {
+        } else if !caps.is_warp && eff_vendor == 0x1002 {
             s.push_str(&query_amd_cache_limit_readonly());
         } else {
             let _ = writeln!(s, "  <N/A for WARP or non-NVIDIA/AMD adapter>");
@@ -1910,6 +1917,9 @@ fn execute_dump_request(req: &DumpRequest, self_tid: u32) {
     let game_state = format_game_state_on_crash();
     let queues = safety::format_queues_for_blackbox(req.allow_com);
     let pso_audit = crate::pipeline::format_pso_cache_audit_for_blackbox(reason);
+    let third_party_env = crate::device::try_gpu()
+        .map(|g| crate::adapter::format_third_party_interference_lines(&g.caps))
+        .unwrap_or_default();
     let exc_stage1 = format_exception_section(&[], exc_ptrs, false);
 
     let mut stage1 = String::with_capacity(4096);
@@ -1933,6 +1943,11 @@ fn execute_dump_request(req: &DumpRequest, self_tid: u32) {
     );
     if let Some(ref hm) = host_mem_line {
         let _ = writeln!(stage1, "HostMemory      : {hm}");
+    }
+    if !third_party_env.is_empty() {
+        for line in third_party_env.lines() {
+            let _ = writeln!(stage1, "ThirdParty      : {line}");
+        }
     }
     let _ = writeln!(stage1);
     let _ = writeln!(stage1, "[GameState]");
@@ -2014,6 +2029,11 @@ fn execute_dump_request(req: &DumpRequest, self_tid: u32) {
     );
     if let Some(ref hm) = host_mem_line {
         let _ = writeln!(report, "HostMemory      : {hm}");
+    }
+    if !third_party_env.is_empty() {
+        for line in third_party_env.lines() {
+            let _ = writeln!(report, "ThirdParty      : {line}");
+        }
     }
     match &dump_res {
         Some((p, sz)) => {

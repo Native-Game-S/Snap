@@ -782,9 +782,10 @@ pub fn any_nv_feature_requested() -> bool {
         || requested_reflex_mode() != ReflexMode::Off
 }
 
-/// True when the active adapter is a hardware NVIDIA GPU (not WARP).
+/// True when the active adapter is a genuine hardware NVIDIA GPU (not WARP, not spoofed).
 pub fn is_nvidia_gpu() -> bool {
-    crate::device::try_gpu().is_some_and(|g| !g.caps.is_warp && g.caps.vendor_id == 0x10de)
+    crate::device::try_gpu()
+        .is_some_and(|g| !g.caps.is_warp && g.caps.effective_vendor_id() == 0x10de)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -978,7 +979,7 @@ fn missing_for(f: NvFeature) -> Unavail {
     if g.caps.is_warp {
         return Unavail::Warp;
     }
-    if g.caps.vendor_id != 0x10de {
+    if g.caps.effective_vendor_id() != 0x10de {
         return Unavail::NotNvidia;
     }
     let Some(dir) = sdk_dir() else {

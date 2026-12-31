@@ -2336,19 +2336,21 @@ fn run_inner() -> Result<i32, String> {
     );
     let d3d12_core = adapter::format_d3d12_core_summary();
 
+    let eff_vendor = g.caps.effective_vendor_id();
     let io_start = read_process_io_bytes();
-    let cache_dirs = blackbox::vendor_shader_cache_dirs(g.caps.vendor_id, is_warp);
+    let cache_dirs = blackbox::vendor_shader_cache_dirs(eff_vendor, is_warp);
     let cache_dirs_before: Vec<blackbox::CacheDirStats> = cache_dirs
         .iter()
         .map(|d| blackbox::scan_cache_dir_stats(d))
         .collect();
 
     logger.info(&format!(
-        "PREWARM_INIT mode=real_exe exe='{}' cwd='{}' adapter='{}' vendor={:#06x} device={:#06x} driver={} wave={} warp={} db={} debug={} threads_req={} threads_eff={} ram_cap={} avail_phys={:.2}GiB total_phys={:.2}GiB hot_only={} fresh={} check={} selfcheck_only={} selfcheck_samples={} cache='{}' {}",
+        "PREWARM_INIT mode=real_exe exe='{}' cwd='{}' adapter='{}' vendor={:#06x} eff_vendor={:#06x} device={:#06x} driver={} wave={} warp={} db={} debug={} threads_req={} threads_eff={} ram_cap={} avail_phys={:.2}GiB total_phys={:.2}GiB hot_only={} fresh={} check={} selfcheck_only={} selfcheck_samples={} cache='{}' {}",
         cur_exe,
         cwd,
         g.caps.name,
         g.caps.vendor_id,
+        eff_vendor,
         g.caps.device_id,
         drv_ver,
         wave,

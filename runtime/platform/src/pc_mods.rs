@@ -6604,6 +6604,7 @@ pub extern "C" fn gta6_pc_mods_on_shutdown() {
     if SHUTDOWN_CALLED.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::pc_bink_audio::shutdown_movie_audio();
     if let Some(mgr_lock) = MOD_MGR.get() {
         let _ = shutdown_mods_on(mgr_lock);
     }

@@ -5666,6 +5666,178 @@ namespace GTA6Launcher
             Assert(staErr == null, "gate_v4_sta_4k_warning_suite_no_exception", staErr == null ? "" : staErr.ToString());
         }
 
+        private static void TestThirdPartyProxyDllScan(string workDir) {
+            Console.WriteLine("=== [3P_PROXY_GUARD] Pre-launch third-party proxy/injector DLL scanner ===");
+            string cleanAssets = Path.Combine(workDir, "proxy_scan_clean_assets");
+            if (Directory.Exists(cleanAssets)) Directory.Delete(cleanAssets, true);
+            Directory.CreateDirectory(cleanAssets);
+            Directory.CreateDirectory(Path.Combine(cleanAssets, "d3d12"));
+            Directory.CreateDirectory(Path.Combine(cleanAssets, "xess"));
+            Directory.CreateDirectory(Path.Combine(cleanAssets, "dlss"));
+            // Official shipped files MUST NEVER be flagged
+            File.WriteAllText(Path.Combine(cleanAssets, "snap.exe"), "ok");
+            File.WriteAllText(Path.Combine(cleanAssets, "snap_native.dll"), "ok");
+            File.WriteAllText(Path.Combine(cleanAssets, "snap_platform.dll"), "ok");
+            File.WriteAllText(Path.Combine(cleanAssets, "amd_fidelityfx_loader_dx12.dll"), "ok");
+            File.WriteAllText(Path.Combine(cleanAssets, "d3d12", "D3D12Core.dll"), "ok");
+            File.WriteAllText(Path.Combine(cleanAssets, "xess", "libxess.dll"), "ok");
+            File.WriteAllText(Path.Combine(cleanAssets, "dlss", "sl.interposer.dll"), "ok");
+
+            var cleanHits = LauncherForm.ScanThirdPartyProxyDllsStatic(cleanAssets);
+            Assert(cleanHits.Count == 0, "proxy_scan_clean_assets_zero_hits", "hits=" + cleanHits.Count);
+            Assert(LauncherForm.ScanThirdPartyProxyDllsStatic(Path.Combine(workDir, "does_not_exist")).Count == 0,
+                "proxy_scan_missing_dir_zero_hits");
+
+            // Dropping OptiScaler artifacts (winmm.dll + OptiScaler\ + OptiScaler.ini + dxgi.dll) MUST be flagged
+            File.WriteAllText(Path.Combine(cleanAssets, "winmm.dll"), "proxy");
+            File.WriteAllText(Path.Combine(cleanAssets, "dxgi.dll"), "proxy");
+            File.WriteAllText(Path.Combine(cleanAssets, "OptiScaler.ini"), "[OptiScaler]");
+            Directory.CreateDirectory(Path.Combine(cleanAssets, "OptiScaler"));
+
+            var dirtyHits = LauncherForm.ScanThirdPartyProxyDllsStatic(cleanAssets);
+            Assert(dirtyHits.Count == 4
+                && dirtyHits.Contains("winmm.dll")
+                && dirtyHits.Contains("dxgi.dll")
+                && dirtyHits.Contains("OptiScaler.ini")
+                && dirtyHits.Contains("OptiScaler\\"),
+                "proxy_scan_detects_optiscaler_and_proxy_dlls",
+                "hits=" + string.Join(",", dirtyHits.ToArray()));
+
+            // Verify new i18n keys exist and pass full table audit
+            List<string> i18nIssues;
+            LauncherStrings.AuditStringTable(out i18nIssues);
+            Assert(i18nIssues.Count == 0, "proxy_scan_i18n_audit_clean",
+                i18nIssues.Count == 0 ? "ok" : string.Join(" | ", i18nIssues.ToArray()));
+        }
+
+        private static void TestNativeMovieAudioStep5AndUpgradeSafety(string workDir) {
+            Console.WriteLine("--- TestNativeMovieAudioStep5AndUpgradeSafety ---");
+            string root = Path.Combine(workDir, "native_movie_audio");
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            string assetsDir = Path.Combine(root, "assets");
+            string moviesDir = Path.Combine(assetsDir, "movies_pc");
+            string audioDir = Path.Combine(moviesDir, "audio");
+            Directory.CreateDirectory(moviesDir);
+
+            // 1. i18n keys exist in both Zh and En with zero CJK in En
+            string zhFil5 = LauncherStrings.T(LauncherLanguage.ZhCn, "fil.5");
+            string enFil5 = LauncherStrings.T(LauncherLanguage.EnUs, "fil.5");
+            string zhAud = LauncherStrings.T(LauncherLanguage.ZhCn, "step.5.audio");
+            string enAud = LauncherStrings.T(LauncherLanguage.EnUs, "step.5.audio");
+            Assert(!string.IsNullOrEmpty(zhFil5) && !string.IsNullOrEmpty(enFil5) && !LauncherStrings.ContainsCjk(enFil5),
+                "movie_audio_i18n_fil5_valid", enFil5);
+            Assert(!string.IsNullOrEmpty(zhAud) && !string.IsNullOrEmpty(enAud) && !LauncherStrings.ContainsCjk(enAud),
+                "movie_audio_i18n_step5_audio_valid", enAud);
+
+            // 2. CheckStep5OutputsCompleteStatic
+            Assert(!LauncherForm.CheckStep5OutputsCompleteStatic(assetsDir, false)
+                && !LauncherForm.CheckStep5OutputsCompleteStatic(assetsDir, true),
+                "movie_audio_missing_index_bin_fails");
+
+            string idxBin = Path.Combine(moviesDir, "index.bin");
+            File.WriteAllBytes(idxBin, new byte[8]); // truncated (< 16)
+            Assert(!LauncherForm.CheckStep5OutputsCompleteStatic(assetsDir, false),
+                "movie_audio_truncated_index_bin_fails");
+
+            File.WriteAllBytes(idxBin, new byte[32]); // valid index.bin, no audio/complete yet
+            Assert(LauncherForm.CheckStep5OutputsCompleteStatic(assetsDir, false)
+                && !LauncherForm.CheckStep5OutputsCompleteStatic(assetsDir, true),
+                "movie_audio_video_only_distinguishes_require_audio");
+
+            // 3. IsStep5DoneStatic: zero existing-user lockout when Xbox source dir was deleted
+            string legacyTok = "v3:s5:INHASH:" + LauncherForm.LegacyByteIdenticalBinkCookerSha256 + ":scan-dir";
+            string newTok = "v3:s5:INHASH:NEW_NATIVE_AUDIO_COOKER_SHA:scan-dir";
+            Assert(LauncherForm.IsStep5DoneStatic(legacyTok, newTok, legacyTok, false, assetsDir),
+                "movie_audio_legacy_sourceless_user_never_locked_out");
+            Assert(!LauncherForm.IsStep5DoneStatic(legacyTok, newTok, legacyTok, true, assetsDir),
+                "movie_audio_legacy_with_source_triggers_quick_audio_upgrade");
+            Assert(!LauncherForm.IsStep5DoneStatic("v3:s5:INHASH:CORRUPT:scan-dir", newTok, legacyTok, false, assetsDir),
+                "movie_audio_corrupt_token_still_rejected");
+
+            Directory.CreateDirectory(audioDir);
+            File.WriteAllText(Path.Combine(audioDir, "complete"), "ok\n", new UTF8Encoding(false));
+            Assert(LauncherForm.CheckStep5OutputsCompleteStatic(assetsDir, true)
+                && LauncherForm.IsStep5DoneStatic(newTok, newTok, legacyTok, true, assetsDir)
+                && LauncherForm.IsStep5DoneStatic(newTok, newTok, legacyTok, false, assetsDir),
+                "movie_audio_complete_passes_both_with_and_without_source");
+
+            // 4. Temp file cleanup classification (never deletes final .m4a/.silent; cleans .tmp.m4a/.tmp.wav)
+            Assert(LauncherForm.IsTransactionOwnedTempFileNameStatic("0123456789abcdef.a0.tmp.m4a")
+                && LauncherForm.IsTransactionOwnedTempFileNameStatic("0123456789abcdef.a0.tmp.wav")
+                && !LauncherForm.IsTransactionOwnedTempFileNameStatic("0123456789abcdef.a0.m4a")
+                && !LauncherForm.IsTransactionOwnedTempFileNameStatic("0123456789abcdef.silent")
+                && !LauncherForm.IsTransactionOwnedTempFileNameStatic("complete"),
+                "movie_audio_temp_file_classification_exact");
+
+            // 5. Progress parsing + monotonic trajectories (both fresh install and audio-only upgrade)
+            string pStep; long pDone, pTot, pWd, pWt;
+            Assert(LauncherForm.TryParseProgressLineStatic("@@PROGRESS step=movie_audio done=42 total=375",
+                    out pStep, out pDone, out pTot, out pWd, out pWt)
+                && pStep == "movie_audio" && pDone == 42 && pTot == 375,
+                "movie_audio_progress_line_parses");
+
+            string tk;
+            double f1 = LauncherForm.ComputeStep5ProgressStatic(true, "movie_audio", 187, 375, 0, 0, 0.0, out tk);
+            Assert(tk == "step.5.audio" && f1 > 0.49 && f1 < 0.51, "movie_audio_only_half_progress");
+            double f2 = LauncherForm.ComputeStep5ProgressStatic(true, "movie_audio", 375, 375, 0, 0, f1, out tk);
+            Assert(tk == "step.5.audio" && Math.Abs(f2 - 1.0) < 1e-6, "movie_audio_only_full_progress");
+            double f3 = LauncherForm.ComputeStep5ProgressStatic(true, "movies", 10, 789, 10, 789, f2, out tk);
+            Assert(tk == null && Math.Abs(f3 - 1.0) < 1e-6, "movie_audio_only_never_regresses_on_video_skip");
+
+            double g1 = LauncherForm.ComputeStep5ProgressStatic(false, "movie_audio", 375, 375, 0, 0, 0.0, out tk);
+            Assert(tk == "step.5.audio" && Math.Abs(g1 - 0.05) < 1e-6, "movie_audio_fresh_audio_is_5_percent");
+            double g2 = LauncherForm.ComputeStep5ProgressStatic(false, "movies", 394, 789, 500, 1000, g1, out tk);
+            Assert(tk == null && Math.Abs(g2 - 0.525) < 1e-6, "movie_audio_fresh_video_scales_5_to_100");
+
+            // 6. DiskSpaceBudgeter accounts for MovieAudioBytes cleanly (fresh + audio-only upgrade)
+            bool[] allPending = new bool[] { false, true, true, true, true, true, true, true, true };
+            Func<string, VolumeDescriptor> volProv = delegate(string p) {
+                string rp = Path.GetPathRoot(p);
+                return new VolumeDescriptor {
+                    VolumeKey = @"\\?\Volume{SIM-" + rp + @"}\",
+                    RootPath = rp,
+                    FileSystemName = "NTFS",
+                    ClusterBytes = 4096u,
+                    SupportsBlockCloning = false,
+                    FreeBytes = 500L * DiskSpaceBudgeter.GiB,
+                    IsReady = true
+                };
+            };
+            var baseFresh = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\Snap", LauncherRootDir = @"D:\Snap",
+                SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
+                Scenario = InstallScenarioKind.FreshInstall, PendingSteps = allPending,
+                MovieAudioBytes = 0L, VolumeProvider = volProv
+            });
+            var withAudioFresh = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\Snap", LauncherRootDir = @"D:\Snap",
+                SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
+                Scenario = InstallScenarioKind.FreshInstall, PendingSteps = allPending,
+                MovieAudioBytes = DiskSpaceBudgeter.Step5MovieAudioMaxBytes, VolumeProvider = volProv
+            });
+            long deltaFresh = withAudioFresh.TotalFinalPcNetNewBytes - baseFresh.TotalFinalPcNetNewBytes;
+            Assert(deltaFresh >= DiskSpaceBudgeter.Step5MovieAudioMaxBytes
+                && deltaFresh < DiskSpaceBudgeter.Step5MovieAudioMaxBytes + 4L * DiskSpaceBudgeter.MiB,
+                "movie_audio_budget_fresh_adds_exact_aac_plus_cluster_slack",
+                "delta=" + deltaFresh);
+
+            long[] existingVideoOnly = new long[9];
+            existingVideoOnly[5] = DiskSpaceBudgeter.Step5MoviesTotalBytes;
+            var audioOnlyUpd = DiskSpaceBudgeter.ComputePlan(new SpaceBudgetInput {
+                SourceDir = @"E:\Xbox1021", OutputDir = @"D:\Snap", LauncherRootDir = @"D:\Snap",
+                SystemTempDir = @"C:\Temp", LocalAppDataDir = @"C:\LocalApp",
+                Scenario = InstallScenarioKind.InPlaceUpdate,
+                PendingSteps = new bool[] { false, false, false, false, false, true, false, false, false },
+                ExistingStepBytes = existingVideoOnly,
+                MovieAudioBytes = DiskSpaceBudgeter.Step5MovieAudioMaxBytes,
+                VolumeProvider = volProv
+            });
+            Assert(audioOnlyUpd.TotalFinalPcNetNewBytes >= DiskSpaceBudgeter.Step5MovieAudioMaxBytes
+                && audioOnlyUpd.TotalFinalPcNetNewBytes < DiskSpaceBudgeter.Step5MovieAudioMaxBytes + 16L * DiskSpaceBudgeter.MiB,
+                "movie_audio_budget_upgrade_only_counts_audio_delta",
+                "net=" + audioOnlyUpd.TotalFinalPcNetNewBytes);
+        }
+
         public static int Main(string[] args) {
             Console.OutputEncoding = Encoding.UTF8;
             if (args != null && args.Length > 0 && args[0] == "--step5-worker-double") {
@@ -5717,6 +5889,8 @@ namespace GTA6Launcher
             TestF9ReproOptInAndDualTierExport(workDir);
             TestF9ReproCrossSessionNoMixing(workDir);
             TestGateV4Native4kDefaultAndWarningUi(workDir);
+            TestThirdPartyProxyDllScan(workDir);
+            TestNativeMovieAudioStep5AndUpgradeSafety(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "LAUNCHER_REGRESSION_SUMMARY passed={0} failed={1}", _passed, _failed));
