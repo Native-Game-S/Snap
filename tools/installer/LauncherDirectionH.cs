@@ -235,6 +235,8 @@ namespace GTA6Launcher {
         private CheckBox _chkRoReuse;
         private TextBlock _lblRoReuseTitle;
         private Button _btnRoRevert;
+        private CheckBox _chkCrashDiagMode;
+        private TextBlock _lblCrashDiagTitle;
         private CheckBox _chkAutoUpdate;
         private Button _btnCheckUpdate;
         private Button _btnApplyUpdate;
@@ -1895,7 +1897,7 @@ namespace GTA6Launcher {
             kbmCol.Children.Add(invRow);
 
             // UI Language selector (System Auto / Chinese / English — instant switch, persisted)
-            var langRow = new DockPanel();
+            var langRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
             _cmbLanguage = CreateObsidianComboBox();
             _cmbLanguage.Height = 26;
             _cmbLanguage.Width = 118;
@@ -1910,6 +1912,26 @@ namespace GTA6Launcher {
             _lblLangTitle = new TextBlock { Text = LauncherStrings.T("cfg.lang.title"), FontSize = 11.5, Foreground = FreezeBrush(ColPlat2), VerticalAlignment = VerticalAlignment.Center };
             langRow.Children.Add(_lblLangTitle);
             kbmCol.Children.Add(langRow);
+
+            // Opt-in GPU Crash Diagnostic Mode toggle (default OFF; gameplay only, never affects Step 8 prewarm)
+            var crashDiagRow = new DockPanel();
+            _chkCrashDiagMode = CreateIosToggleSwitch(false);
+            _chkCrashDiagMode.Checked += OnCrashDiagModeUiChanged;
+            _chkCrashDiagMode.Unchecked += OnCrashDiagModeUiChanged;
+            _chkCrashDiagMode.ToolTip = LauncherStrings.T("cfg.diag.crash_mode_tip");
+            DockPanel.SetDock(_chkCrashDiagMode, Dock.Right);
+            crashDiagRow.Children.Add(_chkCrashDiagMode);
+            _lblCrashDiagTitle = new TextBlock {
+                Text = LauncherStrings.T("cfg.diag.crash_mode"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat2),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 6, 0),
+                ToolTip = LauncherStrings.T("cfg.diag.crash_mode_tip")
+            };
+            crashDiagRow.Children.Add(_lblCrashDiagTitle);
+            kbmCol.Children.Add(crashDiagRow);
 
             kbmWrap.Child = kbmCol;
             Grid.SetColumn(kbmWrap, 1);
@@ -3452,6 +3474,14 @@ namespace GTA6Launcher {
                     _cmbLanguage.Items[1] = LauncherStrings.T("cfg.lang.zh");
                     _cmbLanguage.Items[2] = LauncherStrings.T("cfg.lang.en");
                     _cmbLanguage.SelectedIndex = (int)_languagePref;
+                }
+                if (_lblCrashDiagTitle != null) {
+                    _lblCrashDiagTitle.Text = LauncherStrings.T("cfg.diag.crash_mode");
+                    _lblCrashDiagTitle.ToolTip = LauncherStrings.T("cfg.diag.crash_mode_tip");
+                    _lblCrashDiagTitle.Foreground = FreezeBrush(_crashDiagMode ? ColGoldBright : ColPlat2);
+                }
+                if (_chkCrashDiagMode != null) {
+                    _chkCrashDiagMode.ToolTip = LauncherStrings.T("cfg.diag.crash_mode_tip");
                 }
 
                 if (_lblAutoUpdateTitle != null) _lblAutoUpdateTitle.Text = LauncherStrings.T("cfg.upd.auto");

@@ -4930,6 +4930,108 @@ namespace GTA6Launcher
             Assert(staErr == null, "v014a_worker_thread_budget_plan_sta_clean", staErr != null ? staErr.ToString() : "");
         }
 
+        private static void TestCrashDiagModeSwitch(string workDir) {
+            Console.WriteLine("=== [0.1.6a] GPU Crash Diagnostic Mode Toggle, Prefs Roundtrip, Prewarm Isolation & STA UI ===");
+
+            // 1. Prefs default OFF + parse/format roundtrip
+            var pDef = LauncherForm.ParseLauncherPrefsStatic("");
+            Assert(!pDef.CrashDiagMode, "v016a_crash_diag_default_off");
+
+            string fmtOn = LauncherForm.FormatLauncherPrefsStatic(new LauncherForm.LauncherPrefsData { CrashDiagMode = true });
+            var pOn = LauncherForm.ParseLauncherPrefsStatic(fmtOn);
+            Assert(fmtOn.Contains("crash_diag_mode=1") && pOn.CrashDiagMode, "v016a_crash_diag_prefs_roundtrip_on");
+
+            string fmtOff = LauncherForm.FormatLauncherPrefsStatic(new LauncherForm.LauncherPrefsData { CrashDiagMode = false });
+            var pOff = LauncherForm.ParseLauncherPrefsStatic(fmtOff);
+            Assert(fmtOff.Contains("crash_diag_mode=0") && !pOff.CrashDiagMode, "v016a_crash_diag_prefs_roundtrip_off");
+
+            Assert(LauncherForm.ParseLauncherPrefsStatic("crash_diag_mode=true\n").CrashDiagMode
+                && LauncherForm.ParseLauncherPrefsStatic("crash_diag_mode=on\n").CrashDiagMode
+                && !LauncherForm.ParseLauncherPrefsStatic("crash_diag_mode=false\n").CrashDiagMode
+                && !LauncherForm.ParseLauncherPrefsStatic("crash_diag_mode=off\n").CrashDiagMode
+                && !LauncherForm.ParseLauncherPrefsStatic("crash_diag_mode=garbage\n").CrashDiagMode,
+                "v016a_crash_diag_prefs_parse_variants");
+
+            // 2. ApplyGameDiagEnvStatic matrix: gameplay OFF, gameplay ON, prewarm forced OFF even if crashDiagMode=true
+            var envGameOff = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envGameOff[k] = v; }, @"Y:\a", @"Y:\b", false, "auto", 0.07, false, @"Y:\s", null, false);
+            Assert(envGameOff["GTA6_D3D12_DEBUG"] == "0"
+                && envGameOff["GTA6_DRED"] == "0"
+                && envGameOff["GTA6_DIAG_HANG"] == "0"
+                && envGameOff["GTA6_DIAG_SYNC_RING"] == "0"
+                && envGameOff["GTA6_TDR_WAIT_MS"] == "0",
+                "v016a_crash_diag_env_game_off_zero_overhead");
+
+            var envGameOn = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envGameOn[k] = v; }, @"Y:\a", @"Y:\b", false, "auto", 0.07, false, @"Y:\s", null, true);
+            Assert(envGameOn["GTA6_D3D12_DEBUG"] == "0"
+                && envGameOn["GTA6_DRED"] == "1"
+                && envGameOn["GTA6_DIAG_HANG"] == "1"
+                && envGameOn["GTA6_DIAG_SYNC_RING"] == "1"
+                && envGameOn["GTA6_TDR_WAIT_MS"] == "12000"
+                && envGameOn["GTA6_CRASH_LOG"] == "1"
+                && envGameOn["GTA6_MINIDUMP"] == "1",
+                "v016a_crash_diag_env_game_on_full_forensics");
+
+            var envPrewarmOn = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envPrewarmOn[k] = v; }, @"Y:\a", @"Y:\b", true, "auto", 0.07, false, null, null, true);
+            Assert(envPrewarmOn["GTA6_D3D12_DEBUG"] == "0"
+                && envPrewarmOn["GTA6_DRED"] == "0"
+                && envPrewarmOn["GTA6_DIAG_HANG"] == "0"
+                && envPrewarmOn["GTA6_DIAG_SYNC_RING"] == "0"
+                && envPrewarmOn["GTA6_TDR_WAIT_MS"] == "0",
+                "v016a_crash_diag_env_prewarm_strictly_isolated");
+
+            // 3. Real STA WPF LauncherForm persistence, reload, CLI --crash-diag & bilingual UI
+            string cdDir = Path.Combine(workDir, "v016a_crash_diag_sta");
+            string cdLa = Path.Combine(cdDir, "localapp");
+            if (Directory.Exists(cdDir)) Directory.Delete(cdDir, true);
+            Directory.CreateDirectory(cdLa);
+
+            string prevLa = Environment.GetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA");
+            Exception staErr = null;
+            var sta = new Thread(delegate() {
+                try {
+                    Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", cdLa);
+                    string pFile = Path.Combine(cdLa, LauncherForm.UserPrefsFolderName, "launcher_prefs.txt");
+                    var form1 = new LauncherForm(null, null, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                    try {
+                        Assert(!form1.CrashDiagModeValue, "v016a_sta_default_off");
+                        form1.SetCrashDiagModeForTest(true);
+                        Assert(form1.CrashDiagModeValue && File.Exists(pFile) && File.ReadAllText(pFile, Encoding.UTF8).Contains("crash_diag_mode=1"),
+                            "v016a_sta_toggle_on_and_persisted");
+                        form1.SetLanguagePrefForTest(LauncherLanguagePref.EnUs, false);
+                        form1.SetLanguagePrefForTest(LauncherLanguagePref.ZhCn, false);
+
+                        bool migOn;
+                        var reloadedOn = LauncherForm.LoadLauncherPrefsWithMigrationStatic(null, null, cdLa, out migOn, null);
+                        Assert(reloadedOn.CrashDiagMode && !migOn, "v016a_sta_reload_persisted_on");
+
+                        form1.SetCrashDiagModeForTest(false);
+                        Assert(!form1.CrashDiagModeValue && File.ReadAllText(pFile, Encoding.UTF8).Contains("crash_diag_mode=0"),
+                            "v016a_sta_toggle_back_off_and_persisted");
+                    } finally {
+                        form1.Close();
+                    }
+
+                    // CLI --crash-diag forces ON even when persisted pref is OFF
+                    var form3 = new LauncherForm(null, null, false, false, true, ProcessPriorityClass.Normal, null, false, null, null, false, false, true);
+                    try {
+                        Assert(form3.CrashDiagModeValue, "v016a_sta_cli_override_on");
+                    } finally {
+                        form3.Close();
+                    }
+                } catch (Exception ex) {
+                    staErr = ex;
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join(20000);
+            Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", prevLa);
+            Assert(staErr == null, "v016a_crash_diag_sta_clean", staErr != null ? staErr.ToString() : "");
+        }
+
         public static int Main(string[] args) {
             Console.OutputEncoding = Encoding.UTF8;
             if (args != null && args.Length > 0 && args[0] == "--step5-worker-double") {
@@ -4978,6 +5080,7 @@ namespace GTA6Launcher
             TestRound4NtfsRoReuseWiring(workDir);
             TestWorkerThreadBudgetPlanAnd014CanonicalSha(workDir);
             TestSaveVaultAndLegacyInheritance(workDir);
+            TestCrashDiagModeSwitch(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "LAUNCHER_REGRESSION_SUMMARY passed={0} failed={1}", _passed, _failed));

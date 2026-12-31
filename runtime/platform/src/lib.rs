@@ -3,6 +3,7 @@
 //! Win32 VirtualAlloc RAM, offline HTTP). Zero D3D12/DXGI/graphics code (`gta6_native.dll` owns
 //! 100% of graphics).
 
+mod bench_director;
 mod diag_input_rec;
 mod diag_teleport;
 mod diag_test_harness;

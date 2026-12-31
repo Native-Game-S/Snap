@@ -437,6 +437,7 @@
 | 429 | `native` `gta6_native_sysdep_shutdown_wake` (`.def:257` / `runtime/native/src/lib.rs:1359`) | 退出一次 | **原生** | sysdep.rs；直替 `0x0221c412` `sysDep_shutdown` 唤醒调用，`WakeByAddressAll` 唤醒全部休眠工作线程 | 原生平台线程调度服务，保留 | | | |
 | 430 | `native` `gta6_native_job1_drain_bucket` (`.def:258` / `runtime/native/src/lib.rs:1364`) | 每帧 | **原生** | sysdep.rs；直替 `0x04eea9a0` `sysDependency` Job#1 分桶消费循环，自适应分块原子认领（`16/4/1`）+ 两级软件预取 | 原生引擎改写，保留 | | | |
 | 431 | `platform` `gta6_pc_mods_on_shutdown` (`.def:193`, `runtime/platform/src/pc_mods.rs:6603`) | 退出期 | 原生 | 正常退出前在 Loader Lock 外通知活跃 VISE/PC Mod 安全停机（`pc_mods::shutdown_mods_on`） | `feat/vise-host` 原生托管接口 |
+| 432 | `platform` `gta6_pc_bench_script_tick` (`.def:226`, `runtime/platform/src/bench_director.rs:2910`) | 每帧 | **原生** | bench_director.rs；默认关闭单次 relaxed atomic 判停直通原 `scrThread::Tick (0x051f20f0)`；启用 `GTA6_BENCH_SCENE` 时在主线程驱动确定性 1A 基准测试编排（供自动化跑分及阶段 4 游戏内基准 UI 复用） | 原生基准测试编排服务（默认关闭），保留 | | | |
 
 ## 5B. EXE 补丁 1369 条（含全部常量与空返回）
 
@@ -1976,3 +1977,4 @@
 | 1532 | `tools/pe_relinker/src/main.rs:9501` `0x0221c398` `sysdep_wait_0x221c398` | 每帧 | **原生** | CallExport @ `0x0221_c398`；以 Windows 原生队列感知短自旋 + `WaitOnAddress` 替换 `sysDependency` 立即进核 `WaitForSingleObject` 睡眠路径，降低微任务唤醒/睡眠抖动 | 原生平台服务改写，保留 | | | |
 | 1533 | `tools/pe_relinker/src/main.rs:9525` `0x0221c412` `sysdep_shutdown_wake_0x221c412` | 退出一次 | **原生** | CallExport @ `0x0221_c412`；在 `sysDep_shutdown` 循环内以 `is_awake=1` + `WakeByAddressAll` 唤醒全部 `WaitOnAddress` 休眠工作线程，保证进程退出零死锁 | 原生平台服务改写，保留 | | | |
 | 1534 | `tools/pe_relinker/src/main.rs:9537` `0x04eea9a0` `job1_drain_bucket_0x4eea9a0` | 每帧 | **原生** | JumpToExport @ `0x04ee_a9a0`；以自适应分块原子认领（`16/4/1`）+ 两级软件预取替换 `sysDependency` Job#1 逐项 `lock xadd 1` 缓存行竞争循环，消除 DDR4 指针追踪停顿 | 原生 EXE 改写，保留 | | | |
+| 1535 | `tools/pe_relinker/src/main.rs:9553` `0x022a2374` `bench_v2_script_tick_0x22a2374` | 每帧 | **原生** | CallExport @ `0x022a_2374`（`scrThread::Tick` 唯一主循环调用点）；直通 `0x051f20f0` 并在 `GTA6_BENCH_SCENE` 开启时运行原生 1A 基准编排器，默认关闭单次 relaxed atomic 零开销 | 原生基准测试主循环入口（默认关闭），保留 | | | |

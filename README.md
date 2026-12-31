@@ -4,7 +4,9 @@
 
 > **项目定位**：`Snap` 是一个正在进行的 **Windows 原生 D3D12 移植**。我们不使用运行时兼容层/翻译器，也不 hook 引擎函数——在**构建期**把游戏 EXE 重链接为原生程序、用原生 D3D12 平台层整体替换主机图形平台层，并用自研**离线着色器编译器**把 Xbox GFX10 着色器翻译为 SM 6.6 DXIL（Wave64 + Wave32 双目标）。运行时不转发、不翻译、不模拟。
 >
-> **当前状态（`0.1.6`）**：**三厂全系原生超分/帧生成/低延迟 + 119 支洁净室 HLSL & 离线编译器大提速 + 5 大画面/硬件/稳定性根治（`0.1.1–0.1.5a` 老用户跳过约 290 GB 第 1–5 步，仅更新第 6–8 步）** —— ① **全系显卡原生超分、帧生成与低延迟**：随包集成官方签名 **Intel XeSS 3.0.2**（跨 A/N/I 通用超分 + XeSS-FG 帧生成 + XeLL 低延迟）、**AMD FidelityFX SDK v2.4.0**（FSR 4.1.2 / FG 4.0.2）+ **AMD Radeon Anti-Lag 2.0** 及 **NVIDIA Streamline v2.14.16**（DLSS / DLSS-G / Reflex），全量 `WinVerifyTrust` 校验并并入原生画质设置页；② **GPU/CPU 原生深度优化**：原生 D3D12 `CreateConstantBufferView` + `cbufferLoadLegacy`、洁净室源码着色器增至 **119 支**（新增 12 支阴影/材质/级联/辐照度计算着色器 + 低 VGPR 植被/草地/树干 Mesh Shader）、离线编译器落地 BoolOp DAG / Mesh 输出前置 / 菱形空边折叠 / FTZ `-0.0` 消除 / `lane_pairs` 内存合批，CPU 启用 `x86-64-v3` + 原生 `WaitOnAddress` `sysDependency`；③ **5 大疑难根治与生态扩展**：根治 AMD Wave64 显卡下 146 支主机 Wave32 PS（蓝棚等表面）`y % 8` 4 帧条纹闪烁（`v_mbcnt_lo(-1, b)` 保留全波通道号）；根治未开启 Resizable BAR 显卡 `StagedDefault` 跨队列 `0x887A0007` 竞态与跨队列 GPU 死锁（RX 9070 `GTA6_TEST_NO_REBAR=1` 实测 `67.62 fps / 0 错`）；根治男性主角低帧与高速骑车 `StrandMeshHair` 头发消失/翻转；新增原生托管 VISE 生命周期接口与长按 `R` 原生载具撬锁/钥匙复制；④ **全门禁与干净首局实测**：单测全通（`pe_relinker 49/49`、`gta6_platform 147/147`、`gta6_native 213/213`、`gfx10_dxil 288/288`、启动器 `443/443`），双波 25,906 支着色器 0 错，`bridge_guard` 桥特征标记 `= 0`；WARP 75s Debug+GBV（含 `NoReBAR`）0 错；RX 9070 干净 Step 8（`96,581/96,581 failed=0, PASS_FAST`）后干净首局 1440p 1:1 最高画质重负载暴雨 `downtown_night_rain` **`18.86 ms / 53.03 fps`**（`1% low 23.32 ms / 42.89 fps`，`>33.3 ms = 0`）、商业夜街 `downtown_night_ave` **`19.83 ms / 50.43 fps`**、`mark_002` **`14.84 ms / 67.37 fps`**，全程 `cold_compile = 0 / load_miss = 0 / fg_disk_hit = 0`；新 GPL-3.0 着色器编译器源码标签 [`shader-compiler-e2f2973`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-e2f2973)。
+> **当前状态（`0.1.6a`）**：**热更新：启动器新增「GPU 崩溃诊断模式（闪退排障）」开关（默认关闭、零开销；`0.1.6` 老用户跳过约 290 GB 第 1–6 步与第 8 步预热，仅约 2 秒更新第 7 步）** —— 在启动器「配置与硬件」页一键开启 GPU 指令面包屑（`GTA6_DIAG_HANG=1`）、跨队列围栏记录环（`GTA6_DIAG_SYNC_RING=1`）、`DRED`（`GTA6_DRED=1`）与 12 秒 TDR 落地等待（`GTA6_TDR_WAIT_MS=12000`），仅对正式游戏生效、严格隔离第 8 步 PSO 预热，便于玩家在遇到 `0xDEAD6900` / 显卡挂死闪退时复现并直接「导出日志」定位具体指令与着色器；完整保留 `0.1.6` 全部内容（三厂全系超分/帧生成/低延迟、119 支洁净室 HLSL、蓝棚闪烁/未开 ReBAR/头发翻转 5 大根治与 VISE 原生托管）；复用 GPL-3.0 着色器编译器源码标签 [`shader-compiler-e2f2973`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-e2f2973)。
+>
+> **前版基线（`0.1.6`）**：**三厂全系原生超分/帧生成/低延迟 + 119 支洁净室 HLSL & 离线编译器大提速 + 5 大画面/硬件/稳定性根治（`0.1.1–0.1.5a` 老用户跳过约 290 GB 第 1–5 步，仅更新第 6–8 步）** —— ① **全系显卡原生超分、帧生成与低延迟**：随包集成官方签名 **Intel XeSS 3.0.2**（跨 A/N/I 通用超分 + XeSS-FG 帧生成 + XeLL 低延迟）、**AMD FidelityFX SDK v2.4.0**（FSR 4.1.2 / FG 4.0.2）+ **AMD Radeon Anti-Lag 2.0** 及 **NVIDIA Streamline v2.14.16**（DLSS / DLSS-G / Reflex），全量 `WinVerifyTrust` 校验并并入原生画质设置页；② **GPU/CPU 原生深度优化**：原生 D3D12 `CreateConstantBufferView` + `cbufferLoadLegacy`、洁净室源码着色器增至 **119 支**（新增 12 支阴影/材质/级联/辐照度计算着色器 + 低 VGPR 植被/草地/树干 Mesh Shader）、离线编译器落地 BoolOp DAG / Mesh 输出前置 / 菱形空边折叠 / FTZ `-0.0` 消除 / `lane_pairs` 内存合批，CPU 启用 `x86-64-v3` + 原生 `WaitOnAddress` `sysDependency`；③ **5 大疑难根治与生态扩展**：根治 AMD Wave64 显卡下 146 支主机 Wave32 PS（蓝棚等表面）`y % 8` 4 帧条纹闪烁（`v_mbcnt_lo(-1, b)` 保留全波通道号）；根治未开启 Resizable BAR 显卡 `StagedDefault` 跨队列 `0x887A0007` 竞态与跨队列 GPU 死锁（RX 9070 `GTA6_TEST_NO_REBAR=1` 实测 `67.62 fps / 0 错`）；根治男性主角低帧与高速骑车 `StrandMeshHair` 头发消失/翻转；新增原生托管 VISE 生命周期接口与长按 `R` 原生载具撬锁/钥匙复制；④ **全门禁与干净首局实测**：单测全通（`pe_relinker 49/49`、`gta6_platform 147/147`、`gta6_native 213/213`、`gfx10_dxil 288/288`、启动器 `443/443`），双波 25,906 支着色器 0 错，`bridge_guard` 桥特征标记 `= 0`；WARP 75s Debug+GBV（含 `NoReBAR`）0 错；RX 9070 干净 Step 8（`96,581/96,581 failed=0, PASS_FAST`）后干净首局 1440p 1:1 最高画质重负载暴雨 `downtown_night_rain` **`18.86 ms / 53.03 fps`**（`1% low 23.32 ms / 42.89 fps`，`>33.3 ms = 0`）、商业夜街 `downtown_night_ave` **`19.83 ms / 50.43 fps`**、`mark_002` **`14.84 ms / 67.37 fps`**，全程 `cold_compile = 0 / load_miss = 0 / fg_disk_hit = 0`；新 GPL-3.0 着色器编译器源码标签 [`shader-compiler-e2f2973`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-e2f2973)。
 >
 > **开源声明（GNU GPL v3.0）**：本项目的**核心原生运行库源码（`runtime/native/`、`runtime/platform/`）与离线转译工具链源码（`tools/pe_relinker/`、`tools/rpf9_cooker/`、`tools/bink_cooker/`、`tools/pso_prewarm/`、`tools/shader_compiler/`、`tools/arch_guard/` 等）现已全面以 GNU GPL v3.0 开源**，欢迎任何人审阅源码、运行 `bridge_guard.py` 并自行从源码构建，独立验证“零运行时转发、零翻译、纯原生 D3D12”。
 > - GitHub 仓库：https://github.com/Native-Game-S/Snap
@@ -52,7 +54,19 @@
 
 ---
 
-## 更新公告（`0.1.6`）
+## 更新公告（`0.1.6a`）
+
+### Snap 0.1.6a 热更新（启动器新增「GPU 崩溃诊断模式」开关，一键开启 `0xDEAD6900` / 显卡挂死取证；`0.1.6` 老用户跳过第 1–6 步与第 8 步预热，仅约 2 秒更新第 7 步）
+
+- **启动器「配置与硬件」页新增「GPU 崩溃诊断模式（闪退排障）」开关**（默认关闭、零开销；持久化至 `launcher_prefs.txt` `crash_diag_mode=0|1`，支持 `--crash-diag` 启动参数与中/英实时切换）：
+  - 开启后仅在正式启动游戏时启用 GPU `WriteBufferImmediate` 面包屑（`GTA6_DIAG_HANG=1`）、跨队列围栏记录环（`GTA6_DIAG_SYNC_RING=1`）、`DRED`（`GTA6_DRED=1`）与 12 秒 TDR 等待（`GTA6_TDR_WAIT_MS=12000`），同时保持 `GTA6_D3D12_DEBUG=0`；
+  - 第 8 步 `--prewarm-pso` 与独立自检始终强制隔离关闭，不影响 PSO 预热与驱动缓存；
+  - 玩家遇到 `0xDEAD6900` 或显卡挂死闪退时，临时打开开关复现一次并直接点击 **「导出日志」** 即可打包完整取证信息，排查完毕关闭即可恢复零开销。
+- **增量升级与 GPL-3.0 声明**：
+  - `106/112` 包成员与 `0.1.6` 逐字节一致（`rpf9_cooker.exe`、`bink_cooker.exe`、`shader_compiler.exe`、`snap_native.dll`、`shaders_src/*`、`gfx_pso_manifest.tsv.gz` 均未变）；`0.1.6` 老用户点击「检查更新」自动跳过第 1–6 步与第 8 步，仅约 2 秒重链接第 7 步；
+  - 复用 GPL-3.0 着色器编译器源码标签：**[`shader-compiler-e2f2973`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-e2f2973)**。
+
+### 历史版本摘要（`0.1.6`）
 
 ### Snap 0.1.6 大版本更新（三厂全系超分/帧生成/低延迟 + 119 支洁净室 HLSL & 离线编译器大提速 + 蓝棚闪烁/未开 ReBAR/头发翻转 5 大根治；`0.1.1–0.1.5a` 老用户跳过约 290 GB 第 1–5 步）
 
