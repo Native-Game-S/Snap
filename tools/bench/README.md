@@ -11,6 +11,8 @@
 
 | 脚本 | 作用 |
 |---|---|
+| `run_benchmark_v2.ps1` | **新一代 Benchmark v2（路线 1A）主入口**：在隐藏桌面跑 6 景（或 `-QuickGate` 2 景）100% 确定性 30 s 驾驶基准，强制 `GTA6_IGNORE_SETTINGS_JSON=1`、`GTA6_NO_MODS=1` 与 PRE/POST 体检，支持 `-GfxPreset` (`series_x|pc_high|pc_ultra_rt`) 与 `-Intensity` (`low|normal|heavy|extreme`)。 |
+| `aggregate_bench_v2.py` | 汇总 `run_benchmark_v2.ps1` 输出为 `benchmark_v2_summary.{md,json}` + `benchmark_v2_report.html`（含黑屏/低负载硬门禁），并提供 `--compare-determinism <runA> <runB>` 校验跨趟位置与帧耗时确定性。 |
 | `run_teleport_run.ps1` | 跑一次固定机位传送：体检 → 复制存档副本 → 按 `-Teleport` 机位传送 → 按需定时截图 / 开分析器 / 定时退出 → 收回日志与逐帧耗时 → 复检。 |
 | `run_benchmarks_all.ps1` | 串跑 12 轮四段基准（客厅 ×3、STOP 街口 ×3、市中心站定 ×3、市中心移动 ×3），固定 `PROF_AFTER_SETTLE=2.0:30.0`、`EXIT_AFTER_SETTLE=34.2`、`MaxSeconds=200`。 |
 | `run_teleport_acceptance_12x.ps1` | 四机位各连续 3 次启动传送验收（共 12 轮，每轮 `CapAfterSettle=1.0`、`ExitAfterSettle=2.2`）。 |
@@ -30,7 +32,7 @@
 完整的一条命令（在本机任意目录执行；`-Command` 里的脚本路径用绝对路径）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File <gpu-queue>/queue.ps1 -Run -Owner native-port -What "living_room 传送基准 1 轮" -Minutes 12 -Command "& '<repo>\tools\bench\run_teleport_run.ps1' -RunName lr_handoff_check -Teleport living_room -PrintPos 1 -ProfileOn 0 -ProfAfterSettle '2.0:30.0' -ExitAfterSettle '34.2' -MaxSeconds 200"
+powershell -NoProfile -ExecutionPolicy Bypass -File D:/gpu-queue/queue.ps1 -Run -Owner native-port -What "living_room 传送基准 1 轮" -Minutes 12 -Command "& '<workspace-root>\tools\bench\run_teleport_run.ps1' -RunName lr_handoff_check -Teleport living_room -PrintPos 1 -ProfileOn 0 -ProfAfterSettle '2.0:30.0' -ExitAfterSettle '34.2' -MaxSeconds 200"
 ```
 
 `run_teleport_run.ps1` 的参数：
@@ -62,13 +64,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <gpu-queue>/queue.ps1 -Run -
 调用时原样透传给 `run_teleport_run.ps1`（不给就用后者自己的默认值）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File <gpu-queue>/queue.ps1 -Run -Owner native-port -What "四段基准 12 轮" -Minutes 300 -Command "& '<repo>\tools\bench\run_benchmarks_all.ps1' -OutRoot 'build/runs/20261211'"
+powershell -NoProfile -ExecutionPolicy Bypass -File D:/gpu-queue/queue.ps1 -Run -Owner native-port -What "四段基准 12 轮" -Minutes 300 -Command "& '<workspace-root>\tools\bench\run_benchmarks_all.ps1' -OutRoot 'build/runs/20261211'"
 ```
 
 WARP 门禁（不带参数时同时编译 `gta6_native` 和 `gta6_platform`）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File <gpu-queue>/queue.ps1 -Run -Owner native-port -What "WARP 75s 门禁" -Minutes 25 -Command "& '<repo>\tools\bench\run_warp_75s_gate.ps1' -Tag handoff"
+powershell -NoProfile -ExecutionPolicy Bypass -File D:/gpu-queue/queue.ps1 -Run -Owner native-port -What "WARP 75s 门禁" -Minutes 25 -Command "& '<workspace-root>\tools\bench\run_warp_75s_gate.ps1' -Tag handoff"
 ```
 
 验收拼图（不碰真卡，纯后处理）：
@@ -140,7 +142,7 @@ python tools\bench\analyze_ar_trace.py build\runs\20261211\lr_ar_r1\ar_trace.tsv
 一批 10 次（5 对：基线 + 优先级，第 2、4 对先跑优先级）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File <gpu-queue>/queue.ps1 -Run -Owner native-port -What "AR 优先级对照 第 1 批" -Minutes 40 -Command "& '<repo>\tools\bench\run_ar_prio_ab.ps1' -Block 1"
+powershell -NoProfile -ExecutionPolicy Bypass -File D:/gpu-queue/queue.ps1 -Run -Owner native-port -What "AR 优先级对照 第 1 批" -Minutes 40 -Command "& '<workspace-root>\tools\bench\run_ar_prio_ab.ps1' -Block 1"
 ```
 
 `run_ar_prio_ab.ps1` 的参数：`-Block <数字>`（写进运行名）、`-OutRoot`（默认和 `run_teleport_run.ps1` 一样）。
@@ -161,7 +163,7 @@ python tools\bench\tally_ar_ab.py build\runs\20261211
 WARP 上验开关是否生效（菜单里就会创建贴图，所以会看到 `DIAG_AR_PRIO first_ok`）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File <gpu-queue>/queue.ps1 -Run -Owner native-port -What "WARP 75s 门禁 prio" -Minutes 25 -Command "& '<repo>\tools\bench\run_warp_75s_gate.ps1' -Tag ar_prio_on -DiagArPrio"
+powershell -NoProfile -ExecutionPolicy Bypass -File D:/gpu-queue/queue.ps1 -Run -Owner native-port -What "WARP 75s 门禁 prio" -Minutes 25 -Command "& '<workspace-root>\tools\bench\run_warp_75s_gate.ps1' -Tag ar_prio_on -DiagArPrio"
 ```
 
 ## 7. 显存账本（只测量）
@@ -174,7 +176,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <gpu-queue>/queue.ps1 -Run -
 `VRAM_LEDGER_SUMMARY`。释放是靠 D3D12 私有数据接口挂的小对象被 Release 时回调，所以不需要在释放路径里改任何东西。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File <gpu-queue>/queue.ps1 -Run -Owner native-port -What "显存账本 客厅 1" -Minutes 8 -Command "& '<repo>\tools\bench\run_teleport_run.ps1' -RunName vl_lr_1 -Teleport living_room -PrintPos 1 -DiagAr 1 -VramLedger 1 -ExitAfterSettle '12' -MaxSeconds 200 -OutRoot 'build/runs/vram_ledger'"
+powershell -NoProfile -ExecutionPolicy Bypass -File D:/gpu-queue/queue.ps1 -Run -Owner native-port -What "显存账本 客厅 1" -Minutes 8 -Command "& '<workspace-root>\tools\bench\run_teleport_run.ps1' -RunName vl_lr_1 -Teleport living_room -PrintPos 1 -DiagAr 1 -VramLedger 1 -ExitAfterSettle '12' -MaxSeconds 200 -OutRoot 'build/runs/vram_ledger'"
 ```
 
 统计（一个或多个运行目录都可以）：
@@ -202,3 +204,31 @@ python tools\bench\analyze_rtas_ledger.py build\runs\rtas_ledger\rl_city_1
 
 每个运行输出 Q1（池）、Q2（池外分类）、Q3（紧缩）三张表，外加两项自检：池+slab+单独建 与 `vram_ledger.tsv` 里的
 `dxr_rtas_local_mb` 相差不超过 1 MB；每个构建/复制目标地址都能归类。缺文件时打印"缺 rtas_ledger.tsv"并继续。
+
+## 9. 新一代确定性驾驶基准套件（Benchmark v2 / 路线 1A）
+
+详见设计文档 [BENCHMARK_V2_1A_DESIGN.md](../../docs/native/BENCHMARK_V2_1A_DESIGN.md)。所有 6 景声明式路线位于 `tools/routes/bench_v2/*.json`（`downtown_night_ave`、`downtown_night_rain`、`bayside_waterfront_dusk`、`peacock_highway_rush`、`vice_beach_day_crowd`、`tropical_jungle_day`），由 `snap_platform.dll` 默认关闭的 `bench_director.rs` 按墙钟时间轨驱动。
+
+完整 6 景主基线（`series_x` 默认画质、`normal` 22 车 / 32 人、`2560×1440 1:1`，经 GPU 队列）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File D:/gpu-queue/queue.ps1 -Run -Owner native-port -Command "powershell -NoProfile -ExecutionPolicy Bypass -File '<workspace-root>\tools\bench\run_benchmark_v2.ps1' -GfxPreset series_x -Intensity normal"
+```
+
+日常发版 2 景快门禁（`downtown_night_rain` + `peacock_highway_rush`）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File D:/gpu-queue/queue.ps1 -Run -Owner native-port -Command "powershell -NoProfile -ExecutionPolicy Bypass -File '<workspace-root>\tools\bench\run_benchmark_v2.ps1' -QuickGate -GfxPreset series_x -Intensity normal"
+```
+
+单景自定义负载（如 `heavy` 36 车 / 55 人，或显式覆盖 `-TrafficN 40 -PedN 60`）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File D:/gpu-queue/queue.ps1 -Run -Owner native-port -Command "powershell -NoProfile -ExecutionPolicy Bypass -File '<workspace-root>\tools\bench\run_benchmark_v2.ps1' -Scenes downtown_night_ave -GfxPreset series_x -Intensity heavy"
+```
+
+跨趟确定性核验（验证 `max_pos_diff <= 0.05 m`、`avg_ms_diff <= 0.20 ms`、`fg_fresh_pso = 0`、`teardown_ok = 1`）：
+
+```powershell
+python tools\bench\aggregate_bench_v2.py --compare-determinism build\runs\runA\downtown_night_ave build\runs\runB\downtown_night_ave
+```

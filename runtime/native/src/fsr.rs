@@ -1205,7 +1205,7 @@ pub unsafe extern "system" fn gta6_native_fsr_destroy(
         if ctx_non_null && !safety::is_submission_frozen() && crate::device::try_gpu().is_some() {
             let fv = crate::device::signal_main_fence();
             if fv > 0 {
-                crate::device::wait_queue_fence_inner(0, fv, false);
+                let _ = crate::device::wait_queue_fence_inner(0, fv, false);
             }
         }
         let res = unsafe { (dll.destroy)(context, mem_cb) };

@@ -17,7 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -92,36 +92,68 @@ struct ProcessMemoryCountersEx {
 
 const JOB_MEMORY_LIMIT_BYTES: usize = 32usize * 1024 * 1024 * 1024;
 const TIGHT_PAGEFILE_WARN_BYTES: u64 = 1536u64 * 1024 * 1024;
+/// Available physical RAM threshold (2.0 GiB) separating genuine physical+commit starvation from
+/// Windows' lazy system-managed pagefile steady state. When `AvailPhys >= 2.0 GiB` (e.g. a 64 GiB
+/// Strix Halo APU with 32 GiB carved to VRAM, leaving 8–10 GiB free physical RAM while
+/// `AvailPageFile` settles at 288–505 MiB with zero allocation failures), Windows intentionally
+/// holds `pagefile.sys` until commit actually presses near zero; only extreme exhaustion
+/// (`< 128 MiB` for 4.0s or `< 64 MiB` for 1.5s) indicates an unexpandable fixed/full-disk limit.
+const AMPLE_PHYS_FOR_PAGEFILE_BYTES: u64 = 2u64 * 1024 * 1024 * 1024;
 const MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES: u64 = 512u64 * 1024 * 1024;
 const MIN_AVAIL_PAGEFILE_CRITICAL_BYTES: u64 = 256u64 * 1024 * 1024;
+const MIN_AVAIL_PAGEFILE_AMPLE_PHYS_EMERGENCY_BYTES: u64 = 128u64 * 1024 * 1024;
+const MIN_AVAIL_PAGEFILE_AMPLE_PHYS_CRITICAL_BYTES: u64 = 64u64 * 1024 * 1024;
+/// Commit-limit growth step (+64 MiB) proving Windows just auto-expanded `pagefile.sys`.
+const PAGEFILE_GROWTH_RESET_BYTES: u64 = 64u64 * 1024 * 1024;
 const COMFORTABLE_PAGEFILE_BYTES: u64 = 4u64 * 1024 * 1024 * 1024;
 const LOW_PHYS_EMERGENCY_BYTES: u64 = 256u64 * 1024 * 1024;
 const LOW_PHYS_DEEP_EMERGENCY_BYTES: u64 = 128u64 * 1024 * 1024;
 
-/// Evaluates host commit/pagefile exhaustion while giving Windows Memory Manager time to
-/// auto-expand a system-managed `pagefile.sys` on 16 GiB PCs (where `ullAvailPageFile` only
-/// reflects the *current* commit limit and routinely dips to ~1.0–1.5 GiB right before Windows
-/// grows the pagefile, even with >5 GiB free physical RAM):
-/// - Critical tier (`< 256 MiB` available commit): trips after `1.5 s` (`3` ticks @ 500 ms).
-/// - Sustained emergency tier (`< 512 MiB` available commit): trips after `4.0 s` (`8` ticks @ 500 ms),
-///   proving Windows could not expand the pagefile (e.g. small fixed pagefile or full system drive).
-/// - `>= 512 MiB` available commit: never trips (pressure monitor & PSO prewarm throttle handle
-///   headroom between `512 MiB` and `2.0 GiB` gracefully without killing the game).
+/// Evaluates host commit/pagefile exhaustion while distinguishing genuine exhaustion from Windows'
+/// lazy system-managed `pagefile.sys` expansion:
+/// - If `total_pagefile` just grew by `>= 64 MiB` since the prior tick, Windows actively expanded
+///   the pagefile: reset streaks immediately so staged expansion is never interrupted mid-grow.
+/// - When physical RAM is genuinely tight (`avail_phys < 2.0 GiB`):
+///     * Critical tier (`< 256 MiB` available commit): trips after `1.5 s` (`3` ticks @ 500 ms).
+///     * Sustained emergency tier (`< 512 MiB` available commit): trips after `4.0 s` (`8` ticks).
+/// - When physical RAM is ample (`avail_phys >= 2.0 GiB`), Windows commonly settles at 256–512 MiB
+///   free commit in steady state without expanding `pagefile.sys` and with zero allocation errors:
+///     * Critical tier (`< 64 MiB` available commit): trips after `1.5 s` (`3` ticks @ 500 ms).
+///     * Sustained emergency tier (`< 128 MiB` available commit): trips after `4.0 s` (`8` ticks),
+///       releasing the 128 MiB `OOM_BALLAST` cleanly before OS commit hits 0 on fixed/full-disk PCs.
 pub(crate) fn eval_pagefile_emergency(
+    avail_phys: u64,
     avail_pagefile: u64,
     total_pagefile: u64,
+    prev_total_pagefile: u64,
     prev_low_streak: u32,
     prev_crit_streak: u32,
 ) -> (u32, u32, bool) {
     if total_pagefile == 0 {
         return (0, 0, false);
     }
-    let next_low = if avail_pagefile < MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES {
+    if prev_total_pagefile > 0
+        && total_pagefile >= prev_total_pagefile.saturating_add(PAGEFILE_GROWTH_RESET_BYTES)
+    {
+        return (0, 0, false);
+    }
+    let (low_floor, crit_floor) = if avail_phys >= AMPLE_PHYS_FOR_PAGEFILE_BYTES {
+        (
+            MIN_AVAIL_PAGEFILE_AMPLE_PHYS_EMERGENCY_BYTES,
+            MIN_AVAIL_PAGEFILE_AMPLE_PHYS_CRITICAL_BYTES,
+        )
+    } else {
+        (
+            MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES,
+            MIN_AVAIL_PAGEFILE_CRITICAL_BYTES,
+        )
+    };
+    let next_low = if avail_pagefile < low_floor {
         prev_low_streak.saturating_add(1)
     } else {
         0
     };
-    let next_crit = if avail_pagefile < MIN_AVAIL_PAGEFILE_CRITICAL_BYTES {
+    let next_crit = if avail_pagefile < crit_floor {
         prev_crit_streak.saturating_add(1)
     } else {
         0
@@ -1077,6 +1109,238 @@ pub fn note_new_tex() {
     NEW_TEX_SINCE_PRESENT.fetch_add(1, Ordering::Relaxed);
 }
 
+pub const CLEAN_EXIT_NONE: u8 = 0;
+pub const CLEAN_EXIT_WATCHDOG_MAX_SECONDS: u8 = 1;
+pub const CLEAN_EXIT_WINDOW_CLOSED: u8 = 2;
+
+static CLEAN_EXIT_REQUEST: AtomicU8 = AtomicU8::new(CLEAN_EXIT_NONE);
+static CLEAN_EXIT_CLAIMED: AtomicBool = AtomicBool::new(false);
+static MAX_SECONDS_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn request_frame_boundary_clean_exit(kind: u8) {
+    let _ = CLEAN_EXIT_REQUEST.compare_exchange(
+        CLEAN_EXIT_NONE,
+        kind,
+        Ordering::SeqCst,
+        Ordering::Acquire,
+    );
+}
+
+#[inline]
+pub fn pending_frame_boundary_clean_exit() -> u8 {
+    CLEAN_EXIT_REQUEST.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn try_claim_clean_exit() -> bool {
+    !CLEAN_EXIT_CLAIMED.swap(true, Ordering::SeqCst)
+}
+
+#[inline]
+pub fn is_clean_exit_claimed() -> bool {
+    CLEAN_EXIT_CLAIMED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn max_seconds_limit() -> Option<u64> {
+    let v = MAX_SECONDS_LIMIT.load(Ordering::Acquire);
+    (v > 0).then_some(v)
+}
+
+/// Parks a RAGE render/submission/worker thread once shutdown has frozen GPU submissions,
+/// preventing premature fence-wait returns from overwriting or freeing GPU-in-flight buffers
+/// while clean exit drains hardware queues and terminates the process.
+#[inline]
+pub fn park_if_submission_frozen() {
+    if is_submission_frozen() {
+        while is_submission_frozen() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Signals a final fence on every registered D3D12 command queue (under each queue's own lock,
+/// bounded) and waits up to `max_wait` total wall-clock time for all submitted GPU work to
+/// complete on hardware. Returns `true` ONLY when every registered queue drained cleanly on a
+/// healthy device (`GetDeviceRemovedReason() == S_OK`).
+///
+/// Must be called AFTER `freeze_submissions_for_clean_exit()` so no new work enters the queues.
+pub fn drain_all_registered_queues_bounded(reason: &str, max_wait: Duration) -> bool {
+    let t0 = Instant::now();
+    let Some(g) = crate::device::try_gpu() else {
+        return true;
+    };
+    if let Err(e) = unsafe { g.device.GetDeviceRemovedReason() } {
+        log_fatal_nonblocking(&format!(
+            "GPU_EXIT_DRAIN[{reason}]: idle=false dev_removed={:#010x} elapsed_ms={:.1}",
+            e.code().0 as u32,
+            t0.elapsed().as_secs_f64() * 1000.0
+        ));
+        return false;
+    }
+
+    let snapshot: Vec<(usize, String, ID3D12CommandQueue, ID3D12Fence)> = {
+        let Some(slots) = queue_registry().slots.try_lock_for(Duration::from_millis(250)) else {
+            log_fatal_nonblocking(&format!(
+                "GPU_EXIT_DRAIN[{reason}]: idle=false registry_lock_timeout=1 elapsed_ms={:.1}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            ));
+            return false;
+        };
+        slots
+            .iter()
+            .enumerate()
+            .map(|(i, q)| (i, q.name.clone(), q.queue.clone(), q.fence.clone()))
+            .collect()
+    };
+    let total = snapshot.len();
+    if total == 0 {
+        return true;
+    }
+
+    let mut targets: Vec<(String, ID3D12Fence, u64)> = Vec::with_capacity(total);
+    let mut lock_miss = 0usize;
+    let mut sig_err = 0usize;
+    for (slot_idx, name, queue, fence) in snapshot {
+        let Some(_ql) = g.try_lock_queue_for(&queue, Duration::from_millis(250)) else {
+            lock_miss += 1;
+            continue;
+        };
+        let next_fv = {
+            let Some(slots) = queue_registry().slots.try_lock_for(Duration::from_millis(100))
+            else {
+                lock_miss += 1;
+                continue;
+            };
+            let Some(q) = slots.get(slot_idx) else {
+                continue;
+            };
+            q.dirty_unflushed.store(false, Ordering::Release);
+            q.dirty_since_ms.store(0, Ordering::Release);
+            q.submitted.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        if unsafe { queue.Signal(&fence, next_fv) }.is_err() {
+            sig_err += 1;
+            continue;
+        }
+        targets.push((name, fence, next_fv));
+    }
+
+    let ev = unsafe {
+        windows_sys::Win32::System::Threading::CreateEventW(
+            std::ptr::null(),
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    let deadline = t0 + max_wait;
+    let mut drained = 0usize;
+    let mut dev_removed = false;
+    let mut stalled_names: Vec<String> = Vec::new();
+    for (name, fence, want) in targets {
+        let cur0 = unsafe { fence.GetCompletedValue() };
+        if cur0 == u64::MAX {
+            dev_removed = true;
+            stalled_names.push(format!("{name}(dev_rem)"));
+            continue;
+        }
+        if cur0 >= want {
+            drained += 1;
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            stalled_names.push(format!("{name}({cur0}/{want})"));
+            continue;
+        }
+        let rem_ms = (deadline - now).as_millis().clamp(1, u32::MAX as u128) as u32;
+        if !ev.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::System::Threading::ResetEvent(ev);
+                if fence
+                    .SetEventOnCompletion(want, windows::Win32::Foundation::HANDLE(ev))
+                    .is_ok()
+                {
+                    let _ = windows_sys::Win32::System::Threading::WaitForSingleObject(ev, rem_ms);
+                }
+            }
+        } else {
+            while Instant::now() < deadline {
+                let c = unsafe { fence.GetCompletedValue() };
+                if c == u64::MAX || c >= want {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let cur1 = unsafe { fence.GetCompletedValue() };
+        if cur1 == u64::MAX {
+            dev_removed = true;
+            stalled_names.push(format!("{name}(dev_rem)"));
+        } else if cur1 >= want {
+            drained += 1;
+        } else {
+            stalled_names.push(format!("{name}({cur1}/{want})"));
+        }
+    }
+    if !ev.is_null() {
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(ev);
+        }
+    }
+
+    let all_idle =
+        !dev_removed && lock_miss == 0 && sig_err == 0 && drained == total && stalled_names.is_empty();
+    let stalled_str = if stalled_names.is_empty() {
+        String::new()
+    } else {
+        format!(" stalled=[{}]", stalled_names.join(","))
+    };
+    log_fatal_nonblocking(&format!(
+        "GPU_EXIT_DRAIN[{reason}]: idle={all_idle} drained={drained}/{total} elapsed_ms={:.1} (lock_miss={lock_miss} sig_err={sig_err} dev_removed={dev_removed}){stalled_str}",
+        t0.elapsed().as_secs_f64() * 1000.0
+    ));
+    all_idle
+}
+
+/// Executes the unified `WATCHDOG_MAX_SECONDS` clean termination sequence, preferably handed off
+/// to the Present thread at an exact frame boundary (`on_present_thread = true`) so cross-queue
+/// `Wait`/`Signal` pairs are never split mid-frame and all GPU queues drain cleanly to idle.
+pub fn run_watchdog_max_seconds_clean_exit(lim: u64, on_present_thread: bool) -> ! {
+    WATCHDOG_EXITING.store(true, Ordering::SeqCst);
+    crate::osd::shutdown();
+    crate::present::drain_video_rec_on_exit();
+    freeze_submissions_for_clean_exit();
+    crate::stutter::flush_on_exit("WATCHDOG_MAX_SECONDS");
+    crate::user_mark::flush_on_exit("WATCHDOG_MAX_SECONDS");
+    crate::mem_stats::on_clean_exit_mem_stats("WATCHDOG_MAX_SECONDS");
+    crate::present::flush_platform_input_on_exit(4);
+    crate::present::dump_timing_frames_tsv_now();
+    let _ = crate::pipeline::flush_disk_cache_bounded(Duration::from_secs(2));
+    crate::pipeline::log_pso_and_com_exit_summary("WATCHDOG_MAX_SECONDS");
+    crate::profile::flush_report_on_exit("reached GTA6_MAX_SECONDS");
+    let (ws, pws, cm, pcm) = process_memory_mib();
+    let fg_tot = crate::pipeline::fg_fresh_pso_summary();
+    if crate::diag_hang::enabled() {
+        log_fatal_nonblocking(&format!(
+            "DIAG_HANG_FINAL_STATS (GTA6_MAX_SECONDS): {}",
+            crate::diag_hang::format_summary()
+        ));
+    }
+    log_fatal_nonblocking(&format!(
+        "WATCHDOG: reached GTA6_MAX_SECONDS={lim}s — clean termination (frame_boundary={on_present_thread}) | {fg_tot} | mem=(ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M)"
+    ));
+    crate::present::log_debug_error_summary("WATCHDOG_MAX_SECONDS");
+    crate::timer_res::shutdown("WATCHDOG_MAX_SECONDS", true);
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    #[allow(unreachable_code)]
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 pub fn is_submission_frozen() -> bool {
     SUBMISSION_FROZEN.load(Ordering::Acquire)
 }
@@ -1204,7 +1468,8 @@ fn dump_dred_full(dev: &ID3D12Device) {
         return;
     }
     use windows::Win32::Graphics::Direct3D12::{
-        ID3D12DeviceRemovedExtendedData, ID3D12DeviceRemovedExtendedData1,
+        D3D12_AUTO_BREADCRUMB_NODE1, ID3D12DeviceRemovedExtendedData,
+        ID3D12DeviceRemovedExtendedData1,
     };
     log_fatal_nonblocking("=== DRED DUMP BEGIN ===");
     unsafe {
@@ -1256,66 +1521,120 @@ fn dump_dred_full(dev: &ID3D12Device) {
             }
             match d1.GetAutoBreadcrumbsOutput1() {
                 Ok(o) => {
-                    let mut node = o.pHeadAutoBreadcrumbNode;
-                    let mut n_nodes = 0u32;
-                    while let Some(n) = node.as_ref() {
+                    // Walk all DRED nodes first and prioritize partially-executed (`0 < done < count`,
+                    // the real hung CL) and Q_DIRECT nodes ahead of blocked/completed compute/copy CLs
+                    // so high node counts never truncate the faulting queue.
+                    let mut all_nodes: Vec<(u8, bool, u32, *const D3D12_AUTO_BREADCRUMB_NODE1)> =
+                        Vec::new();
+                    let mut n_partial = 0u32;
+                    let mut n_unstarted = 0u32;
+                    let mut n_completed = 0u32;
+                    let mut cur = o.pHeadAutoBreadcrumbNode;
+                    while let Some(n) = cur.as_ref() {
                         let done = n.pLastBreadcrumbValue.as_ref().copied();
                         let qname = if !n.pCommandQueueDebugNameW.is_null() {
                             decode_pwstr_opt(n.pCommandQueueDebugNameW)
                         } else {
                             decode_pcstr_opt(n.pCommandQueueDebugNameA)
                         };
-                        let lname = if !n.pCommandListDebugNameW.is_null() {
-                            decode_pwstr_opt(n.pCommandListDebugNameW)
-                        } else {
-                            decode_pcstr_opt(n.pCommandListDebugNameA)
-                        };
-                        let hung_tag = match done {
-                            Some(d) if d < n.BreadcrumbCount => " <<< IN_FLIGHT_HUNG",
-                            _ => "",
-                        };
-                        let mut ops = Vec::new();
-                        if let Some(i) = done && !n.pCommandHistory.is_null() {
-                            let lo = i.saturating_sub(6).max(n.BreadcrumbCount.saturating_sub(65536));
-                            for j in lo..i.saturating_add(6).min(n.BreadcrumbCount) {
-                                let code = (*n.pCommandHistory.add((j % 65536) as usize)).0;
-                                let mark = if j == i { "*" } else { "" };
-                                ops.push(format!("{mark}{j}:{}({code})", dred_op_name(code)));
+                        let tier = match done {
+                            Some(d) if d > 0 && d < n.BreadcrumbCount => {
+                                n_partial += 1;
+                                0u8
                             }
+                            Some(0) if n.BreadcrumbCount > 0 => {
+                                n_unstarted += 1;
+                                1u8
+                            }
+                            None if n.BreadcrumbCount > 0 => {
+                                n_unstarted += 1;
+                                1u8
+                            }
+                            _ => {
+                                n_completed += 1;
+                                2u8
+                            }
+                        };
+                        let is_direct = qname.starts_with("Q_DIRECT");
+                        all_nodes.push((tier, !is_direct, all_nodes.len() as u32, cur));
+                        if all_nodes.len() >= 512 {
+                            break;
                         }
+                        cur = n.pNext;
+                    }
+                    let total_nodes = all_nodes.len();
+                    if total_nodes == 0 {
+                        log_fatal_nonblocking("DRED_BC: 0 AutoBreadcrumb nodes returned");
+                    } else {
                         log_fatal_nonblocking(&format!(
-                            "DRED_BC[{n_nodes}] queue=\"{qname}\"({:?}) list=\"{lname}\"({:?}) completed={done:?}/{}{hung_tag} ops=[{}]",
-                            n.pCommandQueue,
-                            n.pCommandList,
-                            n.BreadcrumbCount,
-                            ops.join(", "),
+                            "DRED_BC_SUMMARY: total={total_nodes} partial_hung={n_partial} not_started={n_unstarted} completed={n_completed}"
                         ));
-                        if n.BreadcrumbContextsCount > 0 && !n.pBreadcrumbContexts.is_null() {
-                            let mut ctx_logged = 0u32;
-                            for ci in 0..n.BreadcrumbContextsCount {
-                                let ctx = &*n.pBreadcrumbContexts.add(ci as usize);
-                                let near = done.is_none_or(|d| ctx.BreadcrumbIndex.abs_diff(d) <= 16);
-                                if near && !ctx.pContextString.is_null() {
-                                    log_fatal_nonblocking(&format!(
-                                        "  DRED_CTX idx={}: \"{}\"",
-                                        ctx.BreadcrumbIndex,
-                                        decode_pwstr_opt(ctx.pContextString),
-                                    ));
-                                    ctx_logged += 1;
-                                    if ctx_logged >= 12 {
-                                        break;
+                        all_nodes.sort_unstable_by_key(|&(tier, non_dir, orig_idx, _)| {
+                            (tier, non_dir, orig_idx)
+                        });
+                        let mut printed = 0usize;
+                        for &(tier, _, orig_idx, ptr) in &all_nodes {
+                            // Always print every partially-executed hung node; cap total at 48.
+                            if tier > 0 && printed >= 48 {
+                                break;
+                            }
+                            let n = &*ptr;
+                            let done = n.pLastBreadcrumbValue.as_ref().copied();
+                            let qname = if !n.pCommandQueueDebugNameW.is_null() {
+                                decode_pwstr_opt(n.pCommandQueueDebugNameW)
+                            } else {
+                                decode_pcstr_opt(n.pCommandQueueDebugNameA)
+                            };
+                            let lname = if !n.pCommandListDebugNameW.is_null() {
+                                decode_pwstr_opt(n.pCommandListDebugNameW)
+                            } else {
+                                decode_pcstr_opt(n.pCommandListDebugNameA)
+                            };
+                            let hung_tag = match tier {
+                                0 => " <<< IN_FLIGHT_HUNG (PARTIAL)",
+                                1 => " <<< NOT_STARTED",
+                                _ => "",
+                            };
+                            let win: u32 = if tier == 0 { 8 } else { 6 };
+                            let mut ops = Vec::new();
+                            if let Some(i) = done && !n.pCommandHistory.is_null() {
+                                let lo = i
+                                    .saturating_sub(win)
+                                    .max(n.BreadcrumbCount.saturating_sub(65536));
+                                for j in lo..i.saturating_add(win).min(n.BreadcrumbCount) {
+                                    let code = (*n.pCommandHistory.add((j % 65536) as usize)).0;
+                                    let mark = if j == i { "*" } else { "" };
+                                    ops.push(format!("{mark}{j}:{}({code})", dred_op_name(code)));
+                                }
+                            }
+                            log_fatal_nonblocking(&format!(
+                                "DRED_BC[{orig_idx}] queue=\"{qname}\"({:?}) list=\"{lname}\"({:?}) completed={done:?}/{}{hung_tag} ops=[{}]",
+                                n.pCommandQueue,
+                                n.pCommandList,
+                                n.BreadcrumbCount,
+                                ops.join(", "),
+                            ));
+                            if n.BreadcrumbContextsCount > 0 && !n.pBreadcrumbContexts.is_null() {
+                                let mut ctx_logged = 0u32;
+                                for ci in 0..n.BreadcrumbContextsCount {
+                                    let ctx = &*n.pBreadcrumbContexts.add(ci as usize);
+                                    let near =
+                                        done.is_none_or(|d| ctx.BreadcrumbIndex.abs_diff(d) <= 16);
+                                    if near && !ctx.pContextString.is_null() {
+                                        log_fatal_nonblocking(&format!(
+                                            "  DRED_CTX idx={}: \"{}\"",
+                                            ctx.BreadcrumbIndex,
+                                            decode_pwstr_opt(ctx.pContextString),
+                                        ));
+                                        ctx_logged += 1;
+                                        if ctx_logged >= 12 {
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            printed += 1;
                         }
-                        n_nodes += 1;
-                        if n_nodes >= 32 {
-                            break;
-                        }
-                        node = n.pNext;
-                    }
-                    if n_nodes == 0 {
-                        log_fatal_nonblocking("DRED_BC: 0 AutoBreadcrumb nodes returned");
                     }
                 }
                 Err(e) => log_fatal_nonblocking(&format!("DRED GetAutoBreadcrumbsOutput1: {e}")),
@@ -1419,7 +1738,9 @@ pub fn format_queues_for_blackbox(allow_com: bool) -> String {
 
 pub fn format_dred_for_blackbox() -> String {
     use std::fmt::Write as _;
-    use windows::Win32::Graphics::Direct3D12::ID3D12DeviceRemovedExtendedData1;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_AUTO_BREADCRUMB_NODE1, ID3D12DeviceRemovedExtendedData1,
+    };
     let Some(dev) = REGISTERED_DEVICE.get() else {
         return "  <device not registered>\n".to_string();
     };
@@ -1436,37 +1757,84 @@ pub fn format_dred_for_blackbox() -> String {
             }
             match d1.GetAutoBreadcrumbsOutput1() {
                 Ok(o) => {
-                    let mut node = o.pHeadAutoBreadcrumbNode;
-                    let mut n_nodes = 0u32;
-                    while let Some(n) = node.as_ref() {
+                    let mut all_nodes: Vec<(u8, bool, u32, *const D3D12_AUTO_BREADCRUMB_NODE1)> =
+                        Vec::new();
+                    let mut n_partial = 0u32;
+                    let mut n_unstarted = 0u32;
+                    let mut n_completed = 0u32;
+                    let mut cur = o.pHeadAutoBreadcrumbNode;
+                    while let Some(n) = cur.as_ref() {
                         let done = n.pLastBreadcrumbValue.as_ref().copied();
                         let qname = if !n.pCommandQueueDebugNameW.is_null() {
                             decode_pwstr_opt(n.pCommandQueueDebugNameW)
                         } else {
                             decode_pcstr_opt(n.pCommandQueueDebugNameA)
                         };
-                        let lname = if !n.pCommandListDebugNameW.is_null() {
-                            decode_pwstr_opt(n.pCommandListDebugNameW)
-                        } else {
-                            decode_pcstr_opt(n.pCommandListDebugNameA)
+                        let tier = match done {
+                            Some(d) if d > 0 && d < n.BreadcrumbCount => {
+                                n_partial += 1;
+                                0u8
+                            }
+                            Some(0) if n.BreadcrumbCount > 0 => {
+                                n_unstarted += 1;
+                                1u8
+                            }
+                            None if n.BreadcrumbCount > 0 => {
+                                n_unstarted += 1;
+                                1u8
+                            }
+                            _ => {
+                                n_completed += 1;
+                                2u8
+                            }
                         };
-                        let hung = match done {
-                            Some(d) if d < n.BreadcrumbCount => " <<< IN_FLIGHT_HUNG",
-                            _ => "",
-                        };
-                        let _ = writeln!(
-                            out,
-                            "  BC[{n_nodes}] queue=\"{qname}\" list=\"{lname}\" completed={done:?}/{}{hung}",
-                            n.BreadcrumbCount
-                        );
-                        n_nodes += 1;
-                        if n_nodes >= 16 {
+                        let is_direct = qname.starts_with("Q_DIRECT");
+                        all_nodes.push((tier, !is_direct, all_nodes.len() as u32, cur));
+                        if all_nodes.len() >= 512 {
                             break;
                         }
-                        node = n.pNext;
+                        cur = n.pNext;
                     }
-                    if n_nodes == 0 {
+                    if all_nodes.is_empty() {
                         out.push_str("  BC: 0 nodes\n");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  BC_SUMMARY: total={} partial_hung={n_partial} not_started={n_unstarted} completed={n_completed}",
+                            all_nodes.len()
+                        );
+                        all_nodes.sort_unstable_by_key(|&(tier, non_dir, orig_idx, _)| {
+                            (tier, non_dir, orig_idx)
+                        });
+                        let mut printed = 0usize;
+                        for &(tier, _, orig_idx, ptr) in &all_nodes {
+                            if tier > 0 && printed >= 24 {
+                                break;
+                            }
+                            let n = &*ptr;
+                            let done = n.pLastBreadcrumbValue.as_ref().copied();
+                            let qname = if !n.pCommandQueueDebugNameW.is_null() {
+                                decode_pwstr_opt(n.pCommandQueueDebugNameW)
+                            } else {
+                                decode_pcstr_opt(n.pCommandQueueDebugNameA)
+                            };
+                            let lname = if !n.pCommandListDebugNameW.is_null() {
+                                decode_pwstr_opt(n.pCommandListDebugNameW)
+                            } else {
+                                decode_pcstr_opt(n.pCommandListDebugNameA)
+                            };
+                            let hung = match tier {
+                                0 => " <<< IN_FLIGHT_HUNG (PARTIAL)",
+                                1 => " <<< NOT_STARTED",
+                                _ => "",
+                            };
+                            let _ = writeln!(
+                                out,
+                                "  BC[{orig_idx}] queue=\"{qname}\" list=\"{lname}\" completed={done:?}/{}{hung}",
+                                n.BreadcrumbCount
+                            );
+                            printed += 1;
+                        }
                     }
                 }
                 Err(e) => {
@@ -2174,15 +2542,20 @@ pub fn capture_completed_queue_fvs() -> Option<AllQueueFvs> {
 }
 
 /// Waits on the dedicated per-queue fence of `slot_id` until `target_fv` completes
-/// (bounded 2000ms timeout; trips DeviceRemoved breaker on `u64::MAX`).
-pub fn wait_queue_slot(slot_id: usize, target_fv: u64) {
-    if target_fv == 0 || is_submission_frozen() {
-        return;
+/// (indefinite native wait; returns `false` only on `DeviceRemoved`, `is_submission_frozen()`,
+/// or unknown slot — callers must not reset command allocators when `false` is returned).
+#[must_use]
+pub fn wait_queue_slot(slot_id: usize, target_fv: u64) -> bool {
+    if target_fv == 0 {
+        return true;
+    }
+    if is_submission_frozen() {
+        return false;
     }
     let (fence, queue_for_flush) = {
         let slots = queue_registry().slots.lock();
         let Some(q) = slots.get(slot_id) else {
-            return;
+            return false;
         };
         let need_flush = target_fv > q.submitted.load(Ordering::Acquire)
             && q.dirty_unflushed.load(Ordering::Acquire);
@@ -2197,10 +2570,10 @@ pub fn wait_queue_slot(slot_id: usize, target_fv: u64) {
     let done = unsafe { fence.GetCompletedValue() };
     if done == u64::MAX {
         trip_device_removed(0x887A_0005u32 as i32, "wait_queue_slot");
-        return;
+        return false;
     }
     if done >= target_fv {
-        return;
+        return true;
     }
     crate::stutter::deep_event(
         crate::stutter::DEV_WAIT_QSLOT_IN,
@@ -2222,51 +2595,18 @@ pub fn wait_queue_slot(slot_id: usize, target_fv: u64) {
         },
     );
     let t_wait = crate::stutter::io_tex_enabled().then(Instant::now);
-    unsafe extern "system" {
-        fn CreateEventW(
-            attrs: *const c_void,
-            manual_reset: i32,
-            initial_state: i32,
-            name: *const u16,
-        ) -> *mut c_void;
-        fn ResetEvent(h_event: *mut c_void) -> i32;
-    }
-    struct TlsEvent(*mut c_void);
-    impl Drop for TlsEvent {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    windows_sys::Win32::Foundation::CloseHandle(self.0);
-                }
-            }
-        }
-    }
-    thread_local! {
-        static WAIT_EVENT: TlsEvent = TlsEvent(unsafe {
-            CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())
-        });
-    }
-    WAIT_EVENT.with(|tev| {
-        if !tev.0.is_null() {
-            unsafe {
-                // Clear any stale signal left by a prior timed-out WaitForSingleObject before
-                // SetEventOnCompletion (D3D12 signals tev.0 immediately inside SetEventOnCompletion
-                // if target_fv is already completed, so ResetEvent first is race-free).
-                let _ = ResetEvent(tev.0);
-                if fence
-                    .SetEventOnCompletion(target_fv, windows::Win32::Foundation::HANDLE(tev.0))
-                    .is_ok()
-                {
-                    windows_sys::Win32::System::Threading::WaitForSingleObject(tev.0, 2000);
-                }
-            }
-        }
-    });
+    let ok = crate::device::wait_fence_until_complete(
+        &fence,
+        target_fv,
+        std::ptr::null_mut(),
+        "wait_queue_slot",
+    );
     if let Some(t0) = t_wait {
         let wus = t0.elapsed().as_micros() as u64;
         crate::stutter::deep_event(crate::stutter::DEV_WAIT_QSLOT_OUT, slot_id as u64, wus);
         crate::stutter::note_cpu_fence_wait_tagged(crate::stutter::FENCE_SRC_QUEUE, wus);
     }
+    ok
 }
 
 /// Pure gate for Thread 2 (`gta6-gpu-watchdog`): once an unhandled SEH crash,
@@ -2285,6 +2625,9 @@ fn spawn_watchdog_thread() {
     let max_secs: Option<u64> = std::env::var("GTA6_MAX_SECONDS")
         .ok()
         .and_then(|s| s.trim().parse().ok());
+    if let Some(lim) = max_secs {
+        MAX_SECONDS_LIMIT.store(lim, Ordering::Release);
+    }
 
     // Thread 1: Lock-free, ZERO-COM hard watchdog (`GTA6_MAX_SECONDS`, `inside_present` 3s,
     // `gpu_wd_thread_blocked` 3s, `no_new_present_loading` 15s, RAM floor).
@@ -2298,6 +2641,7 @@ fn spawn_watchdog_thread() {
             let low_phys_streak = AtomicU32::new(0);
             let low_pf_streak = AtomicU32::new(0);
             let crit_pf_streak = AtomicU32::new(0);
+            let mut prev_total_pf: u64 = 0;
             let mut last_pf_warn_ms: u64 = 0;
             let mut last_slow_log_frame: u64 = 0;
             let mut last_slow_log_ms: u64 = 0;
@@ -2305,32 +2649,31 @@ fn spawn_watchdog_thread() {
                 std::thread::sleep(Duration::from_millis(100));
                 let now_ms = start.elapsed().as_millis() as u64;
 
-                // 1. Hard duration cap
+                // 1. Hard duration cap: prefer handing off to the Present thread at a clean frame
+                //    boundary (so cross-queue Wait/Signal pairs are never cut mid-frame), falling
+                //    back to bounded direct teardown if Present is idle/loading/stalled > 1.5s.
                 if let Some(lim) = max_secs {
                     if now_ms >= lim * 1000 {
-                        freeze_submissions_for_clean_exit();
-                        crate::stutter::flush_on_exit("WATCHDOG_MAX_SECONDS");
-                        crate::user_mark::flush_on_exit("WATCHDOG_MAX_SECONDS");
-                        crate::mem_stats::on_clean_exit_mem_stats("WATCHDOG_MAX_SECONDS");
-                        crate::present::flush_platform_input_on_exit(4);
-                        crate::present::dump_timing_frames_tsv_now();
-                        let _ = crate::pipeline::flush_disk_cache_bounded(Duration::from_secs(2));
-                        crate::pipeline::log_pso_and_com_exit_summary("WATCHDOG_MAX_SECONDS");
-                        crate::profile::flush_report_on_exit("reached GTA6_MAX_SECONDS");
-                        let (ws, pws, cm, pcm) = process_memory_mib();
-                        let fg_tot = crate::pipeline::fg_fresh_pso_summary();
-                        if crate::diag_hang::enabled() {
-                            log_fatal_nonblocking(&format!(
-                                "DIAG_HANG_FINAL_STATS (GTA6_MAX_SECONDS): {}",
-                                crate::diag_hang::format_summary()
-                            ));
+                        WATCHDOG_EXITING.store(true, Ordering::SeqCst);
+                        crate::osd::shutdown();
+                        let pres_active = LAST_PRESENT_FRAME.load(Ordering::Acquire) > 0
+                            && IN_PRESENT_SINCE_MS.load(Ordering::Acquire) == 0;
+                        if pres_active {
+                            request_frame_boundary_clean_exit(CLEAN_EXIT_WATCHDOG_MAX_SECONDS);
+                            let handoff_deadline = Instant::now() + Duration::from_millis(1500);
+                            while !is_clean_exit_claimed() && Instant::now() < handoff_deadline {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
                         }
-                        log_fatal_nonblocking(&format!(
-                            "WATCHDOG: reached GTA6_MAX_SECONDS={lim}s — clean termination | {fg_tot} | mem=(ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M)"
-                        ));
-                        crate::present::log_debug_error_summary("WATCHDOG_MAX_SECONDS");
-                        crate::timer_res::shutdown("WATCHDOG_MAX_SECONDS", true);
-                        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+                        if try_claim_clean_exit() {
+                            run_watchdog_max_seconds_clean_exit(lim, false);
+                        } else {
+                            // Claimed by Present thread (or WM_DESTROY / PROF_AUTO_EXIT); allow
+                            // clean drain + flush to finish, with a hard 8s backstop.
+                            std::thread::sleep(Duration::from_secs(8));
+                            crate::timer_res::shutdown("WATCHDOG_MAX_SECONDS_BACKSTOP", false);
+                            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+                        }
                     }
                 }
 
@@ -2641,11 +2984,16 @@ fn spawn_watchdog_thread() {
                         let explicit_trip = explicit_min_free_ram_bytes()
                             .is_some_and(|floor| ms.ullAvailPhys < floor);
                         let (next_pf_low, next_pf_crit, pf_trip) = eval_pagefile_emergency(
+                            ms.ullAvailPhys,
                             ms.ullAvailPageFile,
                             ms.ullTotalPageFile,
+                            prev_total_pf,
                             low_pf_streak.load(Ordering::Relaxed),
                             crit_pf_streak.load(Ordering::Relaxed),
                         );
+                        if ms.ullTotalPageFile > 0 {
+                            prev_total_pf = ms.ullTotalPageFile;
+                        }
                         low_pf_streak.store(next_pf_low, Ordering::Relaxed);
                         crit_pf_streak.store(next_pf_crit, Ordering::Relaxed);
                         if ms.ullTotalPageFile > 0
@@ -2654,8 +3002,13 @@ fn spawn_watchdog_thread() {
                                 || now_ms.saturating_sub(last_pf_warn_ms) >= 10_000)
                         {
                             last_pf_warn_ms = now_ms.max(1);
+                            let floor_desc = if ms.ullAvailPhys >= AMPLE_PHYS_FOR_PAGEFILE_BYTES {
+                                "<128 MiB x 4.0s or <64 MiB x 1.5s (ample phys)"
+                            } else {
+                                "<512 MiB x 4.0s or <256 MiB x 1.5s (tight phys)"
+                            };
                             log_line(&format!(
-                                "WARN: host commit headroom tight: AvailPageFile={:.2}/{:.2} GiB AvailPhys={:.2} GiB pf_streak=({next_pf_low}/{next_pf_crit}) — waiting for Windows pagefile expansion / native trim (hard floor: <512 MiB x 4.0s or <256 MiB x 1.5s)",
+                                "WARN: host commit headroom tight: AvailPageFile={:.2}/{:.2} GiB AvailPhys={:.2} GiB pf_streak=({next_pf_low}/{next_pf_crit}) — waiting for Windows pagefile expansion / native trim (hard floor: {floor_desc})",
                                 ms.ullAvailPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
                                 ms.ullTotalPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
                                 ms.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -2938,6 +3291,7 @@ fn spawn_prewarm_watchdog() {
             let mut low_phys_streak = 0u32;
             let mut low_pf_streak = 0u32;
             let mut crit_pf_streak = 0u32;
+            let mut prev_total_pf = 0u64;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if WATCHDOG_EXITING.load(Ordering::Acquire) {
@@ -2958,11 +3312,16 @@ fn spawn_prewarm_watchdog() {
                 ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
                 if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
                     let (next_pf_low, next_pf_crit, pf_trip) = eval_pagefile_emergency(
+                        ms.ullAvailPhys,
                         ms.ullAvailPageFile,
                         ms.ullTotalPageFile,
+                        prev_total_pf,
                         low_pf_streak,
                         crit_pf_streak,
                     );
+                    if ms.ullTotalPageFile > 0 {
+                        prev_total_pf = ms.ullTotalPageFile;
+                    }
                     low_pf_streak = next_pf_low;
                     crit_pf_streak = next_pf_crit;
                     let explicit_trip = explicit_floor.is_some_and(|f| ms.ullAvailPhys < f);
@@ -3370,55 +3729,137 @@ mod tests {
         let gib = 1024u64 * 1024 * 1024;
         let mib = 1024u64 * 1024;
         let total_pf_16g = 24 * gib;
+        let total_pf_apu = 42 * gib;
+        let ample_phys = 9 * gib;
+        let tight_phys = 1500 * mib; // < 2.0 GiB
 
-        // Exact player crash reproduction (16 GB RAM, 5.23 GiB free phys, 1.39 GiB free commit
-        // right before Windows auto-expands pagefile.sys): MUST NOT trip even across 100 ticks.
+        // 1. Exact Strix Halo 64 GiB APU player crash reproduction (8.2-9.8 GiB free phys RAM,
+        //    Windows system-managed pagefile settling at 288-505 MiB free commit in steady state):
+        //    MUST NEVER trip even across 100 ticks!
         let (mut low, mut crit) = (0u32, 0u32);
+        for avail_pf in [505 * mib, 484 * mib, 460 * mib, 390 * mib, 343 * mib, 288 * mib, 140 * mib] {
+            for _ in 0..20 {
+                let (nl, nc, trip) = eval_pagefile_emergency(
+                    ample_phys,
+                    avail_pf,
+                    total_pf_apu,
+                    total_pf_apu,
+                    low,
+                    crit,
+                );
+                assert!(!trip, "must not false-trip at avail_pf={} MiB with 9 GiB free phys", avail_pf / mib);
+                assert_eq!((nl, nc), (0, 0));
+                low = nl;
+                crit = nc;
+            }
+        }
+
+        // 2. Exact 16 GB RAM startup reproduction (5.23 GiB free phys, 1.39 GiB free commit):
+        //    MUST NOT trip even across 100 ticks.
+        (low, crit) = (0, 0);
         for _ in 0..100 {
-            let (nl, nc, trip) = eval_pagefile_emergency(1423 * mib, total_pf_16g, low, crit);
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                5355 * mib,
+                1423 * mib,
+                total_pf_16g,
+                total_pf_16g,
+                low,
+                crit,
+            );
             assert!(!trip);
             assert_eq!((nl, nc), (0, 0));
             low = nl;
             crit = nc;
         }
-        // Transient dip to 384 MiB during Windows pagefile expansion (5 ticks = 2.5s), then recovery.
+
+        // 3. Genuine fixed-pagefile / full-disk exhaustion WITH ample physical RAM (9 GiB free):
+        //    - < 128 MiB sustained for 4.0s (8 ticks) MUST trip.
+        (low, crit) = (0, 0);
+        for tick in 1..=8 {
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                ample_phys,
+                100 * mib,
+                total_pf_apu,
+                total_pf_apu,
+                low,
+                crit,
+            );
+            assert_eq!((nl, nc, trip), (tick, 0, tick == 8));
+            low = nl;
+            crit = nc;
+        }
+        //    - < 64 MiB critical (including literal 0 B remaining) trips fast in 1.5s (3 ticks).
+        (low, crit) = (0, 0);
+        for tick in 1..=3 {
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                ample_phys,
+                if tick == 3 { 0 } else { 48 * mib },
+                total_pf_apu,
+                total_pf_apu,
+                low,
+                crit,
+            );
+            assert_eq!((nl, nc, trip), (tick, tick, tick == 3));
+            low = nl;
+            crit = nc;
+        }
+
+        // 4. Active Windows staged pagefile expansion (+1 GiB commit limit) MUST reset streaks!
+        assert_eq!(
+            eval_pagefile_emergency(tight_phys, 200 * mib, 41 * gib, 40 * gib, 7, 2),
+            (0, 0, false)
+        );
+
+        // 5. Genuine tight physical RAM (< 2.0 GiB) + tight pagefile keeps strict 512 / 256 MiB:
+        //    - Transient dip to 384 MiB during expansion (5 ticks = 2.5s), then recovery.
+        (low, crit) = (0, 0);
         for expected in 1..=5 {
-            let (nl, nc, trip) = eval_pagefile_emergency(384 * mib, total_pf_16g, low, crit);
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                tight_phys,
+                384 * mib,
+                total_pf_16g,
+                total_pf_16g,
+                low,
+                crit,
+            );
             assert_eq!((nl, nc, trip), (expected, 0, false));
             low = nl;
             crit = nc;
         }
         assert_eq!(
-            eval_pagefile_emergency(2 * gib, 32 * gib, low, crit),
+            eval_pagefile_emergency(tight_phys, 2 * gib, 32 * gib, total_pf_16g, low, crit),
             (0, 0, false)
         );
-        // Sustained fixed-pagefile exhaustion (< 512 MiB for 4.0s = 8 ticks @ 500ms) MUST trip.
-        low = 0;
-        crit = 0;
+        //    - Sustained < 512 MiB for 4.0s (8 ticks) MUST trip.
+        (low, crit) = (0, 0);
         for tick in 1..=8 {
-            let (nl, nc, trip) = eval_pagefile_emergency(400 * mib, total_pf_16g, low, crit);
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                tight_phys,
+                400 * mib,
+                total_pf_16g,
+                total_pf_16g,
+                low,
+                crit,
+            );
             assert_eq!((nl, nc, trip), (tick, 0, tick == 8));
             low = nl;
             crit = nc;
         }
-        // Critical commit exhaustion (< 256 MiB for 1.5s = 3 ticks @ 500ms) MUST trip fast,
-        // while surviving a 2-tick (1.0s) transient allocation spike.
-        low = 0;
-        crit = 0;
+        //    - Critical < 256 MiB for 1.5s (3 ticks) MUST trip fast while surviving 1.0s spike.
         assert_eq!(
-            eval_pagefile_emergency(200 * mib, total_pf_16g, low, crit),
+            eval_pagefile_emergency(tight_phys, 200 * mib, total_pf_16g, total_pf_16g, 0, 0),
             (1, 1, false)
         );
         assert_eq!(
-            eval_pagefile_emergency(200 * mib, total_pf_16g, 1, 1),
+            eval_pagefile_emergency(tight_phys, 200 * mib, total_pf_16g, total_pf_16g, 1, 1),
             (2, 2, false)
         );
         assert_eq!(
-            eval_pagefile_emergency(200 * mib, total_pf_16g, 2, 2),
+            eval_pagefile_emergency(tight_phys, 200 * mib, total_pf_16g, total_pf_16g, 2, 2),
             (3, 3, true)
         );
-        // Zero total_pagefile (failed/unpopulated struct) must not spuriously trip.
-        assert_eq!(eval_pagefile_emergency(0, 0, 7, 2), (0, 0, false));
+        // 6. Zero total_pagefile (failed/unpopulated struct) must not spuriously trip.
+        assert_eq!(eval_pagefile_emergency(0, 0, 0, 0, 7, 2), (0, 0, false));
     }
 
     #[test]
@@ -3637,5 +4078,53 @@ mod tests {
         assert_eq!(f2[3], 500);
         // Future epoch not yet presented returns None
         assert_eq!(ring.lookup_at_or_newer(21), None);
+    }
+
+    #[test]
+    fn clean_exit_handoff_and_single_claim_semantics() {
+        use std::sync::atomic::Ordering;
+        use super::{
+            CLEAN_EXIT_CLAIMED, CLEAN_EXIT_NONE, CLEAN_EXIT_REQUEST,
+            CLEAN_EXIT_WATCHDOG_MAX_SECONDS, CLEAN_EXIT_WINDOW_CLOSED, is_clean_exit_claimed,
+            pending_frame_boundary_clean_exit, request_frame_boundary_clean_exit,
+            try_claim_clean_exit,
+        };
+        let prev_req = CLEAN_EXIT_REQUEST.swap(CLEAN_EXIT_NONE, Ordering::SeqCst);
+        let prev_clm = CLEAN_EXIT_CLAIMED.swap(false, Ordering::SeqCst);
+        struct Restore(u8, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CLEAN_EXIT_REQUEST.store(self.0, Ordering::SeqCst);
+                CLEAN_EXIT_CLAIMED.store(self.1, Ordering::SeqCst);
+            }
+        }
+        let _r = Restore(prev_req, prev_clm);
+
+        assert_eq!(pending_frame_boundary_clean_exit(), CLEAN_EXIT_NONE);
+        assert!(!is_clean_exit_claimed());
+
+        // First clean-exit request wins and is never overwritten by a later secondary request.
+        request_frame_boundary_clean_exit(CLEAN_EXIT_WATCHDOG_MAX_SECONDS);
+        request_frame_boundary_clean_exit(CLEAN_EXIT_WINDOW_CLOSED);
+        assert_eq!(
+            pending_frame_boundary_clean_exit(),
+            CLEAN_EXIT_WATCHDOG_MAX_SECONDS
+        );
+
+        // Exactly one thread can claim clean-exit execution.
+        assert!(try_claim_clean_exit());
+        assert!(is_clean_exit_claimed());
+        assert!(!try_claim_clean_exit());
+    }
+
+    #[test]
+    fn drain_all_registered_queues_without_device_is_idle() {
+        // Before NativeGpu initializes, draining returns true immediately without blocking.
+        if crate::device::try_gpu().is_none() {
+            assert!(super::drain_all_registered_queues_bounded(
+                "UNIT_TEST",
+                std::time::Duration::from_millis(50)
+            ));
+        }
     }
 }

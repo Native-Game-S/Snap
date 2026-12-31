@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12Resource,
 };
@@ -2643,33 +2643,26 @@ fn poll_dlssg_state(d: &DlssgApi) {
 
 /// Waits for `DLSSGState::inputsProcessingCompletionFence` (if reported by Streamline) before
 /// destroying/resizing tagged `dlssg_ui` / swapchain resources.
-pub fn wait_dlssg_inputs_fence() {
-    if !dlssg_loaded() || safety::is_submission_frozen() {
-        return;
+#[must_use]
+pub fn wait_dlssg_inputs_fence() -> bool {
+    if !dlssg_loaded() {
+        return true;
+    }
+    if safety::is_submission_frozen() {
+        return false;
     }
     let ptr = DLSSG_INPUTS_FENCE_PTR.load(Ordering::Acquire);
     let val = DLSSG_INPUTS_FENCE_VAL.load(Ordering::Acquire);
     if ptr == 0 || val == 0 {
-        return;
+        return true;
     }
-    unsafe {
-        let fence = std::mem::ManuallyDrop::new(ID3D12Fence::from_raw(ptr as *mut c_void));
-        if fence.GetCompletedValue() >= val {
-            return;
-        }
-        let ev = windows_sys::Win32::System::Threading::CreateEventW(
-            std::ptr::null(),
-            0,
-            0,
-            std::ptr::null(),
-        );
-        if !ev.is_null() {
-            if fence.SetEventOnCompletion(val, HANDLE(ev)).is_ok() {
-                windows_sys::Win32::System::Threading::WaitForSingleObject(ev, 2000);
-            }
-            windows_sys::Win32::Foundation::CloseHandle(ev);
-        }
-    }
+    let fence = unsafe { std::mem::ManuallyDrop::new(ID3D12Fence::from_raw(ptr as *mut c_void)) };
+    crate::device::wait_fence_until_complete(
+        &fence,
+        val,
+        std::ptr::null_mut(),
+        "dlssg_inputs_fence",
+    )
 }
 
 /// Stops frame generation and clears all DLSS-G resource tags (including depth/MV) before

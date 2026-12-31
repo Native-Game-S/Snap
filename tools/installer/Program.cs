@@ -1577,6 +1577,42 @@ namespace GTA6Launcher {
                 return packed > 0 ? 0 : 1;
             }
 
+            // Headless lightweight feedback-export mode (keeps latest 2 marks' F9 repro data + snapshots while excluding clip.mp4 bulk and old crash backlog)
+            if (args != null && args.Length >= 2 && string.Equals(args[0], "--export-logs-lite", StringComparison.OrdinalIgnoreCase)) {
+                string rootDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+                string buildDir = (args.Length >= 3 && !string.IsNullOrWhiteSpace(args[2]))
+                    ? args[2]
+                    : LauncherForm.ResolveSavedBuildDir(rootDir);
+                int packed = LauncherForm.ExportLightweightFeedbackZipFiles(buildDir, args[1], false, null, null);
+                Console.WriteLine(string.Format("EXPORT_LITE_OK files={0} zip={1}", packed, args[1]));
+                return packed > 0 ? 0 : 1;
+            }
+
+            // Headless single-mark F9 repro export mode (save snapshot included by default; pass --no-save to omit)
+            if (args != null && args.Length >= 3 && string.Equals(args[0], "--export-f9-repro", StringComparison.OrdinalIgnoreCase)) {
+                string rootDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+                string zipOut = args[1];
+                string markDir = args[2];
+                bool incSave = true;
+                string buildDir = null;
+                for (int ai = 3; ai < args.Length; ai++) {
+                    if (string.Equals(args[ai], "--include-save", StringComparison.OrdinalIgnoreCase)) {
+                        incSave = true;
+                    } else if (string.Equals(args[ai], "--no-save", StringComparison.OrdinalIgnoreCase)) {
+                        incSave = false;
+                    } else if (string.IsNullOrEmpty(buildDir) && !string.IsNullOrWhiteSpace(args[ai])) {
+                        buildDir = args[ai];
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(buildDir)) {
+                    buildDir = LauncherForm.ResolveSavedBuildDir(rootDir);
+                }
+                LauncherForm.F9ReproExportSummary sum;
+                int packed = LauncherForm.ExportF9ReproBundleZipStatic(buildDir, markDir, zipOut, incSave, null, null, out sum);
+                Console.WriteLine(string.Format("EXPORT_F9_REPRO_OK files={0} save={1} zip={2}", packed, sum != null && sum.IncludedSaveSnapshot ? 1 : 0, zipOut));
+                return packed > 0 ? 0 : 1;
+            }
+
             // Headless zero-write space budget preview mode (writes 0 bytes anywhere; safe for isolated user inspection)
             if (args != null) {
                 for (int i = 0; i < args.Length; i++) {
@@ -1939,6 +1975,8 @@ namespace GTA6Launcher {
         private bool _loadingKbmPrefs;
         private double _mouseSensDegPerCount = 0.07;
         private bool _mouseInvertY;
+        private bool _f9ReproRecord = true;
+        private bool _f9ReproIncludeSave = true;
         private bool _spaceSavingInstall = false;
         private readonly bool _cliSpaceSaving;
         private bool _roReuseInstall = false;
@@ -3782,7 +3820,9 @@ namespace GTA6Launcher {
         // Display Resolution Selection + Unified Launcher Prefs + Auto-Update
         // =========================================================================
 
-        internal const string DefaultDisplayMode = "auto";
+        internal const string DefaultDisplayMode = "3840x2160";
+        internal const int DefaultDisplayWidth = 3840;
+        internal const int DefaultDisplayHeight = 2160;
         internal const int MinDisplayWidth = 640;
         internal const int MinDisplayHeight = 360;
         internal const int MaxDisplayWidth = 7680;
@@ -3807,22 +3847,42 @@ namespace GTA6Launcher {
         }
 
         internal static readonly string[] PresetDisplayModes = new string[] {
-            "auto", "1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"
+            "1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"
         };
+
+        internal static bool IsHighRes4kWarningActiveStatic(string displayMode) {
+            string canon;
+            int w, h;
+            string err;
+            if (!TryParseDisplayModeStatic(displayMode, out canon, out w, out h, out err)) {
+                return true;
+            }
+            return w >= DefaultDisplayWidth && h >= DefaultDisplayHeight;
+        }
+
+        internal static void ComputeQuickNon4kTargetStatic(int deskW, int deskH, out int targetW, out int targetH) {
+            int dw = deskW & ~1;
+            int dh = deskH & ~1;
+            if (dw >= MinDisplayWidth && dh >= MinDisplayHeight
+                && dw <= MaxDisplayWidth && dh <= MaxDisplayHeight
+                && (dw < DefaultDisplayWidth || dh < DefaultDisplayHeight)) {
+                targetW = dw;
+                targetH = dh;
+            } else {
+                targetW = 2560;
+                targetH = 1440;
+            }
+        }
 
         internal static bool TryParseDisplayModeStatic(string raw, out string canonical, out int width, out int height, out string error) {
             canonical = DefaultDisplayMode;
-            width = 0;
-            height = 0;
+            width = DefaultDisplayWidth;
+            height = DefaultDisplayHeight;
             error = null;
             if (string.IsNullOrWhiteSpace(raw)) {
                 return true;
             }
             string s = raw.Trim().ToLowerInvariant();
-            if (s == "auto" || s == "desktop" || s == "跟随桌面（自动）" || s == "跟随桌面" ||
-                s == "follow desktop (auto)" || s == "follow desktop") {
-                return true;
-            }
             if (s == "720p") { canonical = "1280x720"; width = 1280; height = 720; return true; }
             if (s == "900p") { canonical = "1600x900"; width = 1600; height = 900; return true; }
             if (s == "1080p") { canonical = "1920x1080"; width = 1920; height = 1080; return true; }
@@ -3881,8 +3941,12 @@ namespace GTA6Launcher {
             string canon;
             int w, h;
             string err;
-            if (!TryParseDisplayModeStatic(canonicalMode, out canon, out w, out h, out err) || canon == DefaultDisplayMode) {
-                return LauncherStrings.F("cfg.disp.hint.auto", deskW, deskH);
+            if (!TryParseDisplayModeStatic(canonicalMode, out canon, out w, out h, out err)) {
+                w = DefaultDisplayWidth;
+                h = DefaultDisplayHeight;
+            }
+            if (w >= DefaultDisplayWidth && h >= DefaultDisplayHeight) {
+                return LauncherStrings.F("cfg.disp.hint.ge", deskW, deskH, w, h);
             }
             if (w >= deskW && h >= deskH) {
                 if (w == deskW && h == deskH) {
@@ -3910,6 +3974,8 @@ namespace GTA6Launcher {
             public bool RoReuseInstall = false;
             public bool AutoBackupSaves = true;
             public bool CrashDiagMode = false;
+            public bool F9ReproRecord = true;
+            public bool F9ReproIncludeSave = true;
         }
 
         internal static LauncherPrefsData ParseLauncherPrefsStatic(string content) {
@@ -3986,7 +4052,30 @@ namespace GTA6Launcher {
                         string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
                         p.CrashDiagMode = false;
                     }
+                } else if (k == "f9_repro_record") {
+                    if (string.Equals(v, "1", StringComparison.Ordinal) ||
+                        string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "on", StringComparison.OrdinalIgnoreCase)) {
+                        p.F9ReproRecord = true;
+                    } else if (string.Equals(v, "0", StringComparison.Ordinal) ||
+                        string.Equals(v, "false", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
+                        p.F9ReproRecord = false;
+                    }
+                } else if (k == "f9_repro_include_save") {
+                    if (string.Equals(v, "1", StringComparison.Ordinal) ||
+                        string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "on", StringComparison.OrdinalIgnoreCase)) {
+                        p.F9ReproIncludeSave = true;
+                    } else if (string.Equals(v, "0", StringComparison.Ordinal) ||
+                        string.Equals(v, "false", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
+                        p.F9ReproIncludeSave = false;
+                    }
                 }
+            }
+            if (!p.F9ReproRecord) {
+                p.F9ReproIncludeSave = false;
             }
             return p;
         }
@@ -4009,6 +4098,8 @@ namespace GTA6Launcher {
             sb.AppendFormat(CultureInfo.InvariantCulture, "ro_reuse_install={0}\n", prefs.RoReuseInstall ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "auto_backup_saves={0}\n", prefs.AutoBackupSaves ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "crash_diag_mode={0}\n", prefs.CrashDiagMode ? 1 : 0);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "f9_repro_record={0}\n", prefs.F9ReproRecord ? 1 : 0);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "f9_repro_include_save={0}\n", (prefs.F9ReproRecord && prefs.F9ReproIncludeSave) ? 1 : 0);
             if (!string.IsNullOrWhiteSpace(prefs.UpdateFeed)) {
                 sb.AppendFormat(CultureInfo.InvariantCulture, "update_feed={0}\n", prefs.UpdateFeed.Trim());
             }
@@ -4102,6 +4193,8 @@ namespace GTA6Launcher {
             _roReuseInstall = _cliRoReuse || p.RoReuseInstall;
             _autoBackupSaves = p.AutoBackupSaves;
             _crashDiagMode = _cliCrashDiag || p.CrashDiagMode;
+            _f9ReproRecord = p.F9ReproRecord;
+            _f9ReproIncludeSave = p.F9ReproRecord && p.F9ReproIncludeSave;
 
             string envLang = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_LANG");
             LauncherLanguagePref loadedLangPref = !string.IsNullOrWhiteSpace(envLang)
@@ -4116,6 +4209,11 @@ namespace GTA6Launcher {
             try {
                 SyncMouseSensUiFromState();
                 if (_chkInvertY != null) _chkInvertY.IsChecked = _mouseInvertY;
+                if (_chkF9Repro != null) _chkF9Repro.IsChecked = _f9ReproRecord;
+                if (_chkF9IncludeSave != null) {
+                    _chkF9IncludeSave.IsChecked = _f9ReproRecord && _f9ReproIncludeSave;
+                    _chkF9IncludeSave.IsEnabled = !_busy && _f9ReproRecord;
+                }
                 if (_chkSpaceSaving != null) _chkSpaceSaving.IsChecked = _spaceSavingInstall;
                 if (_chkRoReuse != null) _chkRoReuse.IsChecked = _roReuseInstall;
                 if (_chkAutoBackupSaves != null) _chkAutoBackupSaves.IsChecked = _autoBackupSaves;
@@ -4183,7 +4281,9 @@ namespace GTA6Launcher {
                 SpaceSavingInstall = _spaceSavingInstall,
                 RoReuseInstall = _roReuseInstall,
                 AutoBackupSaves = _autoBackupSaves,
-                CrashDiagMode = _crashDiagMode
+                CrashDiagMode = _crashDiagMode,
+                F9ReproRecord = _f9ReproRecord,
+                F9ReproIncludeSave = _f9ReproRecord && _f9ReproIncludeSave
             };
             string body = FormatLauncherPrefsStatic(p);
             try {
@@ -4265,6 +4365,45 @@ namespace GTA6Launcher {
             SaveLauncherPrefs();
             RefreshDiskSpace();
             RefreshUiState();
+        }
+
+        private void OnF9ReproUiChanged(object sender, EventArgs e) {
+            if (_loadingKbmPrefs) return;
+            _f9ReproRecord = (_chkF9Repro != null && _chkF9Repro.IsChecked == true);
+            if (!_f9ReproRecord) {
+                _f9ReproIncludeSave = false;
+                if (_chkF9IncludeSave != null) {
+                    bool prev = _loadingKbmPrefs;
+                    _loadingKbmPrefs = true;
+                    try { _chkF9IncludeSave.IsChecked = false; } finally { _loadingKbmPrefs = prev; }
+                }
+            } else {
+                _f9ReproIncludeSave = (_chkF9IncludeSave != null && _chkF9IncludeSave.IsChecked == true);
+            }
+            if (_chkF9IncludeSave != null) {
+                _chkF9IncludeSave.IsEnabled = !_busy && _f9ReproRecord;
+            }
+            SaveLauncherPrefs();
+        }
+
+        internal bool F9ReproRecordValue { get { return _f9ReproRecord; } }
+        internal bool F9ReproIncludeSaveValue { get { return _f9ReproRecord && _f9ReproIncludeSave; } }
+
+        internal void SetF9ReproForTest(bool reproRecord, bool includeSave) {
+            _f9ReproRecord = reproRecord;
+            _f9ReproIncludeSave = reproRecord && includeSave;
+            bool prev = _loadingKbmPrefs;
+            _loadingKbmPrefs = true;
+            try {
+                if (_chkF9Repro != null) _chkF9Repro.IsChecked = _f9ReproRecord;
+                if (_chkF9IncludeSave != null) {
+                    _chkF9IncludeSave.IsChecked = _f9ReproIncludeSave;
+                    _chkF9IncludeSave.IsEnabled = !_busy && _f9ReproRecord;
+                }
+            } finally {
+                _loadingKbmPrefs = prev;
+            }
+            SaveLauncherPrefs();
         }
 
         internal bool RoReuseValue { get { return _roReuseInstall; } }
@@ -4353,7 +4492,7 @@ namespace GTA6Launcher {
                 _displayMode = PresetDisplayModes[idx];
                 SetCustomResVisible(false);
                 if (_lblDisplayHint != null) {
-                    _lblDisplayHint.Foreground = FreezeBrush(ColPlat3);
+                    _lblDisplayHint.Foreground = FreezeBrush(IsHighRes4kWarningActiveStatic(_displayMode) ? Color.FromRgb(255, 222, 130) : ColPlat3);
                     _lblDisplayHint.Text = FormatDisplayModeHintStatic(_displayMode, _deskWidth, _deskHeight);
                 }
                 SaveLauncherPrefs();
@@ -4361,11 +4500,7 @@ namespace GTA6Launcher {
             } else {
                 SetCustomResVisible(true);
                 if (_txtCustomRes != null) {
-                    if (string.IsNullOrWhiteSpace(_txtCustomRes.Text) || string.Equals(_displayMode, DefaultDisplayMode, StringComparison.OrdinalIgnoreCase)) {
-                        _txtCustomRes.Text = _deskWidth + "x" + _deskHeight;
-                    } else {
-                        _txtCustomRes.Text = _displayMode;
-                    }
+                    _txtCustomRes.Text = string.IsNullOrWhiteSpace(_displayMode) ? DefaultDisplayMode : _displayMode;
                     _txtCustomRes.Focus();
                     _txtCustomRes.SelectAll();
                 }
@@ -4373,6 +4508,28 @@ namespace GTA6Launcher {
                     _lblDisplayHint.Foreground = FreezeBrush(ColPlat3);
                     _lblDisplayHint.Text = LauncherStrings.F("cfg.disp.custom_prompt", _displayMode);
                 }
+            }
+        }
+
+        private void OnQuickSwitchNon4kResClicked(object sender, EventArgs e) {
+            if (_busy) return;
+            int qw, qh;
+            ComputeQuickNon4kTargetStatic(_deskWidth, _deskHeight, out qw, out qh);
+            _displayMode = string.Format(CultureInfo.InvariantCulture, "{0}x{1}", qw, qh);
+            _loadingKbmPrefs = true;
+            try {
+                SyncDisplayModeUiFromState();
+            } finally {
+                _loadingKbmPrefs = false;
+            }
+            SaveLauncherPrefs();
+            RefreshHomeTelemetryStrip();
+        }
+
+        private void OnJumpToResolutionConfigClicked(object sender, EventArgs e) {
+            SwitchTab(LauncherTab.Config, true);
+            if (_cmbDisplayMode != null) {
+                _cmbDisplayMode.Focus();
             }
         }
 
@@ -4387,8 +4544,7 @@ namespace GTA6Launcher {
                     _lblDisplayHint.Foreground = FreezeBrush(ColErr);
                     _lblDisplayHint.Text = LauncherStrings.F("cfg.disp.custom_invalid", err, _displayMode);
                 }
-                _txtCustomRes.Text = string.Equals(_displayMode, DefaultDisplayMode, StringComparison.OrdinalIgnoreCase)
-                    ? (_deskWidth + "x" + _deskHeight) : _displayMode;
+                _txtCustomRes.Text = string.IsNullOrWhiteSpace(_displayMode) ? DefaultDisplayMode : _displayMode;
                 return;
             }
             _displayMode = canon;
@@ -7721,6 +7877,7 @@ namespace GTA6Launcher {
             if (_cmbDisplayMode != null) _cmbDisplayMode.IsEnabled = !_busy;
             if (_txtCustomRes != null) _txtCustomRes.IsEnabled = !_busy;
             if (_btnApplyCustomRes != null) _btnApplyCustomRes.IsEnabled = !_busy;
+            if (_btnHome4kQuickSwitch != null) _btnHome4kQuickSwitch.IsEnabled = !_busy;
             if (_chkSpaceSaving != null) _chkSpaceSaving.IsEnabled = !_busy;
             if (_chkRoReuse != null) _chkRoReuse.IsEnabled = !_busy;
             if (_chkCrashDiagMode != null) _chkCrashDiagMode.IsEnabled = !_busy;
@@ -7729,6 +7886,8 @@ namespace GTA6Launcher {
             if (_btnRestoreSaves != null) _btnRestoreSaves.IsEnabled = !_busy;
             if (_btnOpenVault != null) _btnOpenVault.IsEnabled = true;
             if (_btnHomeRestoreSaves != null) _btnHomeRestoreSaves.IsEnabled = !_busy && _outputValid;
+            if (_chkF9Repro != null) _chkF9Repro.IsEnabled = !_busy;
+            if (_chkF9IncludeSave != null) _chkF9IncludeSave.IsEnabled = !_busy && _f9ReproRecord;
             if (_btnRoRevert != null) {
                 bool canRevert = !_busy && !string.IsNullOrEmpty(_buildDir) && HasActiveRoReuseManifestStatic(_buildDir);
                 _btnRoRevert.Visibility = canRevert ? Visibility.Visible : Visibility.Collapsed;
@@ -7741,6 +7900,8 @@ namespace GTA6Launcher {
                 _btnApplyUpdate.IsEnabled = hasStaged && !_busy && !_updateInProgress;
             }
             _btnExportLogs.IsEnabled = true;
+            if (_btnExportRepro != null) _btnExportRepro.IsEnabled = true;
+            if (_btnLogExportRepro != null) _btnLogExportRepro.IsEnabled = true;
 
             if (_busy) {
                 _btnConvert.IsEnabled = false;
@@ -10249,7 +10410,9 @@ namespace GTA6Launcher {
             bool mouseInvertY,
             string sessionDir,
             string sourceRoDir = null,
-            bool crashDiagMode = false)
+            bool crashDiagMode = false,
+            bool f9ReproRecord = true,
+            bool f9IncludeSave = true)
         {
             if (setEnv == null) return;
             setEnv("GTA6_ASSETS_DIR", assetsDir ?? "");
@@ -10274,6 +10437,8 @@ namespace GTA6Launcher {
                 setEnv("GTA6_RECORD_PSO_MANIFEST", "0");
                 setEnv("GTA6_STUTTER_LOG", "0");
                 setEnv("GTA6_USER_MARK", "0");
+                setEnv("GTA6_F9_REPRO", "0");
+                setEnv("GTA6_F9_INCLUDE_SAVE", "0");
             } else {
                 ApplyDisplayLaunchEnvStatic(setEnv, displayMode);
                 ApplyKbmLaunchEnvStatic(setEnv, mouseSensDegPerCount, mouseInvertY);
@@ -10281,6 +10446,8 @@ namespace GTA6Launcher {
                 setEnv("GTA6_STUTTER_LOG", "1");
                 setEnv("GTA6_STUTTER_MS", "50");
                 setEnv("GTA6_USER_MARK", "1");
+                setEnv("GTA6_F9_REPRO", f9ReproRecord ? "1" : "0");
+                setEnv("GTA6_F9_INCLUDE_SAVE", (f9ReproRecord && f9IncludeSave) ? "1" : "0");
                 if (!string.IsNullOrEmpty(sessionDir)) {
                     setEnv("GTA6_USER_MARK_DIR", sessionDir);
                 }
@@ -10652,7 +10819,9 @@ namespace GTA6Launcher {
                 _mouseInvertY,
                 sessionDir,
                 resolvedSourceRoDir,
-                _crashDiagMode);
+                _crashDiagMode,
+                _f9ReproRecord,
+                _f9ReproRecord && _f9ReproIncludeSave);
 
             DateTime launchUtc = DateTime.UtcNow.AddSeconds(-2);
             int exitCode = 0;
@@ -11015,6 +11184,1090 @@ namespace GTA6Launcher {
             return w + "x" + h;
         }
 
+        internal sealed class F9MarkCandidate {
+            public string SessionName;
+            public string MarkName;
+            public string MarkDir;
+            public DateTime LastWriteUtc;
+            public bool IsFromLatestSession;
+            public bool HasInputTrace;
+            public bool HasReplayJson;
+            public bool HasSaveSnapshot;
+            public bool HasClipMp4;
+            public long TotalBytes;
+            public long SaveBytes;
+
+            public string SessionTimeDisplay {
+                get { return FormatSessionTimestampStatic(SessionName, LastWriteUtc); }
+            }
+
+            public string DisplayLabel {
+                get {
+                    double mb = TotalBytes / (1024.0 * 1024.0);
+                    string tags = (HasInputTrace ? "+input" : "")
+                        + (HasReplayJson ? "+replay" : "")
+                        + (HasSaveSnapshot ? "+save" : "")
+                        + (HasClipMp4 ? "+clip" : "");
+                    if (string.IsNullOrEmpty(tags)) tags = "basic";
+                    string key = IsFromLatestSession ? "msg.export_repro.item_fmt" : "msg.export_repro.item_fmt_earlier";
+                    return LauncherStrings.F(key, SessionTimeDisplay, MarkName, mb, tags.TrimStart('+'));
+                }
+            }
+        }
+
+        internal sealed class F9ReproExportSummary {
+            public int FilesPacked;
+            public bool IncludedInputTrace;
+            public bool IncludedReplayJson;
+            public bool IncludedSaveSnapshot;
+            public bool MarkMatchesLatestSession;
+            public bool IncludedLatestSessionLogs;
+            public bool IncludedLatestSessionCrashArtifacts;
+            public string MarkSessionName;
+            public string LatestSessionName;
+            public long ZipBytes;
+        }
+
+        private static bool PathsEqualIgnoreCase(string pathA, string pathB) {
+            if (string.IsNullOrEmpty(pathA) || string.IsNullOrEmpty(pathB)) return false;
+            try {
+                string normA = Path.GetFullPath(pathA).TrimEnd('\\', '/');
+                string normB = Path.GetFullPath(pathB).TrimEnd('\\', '/');
+                return string.Equals(normA, normB, StringComparison.OrdinalIgnoreCase);
+            } catch {
+                return string.Equals(pathA.TrimEnd('\\', '/'), pathB.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        internal static bool TryParseSessionNameTimestampStatic(string sessionName, out DateTime localTime, out int suffix) {
+            localTime = DateTime.MinValue;
+            suffix = 0;
+            if (string.IsNullOrEmpty(sessionName)) return false;
+            if (!sessionName.StartsWith("session_", StringComparison.OrdinalIgnoreCase)) return false;
+            // Expected format: session_YYYYMMDD_HHMMSS or session_YYYYMMDD_HHMMSS_N
+            if (sessionName.Length < 23) return false;
+            string tsPart = sessionName.Substring(8, 15);
+            if (!DateTime.TryParseExact(tsPart, "yyyyMMdd_HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out localTime)) {
+                return false;
+            }
+            if (sessionName.Length > 23) {
+                if (sessionName[23] != '_') return false;
+                if (!int.TryParse(sessionName.Substring(24), NumberStyles.Integer, CultureInfo.InvariantCulture, out suffix)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        internal static string FormatSessionTimestampStatic(string sessionName, DateTime fallbackUtc) {
+            DateTime localDt;
+            int suffix;
+            if (TryParseSessionNameTimestampStatic(sessionName, out localDt, out suffix)) {
+                string s = localDt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                if (suffix > 0) s += " #" + suffix.ToString(CultureInfo.InvariantCulture);
+                return s;
+            }
+            if (fallbackUtc != DateTime.MinValue) {
+                return fallbackUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+            }
+            return sessionName ?? "";
+        }
+
+        private static int CompareSessionDirsNewestFirst(string a, string b) {
+            string nameA = !string.IsNullOrEmpty(a) ? Path.GetFileName(a.TrimEnd('\\', '/')) : "";
+            string nameB = !string.IsNullOrEmpty(b) ? Path.GetFileName(b.TrimEnd('\\', '/')) : "";
+            DateTime dtA, dtB;
+            int sufA, sufB;
+            bool okA = TryParseSessionNameTimestampStatic(nameA, out dtA, out sufA);
+            bool okB = TryParseSessionNameTimestampStatic(nameB, out dtB, out sufB);
+            if (okA && okB) {
+                int cmp = dtB.CompareTo(dtA);
+                if (cmp != 0) return cmp;
+                cmp = sufB.CompareTo(sufA);
+                if (cmp != 0) return cmp;
+            } else {
+                DateTime mtA = DateTime.MinValue;
+                DateTime mtB = DateTime.MinValue;
+                try { if (!string.IsNullOrEmpty(a)) mtA = Directory.GetLastWriteTimeUtc(a); } catch { }
+                try { if (!string.IsNullOrEmpty(b)) mtB = Directory.GetLastWriteTimeUtc(b); } catch { }
+                int cmp = mtB.CompareTo(mtA);
+                if (cmp != 0) return cmp;
+            }
+            return string.Compare(nameB, nameA, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool TryParseEmbeddedTimestampTag(string fileName, out DateTime tagTime) {
+            tagTime = DateTime.MinValue;
+            if (string.IsNullOrEmpty(fileName) || fileName.Length < 15) return false;
+            for (int i = 0; i + 15 <= fileName.Length; i++) {
+                if (fileName[i + 8] != '-') continue;
+                bool digitsOk = true;
+                for (int k = 0; k < 15; k++) {
+                    if (k == 8) continue;
+                    char c = fileName[i + k];
+                    if (c < '0' || c > '9') {
+                        digitsOk = false;
+                        break;
+                    }
+                }
+                if (!digitsOk) continue;
+                string sub = fileName.Substring(i, 15);
+                if (DateTime.TryParseExact(sub, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out tagTime)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsAuxEnvSnapshot(string filePath) {
+            string fn = Path.GetFileName(filePath) ?? "";
+            return fn.StartsWith("env_snapshot_prewarm", StringComparison.OrdinalIgnoreCase)
+                || fn.StartsWith("env_snapshot_selfcheck", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static int CompareDiagnosticFilesNewestFirst(string pathA, string pathB) {
+            string nameA = Path.GetFileName(pathA) ?? "";
+            string nameB = Path.GetFileName(pathB) ?? "";
+            DateTime tagA, tagB;
+            if (TryParseEmbeddedTimestampTag(nameA, out tagA) && TryParseEmbeddedTimestampTag(nameB, out tagB)) {
+                int tagCmp = tagB.CompareTo(tagA);
+                if (tagCmp != 0) return tagCmp;
+            }
+            DateTime mtA = DateTime.MinValue;
+            DateTime mtB = DateTime.MinValue;
+            try { mtA = File.GetLastWriteTimeUtc(pathA); } catch { }
+            try { mtB = File.GetLastWriteTimeUtc(pathB); } catch { }
+            int mtCmp = mtB.CompareTo(mtA);
+            if (mtCmp != 0) return mtCmp;
+            return string.Compare(nameB, nameA, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static int CompareEnvSnapshotFilesNewestFirst(string pathA, string pathB) {
+            bool auxA = IsAuxEnvSnapshot(pathA);
+            bool auxB = IsAuxEnvSnapshot(pathB);
+            if (auxA != auxB) return auxA ? 1 : -1;
+            return CompareDiagnosticFilesNewestFirst(pathA, pathB);
+        }
+
+        private static bool AreFilesContentEqual(string pathA, string pathB) {
+            if (!File.Exists(pathA) || !File.Exists(pathB)) return false;
+            try {
+                var fiA = new FileInfo(pathA);
+                var fiB = new FileInfo(pathB);
+                if (fiA.Length != fiB.Length) return false;
+                if (fiA.Length == 0) return true;
+                byte[] bufA = new byte[65536];
+                byte[] bufB = new byte[65536];
+                using (var fsA = new FileStream(pathA, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var fsB = new FileStream(pathB, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                    while (true) {
+                        int nA = fsA.Read(bufA, 0, bufA.Length);
+                        int nB = fsB.Read(bufB, 0, bufB.Length);
+                        if (nA != nB) return false;
+                        if (nA == 0) return true;
+                        for (int i = 0; i < nA; i++) {
+                            if (bufA[i] != bufB[i]) return false;
+                        }
+                    }
+                }
+            } catch {
+                return false;
+            }
+        }
+
+        private static DateTime GetDirLatestFileWriteUtc(string dir) {
+            DateTime latest = DateTime.MinValue;
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return latest;
+            try {
+                foreach (string f in Directory.GetFiles(dir, "*", SearchOption.TopDirectoryOnly)) {
+                    try {
+                        DateTime mt = File.GetLastWriteTimeUtc(f);
+                        if (mt > latest) latest = mt;
+                    } catch { }
+                }
+            } catch { }
+            return latest;
+        }
+
+        private static HashSet<string> CollectArchivedDiagnosticNamesFromOtherSessions(
+            string buildDir,
+            string excludedSessionDir,
+            bool onlyOlderThanExcluded)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(buildDir)) return names;
+            string playtestsDir = Path.Combine(buildDir, "playtests");
+            if (!Directory.Exists(playtestsDir)) return names;
+            string[] sessDirs;
+            try { sessDirs = Directory.GetDirectories(playtestsDir, "session_*", SearchOption.TopDirectoryOnly); } catch { return names; }
+            string[] pats = new string[] { "env_snapshot*.txt", "blackbox_*.txt", "crash-*.dmp", "*.crash.log" };
+            foreach (string sDir in sessDirs) {
+                if (!string.IsNullOrEmpty(excludedSessionDir) && PathsEqualIgnoreCase(sDir, excludedSessionDir)) continue;
+                if (onlyOlderThanExcluded && !string.IsNullOrEmpty(excludedSessionDir)) {
+                    // CompareSessionDirsNewestFirst(a, b) > 0 means a is OLDER than b
+                    if (CompareSessionDirsNewestFirst(sDir, excludedSessionDir) <= 0) continue;
+                }
+                string sLogs = Path.Combine(sDir, "logs");
+                if (!Directory.Exists(sLogs)) continue;
+                foreach (string pat in pats) {
+                    try {
+                        foreach (string f in Directory.GetFiles(sLogs, pat, SearchOption.TopDirectoryOnly)) {
+                            names.Add(Path.GetFileName(f));
+                        }
+                    } catch { }
+                }
+            }
+            return names;
+        }
+
+        internal static bool IsSessionMatchingLatestStatic(string buildDir, string sessDir, out string newestSessionDir) {
+            newestSessionDir = null;
+            if (string.IsNullOrEmpty(buildDir) || !Directory.Exists(buildDir)) return true;
+
+            string playtestsDir = Path.Combine(buildDir, "playtests");
+            if (Directory.Exists(playtestsDir)) {
+                string[] sessDirs = null;
+                try { sessDirs = Directory.GetDirectories(playtestsDir, "session_*", SearchOption.TopDirectoryOnly); } catch { }
+                if (sessDirs != null && sessDirs.Length > 0) {
+                    Array.Sort(sessDirs, CompareSessionDirsNewestFirst);
+                    newestSessionDir = sessDirs[0];
+                    if (!string.IsNullOrEmpty(sessDir)
+                        && !PathsEqualIgnoreCase(newestSessionDir, sessDir)
+                        && CompareSessionDirsNewestFirst(newestSessionDir, sessDir) < 0)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(sessDir)) return true;
+            string sessLogsDir = Path.Combine(sessDir, "logs");
+            if (!Directory.Exists(sessLogsDir)) return true;
+
+            // Signal 2a: core log files in buildDir differ in content from sessDir/logs/
+            foreach (string fn in new string[] { "snap_native.log", "snap.log" }) {
+                string sessFile = Path.Combine(sessLogsDir, fn);
+                string buildFile = Path.Combine(buildDir, fn);
+                if (File.Exists(sessFile) && File.Exists(buildFile) && !AreFilesContentEqual(sessFile, buildFile)) {
+                    return false;
+                }
+            }
+
+            string sessName = Path.GetFileName(sessDir.TrimEnd('\\', '/'));
+            DateTime sessStartLocal;
+            int sessSuffix;
+            bool hasSessStart = TryParseSessionNameTimestampStatic(sessName, out sessStartLocal, out sessSuffix);
+            bool sessHasCoreLogs = File.Exists(Path.Combine(sessLogsDir, "snap_native.log"))
+                || File.Exists(Path.Combine(sessLogsDir, "snap.log"));
+            DateTime sessLogsLatestUtc = GetDirLatestFileWriteUtc(sessLogsDir);
+
+            // Signal 2b: buildDir has a newer gameplay env_snapshot*.txt not present in sessDir/logs/
+            var buildEnvs = new List<string>();
+            try {
+                foreach (string f in Directory.GetFiles(buildDir, "env_snapshot*.txt", SearchOption.TopDirectoryOnly)) {
+                    if (!IsAuxEnvSnapshot(f)) buildEnvs.Add(f);
+                }
+            } catch { }
+            if (buildEnvs.Count > 0) {
+                buildEnvs.Sort(CompareDiagnosticFilesNewestFirst);
+                string newestBuildEnv = buildEnvs[0];
+                string newestBuildEnvName = Path.GetFileName(newestBuildEnv);
+                if (!File.Exists(Path.Combine(sessLogsDir, newestBuildEnvName))) {
+                    var sessEnvs = new List<string>();
+                    try {
+                        foreach (string f in Directory.GetFiles(sessLogsDir, "env_snapshot*.txt", SearchOption.TopDirectoryOnly)) {
+                            if (!IsAuxEnvSnapshot(f)) sessEnvs.Add(f);
+                        }
+                    } catch { }
+                    if (sessEnvs.Count > 0) {
+                        sessEnvs.Sort(CompareDiagnosticFilesNewestFirst);
+                        if (CompareDiagnosticFilesNewestFirst(newestBuildEnv, sessEnvs[0]) < 0) {
+                            return false;
+                        }
+                    } else if (sessHasCoreLogs) {
+                        DateTime envTag;
+                        if (hasSessStart && TryParseEmbeddedTimestampTag(newestBuildEnvName, out envTag)) {
+                            if (envTag > sessStartLocal.AddMinutes(2)) return false;
+                        } else if (sessLogsLatestUtc != DateTime.MinValue) {
+                            try {
+                                if (File.GetLastWriteTimeUtc(newestBuildEnv) > sessLogsLatestUtc.AddSeconds(2)) return false;
+                            } catch { }
+                        }
+                    }
+                }
+            }
+
+            // Signal 2c: buildDir has a newer blackbox_*.txt or crash-*.dmp not archived in sessDir/logs/
+            HashSet<string> olderSessionNames = null;
+            foreach (string pat in new string[] { "blackbox_*.txt", "crash-*.dmp" }) {
+                string[] buildMatches = null;
+                try { buildMatches = Directory.GetFiles(buildDir, pat, SearchOption.TopDirectoryOnly); } catch { }
+                if (buildMatches == null || buildMatches.Length == 0) continue;
+                Array.Sort(buildMatches, CompareDiagnosticFilesNewestFirst);
+                string newestBuildFile = buildMatches[0];
+                string newestBuildName = Path.GetFileName(newestBuildFile);
+                if (File.Exists(Path.Combine(sessLogsDir, newestBuildName))) continue;
+
+                string[] sessMatches = null;
+                try { sessMatches = Directory.GetFiles(sessLogsDir, pat, SearchOption.TopDirectoryOnly); } catch { }
+                if (sessMatches != null && sessMatches.Length > 0) {
+                    Array.Sort(sessMatches, CompareDiagnosticFilesNewestFirst);
+                    if (CompareDiagnosticFilesNewestFirst(newestBuildFile, sessMatches[0]) < 0) {
+                        return false;
+                    }
+                } else if (sessHasCoreLogs) {
+                    if (olderSessionNames == null) {
+                        olderSessionNames = CollectArchivedDiagnosticNamesFromOtherSessions(buildDir, sessDir, true);
+                    }
+                    if (olderSessionNames.Contains(newestBuildName)) continue;
+                    DateTime fTag;
+                    if (hasSessStart && TryParseEmbeddedTimestampTag(newestBuildName, out fTag)) {
+                        if (fTag >= sessStartLocal) return false;
+                    } else if (sessLogsLatestUtc != DateTime.MinValue) {
+                        try {
+                            if (File.GetLastWriteTimeUtc(newestBuildFile) > sessLogsLatestUtc.AddSeconds(2)) return false;
+                        } catch { }
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        internal static List<F9MarkCandidate> ListF9MarkCandidatesStatic(string buildDir) {
+            var list = new List<F9MarkCandidate>();
+            if (string.IsNullOrEmpty(buildDir)) return list;
+            string playtestsDir = Path.Combine(buildDir, "playtests");
+            if (!Directory.Exists(playtestsDir)) return list;
+            string[] sessDirs;
+            try { sessDirs = Directory.GetDirectories(playtestsDir, "session_*", SearchOption.TopDirectoryOnly); } catch { return list; }
+            var sessionIsLatestCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (string sessDir in sessDirs) {
+                string sessName = Path.GetFileName(sessDir);
+                string[] markDirs;
+                try { markDirs = Directory.GetDirectories(sessDir, "mark_*", SearchOption.TopDirectoryOnly); } catch { continue; }
+                bool sessIsLatest;
+                if (!sessionIsLatestCache.TryGetValue(sessDir, out sessIsLatest)) {
+                    string unusedNewest;
+                    sessIsLatest = IsSessionMatchingLatestStatic(buildDir, sessDir, out unusedNewest);
+                    sessionIsLatestCache[sessDir] = sessIsLatest;
+                }
+                foreach (string mDir in markDirs) {
+                    string mName = Path.GetFileName(mDir);
+                    DateTime mtime;
+                    try { mtime = Directory.GetLastWriteTimeUtc(mDir); } catch { mtime = DateTime.MinValue; }
+                    long totalBytes = 0;
+                    long saveBytes = 0;
+                    try {
+                        foreach (string f in Directory.GetFiles(mDir, "*", SearchOption.TopDirectoryOnly)) {
+                            try { totalBytes += new FileInfo(f).Length; } catch { }
+                        }
+                        string sDir = Path.Combine(mDir, "save");
+                        if (Directory.Exists(sDir)) {
+                            foreach (string sf in Directory.GetFiles(sDir, "*", SearchOption.TopDirectoryOnly)) {
+                                try {
+                                    long sz = new FileInfo(sf).Length;
+                                    saveBytes += sz;
+                                    totalBytes += sz;
+                                } catch { }
+                            }
+                        }
+                    } catch { }
+                    string savPath = Path.Combine(mDir, "save", "slot.sav");
+                    string hdrPath = Path.Combine(mDir, "save", "slot.hdr");
+                    list.Add(new F9MarkCandidate {
+                        SessionName = sessName,
+                        MarkName = mName,
+                        MarkDir = mDir,
+                        LastWriteUtc = mtime,
+                        IsFromLatestSession = sessIsLatest,
+                        HasInputTrace = File.Exists(Path.Combine(mDir, "input_trace.bin")),
+                        HasReplayJson = File.Exists(Path.Combine(mDir, "replay.json")),
+                        HasSaveSnapshot = File.Exists(savPath) && File.Exists(hdrPath),
+                        HasClipMp4 = File.Exists(Path.Combine(mDir, "clip.mp4")),
+                        TotalBytes = totalBytes,
+                        SaveBytes = saveBytes
+                    });
+                }
+            }
+            list.Sort(delegate(F9MarkCandidate a, F9MarkCandidate b) {
+                int cmp = b.LastWriteUtc.CompareTo(a.LastWriteUtc);
+                if (cmp != 0) return cmp;
+                return string.Compare(b.SessionName + "/" + b.MarkName, a.SessionName + "/" + a.MarkName, StringComparison.OrdinalIgnoreCase);
+            });
+            return list;
+        }
+
+        private static int WriteFeedbackZipEntries(
+            string zipPath,
+            List<KeyValuePair<string, string>> filesToPack,
+            bool addFallbackLog,
+            string fallbackLauncherLogText)
+        {
+            if (filesToPack.Count == 0 && !addFallbackLog) {
+                return 0;
+            }
+            string zipDir = Path.GetDirectoryName(zipPath);
+            if (!string.IsNullOrEmpty(zipDir)) Directory.CreateDirectory(zipDir);
+            if (File.Exists(zipPath)) File.Delete(zipPath);
+
+            using (var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create)) {
+                foreach (var kv in filesToPack) {
+                    bool preCompressed = kv.Key.EndsWith(".png", StringComparison.OrdinalIgnoreCase)
+                        || kv.Key.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase);
+                    var entry = archive.CreateEntry(
+                        kv.Key,
+                        preCompressed ? CompressionLevel.NoCompression : CompressionLevel.Optimal);
+                    using (var src = new FileStream(kv.Value, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var dst = entry.Open()) {
+                        src.CopyTo(dst);
+                    }
+                }
+                if (addFallbackLog) {
+                    var entry = archive.CreateEntry("launcher.log", CompressionLevel.Optimal);
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(fallbackLauncherLogText);
+                    using (var dst = entry.Open()) {
+                        dst.Write(bytes, 0, bytes.Length);
+                    }
+                }
+            }
+            return filesToPack.Count + (addFallbackLog ? 1 : 0);
+        }
+
+        /// Tier-1 Feedback Export (default for player "Export Logs" button & --export-logs-lite).
+        /// Targets compact size by keeping latest session logs, at most 1 newest crash dump (<=16 MiB),
+        /// latest 2 blackboxes/env snapshots, latest 2 F9 marks' telemetry + F9 repro data
+        /// (input_trace.bin, replay.json, mark-scoped save/slot*.sav+.hdr) + up to 2 frame.png (<=16 MiB).
+        /// Excludes clip.mp4 bulk, old multi-day crash backlogs, and never touches player `<build>/saves/`.
+        internal static int ExportLightweightFeedbackZipFiles(
+            string buildDir,
+            string zipPath,
+            bool collectWer,
+            Action<string> logFn,
+            string fallbackLauncherLogText)
+        {
+            if (collectWer && !string.IsNullOrEmpty(buildDir) && Directory.Exists(buildDir)) {
+                CollectWerEventsStatic(DateTime.UtcNow.AddHours(-2), Path.Combine(buildDir, "wer_events.txt"), logFn);
+            }
+            string[] allowedExact = new string[] {
+                "launcher.log", "snap_native.log", "snap_native_prewarm.log", "snap_native_selfcheck.log", "snap.log",
+                "pso_prewarm.log", "pso_selfcheck_standalone.log",
+                "stutter_frame_times.tsv", "frame_times_3d.tsv", "gfx_pso_manifest.tsv",
+                "wer_events.txt", "version.txt"
+            };
+            var filesToPack = new List<KeyValuePair<string, string>>();
+            var packedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool hasLauncherLog = false;
+
+            if (!string.IsNullOrEmpty(buildDir) && Directory.Exists(buildDir)) {
+                foreach (string fn in allowedExact) {
+                    string p = Path.Combine(buildDir, fn);
+                    if (File.Exists(p) && packedNames.Add(fn)) {
+                        filesToPack.Add(new KeyValuePair<string, string>(fn, p));
+                        if (string.Equals(fn, "launcher.log", StringComparison.OrdinalIgnoreCase)) hasLauncherLog = true;
+                    }
+                }
+
+                var dmpCandidates = new List<string>();
+                var bbCandidates = new List<string>();
+                var envCandidates = new List<string>();
+                var crashLogCandidates = new List<string>();
+                try { dmpCandidates.AddRange(Directory.GetFiles(buildDir, "crash-*.dmp", SearchOption.TopDirectoryOnly)); } catch { }
+                try { bbCandidates.AddRange(Directory.GetFiles(buildDir, "blackbox_*.txt", SearchOption.TopDirectoryOnly)); } catch { }
+                try { envCandidates.AddRange(Directory.GetFiles(buildDir, "env_snapshot*.txt", SearchOption.TopDirectoryOnly)); } catch { }
+                foreach (string f in Directory.GetFiles(buildDir, "auto_lowfps_*.txt", SearchOption.TopDirectoryOnly)) {
+                    string bn = Path.GetFileName(f);
+                    if (packedNames.Add(bn)) filesToPack.Add(new KeyValuePair<string, string>(bn, f));
+                }
+                string tempDir = Path.Combine(buildDir, "temp");
+                if (Directory.Exists(tempDir)) {
+                    try { crashLogCandidates.AddRange(Directory.GetFiles(tempDir, "*.crash.log", SearchOption.TopDirectoryOnly)); } catch { }
+                }
+
+                string playtestsDir = Path.Combine(buildDir, "playtests");
+                if (Directory.Exists(playtestsDir)) {
+                    string[] sessDirs = Directory.GetDirectories(playtestsDir, "session_*", SearchOption.TopDirectoryOnly);
+                    Array.Sort(sessDirs, delegate(string a, string b) {
+                        int cmp = Directory.GetLastWriteTimeUtc(b).CompareTo(Directory.GetLastWriteTimeUtc(a));
+                        return cmp != 0 ? cmp : string.Compare(Path.GetFileName(b), Path.GetFileName(a), StringComparison.OrdinalIgnoreCase);
+                    });
+
+                    // Inspect only the newest 2 sessions so days-old crash dumps / marks never bloat the ZIP
+                    int maxSess = Math.Min(2, sessDirs.Length);
+                    var recentMarks = new List<KeyValuePair<string, string>>();
+                    for (int si = 0; si < maxSess; si++) {
+                        string sessDir = sessDirs[si];
+                        string sessName = Path.GetFileName(sessDir);
+                        string sessLogsDir = Path.Combine(sessDir, "logs");
+                        if (Directory.Exists(sessLogsDir)) {
+                            try { dmpCandidates.AddRange(Directory.GetFiles(sessLogsDir, "crash-*.dmp", SearchOption.TopDirectoryOnly)); } catch { }
+                            try { bbCandidates.AddRange(Directory.GetFiles(sessLogsDir, "blackbox_*.txt", SearchOption.TopDirectoryOnly)); } catch { }
+                            try { envCandidates.AddRange(Directory.GetFiles(sessLogsDir, "env_snapshot*.txt", SearchOption.TopDirectoryOnly)); } catch { }
+                            try { crashLogCandidates.AddRange(Directory.GetFiles(sessLogsDir, "*.crash.log", SearchOption.TopDirectoryOnly)); } catch { }
+                        }
+                        if (si == 0) {
+                            foreach (string lf in Directory.GetFiles(sessDir, "auto_lowfps_*.txt", SearchOption.TopDirectoryOnly)) {
+                                string entryKey = "marks/" + sessName + "/" + Path.GetFileName(lf);
+                                if (packedNames.Add(entryKey)) filesToPack.Add(new KeyValuePair<string, string>(entryKey, lf));
+                            }
+                        }
+                        foreach (string mDir in Directory.GetDirectories(sessDir, "mark_*", SearchOption.TopDirectoryOnly)) {
+                            recentMarks.Add(new KeyValuePair<string, string>(sessName + "/" + Path.GetFileName(mDir), mDir));
+                        }
+                    }
+
+                    recentMarks.Sort(delegate(KeyValuePair<string, string> a, KeyValuePair<string, string> b) {
+                        int cmp = Directory.GetLastWriteTimeUtc(b.Value).CompareTo(Directory.GetLastWriteTimeUtc(a.Value));
+                        return cmp != 0 ? cmp : string.Compare(b.Key, a.Key, StringComparison.OrdinalIgnoreCase);
+                    });
+
+                    // Pack at most 2 newest marks' telemetry + F9 repro data (input_trace.bin, replay.json,
+                    // save/slot*.sav+.hdr from mark's own snapshot) + up to 2 frame.png within 16 MiB (NO clip.mp4 bulk; never touches <build>/saves/)
+                    string[] markTextFiles = new string[] {
+                        "mark.json", "teleport.txt", "telemetry_30s.tsv", "frames_pts.tsv", "gpu_pass_top.txt", "mem_ledger.txt",
+                        "input_trace.bin", "replay.json"
+                    };
+                    string[] markSaveFiles = new string[] {
+                        "slot.sav", "slot.hdr", "slot_at_mark.sav", "slot_at_mark.hdr"
+                    };
+                    const long MaxLiteMediaBytes = 16L * 1024L * 1024L;
+                    long packedMedia = 0;
+                    int marksPacked = 0;
+                    int pngPacked = 0;
+                    foreach (var mk in recentMarks) {
+                        if (marksPacked >= 2) break;
+                        marksPacked++;
+                        foreach (string mf in markTextFiles) {
+                            string mp = Path.Combine(mk.Value, mf);
+                            if (File.Exists(mp)) {
+                                string entryKey = "marks/" + mk.Key + "/" + mf;
+                                if (packedNames.Add(entryKey)) {
+                                    filesToPack.Add(new KeyValuePair<string, string>(entryKey, mp));
+                                }
+                            }
+                        }
+                        string saveSub = Path.Combine(mk.Value, "save");
+                        if (Directory.Exists(saveSub)) {
+                            foreach (string sf in markSaveFiles) {
+                                string sp = Path.Combine(saveSub, sf);
+                                if (File.Exists(sp)) {
+                                    string entryKey = "marks/" + mk.Key + "/save/" + sf;
+                                    if (packedNames.Add(entryKey)) {
+                                        filesToPack.Add(new KeyValuePair<string, string>(entryKey, sp));
+                                    }
+                                }
+                            }
+                        }
+                        if (pngPacked < 2) {
+                            string pngPath = Path.Combine(mk.Value, "frame.png");
+                            if (File.Exists(pngPath)) {
+                                long sz = new FileInfo(pngPath).Length;
+                                if (pngPacked == 0 || packedMedia + sz <= MaxLiteMediaBytes) {
+                                    string entryKey = "marks/" + mk.Key + "/frame.png";
+                                    if (packedNames.Add(entryKey)) {
+                                        filesToPack.Add(new KeyValuePair<string, string>(entryKey, pngPath));
+                                        packedMedia += sz;
+                                        pngPacked++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Comparison<string> newestFileFirst = delegate(string a, string b) {
+                    int cmp = File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a));
+                    return cmp != 0 ? cmp : string.Compare(Path.GetFileName(b), Path.GetFileName(a), StringComparison.OrdinalIgnoreCase);
+                };
+                dmpCandidates.Sort(newestFileFirst);
+                bbCandidates.Sort(newestFileFirst);
+                envCandidates.Sort(newestFileFirst);
+                crashLogCandidates.Sort(newestFileFirst);
+
+                const long MaxLiteDumpBytes = 16L * 1024L * 1024L;
+                int dmpsPacked = 0;
+                foreach (string dmp in dmpCandidates) {
+                    if (dmpsPacked >= 1) break;
+                    long sz = 0;
+                    try { sz = new FileInfo(dmp).Length; } catch { }
+                    if (sz > MaxLiteDumpBytes) continue;
+                    string bn = Path.GetFileName(dmp);
+                    if (packedNames.Add(bn)) {
+                        filesToPack.Add(new KeyValuePair<string, string>(bn, dmp));
+                        dmpsPacked++;
+                    }
+                }
+                int bbsPacked = 0;
+                foreach (string bb in bbCandidates) {
+                    if (bbsPacked >= 2) break;
+                    string bn = Path.GetFileName(bb);
+                    if (packedNames.Add(bn)) {
+                        filesToPack.Add(new KeyValuePair<string, string>(bn, bb));
+                        bbsPacked++;
+                    }
+                }
+                int envsPacked = 0;
+                foreach (string envf in envCandidates) {
+                    if (envsPacked >= 2) break;
+                    string bn = Path.GetFileName(envf);
+                    if (packedNames.Add(bn)) {
+                        filesToPack.Add(new KeyValuePair<string, string>(bn, envf));
+                        envsPacked++;
+                    }
+                }
+                int clsPacked = 0;
+                foreach (string cl in crashLogCandidates) {
+                    if (clsPacked >= 2) break;
+                    string bn = Path.GetFileName(cl);
+                    if (packedNames.Add(bn)) {
+                        filesToPack.Add(new KeyValuePair<string, string>(bn, cl));
+                        clsPacked++;
+                    }
+                }
+            }
+
+            bool addFallbackLog = !hasLauncherLog && !string.IsNullOrEmpty(fallbackLauncherLogText);
+            return WriteFeedbackZipEntries(zipPath, filesToPack, addFallbackLog, fallbackLauncherLogText);
+        }
+
+        private static int PackBoundedDiagnosticFiles(
+            List<string> candidates,
+            Comparison<string> sorter,
+            string entryPrefix,
+            int maxCount,
+            long maxFileBytes,
+            HashSet<string> packedNames,
+            List<KeyValuePair<string, string>> filesToPack)
+        {
+            if (candidates == null || candidates.Count == 0 || maxCount <= 0) return 0;
+            candidates.Sort(sorter);
+            int added = 0;
+            foreach (string f in candidates) {
+                if (added >= maxCount) break;
+                if (maxFileBytes > 0) {
+                    long sz = 0;
+                    try { sz = new FileInfo(f).Length; } catch { continue; }
+                    if (sz > maxFileBytes) continue;
+                }
+                string bn = Path.GetFileName(f);
+                string entryKey = entryPrefix + bn;
+                if (packedNames.Add(entryKey)) {
+                    filesToPack.Add(new KeyValuePair<string, string>(entryKey, f));
+                    added++;
+                }
+            }
+            return added;
+        }
+
+        private static void AddSessionDiagnosticCandidates(
+            List<string> dst,
+            string primaryLogsDir,
+            string secondaryDir,
+            string pattern,
+            bool primaryIsUpToDate,
+            DateTime primaryLatestUtc,
+            HashSet<string> excludedNames,
+            DateTime minEmbeddedLocalTime,
+            bool filterAuxEnv)
+        {
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(primaryLogsDir) && Directory.Exists(primaryLogsDir)) {
+                try {
+                    foreach (string f in Directory.GetFiles(primaryLogsDir, pattern, SearchOption.TopDirectoryOnly)) {
+                        string bn = Path.GetFileName(f);
+                        if (seenNames.Add(bn)) dst.Add(f);
+                    }
+                } catch { }
+            }
+            if (!string.IsNullOrEmpty(secondaryDir) && Directory.Exists(secondaryDir)) {
+                try {
+                    foreach (string f in Directory.GetFiles(secondaryDir, pattern, SearchOption.TopDirectoryOnly)) {
+                        string bn = Path.GetFileName(f);
+                        if (seenNames.Contains(bn)) continue;
+                        if (excludedNames != null && excludedNames.Contains(bn)) continue;
+                        if (filterAuxEnv && IsAuxEnvSnapshot(f) && dst.Count > 0) continue;
+                        DateTime tagDt;
+                        bool hasTag = TryParseEmbeddedTimestampTag(bn, out tagDt);
+                        if (hasTag && minEmbeddedLocalTime != DateTime.MinValue) {
+                            if (tagDt < minEmbeddedLocalTime) {
+                                continue;
+                            }
+                        } else if (primaryIsUpToDate) {
+                            // Primary archived logs/ already captured the session; only accept strictly newer untagged files
+                            DateTime fUtc = DateTime.MinValue;
+                            try { fUtc = File.GetLastWriteTimeUtc(f); } catch { }
+                            if (primaryLatestUtc != DateTime.MinValue && fUtc <= primaryLatestUtc.AddSeconds(2)) {
+                                continue;
+                            }
+                        }
+                        if (seenNames.Add(bn)) dst.Add(f);
+                    }
+                } catch { }
+            }
+        }
+
+        /// Tier-2 Opt-In Single-Mark Full F9 Repro Export.
+        /// Packs ONE explicitly selected F9 mark directory (video + PNG + telemetry + input_trace.bin + replay.json)
+        /// plus session logs without cross-session mixing:
+        /// - If the selected mark belongs to the latest buildDir session, its session logs are placed at the ZIP root.
+        /// - If the selected mark belongs to an earlier session, its own logs (from sessDir/logs/) go under
+        ///   `marks/<session>/logs/`, while the latest session's logs & recent crash artifacts (snap_native.log,
+        ///   snap.log, env_snapshot, wer_events.txt, up to 2 blackbox_*.txt / crash-*.dmp <= 16 MiB) are packed
+        ///   separately under `latest_session/`.
+        /// Save snapshot files (save/slot*.sav & .hdr inside that mark) are ONLY packed when `includeSaveSnapshot == true`.
+        /// Never touches or reads player save directory `<build>/saves/`.
+        internal static int ExportF9ReproBundleZipStatic(
+            string buildDir,
+            string markDir,
+            string zipPath,
+            bool includeSaveSnapshot,
+            Action<string> logFn,
+            string fallbackLauncherLogText,
+            out F9ReproExportSummary summary)
+        {
+            return ExportF9ReproBundleZipStatic(
+                buildDir, markDir, zipPath, includeSaveSnapshot, false, logFn, fallbackLauncherLogText, out summary);
+        }
+
+        internal static int ExportF9ReproBundleZipStatic(
+            string buildDir,
+            string markDir,
+            string zipPath,
+            bool includeSaveSnapshot,
+            bool collectWer,
+            Action<string> logFn,
+            string fallbackLauncherLogText,
+            out F9ReproExportSummary summary)
+        {
+            summary = new F9ReproExportSummary();
+            if (string.IsNullOrWhiteSpace(markDir) || !Directory.Exists(markDir)) {
+                return 0;
+            }
+            string markName = Path.GetFileName(markDir.TrimEnd('\\', '/'));
+            string sessDir = Path.GetDirectoryName(markDir.TrimEnd('\\', '/'));
+            string sessName = !string.IsNullOrEmpty(sessDir) ? Path.GetFileName(sessDir) : "session";
+            string markPrefix = "marks/" + sessName + "/" + markName + "/";
+            string sessLogsDir = !string.IsNullOrEmpty(sessDir) ? Path.Combine(sessDir, "logs") : null;
+
+            string newestSessDir;
+            bool isMarkFromLatestSession = IsSessionMatchingLatestStatic(buildDir, sessDir, out newestSessDir);
+
+            // Refresh WER events after session-alignment detection so a newly written wer_events.txt
+            // never perturbs session comparison.
+            if (collectWer && !string.IsNullOrEmpty(buildDir) && Directory.Exists(buildDir)) {
+                CollectWerEventsStatic(DateTime.UtcNow.AddHours(-2), Path.Combine(buildDir, "wer_events.txt"), logFn);
+            }
+
+            summary.MarkSessionName = sessName;
+            summary.MarkMatchesLatestSession = isMarkFromLatestSession;
+            if (isMarkFromLatestSession) {
+                summary.LatestSessionName = sessName;
+            } else if (!string.IsNullOrEmpty(newestSessDir) && !PathsEqualIgnoreCase(newestSessDir, sessDir)) {
+                summary.LatestSessionName = Path.GetFileName(newestSessDir.TrimEnd('\\', '/'));
+            } else {
+                summary.LatestSessionName = "latest_session";
+            }
+
+            var filesToPack = new List<KeyValuePair<string, string>>();
+            var packedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool hasLauncherLog = false;
+
+            const long MaxReproDumpBytes = 16L * 1024L * 1024L;
+            const int MaxSessionEnvSnapshots = 2;
+            const int MaxSessionBlackboxes = 2;
+            const int MaxSessionDumps = 2;
+            const int MaxSessionCrashLogs = 2;
+
+            // 1. Selected F9 mark contents
+            string[] markFiles = new string[] {
+                "mark.json", "teleport.txt", "telemetry_30s.tsv", "frames_pts.tsv",
+                "gpu_pass_top.txt", "mem_ledger.txt", "frame.png", "clip.mp4",
+                "input_trace.bin", "replay.json"
+            };
+            foreach (string mf in markFiles) {
+                string mp = Path.Combine(markDir, mf);
+                if (File.Exists(mp)) {
+                    string entryKey = markPrefix + mf;
+                    if (packedNames.Add(entryKey)) {
+                        filesToPack.Add(new KeyValuePair<string, string>(entryKey, mp));
+                        if (string.Equals(mf, "input_trace.bin", StringComparison.OrdinalIgnoreCase)) summary.IncludedInputTrace = true;
+                        if (string.Equals(mf, "replay.json", StringComparison.OrdinalIgnoreCase)) summary.IncludedReplayJson = true;
+                    }
+                }
+            }
+
+            if (includeSaveSnapshot) {
+                string saveSub = Path.Combine(markDir, "save");
+                if (Directory.Exists(saveSub)) {
+                    string[] saveFiles = new string[] { "slot.sav", "slot.hdr", "slot_at_mark.sav", "slot_at_mark.hdr" };
+                    bool packedSav = false;
+                    bool packedHdr = false;
+                    foreach (string sf in saveFiles) {
+                        string sp = Path.Combine(saveSub, sf);
+                        if (File.Exists(sp)) {
+                            string entryKey = markPrefix + "save/" + sf;
+                            if (packedNames.Add(entryKey)) {
+                                filesToPack.Add(new KeyValuePair<string, string>(entryKey, sp));
+                                if (string.Equals(sf, "slot.sav", StringComparison.OrdinalIgnoreCase)) packedSav = true;
+                                if (string.Equals(sf, "slot.hdr", StringComparison.OrdinalIgnoreCase)) packedHdr = true;
+                            }
+                        }
+                    }
+                    summary.IncludedSaveSnapshot = packedSav && packedHdr;
+                }
+            }
+
+            bool hasBuildDir = !string.IsNullOrEmpty(buildDir) && Directory.Exists(buildDir);
+            string buildTempDir = hasBuildDir ? Path.Combine(buildDir, "temp") : null;
+            bool hasSessLogsDir = !string.IsNullOrEmpty(sessLogsDir) && Directory.Exists(sessLogsDir);
+
+            // Top-level launcher.log (spans all sessions in buildDir)
+            if (hasBuildDir) {
+                string buildLauncherLog = Path.Combine(buildDir, "launcher.log");
+                if (File.Exists(buildLauncherLog) && packedNames.Add("launcher.log")) {
+                    filesToPack.Add(new KeyValuePair<string, string>("launcher.log", buildLauncherLog));
+                    hasLauncherLog = true;
+                }
+            }
+
+            if (isMarkFromLatestSession) {
+                // Same session: place selected mark's session logs directly at ZIP root (no duplication).
+                string[] rootCoreLogs = new string[] { "snap.log", "snap_native.log", "version.txt" };
+                foreach (string fn in rootCoreLogs) {
+                    string sessPath = hasSessLogsDir ? Path.Combine(sessLogsDir, fn) : null;
+                    string buildPath = hasBuildDir ? Path.Combine(buildDir, fn) : null;
+                    string chosen = (!string.IsNullOrEmpty(sessPath) && File.Exists(sessPath))
+                        ? sessPath
+                        : ((!string.IsNullOrEmpty(buildPath) && File.Exists(buildPath)) ? buildPath : null);
+                    if (chosen != null && packedNames.Add(fn)) {
+                        filesToPack.Add(new KeyValuePair<string, string>(fn, chosen));
+                    }
+                }
+                if (!hasLauncherLog && hasSessLogsDir) {
+                    string sessLauncherLog = Path.Combine(sessLogsDir, "launcher.log");
+                    if (File.Exists(sessLauncherLog) && packedNames.Add("launcher.log")) {
+                        filesToPack.Add(new KeyValuePair<string, string>("launcher.log", sessLauncherLog));
+                        hasLauncherLog = true;
+                    }
+                }
+                // wer_events.txt: prefer whichever is newer between buildDir and sessLogsDir
+                {
+                    string sessWer = hasSessLogsDir ? Path.Combine(sessLogsDir, "wer_events.txt") : null;
+                    string buildWer = hasBuildDir ? Path.Combine(buildDir, "wer_events.txt") : null;
+                    bool hasSessWer = !string.IsNullOrEmpty(sessWer) && File.Exists(sessWer);
+                    bool hasBuildWer = !string.IsNullOrEmpty(buildWer) && File.Exists(buildWer);
+                    string chosenWer = null;
+                    if (hasBuildWer && hasSessWer) {
+                        DateTime mtB = DateTime.MinValue, mtS = DateTime.MinValue;
+                        try { mtB = File.GetLastWriteTimeUtc(buildWer); } catch { }
+                        try { mtS = File.GetLastWriteTimeUtc(sessWer); } catch { }
+                        chosenWer = (mtB >= mtS) ? buildWer : sessWer;
+                    } else if (hasBuildWer) {
+                        chosenWer = buildWer;
+                    } else if (hasSessWer) {
+                        chosenWer = sessWer;
+                    }
+                    if (chosenWer != null && packedNames.Add("wer_events.txt")) {
+                        filesToPack.Add(new KeyValuePair<string, string>("wer_events.txt", chosenWer));
+                    }
+                }
+
+                // Pack session-scoped env_snapshot / blackbox / crash-*.dmp / *.crash.log
+                bool sessArchivedUpToDate = hasSessLogsDir
+                    && (File.Exists(Path.Combine(sessLogsDir, "snap_native.log"))
+                        || File.Exists(Path.Combine(sessLogsDir, "snap.log")));
+                DateTime sessLogsLatestUtc = hasSessLogsDir ? GetDirLatestFileWriteUtc(sessLogsDir) : DateTime.MinValue;
+                HashSet<string> olderSessionNames = hasBuildDir
+                    ? CollectArchivedDiagnosticNamesFromOtherSessions(buildDir, sessDir, true)
+                    : null;
+                DateTime sessStartLocal;
+                int unusedSuf;
+                DateTime minTagTime = TryParseSessionNameTimestampStatic(sessName, out sessStartLocal, out unusedSuf)
+                    ? sessStartLocal.AddSeconds(-60)
+                    : DateTime.MinValue;
+
+                var envCands = new List<string>();
+                var bbCands = new List<string>();
+                var dmpCands = new List<string>();
+                var clCands = new List<string>();
+                AddSessionDiagnosticCandidates(envCands, sessLogsDir, hasBuildDir ? buildDir : null, "env_snapshot*.txt",
+                    sessArchivedUpToDate, sessLogsLatestUtc, olderSessionNames, minTagTime, true);
+                AddSessionDiagnosticCandidates(bbCands, sessLogsDir, hasBuildDir ? buildDir : null, "blackbox_*.txt",
+                    sessArchivedUpToDate, sessLogsLatestUtc, olderSessionNames, minTagTime, false);
+                AddSessionDiagnosticCandidates(dmpCands, sessLogsDir, hasBuildDir ? buildDir : null, "crash-*.dmp",
+                    sessArchivedUpToDate, sessLogsLatestUtc, olderSessionNames, minTagTime, false);
+                AddSessionDiagnosticCandidates(clCands, sessLogsDir, buildTempDir, "*.crash.log",
+                    sessArchivedUpToDate, sessLogsLatestUtc, olderSessionNames, minTagTime, false);
+
+                PackBoundedDiagnosticFiles(envCands, CompareEnvSnapshotFilesNewestFirst, "", 1, 0, packedNames, filesToPack);
+                PackBoundedDiagnosticFiles(bbCands, CompareDiagnosticFilesNewestFirst, "", MaxSessionBlackboxes, 0, packedNames, filesToPack);
+                PackBoundedDiagnosticFiles(dmpCands, CompareDiagnosticFilesNewestFirst, "", MaxSessionDumps, MaxReproDumpBytes, packedNames, filesToPack);
+                PackBoundedDiagnosticFiles(clCands, CompareDiagnosticFilesNewestFirst, "", MaxSessionCrashLogs, 0, packedNames, filesToPack);
+            } else {
+                // Cross-session export: selected mark is from an earlier session than latest buildDir/session.
+                // Keep top-level strictly limited to cross-session metadata (launcher.log + version.txt),
+                // store the mark's own session logs exclusively under `marks/<sessName>/logs/`,
+                // and attach the latest session's logs & crash scene separately under `latest_session/`.
+                if (hasBuildDir) {
+                    string buildVer = Path.Combine(buildDir, "version.txt");
+                    if (File.Exists(buildVer) && packedNames.Add("version.txt")) {
+                        filesToPack.Add(new KeyValuePair<string, string>("version.txt", buildVer));
+                    }
+                }
+
+                // 2A. Selected mark's own session logs under `marks/<sessName>/logs/` (strictly from sessDir/logs/)
+                if (hasSessLogsDir) {
+                    string markLogsPrefix = "marks/" + sessName + "/logs/";
+                    foreach (string fn in new string[] { "snap_native.log", "snap.log", "version.txt", "wer_events.txt", "launcher.log" }) {
+                        string p = Path.Combine(sessLogsDir, fn);
+                        string entryKey = markLogsPrefix + fn;
+                        if (File.Exists(p) && packedNames.Add(entryKey)) {
+                            filesToPack.Add(new KeyValuePair<string, string>(entryKey, p));
+                        }
+                    }
+                    var markEnvs = new List<string>();
+                    var markBbs = new List<string>();
+                    var markDmps = new List<string>();
+                    var markCls = new List<string>();
+                    try { markEnvs.AddRange(Directory.GetFiles(sessLogsDir, "env_snapshot*.txt", SearchOption.TopDirectoryOnly)); } catch { }
+                    try { markBbs.AddRange(Directory.GetFiles(sessLogsDir, "blackbox_*.txt", SearchOption.TopDirectoryOnly)); } catch { }
+                    try { markDmps.AddRange(Directory.GetFiles(sessLogsDir, "crash-*.dmp", SearchOption.TopDirectoryOnly)); } catch { }
+                    try { markCls.AddRange(Directory.GetFiles(sessLogsDir, "*.crash.log", SearchOption.TopDirectoryOnly)); } catch { }
+
+                    PackBoundedDiagnosticFiles(markEnvs, CompareEnvSnapshotFilesNewestFirst, markLogsPrefix, MaxSessionEnvSnapshots, 0, packedNames, filesToPack);
+                    PackBoundedDiagnosticFiles(markBbs, CompareDiagnosticFilesNewestFirst, markLogsPrefix, MaxSessionBlackboxes, 0, packedNames, filesToPack);
+                    PackBoundedDiagnosticFiles(markDmps, CompareDiagnosticFilesNewestFirst, markLogsPrefix, MaxSessionDumps, MaxReproDumpBytes, packedNames, filesToPack);
+                    PackBoundedDiagnosticFiles(markCls, CompareDiagnosticFilesNewestFirst, markLogsPrefix, MaxSessionCrashLogs, 0, packedNames, filesToPack);
+                }
+
+                // 2B. Latest session logs & crash scene under `latest_session/`
+                string latestPrefix = "latest_session/";
+                string latestSessLogsDir = (!string.IsNullOrEmpty(newestSessDir) && !PathsEqualIgnoreCase(newestSessDir, sessDir))
+                    ? Path.Combine(newestSessDir, "logs")
+                    : null;
+                bool hasLatestSessLogsDir = !string.IsNullOrEmpty(latestSessLogsDir) && Directory.Exists(latestSessLogsDir);
+                int latestPacked = 0;
+                int latestCrashPacked = 0;
+
+                foreach (string fn in new string[] { "snap_native.log", "snap.log", "version.txt", "wer_events.txt" }) {
+                    string buildPath = hasBuildDir ? Path.Combine(buildDir, fn) : null;
+                    string latestSessPath = hasLatestSessLogsDir ? Path.Combine(latestSessLogsDir, fn) : null;
+                    string markSessPath = hasSessLogsDir ? Path.Combine(sessLogsDir, fn) : null;
+                    bool hasBuildFile = !string.IsNullOrEmpty(buildPath) && File.Exists(buildPath);
+                    bool hasLatestSessFile = !string.IsNullOrEmpty(latestSessPath) && File.Exists(latestSessPath);
+
+                    string chosen = null;
+                    if (hasBuildFile && hasLatestSessFile) {
+                        // Prefer buildDir (live / latest), unless buildDir still holds the older mark session's exact copy
+                        // while newestSessDir/logs/ holds a distinct newer log.
+                        if (!string.IsNullOrEmpty(markSessPath) && File.Exists(markSessPath)
+                            && AreFilesContentEqual(buildPath, markSessPath)
+                            && !AreFilesContentEqual(latestSessPath, markSessPath))
+                        {
+                            chosen = latestSessPath;
+                        } else {
+                            chosen = buildPath;
+                        }
+                    } else if (hasBuildFile) {
+                        chosen = buildPath;
+                    } else if (hasLatestSessFile) {
+                        chosen = latestSessPath;
+                    }
+
+                    if (chosen != null) {
+                        string entryKey = latestPrefix + fn;
+                        if (packedNames.Add(entryKey)) {
+                            filesToPack.Add(new KeyValuePair<string, string>(entryKey, chosen));
+                            latestPacked++;
+                            if (string.Equals(fn, "wer_events.txt", StringComparison.OrdinalIgnoreCase)) {
+                                latestCrashPacked++;
+                            }
+                        }
+                    }
+                }
+
+                // Determine whether latestSessLogsDir is an up-to-date archive of buildDir
+                bool latestArchiveHasCore = false;
+                if (hasLatestSessLogsDir) {
+                    try {
+                        latestArchiveHasCore = File.Exists(Path.Combine(latestSessLogsDir, "snap_native.log"))
+                            || File.Exists(Path.Combine(latestSessLogsDir, "snap.log"))
+                            || Directory.GetFiles(latestSessLogsDir, "env_snapshot*.txt", SearchOption.TopDirectoryOnly).Length > 0
+                            || Directory.GetFiles(latestSessLogsDir, "blackbox_*.txt", SearchOption.TopDirectoryOnly).Length > 0;
+                    } catch { }
+                }
+                bool latestArchiveMatchesBuild = latestArchiveHasCore;
+                if (latestArchiveMatchesBuild && hasBuildDir) {
+                    string bSnap = Path.Combine(buildDir, "snap_native.log");
+                    string lSnap = Path.Combine(latestSessLogsDir, "snap_native.log");
+                    if (File.Exists(bSnap) && File.Exists(lSnap) && !AreFilesContentEqual(bSnap, lSnap)) {
+                        latestArchiveMatchesBuild = false;
+                    }
+                }
+                DateTime latestArchiveMaxUtc = latestArchiveMatchesBuild
+                    ? GetDirLatestFileWriteUtc(latestSessLogsDir)
+                    : DateTime.MinValue;
+
+                // Exclude any diagnostic filenames archived in earlier sessions (including the selected mark's session)
+                // so stale files remaining in buildDir never pollute `latest_session/`.
+                string latestRefSessDir = (!string.IsNullOrEmpty(newestSessDir) && !PathsEqualIgnoreCase(newestSessDir, sessDir))
+                    ? newestSessDir
+                    : null;
+                DateTime latestMinTagTime = DateTime.MinValue;
+                if (!string.IsNullOrEmpty(latestRefSessDir)) {
+                    DateTime latestSessStart;
+                    int unusedLatestSuf;
+                    if (TryParseSessionNameTimestampStatic(Path.GetFileName(latestRefSessDir.TrimEnd('\\', '/')), out latestSessStart, out unusedLatestSuf)) {
+                        latestMinTagTime = latestSessStart.AddSeconds(-60);
+                    }
+                }
+                HashSet<string> excludedOlderNames = hasBuildDir
+                    ? CollectArchivedDiagnosticNamesFromOtherSessions(buildDir, latestRefSessDir, latestRefSessDir != null)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (hasSessLogsDir) {
+                    foreach (string pat in new string[] { "env_snapshot*.txt", "blackbox_*.txt", "crash-*.dmp", "*.crash.log" }) {
+                        try {
+                            foreach (string f in Directory.GetFiles(sessLogsDir, pat, SearchOption.TopDirectoryOnly)) {
+                                excludedOlderNames.Add(Path.GetFileName(f));
+                            }
+                        } catch { }
+                    }
+                }
+
+                var latestEnvs = new List<string>();
+                var latestBbs = new List<string>();
+                var latestDmps = new List<string>();
+                var latestCls = new List<string>();
+                AddSessionDiagnosticCandidates(latestEnvs, latestSessLogsDir, hasBuildDir ? buildDir : null, "env_snapshot*.txt",
+                    latestArchiveMatchesBuild, latestArchiveMaxUtc, excludedOlderNames, latestMinTagTime, true);
+                AddSessionDiagnosticCandidates(latestBbs, latestSessLogsDir, hasBuildDir ? buildDir : null, "blackbox_*.txt",
+                    latestArchiveMatchesBuild, latestArchiveMaxUtc, excludedOlderNames, latestMinTagTime, false);
+                AddSessionDiagnosticCandidates(latestDmps, latestSessLogsDir, hasBuildDir ? buildDir : null, "crash-*.dmp",
+                    latestArchiveMatchesBuild, latestArchiveMaxUtc, excludedOlderNames, latestMinTagTime, false);
+                AddSessionDiagnosticCandidates(latestCls, latestSessLogsDir, buildTempDir, "*.crash.log",
+                    latestArchiveMatchesBuild, latestArchiveMaxUtc, excludedOlderNames, latestMinTagTime, false);
+
+                latestPacked += PackBoundedDiagnosticFiles(latestEnvs, CompareEnvSnapshotFilesNewestFirst, latestPrefix, 1, 0, packedNames, filesToPack);
+                int bbAdded = PackBoundedDiagnosticFiles(latestBbs, CompareDiagnosticFilesNewestFirst, latestPrefix, MaxSessionBlackboxes, 0, packedNames, filesToPack);
+                int dmpAdded = PackBoundedDiagnosticFiles(latestDmps, CompareDiagnosticFilesNewestFirst, latestPrefix, MaxSessionDumps, MaxReproDumpBytes, packedNames, filesToPack);
+                int clAdded = PackBoundedDiagnosticFiles(latestCls, CompareDiagnosticFilesNewestFirst, latestPrefix, MaxSessionCrashLogs, 0, packedNames, filesToPack);
+                latestPacked += bbAdded + dmpAdded + clAdded;
+                latestCrashPacked += bbAdded + dmpAdded + clAdded;
+
+                summary.IncludedLatestSessionLogs = latestPacked > 0;
+                summary.IncludedLatestSessionCrashArtifacts = latestCrashPacked > 0;
+            }
+
+            bool addFallbackLog = !hasLauncherLog && !string.IsNullOrEmpty(fallbackLauncherLogText);
+            int packed = WriteFeedbackZipEntries(zipPath, filesToPack, addFallbackLog, fallbackLauncherLogText);
+            summary.FilesPacked = packed;
+            if (packed > 0 && File.Exists(zipPath)) {
+                try { summary.ZipBytes = new FileInfo(zipPath).Length; } catch { }
+                if (logFn != null) logFn(LauncherStrings.F("log.export.ok", zipPath));
+            }
+            return packed;
+        }
+
         internal static int ExportFeedbackZipFiles(
             string buildDir,
             string zipPath,
@@ -11061,7 +12314,11 @@ namespace GTA6Launcher {
                 string playtestsDir = Path.Combine(buildDir, "playtests");
                 if (Directory.Exists(playtestsDir)) {
                     string[] markTextFiles = new string[] {
-                        "mark.json", "teleport.txt", "telemetry_30s.tsv", "frames_pts.tsv", "gpu_pass_top.txt", "mem_ledger.txt"
+                        "mark.json", "teleport.txt", "telemetry_30s.tsv", "frames_pts.tsv", "gpu_pass_top.txt", "mem_ledger.txt",
+                        "input_trace.bin", "replay.json"
+                    };
+                    string[] markSaveFiles = new string[] {
+                        "slot.sav", "slot.hdr", "slot_at_mark.sav", "slot_at_mark.hdr"
                     };
                     var allMarkDirs = new List<KeyValuePair<string, string>>();
                     foreach (string sessDir in Directory.GetDirectories(playtestsDir, "session_*", SearchOption.TopDirectoryOnly)) {
@@ -11093,6 +12350,18 @@ namespace GTA6Launcher {
                                     string entryKey = "marks/" + sessName + "/" + mName + "/" + mf;
                                     if (packedNames.Add(entryKey)) {
                                         filesToPack.Add(new KeyValuePair<string, string>(entryKey, mp));
+                                    }
+                                }
+                            }
+                            string saveSub = Path.Combine(mDir, "save");
+                            if (Directory.Exists(saveSub)) {
+                                foreach (string sf in markSaveFiles) {
+                                    string sp = Path.Combine(saveSub, sf);
+                                    if (File.Exists(sp)) {
+                                        string entryKey = "marks/" + sessName + "/" + mName + "/save/" + sf;
+                                        if (packedNames.Add(entryKey)) {
+                                            filesToPack.Add(new KeyValuePair<string, string>(entryKey, sp));
+                                        }
                                     }
                                 }
                             }
@@ -11307,23 +12576,69 @@ namespace GTA6Launcher {
                         fallbackLogText = string.Join(Environment.NewLine, _startupLogBuffer.ToArray()) + Environment.NewLine;
                     }
                 }
-                string zipName = "Feedback-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".zip";
+                string zipName = "FeedbackLite-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".zip";
                 string zipPath = Path.Combine(_rootDir, zipName);
-                int packed = ExportFeedbackZipFiles(_buildDir, zipPath, true, AppendLog, fallbackLogText);
+                int packed = ExportLightweightFeedbackZipFiles(_buildDir, zipPath, true, AppendLog, fallbackLogText);
                 if (packed == 0) {
                     MessageBox.Show(this, LauncherStrings.T("msg.export.empty"), LauncherStrings.T("msg.export.title"), MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
+                long zipBytes = 0;
+                try { zipBytes = new FileInfo(zipPath).Length; } catch { }
                 AppendLog(LauncherStrings.F("log.export.ok", zipPath));
                 try {
                     Process.Start("explorer.exe", "/select," + Quote(zipPath));
                 } catch { }
                 MessageBox.Show(this,
-                    LauncherStrings.F("msg.export.ok_body", zipPath),
+                    LauncherStrings.F("msg.export.lite_ok_body", zipPath, packed, zipBytes / (1024.0 * 1024.0)),
                     LauncherStrings.T("msg.export.ok_title"), MessageBoxButton.OK, MessageBoxImage.Information);
             } catch (Exception ex) {
                 AppendLog("ERROR ExportLogs: " + ex);
                 ShowError(LauncherStrings.F("msg.export.fail", ex.Message));
+            }
+        }
+
+        private void OnExportF9ReproClicked(object sender, EventArgs e) {
+            try {
+                var candidates = ListF9MarkCandidatesStatic(_buildDir);
+                if (candidates.Count == 0) {
+                    MessageBox.Show(this, LauncherStrings.T("msg.export_repro.empty"), LauncherStrings.T("msg.export_repro.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+                F9MarkCandidate chosen;
+                bool includeSave;
+                if (!ShowF9ReproExportDialog(candidates, out chosen, out includeSave) || chosen == null) {
+                    return;
+                }
+                string fallbackLogText = null;
+                lock (_logFileLock) {
+                    if (_startupLogBuffer.Count > 0) {
+                        fallbackLogText = string.Join(Environment.NewLine, _startupLogBuffer.ToArray()) + Environment.NewLine;
+                    }
+                }
+                string safeMark = chosen.MarkName.Replace(" ", "_");
+                string zipName = "F9Repro-" + safeMark + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".zip";
+                string zipPath = Path.Combine(_rootDir, zipName);
+                F9ReproExportSummary sum;
+                int packed = ExportF9ReproBundleZipStatic(_buildDir, chosen.MarkDir, zipPath, includeSave, true, AppendLog, fallbackLogText, out sum);
+                if (packed == 0) {
+                    MessageBox.Show(this, LauncherStrings.T("msg.export_repro.empty"), LauncherStrings.T("msg.export_repro.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+                try {
+                    Process.Start("explorer.exe", "/select," + Quote(zipPath));
+                } catch { }
+                string bodyKey = sum.IncludedSaveSnapshot ? "msg.export_repro.ok_body_with_save" : "msg.export_repro.ok_body";
+                string bodyText = LauncherStrings.F(bodyKey, zipPath, packed, sum.ZipBytes / (1024.0 * 1024.0));
+                if (!sum.MarkMatchesLatestSession && sum.IncludedLatestSessionLogs) {
+                    bodyText += LauncherStrings.F("msg.export_repro.ok_latest_session_note", chosen.SessionName);
+                }
+                MessageBox.Show(this,
+                    bodyText,
+                    LauncherStrings.T("msg.export_repro.ok_title"), MessageBoxButton.OK, MessageBoxImage.Information);
+            } catch (Exception ex) {
+                AppendLog("ERROR ExportF9Repro: " + ex);
+                ShowError(LauncherStrings.F("msg.export_repro.fail", ex.Message));
             }
         }
 

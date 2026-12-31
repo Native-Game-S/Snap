@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_STATE_COMMON, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, ID3D12CommandQueue, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory4, IDXGISwapChain1};
 use windows::core::Interface;
@@ -72,7 +73,6 @@ const XELL_PRESENT_START: i32 = 4;
 const XELL_PRESENT_END: i32 = 5;
 
 const XEFG_USE_MAX_SUPPORTED_INTERPOLATED_FRAMES: u32 = u32::MAX;
-const XEFG_RV_UNTIL_NEXT_PRESENT: i32 = 0;
 const XEFG_RV_ONLY_NOW: i32 = 1;
 const XEFG_INIT_FLAG_INVERTED_DEPTH: u32 = 1 << 0;
 
@@ -298,6 +298,30 @@ pub struct XeCamera {
 }
 
 impl XeCamera {
+    /// Returns `true` iff all basis vectors, position, and projection parameters are finite and
+    /// non-degenerate so `world_to_view()` and `view_to_clip()` cannot feed `NaN`/`Inf` into XeFG.
+    pub fn is_valid(&self) -> bool {
+        let vec_finite = |v: [f32; 3]| v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+        let len_sq = |v: [f32; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        let b = &self.basis;
+        vec_finite(b.pos)
+            && vec_finite(b.right)
+            && vec_finite(b.up)
+            && vec_finite(b.forward)
+            && len_sq(b.right) > 1e-6
+            && len_sq(b.up) > 1e-6
+            && len_sq(b.forward) > 1e-6
+            && self.near.is_finite()
+            && self.far.is_finite()
+            && self.fov_y.is_finite()
+            && self.aspect.is_finite()
+            && self.near > 0.0
+            && self.far > self.near
+            && self.fov_y > 0.05
+            && self.fov_y < 3.0
+            && self.aspect >= 0.1
+    }
+
     /// Row-major left-handed world-to-view matrix matching `view_to_clip()` (`[p, 1] * V`).
     pub fn world_to_view(&self) -> [f32; 16] {
         let b = &self.basis;
@@ -464,6 +488,13 @@ unsafe impl Send for XellContextState {}
 struct XefgContextState {
     ctx: *mut c_void,
     initialized: bool,
+    resizing: bool,
+}
+impl XefgContextState {
+    #[inline]
+    fn is_usable(&self) -> bool {
+        self.initialized && !self.resizing
+    }
 }
 unsafe impl Send for XefgContextState {}
 
@@ -514,7 +545,12 @@ static XEFG_RATE: Mutex<ShownRate> = Mutex::new(ShownRate::new());
 // Frame Pairing (Simulation -> Render -> Present, unified frame_id for XeLL + XeFG)
 // =============================================================================
 
-const MAX_LAG: u32 = 3;
+/// `libxess_fg.dll` stores tagged per-frame inputs in a 4-slot ring indexed by `frame_id & 3`
+/// without an internal mutex (`+0x21b998`). Clamping render lead to `MAX_LAG = 2` frames ahead
+/// of `min(present_last, presenting_id)` guarantees the 4 slots `{pid-1, pid, pid+1, pid+2}` are
+/// pairwise disjoint so Render Thread can never clear a slot currently read by `Present(pid)` or
+/// its immediately-preceding history frame.
+const MAX_LAG: u32 = 2;
 const XELL_SLOT_COUNT: usize = 32;
 
 const BIT_SIM_START: u8 = 1 << 0;
@@ -542,6 +578,8 @@ struct XeFramePairing {
     sim_seq: u32,
     render_last: u32,
     present_last: u32,
+    /// Frame ID currently owned by an in-flight `XePresentFrame` (`begin_present`..`mark_present_end`/`Drop`).
+    presenting_id: Option<u32>,
     rendered: VecDeque<RenderedFrame>,
     xell_slots: [XellSlot; XELL_SLOT_COUNT],
 }
@@ -552,6 +590,7 @@ impl XeFramePairing {
             sim_seq: 0,
             render_last: 0,
             present_last: 0,
+            presenting_id: None,
             rendered: VecDeque::new(),
             xell_slots: [XellSlot { id: 0, mask: 0 }; XELL_SLOT_COUNT],
         }
@@ -560,6 +599,7 @@ impl XeFramePairing {
     fn reset(&mut self) {
         self.render_last = self.sim_seq;
         self.present_last = self.sim_seq;
+        self.presenting_id = None;
         self.rendered.clear();
     }
 
@@ -615,6 +655,14 @@ impl XeFramePairing {
             // Render caught up to simulation: reuse latest sim_seq only if not already rendered.
             return None;
         }
+        // Protect `libxess_fg.dll`'s 4-slot ring (`frame_id & 3`): never allow Render Thread to
+        // wrap onto the live `presenting_id & 3` slot or its history `(presenting_id - 1) & 3`.
+        let lead_anchor = self
+            .presenting_id
+            .map_or(self.present_last, |pid| pid.min(self.present_last));
+        if next > lead_anchor.saturating_add(MAX_LAG) {
+            return None;
+        }
         self.render_last = next;
         Some(next)
     }
@@ -648,6 +696,7 @@ impl XeFramePairing {
         while let Some(r) = self.rendered.pop_front() {
             if r.id > self.present_last {
                 self.present_last = r.id;
+                self.presenting_id = Some(r.id);
                 return r;
             }
         }
@@ -655,6 +704,7 @@ impl XeFramePairing {
             let floor = self.sim_seq.saturating_sub(MAX_LAG).max(1);
             let id = self.present_last.saturating_add(1).max(floor).min(self.sim_seq);
             self.present_last = id;
+            self.presenting_id = Some(id);
             let valid = self.has_marker(id, BIT_SIM_START);
             return RenderedFrame {
                 id,
@@ -667,6 +717,12 @@ impl XeFramePairing {
             id: self.present_last,
             fg_ready: false,
             xell_valid: false,
+        }
+    }
+
+    fn clear_presenting_id(&mut self, id: u32) {
+        if self.presenting_id == Some(id) {
+            self.presenting_id = None;
         }
     }
 }
@@ -1559,21 +1615,67 @@ pub fn swapchain_transition_pending() -> bool {
     want != active
 }
 
-/// Called by `present.rs` right before dropping backbuffers / releasing the swapchain.
-pub fn stop_fg_generation() {
+fn reset_xefg_cached_state(enabled_val: u32) {
     XEFG_GENERATING.store(false, Ordering::Release);
     XEFG_LAST_SHOWN.store(1, Ordering::Release);
-    let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) else {
-        return;
-    };
-    let guard = XEFG_STATE.lock();
-    if let Some(st) = guard.as_ref() {
-        if st.initialized {
-            unsafe {
-                let _ = (api.set_enabled)(st.ctx, 0);
+    XEFG_ENABLED_APPLIED.store(enabled_val, Ordering::Release);
+    XEFG_UI_COMP_APPLIED.store(u32::MAX, Ordering::Release);
+    XEFG_MULT_APPLIED.store(0, Ordering::Release);
+}
+
+/// Called by `present.rs::switch_streamline_swap_chain` BEFORE `drain_swap_chain`:
+/// atomically prevents Render Thread from tagging any further `RV_ONLY_NOW` copies onto the
+/// outgoing XeFG context while the GPU drains prior to proxy swapchain release & destroy.
+pub fn begin_swapchain_teardown() {
+    XEFG_SWAPCHAIN_ACTIVE.store(false, Ordering::Release);
+    reset_xefg_cached_state(0);
+    {
+        let mut guard = XEFG_STATE.lock();
+        if let Some(st) = guard.as_mut() {
+            if st.initialized {
+                if let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) {
+                    unsafe {
+                        let _ = (api.set_enabled)(st.ctx, 0);
+                    }
+                }
             }
-            XEFG_ENABLED_APPLIED.store(0, Ordering::Release);
+            st.initialized = false;
+            st.resizing = false;
         }
+    }
+    let mut f = FRAMES.lock();
+    f.render = None;
+    f.pairing.reset();
+}
+
+/// Called by `present.rs::resize_swap_chain_buffers` BEFORE `drain_swap_chain` and `ResizeBuffers`:
+/// fences Render Thread out of `xefgSwapChain*` APIs, disables interpolation, and clears stale
+/// frame pairing while backbuffers are resized. Pair with `on_resize_end()`.
+pub fn on_resize_begin() {
+    reset_xefg_cached_state(0);
+    {
+        let mut guard = XEFG_STATE.lock();
+        if let Some(st) = guard.as_mut() {
+            st.resizing = true;
+            if st.initialized {
+                if let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) {
+                    unsafe {
+                        let _ = (api.set_enabled)(st.ctx, 0);
+                    }
+                }
+            }
+        }
+    }
+    let mut f = FRAMES.lock();
+    f.render = None;
+    f.pairing.reset();
+}
+
+/// Called by `present.rs::resize_swap_chain_buffers` AFTER `ResizeBuffers` completes.
+pub fn on_resize_end() {
+    let mut guard = XEFG_STATE.lock();
+    if let Some(st) = guard.as_mut() {
+        st.resizing = false;
     }
 }
 
@@ -1581,24 +1683,27 @@ pub fn stop_fg_generation() {
 /// backbuffers have been dropped (COM refcount == 0).
 pub fn apply_swapchain_transition_after_release(device: &ID3D12Device) {
     let want = crate::framegen::requested_mode().is_xefg() && selectable_fg().0;
-    let mut fg_guard = XEFG_STATE.lock();
-
-    // Always destroy any existing XeFG context while swapchain is torn down.
-    if let Some(st) = fg_guard.take() {
-        if let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) {
-            let r = unsafe { (api.destroy)(st.ctx) };
-            safety::log_line(&format!("[XeFG] xefgSwapChainDestroy(res={r})"));
+    let destroyed = {
+        let mut fg_guard = XEFG_STATE.lock();
+        // Always destroy any existing XeFG context while swapchain is torn down.
+        if let Some(st) = fg_guard.take() {
+            if let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) {
+                let r = unsafe { (api.destroy)(st.ctx) };
+                safety::log_line(&format!("[XeFG] xefgSwapChainDestroy(res={r})"));
+            }
+            XEFG_SWAPCHAIN_ACTIVE.store(false, Ordering::Release);
+            reset_xefg_cached_state(u32::MAX);
+            true
+        } else {
+            false
         }
-        XEFG_SWAPCHAIN_ACTIVE.store(false, Ordering::Release);
-        XEFG_GENERATING.store(false, Ordering::Release);
-        XEFG_LAST_SHOWN.store(1, Ordering::Release);
-        XEFG_ENABLED_APPLIED.store(u32::MAX, Ordering::Release);
-        XEFG_UI_COMP_APPLIED.store(u32::MAX, Ordering::Release);
-        XEFG_MULT_APPLIED.store(0, Ordering::Release);
+    };
+    if destroyed {
         *XEFG_RATE.lock() = ShownRate::new();
-        FRAMES.lock().pairing.reset();
+        let mut f = FRAMES.lock();
+        f.render = None;
+        f.pairing.reset();
     }
-    drop(fg_guard);
 
     if !want {
         destroy_xell_context_if_unused();
@@ -1667,6 +1772,7 @@ pub fn apply_swapchain_transition_after_release(device: &ID3D12Device) {
     *XEFG_STATE.lock() = Some(XefgContextState {
         ctx: fg_ctx,
         initialized: false,
+        resizing: false,
     });
 }
 
@@ -1762,10 +1868,9 @@ pub fn create_swap_chain(
     }
 
     st.initialized = true;
+    st.resizing = false;
     XEFG_SWAPCHAIN_ACTIVE.store(true, Ordering::Release);
-    XEFG_ENABLED_APPLIED.store(0, Ordering::Release);
-    XEFG_UI_COMP_APPLIED.store(u32::MAX, Ordering::Release);
-    XEFG_MULT_APPLIED.store(0, Ordering::Release);
+    reset_xefg_cached_state(0);
     drop(fg_guard);
 
     sync_xell_sleep_mode();
@@ -1792,67 +1897,81 @@ pub fn begin_render_frame(camera: XeCamera, reset: bool) {
     f.render = Some(ActiveRenderFrame { id, camera, reset });
 }
 
+/// Fast check used by `framegen.rs::xe_after_upscaler` before queueing RAGE barriers or opening a
+/// command list, avoiding wasted GPU work when Render Thread was throttled by the 4-slot guard.
+#[inline]
+pub fn has_active_render_frame() -> bool {
+    FRAMES.lock().render.is_some()
+}
+
 pub fn end_render_frame(inputs: Option<XeFgRenderInputs>) {
     let rf = FRAMES.lock().render.take();
     let Some(rf) = rf else { return };
 
     let mut fg_ready = false;
     if let Some(inp) = inputs {
-        if inp.interpolate && XEFG_SWAPCHAIN_ACTIVE.load(Ordering::Acquire) {
-            if let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) {
-                let fg_ctx = XEFG_STATE
-                    .lock()
-                    .as_ref()
-                    .filter(|s| s.initialized)
-                    .map(|s| s.ctx);
-                if let Some(ctx) = fg_ctx {
-                    let constants = XefgFrameConstants {
-                        view_matrix: rf.camera.world_to_view(),
-                        projection_matrix: rf.camera.view_to_clip(),
-                        jitter_offset_x: inp.jitter.0,
-                        jitter_offset_y: inp.jitter.1,
-                        motion_vector_scale_x: 1.0,
-                        motion_vector_scale_y: 1.0,
-                        reset_history: u32::from(rf.reset),
-                        frame_render_time: 0.0,
-                    };
-                    let rc = unsafe { (api.tag_constants)(ctx, rf.id, &constants) };
-                    let depth_desc = XefgD3d12ResourceData {
-                        res_type: XEFG_RES_DEPTH,
-                        validity: XEFG_RV_ONLY_NOW,
-                        resource_base: Xess2d::default(),
-                        resource_size: Xess2d {
-                            x: inp.render.0,
-                            y: inp.render.1,
-                        },
-                        resource: inp.depth,
-                        incoming_state: inp.state,
-                    };
-                    let mv_desc = XefgD3d12ResourceData {
-                        res_type: XEFG_RES_MOTION_VECTOR,
-                        validity: XEFG_RV_ONLY_NOW,
-                        resource_base: Xess2d::default(),
-                        resource_size: Xess2d {
-                            x: inp.render.0,
-                            y: inp.render.1,
-                        },
-                        resource: inp.motion_vectors,
-                        incoming_state: inp.state,
-                    };
-                    let rd = unsafe {
-                        (api.tag_resource)(ctx, inp.command_list, rf.id, &depth_desc)
-                    };
-                    let rm = unsafe {
-                        (api.tag_resource)(ctx, inp.command_list, rf.id, &mv_desc)
-                    };
-                    fg_ready = rc >= 0 && rd >= 0 && rm >= 0;
-                    if !fg_ready {
-                        static ERR_LOG: AtomicU32 = AtomicU32::new(0);
-                        if ERR_LOG.fetch_add(1, Ordering::Relaxed) < 5 {
-                            safety::log_line(&format!(
-                                "[XeFG] render-thread tag error (id={}, const={rc}, depth={rd}, mv={rm})",
-                                rf.id
-                            ));
+        if inp.interpolate && rf.camera.is_valid() && XEFG_SWAPCHAIN_ACTIVE.load(Ordering::Acquire) {
+            let view_matrix = rf.camera.world_to_view();
+            let projection_matrix = rf.camera.view_to_clip();
+            let mats_finite = view_matrix.iter().all(|v| v.is_finite())
+                && projection_matrix.iter().all(|v| v.is_finite());
+            if mats_finite {
+                if let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) {
+                    // Hold `XEFG_STATE` across all non-blocking `xefgSwapChain*` calls so Render
+                    // Thread and Present Thread never race on `libxess_fg.dll`'s unlocked ring/pool.
+                    let guard = XEFG_STATE.lock();
+                    if let Some(st) = guard.as_ref().filter(|s| s.is_usable()) {
+                        let ctx = st.ctx;
+                        let jx = if inp.jitter.0.is_finite() { inp.jitter.0 } else { 0.0 };
+                        let jy = if inp.jitter.1.is_finite() { inp.jitter.1 } else { 0.0 };
+                        let constants = XefgFrameConstants {
+                            view_matrix,
+                            projection_matrix,
+                            jitter_offset_x: jx,
+                            jitter_offset_y: jy,
+                            motion_vector_scale_x: 1.0,
+                            motion_vector_scale_y: 1.0,
+                            reset_history: u32::from(rf.reset),
+                            frame_render_time: 0.0,
+                        };
+                        let rc = unsafe { (api.tag_constants)(ctx, rf.id, &constants) };
+                        let depth_desc = XefgD3d12ResourceData {
+                            res_type: XEFG_RES_DEPTH,
+                            validity: XEFG_RV_ONLY_NOW,
+                            resource_base: Xess2d::default(),
+                            resource_size: Xess2d {
+                                x: inp.render.0,
+                                y: inp.render.1,
+                            },
+                            resource: inp.depth,
+                            incoming_state: inp.state,
+                        };
+                        let mv_desc = XefgD3d12ResourceData {
+                            res_type: XEFG_RES_MOTION_VECTOR,
+                            validity: XEFG_RV_ONLY_NOW,
+                            resource_base: Xess2d::default(),
+                            resource_size: Xess2d {
+                                x: inp.render.0,
+                                y: inp.render.1,
+                            },
+                            resource: inp.motion_vectors,
+                            incoming_state: inp.state,
+                        };
+                        let rd = unsafe {
+                            (api.tag_resource)(ctx, inp.command_list, rf.id, &depth_desc)
+                        };
+                        let rm = unsafe {
+                            (api.tag_resource)(ctx, inp.command_list, rf.id, &mv_desc)
+                        };
+                        fg_ready = rc >= 0 && rd >= 0 && rm >= 0;
+                        if !fg_ready {
+                            static ERR_LOG: AtomicU32 = AtomicU32::new(0);
+                            if ERR_LOG.fetch_add(1, Ordering::Relaxed) < 5 {
+                                safety::log_line(&format!(
+                                    "[XeFG] render-thread tag error (id={}, const={rc}, depth={rd}, mv={rm})",
+                                    rf.id
+                                ));
+                            }
                         }
                     }
                 }
@@ -1877,6 +1996,14 @@ pub struct XePresentFrame {
     pub xefg_active: bool,
 }
 
+impl Drop for XePresentFrame {
+    fn drop(&mut self) {
+        if self.id > 0 {
+            FRAMES.lock().pairing.clear_presenting_id(self.id);
+        }
+    }
+}
+
 impl XePresentFrame {
     pub fn wants_generation(&self, eligible: bool) -> bool {
         self.xefg_active
@@ -1885,25 +2012,86 @@ impl XePresentFrame {
             && crate::framegen::requested_mode().is_xefg()
     }
 
-    pub fn configure_generation(
+    /// Copies `HUDLESS_COLOR` into XeFG's internal ring buffer directly on `present_list` while
+    /// `hudless` is ALREADY in `D3D12_RESOURCE_STATE_COPY_SOURCE (0x800)`.
+    /// Per `libxess_fg.dll+0x218d56`, `incoming_state == COPY_SOURCE` makes XeFG emit ZERO Legacy
+    /// `ResourceBarrier` calls on our Enhanced-Barrier-managed RAGE resource, and `RV_ONLY_NOW`
+    /// prevents XeFG's high-priority async presentation queue from ever reading `src_res` post-Present.
+    pub fn tag_hudless_on_cl(
         &self,
-        generate: bool,
-        hudless: Option<&ID3D12Resource>,
-        ui: Option<&ID3D12Resource>,
+        plist: &ID3D12GraphicsCommandList,
+        hudless: &ID3D12Resource,
         dims: (u32, u32),
-    ) {
+    ) -> bool {
+        self.tag_copy_source_on_cl(XEFG_RES_HUDLESS_COLOR, plist, hudless, dims)
+    }
+
+    /// Copies `UI` color+alpha into XeFG's internal ring buffer directly on `present_list` while
+    /// `ui` is in `D3D12_RESOURCE_STATE_COPY_SOURCE (0x800)` (zero Legacy barrier on `sc.dlssg_ui[idx]`,
+    /// zero post-Present cross-queue read race).
+    pub fn tag_ui_on_cl(
+        &self,
+        plist: &ID3D12GraphicsCommandList,
+        ui: &ID3D12Resource,
+        dims: (u32, u32),
+    ) -> bool {
+        self.tag_copy_source_on_cl(XEFG_RES_UI, plist, ui, dims)
+    }
+
+    fn tag_copy_source_on_cl(
+        &self,
+        res_type: i32,
+        plist: &ID3D12GraphicsCommandList,
+        res: &ID3D12Resource,
+        dims: (u32, u32),
+    ) -> bool {
+        if !self.xefg_active || self.id == 0 || dims.0 == 0 || dims.1 == 0 {
+            return false;
+        }
+        let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) else {
+            return false;
+        };
+        let guard = XEFG_STATE.lock();
+        let Some(st) = guard.as_ref().filter(|s| s.is_usable()) else {
+            return false;
+        };
+        let d = XefgD3d12ResourceData {
+            res_type,
+            validity: XEFG_RV_ONLY_NOW,
+            resource_base: Xess2d::default(),
+            resource_size: Xess2d { x: dims.0, y: dims.1 },
+            resource: res.as_raw(),
+            incoming_state: D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+        };
+        let r = unsafe { (api.tag_resource)(st.ctx, plist.as_raw(), self.id, &d) };
+        if r < 0 {
+            static TAG_ERR_LOG: AtomicU32 = AtomicU32::new(0);
+            if TAG_ERR_LOG.fetch_add(1, Ordering::Relaxed) < 5 {
+                safety::log_line(&format!(
+                    "[XeFG] present-thread RV_ONLY_NOW tag error (id={}, type={res_type}, rc={r})",
+                    self.id
+                ));
+            }
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Configures XeFG multiplier, UI composition mode, and enabled state after `present_list`
+    /// has recorded all `RV_ONLY_NOW` resource copies.
+    pub fn configure_generation(&self, generate: bool, ui_tagged: bool) {
         if !self.xefg_active {
             return;
         }
         let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) else {
             return;
         };
-        let fg_ctx = XEFG_STATE
-            .lock()
-            .as_ref()
-            .filter(|s| s.initialized)
-            .map(|s| s.ctx);
-        let Some(ctx) = fg_ctx else { return };
+        let guard = XEFG_STATE.lock();
+        let Some(st) = guard.as_ref().filter(|s| s.is_usable()) else {
+            return;
+        };
+        let ctx = st.ctx;
 
         let want_num = crate::framegen::requested_mode()
             .xefg_interpolated_frames()
@@ -1919,35 +2107,9 @@ impl XePresentFrame {
             }
         }
 
-        let mut can_gen = generate;
-        if can_gen {
-            if let Some(h) = hudless {
-                let d = XefgD3d12ResourceData {
-                    res_type: XEFG_RES_HUDLESS_COLOR,
-                    validity: XEFG_RV_UNTIL_NEXT_PRESENT,
-                    resource_base: Xess2d::default(),
-                    resource_size: Xess2d { x: dims.0, y: dims.1 },
-                    resource: h.as_raw(),
-                    incoming_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
-                };
-                if unsafe { (api.tag_resource)(ctx, std::ptr::null_mut(), self.id, &d) } < 0 {
-                    can_gen = false;
-                }
-            }
-            let want_ui_comp = if let (true, Some(u)) = (can_gen, ui) {
-                let d = XefgD3d12ResourceData {
-                    res_type: XEFG_RES_UI,
-                    validity: XEFG_RV_UNTIL_NEXT_PRESENT,
-                    resource_base: Xess2d::default(),
-                    resource_size: Xess2d { x: dims.0, y: dims.1 },
-                    resource: u.as_raw(),
-                    incoming_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
-                };
-                if unsafe { (api.tag_resource)(ctx, std::ptr::null_mut(), self.id, &d) } >= 0 {
-                    XEFG_UI_COMP_ENABLED
-                } else {
-                    XEFG_UI_COMP_DISABLED
-                }
+        if generate {
+            let want_ui_comp = if ui_tagged {
+                XEFG_UI_COMP_ENABLED
             } else {
                 XEFG_UI_COMP_DISABLED
             };
@@ -1958,14 +2120,14 @@ impl XePresentFrame {
             }
         }
 
-        let want_en = u32::from(can_gen);
+        let want_en = u32::from(generate);
         if XEFG_ENABLED_APPLIED.load(Ordering::Acquire) != want_en {
             let r = unsafe { (api.set_enabled)(ctx, want_en) };
             if r >= 0 {
                 XEFG_ENABLED_APPLIED.store(want_en, Ordering::Release);
                 safety::log_line(&format!(
                     "[XeFG] interpolation -> {} (mult={}x)",
-                    if can_gen { "ON" } else { "PAUSED" },
+                    if generate { "ON" } else { "PAUSED" },
                     want_num + 1
                 ));
             } else {
@@ -1974,7 +2136,7 @@ impl XePresentFrame {
                 ));
             }
         }
-        XEFG_GENERATING.store(can_gen, Ordering::Release);
+        XEFG_GENERATING.store(generate, Ordering::Release);
     }
 
     pub fn mark_present_start(&self) {
@@ -1995,9 +2157,10 @@ impl XePresentFrame {
         }
         if self.xefg_active && self.id > 0 {
             if let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) {
-                if let Some(ctx) = XEFG_STATE.lock().as_ref().filter(|s| s.initialized).map(|s| s.ctx) {
+                let guard = XEFG_STATE.lock();
+                if let Some(st) = guard.as_ref().filter(|s| s.is_usable()) {
                     unsafe {
-                        let _ = (api.set_present_id)(ctx, self.id);
+                        let _ = (api.set_present_id)(st.ctx, self.id);
                     }
                 }
             }
@@ -2016,43 +2179,51 @@ impl XePresentFrame {
         }
         if self.xefg_active {
             STAT_XEFG_PRESENTS.fetch_add(1, Ordering::Relaxed);
+            let mut status_out: Option<(i32, XefgPresentStatus)> = None;
             if let Some(api) = XEFG_API.get().and_then(|o| o.as_ref()) {
-                if let Some(ctx) = XEFG_STATE.lock().as_ref().filter(|s| s.initialized).map(|s| s.ctx) {
-                    let mut st = XefgPresentStatus::default();
-                    let r = unsafe { (api.get_last_present_status)(ctx, &mut st) };
-                    static LAST_LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
-                    static LOG_COUNT: AtomicU32 = AtomicU32::new(0);
-                    if r >= 0 {
-                        let sig = ((r as u32 as u64) << 48)
-                            | ((st.frames_presented as u64) << 32)
-                            | ((st.is_frame_gen_enabled as u64) << 16)
-                            | ((st.frame_gen_result as u32 as u64) & 0xffff);
-                        if (xess_debug_enabled() || st.is_frame_gen_enabled != 0)
-                            && LAST_LOGGED.swap(sig, Ordering::AcqRel) != sig
-                            && LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12
-                        {
-                            safety::log_line(&format!(
-                                "[XeFG] lastPresentStatus(id={}): api_rc={r} framesPresented={} frameGenResult={} isFrameGenEnabled={}",
-                                self.id, st.frames_presented, st.frame_gen_result, st.is_frame_gen_enabled
-                            ));
-                        }
-                        let shown = st.frames_presented.max(1);
-                        XEFG_LAST_SHOWN.store(shown, Ordering::Release);
-                        XEFG_LAST_STATUS.store(st.frame_gen_result as u32, Ordering::Release);
-                        let gen_now = st.is_frame_gen_enabled != 0 && shown > 1;
-                        XEFG_GENERATING.store(gen_now, Ordering::Release);
-                        if shown > 1 {
-                            XEFG_GENERATED_TOTAL.fetch_add(u64::from(shown - 1), Ordering::Relaxed);
-                        }
-                        XEFG_RATE.lock().record(shown);
-                    } else if LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
-                        safety::log_line(&format!(
-                            "[XeFG] xefgSwapChainGetLastPresentStatus(id={}) failed (rc={r})",
-                            self.id
-                        ));
-                    }
+                let guard = XEFG_STATE.lock();
+                if let Some(st) = guard.as_ref().filter(|s| s.is_usable()) {
+                    let mut ps = XefgPresentStatus::default();
+                    let r = unsafe { (api.get_last_present_status)(st.ctx, &mut ps) };
+                    status_out = Some((r, ps));
                 }
             }
+            if let Some((r, st)) = status_out {
+                static LAST_LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
+                static LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+                if r >= 0 {
+                    let sig = ((r as u32 as u64) << 48)
+                        | ((st.frames_presented as u64) << 32)
+                        | ((st.is_frame_gen_enabled as u64) << 16)
+                        | ((st.frame_gen_result as u32 as u64) & 0xffff);
+                    if (xess_debug_enabled() || st.is_frame_gen_enabled != 0)
+                        && LAST_LOGGED.swap(sig, Ordering::AcqRel) != sig
+                        && LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12
+                    {
+                        safety::log_line(&format!(
+                            "[XeFG] lastPresentStatus(id={}): api_rc={r} framesPresented={} frameGenResult={} isFrameGenEnabled={}",
+                            self.id, st.frames_presented, st.frame_gen_result, st.is_frame_gen_enabled
+                        ));
+                    }
+                    let shown = st.frames_presented.max(1);
+                    XEFG_LAST_SHOWN.store(shown, Ordering::Release);
+                    XEFG_LAST_STATUS.store(st.frame_gen_result as u32, Ordering::Release);
+                    let gen_now = st.is_frame_gen_enabled != 0 && shown > 1;
+                    XEFG_GENERATING.store(gen_now, Ordering::Release);
+                    if shown > 1 {
+                        XEFG_GENERATED_TOTAL.fetch_add(u64::from(shown - 1), Ordering::Relaxed);
+                    }
+                    XEFG_RATE.lock().record(shown);
+                } else if LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
+                    safety::log_line(&format!(
+                        "[XeFG] xefgSwapChainGetLastPresentStatus(id={}) failed (rc={r})",
+                        self.id
+                    ));
+                }
+            }
+        }
+        if self.id > 0 {
+            FRAMES.lock().pairing.clear_presenting_id(self.id);
         }
     }
 }
@@ -2219,5 +2390,104 @@ mod tests {
         assert!(!extra.xell_valid && !extra.fg_ready);
         let id2 = p.sim_next();
         assert_eq!(id2, 2);
+    }
+
+    #[test]
+    fn frame_pairing_4slot_ring_collision_is_impossible() {
+        let mut p = XeFramePairing::new();
+        // Advance simulation ahead of present by 6 frames and verify Render Thread can NEVER
+        // issue a frame ID colliding with live `presenting_id & 3` or `(presenting_id - 1) & 3`.
+        for _ in 0..6 {
+            let id = p.sim_next();
+            p.mark_sim_started(id);
+        }
+        // Before any present (`present_last=0`), floor = 6 - 2 = 4 > 0 + 2 -> blocked until present catches up!
+        assert_eq!(p.render_begin(), None);
+        // Reset cleanly and test lockstep -> stall -> resume.
+        let mut p = XeFramePairing::new();
+        for i in 1..=3 {
+            let id = p.sim_next();
+            assert_eq!(id, i);
+            p.mark_sim_started(id);
+        }
+        // `present_last = 0`: floor = 3 - 2 = 1 -> ids 1 and 2 allowed; id 3 blocked (> 0 + 2).
+        assert_eq!(p.render_begin(), Some(1));
+        p.render_done(RenderedFrame { id: 1, fg_ready: true, xell_valid: true });
+        assert_eq!(p.render_begin(), Some(2));
+        p.render_done(RenderedFrame { id: 2, fg_ready: true, xell_valid: true });
+        assert_eq!(p.render_begin(), None);
+
+        // Present takes id=1 -> presenting_id=Some(1), live slot=1, history slot=0.
+        let f1 = p.present_take();
+        assert_eq!(f1.id, 1);
+        assert_eq!(p.presenting_id, Some(1));
+
+        // Simulation runs ahead to id=5 while Present(1) is still in flight.
+        for i in 4..=5 {
+            let id = p.sim_next();
+            assert_eq!(id, i);
+            p.mark_sim_started(id);
+        }
+        // id=3 (slot 3) is allowed (`3 <= 1 + 2`), but id=4 (slot 0 == history!) and id=5 (slot 1 == live!) MUST be blocked!
+        assert_eq!(p.render_begin(), Some(3));
+        p.render_done(RenderedFrame { id: 3, fg_ready: true, xell_valid: true });
+        assert_eq!(p.render_begin(), None);
+
+        // Finish Present(1) and present id=2 -> now id=4 (slot 0) becomes safe (history is 1, live is 2).
+        p.clear_presenting_id(1);
+        assert_eq!(p.presenting_id, None);
+        let f2 = p.present_take();
+        assert_eq!(f2.id, 2);
+        assert_eq!(p.render_begin(), Some(4));
+        assert_eq!(p.render_begin(), None); // id=5 still blocked while presenting_id=2 (slot 1 == history!)
+    }
+
+    #[test]
+    fn xe_camera_rejects_nan_and_degenerate_inputs() {
+        let good = XeCamera {
+            basis: CameraBasis {
+                pos: [1.0, 2.0, 3.0],
+                right: [1.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                forward: [0.0, 0.0, 1.0],
+            },
+            near: 0.15,
+            far: 5000.0,
+            fov_y: 1.0,
+            aspect: 16.0 / 9.0,
+        };
+        assert!(good.is_valid());
+
+        let mut bad_nan = good;
+        bad_nan.basis.pos[0] = f32::NAN;
+        assert!(!bad_nan.is_valid());
+
+        let mut bad_zero_axis = good;
+        bad_zero_axis.basis.forward = [0.0, 0.0, 0.0];
+        assert!(!bad_zero_axis.is_valid());
+
+        let mut bad_clip = good;
+        bad_clip.far = bad_clip.near;
+        assert!(!bad_clip.is_valid());
+
+        let mut bad_fov = good;
+        bad_fov.fov_y = f32::INFINITY;
+        assert!(!bad_fov.is_valid());
+    }
+
+    #[test]
+    fn stop_and_resize_reset_cached_xefg_toggles() {
+        XEFG_GENERATING.store(true, Ordering::Release);
+        XEFG_LAST_SHOWN.store(2, Ordering::Release);
+        XEFG_ENABLED_APPLIED.store(1, Ordering::Release);
+        XEFG_UI_COMP_APPLIED.store(1, Ordering::Release);
+        XEFG_MULT_APPLIED.store(1, Ordering::Release);
+
+        reset_xefg_cached_state(0);
+        assert!(!XEFG_GENERATING.load(Ordering::Acquire));
+        assert_eq!(XEFG_LAST_SHOWN.load(Ordering::Acquire), 1);
+        assert_eq!(XEFG_ENABLED_APPLIED.load(Ordering::Acquire), 0);
+        assert_eq!(XEFG_UI_COMP_APPLIED.load(Ordering::Acquire), u32::MAX);
+        assert_eq!(XEFG_MULT_APPLIED.load(Ordering::Acquire), 0);
     }
 }

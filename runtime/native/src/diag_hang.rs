@@ -2,16 +2,20 @@
 //! Lifecycle/Refcount Forensic Diagnostics (ZERO overhead when OFF, ZERO DRED).
 //!
 //! When `GTA6_DIAG_HANG=1`:
-//! 1. Allocates one 64 KiB persistent-mapped `D3D12_HEAP_TYPE_READBACK` ring buffer
-//!    (4,096 segments × 16 B = `[enter_seg_id, stage_tag, pso_hash_lo, exit_seg_id]`)
-//!    and emits native `ID3D12GraphicsCommandList2::WriteBufferImmediate` markers on
-//!    every Direct/Compute/Copy CL segment start, PSO switch, RTAS build, ExecuteIndirect,
-//!    and segment end (`MARKER_OUT`).
-//! 2. On `DeviceRemoved` (`safety::trip_device_removed`), reads the persistent-mapped
-//!    READBACK buffer directly on CPU (zero D3D12 calls, zero blocking locks) and logs
-//!    every in-flight segment that ENTERED (`word[0] == seg_id`) but NEVER FINISHED
-//!    (`word[3] != seg_id`), pinpointing the exact queue, frame, split, stage, and shader.
-//! 3. Observes COM refcounts on `PlacedTexPool` reclaim, `Sparse` whole-resource drop,
+//! 1. Allocates one 128 KiB persistent-mapped `D3D12_HEAP_TYPE_READBACK` ring buffer per queue
+//!    kind (4,096 segments × 32 B = `[enter_seg_id, issued_kind, issued_op_id, exit_seg_id,
+//!    done_kind, done_op_id, rsv0, rsv1]`) and emits native
+//!    `ID3D12GraphicsCommandList2::WriteBufferImmediate` markers on every Direct/Compute/Copy CL
+//!    segment start, per-op issue (`MODE_DEFAULT`) & per-op completion (`MARKER_OUT`), RTAS
+//!    build/copy, ExecuteIndirect, and segment end (`MARKER_OUT`).
+//! 2. Lazily allocates lock-free `DIAG_OPS` (65,536 slots, ~18 full 3D frames) and `RTAS_OPS`
+//!    (4,096 slots) ONLY when `GTA6_DIAG_HANG=1`, keeping normal gameplay at 0 extra RAM / 0 overhead.
+//! 3. On `DeviceRemoved` (`safety::trip_device_removed`), reads the persistent-mapped
+//!    READBACK buffer directly on CPU (zero D3D12 calls, zero blocking locks), logs every
+//!    in-flight segment that ENTERED (`word[0] == seg_id`) but NEVER FINISHED (`word[3] != seg_id`),
+//!    and dumps the full ordered op timeline of the hung segment with `[DONE]` / `[HUNG>>]` /
+//!    `[INFLT]` / `[UNRUN]` tags pinpointing the exact first uncompleted shader & args.
+//! 4. Observes COM refcounts on `PlacedTexPool` reclaim, `Sparse` whole-resource drop,
 //!    `UploadDmaSlot::keep_alive` clear, and Direct CL post-split draw state WITHOUT
 //!    altering runtime behavior, so existing bugs reproduce identically with full proof.
 
@@ -26,10 +30,11 @@ use crate::{device, safety};
 
 const RING_SLOTS: usize = 4096;
 const RING_MASK: usize = RING_SLOTS - 1;
-const SLOT_STRIDE: u64 = 16; // 4 x u32
-const RING_BYTES: u64 = (RING_SLOTS as u64) * SLOT_STRIDE; // 64 KiB
+const SLOT_WORDS: usize = 8; // [enter_seg, issued_kind, issued_op, exit_seg, done_kind, done_op, 0, 0]
+const SLOT_STRIDE: u64 = (SLOT_WORDS as u64) * 4; // 32 B
+const RING_BYTES: u64 = (RING_SLOTS as u64) * SLOT_STRIDE; // 128 KiB per queue kind
 
-const DIAG_OP_SLOTS: usize = 4096;
+const DIAG_OP_SLOTS: usize = 65536;
 const DIAG_OP_MASK: usize = DIAG_OP_SLOTS - 1;
 const TILE_OP_SLOTS: usize = 128;
 const TILE_OP_MASK: usize = TILE_OP_SLOTS - 1;
@@ -82,7 +87,24 @@ impl DiagOpSlot {
     }
 }
 
-static DIAG_OPS: [DiagOpSlot; DIAG_OP_SLOTS] = [const { DiagOpSlot::new() }; DIAG_OP_SLOTS];
+static DIAG_OPS: OnceLock<Box<[DiagOpSlot]>> = OnceLock::new();
+
+#[inline]
+fn diag_ops_or_init() -> &'static [DiagOpSlot] {
+    DIAG_OPS
+        .get_or_init(|| {
+            (0..DIAG_OP_SLOTS)
+                .map(|_| DiagOpSlot::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .as_ref()
+}
+
+#[inline]
+fn diag_ops_if_init() -> Option<&'static [DiagOpSlot]> {
+    DIAG_OPS.get().map(|b| b.as_ref())
+}
 
 struct TileOpSlot {
     op_id: AtomicU32,
@@ -114,7 +136,24 @@ static TILE_OPS: [TileOpSlot; TILE_OP_SLOTS] = [const { TileOpSlot::new() }; TIL
 
 #[inline]
 pub fn enabled() -> bool {
-    *ENABLED.get_or_init(|| std::env::var("GTA6_DIAG_HANG").is_ok_and(|v| v.trim() == "1"))
+    *ENABLED.get_or_init(|| {
+        std::env::var("GTA6_DIAG_HANG")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "2"))
+    })
+}
+
+/// When enabled (default ON under `GTA6_DIAG_HANG=1`, opt-out via `GTA6_DIAG_HANG_OP_EOP=0`),
+/// emits GPU EOP `WriteBufferImmediate(MARKER_OUT)` after every `Dispatch` / `ExecuteIndirect`
+/// so `gpu_done` pinpoints the exact first uncompleted op even inside barrier-free non-RT
+/// compute bursts (measured delta vs RT-only `MARKER_OUT`: +0.04 ms/f on RX 9070 1440p).
+/// Setting `GTA6_DIAG_HANG_OP_EOP=0` restricts `MARKER_OUT` to `end_seg`, `RTAS`, `RT GI`,
+/// `T1`, and readback copies (useful if diagnosing a concurrency-sensitive Heisenbug).
+#[inline]
+pub fn strict_op_eop_enabled() -> bool {
+    static STRICT: OnceLock<bool> = OnceLock::new();
+    *STRICT.get_or_init(|| {
+        enabled() && !std::env::var("GTA6_DIAG_HANG_OP_EOP").is_ok_and(|v| v.trim() == "0")
+    })
 }
 
 struct BreadcrumbBuf {
@@ -212,7 +251,7 @@ pub fn note_cbv_create(kind: u8) {
 // Per-heap taint bitset for up to 256 PlacedTexPool heaps (set when any resource in hidx had left>0 on free)
 static TAINTED_PLACED_TEX_HEAPS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
-const RTAS_OP_SLOTS: usize = 512;
+const RTAS_OP_SLOTS: usize = 4096;
 const RTAS_OP_MASK: usize = RTAS_OP_SLOTS - 1;
 static NEXT_RTAS_OP_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -262,7 +301,25 @@ impl RtasOpMeta {
     }
 }
 
-static RTAS_OPS: [RtasOpMeta; RTAS_OP_SLOTS] = [const { RtasOpMeta::new() }; RTAS_OP_SLOTS];
+static RTAS_OPS: OnceLock<Box<[RtasOpMeta]>> = OnceLock::new();
+
+#[inline]
+fn rtas_ops_or_init() -> &'static [RtasOpMeta] {
+    RTAS_OPS
+        .get_or_init(|| {
+            (0..RTAS_OP_SLOTS)
+                .map(|_| RtasOpMeta::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .as_ref()
+}
+
+#[inline]
+fn rtas_ops_if_init() -> Option<&'static [RtasOpMeta]> {
+    RTAS_OPS.get().map(|b| b.as_ref())
+}
+
 static RTAS_BAD_VA_LOGS: AtomicU64 = AtomicU64::new(0);
 static RTAS_NULL_IB_LOGS: AtomicU64 = AtomicU64::new(0);
 static RTAS_NULL_VB_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -350,7 +407,8 @@ fn ensure_buf() -> Option<&'static BreadcrumbSet> {
                 0
             };
             safety::log_line(&format!(
-                "DIAG_HANG: initialized per-queue-kind GPU WriteBufferImmediate rings (4x{RING_SLOTS} slots, ops={DIAG_OP_SLOTS}, direct_va={:#x}, wbi_flags={support_flags:#x})",
+                "DIAG_HANG: initialized per-queue-kind GPU WriteBufferImmediate rings (4x{RING_SLOTS}x{SLOT_STRIDE}B slots, ops={DIAG_OP_SLOTS}, rtas_ops={RTAS_OP_SLOTS}, strict_op_eop={}, direct_va={:#x}, wbi_flags={support_flags:#x})",
+                strict_op_eop_enabled(),
                 bufs[0].gpu_va
             ));
             Some(BreadcrumbSet {
@@ -463,9 +521,19 @@ pub fn begin_seg(
                     Dest: slot_va(buf, cl_kind, seg_id, 2),
                     Value: 0,
                 },
+                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: slot_va(buf, cl_kind, seg_id, 4),
+                    Value: 0,
+                },
+                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: slot_va(buf, cl_kind, seg_id, 5),
+                    Value: 0,
+                },
             ];
             let modes = [
                 D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN,
+                D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
+                D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
                 D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
                 D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
             ];
@@ -506,7 +574,8 @@ pub fn record_op(
     if op_id == 0 {
         op_id = NEXT_DIAG_OP_ID.fetch_add(1, Ordering::Relaxed);
     }
-    let slot = &DIAG_OPS[(op_id as usize) & DIAG_OP_MASK];
+    let ops = diag_ops_or_init();
+    let slot = &ops[(op_id as usize) & DIAG_OP_MASK];
     let mut n_sh = 0u32;
     let mut s0 = 0xFFu32;
     let mut s1 = 0xFFu32;
@@ -548,8 +617,8 @@ pub fn record_op(
         m.last_op_id.store(op_id, Ordering::Relaxed);
         let _ = m.first_op_id.compare_exchange(0, op_id, Ordering::AcqRel, Ordering::Relaxed);
         if let Some((_, k)) = sh0 {
-            m.last_pso_lo.store(u32::from_be_bytes([k[0], k[1], k[2], k[3]]), Ordering::Relaxed);
-            m.last_pso_hi.store(u32::from_be_bytes([k[4], k[5], k[6], k[7]]), Ordering::Relaxed);
+            m.last_pso_lo.store(u32::from_le_bytes([k[0], k[1], k[2], k[3]]), Ordering::Relaxed);
+            m.last_pso_hi.store(u32::from_le_bytes([k[4], k[5], k[6], k[7]]), Ordering::Relaxed);
         }
         match kind & 0xF000 {
             0x1000 => {
@@ -584,6 +653,53 @@ pub fn record_op(
     op_id
 }
 
+/// Emits a per-op completion breadcrumb (`MARKER_OUT`) into `[word 4, word 5]` right after
+/// the GPU op is recorded onto `cl4`.
+///
+/// Because `MARKER_OUT` writes in end-of-pipe completion order (after all preceding commands
+/// finish), the first op in a hung segment with `op_id > done_op` is the earliest op that
+/// failed to finish — even inside barrier-free concurrent compute/RayQuery blocks.
+#[inline]
+pub fn complete_op(
+    cl4: Option<&ID3D12GraphicsCommandList4>,
+    cl_kind: u32,
+    seg_id: u32,
+    kind: u32,
+    op_id: u32,
+) {
+    if op_id == 0 || seg_id == 0 || !enabled() {
+        return;
+    }
+    let Some(buf) = ensure_buf() else {
+        return;
+    };
+    if supports_wbi(buf, cl_kind) {
+        if let Some(c4) = cl4 {
+            let params = [
+                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: slot_va(buf, cl_kind, seg_id, 4),
+                    Value: kind,
+                },
+                D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: slot_va(buf, cl_kind, seg_id, 5),
+                    Value: op_id,
+                },
+            ];
+            let modes = [
+                D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
+                D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
+            ];
+            unsafe {
+                c4.WriteBufferImmediate(
+                    params.len() as u32,
+                    params.as_ptr(),
+                    Some(modes.as_ptr()),
+                );
+            }
+        }
+    }
+}
+
 /// Records an `UpdateTileMappings` call (map or NULL-unmap) in the lock-free `TILE_OPS` ring.
 #[inline]
 pub fn record_tile_op(
@@ -616,7 +732,8 @@ fn format_diag_op(op_id: u32) -> Option<String> {
     if op_id == 0 {
         return None;
     }
-    let s = &DIAG_OPS[(op_id as usize) & DIAG_OP_MASK];
+    let ops = diag_ops_if_init()?;
+    let s = &ops[(op_id as usize) & DIAG_OP_MASK];
     if s.op_id.load(Ordering::Acquire) != op_id {
         return None;
     }
@@ -890,8 +1007,8 @@ pub fn begin_rtas_build(
         }
     }
 
-    let r = &RTAS_OPS[(op_id as usize) & RTAS_OP_MASK];
-    r.op_id.store(op_id, Ordering::Release);
+    let rtas_ops = rtas_ops_or_init();
+    let r = &rtas_ops[(op_id as usize) & RTAS_OP_MASK];
     r.seg_id.store(seg_id, Ordering::Relaxed);
     r.kind.store(kind, Ordering::Relaxed);
     r.flags.store(flags, Ordering::Relaxed);
@@ -909,6 +1026,7 @@ pub fn begin_rtas_build(
     r.g_stride.store(g_stride, Ordering::Relaxed);
     r.va_checks.store(checks, Ordering::Relaxed);
     r.bad_geom_idx.store(bad_geom_idx, Ordering::Relaxed);
+    r.op_id.store(op_id, Ordering::Release);
 
     if checks != 0x7F {
         let n = RTAS_BAD_VA_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -966,8 +1084,8 @@ pub fn begin_rtas_copy(
     if va_ok_any(src) && (src & 255) == 0 {
         checks |= 1 << 1;
     }
-    let r = &RTAS_OPS[(op_id as usize) & RTAS_OP_MASK];
-    r.op_id.store(op_id, Ordering::Release);
+    let rtas_ops = rtas_ops_or_init();
+    let r = &rtas_ops[(op_id as usize) & RTAS_OP_MASK];
     r.seg_id.store(seg_id, Ordering::Relaxed);
     r.kind.store(3, Ordering::Relaxed);
     r.flags.store(mode as u32, Ordering::Relaxed);
@@ -985,6 +1103,7 @@ pub fn begin_rtas_copy(
     r.g_stride.store(0, Ordering::Relaxed);
     r.va_checks.store(checks, Ordering::Relaxed);
     r.bad_geom_idx.store(0, Ordering::Relaxed);
+    r.op_id.store(op_id, Ordering::Release);
 
     if checks != 0x7F {
         let n = RTAS_BAD_VA_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1032,11 +1151,11 @@ pub fn end_rtas_op(
         if supports_wbi(buf, cl_kind) {
             let params = [
                 D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-                    Dest: slot_va(buf, cl_kind, seg_id, 1),
+                    Dest: slot_va(buf, cl_kind, seg_id, 4),
                     Value: 0x3F00 | (kind & 0xF),
                 },
                 D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-                    Dest: slot_va(buf, cl_kind, seg_id, 2),
+                    Dest: slot_va(buf, cl_kind, seg_id, 5),
                     Value: op_id,
                 },
             ];
@@ -1059,7 +1178,8 @@ fn format_rtas_op(op_id: u32) -> Option<String> {
     if op_id == 0 {
         return None;
     }
-    let r = &RTAS_OPS[(op_id as usize) & RTAS_OP_MASK];
+    let rtas_ops = rtas_ops_if_init()?;
+    let r = &rtas_ops[(op_id as usize) & RTAS_OP_MASK];
     if r.op_id.load(Ordering::Acquire) != op_id {
         return None;
     }
@@ -1182,6 +1302,89 @@ pub fn maybe_log_periodic(frame: u64) {
     }
 }
 
+/// Classifies a single recorded `op_id` inside a hung segment given `(issued_op, done_op)`
+/// and whether the first uncompleted op has already been emitted.
+#[inline]
+fn classify_hung_seg_op(
+    op_id: u32,
+    issued_op: u32,
+    done_op: u32,
+    first_uncompleted_seen: &mut bool,
+) -> &'static str {
+    if done_op != 0 {
+        if op_id <= done_op {
+            "DONE  "
+        } else if !*first_uncompleted_seen {
+            *first_uncompleted_seen = true;
+            "HUNG>>"
+        } else if issued_op != 0 && op_id <= issued_op {
+            "INFLT "
+        } else {
+            "UNRUN "
+        }
+    } else if issued_op != 0 {
+        if op_id < issued_op {
+            "ISSUED"
+        } else if op_id == issued_op {
+            *first_uncompleted_seen = true;
+            "HUNG>>"
+        } else {
+            "UNRUN "
+        }
+    } else if !*first_uncompleted_seen {
+        *first_uncompleted_seen = true;
+        "HUNG>>"
+    } else {
+        "UNRUN "
+    }
+}
+
+/// Collects every still-live `op_id` in `ops` belonging to `seg` within `[first_op..=last_op]`.
+fn collect_seg_ops_from_ring(
+    ops: &[DiagOpSlot],
+    seg: u32,
+    first_op: u32,
+    last_op: u32,
+) -> (Vec<u32>, bool) {
+    if first_op == 0 || last_op < first_op {
+        return (Vec::new(), false);
+    }
+    // Bound scan span in case of extreme cross-thread interleaving; 65536 is the full ring.
+    let span = last_op.saturating_sub(first_op);
+    let scan_lo = if span >= DIAG_OP_SLOTS as u32 {
+        last_op.saturating_sub((DIAG_OP_SLOTS as u32) - 1)
+    } else {
+        first_op
+    };
+    let mut found = Vec::new();
+    let mut any_missing = scan_lo > first_op;
+    for cand in scan_lo..=last_op {
+        let s = &ops[(cand as usize) & DIAG_OP_MASK];
+        if s.op_id.load(Ordering::Acquire) == cand {
+            if s.seg_id.load(Ordering::Relaxed) == seg {
+                found.push(cand);
+            }
+        } else if cand == first_op || cand == last_op {
+            any_missing = true;
+        }
+    }
+    (found, any_missing)
+}
+
+fn format_last_pso_le(lo: u32, hi: u32) -> String {
+    let h64 = ((hi as u64) << 32) | (lo as u64);
+    if h64 == 0 {
+        return "0x0".to_string();
+    }
+    let mut k = [0u8; 16];
+    k[0..8].copy_from_slice(&h64.to_le_bytes());
+    if let Some(name) = crate::shaders::lookup_name(&k) {
+        format!("{h64:#018x}({name})")
+    } else {
+        format!("{h64:#018x}")
+    }
+}
+
 /// Lock-free, zero-D3D12 dump invoked from `safety::trip_device_removed` right before `TerminateProcess`.
 pub fn dump_on_device_removed() {
     if !enabled() {
@@ -1195,37 +1398,136 @@ pub fn dump_on_device_removed() {
     let head = NEXT_SEG_ID.load(Ordering::Acquire).saturating_sub(1);
     let scan_n = head.min(512);
     let start_id = head.saturating_sub(scan_n).saturating_add(1);
+    let op_head = NEXT_DIAG_OP_ID.load(Ordering::Acquire).saturating_sub(1);
     let mut active_lines: Vec<String> = Vec::new();
     let mut unstarted_lines: Vec<String> = Vec::new();
     let mut unstarted_submitted = 0u32;
     let mut completed = 0u32;
     let mut last_completed_line: Option<String> = None;
 
-    let push_op_context = |out: &mut Vec<String>, seg: u32, w1: u32, op_id: u32, prefix: &str| {
-        if (w1 & 0xF000) == 0x3000 && op_id != 0 {
-            for cand in [op_id.saturating_sub(1), op_id, op_id.saturating_add(1)] {
-                if let Some(s) = format_rtas_op(cand) {
-                    let tag = if cand == op_id { "EXACT" } else { "ADJ" };
-                    out.push(format!("    {prefix}RTAS_{tag}: {s}"));
+    let push_hung_seg_timeline = |out: &mut Vec<String>,
+                                  seg: u32,
+                                  w1: u32,
+                                  w2: u32,
+                                  w4: u32,
+                                  w5: u32,
+                                  first_op: u32,
+                                  last_op: u32| {
+        let is_rtas_issued = (w1 & 0xF000) == 0x3000 && w2 != 0;
+        let is_rtas_done = (w4 & 0xF000) == 0x3000 && w5 != 0;
+        if is_rtas_issued || is_rtas_done {
+            let mut rtas_cands: Vec<u32> = Vec::new();
+            for base_op in [w5, w2] {
+                if base_op != 0 {
+                    for cand in [
+                        base_op.saturating_sub(1),
+                        base_op,
+                        base_op.saturating_add(1),
+                    ] {
+                        if cand != 0 && !rtas_cands.contains(&cand) {
+                            rtas_cands.push(cand);
+                        }
+                    }
                 }
             }
-        } else if op_id != 0 {
-            for cand in [
-                op_id.saturating_sub(2),
-                op_id.saturating_sub(1),
-                op_id,
-                op_id.saturating_add(1),
-            ] {
-                if cand == 0 {
-                    continue;
+            rtas_cands.sort_unstable();
+            for cand in rtas_cands {
+                if let Some(s) = format_rtas_op(cand) {
+                    let tag = if is_rtas_done && cand == w5 {
+                        "DONE  "
+                    } else if is_rtas_done && cand == w5.saturating_add(1) {
+                        "HUNG>>"
+                    } else if is_rtas_issued && cand == w2 {
+                        "ISSUED"
+                    } else {
+                        "ADJ   "
+                    };
+                    out.push(format!("    RTAS[{tag}]: {s}"));
                 }
-                let s = &DIAG_OPS[(cand as usize) & DIAG_OP_MASK];
-                if s.op_id.load(Ordering::Acquire) == cand && s.seg_id.load(Ordering::Relaxed) == seg
-                {
-                    if let Some(desc) = format_diag_op(cand) {
-                        let tag = if cand == op_id { "EXACT" } else { "CTX" };
-                        out.push(format!("    {prefix}OP_{tag}: {desc}"));
+            }
+        }
+
+        let issued_diag_op = if (w1 & 0xF000) != 0x3000 { w2 } else { 0 };
+        let done_diag_op = if (w4 & 0xF000) != 0x3000 { w5 } else { 0 };
+
+        if first_op != 0 && last_op >= first_op {
+            if let Some(ops) = diag_ops_if_init() {
+                let (seg_ops, wrapped) = collect_seg_ops_from_ring(ops, seg, first_op, last_op);
+                if wrapped || seg_ops.is_empty() {
+                    out.push(format!(
+                        "    DIAG_OPS_RING_NOTE: seg_ops={} wrapped={} seg_range=[{first_op}..={last_op}] op_head={op_head} ring_slots={DIAG_OP_SLOTS}",
+                        seg_ops.len(),
+                        wrapped
+                    ));
+                }
+                if !seg_ops.is_empty() {
+                    let n = seg_ops.len();
+                    let mut first_uncompleted_seen = false;
+                    let mut tagged: Vec<(&'static str, u32)> = Vec::with_capacity(n);
+                    let mut hung_idx: Option<usize> = None;
+                    let mut issued_idx: Option<usize> = None;
+                    for (idx, &oid) in seg_ops.iter().enumerate() {
+                        let tag = classify_hung_seg_op(
+                            oid,
+                            issued_diag_op,
+                            done_diag_op,
+                            &mut first_uncompleted_seen,
+                        );
+                        if tag == "HUNG>>" {
+                            hung_idx = Some(idx);
+                        }
+                        if issued_diag_op != 0 && oid == issued_diag_op {
+                            issued_idx = Some(idx);
+                        }
+                        tagged.push((tag, oid));
                     }
+                    // Print full CL when <= 64 ops; otherwise print head(4) + window around [HUNG..ISSUED] + tail(4).
+                    let show_all = n <= 64;
+                    let win_lo = hung_idx
+                        .or(issued_idx)
+                        .unwrap_or(0)
+                        .saturating_sub(8);
+                    let win_hi = issued_idx
+                        .or(hung_idx)
+                        .unwrap_or(n.saturating_sub(1))
+                        .saturating_add(8)
+                        .min(n.saturating_sub(1));
+                    let mut prev_printed: Option<usize> = None;
+                    for (idx, &(tag, oid)) in tagged.iter().enumerate() {
+                        let keep = show_all
+                            || idx < 4
+                            || idx + 4 >= n
+                            || (idx >= win_lo && idx <= win_hi);
+                        if !keep {
+                            continue;
+                        }
+                        if let Some(pp) = prev_printed
+                            && idx > pp + 1
+                        {
+                            out.push(format!("    ... ({} ops omitted) ...", idx - pp - 1));
+                        }
+                        prev_printed = Some(idx);
+                        if let Some(desc) = format_diag_op(oid) {
+                            let marker = if issued_diag_op != 0 && oid == issued_diag_op {
+                                " <-- GPU_ISSUED"
+                            } else if done_diag_op != 0 && oid == done_diag_op {
+                                " <-- GPU_DONE"
+                            } else {
+                                ""
+                            };
+                            out.push(format!("    [{idx:03}/{n:03} {tag}] {desc}{marker}"));
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Fallback if segment had no recorded first_op..last_op or ring wrapped: probe exact w5/w2.
+        for (lbl, oid) in [("DONE_EXACT", done_diag_op), ("ISSUED_EXACT", issued_diag_op)] {
+            if oid != 0 {
+                if let Some(desc) = format_diag_op(oid) {
+                    out.push(format!("    OP_{lbl}: {desc}"));
                 }
             }
         }
@@ -1239,11 +1541,13 @@ pub fn dump_on_device_removed() {
         }
         let cl_kind = m.cl_kind.load(Ordering::Relaxed);
         let qbuf = buf_for_kind(buf, cl_kind);
-        let base = idx * 4;
+        let base = idx * SLOT_WORDS;
         let w0 = unsafe { std::ptr::read_volatile(qbuf.cpu_ptr.add(base)) };
         let w1 = unsafe { std::ptr::read_volatile(qbuf.cpu_ptr.add(base + 1)) };
         let w2 = unsafe { std::ptr::read_volatile(qbuf.cpu_ptr.add(base + 2)) };
         let w3 = unsafe { std::ptr::read_volatile(qbuf.cpu_ptr.add(base + 3)) };
+        let w4 = unsafe { std::ptr::read_volatile(qbuf.cpu_ptr.add(base + 4)) };
+        let w5 = unsafe { std::ptr::read_volatile(qbuf.cpu_ptr.add(base + 5)) };
         let entered = w0 == id;
         let finished = w3 == id;
         let sub = m.submitted.load(Ordering::Acquire) != 0;
@@ -1262,8 +1566,12 @@ pub fn dump_on_device_removed() {
                 m.rtas_builds.load(Ordering::Relaxed),
             ));
         } else if entered && !finished {
+            let pso_str = format_last_pso_le(
+                m.last_pso_lo.load(Ordering::Relaxed),
+                m.last_pso_hi.load(Ordering::Relaxed),
+            );
             active_lines.push(format!(
-                "  IN_FLIGHT_HUNG seg={id} {qname}(k={cl_kind}) cl={:#x} f=#{} split={} sub={} w={} s={} cpu_ops=(d={},c={},rt={}) gpu_stage={}({w1:#x}) gpu_w2={w2} cpu_last=(st={:#x},op={last_op},first_op={first_op},pso={:#010x}{:08x},miss_ia={})",
+                "  IN_FLIGHT_HUNG seg={id} {qname}(k={cl_kind}) cl={:#x} f=#{} split={} sub={} w={} s={} cpu_ops=(d={},c={},rt={}) gpu_issued=({}({w1:#x}),op={w2}) gpu_done=({}({w4:#x}),op={w5}) cpu_last=(st={:#x},op={last_op},first_op={first_op},pso={pso_str},miss_ia={})",
                 m.cl_raw.load(Ordering::Relaxed),
                 m.frame.load(Ordering::Relaxed),
                 m.split_idx.load(Ordering::Relaxed),
@@ -1274,22 +1582,11 @@ pub fn dump_on_device_removed() {
                 m.dispatches.load(Ordering::Relaxed),
                 m.rtas_builds.load(Ordering::Relaxed),
                 op_kind_name(w1),
+                op_kind_name(w4),
                 m.last_stage.load(Ordering::Relaxed),
-                m.last_pso_lo.load(Ordering::Relaxed),
-                m.last_pso_hi.load(Ordering::Relaxed),
                 m.split_missing_ia.load(Ordering::Relaxed),
             ));
-            push_op_context(&mut active_lines, id, w1, w2, "");
-            if w2 == 0 && first_op != 0 && first_op != last_op {
-                if let Some(d) = format_diag_op(first_op) {
-                    active_lines.push(format!("    CPU_FIRST_RECORDED_OP: {d}"));
-                }
-            }
-            if last_op != 0 && last_op != w2 {
-                if let Some(d) = format_diag_op(last_op) {
-                    active_lines.push(format!("    CPU_LAST_RECORDED_OP: {d}"));
-                }
-            }
+            push_hung_seg_timeline(&mut active_lines, id, w1, w2, w4, w5, first_op, last_op);
         } else if sub && !entered {
             unstarted_submitted += 1;
             if unstarted_lines.len() < 16 {
@@ -1318,14 +1615,17 @@ pub fn dump_on_device_removed() {
         }
     }
 
+    let hung_seg_cnt = active_lines
+        .iter()
+        .filter(|l| l.starts_with("  IN_FLIGHT_HUNG "))
+        .count();
     safety::log_fatal_for_diag(&format!(
-        "DIAG_HANG_BC_SUMMARY: scanned=[{start_id}..={head}] completed={completed} in_flight_hung={} submitted_not_started={unstarted_submitted}",
-        active_lines.len(),
+        "DIAG_HANG_BC_SUMMARY: scanned=[{start_id}..={head}] op_head={op_head} completed={completed} in_flight_hung={hung_seg_cnt} submitted_not_started={unstarted_submitted}",
     ));
     if let Some(lc) = last_completed_line {
         safety::log_fatal_for_diag(&lc);
     }
-    for line in active_lines.iter().take(48) {
+    for line in active_lines.iter().take(256) {
         safety::log_fatal_for_diag(line);
     }
     for line in unstarted_lines.iter().take(24) {
@@ -1358,5 +1658,90 @@ pub fn dump_on_device_removed() {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diag_ops_ring_survives_multi_frame_interleaving() {
+        assert_eq!(DIAG_OP_SLOTS, 65536);
+        assert_eq!(SLOT_WORDS, 8);
+        assert_eq!(SLOT_STRIDE, 32);
+
+        let ops: Box<[DiagOpSlot]> = (0..DIAG_OP_SLOTS)
+            .map(|_| DiagOpSlot::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let target_seg = 114_490u32;
+        let expected_ops: Vec<u32> = (0..19).map(|i| 1_839_105 + i * 4).collect();
+        for &oid in &expected_ops {
+            let s = &ops[(oid as usize) & DIAG_OP_MASK];
+            s.seg_id.store(target_seg, Ordering::Relaxed);
+            s.kind.store(OP_DISPATCH, Ordering::Relaxed);
+            s.op_id.store(oid, Ordering::Release);
+        }
+        // Simulate 10,000 subsequent ops (~3 full 3D frames recorded ahead on CPU).
+        let after_start = *expected_ops.last().unwrap() + 1;
+        for oid in after_start..(after_start + 10_000) {
+            let s = &ops[(oid as usize) & DIAG_OP_MASK];
+            s.seg_id.store(target_seg + 10, Ordering::Relaxed);
+            s.kind.store(OP_DISPATCH, Ordering::Relaxed);
+            s.op_id.store(oid, Ordering::Release);
+        }
+        let (found, wrapped) = collect_seg_ops_from_ring(
+            &ops,
+            target_seg,
+            *expected_ops.first().unwrap(),
+            *expected_ops.last().unwrap(),
+        );
+        assert!(!wrapped);
+        assert_eq!(found, expected_ops);
+    }
+
+    #[test]
+    fn hung_op_classification_pinpoints_first_uncompleted_in_concurrent_block() {
+        // Case 1: With EOP completion (`done_op != 0`, e.g. RT GI / RTAS / DIAG_HANG=2):
+        // op 14 completed (MARKER_OUT), op 18 hung inside a barrier-free block,
+        // and front-end kept issuing up to op 22.
+        let ops = [10u32, 14, 18, 22, 26];
+        let mut seen = false;
+        let tags: Vec<&str> = ops
+            .iter()
+            .map(|&oid| classify_hung_seg_op(oid, 22, 14, &mut seen))
+            .collect();
+        assert_eq!(tags, vec!["DONE  ", "DONE  ", "HUNG>>", "INFLT ", "UNRUN "]);
+
+        // Case 2: Without per-op EOP (`done_op == 0`, standard DIAG_HANG=1 non-RT compute):
+        // front-end issued up to op 18; ops before 18 are ISSUED, op 18 is HUNG>>, after is UNRUN.
+        let mut seen2 = false;
+        let tags2: Vec<&str> = ops
+            .iter()
+            .map(|&oid| classify_hung_seg_op(oid, 18, 0, &mut seen2))
+            .collect();
+        assert_eq!(tags2, vec!["ISSUED", "ISSUED", "HUNG>>", "UNRUN ", "UNRUN "]);
+
+        // Case 3: Neither done nor issued recorded yet (`done_op == 0, issued_op == 0`):
+        let mut seen3 = false;
+        let tags3: Vec<&str> = ops
+            .iter()
+            .map(|&oid| classify_hung_seg_op(oid, 0, 0, &mut seen3))
+            .collect();
+        assert_eq!(tags3, vec!["HUNG>>", "UNRUN ", "UNRUN ", "UNRUN ", "UNRUN "]);
+    }
+
+    #[test]
+    fn last_pso_le_format_matches_comp_prog_hash() {
+        let hash: u64 = 0x49a9_a728_5181_ead5;
+        let k = hash.to_le_bytes();
+        let lo = u32::from_le_bytes([k[0], k[1], k[2], k[3]]);
+        let hi = u32::from_le_bytes([k[4], k[5], k[6], k[7]]);
+        let formatted = format_last_pso_le(lo, hi);
+        assert!(
+            formatted.starts_with("0x49a9a7285181ead5"),
+            "unexpected format: {formatted}"
+        );
     }
 }

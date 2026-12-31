@@ -69,24 +69,35 @@ struct ThreadEntry32 {
 }
 
 /// Soft OOM circuit-breaker floors ([NO_CAP_COUNT]):
-/// trip on sustained commit/pagefile exhaustion (`< 256 MiB` for 1.5s or `< 512 MiB` for 4.0s —
-/// giving Windows time to auto-expand a system-managed pagefile on 16 GiB PCs), sustained severe
-/// physical starvation (pagefile-aware: `< 128 MiB` when `AvailPageFile >= 4 GiB`, else `< 256 MiB`),
-/// or an explicit `GTA6_MIN_FREE_RAM_MB` floor. Always yields a +1.5s head start to
-/// `snap_native.dll`'s `host_ram_breaker` so GPU submissions freeze and OOM ballast is released
-/// before `MiniDumpWriteDump`.
+/// - Mirrors `snap_native.dll`'s `eval_pagefile_emergency`:
+///     * When physical RAM is ample (`>= 2.0 GiB`), Windows system-managed pagefiles routinely
+///       settle at 256–512 MiB idle commit headroom with zero allocation failures; only trip on
+///       true commit exhaustion (`< 64 MiB` for 1.5s or `< 128 MiB` for 4.0s).
+///     * When physical RAM is tight (`< 2.0 GiB`), keep strict `< 256 MiB` for 1.5s or
+///       `< 512 MiB` for 4.0s.
+///     * If `total_pagefile` just expanded by `>= 64 MiB`, reset commit exhaustion streaks.
+/// - Sustained severe physical starvation (pagefile-aware: `< 128 MiB` when `AvailPageFile >= 4 GiB`,
+///   else `< 256 MiB`), or an explicit `GTA6_MIN_FREE_RAM_MB` floor.
+/// - Always yields a +1.5s head start to `snap_native.dll`'s `host_ram_breaker` so GPU submissions
+///   freeze and OOM ballast is released before `MiniDumpWriteDump`.
+const AMPLE_PHYS_FOR_PAGEFILE_BYTES: u64 = 2u64 * 1024 * 1024 * 1024;
 const MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES: u64 = 512u64 * 1024 * 1024;
 const MIN_AVAIL_PAGEFILE_CRITICAL_BYTES: u64 = 256u64 * 1024 * 1024;
+const MIN_AVAIL_PAGEFILE_AMPLE_PHYS_EMERGENCY_BYTES: u64 = 128u64 * 1024 * 1024;
+const MIN_AVAIL_PAGEFILE_AMPLE_PHYS_CRITICAL_BYTES: u64 = 64u64 * 1024 * 1024;
+const PAGEFILE_GROWTH_RESET_BYTES: u64 = 64u64 * 1024 * 1024;
 const COMFORTABLE_PAGEFILE_BYTES: u64 = 4u64 * 1024 * 1024 * 1024;
 const LOW_PHYS_EMERGENCY_BYTES: u64 = 256u64 * 1024 * 1024;
 const LOW_PHYS_DEEP_EMERGENCY_BYTES: u64 = 128u64 * 1024 * 1024;
 
 /// Pure backup OOM evaluator (250 ms tick cadence). Gives `snap_native.dll`'s
 /// `host_ram_breaker` a +1.5 s (+6 tick) head start on BOTH commit and physical floors.
+#[allow(clippy::too_many_arguments)]
 fn eval_platform_ram_breaker(
     avail_phys: u64,
     avail_pagefile: u64,
     total_pagefile: u64,
+    prev_total_pagefile: &mut u64,
     native_handles_ram: bool,
     low_phys_streak: &mut u32,
     low_pf_streak: &mut u32,
@@ -108,15 +119,36 @@ fn eval_platform_ram_breaker(
     } else {
         (16u32, 6u32)
     };
-    if total_pagefile > 0 && avail_pagefile < MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES {
-        *low_pf_streak = low_pf_streak.saturating_add(1);
-    } else {
-        *low_pf_streak = 0;
+    let pf_grew = *prev_total_pagefile > 0
+        && total_pagefile >= prev_total_pagefile.saturating_add(PAGEFILE_GROWTH_RESET_BYTES);
+    if total_pagefile > 0 {
+        *prev_total_pagefile = total_pagefile;
     }
-    if total_pagefile > 0 && avail_pagefile < MIN_AVAIL_PAGEFILE_CRITICAL_BYTES {
-        *crit_pf_streak = crit_pf_streak.saturating_add(1);
-    } else {
+    if total_pagefile == 0 || pf_grew {
+        *low_pf_streak = 0;
         *crit_pf_streak = 0;
+    } else {
+        let (pf_low_floor, pf_crit_floor) = if avail_phys >= AMPLE_PHYS_FOR_PAGEFILE_BYTES {
+            (
+                MIN_AVAIL_PAGEFILE_AMPLE_PHYS_EMERGENCY_BYTES,
+                MIN_AVAIL_PAGEFILE_AMPLE_PHYS_CRITICAL_BYTES,
+            )
+        } else {
+            (
+                MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES,
+                MIN_AVAIL_PAGEFILE_CRITICAL_BYTES,
+            )
+        };
+        if avail_pagefile < pf_low_floor {
+            *low_pf_streak = low_pf_streak.saturating_add(1);
+        } else {
+            *low_pf_streak = 0;
+        }
+        if avail_pagefile < pf_crit_floor {
+            *crit_pf_streak = crit_pf_streak.saturating_add(1);
+        } else {
+            *crit_pf_streak = 0;
+        }
     }
 
     *low_phys_streak >= need_phys
@@ -474,6 +506,7 @@ fn spawn_circuit_breaker() {
             let mut low_phys_streak: u32 = 0;
             let mut low_pf_streak: u32 = 0;
             let mut crit_pf_streak: u32 = 0;
+            let mut prev_total_pf: u64 = 0;
             loop {
                 std::thread::sleep(Duration::from_millis(250));
                 let elapsed = t0.elapsed().as_secs();
@@ -497,6 +530,7 @@ fn spawn_circuit_breaker() {
                         ms.ullAvailPhys,
                         ms.ullAvailPageFile,
                         ms.ullTotalPageFile,
+                        &mut prev_total_pf,
                         native_handles_ram,
                         &mut low_phys_streak,
                         &mut low_pf_streak,
@@ -1003,6 +1037,7 @@ pub extern "C" fn gta6_pc_early_init(temp_path_w: *mut u16) {
     pc_log!("Assets root: {}", assets_dir().display());
     unsafe { init_exe_root_paths(temp_path_w) };
     crate::pc_ro_reuse::early_init();
+    crate::diag_f9_replay::early_init();
     if std::env::var("GTA6_DIAG_TEST_PANIC").is_ok_and(|v| v.trim() == "platform") {
         let _ = std::panic::catch_unwind(|| {
             panic!("GTA6_DIAG_TEST_PANIC triggered in gta6_platform");
@@ -1472,13 +1507,16 @@ mod emb_sh_tests {
     fn test_platform_ram_breaker_pagefile_headstart_and_no_false_trip() {
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
-        let (mut ps, mut pfl, mut pfc) = (0u32, 0u32, 0u32);
-        // 16 GB PC with 5.22 GiB free RAM & 1.40 GiB AvailPageFile before Windows auto-grow: never trips.
-        for _ in 0..40 {
+        let (mut ps, mut pfl, mut pfc, mut prev_pf) = (0u32, 0u32, 0u32, 0u64);
+
+        // 1. Strix Halo 64 GiB APU steady state (8-10 GiB free RAM & 288-505 MiB AvailPageFile):
+        //    MUST NEVER trip even across 100 ticks!
+        for _ in 0..100 {
             assert!(!eval_platform_ram_breaker(
-                5345 * MIB,
-                1433 * MIB,
-                24 * GIB,
+                9 * GIB,
+                343 * MIB,
+                42 * GIB,
+                &mut prev_pf,
                 true,
                 &mut ps,
                 &mut pfl,
@@ -1486,12 +1524,32 @@ mod emb_sh_tests {
             ));
         }
         assert_eq!((ps, pfl, pfc), (0, 0, 0));
-        // Critical commit (< 256 MiB): with native present, waits 12 ticks (3.0s = +1.5s head start).
+
+        // 2. 16 GB PC with 5.22 GiB free RAM & 1.40 GiB AvailPageFile before Windows auto-grow: never trips.
+        prev_pf = 0;
+        for _ in 0..40 {
+            assert!(!eval_platform_ram_breaker(
+                5345 * MIB,
+                1433 * MIB,
+                24 * GIB,
+                &mut prev_pf,
+                true,
+                &mut ps,
+                &mut pfl,
+                &mut pfc,
+            ));
+        }
+        assert_eq!((ps, pfl, pfc), (0, 0, 0));
+
+        // 3. Ample physical RAM (9 GiB) + genuine fixed-pagefile / full-disk exhaustion:
+        //    - < 64 MiB critical: 12 ticks (3.0s) with native, 6 ticks (1.5s) without.
+        (ps, pfl, pfc, prev_pf) = (0, 0, 0, 42 * GIB);
         for tick in 1..=12 {
             let tripped = eval_platform_ram_breaker(
-                5 * GIB,
-                200 * MIB,
-                24 * GIB,
+                9 * GIB,
+                48 * MIB,
+                42 * GIB,
+                &mut prev_pf,
                 true,
                 &mut ps,
                 &mut pfl,
@@ -1499,27 +1557,13 @@ mod emb_sh_tests {
             );
             assert_eq!(tripped, tick == 12);
         }
-        // Without native, trips at 6 ticks (1.5s).
-        (ps, pfl, pfc) = (0, 0, 0);
-        for tick in 1..=6 {
-            let tripped = eval_platform_ram_breaker(
-                5 * GIB,
-                200 * MIB,
-                24 * GIB,
-                false,
-                &mut ps,
-                &mut pfl,
-                &mut pfc,
-            );
-            assert_eq!(tripped, tick == 6);
-        }
-        // Sustained emergency (< 512 MiB): with native present, trips at 22 ticks (5.5s).
-        (ps, pfl, pfc) = (0, 0, 0);
+        (ps, pfl, pfc, prev_pf) = (0, 0, 0, 42 * GIB);
         for tick in 1..=22 {
             let tripped = eval_platform_ram_breaker(
-                5 * GIB,
-                400 * MIB,
-                24 * GIB,
+                9 * GIB,
+                100 * MIB,
+                42 * GIB,
+                &mut prev_pf,
                 true,
                 &mut ps,
                 &mut pfl,
@@ -1527,5 +1571,66 @@ mod emb_sh_tests {
             );
             assert_eq!(tripped, tick == 22);
         }
+
+        // 4. Tight physical RAM (< 2.0 GiB) keeps strict 256 / 512 MiB floors + native head start:
+        //    - Critical commit (< 256 MiB): with native present, waits 12 ticks (3.0s = +1.5s head start).
+        (ps, pfl, pfc, prev_pf) = (0, 0, 0, 24 * GIB);
+        for tick in 1..=12 {
+            let tripped = eval_platform_ram_breaker(
+                1500 * MIB,
+                200 * MIB,
+                24 * GIB,
+                &mut prev_pf,
+                true,
+                &mut ps,
+                &mut pfl,
+                &mut pfc,
+            );
+            assert_eq!(tripped, tick == 12);
+        }
+        //    - Without native, trips at 6 ticks (1.5s).
+        (ps, pfl, pfc, prev_pf) = (0, 0, 0, 24 * GIB);
+        for tick in 1..=6 {
+            let tripped = eval_platform_ram_breaker(
+                1500 * MIB,
+                200 * MIB,
+                24 * GIB,
+                &mut prev_pf,
+                false,
+                &mut ps,
+                &mut pfl,
+                &mut pfc,
+            );
+            assert_eq!(tripped, tick == 6);
+        }
+        //    - Sustained emergency (< 512 MiB): with native present, trips at 22 ticks (5.5s).
+        (ps, pfl, pfc, prev_pf) = (0, 0, 0, 24 * GIB);
+        for tick in 1..=22 {
+            let tripped = eval_platform_ram_breaker(
+                1500 * MIB,
+                400 * MIB,
+                24 * GIB,
+                &mut prev_pf,
+                true,
+                &mut ps,
+                &mut pfl,
+                &mut pfc,
+            );
+            assert_eq!(tripped, tick == 22);
+        }
+
+        // 5. Active Windows pagefile expansion (+1 GiB) resets commit streaks mid-flight.
+        (ps, pfl, pfc, prev_pf) = (0, 20, 10, 40 * GIB);
+        assert!(!eval_platform_ram_breaker(
+            1500 * MIB,
+            200 * MIB,
+            41 * GIB,
+            &mut prev_pf,
+            true,
+            &mut ps,
+            &mut pfl,
+            &mut pfc,
+        ));
+        assert_eq!((pfl, pfc, prev_pf), (0, 0, 41 * GIB));
     }
 }

@@ -750,6 +750,74 @@ unsafe fn apply_time_and_weather(base: usize, p: &TeleportPreset) {
     }
 }
 
+pub(crate) unsafe fn apply_exact_clock_and_weather(
+    base: usize,
+    clock_hms: Option<[u32; 3]>,
+    pause_clock: bool,
+    weather_idx: i32,
+    weather_prev: Option<i32>,
+    weather_next: Option<i32>,
+    weather_interp: Option<f32>,
+) {
+    if let Some([hh, mm, ss]) = clock_hms {
+        unsafe {
+            *((base + RVA_CLOCK_HOURS_U32) as *mut u32) = hh % 24;
+            *((base + RVA_CLOCK_MINUTES_U32) as *mut u32) = mm % 60;
+            *((base + RVA_CLOCK_SECONDS_U32) as *mut u32) = ss % 60;
+            *((base + RVA_CLOCK_PAUSED_U8) as *mut u8) = u8::from(pause_clock);
+        }
+    }
+    if (0..128).contains(&weather_idx) {
+        unsafe {
+            let cur_prev = *((base + RVA_WEATHER_PREV_IDX_I32) as *const i32);
+            let cur_next = *((base + RVA_WEATHER_NEXT_IDX_I32) as *const i32);
+            let cur_force = *((base + RVA_WEATHER_FORCE_IDX_I32) as *const i32);
+            if cur_prev != weather_idx || cur_next != weather_idx || cur_force != weather_idx {
+                let force_now: unsafe extern "C" fn(u32, u32) =
+                    std::mem::transmute(base + RVA_WEATHER_FORCE_TYPE_NOW);
+                force_now(weather_idx as u32, 3);
+            }
+            if let (Some(wp), Some(wn), Some(wi)) = (weather_prev, weather_next, weather_interp) {
+                if (0..128).contains(&wp) && (0..128).contains(&wn) && wi.is_finite() {
+                    *((base + RVA_WEATHER_PREV_IDX_I32) as *mut i32) = wp;
+                    *((base + RVA_WEATHER_NEXT_IDX_I32) as *mut i32) = wn;
+                    *((base + RVA_WEATHER_INTERP_F32) as *mut f32) = wi.clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) unsafe fn apply_camera_angles_public(base: usize, heading_deg: f32, pitch_deg: f32) {
+    unsafe { apply_gameplay_camera_angles(base, heading_deg, pitch_deg) };
+}
+
+pub(crate) unsafe fn issue_raw_warp(
+    base: usize,
+    x: f32,
+    y: f32,
+    z: f32,
+    ped_heading_deg: f32,
+    snap_to_ground: u8,
+) -> bool {
+    let p = TeleportPreset {
+        name: "f9_replay_start".to_string(),
+        x,
+        y,
+        z,
+        heading_deg: ped_heading_deg,
+        ped_heading_deg,
+        pitch_deg: 0.0,
+        fov_deg: 50.0,
+        time_hm: None,
+        time_raw: "keep".to_string(),
+        weather_idx: None,
+        weather_raw: "keep".to_string(),
+        snap_to_ground,
+    };
+    unsafe { issue_engine_warp(base, &p) }
+}
+
 unsafe fn apply_gameplay_camera_angles(base: usize, heading_deg: f32, pitch_deg: f32) {
     let set_hp: unsafe extern "C" fn(f32, f32, f32, u32, u8) =
         unsafe { std::mem::transmute(base + RVA_CAM_SET_GAMEPLAY_HP) };
@@ -904,8 +972,37 @@ pub fn on_main_update_poll(gp: &mut PcGamepadState) {
     let Some(snap) = (unsafe { read_world_snapshot(base) }) else {
         return;
     };
+    if crate::diag_f9_replay::is_active() {
+        crate::diag_f9_replay::on_main_thread_tick(base, &snap, t_anc, gp);
+        return;
+    }
     if crate::pc_input::native_user_mark_enabled() {
         publish_native_user_mark_world(&snap);
+        let active_weather = if snap.weather_interp > 0.5 && snap.weather_next >= 0 {
+            snap.weather_next
+        } else if snap.weather_prev >= 0 {
+            snap.weather_prev
+        } else {
+            snap.weather_next
+        };
+        crate::diag_f9_repro::on_main_thread_tick(
+            true,
+            snap.clock_paused != 0,
+            snap.warp_state,
+            snap.load_scene_active != 0,
+            snap.switch_active != 0,
+            snap.gp_cam_active != 0,
+            [snap.ped_x, snap.ped_y, snap.ped_z],
+            snap.ped_heading_deg,
+            snap.cam_heading_deg,
+            snap.cam_pitch_deg,
+            [snap.clock_h, snap.clock_m, snap.clock_s],
+            active_weather,
+            snap.weather_prev,
+            snap.weather_next,
+            snap.weather_interp,
+            t_anc,
+        );
     }
 
     // Log initial spawn coordinates once save-load switch transition completes (`一.4`).

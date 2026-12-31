@@ -313,10 +313,17 @@ namespace GTA6Launcher {
             Add("home.tel.disk_checking", "磁盘检测中…", "Probing Disk…");
             Add("home.tel.disk_unset", "待选转译目录", "Select Output");
             Add("home.tel.disk_unchecked", "磁盘未检", "Disk N/A");
-            Add("home.tel.res_auto", "自动全屏", "Auto Borderless");
             Add("home.tel.res_fmt", "{0}×{1} {2}", "{0}×{1} {2}");
             Add("home.tel.res_windowed", "窗口", "Windowed");
             Add("home.tel.res_borderless", "无边框", "Borderless");
+            Add("home.res4k.title",
+                "⚠ 开始游戏前请检查分辨率 — 默认：原生 4K (3840×2160 · 100% 渲染)",
+                "⚠ CHECK RESOLUTION BEFORE PLAYING — Default: Native 4K (3840×2160 · 100%)");
+            Add("home.res4k.body",
+                "原生 4K 100% 渲染极耗显卡与显存，中低端显卡可能卡死或掉驱动，请先切换分辨率（当前桌面 {0}×{1}）。",
+                "Native 4K (100% scale) heavily taxes GPU & VRAM and may hang mid/low-end GPUs — pick your resolution first (Desktop {0}×{1}).");
+            Add("home.res4k.btn_quick", "切换为 {0}×{1}", "Switch to {0}×{1}");
+            Add("home.res4k.btn_config", "选择分辨率…", "Pick Resolution…");
             Add("home.tel.kbm_fmt", "键鼠 {0:F2}°", "KBM {0:F2}°");
             Add("home.tel.cpu_zen2", " Zen 2+", " Zen 2+");
             Add("home.tel.cpu_compat", " 兼容版", " Compat");
@@ -342,6 +349,13 @@ namespace GTA6Launcher {
             Add("home.btn.play", "开始游戏", "Launch Game");
             Add("home.btn.play_ready", "▶ 开始游戏", "▶ Launch Game");
             Add("home.btn.export_logs", "导出日志", "Export Logs");
+            Add("home.btn.export_logs_tip",
+                "导出反馈日志包（含最新会话日志、遥测、最近 2 张截屏及最近 F9 复现数据，剔除多日旧崩溃与大体积视频；如需视频请点“导出复现包”）",
+                "Export feedback ZIP (latest session logs, telemetry, up to 2 screenshots & latest F9 repro data; excludes old crash backlog and large MP4 clips; use Export Repro for video)");
+            Add("home.btn.export_repro", "导出复现包", "Export Repro");
+            Add("home.btn.export_repro_tip",
+                "手动选择单次 F9 标记导出完整复现包（视频 + 截屏 + 遥测 + 输入流 + 存档快照，本地留存、绝不自动外传）。反馈闪退/掉驱动请优先点【导出日志】；若最新场次有崩溃记录，复现包也会在 latest_session/ 一并附带。",
+                "Manually pick one F9 mark to export a full repro ZIP (video + PNG + telemetry + input trace + save snapshot; local-only, never auto-uploaded). For crashes or GPU hangs/driver resets, prefer [Export Logs] first; if the latest session has crash records, they are also attached under latest_session/.");
             Add("home.btn.expand_log", "展开日志 ▼", "Show Logs ▼");
             Add("home.btn.collapse_log", "收起日志 ▲", "Hide Logs ▲");
             Add("home.snap.sub.convert", "点击开始转译", "Click to Convert");
@@ -376,7 +390,7 @@ namespace GTA6Launcher {
             Add("cfg.disp.title", "游戏分辨率", "Resolution");
             Add("cfg.disp.badge.borderless", "无边框全屏", "Borderless");
             Add("cfg.disp.badge.windowed", "窗口模式", "Windowed");
-            Add("cfg.disp.item.auto", "跟随桌面（自动）", "Follow Desktop (Auto)");
+            Add("cfg.disp.res4k_pill", "⚠ 原生 4K 100% · 请检查分辨率", "⚠ NATIVE 4K 100% · CHECK RES");
             Add("cfg.disp.item.custom", "自定义…", "Custom…");
             Add("cfg.disp.apply", "应用", "Apply");
             Add("cfg.disp.custom_prompt",
@@ -391,15 +405,12 @@ namespace GTA6Launcher {
             Add("cfg.disp.err.max", "分辨率不能超过 {0}×{1}", "Resolution cannot exceed {0}×{1}");
             Add("cfg.disp.err.even", "宽与高均须为偶数（例如 1920x1080）", "Width and height must both be even (e.g. 1920x1080)");
 
-            Add("cfg.disp.hint.auto",
-                "当前桌面 {0}×{1} | 自动跟随桌面 → 无边框全屏（3D 1:1 渲染，游戏内 Alt+Enter 可切换窗口/全屏）",
-                "Desktop {0}×{1} | Auto → Borderless Fullscreen (1:1 3D render; Alt+Enter toggles mode in-game)");
             Add("cfg.disp.hint.eq",
-                "当前桌面 {0}×{1} | 所选 {2}×{3} = 桌面 → 无边框全屏（桌面大小，游戏内 Alt+Enter 可切换）",
-                "Desktop {0}×{1} | Selected {2}×{3} = Desktop → Borderless Fullscreen (Alt+Enter toggles)");
+                "当前桌面 {0}×{1} | 所选 {2}×{3} = 桌面 → 无边框全屏（原生 100% 渲染，游戏内 Alt+Enter 可切换）",
+                "Desktop {0}×{1} | Selected {2}×{3} = Desktop → Borderless Fullscreen (100% native; Alt+Enter toggles)");
             Add("cfg.disp.hint.ge",
-                "当前桌面 {0}×{1} | 所选 {2}×{3} ≥ 桌面 → 无边框全屏（桌面大小窗口，3D 按 {2}×{3} 渲染，Alt+Enter 可切换）",
-                "Desktop {0}×{1} | Selected {2}×{3} ≥ Desktop → Borderless Fullscreen (3D renders at {2}×{3})");
+                "⚠ 当前桌面 {0}×{1} | 所选 {2}×{3} 为高负荷原生 100% 渲染（无主机 2/3 降采样），中低端显卡可能卡死，请按需下调",
+                "⚠ Desktop {0}×{1} | {2}×{3} renders at 100% native scale (no console 2/3 scaling) — heavy GPU/VRAM load; lower if needed");
             Add("cfg.disp.hint.lt",
                 "当前桌面 {0}×{1} | 所选 {2}×{3} < 桌面 → 窗口模式（{2}×{3}，游戏内 Alt+Enter 可切换无边框全屏）",
                 "Desktop {0}×{1} | Selected {2}×{3} < Desktop → Windowed ({2}×{3}; Alt+Enter toggles borderless)");
@@ -409,6 +420,14 @@ namespace GTA6Launcher {
             Add("cfg.kbm.sens", "鼠标灵敏度", "Sensitivity");
             Add("cfg.kbm.unit", " °/格", " °/ct");
             Add("cfg.kbm.inverty", "反转鼠标 Y 轴", "Invert Y-Axis");
+            Add("cfg.f9.repro", "F9 复现数据录制（默认开）", "F9 Repro Trace (Default ON)");
+            Add("cfg.f9.repro_tip",
+                "默认开启（可随时关闭）。仅在游戏窗口获得焦点时记录必要游戏键鼠/手柄动作与帧步长（不录后台跨程序按键、F9/F10/Win/Alt+Tab、重绑定或聊天凭据），仅保存在本地 playtests 目录，绝不自动外传。",
+                "Enabled by default (can be turned off anytime). Records gameplay KBM/gamepad actions and frame dt ONLY while the game window is focused (never background/cross-app keys, F9/F10/Win/Alt+Tab, rebind, or chat/credentials). Stored locally under playtests and never auto-uploaded.");
+            Add("cfg.f9.include_save", "F9 附带内存存档快照（默认开）", "F9 Save Snapshot (Default ON)");
+            Add("cfg.f9.include_save_tip",
+                "默认开启（可随时关闭）。按 F9 时在内存中静默生成只读存档快照写入本地 mark 目录，绝不修改玩家存档槽位 SARC0000..SARC0015；任务中途快照重载仅回到检查点。",
+                "Enabled by default (can be turned off anytime). Creates a silent in-memory read-only snapshot in the local mark folder with zero writes to player save slots SARC0000..SARC0015. Mission snapshots restore to checkpoint only.");
             Add("cfg.lang.title", "界面语言", "Language");
             Add("cfg.lang.auto", "跟随系统", "System Auto");
             Add("cfg.lang.zh", "简体中文", "Chinese (ZH)");
@@ -575,7 +594,7 @@ namespace GTA6Launcher {
             Add("help.kbm.qcv", "掩体 / 蹲伏 / 切换视角（M 大地图拖拽缩放）", "Cover / Crouch / Camera (M Map)");
             Add("help.kbm.escp", "暂停菜单（设置 → 控制方案 → 键盘鼠标改键）", "Pause Menu (Settings → Controls)");
             Add("help.kbm.altenter", "无边框全屏 ↔ 窗口切换", "Toggle Borderless ↔ Windowed");
-            Add("help.kbm.f9", "问题标记（15 秒回放 + 截屏 + 遥测）", "Issue Marker (15s Clip + PNG + Stats)");
+            Add("help.kbm.f9", "问题标记（默认 15 秒回放 + 截屏 + 遥测；复现输入/存档需在设置手动开启）", "Issue Marker (Default: 15s Clip + PNG + Stats; opt-in repro in Settings)");
             Add("help.kbm.f10", "性能监控 OSD 开关", "Toggle Performance OSD");
             Add("help.kbm.altf4", "安全退出并归档日志", "Safe Exit & Archive Logs");
 
@@ -797,7 +816,55 @@ namespace GTA6Launcher {
             Add("msg.export.ok_body",
                 "反馈日志已导出到：\n{0}\n\n请私下发送此压缩包，并附显卡型号、驱动版本和复现步骤。\n（日志可能含本机路径，请勿公开发布；切勿发送游戏文件或存档。）",
                 "Feedback logs exported to:\n{0}\n\nPlease share this ZIP privately with your GPU model, driver version, and repro steps.\n(Logs may contain local paths; do not post publicly and never share game files or saves.)");
+            Add("msg.export.lite_ok_body",
+                "反馈日志已导出到：\n{0}\n（共 {1} 个文件，约 {2:F1} MB）\n\n已包含最新会话日志、遥测、最近截屏与最近 F9 复现数据（输入流、replay.json 与标记快照，剔除历史积压旧崩溃与大体积 MP4 视频）。\n如需附带完整回放视频，请使用“导出复现包”选择对应 F9 标记。\n（仅保存在本地，不自动外传；请私下发送，切勿公开发布。）",
+                "Feedback logs exported to:\n{0}\n({1} files, ~{2:F1} MB)\n\nIncludes latest session logs, telemetry, recent screenshots, and latest F9 repro data (input trace, replay.json & mark snapshot; excludes old crash backlog and large MP4 clips).\nFor full replay video clips, use \"Export Repro\" to select a specific F9 mark.\n(Saved locally only, never auto-uploaded; share privately and do not post publicly.)");
             Add("msg.export.fail", "导出日志失败：{0}", "Failed to export logs: {0}");
+
+            Add("msg.export_repro.title", "导出单个 F9 完整复现包", "Export Single F9 Repro Bundle");
+            Add("msg.export_repro.empty",
+                "当前还没有可导出的 F9 标记目录（游戏内按 F9 后会生成 playtests\\session_*\\mark_*）。",
+                "No F9 mark folders found yet (press F9 in-game to create playtests\\session_*\\mark_*).");
+            Add("msg.export_repro.desc",
+                "请选择要导出的单次 F9 标记（仅生成本地 ZIP，绝不自动上传）。反馈闪退/掉驱动请优先点【导出日志】；若最新场次有崩溃记录，复现包也会在 latest_session/ 一并附带。",
+                "Choose one F9 mark to export (creates a local ZIP file only and never uploads automatically). For crashes or GPU hangs/driver resets, prefer [Export Logs] first; if the latest session has crash records, they are also attached under latest_session/.");
+            Add("msg.export_repro.select_label",
+                "选择 F9 标记（标明所属会话时间，按最新排序）：",
+                "Select F9 Mark (with session timestamp, newest first):");
+            Add("msg.export_repro.item_fmt",
+                "会话 {0} · {1}  ({2:F1} MB, {3})",
+                "Session {0} · {1}  ({2:F1} MB, {3})");
+            Add("msg.export_repro.item_fmt_earlier",
+                "会话 {0} [较早场次] · {1}  ({2:F1} MB, {3})",
+                "Session {0} [Earlier] · {1}  ({2:F1} MB, {3})");
+            Add("msg.export_repro.session_latest_note",
+                "该 F9 标记属于最新场次（{0}），场次日志将直接打包在压缩包顶层。",
+                "This F9 mark belongs to the latest session ({0}); its session logs will be packed at the ZIP root.");
+            Add("msg.export_repro.session_mismatch_note",
+                "提示：该 F9 标记属于较早场次（{0}）。导出时两场次日志将严格分开：该标记场次日志放在 marks/{1}/logs/，最新场次日志与崩溃记录（如有）附带在 latest_session/。",
+                "Note: This F9 mark is from an earlier session ({0}). Both sessions' logs are kept separate: this mark's session logs go under marks/{1}/logs/, and the latest session's logs & crash records (if any) are attached under latest_session/.");
+            Add("msg.export_repro.chk_save",
+                "附带该标记的本地存档快照（save/slot*.sav，默认勾选；仅用于开发端隔离重放，不修改玩家存档）",
+                "Include this mark's local save snapshot (save/slot*.sav, checked by default; used only for isolated dev replay, never modifies player saves)");
+            Add("msg.export_repro.chk_save_unavail",
+                "该标记未录制存档快照（未在设置中开启“F9 附带本地存档快照”）",
+                "No save snapshot recorded in this mark (\"F9 Attach Save Snapshot\" was OFF)");
+            Add("msg.export_repro.privacy_note",
+                "数据保护提示：输入流仅含游戏获焦期间的必要游戏动作（无跨程序按键/聊天/凭据）；任务中快照仅能回到检查点。导出后仅保存在本地，由你自行决定是否私下发送。",
+                "Privacy notice: Input traces contain focused gameplay actions only (no cross-app keys/chat/credentials). Mission snapshots restore to checkpoint only. Exported locally only; you decide whether to share privately.");
+            Add("msg.export_repro.btn_export", "导出复现 ZIP", "Export Repro ZIP");
+            Add("msg.export_repro.btn_cancel", "取消", "Cancel");
+            Add("msg.export_repro.ok_title", "F9 复现包导出成功", "F9 Repro Bundle Exported");
+            Add("msg.export_repro.ok_body",
+                "F9 复现包已导出到：\n{0}\n（共 {1} 个文件，约 {2:F1} MB；未附带存档快照）\n\n仅保存在本地，不自动外传。请私下发送此压缩包并说明复现步骤。",
+                "F9 repro bundle exported to:\n{0}\n({1} files, ~{2:F1} MB; save snapshot NOT included)\n\nSaved locally only and never auto-uploaded. Please share privately with repro steps.");
+            Add("msg.export_repro.ok_body_with_save",
+                "F9 完整复现包已导出到：\n{0}\n（共 {1} 个文件，约 {2:F1} MB；已按你的勾选附带该标记的本地存档快照）\n\n仅保存在本地，不自动外传。压缩包含存档快照与本机路径，请仅私下发送给开发者排查，切勿公开发布。",
+                "Full F9 repro bundle exported to:\n{0}\n({1} files, ~{2:F1} MB; local save snapshot included per your opt-in)\n\nSaved locally only and never auto-uploaded. Contains save snapshot and local paths; share privately with developers only and do not post publicly.");
+            Add("msg.export_repro.ok_latest_session_note",
+                "\n\n注：所选标记来自较早场次（{0}），该场次日志已放入 marks/{0}/logs/，最新场次日志与崩溃记录（如有）已单独附带在 latest_session/。",
+                "\n\nNote: The selected mark is from an earlier session ({0}). Its logs are under marks/{0}/logs/, and the latest session's logs & crash records (if any) are attached separately under latest_session/.");
+            Add("msg.export_repro.fail", "导出 F9 复现包失败：{0}", "Failed to export F9 repro bundle: {0}");
 
             // =========================================================================
             // Pipeline, Checkpoints, Errors & Progress
@@ -1092,7 +1159,7 @@ namespace GTA6Launcher {
             Add("demo.alert.disk_title", "目标盘 D:\\ [SSD] · 仅 142.5 GB", "Drive D:\\ [SSD] · Only 142.5 GB");
             Add("demo.alert.disk_info", "不足所需的约 320.0 GB（还差 177.5 GB），请改选空间充足的硬盘！", "Needs ~320.0 GB (177.5 GB short) — choose a drive with more free space!");
             Add("demo.alert.out_status", "错误：游戏转译目录与原件目录重叠！切勿选在原件目录里", "Error: Output directory overlaps source folder! Never place inside source.");
-            Add("demo.alert.disp_hint", "自定义分辨率无效（宽与高均须为偶数，例如 1920x1080），已保持为：auto", "Invalid custom resolution (width & height must both be even, e.g. 1920x1080); kept: auto");
+            Add("demo.alert.disp_hint", "自定义分辨率无效（宽与高均须为偶数，例如 1920x1080），已保持为：3840x2160", "Invalid custom resolution (width & height must both be even, e.g. 1920x1080); kept: 3840x2160");
             Add("demo.alert.error",
                 "游戏转译目录与原件目录重叠！请选择独立目录；且当前显卡缺少 D3D12 增强屏障（请更新显卡驱动并确认系统为 Windows 10 2004+）。",
                 "Output directory overlaps source folder! Choose a separate folder; GPU is also missing D3D12 Enhanced Barriers (update driver & ensure Win 10 2004+).");

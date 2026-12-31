@@ -19,13 +19,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_core::{Interface, PCWSTR};
 
 use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::{buffer, cmdlist, descriptors, device, present, safety, tex_cooked};
 
@@ -155,6 +153,9 @@ pub extern "C" fn fence_create_rage() -> *mut c_void {
 
 /// Replaces `0x04fb0a90` (`sga::CpuWaitFenceInner(fence_raw, val56, spin_flag)`).
 /// Both `0x04fb0a50` and `0x04fb0910` call this with a REAL native `ID3D12Fence*`.
+/// Waits until the GPU fence reaches `val`, a real `DeviceRemoved` (`u64::MAX`/TDR) occurs,
+/// or submission is frozen by shutdown/watchdog — never returns early on a fixed timeout
+/// while GPU work is still pending.
 pub extern "C" fn fence_wait_rage(fence_raw: *mut c_void, val_encoded: u64, _spin_flag: u32) {
     if fence_raw.is_null() {
         return;
@@ -190,45 +191,15 @@ pub extern "C" fn fence_wait_rage(fence_raw: *mut c_void, val_encoded: u64, _spi
     );
     let t_wait = crate::stutter::io_tex_enabled().then(Instant::now);
     crate::profile::lowframe_note_fence_wait(true);
-    let ev = device::thread_local_fence_event();
-    if ev.is_null() {
-        crate::profile::lowframe_note_fence_wait(false);
+    let wait_ok =
+        device::wait_fence_until_complete(fence, val, std::ptr::null_mut(), "fence_wait_rage");
+    crate::profile::lowframe_note_fence_wait(false);
+    if !wait_ok {
+        // Never return early to RAGE as if the GPU fence completed while shutdown is draining
+        // in-flight queues: parking prevents CPU threads from overwriting GPU-in-flight buffers.
+        safety::park_if_submission_frozen();
         return;
     }
-    unsafe {
-        for attempt in 1..=3 {
-            device::reset_win_event(ev);
-            let cur_pre = fence.GetCompletedValue();
-            if cur_pre == u64::MAX {
-                crate::profile::lowframe_note_fence_wait(false);
-                device::check_device_removed(0x887A_0005_u32 as i32, "fence_wait_rage");
-                return;
-            }
-            if cur_pre >= val || safety::is_submission_frozen() {
-                break;
-            }
-            if fence.SetEventOnCompletion(val, HANDLE(ev)).is_err() {
-                break;
-            }
-            let wait_res = WaitForSingleObject(ev, 3000);
-            let cur = fence.GetCompletedValue();
-            if cur == u64::MAX {
-                crate::profile::lowframe_note_fence_wait(false);
-                device::check_device_removed(0x887A_0006_u32 as i32, "fence_wait_rage_timeout");
-                return;
-            }
-            if cur >= val || safety::is_submission_frozen() {
-                break;
-            }
-            if wait_res != 0 && attempt == 3 {
-                safety::log_line(&format!(
-                    "WARN: fence_wait_rage timeout (want={val}, cur={cur})"
-                ));
-                device::check_device_removed_fast();
-            }
-        }
-    }
-    crate::profile::lowframe_note_fence_wait(false);
     if let Some(t0) = t_wait {
         let wus = t0.elapsed().as_micros() as u64;
         crate::stutter::deep_event(crate::stutter::DEV_FENCE_WAIT_OUT, wus, val);
@@ -265,8 +236,10 @@ pub extern "C" fn queue_exec_rage(
     _token: u64,
     _flags: u32,
 ) {
-    // Watchdog shutdown: never submit new work after the queue has been frozen.
+    // Watchdog/clean shutdown: never submit new work after the queue has been frozen; park so
+    // RAGE's submission thread cannot advance and recycle in-flight GPU memory during exit drain.
     if safety::is_submission_frozen() {
+        safety::park_if_submission_frozen();
         return;
     }
     let _bb_exec = crate::blackbox::ScopedThreadOp::enter(
@@ -517,8 +490,9 @@ pub extern "C" fn queue_exec_rage(
 /// `NODE_TYPE_NATIVE_WAIT` (`5`): issues real `ID3D12CommandQueue::Signal` / `Wait` directly on
 /// `queue_raw` using the real PC `ID3D12Fence*` stored at `[node + 0x10]` and value at `[node + 0x18]`.
 pub extern "C" fn queue_sync_node_rage(queue_raw: *mut c_void, node: *const u8) {
-    // The watchdog has stopped ALL submissions; no further D3D calls are permitted.
+    // The watchdog/shutdown has stopped ALL submissions; no further D3D calls are permitted.
     if safety::is_submission_frozen() {
+        safety::park_if_submission_frozen();
         return;
     }
     assert!(!node.is_null(), "0x2482217: null node on queue={queue_raw:p}");
@@ -617,6 +591,10 @@ pub extern "C" fn queue_signal_rage(
     fence_raw: *mut c_void,
     value: u64,
 ) -> HRESULT {
+    if safety::is_submission_frozen() {
+        safety::park_if_submission_frozen();
+        return S_OK;
+    }
     if queue_raw.is_null() || fence_raw.is_null() {
         return E_INVALIDARG;
     }
@@ -1034,6 +1012,19 @@ pub extern "system" fn gta6_native_dev_create_dsv(
 #[cfg(test)]
 mod tests {
     use super::{can_elide_completed_wait, resolve_apply_settings_dims};
+    use crate::device::{eval_fence_wait_step, FenceWaitStep};
+
+    #[test]
+    fn fence_wait_step_never_returns_early_while_pending_on_live_device() {
+        assert_eq!(eval_fence_wait_step(5, 10, false), FenceWaitStep::KeepWaiting);
+        assert_eq!(eval_fence_wait_step(9, 10, false), FenceWaitStep::KeepWaiting);
+        assert_eq!(eval_fence_wait_step(10, 10, false), FenceWaitStep::Complete);
+        assert_eq!(eval_fence_wait_step(11, 10, false), FenceWaitStep::Complete);
+        assert_eq!(eval_fence_wait_step(u64::MAX, 10, false), FenceWaitStep::DeviceRemoved);
+        assert_eq!(eval_fence_wait_step(u64::MAX, 10, true), FenceWaitStep::DeviceRemoved);
+        assert_eq!(eval_fence_wait_step(5, 10, true), FenceWaitStep::SubmissionFrozen);
+        assert_eq!(eval_fence_wait_step(10, 10, true), FenceWaitStep::Complete);
+    }
 
     #[test]
     fn completed_wait_elision_honors_device_removed_and_debug_layer() {

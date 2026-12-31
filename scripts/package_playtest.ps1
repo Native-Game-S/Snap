@@ -19,8 +19,8 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if (!(Test-Path -LiteralPath $verFile)) { throw "Missing release VERSION file: $verFile" }
     $Version = (Get-Content -LiteralPath $verFile -Raw -Encoding UTF8).Trim()
 }
-if ($Version -notmatch '^\d+\.\d+\.\d+[a-z]?$') {
-    throw "Invalid semantic version '$Version' (expected X.Y.Z or hotfix X.Y.Za, e.g. 0.0.17 or 0.0.17a)"
+if ($Version -notmatch '^\d+\.\d+\.\d+[a-z]?(?:-rc\d+)?$') {
+    throw "Invalid semantic version '$Version' (expected X.Y.Z, X.Y.Za, or X.Y.Za-rcN, e.g. 0.1.7a or 0.1.7a-rc1)"
 }
 cargo build --target-dir build/portable-target --locked --release --workspace -j 4 --message-format short
 if ($LASTEXITCODE) { throw 'Cargo build failed' }

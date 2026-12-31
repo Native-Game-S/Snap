@@ -28,7 +28,7 @@ use std::time::Instant;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use crate::diag_teleport;
-use crate::pc_input::native_anchor_elapsed_ms;
+use crate::pc_input::{self, PcGamepadState, native_anchor_elapsed_ms};
 use crate::pc_log;
 use crate::pc_storage;
 
@@ -106,22 +106,38 @@ const RVA_H128_TO_PED: usize = 0x0526_e340;
 
 // Entity / Vehicle / Ped / Player control impls
 const RVA_TASK_WARP_PED_INTO_VEHICLE: usize = 0x0214_5ef0; // fn(&ped_h128, &veh_h128, seat: i32)
-const RVA_SET_ENTITY_COORDS: usize = 0x01b7_4350; // fn(&h128, &Vec4, heading_rad, clear, b2, f32)
-const RVA_SET_ENTITY_HEADING: usize = 0x03c2_7550; // fn(&h128, heading_rad)
-const RVA_SET_ENTITY_VELOCITY: usize = 0x05da_a7e0; // fn(&h128, &Vec4)
 const RVA_SET_ENTITY_INVINCIBLE_A: usize = 0x03c2_7c50; // fn(&h128, bool)
 const RVA_SET_ENTITY_INVINCIBLE_B: usize = 0x03c2_77b0; // fn(&h128, bool)
-const RVA_SET_VEH_FORWARD_SPEED: usize = 0x0213_b820; // fn(&veh_h128, speed_mps, flag)
 const RVA_SET_VEH_ENGINE_ON: usize = 0x01b8_a940; // fn(veh_ptr, on, instant, unk_f32, no_auto)
 const RVA_SET_VEH_LIGHTS: usize = 0x058e_0240; // fn(veh_ptr, mode: i32) (2 = force ON)
-const RVA_TASK_PED_GO_COORD: usize = 0x04bf_cf50; // fn(&ped_h128, &Vec4, speed, f1, f2)
+// Verified RAGE9 vehicle AI driving: `TASK::TASK_VEHICLE_DRIVE_TO_COORD`
+// wrapper `0x044c9120` (hash `0x9a6288581d5d55d0`) -> impl `0x044da7d0` -> `0x044da850` -> `0x01b7e490`,
+// zero TLS dependency. Drives vehicle via full native RAGE9 physics, suspension & wheel steering.
+const RVA_TASK_VEHICLE_DRIVE_TO_COORD: usize = 0x044d_a7d0;
+// StopForCars(1) | SwerveAroundAllCars(4) | SteerAroundStationaryCars(8)
+// | SteerAroundPeds(16) | SteerAroundObjects(32) | ChangeLanesAroundObstructions(0x40000)
+// (No StopAtLights=128, No StopForPeds=2, No DriveIntoOncomingTraffic=512)
+const TRAFFIC_DRIVING_FLAGS: i32 = 0x0004_003d;
+const TRAFFIC_STOP_RANGE_M: f32 = 8.0;
+const TRAFFIC_STRAIGHT_LINE_DIST_M: f32 = 12.0;
+// Verified RAGE9 on-foot ped locomotion: `TASK::TASK_FOLLOW_NAV_MESH_TO_COORD`
+// wrapper `0x044c5780` (hash `0xb18f2271e4eb8abe`) -> impl `0x044e80a0` (task_id `0x41`),
+// zero TLS dependency. Takes `(&ped_h128, &NavMeshToCoordParams)` (32-byte aligned).
+const RVA_TASK_FOLLOW_NAVMESH_TO_COORD: usize = 0x044e_80a0;
+const DEFAULT_NAVMESH_FINAL_HEADING: f32 = 40_000.0; // verified at 0x0615b728 in 0x011f2b40
+const NAVMESH_TASK_TIMEOUT_MS: i32 = 60_000;
+const NAVMESH_STOPPING_RANGE_M: f32 = 0.5;
+const PED_GOAL_FLIP_RADIUS_M: f32 = 1.25;
+const PED_STALL_CHECK_SEC: f64 = 1.5;
+const PED_STALL_MIN_MOVE_M: f32 = 0.15;
+const PED_REISSUE_COOLDOWN_SEC: f64 = 2.0;
 const RVA_PLAYER_SUPPRESS_WANTED: usize = 0x0451_5dc0; // fn(player_idx) -> [CWanted+0x14] |= 0x10
 const RVA_PLAYER_CLEAR_WANTED_TGT: usize = 0x0451_b6c0; // fn(player_idx) -> 0x05b77270
 const RVA_SET_MAX_WANTED_LEVEL: usize = 0x05f1_8440; // fn(max_stars: i32) -> [0x0a94b7a8]+0x138
 
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const MODEL_TYPE_PED: u8 = 6;
-const MAX_SPAWN_SLOTS: usize = 160;
+const MAX_SPAWN_SLOTS: usize = 256;
 const SETTLE_POLL_SEC: f64 = 0.50;
 const SETTLE_MIN_POST_WARP_SEC: f64 = 1.0;
 const SETTLE_QUIET_STREAK_NEEDED: u32 = 4;
@@ -869,8 +885,11 @@ impl VehicleCreateDesc {
             *(p.add(0x18) as *mut u64) = 0xffff_ffff_0000_0000u64;
             // +0x20: Vec4 pos
             *(p.add(0x20) as *mut [f32; 4]) = [pos[0], pos[1], pos[2], 0.0];
-            // +0x30: heading_rad
+            // +0x30: legacy heading slot (kept populated)
             *(p.add(0x30) as *mut f32) = heading_rad;
+            // +0xa0: Vec4 Euler rotation [pitch_rad, roll_rad, yaw_rad, 0.0]
+            // Verified at 0x04abe41f (`vmovaps xmm7, [rbx+0xa0]`) -> constructs spawn Mat34!
+            *(p.add(0xa0) as *mut [f32; 4]) = [0.0, 0.0, heading_rad, 0.0];
             // +0x38: 0x0101 (from 0x029fbbde)
             *(p.add(0x38) as *mut u32) = 0x0101;
             // +0x3c: -1i32 / 0u32 (from 0x029fbbd9)
@@ -1723,6 +1742,25 @@ unsafe fn is_local_player_seated(base: usize) -> bool {
     unsafe { crate::pc_kbm::is_local_ped_in_vehicle(base, local_ped) }
 }
 
+unsafe fn seat_ped_in_vehicle(
+    base: usize,
+    ped_h128: EntityHandle128,
+    ped_ptr: usize,
+    veh_h128: EntityHandle128,
+) -> bool {
+    if ped_ptr < 0x10000 || !ped_h128.is_valid() || !veh_h128.is_valid() {
+        return false;
+    }
+    if unsafe { crate::pc_kbm::is_local_ped_in_vehicle(base, ped_ptr) } {
+        return true;
+    }
+    let _g = unsafe { ScriptLockGuard::acquire(base) };
+    let warp_into_veh: unsafe extern "C" fn(*const EntityHandle128, *const EntityHandle128, i32) =
+        unsafe { std::mem::transmute(base + RVA_TASK_WARP_PED_INTO_VEHICLE) };
+    unsafe { warp_into_veh(&ped_h128, &veh_h128, -1) };
+    unsafe { crate::pc_kbm::is_local_ped_in_vehicle(base, ped_ptr) }
+}
+
 unsafe fn seat_local_player_in_vehicle(base: usize, veh_h128: EntityHandle128) -> bool {
     let local_ped = unsafe { *((base + RVA_LOCAL_PLAYER_PED_PTR) as *const usize) };
     if local_ped < 0x10000 || !veh_h128.is_valid() {
@@ -1732,108 +1770,551 @@ unsafe fn seat_local_player_in_vehicle(base: usize, veh_h128: EntityHandle128) -
         return true;
     }
     let ped_h128 = unsafe { entity_ptr_to_h128(base, local_ped) };
-    if !ped_h128.is_valid() {
-        return false;
-    }
-    let _g = unsafe { ScriptLockGuard::acquire(base) };
-    let warp_into_veh: unsafe extern "C" fn(*const EntityHandle128, *const EntityHandle128, i32) =
-        unsafe { std::mem::transmute(base + RVA_TASK_WARP_PED_INTO_VEHICLE) };
-    unsafe { warp_into_veh(&ped_h128, &veh_h128, -1) };
-    unsafe { crate::pc_kbm::is_local_ped_in_vehicle(base, local_ped) }
+    unsafe { seat_ped_in_vehicle(base, ped_h128, local_ped, veh_h128) }
 }
 
+/// Choose a grounded vehicle spawn Z that prevents mid-air hovering while keeping both
+/// elevated bridges (json_z >> probed_gz) and roads under highway overpasses (probed_gz >> json_z) safe.
 #[inline]
-fn stationary_pose(p: SampledPose) -> SampledPose {
-    SampledPose {
-        speed_mps: 0.0,
-        vx: 0.0,
-        vy: 0.0,
-        vz: 0.0,
-        ..p
+pub fn choose_grounded_vehicle_z(probed_gz: f32, json_z: f32) -> f32 {
+    if probed_gz > -90.0 {
+        if json_z > -90.0 && (json_z - probed_gz).abs() > 2.5 {
+            // Elevated overpass/bridge OR street underneath an overhead highway deck:
+            // strip old baked +0.45m lift so gravity settles tires cleanly on the real road surface.
+            json_z - 0.45
+        } else {
+            // Open-sky road: spawn 0.15m above real asphalt so gravity & 4-wheel suspension settle cleanly
+            probed_gz + 0.15
+        }
+    } else if json_z > -90.0 {
+        json_z - 0.45
+    } else {
+        probed_gz
     }
 }
 
-unsafe fn drive_vehicle_pose(
+unsafe fn resolve_grounded_vehicle_spawn_z(base: usize, x: f32, y: f32, json_z: f32) -> f32 {
+    let gz = unsafe { probe_ground_z(base, x, y) };
+    choose_grounded_vehicle_z(gz, json_z)
+}
+
+unsafe fn issue_vehicle_ai_drive(
     base: usize,
-    h128: EntityHandle128,
-    pose: SampledPose,
-    lights_on: bool,
-) {
-    if !h128.is_valid() {
-        return;
+    driver_h128: EntityHandle128,
+    veh_h128: EntityHandle128,
+    target: [f32; 3],
+    speed_mps: f32,
+    driving_flags: i32,
+) -> bool {
+    if !driver_h128.is_valid() || !veh_h128.is_valid() {
+        return false;
     }
     let _g = unsafe { ScriptLockGuard::acquire(base) };
     let h2v: unsafe extern "C" fn(*const EntityHandle128) -> *mut c_void =
         unsafe { std::mem::transmute(base + RVA_H128_TO_VEHICLE) };
-    let veh = unsafe { h2v(&h128) };
-    if veh.is_null() {
-        return;
+    if unsafe { h2v(&veh_h128) }.is_null() {
+        return false;
     }
-    let set_coords: unsafe extern "C" fn(*const EntityHandle128, *const [f32; 4], f32, u8, u8, f32) =
-        unsafe { std::mem::transmute(base + RVA_SET_ENTITY_COORDS) };
-    let set_heading: unsafe extern "C" fn(*const EntityHandle128, f32) =
-        unsafe { std::mem::transmute(base + RVA_SET_ENTITY_HEADING) };
-    let set_vel: unsafe extern "C" fn(*const EntityHandle128, *const [f32; 4]) =
-        unsafe { std::mem::transmute(base + RVA_SET_ENTITY_VELOCITY) };
-    let set_fwd: unsafe extern "C" fn(*const EntityHandle128, f32, u8) =
-        unsafe { std::mem::transmute(base + RVA_SET_VEH_FORWARD_SPEED) };
-    let light_fn: unsafe extern "C" fn(*mut c_void, i32) =
-        unsafe { std::mem::transmute(base + RVA_SET_VEH_LIGHTS) };
-
-    let pos = AlignedVec4([pose.x, pose.y, pose.z, 0.0]);
-    let vel = AlignedVec4([pose.vx, pose.vy, pose.vz, 0.0]);
-    let h_rad = wrap_deg_signed(pose.yaw_deg).to_radians();
+    let h2p: unsafe extern "C" fn(*const EntityHandle128) -> *mut c_void =
+        unsafe { std::mem::transmute(base + RVA_H128_TO_PED) };
+    if unsafe { h2p(&driver_h128) }.is_null() {
+        return false;
+    }
+    let drive_fn: unsafe extern "C" fn(
+        *const EntityHandle128,
+        *const EntityHandle128,
+        *const [f32; 4],
+        f32,
+        i32,
+        i32,
+        f32,
+        f32,
+    ) = unsafe { std::mem::transmute(base + RVA_TASK_VEHICLE_DRIVE_TO_COORD) };
+    let tgt = AlignedVec4([target[0], target[1], target[2], 0.0]);
+    let spd = speed_mps.clamp(5.0, 28.0);
     unsafe {
-        set_coords(&h128, &pos.0, h_rad, 0, 0, 0.0);
-        set_heading(&h128, h_rad);
-        set_vel(&h128, &vel.0);
-        set_fwd(&h128, pose.speed_mps, 0);
-        light_fn(veh, if lights_on { 2 } else { 1 });
+        drive_fn(
+            &driver_h128,
+            &veh_h128,
+            &tgt.0,
+            spd,
+            0,
+            driving_flags,
+            TRAFFIC_STOP_RANGE_M,
+            TRAFFIC_STRAIGHT_LINE_DIST_M,
+        );
+    }
+    true
+}
+
+unsafe fn issue_hero_ai_drive(
+    base: usize,
+    hero_veh_h128: EntityHandle128,
+    target: [f32; 3],
+    speed_mps: f32,
+) -> bool {
+    let local_ped = unsafe { *((base + RVA_LOCAL_PLAYER_PED_PTR) as *const usize) };
+    if local_ped < 0x10000 {
+        return false;
+    }
+    let ped_h128 = unsafe { entity_ptr_to_h128(base, local_ped) };
+    unsafe {
+        issue_vehicle_ai_drive(
+            base,
+            ped_h128,
+            hero_veh_h128,
+            target,
+            speed_mps,
+            TRAFFIC_DRIVING_FLAGS,
+        )
     }
 }
 
-unsafe fn drive_ped_step(
+/// Live horizontal transform frame read directly from RAGE9 `CEntity` matrix (`+0x40 right`, `+0x50 fwd`, `+0x70 pos`).
+#[derive(Clone, Copy, Debug)]
+pub struct EntityFrame {
+    pub pos: [f32; 3],
+    pub right: [f32; 3],
+    pub fwd: [f32; 3],
+}
+
+impl EntityFrame {
+    #[inline]
+    pub fn yaw_rad(&self) -> f32 {
+        (-self.fwd[0]).atan2(self.fwd[1])
+    }
+    #[inline]
+    pub fn pitch_deg(&self) -> f32 {
+        self.fwd[2].clamp(-1.0, 1.0).asin().to_degrees()
+    }
+    #[inline]
+    pub fn roll_deg(&self) -> f32 {
+        self.right[2].clamp(-1.0, 1.0).asin().to_degrees()
+    }
+}
+
+unsafe fn read_entity_frame(base: usize, h128: EntityHandle128) -> Option<EntityFrame> {
+    if !h128.is_valid() {
+        return None;
+    }
+    let h2e: unsafe extern "C" fn(*const EntityHandle128) -> *const u8 =
+        unsafe { std::mem::transmute(base + RVA_H128_TO_ENTITY) };
+    let ent = unsafe { h2e(&h128) };
+    if ent.is_null() {
+        return None;
+    }
+    let unpack: unsafe extern "C" fn(*const [f32; 4], *mut [f32; 4]) =
+        unsafe { std::mem::transmute(base + RVA_UNPACK_WORLD_POS) };
+    let mut right4 = AlignedVec4::default();
+    let mut fwd4 = AlignedVec4::default();
+    let mut packed = AlignedVec4::default();
+    let mut flat = AlignedVec4::default();
+    unsafe {
+        std::ptr::copy_nonoverlapping(ent.add(0x40).cast::<f32>(), right4.0.as_mut_ptr(), 4);
+        std::ptr::copy_nonoverlapping(ent.add(0x50).cast::<f32>(), fwd4.0.as_mut_ptr(), 4);
+        std::ptr::copy_nonoverlapping(ent.add(0x70).cast::<f32>(), packed.0.as_mut_ptr(), 4);
+        unpack(&packed.0, &mut flat.0);
+    }
+    Some(EntityFrame {
+        pos: [flat.0[0], flat.0[1], flat.0[2]],
+        right: [right4.0[0], right4.0[1], right4.0[2]],
+        fwd: [fwd4.0[0], fwd4.0[1], fwd4.0[2]],
+    })
+}
+
+/// Precomputed arc-length polyline of the hero GPS track for closed-loop real-physics driving.
+#[derive(Clone, Debug, Default)]
+pub struct HeroRoute {
+    pts: Vec<[f32; 3]>,
+    cum_s: Vec<f32>,
+    total_len: f32,
+    mean_speed_mps: f32,
+}
+
+impl HeroRoute {
+    pub fn from_waypoints(wps: &[Waypoint], duration_sec: f64) -> Self {
+        let mut pts: Vec<[f32; 3]> = Vec::with_capacity(wps.len());
+        let mut cum_s = Vec::with_capacity(wps.len());
+        let mut acc = 0.0f32;
+        for (i, w) in wps.iter().enumerate() {
+            let p = [w.x, w.y, w.z];
+            if i > 0 {
+                let prev = pts[i - 1];
+                let seg = ((p[0] - prev[0]).powi(2) + (p[1] - prev[1]).powi(2)).sqrt();
+                acc += seg;
+            }
+            pts.push(p);
+            cum_s.push(acc);
+        }
+        let mean_speed = if duration_sec > 1.0 && acc > 1.0 {
+            (acc as f64 / duration_sec) as f32
+        } else {
+            wps.first().map_or(13.0, |w| w.speed_mps)
+        };
+        Self {
+            pts,
+            cum_s,
+            total_len: acc,
+            mean_speed_mps: mean_speed,
+        }
+    }
+
+    /// Sample `(x, y)` and unit horizontal tangent `(tx, ty)` at arc-length `s` (extrapolating smoothly past ends).
+    pub fn sample_xy_dir(&self, s: f32) -> ([f32; 2], [f32; 2]) {
+        if self.pts.is_empty() {
+            return ([0.0, 0.0], [0.0, 1.0]);
+        }
+        if self.pts.len() == 1 {
+            return ([self.pts[0][0], self.pts[0][1]], [0.0, 1.0]);
+        }
+        if s <= 0.0 {
+            let p0 = self.pts[0];
+            let p1 = self.pts[1];
+            let d = unit_xy(p1[0] - p0[0], p1[1] - p0[1]);
+            return ([p0[0] + d[0] * s, p0[1] + d[1] * s], d);
+        }
+        if s >= self.total_len {
+            let n = self.pts.len();
+            let p0 = self.pts[n - 2];
+            let p1 = self.pts[n - 1];
+            let d = unit_xy(p1[0] - p0[0], p1[1] - p0[1]);
+            let extra = s - self.total_len;
+            return ([p1[0] + d[0] * extra, p1[1] + d[1] * extra], d);
+        }
+        let mut lo = 0usize;
+        let mut hi = self.cum_s.len() - 1;
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if self.cum_s[mid] <= s {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let seg_len = (self.cum_s[hi] - self.cum_s[lo]).max(1e-4);
+        let u = ((s - self.cum_s[lo]) / seg_len).clamp(0.0, 1.0);
+        let a = self.pts[lo];
+        let b = self.pts[hi];
+        let d = unit_xy(b[0] - a[0], b[1] - a[1]);
+        ([a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u], d)
+    }
+
+    /// Project vehicle `(x, y)` onto the route near `hint_s` -> `(s_closest, signed_or_abs_lat_err_m)`.
+    pub fn project_near(&self, pos: [f32; 2], hint_s: f32) -> (f32, f32) {
+        if self.pts.len() < 2 {
+            return (0.0, 0.0);
+        }
+        let mut best_d2 = f32::MAX;
+        let mut best_s = hint_s.clamp(0.0, self.total_len);
+        let win_lo = (hint_s - 12.0).max(0.0);
+        let win_hi = (hint_s + 55.0).min(self.total_len);
+        for i in 0..(self.pts.len() - 1) {
+            let s0 = self.cum_s[i];
+            let s1 = self.cum_s[i + 1];
+            if s1 < win_lo || s0 > win_hi {
+                continue;
+            }
+            let a = self.pts[i];
+            let b = self.pts[i + 1];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let l2 = (dx * dx + dy * dy).max(1e-6);
+            let u = (((pos[0] - a[0]) * dx + (pos[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
+            let px = a[0] + dx * u;
+            let py = a[1] + dy * u;
+            let d2 = (pos[0] - px).powi(2) + (pos[1] - py).powi(2);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_s = s0 + (s1 - s0) * u;
+            }
+        }
+        (best_s, best_d2.sqrt())
+    }
+
+    /// Upcoming unsigned heading bend (radians) over `[s + 4m .. s + 24m]` for realistic corner pacing.
+    #[cfg(test)]
+    pub fn upcoming_bend_rad(&self, s: f32) -> f32 {
+        let (_, d0) = self.sample_xy_dir(s + 4.0);
+        let (_, d1) = self.sample_xy_dir(s + 24.0);
+        let dot = (d0[0] * d1[0] + d0[1] * d1[1]).clamp(-1.0, 1.0);
+        dot.acos()
+    }
+
+    /// Project `(x, y)` onto the entire route -> `(s_closest, tangent_xy)`.
+    pub fn project_global_with_dir(&self, pos: [f32; 2]) -> (f32, [f32; 2]) {
+        if self.pts.len() < 2 {
+            return (0.0, [0.0, 1.0]);
+        }
+        let mut best_d2 = f32::MAX;
+        let mut best_s = 0.0f32;
+        for i in 0..(self.pts.len() - 1) {
+            let a = self.pts[i];
+            let b = self.pts[i + 1];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let l2 = (dx * dx + dy * dy).max(1e-6);
+            let u = (((pos[0] - a[0]) * dx + (pos[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
+            let px = a[0] + dx * u;
+            let py = a[1] + dy * u;
+            let d2 = (pos[0] - px).powi(2) + (pos[1] - py).powi(2);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_s = self.cum_s[i] + (self.cum_s[i + 1] - self.cum_s[i]) * u;
+            }
+        }
+        let (_, dir) = self.sample_xy_dir(best_s);
+        (best_s, dir)
+    }
+
+    /// Sample `[x, y, z]` along the route at arc-length `s` (extrapolating smoothly past ends).
+    pub fn sample_xyz(&self, s: f32) -> [f32; 3] {
+        let (xy, _) = self.sample_xy_dir(s);
+        let z = if self.pts.is_empty() {
+            0.0
+        } else if s <= 0.0 {
+            self.pts[0][2]
+        } else if s >= self.total_len {
+            self.pts.last().unwrap()[2]
+        } else {
+            let mut lo = 0usize;
+            let mut hi = self.cum_s.len() - 1;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if self.cum_s[mid] <= s {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let seg = (self.cum_s[hi] - self.cum_s[lo]).max(1e-4);
+            let u = ((s - self.cum_s[lo]) / seg).clamp(0.0, 1.0);
+            self.pts[lo][2] + (self.pts[hi][2] - self.pts[lo][2]) * u
+        };
+        [xy[0], xy[1], z]
+    }
+}
+
+#[inline]
+fn unit_xy(dx: f32, dy: f32) -> [f32; 2] {
+    let n = (dx * dx + dy * dy).sqrt();
+    if n > 1e-5 {
+        [dx / n, dy / n]
+    } else {
+        [0.0, 1.0]
+    }
+}
+
+/// Hero vehicle kinematics tracker (+ Pure-Pursuit helper under unit tests).
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct HeroDriveController {
+    pub s_cur: f32,
+    pub lat_err_m: f32,
+    pub speed_mps: f32,
+    pub steer: f32,
+    pub gas: f32,
+    pub brake: f32,
+    pub prev_pos: Option<[f32; 3]>,
+    pub prev_yaw: Option<f32>,
+    pub prev_t: f64,
+    pub total_dist_m: f32,
+    pub max_frame_step_m: f32,
+}
+
+impl HeroDriveController {
+    pub fn reset(&mut self, start_pos: Option<[f32; 3]>, start_yaw: Option<f32>) {
+        self.s_cur = 0.0;
+        self.lat_err_m = 0.0;
+        self.speed_mps = 0.0;
+        self.steer = 0.0;
+        self.gas = 0.0;
+        self.brake = 0.0;
+        self.prev_pos = start_pos;
+        self.prev_yaw = start_yaw;
+        self.prev_t = 0.0;
+        self.total_dist_m = 0.0;
+        self.max_frame_step_m = 0.0;
+    }
+
+    /// Observe real-physics hero vehicle kinematics (driven by native `TASK_VEHICLE_DRIVE_TO_COORD`).
+    pub fn observe(&mut self, route: &HeroRoute, frame: EntityFrame, t_sec: f64) {
+        let dt = (t_sec - self.prev_t).clamp(0.004, 0.10) as f32;
+        self.prev_t = t_sec;
+
+        let fwd_u = unit_xy(frame.fwd[0], frame.fwd[1]);
+        let cur_yaw = (-fwd_u[0]).atan2(fwd_u[1]);
+        if let Some(prev) = self.prev_pos {
+            let dx = frame.pos[0] - prev[0];
+            let dy = frame.pos[1] - prev[1];
+            let step = (dx * dx + dy * dy).sqrt();
+            self.total_dist_m += step;
+            if step > self.max_frame_step_m {
+                self.max_frame_step_m = step;
+            }
+            let inst_spd = (dx * fwd_u[0] + dy * fwd_u[1]) / dt;
+            self.speed_mps = 0.65 * self.speed_mps + 0.35 * inst_spd;
+        }
+        self.prev_pos = Some(frame.pos);
+        self.prev_yaw = Some(cur_yaw);
+
+        let (s_proj, lat_err) = route.project_near([frame.pos[0], frame.pos[1]], self.s_cur);
+        self.s_cur = s_proj;
+        self.lat_err_m = lat_err;
+    }
+
+    #[cfg(test)]
+    pub fn update(
+        &mut self,
+        route: &HeroRoute,
+        frame: EntityFrame,
+        t_sec: f64,
+        duration_sec: f64,
+        front_traffic_gap_m: Option<f32>,
+    ) -> PcGamepadState {
+        let dt = (t_sec - self.prev_t).clamp(0.004, 0.10) as f32;
+        self.prev_t = t_sec;
+
+        let fwd_u = unit_xy(frame.fwd[0], frame.fwd[1]);
+        let right_u = unit_xy(frame.right[0], frame.right[1]);
+        let cur_yaw = (-fwd_u[0]).atan2(fwd_u[1]);
+
+        if let Some(prev) = self.prev_pos {
+            let dx = frame.pos[0] - prev[0];
+            let dy = frame.pos[1] - prev[1];
+            let step = (dx * dx + dy * dy).sqrt();
+            self.total_dist_m += step;
+            if step > self.max_frame_step_m {
+                self.max_frame_step_m = step;
+            }
+            let inst_spd = (dx * fwd_u[0] + dy * fwd_u[1]) / dt;
+            self.speed_mps = 0.65 * self.speed_mps + 0.35 * inst_spd;
+        }
+        let yaw_rate = self.prev_yaw.map_or(0.0, |py| {
+            let mut dy = cur_yaw - py;
+            while dy > std::f32::consts::PI {
+                dy -= std::f32::consts::TAU;
+            }
+            while dy < -std::f32::consts::PI {
+                dy += std::f32::consts::TAU;
+            }
+            (dy / dt).clamp(-3.0, 3.0)
+        });
+        self.prev_pos = Some(frame.pos);
+        self.prev_yaw = Some(cur_yaw);
+
+        let (s_proj, lat_err) = route.project_near([frame.pos[0], frame.pos[1]], self.s_cur);
+        self.s_cur = s_proj;
+        self.lat_err_m = lat_err;
+
+        // 1. Pure-Pursuit steering with yaw-rate damping (smooth real-hand feel, zero weaving)
+        let lookahead = (8.0 + 0.55 * self.speed_mps.max(0.0)).clamp(8.5, 17.5);
+        let (tgt_xy, _) = route.sample_xy_dir(self.s_cur + lookahead);
+        let tx = tgt_xy[0] - frame.pos[0];
+        let ty = tgt_xy[1] - frame.pos[1];
+        let local_fwd = tx * fwd_u[0] + ty * fwd_u[1];
+        let local_right = tx * right_u[0] + ty * right_u[1];
+        // Positive local_right => target is right => positive Xbox left_thumb_x steers right
+        let alpha_right = local_right.atan2(local_fwd.max(1.5));
+        // Positive yaw_rate is CCW (turning left) in RAGE9, so +yaw_rate damps right-steer overshoot
+        let raw_steer = (2.15 * alpha_right + 0.18 * yaw_rate).clamp(-1.0, 1.0);
+        let smooth_k = (dt * 12.0).clamp(0.14, 0.45);
+        self.steer += (raw_steer - self.steer) * smooth_k;
+
+        // 2. Pace-locked cruise speed + upcoming corner slowdown + adaptive cruise spacing (ACC)
+        let base_spd = route.mean_speed_mps.clamp(8.0, 26.0);
+        let bend = route.upcoming_bend_rad(self.s_cur);
+        let curve_factor = if bend > 0.22 {
+            (1.0 - 0.55 * (bend - 0.22)).clamp(0.55, 1.0)
+        } else {
+            1.0
+        };
+        let s_ref = ((t_sec / duration_sec.max(1.0)).clamp(0.0, 1.0) as f32) * route.total_len;
+        let s_err = s_ref - self.s_cur;
+        let mut v_target = ((base_spd + 0.35 * s_err) * curve_factor).clamp(5.5, base_spd * 1.25);
+
+        if let Some(gap) = front_traffic_gap_m {
+            if gap < 14.0 {
+                // Smooth ACC spacing behind any same-lane traffic vehicle
+                let acc_cap = ((gap - 5.5).max(0.0) * 1.35).min(v_target);
+                v_target = v_target.min(acc_cap);
+            }
+        }
+
+        let v_err = v_target - self.speed_mps;
+        if v_err >= -0.45 {
+            self.gas = (0.45 + 0.16 * v_err).clamp(0.0, 0.96);
+            self.brake = 0.0;
+        } else if self.speed_mps > 2.5 {
+            // Only press LT brake while moving forward (>2.5 m/s) so car NEVER shifts into reverse!
+            self.gas = 0.0;
+            self.brake = ((-v_err - 0.45) * 0.22).clamp(0.0, 0.68);
+        } else {
+            self.gas = 0.0;
+            self.brake = 0.0;
+        }
+
+        PcGamepadState {
+            buttons: 0,
+            left_trigger: self.brake,
+            right_trigger: self.gas,
+            left_thumb_x: self.steer,
+            left_thumb_y: 0.0,
+            right_thumb_x: 0.0,
+            right_thumb_y: 0.0,
+        }
+    }
+}
+
+/// Map sidewalk ped JSON speed (`m/s`, typically `1.25..1.65`) to RAGE9 `moveBlendRatio`
+/// (`0x009c7a60`: `0.101`=still, `1.001`=walk, `1.501`=brisk/jog, `2.001`=run, `3.0`=sprint).
+#[inline]
+pub fn ped_move_blend_ratio(speed_mps: f32) -> f32 {
+    let s = speed_mps.clamp(0.4, 4.0);
+    if s <= 1.8 {
+        (0.95 + (s - 1.25) * 0.8).clamp(0.85, 1.35)
+    } else {
+        (1.35 + (s - 1.8) * 0.75).clamp(1.35, 2.5)
+    }
+}
+
+/// Exact 32-byte parameter block read by `RVA_TASK_FOLLOW_NAVMESH_TO_COORD` (`0x044e80a0`).
+/// Verified at `0x044e80bf..0x044e80e6` (`vmovaps [rdx]` requires >=16-byte alignment).
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug)]
+struct NavMeshToCoordParams {
+    target: [f32; 4],       // +0x00..+0x0f: world target (x, y, z, 0.0)
+    move_blend_ratio: f32,  // +0x10: RAGE moveBlendRatio (clamped 0..3 by 0x009c7a60)
+    timeout_ms: i32,        // +0x14: >0 ms (0 or <-1 exits early; scaled by 0.001f)
+    stopping_range: f32,    // +0x18: arrival threshold in meters ([nav+0x2f4])
+    final_heading: f32,     // +0x1c: radians, or 40000.0 (DEFAULT_NAVMESH_FINAL_HEADING)
+}
+
+unsafe fn issue_ped_navmesh_walk(
     base: usize,
     h128: EntityHandle128,
-    pos: [f32; 3],
-    yaw_deg: f32,
     target: [f32; 3],
-    speed: f32,
-    reissue_task: bool,
-) {
+    speed_mps: f32,
+) -> bool {
     if !h128.is_valid() {
-        return;
+        return false;
     }
     let _g = unsafe { ScriptLockGuard::acquire(base) };
     let h2p: unsafe extern "C" fn(*const EntityHandle128) -> *mut c_void =
         unsafe { std::mem::transmute(base + RVA_H128_TO_PED) };
     if unsafe { h2p(&h128) }.is_null() {
-        return;
+        return false;
     }
-    if reissue_task {
-        let task_fn: unsafe extern "C" fn(*const EntityHandle128, *const [f32; 4], f32, f32, f32) =
-            unsafe { std::mem::transmute(base + RVA_TASK_PED_GO_COORD) };
-        let tgt = AlignedVec4([target[0], target[1], target[2], 0.0]);
-        unsafe { task_fn(&h128, &tgt.0, speed, 0.0, 0.0) };
-    }
-    // Only correct position when the ped drifts > 1.2 m off its deterministic corridor so
-    // `TASK_PED_GO_COORD` drives full skeletal walking animation (dynamic skinned BLAS).
-    let needs_snap = match unsafe { read_entity_world_pos(base, h128) } {
-        Some(cur) => {
-            let dx = cur[0] - pos[0];
-            let dy = cur[1] - pos[1];
-            let dz = cur[2] - pos[2];
-            (dx * dx + dy * dy) > 1.44 || dz.abs() > 1.5
-        }
-        None => false,
+    let nav_fn: unsafe extern "C" fn(*const EntityHandle128, *const NavMeshToCoordParams) =
+        unsafe { std::mem::transmute(base + RVA_TASK_FOLLOW_NAVMESH_TO_COORD) };
+    let params = NavMeshToCoordParams {
+        target: [target[0], target[1], target[2], 0.0],
+        move_blend_ratio: ped_move_blend_ratio(speed_mps),
+        timeout_ms: NAVMESH_TASK_TIMEOUT_MS,
+        stopping_range: NAVMESH_STOPPING_RANGE_M,
+        final_heading: DEFAULT_NAVMESH_FINAL_HEADING,
     };
-    if needs_snap {
-        let set_coords: unsafe extern "C" fn(*const EntityHandle128, *const [f32; 4], f32, u8, u8, f32) =
-            unsafe { std::mem::transmute(base + RVA_SET_ENTITY_COORDS) };
-        let p4 = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
-        let h_rad = wrap_deg_signed(yaw_deg).to_radians();
-        unsafe { set_coords(&h128, &p4.0, h_rad, 0, 0, 0.0) };
-    }
+    unsafe { nav_fn(&h128, &params) };
+    true
 }
 
 unsafe fn read_entity_world_pos(base: usize, h128: EntityHandle128) -> Option<[f32; 3]> {
@@ -1926,6 +2407,25 @@ struct ActiveTraffic {
     spawn_issued: bool,
     configured: bool,
     h128: EntityHandle128,
+    veh_ptr: usize,
+    driver_model_id: u32,
+    driver_slot_idx: usize,
+    driver_spawn_issued: bool,
+    driver_configured: bool,
+    driver_h128: EntityHandle128,
+    driver_ptr: usize,
+    driver_seated: bool,
+    ai_drive_issued: bool,
+    same_dir: bool,
+    goal_s: f32,
+    drive_goal: [f32; 3],
+    drive_speed: f32,
+    prev_pos: Option<[f32; 3]>,
+    stall_check_pos: Option<[f32; 3]>,
+    stall_check_sec: f64,
+    last_reissue_sec: f64,
+    total_dist_m: f32,
+    max_frame_step_m: f32,
 }
 
 #[allow(dead_code)]
@@ -1937,7 +2437,18 @@ struct ActivePed {
     spawn_issued: bool,
     configured: bool,
     h128: EntityHandle128,
-    last_task_leg: i32,
+    resolved_start: [f32; 3],
+    resolved_end: [f32; 3],
+    going_to_end: bool,
+    last_reissue_sec: f64,
+    prev_pos: Option<[f32; 3]>,
+    stall_check_pos: Option<[f32; 3]>,
+    stall_check_sec: f64,
+    stall_streak: u32,
+    total_dist_m: f32,
+    max_frame_step_m: f32,
+    flips: u32,
+    reissues: u32,
 }
 
 struct RoadProbeSpec {
@@ -1969,6 +2480,16 @@ struct BenchDirector {
     hero_h128: EntityHandle128,
     hero_ptr: usize,
     hero_seated: bool,
+    hero_route: HeroRoute,
+    hero_ctrl: HeroDriveController,
+    hero_goal_s: f32,
+    hero_drive_goal: [f32; 3],
+    hero_drive_speed: f32,
+    hero_last_reissue_sec: f64,
+    hero_stall_check_sec: f64,
+    hero_stall_check_pos: Option<[f32; 3]>,
+    cam_follow_yaw_deg: f32,
+    cam_follow_prev_t: f64,
     traffic: Vec<ActiveTraffic>,
     peds: Vec<ActivePed>,
     keep_veh_ptrs: Vec<usize>,
@@ -2130,6 +2651,16 @@ fn init_director() -> BenchDirector {
         hero_h128: EntityHandle128::default(),
         hero_ptr: 0,
         hero_seated: false,
+        hero_route: HeroRoute::default(),
+        hero_ctrl: HeroDriveController::default(),
+        hero_goal_s: 0.0,
+        hero_drive_goal: [0.0; 3],
+        hero_drive_speed: 13.0,
+        hero_last_reissue_sec: -10.0,
+        hero_stall_check_sec: 0.0,
+        hero_stall_check_pos: None,
+        cam_follow_yaw_deg: 0.0,
+        cam_follow_prev_t: 0.0,
         traffic: Vec::new(),
         peds: Vec::new(),
         keep_veh_ptrs: Vec::new(),
@@ -2360,13 +2891,15 @@ fn director_tick(base: usize) {
                 d.hero_model_hash = hero_hash;
                 d.hero_slot_idx = 0;
 
+                d.hero_route = HeroRoute::from_waypoints(&scene.hero.waypoints, scene.duration_sec);
+
                 let mut distinct = Vec::new();
                 distinct.push(hero_hash);
                 let mut next_slot = 1usize;
 
                 d.traffic.clear();
-                for tdef in scene.traffic_pool.iter().take(n_traffic) {
-                    if next_slot >= MAX_SPAWN_SLOTS {
+                for (ti, tdef) in scene.traffic_pool.iter().take(n_traffic).enumerate() {
+                    if next_slot + 1 >= MAX_SPAWN_SLOTS {
                         break;
                     }
                     if let Some((mh, _)) = unsafe {
@@ -2381,15 +2914,57 @@ fn director_tick(base: usize) {
                         if !distinct.contains(&mh) {
                             distinct.push(mh);
                         }
+                        let drv_model = civ_peds.get(ti % civ_peds.len().max(1)).copied();
+                        let drv_id = if let Some(dm) = drv_model {
+                            if !distinct.contains(&dm.hash) {
+                                distinct.push(dm.hash);
+                            }
+                            dm.model_id
+                        } else {
+                            0
+                        };
+                        let tw0 = tdef.waypoints[0];
+                        let tyaw = wrap_deg_signed(tw0.yaw_deg).to_radians();
+                        let tdir = [-tyaw.sin(), tyaw.cos()];
+                        let (s_tr, route_tan) = d.hero_route.project_global_with_dir([tw0.x, tw0.y]);
+                        let same_dir = (tdir[0] * route_tan[0] + tdir[1] * route_tan[1]) >= 0.0;
+                        let goal_s = if same_dir { s_tr + 180.0 } else { s_tr - 180.0 };
+                        let drive_goal = d.hero_route.sample_xyz(goal_s);
+                        let drive_speed = if same_dir {
+                            (tw0.speed_mps * 1.15).clamp(11.5, 24.0)
+                        } else {
+                            tw0.speed_mps.clamp(10.0, 22.0)
+                        };
+                        let veh_slot = next_slot;
+                        let drv_slot = next_slot + 1;
+                        next_slot += 2;
                         d.traffic.push(ActiveTraffic {
                             def: tdef.clone(),
                             model_hash: mh,
-                            slot_idx: next_slot,
+                            slot_idx: veh_slot,
                             spawn_issued: false,
                             configured: false,
                             h128: EntityHandle128::default(),
+                            veh_ptr: 0,
+                            driver_model_id: drv_id,
+                            driver_slot_idx: drv_slot,
+                            driver_spawn_issued: false,
+                            driver_configured: false,
+                            driver_h128: EntityHandle128::default(),
+                            driver_ptr: 0,
+                            driver_seated: false,
+                            ai_drive_issued: false,
+                            same_dir,
+                            goal_s,
+                            drive_goal,
+                            drive_speed,
+                            prev_pos: None,
+                            stall_check_pos: None,
+                            stall_check_sec: 0.0,
+                            last_reissue_sec: -10.0,
+                            total_dist_m: 0.0,
+                            max_frame_step_m: 0.0,
                         });
-                        next_slot += 1;
                     }
                 }
 
@@ -2418,7 +2993,18 @@ fn director_tick(base: usize) {
                             spawn_issued: false,
                             configured: false,
                             h128: EntityHandle128::default(),
-                            last_task_leg: -1,
+                            resolved_start: pdef.start,
+                            resolved_end: pdef.end,
+                            going_to_end: true,
+                            last_reissue_sec: -10.0,
+                            prev_pos: None,
+                            stall_check_pos: None,
+                            stall_check_sec: 0.0,
+                            stall_streak: 0,
+                            total_dist_m: 0.0,
+                            max_frame_step_m: 0.0,
+                            flips: 0,
+                            reissues: 0,
                         });
                         next_slot += 1;
                     }
@@ -2481,13 +3067,9 @@ fn director_tick(base: usize) {
                 return;
             }
             d.pool_before_spawn = unsafe { pool_counts(base) };
-            // Spawn hero vehicle at waypoint 0
+            // Spawn hero vehicle grounded on real asphalt/bridge surface (gravity settles tires)
             let w0 = scene.hero.waypoints[0];
-            let z0 = if w0.z <= -100.0 {
-                unsafe { probe_ground_z(base, w0.x, w0.y) }
-            } else {
-                w0.z
-            };
+            let z0 = unsafe { resolve_grounded_vehicle_spawn_z(base, w0.x, w0.y, w0.z) };
             let ok = unsafe {
                 spawn_vehicle_direct(
                     base,
@@ -2523,12 +3105,16 @@ fn director_tick(base: usize) {
                         d.hero_seated = seat_local_player_in_vehicle(base, d.hero_h128);
                         apply_follow_camera(base, scene.hero.waypoints[0].yaw_deg, scene.camera);
                     }
+                    let actual_yaw = unsafe { read_entity_frame(base, d.hero_h128) }
+                        .map_or(f32::NAN, |f| f.yaw_rad().to_degrees());
                     pc_log!(
-                        "[BENCH_V2_HERO_READY] ptr={:#x} h128=({:#x},{:#x}) seated={}",
+                        "[BENCH_V2_HERO_READY] ptr={:#x} h128=({:#x},{:#x}) seated={} want_yaw={:.1}deg actual_yaw={:.1}deg",
                         d.hero_ptr,
                         d.hero_h128.lo,
                         d.hero_h128.hi,
-                        d.hero_seated
+                        d.hero_seated,
+                        scene.hero.waypoints[0].yaw_deg,
+                        actual_yaw
                     );
                     d.spawn_started_at = Some(Instant::now());
                     d.phase = BenchPhase::SpawnActors;
@@ -2549,18 +3135,14 @@ fn director_tick(base: usize) {
         }
 
         BenchPhase::SpawnActors => {
-            // Issue traffic & ped spawns in throttled batches (4 veh + 6 ped per tick)
-            let mut veh_budget = 4usize;
+            // Issue grounded traffic vehicles, traffic driver peds & sidewalk peds in throttled batches
+            let mut veh_budget = 6usize;
             for tr in &mut d.traffic {
                 if !tr.spawn_issued && veh_budget > 0 {
                     tr.spawn_issued = true;
                     veh_budget -= 1;
                     let w0 = tr.def.waypoints[0];
-                    let z0 = if w0.z <= -100.0 {
-                        unsafe { probe_ground_z(base, w0.x, w0.y) }
-                    } else {
-                        w0.z
-                    };
+                    let z0 = unsafe { resolve_grounded_vehicle_spawn_z(base, w0.x, w0.y, w0.z) };
                     unsafe {
                         let _ = spawn_vehicle_direct(
                             base,
@@ -2574,7 +3156,26 @@ fn director_tick(base: usize) {
                 }
             }
 
-            let mut ped_budget = 6usize;
+            let mut drv_budget = 8usize;
+            for tr in &mut d.traffic {
+                if !tr.driver_spawn_issued && tr.driver_model_id != 0 && drv_budget > 0 {
+                    tr.driver_spawn_issued = true;
+                    drv_budget -= 1;
+                    let w0 = tr.def.waypoints[0];
+                    let z0 = unsafe { resolve_grounded_vehicle_spawn_z(base, w0.x, w0.y, w0.z) };
+                    unsafe {
+                        let _ = spawn_ped_direct(
+                            base,
+                            tr.driver_slot_idx,
+                            tr.driver_model_id,
+                            [w0.x, w0.y, z0 + 0.8],
+                            w0.yaw_deg,
+                        );
+                    }
+                }
+            }
+
+            let mut ped_budget = 8usize;
             for pd in &mut d.peds {
                 if !pd.spawn_issued && ped_budget > 0 {
                     pd.spawn_issued = true;
@@ -2586,9 +3187,10 @@ fn director_tick(base: usize) {
                 }
             }
 
-            // Collect completed callbacks & configure each newly spawned actor
+            // Collect completed callbacks & configure each newly spawned vehicle + driver + ped
             let mut pending = 0usize;
             let mut spawned_v = 0usize;
+            let mut spawned_d = 0usize;
             let mut spawned_p = 0usize;
             let slots_copy = *spawn_slots().lock();
 
@@ -2600,6 +3202,7 @@ fn director_tick(base: usize) {
                         if !tr.configured {
                             tr.configured = true;
                             tr.h128 = s.h128;
+                            tr.veh_ptr = s.entity_ptr;
                             unsafe {
                                 configure_vehicle_spawned(
                                     base,
@@ -2613,6 +3216,37 @@ fn director_tick(base: usize) {
                     SlotState::Pending | SlotState::Empty => pending += 1,
                     SlotState::Cancelled => {}
                 }
+                if tr.driver_model_id != 0 {
+                    let ds = slots_copy[tr.driver_slot_idx];
+                    match ds.state {
+                        SlotState::Spawned => {
+                            spawned_d += 1;
+                            if !tr.driver_configured {
+                                tr.driver_configured = true;
+                                tr.driver_h128 = ds.h128;
+                                tr.driver_ptr = ds.entity_ptr;
+                                unsafe {
+                                    let _g = ScriptLockGuard::acquire(base);
+                                    let inv_a: unsafe extern "C" fn(*const EntityHandle128, u8) =
+                                        std::mem::transmute(base + RVA_SET_ENTITY_INVINCIBLE_A);
+                                    inv_a(&tr.driver_h128, 1);
+                                }
+                            }
+                            if tr.h128.is_valid() && !tr.driver_seated {
+                                tr.driver_seated = unsafe {
+                                    seat_ped_in_vehicle(
+                                        base,
+                                        tr.driver_h128,
+                                        tr.driver_ptr,
+                                        tr.h128,
+                                    )
+                                };
+                            }
+                        }
+                        SlotState::Pending | SlotState::Empty => pending += 1,
+                        SlotState::Cancelled => {}
+                    }
+                }
             }
 
             for pd in &mut d.peds {
@@ -2623,17 +3257,22 @@ fn director_tick(base: usize) {
                         if !pd.configured {
                             pd.configured = true;
                             pd.h128 = s.h128;
-                            let (p0, yaw0, tgt0) = sample_ped_pingpong(&pd.def, 0.0);
+                            if pd.resolved_start[2] <= -100.0 {
+                                pd.resolved_start[2] = unsafe {
+                                    probe_ground_z(base, pd.resolved_start[0], pd.resolved_start[1])
+                                };
+                            }
+                            if pd.resolved_end[2] <= -100.0 {
+                                pd.resolved_end[2] = unsafe {
+                                    probe_ground_z(base, pd.resolved_end[0], pd.resolved_end[1])
+                                };
+                            }
                             unsafe {
                                 let _g = ScriptLockGuard::acquire(base);
                                 let inv_a: unsafe extern "C" fn(*const EntityHandle128, u8) =
                                     std::mem::transmute(base + RVA_SET_ENTITY_INVINCIBLE_A);
                                 inv_a(&pd.h128, 1);
                             }
-                            unsafe {
-                                drive_ped_step(base, pd.h128, p0, yaw0, tgt0, pd.def.speed_mps, true);
-                            }
-                            pd.last_task_leg = 0;
                         }
                     }
                     SlotState::Pending | SlotState::Empty => pending += 1,
@@ -2641,11 +3280,16 @@ fn director_tick(base: usize) {
                 }
             }
 
-            // Keep hero stationary at waypoint 0 & poll/retry driver-seat warp while waiting for actors
-            let hero_p0 = stationary_pose(sample_waypoints(&scene.hero.waypoints, 0.0));
+            // Hold hero handbrake (`RB = 0x800`) via native pad input while real gravity settles
+            // all 4 tires & suspension onto the asphalt (ZERO `SET_ENTITY_COORDS`!).
+            pc_input::set_bench_pad_override(Some(PcGamepadState {
+                buttons: 0x800,
+                ..Default::default()
+            }));
             unsafe {
-                drive_vehicle_pose(base, d.hero_h128, hero_p0, scene.hero.lights_on);
-                apply_follow_camera(base, hero_p0.yaw_deg, scene.camera);
+                let yaw0 = read_entity_frame(base, d.hero_h128)
+                    .map_or(scene.hero.waypoints[0].yaw_deg, |f| f.yaw_rad().to_degrees());
+                apply_follow_camera(base, yaw0, scene.camera);
                 if !d.hero_seated {
                     if is_local_player_seated(base) {
                         d.hero_seated = true;
@@ -2663,16 +3307,20 @@ fn director_tick(base: usize) {
                 .spawn_started_at
                 .map_or(0.0, |t| t.elapsed().as_secs_f64());
             if pending == 0 || elapsed >= SPAWN_WAIT_TIMEOUT_SEC {
-                // One more ambient sweep excluding our hero & spawned actors
+                // One more ambient sweep excluding our hero, traffic cars, traffic drivers & sidewalk peds
                 let mut keep_v = Vec::with_capacity(1 + d.traffic.len());
                 keep_v.push(d.hero_ptr);
                 for tr in &d.traffic {
-                    let s = slots_copy[tr.slot_idx];
-                    if s.entity_ptr != 0 {
-                        keep_v.push(s.entity_ptr);
+                    if tr.veh_ptr != 0 {
+                        keep_v.push(tr.veh_ptr);
                     }
                 }
-                let mut keep_p = Vec::with_capacity(d.peds.len());
+                let mut keep_p = Vec::with_capacity(d.peds.len() + d.traffic.len());
+                for tr in &d.traffic {
+                    if tr.driver_ptr != 0 {
+                        keep_p.push(tr.driver_ptr);
+                    }
+                }
                 for pd in &d.peds {
                     let s = slots_copy[pd.slot_idx];
                     if s.entity_ptr != 0 {
@@ -2682,16 +3330,71 @@ fn director_tick(base: usize) {
                 let (cv2, cp2) = unsafe { clear_ambient_entities(base, &keep_v, &keep_p) };
                 d.keep_veh_ptrs = keep_v;
                 d.keep_ped_ptrs = keep_p;
+
+                // Start all seated traffic cars driving via native `TASK_VEHICLE_DRIVE_TO_COORD`
+                let mut traffic_ai_issued = 0usize;
+                for tr in &mut d.traffic {
+                    if tr.h128.is_valid() && tr.driver_h128.is_valid() {
+                        if !tr.driver_seated {
+                            tr.driver_seated = unsafe {
+                                seat_ped_in_vehicle(base, tr.driver_h128, tr.driver_ptr, tr.h128)
+                            };
+                        }
+                        if tr.driver_seated {
+                            if unsafe {
+                                issue_vehicle_ai_drive(
+                                    base,
+                                    tr.driver_h128,
+                                    tr.h128,
+                                    tr.drive_goal,
+                                    tr.drive_speed,
+                                    TRAFFIC_DRIVING_FLAGS,
+                                )
+                            } {
+                                tr.ai_drive_issued = true;
+                                traffic_ai_issued += 1;
+                            }
+                        }
+                    }
+                }
+
+                // Start all spawned sidewalk peds walking via native `TASK_FOLLOW_NAV_MESH_TO_COORD`
+                let mut walk_issued = 0usize;
+                for pd in &mut d.peds {
+                    if pd.h128.is_valid() {
+                        pd.going_to_end = true;
+                        pd.last_reissue_sec = -POST_SPAWN_SETTLE_SEC;
+                        pd.stall_streak = 0;
+                        pd.total_dist_m = 0.0;
+                        pd.max_frame_step_m = 0.0;
+                        pd.flips = 0;
+                        pd.reissues = 0;
+                        if unsafe {
+                            issue_ped_navmesh_walk(
+                                base,
+                                pd.h128,
+                                pd.resolved_end,
+                                pd.def.speed_mps,
+                            )
+                        } {
+                            walk_issued += 1;
+                        }
+                    }
+                }
                 pc_log!(
-                    "[BENCH_V2_ACTORS_READY] spawned_veh={}/{} spawned_ped={}/{} pending={} elapsed={:.2}s post_clear=({},{})",
+                    "[BENCH_V2_ACTORS_READY] spawned_veh={}/{} spawned_drv={}/{} spawned_ped={}/{} pending={} elapsed={:.2}s post_clear=({},{}) traffic_ai_issued={} ped_walk_issued={}",
                     spawned_v,
+                    d.traffic.len(),
+                    spawned_d,
                     d.traffic.len(),
                     spawned_p,
                     d.peds.len(),
                     pending,
                     elapsed,
                     cv2,
-                    cp2
+                    cp2,
+                    traffic_ai_issued,
+                    walk_issued
                 );
                 d.post_spawn_at = Some(Instant::now());
                 d.phase = BenchPhase::PostSpawnSettle;
@@ -2699,7 +3402,11 @@ fn director_tick(base: usize) {
         }
 
         BenchPhase::PostSpawnSettle => {
-            let hero_p0 = stationary_pose(sample_waypoints(&scene.hero.waypoints, 0.0));
+            // Keep hero handbrake engaged while suspension settles & traffic starts rolling naturally
+            pc_input::set_bench_pad_override(Some(PcGamepadState {
+                buttons: 0x800,
+                ..Default::default()
+            }));
             unsafe {
                 if !d.hero_seated {
                     if is_local_player_seated(base) {
@@ -2712,13 +3419,31 @@ fn director_tick(base: usize) {
                         }
                     }
                 }
-                drive_vehicle_pose(base, d.hero_h128, hero_p0, scene.hero.lights_on);
-                apply_follow_camera(base, hero_p0.yaw_deg, scene.camera);
+                let yaw0 = read_entity_frame(base, d.hero_h128)
+                    .map_or(scene.hero.waypoints[0].yaw_deg, |f| f.yaw_rad().to_degrees());
+                apply_follow_camera(base, yaw0, scene.camera);
             }
-            for tr in &d.traffic {
-                if tr.h128.is_valid() {
-                    let p0 = stationary_pose(sample_waypoints(&tr.def.waypoints, 0.0));
-                    unsafe { drive_vehicle_pose(base, tr.h128, p0, tr.def.lights_on) };
+            for tr in &mut d.traffic {
+                if tr.h128.is_valid() && tr.driver_h128.is_valid() && !tr.ai_drive_issued {
+                    if !tr.driver_seated {
+                        tr.driver_seated = unsafe {
+                            seat_ped_in_vehicle(base, tr.driver_h128, tr.driver_ptr, tr.h128)
+                        };
+                    }
+                    if tr.driver_seated
+                        && unsafe {
+                            issue_vehicle_ai_drive(
+                                base,
+                                tr.driver_h128,
+                                tr.h128,
+                                tr.drive_goal,
+                                tr.drive_speed,
+                                TRAFFIC_DRIVING_FLAGS,
+                            )
+                        }
+                    {
+                        tr.ai_drive_issued = true;
+                    }
                 }
             }
             let settle_elapsed = d
@@ -2727,7 +3452,54 @@ fn director_tick(base: usize) {
             let ready_to_start = (settle_elapsed >= POST_SPAWN_SETTLE_SEC && d.hero_seated)
                 || settle_elapsed >= HERO_SEAT_MAX_WAIT_SEC;
             if ready_to_start {
+                // Release setup handbrake so RAGE9's native AI driving task has clean, uncontested control
+                pc_input::set_bench_pad_override(None);
                 d.hero_seated = unsafe { is_local_player_seated(base) };
+                let hero_f0 = unsafe { read_entity_frame(base, d.hero_h128) };
+                d.hero_ctrl.reset(
+                    hero_f0.map(|f| f.pos),
+                    hero_f0.map(|f| f.yaw_rad()),
+                );
+                d.hero_goal_s = 90.0f32.min(d.hero_route.total_len.max(90.0));
+                d.hero_drive_goal = d.hero_route.sample_xyz(d.hero_goal_s);
+                d.hero_drive_speed = d.hero_route.mean_speed_mps.clamp(11.0, 24.0);
+                d.hero_last_reissue_sec = 0.0;
+                d.hero_stall_check_sec = 0.0;
+                d.hero_stall_check_pos = hero_f0.map(|f| f.pos);
+                d.cam_follow_yaw_deg = hero_f0
+                    .map_or(scene.hero.waypoints[0].yaw_deg, |f| f.yaw_rad().to_degrees());
+                d.cam_follow_prev_t = 0.0;
+                let hero_ai_ok = unsafe {
+                    issue_hero_ai_drive(
+                        base,
+                        d.hero_h128,
+                        d.hero_drive_goal,
+                        d.hero_drive_speed,
+                    )
+                };
+                for tr in &mut d.traffic {
+                    if tr.h128.is_valid() {
+                        let cur = unsafe { read_entity_world_pos(base, tr.h128) };
+                        tr.prev_pos = cur;
+                        tr.stall_check_pos = cur;
+                        tr.stall_check_sec = 0.0;
+                        tr.last_reissue_sec = -1.0;
+                        tr.total_dist_m = 0.0;
+                        tr.max_frame_step_m = 0.0;
+                    }
+                }
+                // Baseline ped positions at exact t=0.000s for smooth-motion telemetry
+                for pd in &mut d.peds {
+                    if pd.h128.is_valid() {
+                        let cur = unsafe { read_entity_world_pos(base, pd.h128) };
+                        pd.prev_pos = cur;
+                        pd.stall_check_pos = cur;
+                        pd.stall_check_sec = 0.0;
+                        pd.last_reissue_sec = -1.0;
+                        pd.total_dist_m = 0.0;
+                        pd.max_frame_step_m = 0.0;
+                    }
+                }
                 d.run_started_at = Some(Instant::now());
                 d.checkpoints_logged = [false; 3];
                 d.phase = BenchPhase::Running;
@@ -2735,11 +3507,12 @@ fn director_tick(base: usize) {
                 // and checkpoint PNG captures (`GTA6_CAP_AFTER_SETTLE_SEC=5,15,25`) to t = 0.000s!
                 diag_teleport::notify_native_teleport_settled_pub();
                 pc_log!(
-                    "[BENCH_V2_START] scene='{}' intensity={} duration={:.1}s hero_seated={}",
+                    "[BENCH_V2_START] scene='{}' intensity={} duration={:.1}s hero_seated={} hero_ai_issued={} mode=real_physics_ai",
                     scene.scene_id,
                     d.intensity.as_str(),
                     scene.duration_sec,
-                    d.hero_seated
+                    d.hero_seated,
+                    hero_ai_ok
                 );
             }
         }
@@ -2756,45 +3529,197 @@ fn director_tick(base: usize) {
                 }
             }
 
-            // 2. Drive hero car along exact wall-clock spline
-            let hero_pose = sample_waypoints(&scene.hero.waypoints, t_clamped);
-            unsafe {
-                drive_vehicle_pose(base, d.hero_h128, hero_pose, scene.hero.lights_on);
-                apply_follow_camera(base, hero_pose.yaw_deg, scene.camera);
-            }
-
-            // 2. Drive all active fixed traffic cars along exact wall-clock splines
+            // 2. Supervise AI-driven grounded traffic cars (ZERO `SET_ENTITY_COORDS`!)
             let mut live_v = 0usize;
-            for tr in &d.traffic {
-                if tr.h128.is_valid() {
-                    let pose = sample_waypoints(&tr.def.waypoints, t_clamped);
-                    unsafe { drive_vehicle_pose(base, tr.h128, pose, tr.def.lights_on) };
-                    live_v += 1;
+            let dr_tr = &mut *d;
+            let hero_route_ref = &dr_tr.hero_route;
+            for tr in &mut dr_tr.traffic {
+                if !tr.h128.is_valid() {
+                    continue;
+                }
+                let Some(cur) = (unsafe { read_entity_world_pos(base, tr.h128) }) else {
+                    continue;
+                };
+                live_v += 1;
+                if let Some(prev) = tr.prev_pos {
+                    let step = ((cur[0] - prev[0]).powi(2) + (cur[1] - prev[1]).powi(2)).sqrt();
+                    tr.total_dist_m += step;
+                    if step > tr.max_frame_step_m {
+                        tr.max_frame_step_m = step;
+                    }
+                }
+                tr.prev_pos = Some(cur);
+
+                if tr.driver_h128.is_valid() && tr.driver_seated {
+                    let dist_goal = ((cur[0] - tr.drive_goal[0]).powi(2)
+                        + (cur[1] - tr.drive_goal[1]).powi(2))
+                    .sqrt();
+                    if dist_goal <= 60.0 && (t_clamped - tr.last_reissue_sec) >= 2.0 {
+                        // Advance destination another 180m smoothly along the curved corridor
+                        tr.goal_s += if tr.same_dir { 180.0 } else { -180.0 };
+                        tr.drive_goal = hero_route_ref.sample_xyz(tr.goal_s);
+                        tr.last_reissue_sec = t_clamped;
+                        unsafe {
+                            let _ = issue_vehicle_ai_drive(
+                                base,
+                                tr.driver_h128,
+                                tr.h128,
+                                tr.drive_goal,
+                                tr.drive_speed,
+                                TRAFFIC_DRIVING_FLAGS,
+                            );
+                        }
+                    } else if (t_clamped - tr.stall_check_sec) >= 3.0 {
+                        let moved = tr.stall_check_pos.map_or(0.0, |p0| {
+                            ((cur[0] - p0[0]).powi(2) + (cur[1] - p0[1]).powi(2)).sqrt()
+                        });
+                        tr.stall_check_pos = Some(cur);
+                        tr.stall_check_sec = t_clamped;
+                        if moved < 0.5 && (t_clamped - tr.last_reissue_sec) >= 3.0 {
+                            tr.last_reissue_sec = t_clamped;
+                            unsafe {
+                                let _ = issue_vehicle_ai_drive(
+                                    base,
+                                    tr.driver_h128,
+                                    tr.h128,
+                                    tr.drive_goal,
+                                    tr.drive_speed,
+                                    TRAFFIC_DRIVING_FLAGS,
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
-            // 3. Advance sidewalk peds along deterministic ping-pong tracks
+            // 3. Supervise hero car driven by 100% real RAGE9 physics + native `TASK_VEHICLE_DRIVE_TO_COORD`
+            //    along the route corridor (real lane discipline, obstacle avoidance, suspension & native chase cam;
+            //    ZERO `SET_ENTITY_COORDS`!).
+            let hero_pose = sample_waypoints(&scene.hero.waypoints, t_clamped);
+            let hero_frame_opt = unsafe { read_entity_frame(base, d.hero_h128) };
+            if let Some(hf) = hero_frame_opt {
+                let dr = &mut *d;
+                dr.hero_ctrl.observe(&dr.hero_route, hf, t_clamped);
+                // Smooth critically-damped chase camera behind the real-physics hero car so 90° turns
+                // never leave the camera staring sideways while keeping natural cornering swing.
+                let cam_dt = (t_clamped - dr.cam_follow_prev_t).clamp(0.001, 0.10) as f32;
+                dr.cam_follow_prev_t = t_clamped;
+                let car_yaw_deg = hf.yaw_rad().to_degrees();
+                let yaw_err = wrap_deg_signed(car_yaw_deg - dr.cam_follow_yaw_deg);
+                let alpha = 1.0 - (-cam_dt * 4.5).exp();
+                dr.cam_follow_yaw_deg = wrap_deg_signed(dr.cam_follow_yaw_deg + yaw_err * alpha);
+                unsafe {
+                    apply_follow_camera(base, dr.cam_follow_yaw_deg, scene.camera);
+                }
+
+                let dist_goal = ((hf.pos[0] - dr.hero_drive_goal[0]).powi(2)
+                    + (hf.pos[1] - dr.hero_drive_goal[1]).powi(2))
+                .sqrt();
+                if (dist_goal <= 55.0 || dr.hero_ctrl.s_cur + 55.0 >= dr.hero_goal_s)
+                    && (t_clamped - dr.hero_last_reissue_sec) >= 1.5
+                {
+                    dr.hero_goal_s += 90.0;
+                    dr.hero_drive_goal = dr.hero_route.sample_xyz(dr.hero_goal_s);
+                    dr.hero_last_reissue_sec = t_clamped;
+                    unsafe {
+                        let _ = issue_hero_ai_drive(
+                            base,
+                            dr.hero_h128,
+                            dr.hero_drive_goal,
+                            dr.hero_drive_speed,
+                        );
+                    }
+                } else if (t_clamped - dr.hero_stall_check_sec) >= 3.0 {
+                    let moved = dr.hero_stall_check_pos.map_or(0.0, |p0| {
+                        ((hf.pos[0] - p0[0]).powi(2) + (hf.pos[1] - p0[1]).powi(2)).sqrt()
+                    });
+                    dr.hero_stall_check_pos = Some(hf.pos);
+                    dr.hero_stall_check_sec = t_clamped;
+                    if moved < 0.8 && (t_clamped - dr.hero_last_reissue_sec) >= 3.0 {
+                        dr.hero_last_reissue_sec = t_clamped;
+                        unsafe {
+                            let _ = issue_hero_ai_drive(
+                                base,
+                                dr.hero_h128,
+                                dr.hero_drive_goal,
+                                dr.hero_drive_speed,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3. Supervise sidewalk peds driven purely by native `TASK_FOLLOW_NAV_MESH_TO_COORD`
+            //    (zero `SET_ENTITY_COORDS` teleporting: smooth native skeletal locomotion; only
+            //    flip target on arrival or gently reissue walk task if stalled).
             let mut live_p = 0usize;
             for pd in &mut d.peds {
-                if pd.h128.is_valid() {
-                    let (pos, yaw, tgt) = sample_ped_pingpong(&pd.def, t_clamped);
-                    let dx = pd.def.end[0] - pd.def.start[0];
-                    let dy = pd.def.end[1] - pd.def.start[1];
-                    let dist = (dx * dx + dy * dy).sqrt().max(0.25);
-                    let leg_sec = (dist / pd.def.speed_mps.clamp(0.4, 4.0)) as f64;
-                    let cur_leg = if leg_sec > 0.0 {
-                        (t_clamped / leg_sec) as i32
+                if !pd.h128.is_valid() {
+                    continue;
+                }
+                let Some(cur) = (unsafe { read_entity_world_pos(base, pd.h128) }) else {
+                    continue;
+                };
+                live_p += 1;
+                if let Some(prev) = pd.prev_pos {
+                    let step = ((cur[0] - prev[0]).powi(2) + (cur[1] - prev[1]).powi(2)).sqrt();
+                    pd.total_dist_m += step;
+                    if step > pd.max_frame_step_m {
+                        pd.max_frame_step_m = step;
+                    }
+                }
+                pd.prev_pos = Some(cur);
+
+                let goal = if pd.going_to_end {
+                    pd.resolved_end
+                } else {
+                    pd.resolved_start
+                };
+                let dist_goal = ((cur[0] - goal[0]).powi(2) + (cur[1] - goal[1]).powi(2)).sqrt();
+                if dist_goal <= PED_GOAL_FLIP_RADIUS_M && (t_clamped - pd.last_reissue_sec) >= 1.0 {
+                    pd.going_to_end = !pd.going_to_end;
+                    let new_goal = if pd.going_to_end {
+                        pd.resolved_end
                     } else {
-                        0
+                        pd.resolved_start
                     };
-                    let reissue = cur_leg != pd.last_task_leg;
-                    if reissue {
-                        pd.last_task_leg = cur_leg;
-                    }
+                    pd.flips += 1;
+                    pd.stall_streak = 0;
+                    pd.last_reissue_sec = t_clamped;
+                    pd.stall_check_pos = Some(cur);
+                    pd.stall_check_sec = t_clamped;
                     unsafe {
-                        drive_ped_step(base, pd.h128, pos, yaw, tgt, pd.def.speed_mps, reissue);
+                        let _ = issue_ped_navmesh_walk(base, pd.h128, new_goal, pd.def.speed_mps);
                     }
-                    live_p += 1;
+                } else if (t_clamped - pd.stall_check_sec) >= PED_STALL_CHECK_SEC {
+                    let moved = pd.stall_check_pos.map_or(0.0, |p0| {
+                        ((cur[0] - p0[0]).powi(2) + (cur[1] - p0[1]).powi(2)).sqrt()
+                    });
+                    pd.stall_check_pos = Some(cur);
+                    pd.stall_check_sec = t_clamped;
+                    if moved < PED_STALL_MIN_MOVE_M
+                        && (t_clamped - pd.last_reissue_sec) >= PED_REISSUE_COOLDOWN_SEC
+                    {
+                        pd.stall_streak += 1;
+                        if pd.stall_streak >= 2 {
+                            pd.going_to_end = !pd.going_to_end;
+                            pd.stall_streak = 0;
+                            pd.flips += 1;
+                        }
+                        let new_goal = if pd.going_to_end {
+                            pd.resolved_end
+                        } else {
+                            pd.resolved_start
+                        };
+                        pd.reissues += 1;
+                        pd.last_reissue_sec = t_clamped;
+                        unsafe {
+                            let _ =
+                                issue_ped_navmesh_walk(base, pd.h128, new_goal, pd.def.speed_mps);
+                        }
+                    } else if moved >= PED_STALL_MIN_MOVE_M {
+                        pd.stall_streak = 0;
+                    }
                 }
             }
 
@@ -2830,13 +3755,117 @@ fn director_tick(base: usize) {
                         pools.1,
                         in_veh
                     );
+                    let mut moved_peds = 0usize;
+                    let mut dist_sum = 0.0f32;
+                    let mut max_step = 0.0f32;
+                    let mut total_flips = 0u32;
+                    let mut total_reissues = 0u32;
+                    for pd in &d.peds {
+                        if pd.h128.is_valid() {
+                            if pd.total_dist_m >= 0.5 {
+                                moved_peds += 1;
+                            }
+                            dist_sum += pd.total_dist_m;
+                            if pd.max_frame_step_m > max_step {
+                                max_step = pd.max_frame_step_m;
+                            }
+                            total_flips += pd.flips;
+                            total_reissues += pd.reissues;
+                        }
+                    }
+                    let avg_dist = if live_p > 0 {
+                        dist_sum / (live_p as f32)
+                    } else {
+                        0.0
+                    };
+                    pc_log!(
+                        "[BENCH_V2_PED_MOTION] scene='{}' ckpt={:.0}s live={} moved={}/{} avg_dist={:.2}m max_step={:.4}m teleports=0 flips={} reissues={}",
+                        scene.scene_id,
+                        cs,
+                        live_p,
+                        moved_peds,
+                        live_p,
+                        avg_dist,
+                        max_step,
+                        total_flips,
+                        total_reissues
+                    );
+                    let hero_gz = if actual[0].is_finite() {
+                        unsafe { probe_ground_z(base, actual[0], actual[1]) }
+                    } else {
+                        f32::NAN
+                    };
+                    let hero_z_gap = actual[2] - hero_gz;
+                    let (pitch_deg, roll_deg) = hero_frame_opt
+                        .map_or((0.0, 0.0), |f| (f.pitch_deg(), f.roll_deg()));
+                    let mut tr_moved = 0usize;
+                    let mut tr_seated = 0usize;
+                    let mut tr_dist_sum = 0.0f32;
+                    let mut tr_max_step = 0.0f32;
+                    let mut tr_max_gap = 0.0f32;
+                    for tr in &d.traffic {
+                        if tr.h128.is_valid() {
+                            if tr.driver_seated {
+                                tr_seated += 1;
+                            }
+                            if tr.total_dist_m >= 1.5 {
+                                tr_moved += 1;
+                            }
+                            tr_dist_sum += tr.total_dist_m;
+                            if tr.max_frame_step_m > tr_max_step {
+                                tr_max_step = tr.max_frame_step_m;
+                            }
+                            if let Some(tp) = tr.prev_pos {
+                                let tgz = unsafe { probe_ground_z(base, tp[0], tp[1]) };
+                                if tgz > -90.0 {
+                                    let gap = (tp[2] - tgz).abs();
+                                    if gap > tr_max_gap {
+                                        tr_max_gap = gap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let tr_avg_dist = if live_v > 0 {
+                        tr_dist_sum / (live_v as f32)
+                    } else {
+                        0.0
+                    };
+                    let s_ref = ((t / scene.duration_sec.max(1.0)).clamp(0.0, 1.0) as f32)
+                        * d.hero_route.total_len;
+                    pc_log!(
+                        "[BENCH_V2_VEHICLE_MOTION] scene='{}' ckpt={:.0}s hero_s={:.1}/{:.1}m goal_s={:.0}m total_dist={:.1}m lat_err={:.2}m spd={:.1}mps pitch={:+.2}deg roll={:+.2}deg z_above_gz={:+.3}m hero_max_step={:.3}m traffic_moved={}/{} drv_seated={}/{} tr_avg_dist={:.1}m tr_max_step={:.3}m tr_max_gz_off={:.3}m teleports=0",
+                        scene.scene_id,
+                        cs,
+                        d.hero_ctrl.s_cur,
+                        s_ref,
+                        d.hero_goal_s,
+                        d.hero_ctrl.total_dist_m,
+                        d.hero_ctrl.lat_err_m,
+                        d.hero_ctrl.speed_mps,
+                        pitch_deg,
+                        roll_deg,
+                        hero_z_gap,
+                        d.hero_ctrl.max_frame_step_m,
+                        tr_moved,
+                        live_v,
+                        tr_seated,
+                        live_v,
+                        tr_avg_dist,
+                        tr_max_step,
+                        tr_max_gap
+                    );
                 }
             }
 
             // 5. Transition to clean teardown once duration finishes
             if t >= scene.duration_sec {
+                pc_input::set_bench_pad_override(None);
                 for tr in &d.traffic {
-                    unsafe { delete_spawned_vehicle(base, tr.h128) };
+                    unsafe {
+                        delete_spawned_ped(base, tr.driver_h128);
+                        delete_spawned_vehicle(base, tr.h128);
+                    }
                 }
                 for pd in &d.peds {
                     unsafe { delete_spawned_ped(base, pd.h128) };
@@ -3045,5 +4074,72 @@ mod tests {
         assert_eq!(joaat32("pause_menu"), 0x01c4_6ad2);
         assert_eq!(joaat32("shop_menu"), 0x4ce0_2008);
         assert_eq!(joaat32("TEMPESTA"), joaat32("tempesta"));
+    }
+
+    #[test]
+    fn navmesh_params_abi_layout_exact() {
+        assert_eq!(std::mem::size_of::<NavMeshToCoordParams>(), 32);
+        assert_eq!(std::mem::align_of::<NavMeshToCoordParams>(), 32);
+        assert_eq!(std::mem::offset_of!(NavMeshToCoordParams, target), 0x00);
+        assert_eq!(std::mem::offset_of!(NavMeshToCoordParams, move_blend_ratio), 0x10);
+        assert_eq!(std::mem::offset_of!(NavMeshToCoordParams, timeout_ms), 0x14);
+        assert_eq!(std::mem::offset_of!(NavMeshToCoordParams, stopping_range), 0x18);
+        assert_eq!(std::mem::offset_of!(NavMeshToCoordParams, final_heading), 0x1c);
+    }
+
+    #[test]
+    fn ped_move_blend_ratio_maps_sidewalk_speeds_to_walk_gait() {
+        // 1.25..1.65 m/s sidewalk speeds map cleanly into natural walk/brisk-walk range [0.95..1.35]
+        assert!((ped_move_blend_ratio(1.25) - 0.95).abs() < 1e-4);
+        assert!(ped_move_blend_ratio(1.45) > 1.0 && ped_move_blend_ratio(1.45) < 1.2);
+        assert!(ped_move_blend_ratio(1.65) > 1.2 && ped_move_blend_ratio(1.65) <= 1.35);
+        assert!(ped_move_blend_ratio(2.5) > 1.5 && ped_move_blend_ratio(2.5) <= 2.5);
+    }
+
+    #[test]
+    fn grounded_vehicle_z_strips_air_hover_and_preserves_elevated_bridges() {
+        // Flat street: real ground 2.40, old JSON had baked +0.66 hover -> drops to 2.55 (gz + 0.15)
+        assert!((choose_grounded_vehicle_z(2.40, 3.30) - 2.55).abs() < 1e-4);
+        // Elevated bridge where ground probe missed deck (gz=0.50, deck json_z=12.45) -> keeps bridge deck 12.00
+        assert!((choose_grounded_vehicle_z(0.50, 12.45) - 12.00).abs() < 1e-4);
+        // Street underneath an overhead highway overpass (probed_gz=21.2 hit overpass roof, street json_z=2.85) -> keeps street 2.40
+        assert!((choose_grounded_vehicle_z(21.20, 2.85) - 2.40).abs() < 1e-4);
+        // Invalid probe (-200.0) -> falls back to json_z - 0.45
+        assert!((choose_grounded_vehicle_z(-200.0, 3.45) - 3.00).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pure_pursuit_hero_controller_steers_toward_route_and_never_reverses_when_stopped() {
+        let sc = parse_scene_json(SAMPLE_JSON).unwrap();
+        let route = HeroRoute::from_waypoints(&sc.hero.waypoints, sc.duration_sec);
+        assert!((route.total_len - 390.0).abs() < 1.0);
+
+        // Vehicle facing North (+Y), shifted 3m LEFT of centerline (-X): target is to our RIGHT => steer > 0
+        let mut ctrl = HeroDriveController::default();
+        let frame_left = EntityFrame {
+            pos: [-490.5, 25.0, 2.5],
+            right: [1.0, 0.0, 0.0],
+            fwd: [0.0, 1.0, 0.0],
+        };
+        ctrl.reset(Some(frame_left.pos), Some(frame_left.yaw_rad()));
+        let gp_r = ctrl.update(&route, frame_left, 0.05, 30.0, None);
+        assert!(gp_r.left_thumb_x > 0.05, "expected right steer, got {}", gp_r.left_thumb_x);
+        assert!(gp_r.right_trigger > 0.2, "expected positive throttle, got {}", gp_r.right_trigger);
+        assert_eq!(gp_r.left_trigger, 0.0, "must never press LT brake/reverse from standstill");
+
+        // Vehicle shifted 3m RIGHT of centerline (+X): target is to our LEFT => steer < 0
+        let mut ctrl2 = HeroDriveController::default();
+        let frame_right = EntityFrame {
+            pos: [-484.5, 25.0, 2.5],
+            right: [1.0, 0.0, 0.0],
+            fwd: [0.0, 1.0, 0.0],
+        };
+        ctrl2.reset(Some(frame_right.pos), Some(frame_right.yaw_rad()));
+        let gp_l = ctrl2.update(&route, frame_right, 0.05, 30.0, None);
+        assert!(gp_l.left_thumb_x < -0.05, "expected left steer, got {}", gp_l.left_thumb_x);
+
+        // Adaptive cruise control slows down when a traffic car is 7m directly ahead
+        let gp_acc = ctrl.update(&route, frame_left, 0.10, 30.0, Some(7.0));
+        assert!(gp_acc.right_trigger < gp_r.right_trigger);
     }
 }

@@ -87,6 +87,9 @@ const RVA_CAM_GET_RENDERED_FRAME: usize = 0x0520_bd90;
 const RVA_SUBCTX_FLUSH_BARRIERS: usize = 0x04e3_4010;
 const RVA_SUBCTX_ENSURE_CL: usize = 0x0018_8430;
 const RVA_CTX_RESTORE_STATE: usize = 0x04e8_a9e0;
+const RVA_RAGE_POOL_COUNT: usize = 0x0a94_3ab8;
+const RVA_RAGE_TRANSITION_IMG: usize = 0x04db_ce00;
+const RAGE_STATE_GFX_COPY_SOURCE: u16 = 0x0118;
 const RVA_PAUSED_A_FLAG: usize = 0x0abb_e2e0;
 const RVA_PAUSED_B_FLAG: usize = 0x0abb_e2e1;
 const RVA_IS_SCREEN_FADED_OUT: usize = 0x04f8_62f0;
@@ -94,7 +97,19 @@ const RVA_UI_HUD_MGR: usize = 0x0999_abd8;
 const RVA_UI_COMP_IS_OPEN: usize = 0x0006_e5d0;
 const RVA_UI_COMP_IS_VISIBLE: usize = 0x000e_87b0;
 const HASH_UI_PAUSE_MENU: u32 = 0x01c4_6ad2;
-const HASH_UI_SETTINGS_MENU: u32 = 0xa9f7_aa87;
+const HASH_UI_SETTINGS_MENU_LEGACY: u32 = 0xa9f7_aa87;
+const HASH_UI_SETTINGS_MENU: u32 = 0x7241_7e17;
+const HASH_UI_PAUSE_APP_ALT: u32 = 0xbaab_6434;
+const HASH_UI_MAP: u32 = 0x8646_b488;
+const HASH_UI_SHOP_MENU: u32 = 0x4ce0_2008;
+const FG_PAUSE_UI_HASHES: [u32; 6] = [
+    HASH_UI_PAUSE_MENU,
+    HASH_UI_SETTINGS_MENU_LEGACY,
+    HASH_UI_SETTINGS_MENU,
+    HASH_UI_PAUSE_APP_ALT,
+    HASH_UI_MAP,
+    HASH_UI_SHOP_MENU,
+];
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -692,14 +707,16 @@ const FFX_FG_PROBE_HEAP_LARGE: u32 = 475_136;
 /// Synchronously drains `Q_DIRECT_0` so all already-submitted Direct command lists (including any
 /// `PrepareV2` or `ffxDispatch(FG)`) finish executing on the GPU before `ffxDestroyContext` frees
 /// D3D12 heaps/resources. MUST be called WITHOUT holding `FG_RUNTIME`!
-fn drain_direct_queue_idle() {
+#[must_use]
+fn drain_direct_queue_idle() -> bool {
     if safety::is_submission_frozen() || device::try_gpu().is_none() {
-        return;
+        return false;
     }
     let fv = device::signal_main_fence();
     if fv > 0 {
-        device::wait_queue_fence_inner(0, fv, false);
+        return device::wait_queue_fence_inner(0, fv, false);
     }
+    true
 }
 
 // Independent FG diagnostics (NEVER mixed into AGENTS.md §4 native frame metrics!)
@@ -1460,8 +1477,8 @@ fn ensure_context_for_dispatch(
                     st.pending_destroy_reason
                 };
                 drop(st);
-                drain_direct_queue_idle();
-                if safety::is_submission_frozen()
+                if !drain_direct_queue_idle()
+                    || safety::is_submission_frozen()
                     || FG_SHUTTING_DOWN.load(Ordering::Acquire)
                     || requested_mode() != FrameGenMode::Fsr3Fg
                 {
@@ -1654,12 +1671,9 @@ unsafe fn read_rage_pause_and_fade(base: usize) -> (bool, bool) {
             unsafe { std::mem::transmute(base + RVA_UI_COMP_IS_OPEN) };
         let is_vis: unsafe extern "C" fn(*mut u8, u32) -> u8 =
             unsafe { std::mem::transmute(base + RVA_UI_COMP_IS_VISIBLE) };
-        ui_pause = unsafe {
-            is_open(mgr, HASH_UI_PAUSE_MENU) != 0
-                || is_vis(mgr, HASH_UI_PAUSE_MENU) != 0
-                || is_open(mgr, HASH_UI_SETTINGS_MENU) != 0
-                || is_vis(mgr, HASH_UI_SETTINGS_MENU) != 0
-        };
+        ui_pause = FG_PAUSE_UI_HASHES
+            .iter()
+            .any(|&h| unsafe { is_open(mgr, h) != 0 || is_vis(mgr, h) != 0 });
     }
 
     let is_faded: unsafe extern "C" fn() -> u8 =
@@ -1712,18 +1726,22 @@ pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
 
 type FnUpscalerDispatch = unsafe extern "C" fn(*mut c_void, *const u8);
 
-unsafe fn image_view_resource(view: *const u8) -> *mut c_void {
+unsafe fn image_view_img_and_resource(view: *const u8) -> (*mut u8, *mut c_void) {
     if view.is_null() {
-        return std::ptr::null_mut();
+        return (std::ptr::null_mut(), std::ptr::null_mut());
     }
     unsafe {
-        let img = *(view.add(0x08) as *const *const u8);
+        let img = *(view.add(0x08) as *const *mut u8);
         if (img as usize) < 0x10000 {
-            std::ptr::null_mut()
+            (std::ptr::null_mut(), std::ptr::null_mut())
         } else {
-            *(img.add(0x20) as *const *mut c_void)
+            (img, *(img.add(0x20) as *const *mut c_void))
         }
     }
+}
+
+unsafe fn image_view_resource(view: *const u8) -> *mut c_void {
+    unsafe { image_view_img_and_resource(view).1 }
 }
 
 unsafe fn rage_open_direct_cl(base: usize, tls0: *mut u8) -> Option<(*mut u8, *mut c_void)> {
@@ -1962,16 +1980,17 @@ unsafe fn xe_after_upscaler(base: usize, params: *const u8, frame: Option<NvFram
     if !(requested_mode().is_xefg()
         && crate::xess::xefg_swapchain_active()
         && frame.interpolate
-        && !frame.tls0.is_null())
+        && !frame.tls0.is_null()
+        && crate::xess::has_active_render_frame())
     {
         crate::xess::end_render_frame(None);
         return;
     }
     let inputs = (|| {
-        let (depth, mv) = unsafe {
+        let ((depth_img, depth), (mv_img, mv)) = unsafe {
             (
-                image_view_resource(*(params.add(0x08) as *const *const u8)),
-                image_view_resource(*(params.add(0x28) as *const *const u8)),
+                image_view_img_and_resource(*(params.add(0x08) as *const *const u8)),
+                image_view_img_and_resource(*(params.add(0x28) as *const *const u8)),
             )
         };
         if depth.is_null() || mv.is_null() {
@@ -1984,23 +2003,121 @@ unsafe fn xe_after_upscaler(base: usize, params: *const u8, frame: Option<NvFram
         if render.0 < 320 || render.1 < 180 || mv_dims != render {
             return None;
         }
+        let sga_ctx = unsafe { *(frame.tls0.add(0x12a8) as *const *mut u8) };
+        if (sga_ctx as usize) < 0x10000 {
+            return None;
+        }
+        // Transition `depth` and `motion_vectors` to `D3D12_BARRIER_LAYOUT_COPY_SOURCE (7)` via
+        // RAGE's own Enhanced Barrier tracker (`0x04db_ce00`, `0x0118`) BEFORE flushing barriers
+        // so `libxess_fg.dll` receives `incoming_state == D3D12_RESOURCE_STATE_COPY_SOURCE (0x800)`
+        // and emits ZERO Legacy `ResourceBarrier` calls on our Enhanced-Barrier RAGE resources
+        // (eliminating RDNA2 HTILE Enhanced+Legacy barrier mixing).
+        let pool_cnt = unsafe { *((base + RVA_RAGE_POOL_COUNT) as *const u16) };
+        let depth_in_pool =
+            unsafe { *(depth_img.add(0x12) as *const u16) }.wrapping_sub(1) < pool_cnt;
+        let mv_in_pool = unsafe { *(mv_img.add(0x12) as *const u16) }.wrapping_sub(1) < pool_cnt;
+        if depth_in_pool || mv_in_pool {
+            let all_sub: [u32; 2] = [0xFFFF_FFFF, 0x0000_FFFF];
+            let queue_bar: unsafe extern "C" fn(*mut u8, u8, *mut u8, *const c_void, u16) =
+                unsafe { std::mem::transmute(base + RVA_RAGE_TRANSITION_IMG) };
+            unsafe {
+                *sga_ctx.add(0x121a4) = 1;
+                if depth_in_pool {
+                    queue_bar(
+                        sga_ctx,
+                        0,
+                        depth_img,
+                        all_sub.as_ptr().cast(),
+                        RAGE_STATE_GFX_COPY_SOURCE,
+                    );
+                }
+                if mv_in_pool {
+                    queue_bar(
+                        sga_ctx,
+                        0,
+                        mv_img,
+                        all_sub.as_ptr().cast(),
+                        RAGE_STATE_GFX_COPY_SOURCE,
+                    );
+                }
+            }
+        }
         let (ctx, cl) = unsafe { rage_open_direct_cl(base, frame.tls0) }?;
-        Some((ctx, depth, mv, render, cl))
+        Some((ctx, depth, mv, depth_in_pool, mv_in_pool, render, cl))
     })();
-    let Some((ctx, depth, motion_vectors, render, command_list)) = inputs else {
+    let Some((ctx, depth, motion_vectors, depth_in_pool, mv_in_pool, render, command_list)) =
+        inputs
+    else {
         crate::xess::end_render_frame(None);
         return;
     };
+    let sr_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    if !depth_in_pool || !mv_in_pool {
+        let cl_md =
+            unsafe { std::mem::ManuallyDrop::new(ID3D12GraphicsCommandList::from_raw(command_list)) };
+        if !depth_in_pool {
+            let res_md =
+                unsafe { std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(depth)) };
+            crate::present::push_transition_barrier(
+                &cl_md,
+                &res_md,
+                sr_state,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                6,
+                7,
+            );
+        }
+        if !mv_in_pool {
+            let res_md =
+                unsafe { std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(motion_vectors)) };
+            crate::present::push_transition_barrier(
+                &cl_md,
+                &res_md,
+                sr_state,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                6,
+                7,
+            );
+        }
+    }
     crate::xess::end_render_frame(Some(crate::xess::XeFgRenderInputs {
         command_list,
         depth,
         motion_vectors,
-        state: (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32,
+        state: D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
         render,
         jitter: frame.jitter,
         interpolate: true,
     }));
+    if !depth_in_pool || !mv_in_pool {
+        let cl_md =
+            unsafe { std::mem::ManuallyDrop::new(ID3D12GraphicsCommandList::from_raw(command_list)) };
+        if !depth_in_pool {
+            let res_md =
+                unsafe { std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(depth)) };
+            crate::present::push_transition_barrier(
+                &cl_md,
+                &res_md,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                sr_state,
+                7,
+                6,
+            );
+        }
+        if !mv_in_pool {
+            let res_md =
+                unsafe { std::mem::ManuallyDrop::new(ID3D12Resource::from_raw(motion_vectors)) };
+            crate::present::push_transition_barrier(
+                &cl_md,
+                &res_md,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                sr_state,
+                7,
+                6,
+            );
+        }
+    }
     unsafe { rage_restore_cl_state(base, ctx) };
 }
 
@@ -2618,8 +2735,7 @@ pub fn poll_deferred_destroy(frame: u64) {
     if !ready {
         return;
     }
-    drain_direct_queue_idle();
-    if safety::is_submission_frozen() {
+    if !drain_direct_queue_idle() || safety::is_submission_frozen() {
         return;
     }
     let mut st = FG_RUNTIME.lock();
@@ -2750,7 +2866,7 @@ pub fn shutdown_and_log_summary(reason: &str) {
     if device::try_gpu().is_some() {
         let has_live = FG_RUNTIME.lock().has_live_resources();
         if has_live {
-            drain_direct_queue_idle();
+            let _ = drain_direct_queue_idle();
             let mut st = FG_RUNTIME.lock();
             if st.has_live_resources() {
                 st.destroy_context_locked(reason);
@@ -3040,5 +3156,21 @@ mod tests {
         // Falls back to display_size only when both RAGE globals are absent.
         let a_disp = resolve_nv_camera_aspect(None, None, (2560, 1600));
         assert!((a_disp - 1.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fg_pause_ui_hashes_cover_modal_menus_shop_and_map() {
+        for required in [
+            0x01c4_6ad2, // HASH_UI_PAUSE_MENU
+            0x7241_7e17, // HASH_UI_SETTINGS_MENU
+            0xbaab_6434, // HASH_UI_PAUSE_APP_ALT
+            0x8646_b488, // HASH_UI_MAP
+            0x4ce0_2008, // HASH_UI_SHOP_MENU
+        ] {
+            assert!(
+                FG_PAUSE_UI_HASHES.contains(&required),
+                "missing modal UI pause hash {required:#010x}"
+            );
+        }
     }
 }

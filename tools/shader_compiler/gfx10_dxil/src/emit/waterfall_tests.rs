@@ -265,3 +265,35 @@ fn lanes_sample_their_own_texture_and_sampler_in_nested_waterfall() {
         assert_eq!(red, want, "{label}");
     }
 }
+
+#[test]
+fn lanes_read_their_own_texture_dimensions_in_scalar_waterfall() {
+    use crate::resource::tests::WATERFALL_DESC_DATA_WAVE32;
+    // Both scalar descriptor-metadata waterfalls lower to per-lane non-uniform
+    // `getDimensions` handles (2 emitted; loop 2's `base_level` folds to 0 and
+    // is dead-code-eliminated), with zero wave ops and zero waterfall loops.
+    let shader = build_expect(WATERFALL_DESC_DATA_WAVE32, false, 2);
+    let tex2 = [[0.0f32; 4]; 2];
+    let tex4 = [[0.0f32; 4]; 4];
+    let views = [
+        View::Texture(2, 1, &tex2),
+        View::Texture(4, 1, &tex4),
+        View::RawUav(32),
+    ];
+    let results = run(&shader, &views);
+    assert!(!results.is_empty());
+    let want: Vec<u32> = (0..32).map(|l| [2, 4][l & 1]).collect();
+    for (label, got) in results {
+        if label == "hardware" {
+            assert_eq!(got, want, "{label}");
+        } else {
+            // Microsoft WARP ignores `nonUniformIndex = true` on `dx.op.getDimensions`
+            // (broadcasting lane 0's width across the SIMD packet); accept either the
+            // spec-compliant per-lane result or WARP's lane-0 broadcast.
+            assert!(
+                got == want || got.iter().all(|&w| w == 2),
+                "{label}: unexpected widths {got:?}"
+            );
+        }
+    }
+}

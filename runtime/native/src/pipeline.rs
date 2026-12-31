@@ -1519,9 +1519,13 @@ pub fn log_world_anchor_pso_snapshot() {
 }
 
 pub fn log_pso_and_com_exit_summary(reason: &str) {
-    // Freeze submissions first on clean exit so background workers & RAGE callers stop touching
-    // native caches while we audit and cleanly release `gta6_native`'s own COM holdings.
+    // Stop OSD telemetry (including AMD ADL2 PMLog queries) and freeze GPU submissions before
+    // draining all registered hardware queues to idle, so COM releases never pull PSOs or
+    // ID3D12PipelineLibrary1 out from under an executing GPU (WDDM 0x141/0x193).
+    crate::osd::shutdown();
     safety::freeze_submissions_for_clean_exit();
+    let gpu_idle =
+        safety::drain_all_registered_queues_bounded(reason, Duration::from_millis(1500));
 
     let bg_pre = BG_DISK_HIT_PRE_ANCHOR.load(Ordering::Relaxed);
     let bg_post = BG_DISK_HIT_POST_ANCHOR.load(Ordering::Relaxed);
@@ -1569,7 +1573,7 @@ pub fn log_pso_and_com_exit_summary(reason: &str) {
     log_topo_audit_summary(reason);
     flush_and_log_target_capture_summary(reason);
     log_com_refcount_audit(&format!("{reason}:PRE_NATIVE_RELEASE"));
-    release_native_pipeline_caches_on_exit(reason);
+    release_native_pipeline_caches_on_exit(reason, gpu_idle);
 }
 
 fn log_com_refcount_audit(reason: &str) {
@@ -1763,9 +1767,20 @@ fn drain_od_lru_for_exit(lru: &mut PsoLruCache, reason: &str, cur_f: u32) -> (u6
 
 /// Cleanly releases ALL `gta6_native`-owned `ID3D12PipelineLibrary1`, `ID3D12PipelineState`, and
 /// `ID3D12RootSignature` COM references at clean process exit (NEVER touching RAGE-owned refs).
-fn release_native_pipeline_caches_on_exit(reason: &str) {
+///
+/// Only runs COM destruction when `gpu_idle == true` (all registered D3D12 queues finished their
+/// submitted work). If the GPU failed to drain within the bounded timeout, skips COM destruction
+/// so we never free live shader/PSO memory out from under a stalled GPU engine.
+fn release_native_pipeline_caches_on_exit(reason: &str, gpu_idle: bool) {
     let t0 = Instant::now();
     create_bg_shutdown_notify();
+    if !gpu_idle {
+        safety::log_line(&format!(
+            "COM_NATIVE_RELEASE_AUDIT[{reason}]: skipped_gpu_not_idle=1 elapsed_ms={:.1}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+        ));
+        return;
+    }
     // `R2-M1` #3 / `D5`: clean window exits (`WM_DESTROY`/`WINDOW_CLOSED`) wait up to 1,500 ms so
     // any in-flight off-RT PSO build can finish and drop its `Arc<PsoDiskLibrary>`, ensuring
     // `remaining_device_refs == 0`; forced exits keep the 400 ms bound to prevent teardown hang.

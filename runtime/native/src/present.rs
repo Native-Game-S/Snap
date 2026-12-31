@@ -718,6 +718,21 @@ struct Anchor3dTracker {
 
 static ANCHOR_3D_TRACKER: OnceLock<Mutex<Anchor3dTracker>> = OnceLock::new();
 
+/// Pure helper deciding whether `SETTLE_AUTO_EXIT` / `ANCHOR_AUTO_EXIT` should defer to
+/// `profile.rs`. When `GTA6_PROFILE=1` and `GTA6_PROF_AUTO_EXIT=1`, `profile.rs` owns exit;
+/// when `GTA6_PROF_AUTO_EXIT=0`, defer ONLY until `profile_report.txt` has been written so
+/// `GTA6_EXIT_AFTER_SETTLE_SEC` still triggers clean frame-boundary exit instead of falling
+/// through to `GTA6_MAX_SECONDS`.
+#[inline]
+pub(crate) fn should_defer_auto_exit_to_profile(
+    prof_enabled: bool,
+    trace_mode: bool,
+    prof_auto_exit: bool,
+    report_written: bool,
+) -> bool {
+    prof_enabled && !trace_mode && (prof_auto_exit || !report_written)
+}
+
 fn record_and_maybe_exit_anchor_3d(frame: u64, wf_cur: u64, rt_disp_now: u64, rtas_now: u64) {
     if wf_cur == 0 {
         return;
@@ -746,7 +761,19 @@ fn record_and_maybe_exit_anchor_3d(frame: u64, wf_cur: u64, rt_disp_now: u64, rt
         secs_since_teleport_settled(),
         teleport_settled_anc_sec(),
     ) {
-        if (!crate::profile::enabled() || crate::profile::trace_mode()) && t_settle >= exit_settle {
+        let prof_defers_exit = should_defer_auto_exit_to_profile(
+            crate::profile::enabled(),
+            crate::profile::trace_mode(),
+            crate::profile::auto_exit_enabled(),
+            crate::profile::report_written(),
+        );
+        if !prof_defers_exit && t_settle >= exit_settle {
+            safety::mark_clean_exit();
+            if !safety::try_claim_clean_exit() {
+                drop(tr);
+                return;
+            }
+            crate::osd::shutdown();
             let (off_s, dur_s) = prof_after_settle_cfg().unwrap_or((2.0, 30.0));
             let w0 = settle_anc + off_s;
             let w1 = w0 + dur_s;
@@ -836,9 +863,21 @@ fn record_and_maybe_exit_anchor_3d(frame: u64, wf_cur: u64, rt_disp_now: u64, rt
     let Some(exit_sec) = anchor_exit_sec() else {
         return;
     };
-    if (crate::profile::enabled() && !crate::profile::trace_mode()) || t_anc < exit_sec {
+    let prof_defers_exit = should_defer_auto_exit_to_profile(
+        crate::profile::enabled(),
+        crate::profile::trace_mode(),
+        crate::profile::auto_exit_enabled(),
+        crate::profile::report_written(),
+    );
+    if prof_defers_exit || t_anc < exit_sec {
         return;
     }
+    safety::mark_clean_exit();
+    if !safety::try_claim_clean_exit() {
+        drop(tr);
+        return;
+    }
+    crate::osd::shutdown();
 
     let rt_disp_3d = rt_disp_now.saturating_sub(tr.rt_dispatches_at_anchor);
     let rtas_3d = rtas_now.saturating_sub(tr.rtas_builds_at_anchor);
@@ -1073,6 +1112,7 @@ pub fn display_size() -> (u32, u32) {
             match s.as_str() {
                 "" | "auto" | "desktop" => {}
                 "720p" => return (1280, 720),
+                "900p" => return (1600, 900),
                 "1080p" => return (1920, 1080),
                 "1440p" => return (2560, 1440),
                 "4k" | "2160p" => return (3840, 2160),
@@ -1093,7 +1133,9 @@ pub fn display_size() -> (u32, u32) {
             ));
             return (w, h);
         }
-        desktop_physical_size().unwrap_or((1920, 1080))
+        // Pinned Series X native 4K baseline (100% internal scale, no auto-follow desktop).
+        // Players explicitly choose their preferred resolution in SnapLauncher or in-game settings.
+        (3840, 2160)
     })
 }
 
@@ -2288,6 +2330,8 @@ fn compute_window_layout(width: u32, height: u32) -> (u32, u32, bool) {
     } else if !force_windowed && desk_opt.is_some_and(|(dw, dh)| width >= dw && height >= dh) {
         let (dw, dh) = desk_opt.unwrap();
         (dw, dh, true)
+    } else if let Some((dw, dh)) = desk_opt {
+        (width.min(dw), height.min(dh), false)
     } else {
         (width, height, false)
     }
@@ -2856,32 +2900,49 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
         WM_CLOSE => {
             safety::mark_clean_exit();
             unsafe { apply_mouse_capture_on_wnd_thread(hwnd, false, CAP_REASON_EXIT, false) };
-            safety::log_line("NativeSingleWindow: WM_CLOSE received — destroying window");
+            crate::osd::shutdown();
+            crate::keybind_hud::shutdown();
+            safety::log_line("NativeSingleWindow: WM_CLOSE received — requesting clean frame-boundary exit");
+            if current_frame() > 0 {
+                safety::request_frame_boundary_clean_exit(safety::CLEAN_EXIT_WINDOW_CLOSED);
+                let deadline = Instant::now() + std::time::Duration::from_millis(1000);
+                while !safety::is_clean_exit_claimed() && Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if safety::is_clean_exit_claimed() {
+                    // Present thread is running clean GPU drain + ExitProcess(0) while HWND stays alive.
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                    unsafe { ExitProcess(0) };
+                }
+            }
+            safety::log_line("NativeSingleWindow: WM_CLOSE fallback — destroying window");
             unsafe { DestroyWindow(hwnd) };
             return 0;
         }
         WM_DESTROY => {
             safety::mark_clean_exit();
             unsafe { apply_mouse_capture_on_wnd_thread(hwnd, false, CAP_REASON_EXIT, false) };
-            safety::log_line("Window closed by user — exiting cleanly");
-            dump_frame_times_tsv_now();
-            log_render_1to1_verify(
-                current_frame(),
-                WORLD_FRAME_COUNT.load(Ordering::Relaxed),
-                "WINDOW_CLOSED",
-            );
-            crate::stutter::flush_on_exit("WINDOW_CLOSED");
-            crate::user_mark::flush_on_exit("WINDOW_CLOSED");
             crate::osd::shutdown();
             crate::keybind_hud::shutdown();
-            crate::mem_stats::on_clean_exit_mem_stats("WINDOW_CLOSED");
-            flush_platform_input_on_exit(3);
-            let _ = crate::pipeline::flush_disk_cache_bounded(std::time::Duration::from_secs(2));
-            crate::pipeline::log_pso_and_com_exit_summary("WINDOW_CLOSED");
-            log_debug_error_summary("WINDOW_CLOSED");
-            crate::timer_res::shutdown("WINDOW_CLOSED", true);
-            #[allow(unreachable_code)]
-            { unsafe { PostQuitMessage(0); ExitProcess(0); } return 0; }
+            if current_frame() > 0 {
+                safety::request_frame_boundary_clean_exit(safety::CLEAN_EXIT_WINDOW_CLOSED);
+                let deadline = Instant::now() + std::time::Duration::from_millis(1000);
+                while !safety::is_clean_exit_claimed() && Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            if safety::try_claim_clean_exit() {
+                execute_window_closed_clean_exit(false);
+            } else {
+                unsafe { PostQuitMessage(0) };
+                // Present thread is running clean frame-boundary drain + ExitProcess(0).
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                #[allow(unreachable_code)]
+                {
+                    unsafe { ExitProcess(0) };
+                    return 0;
+                }
+            }
         }
         WM_KEYDOWN => {
             if wparam == crate::osd::hotkey_vk() as usize {
@@ -3137,13 +3198,11 @@ fn drain_swap_chain(sc: &SwapChainState) -> bool {
         }
     }
     if drain_fv > 0 {
-        device::wait_queue_fence_inner(0, drain_fv, false);
-        if safety::is_submission_frozen() {
+        if !device::wait_queue_fence_inner(0, drain_fv, false) || safety::is_submission_frozen() {
             return false;
         }
     }
-    crate::streamline::wait_dlssg_inputs_fence();
-    true
+    crate::streamline::wait_dlssg_inputs_fence()
 }
 
 /// Drops every reference to the back buffers & per-slot UI targets (GPU must be idle).
@@ -3166,12 +3225,16 @@ fn switch_streamline_swap_chain(g: &device::NativeGpu) -> Option<(u32, u32)> {
     }
     let mut sc_guard = SWAP_CHAIN.lock();
     let size = if let Some(sc) = sc_guard.as_mut() {
+        // Freeze outgoing XeFG tagging BEFORE draining `Q_DIRECT_0` so Render Thread cannot
+        // submit new `RV_ONLY_NOW` copies onto the outgoing context after the GPU drain.
+        if xe_pending {
+            crate::xess::begin_swapchain_teardown();
+        }
         if !drain_swap_chain(sc) {
             return None;
         }
         let sz = (sc.width, sc.height);
         crate::streamline::stop_generation(false);
-        crate::xess::stop_fg_generation();
         release_back_buffers(sc);
         let waitable = sc.waitable_obj;
         *sc_guard = None;
@@ -3218,12 +3281,13 @@ fn switch_streamline_swap_chain(g: &device::NativeGpu) -> Option<(u32, u32)> {
 }
 
 fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
+    crate::xess::on_resize_begin();
     if !drain_swap_chain(sc) {
+        crate::xess::on_resize_end();
         return;
     }
     crate::framegen::on_resize_or_mode_change("resize_buffers", sc.width, sc.height);
     crate::streamline::stop_generation(true);
-    crate::xess::stop_fg_generation();
     release_back_buffers(sc);
     let sc_flags = swap_chain_flags(sc.allow_tearing, sc.use_waitable);
     let hr = unsafe {
@@ -3261,6 +3325,7 @@ fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
             ));
         }
     }
+    crate::xess::on_resize_end();
 }
 
 fn ensure_swap_chain(g: &device::NativeGpu, width: u32, height: u32) -> bool {
@@ -3585,10 +3650,13 @@ fn probe_present_pixels(
                         0,
                     );
                 }
-                if pp.fence.GetCompletedValue() < wait_v {
-                    if pp.fence.SetEventOnCompletion(wait_v, pp.event).is_ok() {
-                        WaitForSingleObject(pp.event.0, 5000);
-                    }
+                if !device::wait_fence_until_complete(
+                    &pp.fence,
+                    wait_v,
+                    pp.event.0,
+                    "present_pixel_probe",
+                ) {
+                    return;
                 }
             }
         }
@@ -3912,12 +3980,15 @@ fn init_outdoor_cap_pipe(g: &device::NativeGpu, total_bytes: u64) -> Option<Outd
             let mut zbuf = Vec::<u8>::new();
             let mut png_out = Vec::<u8>::new();
             while let Ok(job) = rx.recv() {
-                unsafe {
-                    if !bg_ev.0.is_null() && bg_fence.GetCompletedValue() < job.wait_fv {
-                        if bg_fence.SetEventOnCompletion(job.wait_fv, bg_ev).is_ok() {
-                            WaitForSingleObject(bg_ev.0, 5000);
-                        }
-                    }
+                if !device::wait_fence_until_complete(
+                    &bg_fence,
+                    job.wait_fv,
+                    bg_ev.0,
+                    "present_outdoor_cap_bg",
+                ) {
+                    job.busy.store(false, Ordering::Release);
+                    OUTDOOR_CAP_INFLIGHT.fetch_sub(1, Ordering::Release);
+                    continue;
                 }
                 let mut ptr: *mut c_void = std::ptr::null_mut();
                 let mapped_ok =
@@ -4111,17 +4182,20 @@ fn try_prepare_outdoor_cap(
             let idx = cp.cursor;
             cp.cursor = (idx + 1) % OUTDOOR_CAP_RING;
             let wait_prev = cp.slot_fvs[idx];
-            unsafe {
-                if cp.fence.GetCompletedValue() < wait_prev {
-                    let _st = crate::sync_ring::ScopedThreadState::enter(
-                        crate::sync_ring::THR_CPU_OUTDOOR_CAP_WAIT,
-                        cp.fence.as_raw(),
-                        wait_prev,
-                        idx as u64,
-                    );
-                    if cp.fence.SetEventOnCompletion(wait_prev, cp.fg_event).is_ok() {
-                        WaitForSingleObject(cp.fg_event.0, 2000);
-                    }
+            if wait_prev > 0 {
+                let _st = crate::sync_ring::ScopedThreadState::enter(
+                    crate::sync_ring::THR_CPU_OUTDOOR_CAP_WAIT,
+                    cp.fence.as_raw(),
+                    wait_prev,
+                    idx as u64,
+                );
+                if !device::wait_fence_until_complete(
+                    &cp.fence,
+                    wait_prev,
+                    cp.fg_event.0,
+                    "present_outdoor_cap_wait",
+                ) {
+                    return None;
                 }
             }
             let deadline = Instant::now() + std::time::Duration::from_millis(500);
@@ -4135,16 +4209,18 @@ fn try_prepare_outdoor_cap(
         }
     };
 
+    if cp.slot_fvs[slot] > 0
+        && !device::wait_fence_until_complete(
+            &cp.fence,
+            cp.slot_fvs[slot],
+            cp.fg_event.0,
+            "present_outdoor_cap_slot",
+        )
+    {
+        cp.busy[slot].store(false, Ordering::Release);
+        return None;
+    }
     unsafe {
-        if cp.slot_fvs[slot] > 0 && cp.fence.GetCompletedValue() < cp.slot_fvs[slot] {
-            if cp
-                .fence
-                .SetEventOnCompletion(cp.slot_fvs[slot], cp.fg_event)
-                .is_ok()
-            {
-                WaitForSingleObject(cp.fg_event.0, 2000);
-            }
-        }
         let _ = cp.allocs[slot].Reset();
         let _ = cp.list.Reset(&cp.allocs[slot], None);
         push_transition_barrier(
@@ -4782,12 +4858,14 @@ fn init_vid_rec_pipe(
             };
 
             while let Ok(job) = rx.recv() {
-                unsafe {
-                    if !bg_ev.0.is_null() && bg_fence.GetCompletedValue() < job.wait_fv {
-                        if bg_fence.SetEventOnCompletion(job.wait_fv, bg_ev).is_ok() {
-                            WaitForSingleObject(bg_ev.0, 5000);
-                        }
-                    }
+                if !device::wait_fence_until_complete(
+                    &bg_fence,
+                    job.wait_fv,
+                    bg_ev.0,
+                    "present_video_rec_bg",
+                ) {
+                    job.busy.store(false, Ordering::Release);
+                    continue;
                 }
                 let ok_full = copy_rb(&job.rb, job.w, job.h, job.pitch, &mut cur_buf);
                 let ok_crop = if let Some(ref crb) = job.crop_rb {
@@ -5289,6 +5367,7 @@ pub fn drain_outdoor_caps_on_exit() {
 
 pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource>) {
     if safety::is_submission_frozen() {
+        safety::park_if_submission_frozen();
         return;
     }
     crate::stutter::mark_render_thread();
@@ -5366,6 +5445,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         }
         let st_on = crate::stutter::io_tex_enabled();
         let mut st_waitable_us = 0u64;
+        // Optional DXGI frame-latency semaphore (off by default via `GTA6_SWAPCHAIN_WAITABLE`;
+        // NOT a GPU fence — backbuffer/allocator lifetime sync is strictly enforced via
+        // `sc.present_fences[idx]` in `wait_queue_fence_inner` below).
         if !sc.waitable_obj.0.is_null() {
             let _st = crate::sync_ring::ScopedThreadState::enter(
                 crate::sync_ring::THR_SUB_PRESENT_LATENCY,
@@ -5415,6 +5497,8 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         }
         let nv_generate = nv_generate && (ui.is_none() || sc.dlssg_ui[idx].is_some());
         let xe_generate = xe_generate && (ui.is_none() || sc.dlssg_ui[idx].is_some());
+        let mut xe_hudless_ok = false;
+        let mut xe_ui_ok = false;
         let mut al2_fsrfg_present = false;
         if let Some(src_res) = src {
             if sc.width >= 3840 && sc.height >= 2160 && wf_cur >= 1 {
@@ -5445,8 +5529,9 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                 // Strictly enforce max_inflight = 1 before starting FG interpolation.
                 let inflight_max = sc.present_fences.iter().copied().max().unwrap_or(0);
                 if inflight_max > 0 {
-                    device::wait_queue_fence_inner(0, inflight_max, false);
-                    if safety::is_submission_frozen() {
+                    if !device::wait_queue_fence_inner(0, inflight_max, false)
+                        || safety::is_submission_frozen()
+                    {
                         return;
                     }
                 }
@@ -5695,11 +5780,11 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                         frame,
                     );
                     let t_bb = st_on.then(Instant::now);
-                    device::wait_queue_fence_inner(0, need_fv, false);
+                    let wait_ok = device::wait_queue_fence_inner(0, need_fv, false);
                     if let Some(t0) = t_bb {
                         st_bb_wait_us = t0.elapsed().as_micros() as u64;
                     }
-                    if safety::is_submission_frozen() {
+                    if !wait_ok || safety::is_submission_frozen() {
                         return;
                     }
                 }
@@ -5746,6 +5831,11 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                     && sdesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM
                 {
                     plist.CopyResource(dst, src_res);
+                    if xe_generate {
+                        xe_hudless_ok = xe_frame.as_ref().is_some_and(|f| {
+                            f.tag_hudless_on_cl(plist, src_res, (sc.width, sc.height))
+                        });
+                    }
                 } else {
                     let bx = D3D12_BOX {
                         left: 0,
@@ -5828,7 +5918,8 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                     if crate::diag_gpu_audit::enabled() {
                         crate::diag_gpu_audit::note_present_ui_comp();
                     }
-                    if let (true, Some(t)) = (nv_generate || xe_generate, sc.dlssg_ui[idx].as_ref()) {
+                    let xe_tag_ui = xe_generate && xe_hudless_ok;
+                    if let (true, Some(t)) = (nv_generate || xe_tag_ui, sc.dlssg_ui[idx].as_ref()) {
                         // Draw UI color+alpha onto this slot's dedicated transparent target
                         // (shared between DLSS-G and Intel XeSS-FG).
                         let (common, rt) =
@@ -5837,7 +5928,29 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                         plist.OMSetRenderTargets(1, Some(&t.rtv), false, None);
                         plist.ClearRenderTargetView(t.rtv, &DLSSG_UI_CLEAR, None);
                         plist.DrawInstanced(3, 1, 0, 0);
-                        push_transition_barrier(plist, &t.tex, rt, common, 2, 0);
+                        if xe_tag_ui {
+                            push_transition_barrier(
+                                plist,
+                                &t.tex,
+                                rt,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                2,
+                                7,
+                            );
+                            xe_ui_ok = xe_frame.as_ref().is_some_and(|f| {
+                                f.tag_ui_on_cl(plist, &t.tex, (sc.width, sc.height))
+                            });
+                            push_transition_barrier(
+                                plist,
+                                &t.tex,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                common,
+                                7,
+                                0,
+                            );
+                        } else {
+                            push_transition_barrier(plist, &t.tex, rt, common, 2, 0);
+                        }
                     }
                     push_transition_barrier(
                         plist,
@@ -6200,12 +6313,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             f.mark_present_start();
         }
         if let Some(f) = &xe_frame {
-            f.configure_generation(
-                xe_generate,
-                src,
-                ui.and(sc.dlssg_ui[idx].as_ref()).map(|t| &t.tex),
-                (sc.width, sc.height),
-            );
+            f.configure_generation(xe_generate && xe_hudless_ok, xe_ui_ok);
             f.mark_present_start();
         }
         if al2_fsrfg_present {
@@ -6242,6 +6350,21 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         }
         if let Some(f) = &xe_frame {
             f.mark_present_end();
+        }
+        // Vendor proxy swapchains (XeSS-FG / Streamline DLSS-G) submit GPU commands onto
+        // `Q_DIRECT_0` inside `Present()`. Signal a post-Present fence BEFORE `on_present_complete`
+        // so `sc.present_fences[idx]` and `record_present_queue_fvs(frame)` cover all proxy work
+        // (zero extra `Signal` on pure native DXGI swapchain when FG is OFF).
+        let mut fv = fv;
+        if hr.is_ok()
+            && !safety::is_submission_frozen()
+            && (crate::xess::xefg_swapchain_active() || crate::streamline::session_live())
+        {
+            let _dq = g.direct_queue_lock.lock();
+            let post_fv = safety::on_queue_execute(g.direct_queue_slot);
+            if post_fv > fv {
+                fv = post_fv;
+            }
         }
         crate::sync_ring::record(
             g.direct_queue_slot as usize,
@@ -6502,6 +6625,55 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         cs_now.rt_dispatches,
         crate::dxr::rtas_build_calls(),
     );
+
+    let pending_exit = safety::pending_frame_boundary_clean_exit();
+    if pending_exit != safety::CLEAN_EXIT_NONE && safety::try_claim_clean_exit() {
+        match pending_exit {
+            safety::CLEAN_EXIT_WATCHDOG_MAX_SECONDS => {
+                let lim = safety::max_seconds_limit().unwrap_or(0);
+                safety::run_watchdog_max_seconds_clean_exit(lim, true);
+            }
+            safety::CLEAN_EXIT_WINDOW_CLOSED => {
+                execute_window_closed_clean_exit(true);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cold]
+fn execute_window_closed_clean_exit(on_present_thread: bool) -> ! {
+    safety::mark_clean_exit();
+    safety::log_line(&format!(
+        "Window closed by user — exiting cleanly (frame_boundary={on_present_thread})"
+    ));
+    dump_frame_times_tsv_now();
+    log_render_1to1_verify(
+        current_frame(),
+        WORLD_FRAME_COUNT.load(Ordering::Relaxed),
+        "WINDOW_CLOSED",
+    );
+    crate::stutter::flush_on_exit("WINDOW_CLOSED");
+    crate::user_mark::flush_on_exit("WINDOW_CLOSED");
+    crate::osd::shutdown();
+    crate::keybind_hud::shutdown();
+    drain_video_rec_on_exit();
+    crate::mem_stats::on_clean_exit_mem_stats("WINDOW_CLOSED");
+    flush_platform_input_on_exit(3);
+    let _ = crate::pipeline::flush_disk_cache_bounded(std::time::Duration::from_secs(2));
+    crate::pipeline::log_pso_and_com_exit_summary("WINDOW_CLOSED");
+    log_debug_error_summary("WINDOW_CLOSED");
+    crate::timer_res::shutdown("WINDOW_CLOSED", true);
+    unsafe {
+        if !on_present_thread {
+            PostQuitMessage(0);
+        }
+        ExitProcess(0);
+    }
+    #[allow(unreachable_code)]
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 /// Edge-triggered and per-frame notifications to `snap_platform.dll` native Mod Loader.
@@ -6670,5 +6842,20 @@ mod tests {
         let custom = collect_rage_display_modes(&[], (1600, 1000), None);
         assert!(custom.contains(&(1600, 1000)));
         assert!(custom.contains(&(2560, 1600)));
+    }
+
+    #[test]
+    fn settle_and_anchor_auto_exit_respect_prof_auto_exit_zero() {
+        // Profile disabled -> never defer
+        assert!(!should_defer_auto_exit_to_profile(false, false, false, false));
+        assert!(!should_defer_auto_exit_to_profile(false, false, true, false));
+        // Trace mode -> never defer
+        assert!(!should_defer_auto_exit_to_profile(true, true, true, false));
+        // Profile enabled + PROF_AUTO_EXIT=1 -> profile.rs owns exit even after report written
+        assert!(should_defer_auto_exit_to_profile(true, false, true, false));
+        assert!(should_defer_auto_exit_to_profile(true, false, true, true));
+        // Profile enabled + PROF_AUTO_EXIT=0 -> defer ONLY until report_written, then allow SETTLE/ANCHOR exit!
+        assert!(should_defer_auto_exit_to_profile(true, false, false, false));
+        assert!(!should_defer_auto_exit_to_profile(true, false, false, true));
     }
 }

@@ -3100,8 +3100,8 @@ pub unsafe fn img_map(map_ctx: *mut u8, img: *mut u8, mflags: u16) -> u8 {
         }
         // Ensure any prior `Q_DIRECT_0` copy reading this exact subresource has completed before CPU writes.
         let prev_fv = backing.subres_last_fv[si].load(Ordering::Acquire);
-        if prev_fv != 0 {
-            crate::tex_cooked::wait_mapped_tex_direct_fence(g, prev_fv);
+        if prev_fv != 0 && !crate::tex_cooked::wait_mapped_tex_direct_fence(g, prev_fv) {
+            return 0;
         }
         let fp = backing.layout.footprints[si];
         let rows = backing.layout.num_rows[si].max(1);

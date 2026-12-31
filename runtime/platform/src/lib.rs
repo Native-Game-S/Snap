@@ -4,6 +4,8 @@
 //! 100% of graphics).
 
 mod bench_director;
+mod diag_f9_replay;
+mod diag_f9_repro;
 mod diag_input_rec;
 mod diag_teleport;
 mod diag_test_harness;
