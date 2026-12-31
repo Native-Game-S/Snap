@@ -3247,11 +3247,11 @@ pub unsafe fn t1_write_material_depth_ps(
     } else {
         false
     };
-    if crate::diag_hang::enabled() {
+    let diag_t1_op = if crate::diag_hang::enabled() {
         let seg_id = unsafe { (*l.state.get()).diag_seg_id };
         if seg_id != 0 {
             let dsv_res_raw = unsafe { *(img.add(0x20) as *const *mut c_void) };
-            crate::diag_hang::record_op(
+            let op_id = crate::diag_hang::record_op(
                 unsafe { l.cl4() },
                 l.kind,
                 seg_id,
@@ -3262,8 +3262,13 @@ pub unsafe fn t1_write_material_depth_ps(
                 w as u64,
                 h,
             );
+            (seg_id, op_id)
+        } else {
+            (0, 0)
         }
-    }
+    } else {
+        (0, 0)
+    };
 
     let c0: [u32; 4] = [g_off, l_off, 0, 0];
     let vp = D3D12_VIEWPORT {
@@ -3296,6 +3301,15 @@ pub unsafe fn t1_write_material_depth_ps(
         cl.OMSetRenderTargets(0, None, false, Some(&dst_dsv));
         cl.DrawInstanced(3, 1, 0, 0);
         cl.OMSetRenderTargets(0, None, false, None);
+        if diag_t1_op.1 != 0 {
+            crate::diag_hang::complete_op(
+                l.cl4(),
+                l.kind,
+                diag_t1_op.0,
+                crate::diag_hang::OP_T1_MATERIAL_DEPTH_PS,
+                diag_t1_op.1,
+            );
+        }
         *gfx_ctx.add(0x12520).cast::<u64>() |= 1 << 27;
         *gfx_ctx.add(0x123fd) = 4;
         *gfx_ctx.add(0x123b0).cast::<u64>() = 0;
@@ -3960,22 +3974,27 @@ pub extern "system" fn gta6_native_cl_dispatch(cl_raw: *mut c_void, x: u32, y: u
             st.diag_comp_slot22_state,
         );
     }
-    if crate::diag_hang::enabled() {
+    let diag_disp_op = if crate::diag_hang::enabled() {
         let seg_id = unsafe { (*l.state.get()).diag_seg_id };
         if seg_id != 0 {
-            crate::diag_hang::record_op(
+            let op_id = crate::diag_hang::record_op(
                 unsafe { l.cl4() },
                 l.kind,
                 seg_id,
                 crate::diag_hang::OP_DISPATCH,
-                Some((4, cs_key)),
+                Some((2, cs_key)),
                 None,
                 x as u64,
                 y as u64,
                 z,
             );
+            (seg_id, op_id)
+        } else {
+            (0, 0)
         }
-    }
+    } else {
+        (0, 0)
+    };
     if crate::diag_gpu_audit::enabled() {
         l.audit_had_op_since_bar.store(true, Ordering::Relaxed);
         l.audit_ops.fetch_add(1, Ordering::Relaxed);
@@ -4000,6 +4019,15 @@ pub extern "system" fn gta6_native_cl_dispatch(cl_raw: *mut c_void, x: u32, y: u
         None
     };
     unsafe { cl.Dispatch(x, y, z) };
+    if diag_disp_op.1 != 0 && (is_rt || crate::diag_hang::strict_op_eop_enabled()) {
+        crate::diag_hang::complete_op(
+            unsafe { l.cl4() },
+            l.kind,
+            diag_disp_op.0,
+            crate::diag_hang::OP_DISPATCH,
+            diag_disp_op.1,
+        );
+    }
     if let Some(cap) = diag_cap {
         crate::diag_shader_capture::after_compute_dispatch(cl, unsafe { l.cl7() }, cap);
     }
@@ -4247,6 +4275,7 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
         false
     };
     let mut diag_ar_grp: Option<u32> = None;
+    let mut diag_ei_op: (u32, u32, u32) = (0, 0, 0);
     if any_diag {
         if crate::diag_hang::enabled() {
             let seg_id = unsafe { (*l.state.get()).diag_seg_id };
@@ -4263,21 +4292,23 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
                         (None, None)
                     }
                 };
-                crate::diag_hang::record_op(
+                let ei_kind = if is_compute {
+                    crate::diag_hang::OP_EXEC_INDIRECT_COMP
+                } else {
+                    crate::diag_hang::OP_EXEC_INDIRECT_GFX
+                };
+                let op_id = crate::diag_hang::record_op(
                     unsafe { l.cl4() },
                     l.kind,
                     seg_id,
-                    if is_compute {
-                        crate::diag_hang::OP_EXEC_INDIRECT_COMP
-                    } else {
-                        crate::diag_hang::OP_EXEC_INDIRECT_GFX
-                    },
+                    ei_kind,
                     sh0,
                     sh1,
                     safe_max_cnt as u64,
                     arg_off,
                     u32::from(!cnt_buf.is_null()),
                 );
+                diag_ei_op = (seg_id, ei_kind, op_id);
             }
         }
         if is_compute && crate::diag_ar::enabled() {
@@ -4326,6 +4357,15 @@ pub extern "system" fn gta6_native_cl_exec_indirect(
             arg_off,
             cnt_res,
             cnt_off,
+        );
+    }
+    if diag_ei_op.2 != 0 && ((is_compute && is_rt) || crate::diag_hang::strict_op_eop_enabled()) {
+        crate::diag_hang::complete_op(
+            unsafe { l.cl4() },
+            l.kind,
+            diag_ei_op.0,
+            diag_ei_op.1,
+            diag_ei_op.2,
         );
     }
     if let Some(cap) = diag_cap {
@@ -4622,10 +4662,10 @@ unsafe fn record_readback_copy_into_view(
     } else {
         false
     };
-    if crate::diag_hang::enabled() {
+    let diag_copy_op = if crate::diag_hang::enabled() {
         let seg_id = unsafe { (*l.state.get()).diag_seg_id };
         if seg_id != 0 {
-            crate::diag_hang::record_op(
+            let op_id = crate::diag_hang::record_op(
                 unsafe { l.cl4() },
                 l.kind,
                 seg_id,
@@ -4636,8 +4676,13 @@ unsafe fn record_readback_copy_into_view(
                 rb.footprints.len() as u64,
                 rb.byte_len.min(u32::MAX as u64) as u32,
             );
+            (seg_id, op_id)
+        } else {
+            (0, 0)
         }
-    }
+    } else {
+        (0, 0)
+    };
     for (sub_idx, fp) in rb.footprints.iter().enumerate() {
         let mut dst_loc = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::ManuallyDrop::new(Some(rb.res.clone())),
@@ -4659,6 +4704,15 @@ unsafe fn record_readback_copy_into_view(
             std::mem::ManuallyDrop::drop(&mut dst_loc.pResource);
             std::mem::ManuallyDrop::drop(&mut src_loc.pResource);
         }
+    }
+    if diag_copy_op.1 != 0 {
+        crate::diag_hang::complete_op(
+            unsafe { l.cl4() },
+            l.kind,
+            diag_copy_op.0,
+            crate::diag_hang::OP_COPY_TEX_DIRECT,
+            diag_copy_op.1,
+        );
     }
     image::note_readback_copy(rb.byte_len);
     if crate::profile::in_window() {

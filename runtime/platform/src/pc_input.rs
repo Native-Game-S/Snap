@@ -75,6 +75,32 @@ static T0: OnceLock<Instant> = OnceLock::new();
 static AUTOPRESS_A_START: OnceLock<Option<u64>> = OnceLock::new();
 static AUTO_SCRIPT: OnceLock<Vec<AutoAction>> = OnceLock::new();
 static ACTIVE_XINPUT_SLOT: AtomicU32 = AtomicU32::new(0);
+static BENCH_PAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BENCH_PAD_STATE: OnceLock<parking_lot::Mutex<PcGamepadState>> = OnceLock::new();
+
+/// Set or clear closed-loop real-physics driving gamepad input from Benchmark v2 (`bench_director`).
+/// Default-OFF (`BENCH_PAD_ACTIVE == false`): costs a single relaxed atomic load when inactive.
+pub fn set_bench_pad_override(state: Option<PcGamepadState>) {
+    match state {
+        Some(st) => {
+            *BENCH_PAD_STATE
+                .get_or_init(|| parking_lot::Mutex::new(PcGamepadState::default()))
+                .lock() = st;
+            BENCH_PAD_ACTIVE.store(true, Ordering::Release);
+        }
+        None => {
+            BENCH_PAD_ACTIVE.store(false, Ordering::Release);
+            if let Some(m) = BENCH_PAD_STATE.get() {
+                *m.lock() = PcGamepadState::default();
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn is_bench_pad_override_active() -> bool {
+    BENCH_PAD_ACTIVE.load(Ordering::Relaxed)
+}
 
 #[inline]
 fn exe_base() -> usize {
@@ -389,6 +415,11 @@ fn poll_xinput_pad() -> (PcGamepadState, bool) {
     if crate::diag_f9_replay::is_active() {
         return crate::diag_f9_replay::poll_replay_pad_state();
     }
+    if BENCH_PAD_ACTIVE.load(Ordering::Acquire) {
+        if let Some(m) = BENCH_PAD_STATE.get() {
+            return (*m.lock(), true);
+        }
+    }
     let auto_gp = auto_script_state();
     let auto_active = pad_state_nonzero(&auto_gp);
     if isolate_script_input() {
@@ -613,12 +644,13 @@ pub unsafe extern "system" fn gta6_pc_pad_poll_state(
             .ok()
             .is_some_and(|s| !s.trim().is_empty())
     });
-    if crate::pc_kbm::has_focus_fast() || auto_script_on {
+    let bench_pad_on = is_bench_pad_override_active();
+    if crate::pc_kbm::has_focus_fast() || auto_script_on || bench_pad_on {
         crate::diag_f9_repro::record_pad_state(
             0,
             &gp,
             pad_active,
-            auto_script_on,
+            auto_script_on || bench_pad_on,
             false,
             crate::pc_kbm::query_qpc().max(0) as u64,
         );

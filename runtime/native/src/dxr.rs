@@ -511,6 +511,62 @@ pub fn is_known_rtas_va(va: u64) -> bool {
     {
         return true;
     }
+    // Check lock-free NativeDXR BVH upload arenas (Pool A ring / Pool B fast / Pool C WB slabs)
+    // that store `Transform3x4` & `InstanceDescs` GPU VAs directly.
+    if let Some(ring) = POOL_A_RING.get() {
+        for a in ring {
+            if va >= a.gpu_base && va < a.gpu_base.saturating_add(a.cap) {
+                return true;
+            }
+        }
+    }
+    for s in &POOL_B_FAST {
+        let gb = s.gpu.load(Ordering::Acquire);
+        let cap = s.cap.load(Ordering::Relaxed);
+        if gb != 0 && cap != 0 && va >= gb && va < gb.saturating_add(cap) {
+            return true;
+        }
+    }
+    let wb_n = FAST_BVH_WB_SLAB_COUNT
+        .load(Ordering::Acquire)
+        .min(MAX_FAST_BVH_WB_SLABS);
+    for base_atom in &FAST_BVH_WB_SLABS[..wb_n] {
+        let base = base_atom.load(Ordering::Acquire);
+        if base != 0 && va >= base && va < base.saturating_add(BVH_WB_SLAB_SIZE) {
+            return true;
+        }
+    }
+    if FAST_BVH_WB_SLAB_COUNT.load(Ordering::Acquire) > MAX_FAST_BVH_WB_SLABS {
+        if let Some(mtx) = BVH_WB_SLABS.get()
+            && let Some(slabs) = mtx.try_lock()
+        {
+            for s in slabs.iter().skip(MAX_FAST_BVH_WB_SLABS) {
+                if s.res.is_some()
+                    && s.gpu_base != 0
+                    && va >= s.gpu_base
+                    && va < s.gpu_base.saturating_add(BVH_WB_SLAB_SIZE)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(mtx) = DYN_RTAS_UPLOAD_ARENA.get() {
+        let arena = mtx.lock();
+        for slot in &arena.slots {
+            if let Some(ref p) = slot.primary
+                && va >= p.gpu_va
+                && va < p.gpu_va.saturating_add(p.cap as u64)
+            {
+                return true;
+            }
+            for s in &slot.overflow {
+                if va >= s.gpu_va && va < s.gpu_va.saturating_add(s.cap as u64) {
+                    return true;
+                }
+            }
+        }
+    }
     rtas_pool().lock().live.contains_key(&va)
 }
 
@@ -3681,6 +3737,11 @@ struct BvhWbSlab {
 }
 unsafe impl Send for BvhWbSlab {}
 
+const MAX_FAST_BVH_WB_SLABS: usize = 64;
+static FAST_BVH_WB_SLABS: [AtomicU64; MAX_FAST_BVH_WB_SLABS] =
+    [const { AtomicU64::new(0) }; MAX_FAST_BVH_WB_SLABS];
+static FAST_BVH_WB_SLAB_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 static BVH_WB_SLABS: OnceLock<Mutex<Vec<BvhWbSlab>>> = OnceLock::new();
 
 #[inline]
@@ -3815,6 +3876,10 @@ fn alloc_from_bvh_wb_slab(size: u64) -> Option<(usize, u64, u64, u64, u64, u16)>
     } else {
         slabs.push(new_slab);
     }
+    if idx < MAX_FAST_BVH_WB_SLABS {
+        FAST_BVH_WB_SLABS[idx].store(gpu_base, Ordering::Release);
+    }
+    FAST_BVH_WB_SLAB_COUNT.fetch_max(idx + 1, Ordering::AcqRel);
     if idx < 4 || idx % 4 == 0 {
         safety::log_line(&format!(
             "NativeDXR BvhWbSlab #{idx} allocated: WB_L0 8.0 MiB cpu={cpu_base:#x} gpu={gpu_base:#x}"
@@ -3867,6 +3932,9 @@ pub fn recycle_bvh_wb_slab_block(slab_idx: usize, offset: u64, size: u64) {
                     slab.cpu_base = 0;
                     slab.gpu_base = 0;
                     slab.sys_raw_srv_rel = 0;
+                    if slab_idx < MAX_FAST_BVH_WB_SLABS {
+                        FAST_BVH_WB_SLABS[slab_idx].store(0, Ordering::Release);
+                    }
                     drop_empty = Some((old_res, old_raw));
                 }
             }
@@ -3891,7 +3959,7 @@ fn trim_idle_bvh_wb_slabs_for_pressure(level: crate::mem_pressure::PressureLevel
     if let Some(mtx) = BVH_WB_SLABS.get() {
         if let Some(mut slabs) = mtx.try_lock() {
             let mut kept = 0usize;
-            for slab in slabs.iter_mut() {
+            for (idx, slab) in slabs.iter_mut().enumerate() {
                 if slab.res.is_some() && slab.cursor == 0 && slab.free_list.is_empty() {
                     if kept >= keep_empty {
                         if let Some(old_res) = slab.res.take() {
@@ -3901,6 +3969,9 @@ fn trim_idle_bvh_wb_slabs_for_pressure(level: crate::mem_pressure::PressureLevel
                             slab.gpu_base = 0;
                             slab.used_bytes = 0;
                             slab.sys_raw_srv_rel = 0;
+                            if idx < MAX_FAST_BVH_WB_SLABS {
+                                FAST_BVH_WB_SLABS[idx].store(0, Ordering::Release);
+                            }
                             dropped.push((old_res, old_raw));
                         }
                     } else {

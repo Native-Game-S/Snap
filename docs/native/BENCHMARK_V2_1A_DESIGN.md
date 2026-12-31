@@ -38,10 +38,12 @@
    - 预加载配置中用到的全部车辆/行人模型（`REQUEST_MODEL` → 轮询 `HAS_MODEL_LOADED` 直到 100% 就绪再开始计时，**零流送缺模型**）；
    - 刷出固定 1 辆主角车（同车型、同漆面、开引擎与车灯、无敌、禁通缉）并将本地主角放入驾驶位（或 `CWarpManager::SetWarp(..., keep_vehicle=1)`）；
    - 按配置的**强度档位（`intensity`）**在沿途固定坐标刷出固定车型、固定颜色、固定亮灯状态的车流演员 + 固定人行道行人演员。
-3. **跨帧率 100.0% 确定性的 30 秒时间轨驱动（双保险设计）**：
-   - **主角车 & 车流演员**：采用 **真实墙钟时间 `t ∈ [0.0, 30.0s]` 参数化样条轨控**（每个关键帧存 `(t, x, y, z, yaw, pitch, roll, speed_mps)`，每帧主循环按 `t_elapsed` 精确插值并写入载具变换与前向速度矢量），彻底摆脱可变 `dt` 物理积分分叉与 AI 路口堵车——**无论显卡跑 25 fps 还是 140 fps，第 `15.000 s` 时主角车和全部 N 辆亮灯车流均位于分毫不差的同一坐标、同一朝向、同一车速，同时保持 100% 真实的墙钟 DirectStorage 流送速率**；
-   - **行人演员**：沿人行道安全偏移线部署固定起止点循环步行（与机动车道物理隔离，完整驱动骨骼动画与每帧动态蒙皮 BLAS 更新）；
-   - **相机**：默认锁定第三人称固定追尾偏移角（`camInterface::SetGameplayHP`）模拟真实玩家驾驶视角，可选配置自由运镜轨（`camScript`）供过场/展示复用。
+3. **100% 真实引擎物理 + 原生 AI 驾驶（零运行期 `SET_ENTITY_COORDS` 瞬移/轨控）**：
+   - **全部车辆贴地落盘与真实朝向**：`VehicleCreateDesc +0xa0` 写入精确 `[pitch, roll, yaw]` 弧度使主角车与车流首帧即对齐真实道路朝向；刷车高度按 `probe_ground_z` 贴地（并双向保护高架桥面与桥下路面），准备阶段拉住手刹（`RB`）由真实重力与四轮悬挂将全部轮胎压实贴地（绝不悬空、绝不锁死 `pitch/roll`）；
+   - **主角车（原生 AI 真实物理自驾）**：开跑瞬间释放手刹并将本地主角交由 RAGE9 原生 `TASK::TASK_VEHICLE_DRIVE_TO_COORD (0x044da7d0 -> 0x044da850 -> 0x01b7e490)`（`0x0004_003D`：沿真实路网车道行驶、自动避让障碍与前车、不因红灯/行人刹停）沿场景走廊动态推进，完整执行真实四轮悬挂、轮胎抓地、转向倾侧、变速箱换挡、原生追随镜头与真实 CPU 物理/寻路/流送负载；
+   - **车流演员（真实 AI 司机 + 原生驾驶任务）**：每辆车流刷出后同步生成一名平民司机经 `TASK_WARP_PED_INTO_VEHICLE (0x02145ef0)` 入座驾驶位（`seat=-1`），同样由原生 `TASK_VEHICLE_DRIVE_TO_COORD (0x044da7d0, flags=0x0004_003D)` 按局部弯道切向动态推进真实行驶，全程零运行期 `SET_ENTITY_COORDS`；退场时连同司机一并显式销毁零池泄漏；
+   - **行人演员（真实原生寻路）**：沿人行道安全偏移线由原生 `TASK_FOLLOW_NAV_MESH_TO_COORD (0x044e80a0, task_id=0x41)` 驱动骨骼动画、地面贴合与每帧动态蒙皮 BLAS 更新（零运行期 `SET_ENTITY_COORDS`）；
+   - **相机**：准备阶段对正一次追尾角，进入 30 s 实驾后完全交还 RAGE9 原生车辆追随镜头，随转向与倾侧自然跟随。
 4. **负载与强度全参数化**：每个场景 JSON 均支持 `intensity` 强度档位与显式覆盖，**负载强度完全可控**：
 
 | 强度档位 (`--intensity`) | 车流演员数（全亮灯/动态行驶） | 行人演员数（动态蒙皮 BLAS） | 适用目的 |
@@ -102,7 +104,7 @@
 | **刷人（纯 C++ 异步回调）** | `0x009ac2e0(params, &model_id, &mat34)` + `0x00c4ff40(ok, cancel, chk, params, prio, zeros)` | 同构 32B `rage::atFunctor` 回调，`PedCreateParams` (`0x180` B) 从 `0x04befc20` 抄录默认字段，零脚本线程 TLS 依赖 | **已真卡验证**（32/32 及 55/55 人全部就绪） |
 | **瞬间上车** | `TASK::TASK_WARP_PED_INTO_VEHICLE` = **`0x02145ef0(&ped_h128, &veh_h128, seat=-1)`**（Wrapper `0x04bfa240`, hash `0xee3a097b6582f6eb`） | 内部分配任务并传入 `0x200000010`（`ECF_WARP_PED = 0x10`）经 `0x1a5f680` 以优先级 `0xff` 挂给主角，零 TLS 依赖；以 `pc_kbm::is_local_ped_in_vehicle (0x04dd7540)` 实时核验（1 帧 / 17 ms 内 `in_veh=true`）；注意 `0x04aa8700` 实为 `IS_VEHICLE_SEAT_ACCESSIBLE` | **已真卡验证** |
 | **禁通缉 & 无敌** | `RVA_SET_ENTITY_INVINCIBLE_A = 0x03c27c50`（`[CDamageComp+0x150] |= 1`）、`0x03c277b0`、`0x04515dc0` / `0x0451b6c0` / `0x05f18440(0)` | `0x03c27c50` 直接保护主角与全部演员实体；`0x05f18440(0)` + `0x04515dc0(0)` + `0x0451b6c0(0)` 每帧零通缉 | **已真卡验证** |
-| **变换轨控 / 行走任务 / 清场** | `SET_ENTITY_COORDS (0x01b74350)`、`SET_HEADING (0x03c27550)`、`SET_VEL (0x05daa7e0)`、`SET_VEH_FWD_SPEED (0x0213b820)`、`SET_VEH_ENGINE_ON (0x01b8a940)`、`SET_VEH_LIGHTS (0x058e0240)`、`TASK_PED_GO_COORD (0x04bfcf50)`、`VEH_PRE_DELETE (0x00b82db0)` + `VEH_QUEUE_DELETE (0x009ea7e0)`、`PED_DELETE (0x01a23380)` | `fwPool` (`+0x00=items, +0x08=stride, +0x0c=cap, +0x10=used, +0x28=flags, +0x30=active_mask`) 静态与实卡双验证；运行期每 20 帧清扫新流送环境实体（排除 `keep_veh_ptrs`/`keep_ped_ptrs`），退场显式销毁全部演员零泄漏 | **已真卡验证** |
+| **真实物理驾驶 / AI 任务 / 清场** | `pc_input::set_bench_pad_override`（纯追踪闭环手柄转向/油门/刹车/手刹）、`TASK_VEHICLE_DRIVE_TO_COORD (0x044da7d0 → 0x044da850 → 0x01b7e490)`、`TASK_FOLLOW_NAV_MESH_TO_COORD (0x044e80a0, task_id=0x41)`、`SET_VEH_ENGINE_ON (0x01b8a940)`、`SET_VEH_LIGHTS (0x058e0240)`、`VEH_PRE_DELETE (0x00b82db0)` + `VEH_QUEUE_DELETE (0x009ea7e0)`、`PED_DELETE (0x01a23380)` | `0x044da7d0..0x01b7e490` 全链静态实证零 `gs:` TLS 读；主角车、车流、行人全程零运行期 `SET_ENTITY_COORDS` 瞬移，100% 走真实悬挂、AI 驾驶与原生寻路；运行期每 20 帧清扫环境实体（排除 `keep_veh_ptrs`/`keep_ped_ptrs` 含全部车流司机），退场显式销毁零泄漏 | **已静态实证 / 真卡验证中** |
 
 ### 3.3 实卡模型目录与 64-bit Hash 核验（已实卡验证）
 - 通过 `GTA6_BENCH_DUMP_MODELS=1` 在 RX 9070 运行时直接枚举 `CModelInfo` 哈希表（`0x076d5cd0`）：共检出 **`total_veh=327`（合规街车 `street_veh=149`）**、**`total_ped=2714`（合规人类平民 `civ_ped=8`）**，并确认 GTA VI `0x000bf810` 使用**完整 64-bit 模型哈希**（非零扩展 `joaat32`）。

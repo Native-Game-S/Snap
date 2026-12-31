@@ -1468,7 +1468,8 @@ fn dump_dred_full(dev: &ID3D12Device) {
         return;
     }
     use windows::Win32::Graphics::Direct3D12::{
-        ID3D12DeviceRemovedExtendedData, ID3D12DeviceRemovedExtendedData1,
+        D3D12_AUTO_BREADCRUMB_NODE1, ID3D12DeviceRemovedExtendedData,
+        ID3D12DeviceRemovedExtendedData1,
     };
     log_fatal_nonblocking("=== DRED DUMP BEGIN ===");
     unsafe {
@@ -1520,66 +1521,120 @@ fn dump_dred_full(dev: &ID3D12Device) {
             }
             match d1.GetAutoBreadcrumbsOutput1() {
                 Ok(o) => {
-                    let mut node = o.pHeadAutoBreadcrumbNode;
-                    let mut n_nodes = 0u32;
-                    while let Some(n) = node.as_ref() {
+                    // Walk all DRED nodes first and prioritize partially-executed (`0 < done < count`,
+                    // the real hung CL) and Q_DIRECT nodes ahead of blocked/completed compute/copy CLs
+                    // so high node counts never truncate the faulting queue.
+                    let mut all_nodes: Vec<(u8, bool, u32, *const D3D12_AUTO_BREADCRUMB_NODE1)> =
+                        Vec::new();
+                    let mut n_partial = 0u32;
+                    let mut n_unstarted = 0u32;
+                    let mut n_completed = 0u32;
+                    let mut cur = o.pHeadAutoBreadcrumbNode;
+                    while let Some(n) = cur.as_ref() {
                         let done = n.pLastBreadcrumbValue.as_ref().copied();
                         let qname = if !n.pCommandQueueDebugNameW.is_null() {
                             decode_pwstr_opt(n.pCommandQueueDebugNameW)
                         } else {
                             decode_pcstr_opt(n.pCommandQueueDebugNameA)
                         };
-                        let lname = if !n.pCommandListDebugNameW.is_null() {
-                            decode_pwstr_opt(n.pCommandListDebugNameW)
-                        } else {
-                            decode_pcstr_opt(n.pCommandListDebugNameA)
-                        };
-                        let hung_tag = match done {
-                            Some(d) if d < n.BreadcrumbCount => " <<< IN_FLIGHT_HUNG",
-                            _ => "",
-                        };
-                        let mut ops = Vec::new();
-                        if let Some(i) = done && !n.pCommandHistory.is_null() {
-                            let lo = i.saturating_sub(6).max(n.BreadcrumbCount.saturating_sub(65536));
-                            for j in lo..i.saturating_add(6).min(n.BreadcrumbCount) {
-                                let code = (*n.pCommandHistory.add((j % 65536) as usize)).0;
-                                let mark = if j == i { "*" } else { "" };
-                                ops.push(format!("{mark}{j}:{}({code})", dred_op_name(code)));
+                        let tier = match done {
+                            Some(d) if d > 0 && d < n.BreadcrumbCount => {
+                                n_partial += 1;
+                                0u8
                             }
+                            Some(0) if n.BreadcrumbCount > 0 => {
+                                n_unstarted += 1;
+                                1u8
+                            }
+                            None if n.BreadcrumbCount > 0 => {
+                                n_unstarted += 1;
+                                1u8
+                            }
+                            _ => {
+                                n_completed += 1;
+                                2u8
+                            }
+                        };
+                        let is_direct = qname.starts_with("Q_DIRECT");
+                        all_nodes.push((tier, !is_direct, all_nodes.len() as u32, cur));
+                        if all_nodes.len() >= 512 {
+                            break;
                         }
+                        cur = n.pNext;
+                    }
+                    let total_nodes = all_nodes.len();
+                    if total_nodes == 0 {
+                        log_fatal_nonblocking("DRED_BC: 0 AutoBreadcrumb nodes returned");
+                    } else {
                         log_fatal_nonblocking(&format!(
-                            "DRED_BC[{n_nodes}] queue=\"{qname}\"({:?}) list=\"{lname}\"({:?}) completed={done:?}/{}{hung_tag} ops=[{}]",
-                            n.pCommandQueue,
-                            n.pCommandList,
-                            n.BreadcrumbCount,
-                            ops.join(", "),
+                            "DRED_BC_SUMMARY: total={total_nodes} partial_hung={n_partial} not_started={n_unstarted} completed={n_completed}"
                         ));
-                        if n.BreadcrumbContextsCount > 0 && !n.pBreadcrumbContexts.is_null() {
-                            let mut ctx_logged = 0u32;
-                            for ci in 0..n.BreadcrumbContextsCount {
-                                let ctx = &*n.pBreadcrumbContexts.add(ci as usize);
-                                let near = done.is_none_or(|d| ctx.BreadcrumbIndex.abs_diff(d) <= 16);
-                                if near && !ctx.pContextString.is_null() {
-                                    log_fatal_nonblocking(&format!(
-                                        "  DRED_CTX idx={}: \"{}\"",
-                                        ctx.BreadcrumbIndex,
-                                        decode_pwstr_opt(ctx.pContextString),
-                                    ));
-                                    ctx_logged += 1;
-                                    if ctx_logged >= 12 {
-                                        break;
+                        all_nodes.sort_unstable_by_key(|&(tier, non_dir, orig_idx, _)| {
+                            (tier, non_dir, orig_idx)
+                        });
+                        let mut printed = 0usize;
+                        for &(tier, _, orig_idx, ptr) in &all_nodes {
+                            // Always print every partially-executed hung node; cap total at 48.
+                            if tier > 0 && printed >= 48 {
+                                break;
+                            }
+                            let n = &*ptr;
+                            let done = n.pLastBreadcrumbValue.as_ref().copied();
+                            let qname = if !n.pCommandQueueDebugNameW.is_null() {
+                                decode_pwstr_opt(n.pCommandQueueDebugNameW)
+                            } else {
+                                decode_pcstr_opt(n.pCommandQueueDebugNameA)
+                            };
+                            let lname = if !n.pCommandListDebugNameW.is_null() {
+                                decode_pwstr_opt(n.pCommandListDebugNameW)
+                            } else {
+                                decode_pcstr_opt(n.pCommandListDebugNameA)
+                            };
+                            let hung_tag = match tier {
+                                0 => " <<< IN_FLIGHT_HUNG (PARTIAL)",
+                                1 => " <<< NOT_STARTED",
+                                _ => "",
+                            };
+                            let win: u32 = if tier == 0 { 8 } else { 6 };
+                            let mut ops = Vec::new();
+                            if let Some(i) = done && !n.pCommandHistory.is_null() {
+                                let lo = i
+                                    .saturating_sub(win)
+                                    .max(n.BreadcrumbCount.saturating_sub(65536));
+                                for j in lo..i.saturating_add(win).min(n.BreadcrumbCount) {
+                                    let code = (*n.pCommandHistory.add((j % 65536) as usize)).0;
+                                    let mark = if j == i { "*" } else { "" };
+                                    ops.push(format!("{mark}{j}:{}({code})", dred_op_name(code)));
+                                }
+                            }
+                            log_fatal_nonblocking(&format!(
+                                "DRED_BC[{orig_idx}] queue=\"{qname}\"({:?}) list=\"{lname}\"({:?}) completed={done:?}/{}{hung_tag} ops=[{}]",
+                                n.pCommandQueue,
+                                n.pCommandList,
+                                n.BreadcrumbCount,
+                                ops.join(", "),
+                            ));
+                            if n.BreadcrumbContextsCount > 0 && !n.pBreadcrumbContexts.is_null() {
+                                let mut ctx_logged = 0u32;
+                                for ci in 0..n.BreadcrumbContextsCount {
+                                    let ctx = &*n.pBreadcrumbContexts.add(ci as usize);
+                                    let near =
+                                        done.is_none_or(|d| ctx.BreadcrumbIndex.abs_diff(d) <= 16);
+                                    if near && !ctx.pContextString.is_null() {
+                                        log_fatal_nonblocking(&format!(
+                                            "  DRED_CTX idx={}: \"{}\"",
+                                            ctx.BreadcrumbIndex,
+                                            decode_pwstr_opt(ctx.pContextString),
+                                        ));
+                                        ctx_logged += 1;
+                                        if ctx_logged >= 12 {
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            printed += 1;
                         }
-                        n_nodes += 1;
-                        if n_nodes >= 32 {
-                            break;
-                        }
-                        node = n.pNext;
-                    }
-                    if n_nodes == 0 {
-                        log_fatal_nonblocking("DRED_BC: 0 AutoBreadcrumb nodes returned");
                     }
                 }
                 Err(e) => log_fatal_nonblocking(&format!("DRED GetAutoBreadcrumbsOutput1: {e}")),
@@ -1683,7 +1738,9 @@ pub fn format_queues_for_blackbox(allow_com: bool) -> String {
 
 pub fn format_dred_for_blackbox() -> String {
     use std::fmt::Write as _;
-    use windows::Win32::Graphics::Direct3D12::ID3D12DeviceRemovedExtendedData1;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_AUTO_BREADCRUMB_NODE1, ID3D12DeviceRemovedExtendedData1,
+    };
     let Some(dev) = REGISTERED_DEVICE.get() else {
         return "  <device not registered>\n".to_string();
     };
@@ -1700,37 +1757,84 @@ pub fn format_dred_for_blackbox() -> String {
             }
             match d1.GetAutoBreadcrumbsOutput1() {
                 Ok(o) => {
-                    let mut node = o.pHeadAutoBreadcrumbNode;
-                    let mut n_nodes = 0u32;
-                    while let Some(n) = node.as_ref() {
+                    let mut all_nodes: Vec<(u8, bool, u32, *const D3D12_AUTO_BREADCRUMB_NODE1)> =
+                        Vec::new();
+                    let mut n_partial = 0u32;
+                    let mut n_unstarted = 0u32;
+                    let mut n_completed = 0u32;
+                    let mut cur = o.pHeadAutoBreadcrumbNode;
+                    while let Some(n) = cur.as_ref() {
                         let done = n.pLastBreadcrumbValue.as_ref().copied();
                         let qname = if !n.pCommandQueueDebugNameW.is_null() {
                             decode_pwstr_opt(n.pCommandQueueDebugNameW)
                         } else {
                             decode_pcstr_opt(n.pCommandQueueDebugNameA)
                         };
-                        let lname = if !n.pCommandListDebugNameW.is_null() {
-                            decode_pwstr_opt(n.pCommandListDebugNameW)
-                        } else {
-                            decode_pcstr_opt(n.pCommandListDebugNameA)
+                        let tier = match done {
+                            Some(d) if d > 0 && d < n.BreadcrumbCount => {
+                                n_partial += 1;
+                                0u8
+                            }
+                            Some(0) if n.BreadcrumbCount > 0 => {
+                                n_unstarted += 1;
+                                1u8
+                            }
+                            None if n.BreadcrumbCount > 0 => {
+                                n_unstarted += 1;
+                                1u8
+                            }
+                            _ => {
+                                n_completed += 1;
+                                2u8
+                            }
                         };
-                        let hung = match done {
-                            Some(d) if d < n.BreadcrumbCount => " <<< IN_FLIGHT_HUNG",
-                            _ => "",
-                        };
-                        let _ = writeln!(
-                            out,
-                            "  BC[{n_nodes}] queue=\"{qname}\" list=\"{lname}\" completed={done:?}/{}{hung}",
-                            n.BreadcrumbCount
-                        );
-                        n_nodes += 1;
-                        if n_nodes >= 16 {
+                        let is_direct = qname.starts_with("Q_DIRECT");
+                        all_nodes.push((tier, !is_direct, all_nodes.len() as u32, cur));
+                        if all_nodes.len() >= 512 {
                             break;
                         }
-                        node = n.pNext;
+                        cur = n.pNext;
                     }
-                    if n_nodes == 0 {
+                    if all_nodes.is_empty() {
                         out.push_str("  BC: 0 nodes\n");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  BC_SUMMARY: total={} partial_hung={n_partial} not_started={n_unstarted} completed={n_completed}",
+                            all_nodes.len()
+                        );
+                        all_nodes.sort_unstable_by_key(|&(tier, non_dir, orig_idx, _)| {
+                            (tier, non_dir, orig_idx)
+                        });
+                        let mut printed = 0usize;
+                        for &(tier, _, orig_idx, ptr) in &all_nodes {
+                            if tier > 0 && printed >= 24 {
+                                break;
+                            }
+                            let n = &*ptr;
+                            let done = n.pLastBreadcrumbValue.as_ref().copied();
+                            let qname = if !n.pCommandQueueDebugNameW.is_null() {
+                                decode_pwstr_opt(n.pCommandQueueDebugNameW)
+                            } else {
+                                decode_pcstr_opt(n.pCommandQueueDebugNameA)
+                            };
+                            let lname = if !n.pCommandListDebugNameW.is_null() {
+                                decode_pwstr_opt(n.pCommandListDebugNameW)
+                            } else {
+                                decode_pcstr_opt(n.pCommandListDebugNameA)
+                            };
+                            let hung = match tier {
+                                0 => " <<< IN_FLIGHT_HUNG (PARTIAL)",
+                                1 => " <<< NOT_STARTED",
+                                _ => "",
+                            };
+                            let _ = writeln!(
+                                out,
+                                "  BC[{orig_idx}] queue=\"{qname}\" list=\"{lname}\" completed={done:?}/{}{hung}",
+                                n.BreadcrumbCount
+                            );
+                            printed += 1;
+                        }
                     }
                 }
                 Err(e) => {
