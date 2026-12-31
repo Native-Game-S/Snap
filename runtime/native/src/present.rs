@@ -1073,6 +1073,7 @@ pub fn display_size() -> (u32, u32) {
             match s.as_str() {
                 "" | "auto" | "desktop" => {}
                 "720p" => return (1280, 720),
+                "900p" => return (1600, 900),
                 "1080p" => return (1920, 1080),
                 "1440p" => return (2560, 1440),
                 "4k" | "2160p" => return (3840, 2160),
@@ -1093,7 +1094,9 @@ pub fn display_size() -> (u32, u32) {
             ));
             return (w, h);
         }
-        desktop_physical_size().unwrap_or((1920, 1080))
+        // Pinned Series X native 4K baseline (100% internal scale, no auto-follow desktop).
+        // Players explicitly choose their preferred resolution in SnapLauncher or in-game settings.
+        (3840, 2160)
     })
 }
 
@@ -2288,6 +2291,8 @@ fn compute_window_layout(width: u32, height: u32) -> (u32, u32, bool) {
     } else if !force_windowed && desk_opt.is_some_and(|(dw, dh)| width >= dw && height >= dh) {
         let (dw, dh) = desk_opt.unwrap();
         (dw, dh, true)
+    } else if let Some((dw, dh)) = desk_opt {
+        (width.min(dw), height.min(dh), false)
     } else {
         (width, height, false)
     }
@@ -3166,12 +3171,16 @@ fn switch_streamline_swap_chain(g: &device::NativeGpu) -> Option<(u32, u32)> {
     }
     let mut sc_guard = SWAP_CHAIN.lock();
     let size = if let Some(sc) = sc_guard.as_mut() {
+        // Freeze outgoing XeFG tagging BEFORE draining `Q_DIRECT_0` so Render Thread cannot
+        // submit new `RV_ONLY_NOW` copies onto the outgoing context after the GPU drain.
+        if xe_pending {
+            crate::xess::begin_swapchain_teardown();
+        }
         if !drain_swap_chain(sc) {
             return None;
         }
         let sz = (sc.width, sc.height);
         crate::streamline::stop_generation(false);
-        crate::xess::stop_fg_generation();
         release_back_buffers(sc);
         let waitable = sc.waitable_obj;
         *sc_guard = None;
@@ -3218,12 +3227,13 @@ fn switch_streamline_swap_chain(g: &device::NativeGpu) -> Option<(u32, u32)> {
 }
 
 fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
+    crate::xess::on_resize_begin();
     if !drain_swap_chain(sc) {
+        crate::xess::on_resize_end();
         return;
     }
     crate::framegen::on_resize_or_mode_change("resize_buffers", sc.width, sc.height);
     crate::streamline::stop_generation(true);
-    crate::xess::stop_fg_generation();
     release_back_buffers(sc);
     let sc_flags = swap_chain_flags(sc.allow_tearing, sc.use_waitable);
     let hr = unsafe {
@@ -3261,6 +3271,7 @@ fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
             ));
         }
     }
+    crate::xess::on_resize_end();
 }
 
 fn ensure_swap_chain(g: &device::NativeGpu, width: u32, height: u32) -> bool {
@@ -5415,6 +5426,8 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         }
         let nv_generate = nv_generate && (ui.is_none() || sc.dlssg_ui[idx].is_some());
         let xe_generate = xe_generate && (ui.is_none() || sc.dlssg_ui[idx].is_some());
+        let mut xe_hudless_ok = false;
+        let mut xe_ui_ok = false;
         let mut al2_fsrfg_present = false;
         if let Some(src_res) = src {
             if sc.width >= 3840 && sc.height >= 2160 && wf_cur >= 1 {
@@ -5746,6 +5759,11 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                     && sdesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM
                 {
                     plist.CopyResource(dst, src_res);
+                    if xe_generate {
+                        xe_hudless_ok = xe_frame.as_ref().is_some_and(|f| {
+                            f.tag_hudless_on_cl(plist, src_res, (sc.width, sc.height))
+                        });
+                    }
                 } else {
                     let bx = D3D12_BOX {
                         left: 0,
@@ -5828,7 +5846,8 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                     if crate::diag_gpu_audit::enabled() {
                         crate::diag_gpu_audit::note_present_ui_comp();
                     }
-                    if let (true, Some(t)) = (nv_generate || xe_generate, sc.dlssg_ui[idx].as_ref()) {
+                    let xe_tag_ui = xe_generate && xe_hudless_ok;
+                    if let (true, Some(t)) = (nv_generate || xe_tag_ui, sc.dlssg_ui[idx].as_ref()) {
                         // Draw UI color+alpha onto this slot's dedicated transparent target
                         // (shared between DLSS-G and Intel XeSS-FG).
                         let (common, rt) =
@@ -5837,7 +5856,29 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
                         plist.OMSetRenderTargets(1, Some(&t.rtv), false, None);
                         plist.ClearRenderTargetView(t.rtv, &DLSSG_UI_CLEAR, None);
                         plist.DrawInstanced(3, 1, 0, 0);
-                        push_transition_barrier(plist, &t.tex, rt, common, 2, 0);
+                        if xe_tag_ui {
+                            push_transition_barrier(
+                                plist,
+                                &t.tex,
+                                rt,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                2,
+                                7,
+                            );
+                            xe_ui_ok = xe_frame.as_ref().is_some_and(|f| {
+                                f.tag_ui_on_cl(plist, &t.tex, (sc.width, sc.height))
+                            });
+                            push_transition_barrier(
+                                plist,
+                                &t.tex,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                common,
+                                7,
+                                0,
+                            );
+                        } else {
+                            push_transition_barrier(plist, &t.tex, rt, common, 2, 0);
+                        }
                     }
                     push_transition_barrier(
                         plist,
@@ -6200,12 +6241,7 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
             f.mark_present_start();
         }
         if let Some(f) = &xe_frame {
-            f.configure_generation(
-                xe_generate,
-                src,
-                ui.and(sc.dlssg_ui[idx].as_ref()).map(|t| &t.tex),
-                (sc.width, sc.height),
-            );
+            f.configure_generation(xe_generate && xe_hudless_ok, xe_ui_ok);
             f.mark_present_start();
         }
         if al2_fsrfg_present {
@@ -6242,6 +6278,21 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         }
         if let Some(f) = &xe_frame {
             f.mark_present_end();
+        }
+        // Vendor proxy swapchains (XeSS-FG / Streamline DLSS-G) submit GPU commands onto
+        // `Q_DIRECT_0` inside `Present()`. Signal a post-Present fence BEFORE `on_present_complete`
+        // so `sc.present_fences[idx]` and `record_present_queue_fvs(frame)` cover all proxy work
+        // (zero extra `Signal` on pure native DXGI swapchain when FG is OFF).
+        let mut fv = fv;
+        if hr.is_ok()
+            && !safety::is_submission_frozen()
+            && (crate::xess::xefg_swapchain_active() || crate::streamline::session_live())
+        {
+            let _dq = g.direct_queue_lock.lock();
+            let post_fv = safety::on_queue_execute(g.direct_queue_slot);
+            if post_fv > fv {
+                fv = post_fv;
+            }
         }
         crate::sync_ring::record(
             g.direct_queue_slot as usize,

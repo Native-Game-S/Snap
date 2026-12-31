@@ -208,6 +208,7 @@ EXPORTS
     gta6_native_mark_hotkey_vk
     gta6_native_mark_publish_world
     gta6_native_mark_trigger
+    gta6_native_mark_current_frame
     gta6_native_sr_clear_radiance
     gta6_native_diag_main_sync
     gta6_native_diag_rt_exec

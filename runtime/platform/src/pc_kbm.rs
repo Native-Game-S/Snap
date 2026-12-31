@@ -644,6 +644,36 @@ impl KbmCollector {
         self.seq = self.seq.wrapping_add(1);
         self.last_qpc = qpc;
         self.raw_kb_events = self.raw_kb_events.wrapping_add(1);
+        if device != WND_KEY_DEVICE_ID {
+            let minimized = WND_MINIMIZED.load(Ordering::Acquire);
+            if crate::diag_f9_repro::should_record_key_event(
+                self.has_focus,
+                minimized,
+                is_rebind_capturing(),
+                is_capture_guard_active(),
+                decoded.win_vk,
+                false,
+                swallow_vk,
+            ) && crate::diag_f9_repro::should_record_key_event(
+                self.has_focus,
+                minimized,
+                is_rebind_capturing(),
+                is_capture_guard_active(),
+                raw_vkey,
+                false,
+                swallow_vk,
+            ) {
+                crate::diag_f9_repro::record_key_raw(
+                    make_code,
+                    flags,
+                    raw_vkey,
+                    decoded.pressed,
+                    qpc.max(0) as u64,
+                );
+            } else {
+                crate::diag_f9_repro::note_filtered_input();
+            }
+        }
 
         if let Some(svk) = swallow_vk {
             if svk != 0 && (decoded.win_vk == svk || decoded.key == svk) {
@@ -715,6 +745,29 @@ impl KbmCollector {
         if make_code == 0 && raw_vkey == 0xE5 {
             return None;
         }
+        let is_sys = matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP);
+        if crate::diag_f9_repro::should_record_key_event(
+            self.has_focus,
+            WND_MINIMIZED.load(Ordering::Acquire),
+            is_rebind_capturing(),
+            is_capture_guard_active(),
+            raw_vkey,
+            is_sys,
+            swallow_vk,
+        ) {
+            crate::diag_f9_repro::record_key_wnd(
+                msg,
+                raw_vkey,
+                make_code,
+                is_e0,
+                is_up,
+                is_repeat,
+                lp as u32,
+                qpc.max(0) as u64,
+            );
+        } else {
+            crate::diag_f9_repro::note_filtered_input();
+        }
         let flags = (if is_up { RI_KEY_BREAK as u16 } else { 0 })
             | (if is_e0 { RI_KEY_E0 as u16 } else { 0 });
         if is_repeat {
@@ -745,6 +798,34 @@ impl KbmCollector {
         self.last_qpc = qpc;
         self.raw_mouse_events = self.raw_mouse_events.wrapping_add(1);
         self.mouse_device = device;
+        if crate::diag_f9_repro::should_record_mouse_event(
+            self.has_focus,
+            WND_MINIMIZED.load(Ordering::Acquire),
+            is_rebind_capturing(),
+            is_capture_guard_active(),
+        ) {
+            let wh = if (button_flags & RI_MOUSE_WHEEL as u16) != 0 {
+                button_data as i16
+            } else {
+                0
+            };
+            let hwh = if (button_flags & RI_MOUSE_HWHEEL as u16) != 0 {
+                button_data as i16
+            } else {
+                0
+            };
+            crate::diag_f9_repro::record_mouse_raw(
+                last_x,
+                last_y,
+                button_flags,
+                wh,
+                hwh,
+                us_flags,
+                qpc.max(0) as u64,
+            );
+        } else {
+            crate::diag_f9_repro::note_filtered_input();
+        }
 
         let mut frame_dx = 0i64;
         let mut frame_dy = 0i64;
@@ -940,6 +1021,12 @@ impl KbmCollector {
     }
 
     pub fn on_focus_lost(&mut self) {
+        HAS_FOCUS_FAST.store(false, Ordering::Release);
+        crate::diag_f9_repro::record_focus_device(
+            crate::diag_f9_repro::FOCUS_SUB_LOST,
+            0,
+            query_qpc().max(0) as u64,
+        );
         self.has_focus = false;
         let mut released = 0u64;
         for i in 0..KEY_TABLE_LEN {
@@ -976,6 +1063,12 @@ impl KbmCollector {
     }
 
     pub fn on_focus_gained(&mut self) {
+        HAS_FOCUS_FAST.store(true, Ordering::Release);
+        crate::diag_f9_repro::record_focus_device(
+            crate::diag_f9_repro::FOCUS_SUB_GAINED,
+            0,
+            query_qpc().max(0) as u64,
+        );
         self.has_focus = true;
         self.mouse_rel_dx = 0;
         self.mouse_rel_dy = 0;
@@ -993,6 +1086,11 @@ impl KbmCollector {
     }
 
     pub fn on_device_removed(&mut self, device: usize) {
+        crate::diag_f9_repro::record_focus_device(
+            crate::diag_f9_repro::FOCUS_SUB_DEVICE_REMOVED,
+            device,
+            query_qpc().max(0) as u64,
+        );
         let mut released = 0u64;
         for i in 0..KEY_TABLE_LEN {
             if self.kb_held[i] && (device == 0 || self.kb_device[i] == device) {
@@ -1253,6 +1351,13 @@ pub const CAP_REASON_CAM_IDLE: u8 = 13;
 pub const CAP_REASON_CUTSCENE: u8 = 15;
 
 static WND_MINIMIZED: AtomicBool = AtomicBool::new(false);
+static HAS_FOCUS_FAST: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free foreground focus query for platform diagnostics (`true` only while focused & not minimized).
+#[inline]
+pub(crate) fn has_focus_fast() -> bool {
+    HAS_FOCUS_FAST.load(Ordering::Acquire) && !WND_MINIMIZED.load(Ordering::Acquire)
+}
 static WND_IN_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
 static ENGINE_CAPTURE_ELIGIBLE: AtomicBool = AtomicBool::new(false);
 static LAST_POSTED_CAPTURE: AtomicU8 = AtomicU8::new(0xFF);
@@ -1579,6 +1684,94 @@ unsafe fn process_wm_input(lparam: isize) {
     }
 }
 
+pub(crate) fn replay_reset_collector_focus_gained() {
+    let mut col = collector().lock();
+    col.on_focus_lost();
+    col.on_focus_gained();
+    reset_state_machines_on_focus_lost();
+}
+
+pub(crate) fn replay_inject_key_wnd(msg: u32, wparam: usize, lparam: isize, qpc: i64) {
+    let mut col = collector().lock();
+    col.has_focus = true;
+    let _ = col.push_wnd_key_message(msg, wparam, lparam, qpc, None);
+}
+
+pub(crate) fn replay_inject_key_raw(make_code: u16, flags: u16, raw_vkey: u16, qpc: i64) {
+    let mut col = collector().lock();
+    col.has_focus = true;
+    let _ = col.push_keyboard_packet(TEST_DRIVER_DEVICE_ID, make_code, flags, raw_vkey, qpc, None);
+}
+
+pub(crate) fn replay_inject_mouse_raw(
+    us_flags: u16,
+    button_flags: u16,
+    button_data: u16,
+    dx: i32,
+    dy: i32,
+    qpc: i64,
+) {
+    let mut col = collector().lock();
+    col.has_focus = true;
+    col.push_mouse_packet(
+        TEST_DRIVER_DEVICE_ID,
+        us_flags,
+        button_flags,
+        button_data,
+        dx,
+        dy,
+        0,
+        0,
+        qpc,
+    );
+}
+
+pub(crate) fn replay_inject_mouse_map_pos(norm_x: f32, norm_y: f32, client_x: i32, client_y: i32) {
+    CLIENT_CURSOR_X.store(client_x, Ordering::Relaxed);
+    CLIENT_CURSOR_Y.store(client_y, Ordering::Relaxed);
+    MAP_CURSOR_NX_BITS.store(norm_x.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    MAP_CURSOR_NY_BITS.store(norm_y.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    MAP_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn replay_inject_focus_lost() {
+    collector().lock().on_focus_lost();
+    reset_state_machines_on_focus_lost();
+}
+
+pub(crate) fn replay_inject_focus_gained() {
+    collector().lock().on_focus_gained();
+}
+
+pub(crate) fn replay_inject_device_removed(dev: usize) {
+    collector().lock().on_device_removed(dev);
+}
+
+/// Probes current local-player vehicle occupancy & key RAGE scripted-scene / cutscene flags
+/// using verified native RVAs (read-only diagnostic telemetry for F9 recording & `--replay`).
+pub(crate) unsafe fn probe_vehicle_and_script_state(base: usize) -> (bool, i32, u32, bool) {
+    if base == 0 {
+        return (false, -1, 0, false);
+    }
+    let ped_ptr = unsafe { *((base + RVA_LOCAL_PLAYER_PED_PTR) as *const usize) };
+    let (in_veh, veh_type) = match unsafe { local_ped_vehicle_info(base, ped_ptr) } {
+        Some((vt, _is_sub)) => (true, vt as i32),
+        None => (false, -1),
+    };
+    let get_id: unsafe extern "C" fn() -> u32 =
+        unsafe { std::mem::transmute(base + RVA_ACTIVE_SCENE_ID) };
+    let is_running: unsafe extern "C" fn(u32) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_ACTIVE_SCENE_IS_RUNNING) };
+    let raw_id = unsafe { get_id() };
+    let scene_id = if raw_id != 0 && unsafe { is_running(raw_id) != 0 } {
+        raw_id
+    } else {
+        0
+    };
+    let cutscene_skip = unsafe { is_cutscene_skip_active(base) };
+    (in_veh, veh_type, scene_id, cutscene_skip)
+}
+
 pub(crate) fn snapshot_for_io_keyboard(out: &mut Vec<ActiveKeyEntry>) {
     maybe_tick_kbm_test_script();
     let mut col = collector().lock();
@@ -1641,6 +1834,25 @@ pub unsafe extern "system" fn gta6_pc_kbm_on_wnd_msg(
     wparam: usize,
     lparam: isize,
 ) -> i32 {
+    // Isolate host physical keyboard/mouse/focus events completely during F9 `--replay` playback.
+    if crate::diag_f9_replay::is_active()
+        && matches!(
+            msg,
+            WM_KEYDOWN
+                | WM_KEYUP
+                | WM_SYSKEYDOWN
+                | WM_SYSKEYUP
+                | WM_INPUT
+                | WM_MOUSEMOVE
+                | WM_INPUT_DEVICE_CHANGE
+                | WM_KILLFOCUS
+                | WM_SETFOCUS
+                | WM_ACTIVATE
+                | WM_ACTIVATEAPP
+        )
+    {
+        return 0;
+    }
     match msg {
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let qpc = query_qpc();
@@ -1718,9 +1930,25 @@ pub unsafe extern "system" fn gta6_pc_kbm_on_wnd_msg(
                     }
                 }
             }
-            let _ = store_client_cursor(x, y, cw, ch);
+            let norm = store_client_cursor(x, y, cw, ch);
             if is_map_canvas_live_fast() {
                 MAP_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+                if crate::diag_f9_repro::should_record_mouse_event(
+                    has_focus_fast(),
+                    false,
+                    is_rebind_capturing(),
+                    is_capture_guard_active(),
+                ) {
+                    crate::diag_f9_repro::record_mouse_map_pos(
+                        norm[0],
+                        norm[1],
+                        x,
+                        y,
+                        query_qpc().max(0) as u64,
+                    );
+                } else {
+                    crate::diag_f9_repro::note_filtered_input();
+                }
             }
             return 0;
         }
@@ -7104,7 +7332,9 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
     };
     let eval_now_qpc = query_qpc();
     let prev_eval_qpc = LAST_ACTION_EVAL_QPC.swap(eval_now_qpc, Ordering::AcqRel);
-    snap.dt_sec = if prev_eval_qpc > 0 && eval_now_qpc > prev_eval_qpc {
+    snap.dt_sec = if let Some(rep_dt) = crate::diag_f9_replay::current_injected_dt_sec() {
+        rep_dt
+    } else if prev_eval_qpc > 0 && eval_now_qpc > prev_eval_qpc {
         (((eval_now_qpc - prev_eval_qpc) as f64) / qpc_freq_hz()) as f32
     } else {
         1.0 / 60.0

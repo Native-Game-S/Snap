@@ -153,8 +153,32 @@ pub extern "C" fn fence_create_rage() -> *mut c_void {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceWaitStep {
+    Complete,
+    DeviceRemoved,
+    SubmissionFrozen,
+    KeepWaiting,
+}
+
+#[inline]
+fn eval_fence_wait_step(cur: u64, want: u64, submission_frozen: bool) -> FenceWaitStep {
+    if cur == u64::MAX {
+        FenceWaitStep::DeviceRemoved
+    } else if cur >= want {
+        FenceWaitStep::Complete
+    } else if submission_frozen {
+        FenceWaitStep::SubmissionFrozen
+    } else {
+        FenceWaitStep::KeepWaiting
+    }
+}
+
 /// Replaces `0x04fb0a90` (`sga::CpuWaitFenceInner(fence_raw, val56, spin_flag)`).
 /// Both `0x04fb0a50` and `0x04fb0910` call this with a REAL native `ID3D12Fence*`.
+/// Waits until the GPU fence reaches `val`, a real `DeviceRemoved` (`u64::MAX`/TDR) occurs,
+/// or submission is frozen by shutdown/watchdog — never returns early on a fixed timeout
+/// while GPU work is still pending.
 pub extern "C" fn fence_wait_rage(fence_raw: *mut c_void, val_encoded: u64, _spin_flag: u32) {
     if fence_raw.is_null() {
         return;
@@ -195,36 +219,64 @@ pub extern "C" fn fence_wait_rage(fence_raw: *mut c_void, val_encoded: u64, _spi
         crate::profile::lowframe_note_fence_wait(false);
         return;
     }
+    const WAIT_SLICE_MS: u32 = 3000;
     unsafe {
-        for attempt in 1..=3 {
+        let mut attempt: u64 = 0;
+        loop {
+            attempt = attempt.saturating_add(1);
             device::reset_win_event(ev);
             let cur_pre = fence.GetCompletedValue();
-            if cur_pre == u64::MAX {
-                crate::profile::lowframe_note_fence_wait(false);
-                device::check_device_removed(0x887A_0005_u32 as i32, "fence_wait_rage");
-                return;
+            match eval_fence_wait_step(cur_pre, val, safety::is_submission_frozen()) {
+                FenceWaitStep::DeviceRemoved => {
+                    crate::profile::lowframe_note_fence_wait(false);
+                    device::check_device_removed(0x887A_0005_u32 as i32, "fence_wait_rage");
+                    return;
+                }
+                FenceWaitStep::Complete | FenceWaitStep::SubmissionFrozen => break,
+                FenceWaitStep::KeepWaiting => {}
             }
-            if cur_pre >= val || safety::is_submission_frozen() {
-                break;
+            if let Err(err) = fence.SetEventOnCompletion(val, HANDLE(ev)) {
+                let cur_err = fence.GetCompletedValue();
+                match eval_fence_wait_step(cur_err, val, safety::is_submission_frozen()) {
+                    FenceWaitStep::DeviceRemoved => {
+                        crate::profile::lowframe_note_fence_wait(false);
+                        device::check_device_removed(
+                            err.code().0,
+                            "fence_wait_rage_set_event",
+                        );
+                        return;
+                    }
+                    FenceWaitStep::Complete | FenceWaitStep::SubmissionFrozen => break,
+                    FenceWaitStep::KeepWaiting => {
+                        if attempt == 1 || attempt % 50 == 0 {
+                            safety::log_line(&format!(
+                                "WARN: fence_wait_rage SetEventOnCompletion failed ({err:?}, want={val}, cur={cur_err}); retrying"
+                            ));
+                        }
+                        device::check_device_removed_fast();
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
+                }
             }
-            if fence.SetEventOnCompletion(val, HANDLE(ev)).is_err() {
-                break;
-            }
-            let wait_res = WaitForSingleObject(ev, 3000);
+            let wait_res = WaitForSingleObject(ev, WAIT_SLICE_MS);
             let cur = fence.GetCompletedValue();
-            if cur == u64::MAX {
-                crate::profile::lowframe_note_fence_wait(false);
-                device::check_device_removed(0x887A_0006_u32 as i32, "fence_wait_rage_timeout");
-                return;
-            }
-            if cur >= val || safety::is_submission_frozen() {
-                break;
-            }
-            if wait_res != 0 && attempt == 3 {
-                safety::log_line(&format!(
-                    "WARN: fence_wait_rage timeout (want={val}, cur={cur})"
-                ));
-                device::check_device_removed_fast();
+            match eval_fence_wait_step(cur, val, safety::is_submission_frozen()) {
+                FenceWaitStep::DeviceRemoved => {
+                    crate::profile::lowframe_note_fence_wait(false);
+                    device::check_device_removed(0x887A_0006_u32 as i32, "fence_wait_rage_timeout");
+                    return;
+                }
+                FenceWaitStep::Complete | FenceWaitStep::SubmissionFrozen => break,
+                FenceWaitStep::KeepWaiting => {
+                    if wait_res != 0 && (attempt == 3 || (attempt > 3 && (attempt - 3) % 5 == 0)) {
+                        let elapsed_s = attempt.saturating_mul((WAIT_SLICE_MS / 1000) as u64);
+                        safety::log_line(&format!(
+                            "WARN: fence_wait_rage still waiting after {elapsed_s}s (want={val}, cur={cur})"
+                        ));
+                        device::check_device_removed_fast();
+                    }
+                }
             }
         }
     }
@@ -1033,7 +1085,21 @@ pub extern "system" fn gta6_native_dev_create_dsv(
 
 #[cfg(test)]
 mod tests {
-    use super::{can_elide_completed_wait, resolve_apply_settings_dims};
+    use super::{
+        can_elide_completed_wait, eval_fence_wait_step, resolve_apply_settings_dims, FenceWaitStep,
+    };
+
+    #[test]
+    fn fence_wait_step_never_returns_early_while_pending_on_live_device() {
+        assert_eq!(eval_fence_wait_step(5, 10, false), FenceWaitStep::KeepWaiting);
+        assert_eq!(eval_fence_wait_step(9, 10, false), FenceWaitStep::KeepWaiting);
+        assert_eq!(eval_fence_wait_step(10, 10, false), FenceWaitStep::Complete);
+        assert_eq!(eval_fence_wait_step(11, 10, false), FenceWaitStep::Complete);
+        assert_eq!(eval_fence_wait_step(u64::MAX, 10, false), FenceWaitStep::DeviceRemoved);
+        assert_eq!(eval_fence_wait_step(u64::MAX, 10, true), FenceWaitStep::DeviceRemoved);
+        assert_eq!(eval_fence_wait_step(5, 10, true), FenceWaitStep::SubmissionFrozen);
+        assert_eq!(eval_fence_wait_step(10, 10, true), FenceWaitStep::Complete);
+    }
 
     #[test]
     fn completed_wait_elision_honors_device_removed_and_debug_layer() {

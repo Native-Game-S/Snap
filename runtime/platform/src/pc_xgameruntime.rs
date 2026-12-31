@@ -883,6 +883,7 @@ pub struct GsProvider {
 pub struct GsContainer {
     dir: std::path::PathBuf,
     name: String,
+    in_memory_f9: bool,
 }
 
 pub struct GsUpdate {
@@ -890,6 +891,61 @@ pub struct GsUpdate {
     display_name: Option<String>,
     writes: Vec<(String, Vec<u8>)>,
     deletes: Vec<String>,
+    in_memory_f9: bool,
+}
+
+// =============================================================================
+// Default-OFF F9 In-Memory Save Capture Gate (ZERO disk writes to SARC0000..15)
+// =============================================================================
+
+struct F9RamCaptureState {
+    armed: bool,
+    save_data: Option<Vec<u8>>,
+    save_hdr: Option<Vec<u8>>,
+}
+
+static F9_RAM_CAPTURE: OnceLock<Mutex<F9RamCaptureState>> = OnceLock::new();
+static F9_RAM_CAPTURE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn f9_ram_capture_state() -> &'static Mutex<F9RamCaptureState> {
+    F9_RAM_CAPTURE.get_or_init(|| {
+        Mutex::new(F9RamCaptureState {
+            armed: false,
+            save_data: None,
+            save_hdr: None,
+        })
+    })
+}
+
+pub(crate) fn f9_arm_ram_capture() {
+    let mut st = f9_ram_capture_state().lock();
+    st.armed = true;
+    st.save_data = None;
+    st.save_hdr = None;
+    F9_RAM_CAPTURE_ARMED.store(true, Ordering::Release);
+}
+
+pub(crate) fn f9_disarm_ram_capture() {
+    F9_RAM_CAPTURE_ARMED.store(false, Ordering::Release);
+    let mut st = f9_ram_capture_state().lock();
+    st.armed = false;
+    st.save_data = None;
+    st.save_hdr = None;
+}
+
+pub(crate) fn f9_take_ram_capture() -> Option<(Vec<u8>, Vec<u8>)> {
+    F9_RAM_CAPTURE_ARMED.store(false, Ordering::Release);
+    let mut st = f9_ram_capture_state().lock();
+    st.armed = false;
+    let data = st.save_data.take()?;
+    let hdr = st.save_hdr.take()?;
+    Some((data, hdr))
+}
+
+#[inline]
+fn f9_is_ram_capture_armed() -> bool {
+    F9_RAM_CAPTURE_ARMED.load(Ordering::Acquire)
 }
 
 #[repr(C)]
@@ -943,6 +999,10 @@ unsafe fn cstr_opt(p: *const c_char) -> Option<String> {
 }
 
 fn gs_root_dir() -> std::path::PathBuf {
+    if let Some(staged) = crate::diag_f9_replay::staged_save_dir() {
+        let _ = std::fs::create_dir_all(staged);
+        return staged.clone();
+    }
     let p = std::env::var("GTA6_SAVE_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1070,6 +1130,22 @@ fn gs_pack_into_buffer(
 }
 
 fn gs_commit_update(u: &mut GsUpdate) -> HRESULT {
+    if u.in_memory_f9 {
+        let mut st = f9_ram_capture_state().lock();
+        if st.armed {
+            for (name, bytes) in u.writes.drain(..) {
+                if name == "Save Game Data" {
+                    st.save_data = Some(bytes);
+                } else if name == "Save Game Header" {
+                    st.save_hdr = Some(bytes);
+                }
+            }
+        } else {
+            u.writes.clear();
+        }
+        u.deletes.clear();
+        return S_OK;
+    }
     if let Err(e) = std::fs::create_dir_all(&u.dir) {
         pc_log!("PC Save commit mkdir failed ({}): {e}", u.dir.display());
         return E_INVALIDARG;
@@ -1183,6 +1259,9 @@ pub extern "system" fn gta6_pc_gs_del_container_async(
     let Some(n) = (unsafe { cstr_opt(name) }) else {
         return finish_async_block(block, E_INVALIDARG, Vec::new());
     };
+    if n == "SARC0000" && f9_is_ram_capture_armed() {
+        return finish_async_block(block, S_OK, Vec::new());
+    }
     let dir = unsafe { &(*prov).root }.join(gs_sanitize(&n));
     let hr = if dir.exists() {
         match std::fs::remove_dir_all(&dir) {
@@ -1304,7 +1383,15 @@ pub extern "system" fn gta6_pc_gs_create_container(
         return E_INVALIDARG;
     };
     let dir = unsafe { &(*prov).root }.join(gs_sanitize(&n));
-    put(out, Box::into_raw(Box::new(GsContainer { dir, name: n })))
+    let in_memory_f9 = n == "SARC0000" && f9_is_ram_capture_armed();
+    put(
+        out,
+        Box::into_raw(Box::new(GsContainer {
+            dir,
+            name: n,
+            in_memory_f9,
+        })),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -1439,6 +1526,7 @@ pub extern "system" fn gta6_pc_gs_create_update(
         display_name: dn,
         writes: Vec::new(),
         deletes: Vec::new(),
+        in_memory_f9: c.in_memory_f9,
     });
     put(out, Box::into_raw(u))
 }

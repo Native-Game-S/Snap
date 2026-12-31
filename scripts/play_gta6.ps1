@@ -13,37 +13,8 @@ $env:GTA6_BUILD_DIR = Join-Path $root 'build'
 $env:GTA6_D3D12_DEBUG = if ($DebugLayer) { "1" } else { "0" }
 
 if ([string]::IsNullOrWhiteSpace($DisplayMode)) {
-    $deskMode = ""
-    try {
-        if (-not ("Gta6Native.WinDispPtr" -as [type])) {
-            $sig = '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool EnumDisplaySettingsW(IntPtr dev, int mode, [In, Out] byte[] dm);'
-            Add-Type -MemberDefinition $sig -Name 'WinDispPtr' -Namespace 'Gta6Native' | Out-Null
-        }
-        $dmBuf = New-Object byte[] 220
-        [BitConverter]::GetBytes([uint16]220).CopyTo($dmBuf, 68)
-        if ([Gta6Native.WinDispPtr]::EnumDisplaySettingsW([IntPtr]::Zero, -1, $dmBuf)) {
-            $dw = [BitConverter]::ToUInt32($dmBuf, 172) -band 0xFFFFFFFE
-            $dh = [BitConverter]::ToUInt32($dmBuf, 176) -band 0xFFFFFFFE
-            if ($dw -ge 640 -and $dh -ge 360) {
-                $deskMode = "${dw}x${dh}"
-            }
-        }
-    } catch {}
-    if ([string]::IsNullOrWhiteSpace($deskMode)) {
-        try {
-            $vc = Get-CimInstance Win32_VideoController | Where-Object { $_.CurrentHorizontalResolution -ge 640 -and $_.CurrentVerticalResolution -ge 360 } | Select-Object -First 1
-            if ($vc) {
-                $dw = ([uint32]$vc.CurrentHorizontalResolution) -band 0xFFFFFFFE
-                $dh = ([uint32]$vc.CurrentVerticalResolution) -band 0xFFFFFFFE
-                $deskMode = "${dw}x${dh}"
-            }
-        } catch {}
-    }
-    if ([string]::IsNullOrWhiteSpace($deskMode)) {
-        $deskMode = "1920x1080"
-    }
-    $env:GTA6_DISPLAY_MODE = $deskMode
-    $modeSummary = "$deskMode (1:1 native render = output, desktop default)"
+    Remove-Item Env:GTA6_DISPLAY_MODE -ErrorAction SilentlyContinue
+    $modeSummary = "3840x2160 (native 4K 100% default, or settings.json if saved; pass -DisplayMode WxH to override)"
 } else {
     $env:GTA6_DISPLAY_MODE = $DisplayMode
     $modeSummary = "$DisplayMode (1:1 native render = output, -DisplayMode override)"

@@ -1003,6 +1003,7 @@ pub extern "C" fn gta6_pc_early_init(temp_path_w: *mut u16) {
     pc_log!("Assets root: {}", assets_dir().display());
     unsafe { init_exe_root_paths(temp_path_w) };
     crate::pc_ro_reuse::early_init();
+    crate::diag_f9_replay::early_init();
     if std::env::var("GTA6_DIAG_TEST_PANIC").is_ok_and(|v| v.trim() == "platform") {
         let _ = std::panic::catch_unwind(|| {
             panic!("GTA6_DIAG_TEST_PANIC triggered in gta6_platform");

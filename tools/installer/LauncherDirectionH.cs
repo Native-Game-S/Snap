@@ -99,8 +99,11 @@ namespace GTA6Launcher {
         // Ambient animation controller
         private Storyboard _sbAmbientBreath;
         private Storyboard _sbAmbientSpin;
+        private Storyboard _sbResAlertPulse;
         private bool _ambientStarted;
         private bool _ambientPaused;
+        private bool _resAlertPulseStarted;
+        private bool _resAlertPulsePaused;
         private bool _isWindowActive = true;
         private bool _isGameRunning;
         private bool _uiAnimationsAllowed = true;
@@ -163,6 +166,13 @@ namespace GTA6Launcher {
         private Border _pnlHomeError;
         private TextBlock _lblHomeError;
         private Button _btnErrFix;
+        private Border _pnlHome4kAlert;
+        private Border _home4kPulseBorder;
+        private Ellipse _home4kBeaconDot;
+        private TextBlock _lblHome4kTitle;
+        private TextBlock _lblHome4kBody;
+        private Button _btnHome4kQuickSwitch;
+        private Button _btnHome4kChangeRes;
         private TextBlock _lblDockMeta;
 
         // 8-step hairline filaments & timing
@@ -176,6 +186,7 @@ namespace GTA6Launcher {
         private Button _btnConvert;
         private Button _btnPlay;
         private Button _btnExportLogs;
+        private Button _btnExportRepro;
         private Button _btnToggleLog;
 
         // Config & Hardware page controls (100% parity with original Program.cs)
@@ -221,6 +232,9 @@ namespace GTA6Launcher {
         private TextBlock _lblDiskInfo;
         private TextBlock _lblDiskBadge;
 
+        private Border _pnlConfigResHighlight;
+        private Border _pnlConfigRes4kPill;
+        private TextBlock _lblConfigRes4kPill;
         private ComboBox _cmbDisplayMode;
         private Border _pnlCustomResWrap;
         private TextBox _txtCustomRes;
@@ -230,6 +244,10 @@ namespace GTA6Launcher {
         private Slider _sldMouseSens;
         private TextBox _txtMouseSens;
         private CheckBox _chkInvertY;
+        private CheckBox _chkF9Repro;
+        private TextBlock _lblF9ReproTitle;
+        private CheckBox _chkF9IncludeSave;
+        private TextBlock _lblF9IncludeSaveTitle;
         private CheckBox _chkSpaceSaving;
         private TextBlock _lblSpaceSavingTitle;
         private CheckBox _chkRoReuse;
@@ -278,6 +296,7 @@ namespace GTA6Launcher {
         private TextBox _txtLog;
         private Button _btnLogFoldToggle;
         private Button _btnLogExport;
+        private Button _btnLogExportRepro;
         private Button _btnLogBack;
         private TextBlock _lblLogFooterStatus;
         private bool _logCompactTail;
@@ -343,6 +362,11 @@ namespace GTA6Launcher {
         internal string ConvertButtonText { get { return _btnConvert != null ? Convert.ToString(_btnConvert.Content) : ""; } }
         internal string PlayButtonText { get { return _btnPlay != null ? Convert.ToString(_btnPlay.Content) : ""; } }
         internal string DisplayHintText { get { return _lblDisplayHint != null ? _lblDisplayHint.Text : ""; } }
+        internal bool IsHome4kAlertVisible { get { return _pnlHome4kAlert != null && _pnlHome4kAlert.Visibility == Visibility.Visible; } }
+        internal bool IsConfigRes4kHighlightActive { get { return _pnlConfigRes4kPill != null && _pnlConfigRes4kPill.Visibility == Visibility.Visible; } }
+        internal string DisplayModeValue { get { return _displayMode; } }
+        internal void ClickQuickSwitchNon4kForTest() { OnQuickSwitchNon4kResClicked(this, EventArgs.Empty); }
+        internal void LoadLauncherPrefsForTest() { LoadLauncherPrefs(); }
         internal string UpdateStatusText { get { return _lblUpdateStatus != null ? _lblUpdateStatus.Text : ""; } }
         internal string SourcePathText { get { return _txtSource != null ? _txtSource.Text : ""; } set { if (_txtSource != null) _txtSource.Text = value ?? ""; } }
         internal string OutputPathText { get { return _txtOutput != null ? _txtOutput.Text : ""; } set { if (_txtOutput != null) _txtOutput.Text = value ?? ""; } }
@@ -1079,6 +1103,108 @@ namespace GTA6Launcher {
             _pnlHomeSaveHint.Child = hintGrid;
             midSlot.Children.Add(_pnlHomeSaveHint);
 
+            // High-Visibility Glowing / Pulsing Native 4K Resolution Check Banner (visible whenever 4K+ selected)
+            int initQw, initQh;
+            ComputeQuickNon4kTargetStatic(_deskWidth, _deskHeight, out initQw, out initQh);
+            _pnlHome4kAlert = new Border {
+                Visibility = Visibility.Visible,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Width = 900,
+                CornerRadius = new CornerRadius(12),
+                Margin = new Thickness(0, 2, 0, 6),
+                Background = CreateLinearBrush(Color.FromArgb(236, 74, 24, 6), Color.FromArgb(232, 42, 14, 7), 0),
+                BorderBrush = FreezeBrush(Color.FromArgb(235, 255, 190, 48)),
+                BorderThickness = new Thickness(1.6),
+                Effect = new DropShadowEffect {
+                    Color = Color.FromRgb(255, 172, 12),
+                    BlurRadius = 20,
+                    ShadowDepth = 0,
+                    Opacity = 0.72
+                }
+            };
+            var alertHost = new Grid();
+            _home4kPulseBorder = new Border {
+                CornerRadius = new CornerRadius(11),
+                BorderBrush = FreezeBrush(Color.FromRgb(255, 232, 132)),
+                BorderThickness = new Thickness(2.0),
+                Background = CreateLinearBrush(Color.FromArgb(44, 255, 200, 56), Color.FromArgb(12, 255, 148, 24), 90),
+                IsHitTestVisible = false,
+                Opacity = 0.85
+            };
+            alertHost.Children.Add(_home4kPulseBorder);
+
+            var alertDock = new DockPanel {
+                LastChildFill = true,
+                Margin = new Thickness(13, 6, 11, 6)
+            };
+
+            var alertBtnRow = new StackPanel {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(10, 0, 0, 0)
+            };
+            _btnHome4kQuickSwitch = CreateObsidianRectButton(LauncherStrings.F("home.res4k.btn_quick", initQw, initQh), 26, 11);
+            _btnHome4kQuickSwitch.Background = CreateLinearBrush(Color.FromRgb(255, 196, 54), Color.FromRgb(218, 126, 16), 90);
+            _btnHome4kQuickSwitch.BorderBrush = FreezeBrush(Color.FromRgb(255, 242, 186));
+            _btnHome4kQuickSwitch.Foreground = FreezeBrush(Color.FromRgb(20, 12, 4));
+            _btnHome4kQuickSwitch.FontWeight = FontWeights.Bold;
+            _btnHome4kQuickSwitch.Padding = new Thickness(11, 0, 11, 0);
+            _btnHome4kQuickSwitch.Margin = new Thickness(0, 0, 6, 0);
+            _btnHome4kQuickSwitch.Click += OnQuickSwitchNon4kResClicked;
+            alertBtnRow.Children.Add(_btnHome4kQuickSwitch);
+
+            _btnHome4kChangeRes = CreateGhostPillButton(LauncherStrings.T("home.res4k.btn_config"), 26, 10.5);
+            _btnHome4kChangeRes.BorderBrush = FreezeBrush(Color.FromArgb(200, 255, 204, 88));
+            _btnHome4kChangeRes.Foreground = FreezeBrush(Color.FromRgb(255, 236, 178));
+            _btnHome4kChangeRes.Click += OnJumpToResolutionConfigClicked;
+            alertBtnRow.Children.Add(_btnHome4kChangeRes);
+
+            DockPanel.SetDock(alertBtnRow, Dock.Right);
+            alertDock.Children.Add(alertBtnRow);
+
+            var alertTextRow = new DockPanel { LastChildFill = true, VerticalAlignment = VerticalAlignment.Center };
+            _home4kBeaconDot = new Ellipse {
+                Width = 10,
+                Height = 10,
+                Fill = FreezeBrush(Color.FromRgb(255, 214, 64)),
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new ScaleTransform(1.0, 1.0),
+                Effect = new DropShadowEffect {
+                    Color = Color.FromRgb(255, 196, 36),
+                    BlurRadius = 10,
+                    ShadowDepth = 0,
+                    Opacity = 0.95
+                }
+            };
+            DockPanel.SetDock(_home4kBeaconDot, Dock.Left);
+            alertTextRow.Children.Add(_home4kBeaconDot);
+
+            var alertCopyStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            _lblHome4kTitle = new TextBlock {
+                Text = LauncherStrings.T("home.res4k.title"),
+                FontSize = 11.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = FreezeBrush(Color.FromRgb(255, 232, 138)),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            _lblHome4kBody = new TextBlock {
+                Text = LauncherStrings.F("home.res4k.body", _deskWidth, _deskHeight),
+                FontSize = 10.2,
+                Foreground = FreezeBrush(Color.FromRgb(255, 240, 214)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 1, 0, 0)
+            };
+            alertCopyStack.Children.Add(_lblHome4kTitle);
+            alertCopyStack.Children.Add(_lblHome4kBody);
+            alertTextRow.Children.Add(alertCopyStack);
+
+            alertDock.Children.Add(alertTextRow);
+            alertHost.Children.Add(alertDock);
+            _pnlHome4kAlert.Child = alertHost;
+            midSlot.Children.Add(_pnlHome4kAlert);
+
             // Single-line Telemetry Summary Pill (clickable -> Config page)
             _telemetryStrip = new Border {
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -1104,7 +1230,7 @@ namespace GTA6Launcher {
             _lblTelCpu = CreateTelText(LauncherStrings.T("home.tel.cpu_checking"));
             _lblTelRam = CreateTelText(LauncherStrings.T("home.tel.ram_checking"));
             _lblTelDisk = CreateTelText(LauncherStrings.T("home.tel.disk_checking"));
-            _lblTelRes = CreateTelText(LauncherStrings.T("home.tel.res_auto"));
+            _lblTelRes = CreateTelText(LauncherStrings.F("home.tel.res_fmt", DefaultDisplayWidth, DefaultDisplayHeight, LauncherStrings.T("home.tel.res_borderless")));
             _lblTelKbm = CreateTelText(LauncherStrings.F("home.tel.kbm_fmt", 0.07));
 
             telRow.Children.Add(_telemetryDot);
@@ -1234,13 +1360,20 @@ namespace GTA6Launcher {
             var leftBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             _btnExportLogs = CreateGhostPillButton(LauncherStrings.T("home.btn.export_logs"), 32, 11.5);
             _btnExportLogs.Margin = new Thickness(0, 0, 8, 0);
+            _btnExportLogs.ToolTip = LauncherStrings.T("home.btn.export_logs_tip");
             _btnExportLogs.Click += OnExportLogsClicked;
+
+            _btnExportRepro = CreateGhostPillButton(LauncherStrings.T("home.btn.export_repro"), 32, 11.5);
+            _btnExportRepro.Margin = new Thickness(0, 0, 8, 0);
+            _btnExportRepro.ToolTip = LauncherStrings.T("home.btn.export_repro_tip");
+            _btnExportRepro.Click += OnExportF9ReproClicked;
 
             _btnToggleLog = CreateGhostPillButton(LauncherStrings.T("home.btn.expand_log"), 32, 11.5);
             _btnToggleLog.Margin = new Thickness(0, 0, 12, 0);
             _btnToggleLog.Click += OnToggleLogClicked;
 
             leftBtns.Children.Add(_btnExportLogs);
+            leftBtns.Children.Add(_btnExportRepro);
             leftBtns.Children.Add(_btnToggleLog);
             DockPanel.SetDock(leftBtns, Dock.Left);
             actDock.Children.Add(leftBtns);
@@ -1694,27 +1827,55 @@ namespace GTA6Launcher {
             ctrlGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.06, GridUnitType.Star) });
             ctrlGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.94, GridUnitType.Star) });
 
-            // Left sub-col: Display resolution
+            // Left sub-col: Display resolution (wrapped in glowing amber-gold frame when native 4K+ is active)
             var dispCol = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
-            var dispHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-            _lblDisplayModeBadge = new TextBlock { Text = LauncherStrings.T("cfg.disp.badge.borderless"), FontSize = 10.5, Foreground = FreezeBrush(ColEmeraldBright) };
+            _pnlConfigResHighlight = new Border {
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8, 6, 8, 7),
+                Margin = new Thickness(-8, -4, -4, 0),
+                Background = FreezeBrush(Color.FromArgb(156, 66, 22, 8)),
+                BorderBrush = FreezeBrush(Color.FromArgb(228, 255, 190, 48)),
+                BorderThickness = new Thickness(1.4)
+            };
+            var dispHighlightStack = new StackPanel();
+            var dispHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            _lblDisplayModeBadge = new TextBlock { Text = LauncherStrings.T("cfg.disp.badge.borderless"), FontSize = 10.5, Foreground = FreezeBrush(ColEmeraldBright), VerticalAlignment = VerticalAlignment.Center };
             DockPanel.SetDock(_lblDisplayModeBadge, Dock.Right);
             dispHdr.Children.Add(_lblDisplayModeBadge);
-            _lblDisplayTitle = new TextBlock { Text = LauncherStrings.T("cfg.disp.title"), FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1) };
+
+            _lblDisplayTitle = new TextBlock { Text = LauncherStrings.T("cfg.disp.title"), FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = FreezeBrush(ColPlat1), VerticalAlignment = VerticalAlignment.Center };
             dispHdr.Children.Add(_lblDisplayTitle);
-            dispCol.Children.Add(dispHdr);
+            dispHighlightStack.Children.Add(dispHdr);
+
+            _pnlConfigRes4kPill = new Border {
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(8, 2.5, 8, 2.5),
+                Margin = new Thickness(0, 0, 0, 5),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Background = CreateLinearBrush(Color.FromRgb(255, 198, 56), Color.FromRgb(224, 134, 18), 0),
+                BorderBrush = FreezeBrush(Color.FromRgb(255, 244, 192)),
+                BorderThickness = new Thickness(1)
+            };
+            _lblConfigRes4kPill = new TextBlock {
+                Text = LauncherStrings.T("cfg.disp.res4k_pill"),
+                FontSize = 10.0,
+                FontWeight = FontWeights.Bold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Foreground = FreezeBrush(Color.FromRgb(24, 12, 2))
+            };
+            _pnlConfigRes4kPill.Child = _lblConfigRes4kPill;
+            dispHighlightStack.Children.Add(_pnlConfigRes4kPill);
 
             _cmbDisplayMode = CreateObsidianComboBox();
-            _cmbDisplayMode.Items.Add(LauncherStrings.T("cfg.disp.item.auto"));
             _cmbDisplayMode.Items.Add("1280×720 (720p)");
             _cmbDisplayMode.Items.Add("1600×900 (900p)");
             _cmbDisplayMode.Items.Add("1920×1080 (1080p)");
             _cmbDisplayMode.Items.Add("2560×1440 (1440p)");
             _cmbDisplayMode.Items.Add("3840×2160 (4K)");
             _cmbDisplayMode.Items.Add(LauncherStrings.T("cfg.disp.item.custom"));
-            _cmbDisplayMode.SelectedIndex = 0;
+            _cmbDisplayMode.SelectedIndex = 4;
             _cmbDisplayMode.SelectionChanged += OnDisplayModeComboChanged;
-            dispCol.Children.Add(_cmbDisplayMode);
+            dispHighlightStack.Children.Add(_cmbDisplayMode);
 
             // Custom resolution inline input + apply button (shown when "Custom..." active)
             var customRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
@@ -1745,7 +1906,7 @@ namespace GTA6Launcher {
                 CaretBrush = FreezeBrush(ColGoldBright),
                 SelectionBrush = FreezeBrush(Color.FromArgb(120, 201, 150, 58)),
                 VerticalContentAlignment = VerticalAlignment.Center,
-                Text = _deskWidth + "x" + _deskHeight
+                Text = DefaultDisplayMode
             };
             _txtCustomRes.IsVisibleChanged += delegate {
                 // Keep wrapper synced if _txtCustomRes visibility is toggled directly
@@ -1759,19 +1920,21 @@ namespace GTA6Launcher {
             customResWrap.Child = _txtCustomRes;
             _pnlCustomResWrap = customResWrap;
             customRow.Children.Add(customResWrap);
-            dispCol.Children.Add(customRow);
+            dispHighlightStack.Children.Add(customRow);
 
             _lblDisplayHint = new TextBlock {
                 Text = FormatDisplayModeHintStatic(_displayMode, _deskWidth, _deskHeight),
                 FontSize = 10.5,
-                Foreground = FreezeBrush(ColPlat3),
+                Foreground = FreezeBrush(Color.FromRgb(255, 222, 130)),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 6, 0, 0)
             };
-            dispCol.Children.Add(_lblDisplayHint);
+            dispHighlightStack.Children.Add(_lblDisplayHint);
+            _pnlConfigResHighlight.Child = dispHighlightStack;
+            dispCol.Children.Add(_pnlConfigResHighlight);
 
             // Opt-in Low-Peak / CoW Space-Saving Install toggle (default OFF; never auto-migrates existing installs)
-            var spaceSaveRow = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+            var spaceSaveRow = new DockPanel { Margin = new Thickness(0, 7, 0, 0) };
             _chkSpaceSaving = CreateIosToggleSwitch(false);
             _chkSpaceSaving.Checked += OnSpaceSavingUiChanged;
             _chkSpaceSaving.Unchecked += OnSpaceSavingUiChanged;
@@ -1929,6 +2092,47 @@ namespace GTA6Launcher {
             };
             crashDiagRow.Children.Add(_lblCrashDiagTitle);
             kbmCol.Children.Add(crashDiagRow);
+
+            // F9 Repro Input Trace toggle (default ON; focus-gated gameplay actions only, local-only)
+            var f9ReproRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            _chkF9Repro = CreateIosToggleSwitch(true);
+            _chkF9Repro.Checked += OnF9ReproUiChanged;
+            _chkF9Repro.Unchecked += OnF9ReproUiChanged;
+            _chkF9Repro.ToolTip = LauncherStrings.T("cfg.f9.repro_tip");
+            DockPanel.SetDock(_chkF9Repro, Dock.Right);
+            f9ReproRow.Children.Add(_chkF9Repro);
+            _lblF9ReproTitle = new TextBlock {
+                Text = LauncherStrings.T("cfg.f9.repro"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat2),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 6, 0),
+                ToolTip = LauncherStrings.T("cfg.f9.repro_tip")
+            };
+            f9ReproRow.Children.Add(_lblF9ReproTitle);
+            kbmCol.Children.Add(f9ReproRow);
+
+            // Secondary F9 Save Snapshot toggle (default ON; disabled unless F9 Repro is ON)
+            var f9SaveRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            _chkF9IncludeSave = CreateIosToggleSwitch(true);
+            _chkF9IncludeSave.IsEnabled = true;
+            _chkF9IncludeSave.Checked += OnF9ReproUiChanged;
+            _chkF9IncludeSave.Unchecked += OnF9ReproUiChanged;
+            _chkF9IncludeSave.ToolTip = LauncherStrings.T("cfg.f9.include_save_tip");
+            DockPanel.SetDock(_chkF9IncludeSave, Dock.Right);
+            f9SaveRow.Children.Add(_chkF9IncludeSave);
+            _lblF9IncludeSaveTitle = new TextBlock {
+                Text = LauncherStrings.T("cfg.f9.include_save"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat2),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 6, 0),
+                ToolTip = LauncherStrings.T("cfg.f9.include_save_tip")
+            };
+            f9SaveRow.Children.Add(_lblF9IncludeSaveTitle);
+            kbmCol.Children.Add(f9SaveRow);
 
             kbmWrap.Child = kbmCol;
             Grid.SetColumn(kbmWrap, 1);
@@ -2200,13 +2404,20 @@ namespace GTA6Launcher {
 
             _btnLogExport = CreateGhostPillButton(LauncherStrings.T("home.btn.export_logs"), 28, 11);
             _btnLogExport.Margin = new Thickness(0, 0, 7, 0);
+            _btnLogExport.ToolTip = LauncherStrings.T("home.btn.export_logs_tip");
             _btnLogExport.Click += OnExportLogsClicked;
+
+            _btnLogExportRepro = CreateGhostPillButton(LauncherStrings.T("home.btn.export_repro"), 28, 11);
+            _btnLogExportRepro.Margin = new Thickness(0, 0, 7, 0);
+            _btnLogExportRepro.ToolTip = LauncherStrings.T("home.btn.export_repro_tip");
+            _btnLogExportRepro.Click += OnExportF9ReproClicked;
 
             _btnLogBack = CreateGhostPillButton(LauncherStrings.T("cfg.foot.back"), 28, 11);
             _btnLogBack.Click += delegate { SwitchTab(LauncherTab.Home, true); };
 
             rightBtns.Children.Add(_btnLogFoldToggle);
             rightBtns.Children.Add(_btnLogExport);
+            rightBtns.Children.Add(_btnLogExportRepro);
             rightBtns.Children.Add(_btnLogBack);
             DockPanel.SetDock(rightBtns, Dock.Right);
             hdr.Children.Add(rightBtns);
@@ -2864,6 +3075,40 @@ namespace GTA6Launcher {
             Storyboard.SetTarget(spinAnim, _rimEllipse);
             Storyboard.SetTargetProperty(spinAnim, new PropertyPath("(UIElement.RenderTransform).(RotateTransform.Angle)"));
             _sbAmbientSpin.Children.Add(spinAnim);
+
+            // 3. High-visibility 0.65s pulsing amber-gold beacon for the default Native 4K resolution alert
+            _sbResAlertPulse = new Storyboard { RepeatBehavior = RepeatBehavior.Forever, AutoReverse = true };
+            Timeline.SetDesiredFrameRate(_sbResAlertPulse, 30);
+            var alertDur = new Duration(TimeSpan.FromSeconds(0.65));
+            var alertEase = new SineEase { EasingMode = EasingMode.EaseInOut };
+            if (_home4kPulseBorder != null) {
+                var borderPulse = new DoubleAnimation(0.22, 1.00, alertDur) { EasingFunction = alertEase };
+                Storyboard.SetTarget(borderPulse, _home4kPulseBorder);
+                Storyboard.SetTargetProperty(borderPulse, new PropertyPath(UIElement.OpacityProperty));
+                _sbResAlertPulse.Children.Add(borderPulse);
+            }
+            if (_home4kBeaconDot != null) {
+                var dotOp = new DoubleAnimation(0.32, 1.00, alertDur) { EasingFunction = alertEase };
+                Storyboard.SetTarget(dotOp, _home4kBeaconDot);
+                Storyboard.SetTargetProperty(dotOp, new PropertyPath(UIElement.OpacityProperty));
+                _sbResAlertPulse.Children.Add(dotOp);
+
+                var dotSx = new DoubleAnimation(0.86, 1.32, alertDur) { EasingFunction = alertEase };
+                Storyboard.SetTarget(dotSx, _home4kBeaconDot);
+                Storyboard.SetTargetProperty(dotSx, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleX)"));
+                _sbResAlertPulse.Children.Add(dotSx);
+
+                var dotSy = new DoubleAnimation(0.86, 1.32, alertDur) { EasingFunction = alertEase };
+                Storyboard.SetTarget(dotSy, _home4kBeaconDot);
+                Storyboard.SetTargetProperty(dotSy, new PropertyPath("(UIElement.RenderTransform).(ScaleTransform.ScaleY)"));
+                _sbResAlertPulse.Children.Add(dotSy);
+            }
+            if (_pnlConfigRes4kPill != null) {
+                var pillOp = new DoubleAnimation(0.58, 1.00, alertDur) { EasingFunction = alertEase };
+                Storyboard.SetTarget(pillOp, _pnlConfigRes4kPill);
+                Storyboard.SetTargetProperty(pillOp, new PropertyPath(UIElement.OpacityProperty));
+                _sbResAlertPulse.Children.Add(pillOp);
+            }
         }
 
         internal void SetWindowActiveForTest(bool active) {
@@ -2896,6 +3141,25 @@ namespace GTA6Launcher {
                     _sbAmbientBreath.Pause(this);
                     _sbAmbientSpin.Pause(this);
                     _ambientPaused = true;
+                }
+            }
+
+            if (_sbResAlertPulse != null) {
+                bool shouldPulseAlert = shouldRun && !_isConvertingVisualMode && IsHighRes4kWarningActiveStatic(_displayMode);
+                if (shouldPulseAlert) {
+                    if (!_resAlertPulseStarted) {
+                        _sbResAlertPulse.Begin(this, true);
+                        _resAlertPulseStarted = true;
+                        _resAlertPulsePaused = false;
+                    } else if (_resAlertPulsePaused) {
+                        _sbResAlertPulse.Resume(this);
+                        _resAlertPulsePaused = false;
+                    }
+                } else {
+                    if (_resAlertPulseStarted && !_resAlertPulsePaused) {
+                        _sbResAlertPulse.Pause(this);
+                        _resAlertPulsePaused = true;
+                    }
                 }
             }
         }
@@ -3011,6 +3275,61 @@ namespace GTA6Launcher {
             if (_lblHomeSubtitle != null) _lblHomeSubtitle.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
             if (_telemetryStrip != null) _telemetryStrip.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
             if (_pnlInlineLog != null) _pnlInlineLog.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            Refresh4kResolutionWarningUi();
+        }
+
+        private void Refresh4kResolutionWarningUi() {
+            bool warn4k = IsHighRes4kWarningActiveStatic(_displayMode);
+            int qw, qh;
+            ComputeQuickNon4kTargetStatic(_deskWidth, _deskHeight, out qw, out qh);
+            if (_pnlHome4kAlert != null) {
+                _pnlHome4kAlert.Visibility = (warn4k && !_isConvertingVisualMode) ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (_lblHome4kTitle != null) {
+                _lblHome4kTitle.Text = LauncherStrings.T("home.res4k.title");
+            }
+            if (_lblHome4kBody != null) {
+                _lblHome4kBody.Text = LauncherStrings.F("home.res4k.body", _deskWidth, _deskHeight);
+            }
+            if (_btnHome4kQuickSwitch != null) {
+                _btnHome4kQuickSwitch.Content = LauncherStrings.F("home.res4k.btn_quick", qw, qh);
+                _btnHome4kQuickSwitch.IsEnabled = !_busy;
+            }
+            if (_btnHome4kChangeRes != null) {
+                _btnHome4kChangeRes.Content = LauncherStrings.T("home.res4k.btn_config");
+            }
+            if (_pnlConfigRes4kPill != null) {
+                _pnlConfigRes4kPill.Visibility = warn4k ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (_lblConfigRes4kPill != null) {
+                _lblConfigRes4kPill.Text = LauncherStrings.T("cfg.disp.res4k_pill");
+            }
+            if (_pnlConfigResHighlight != null) {
+                if (warn4k) {
+                    _pnlConfigResHighlight.Background = FreezeBrush(Color.FromArgb(156, 66, 22, 8));
+                    _pnlConfigResHighlight.BorderBrush = FreezeBrush(Color.FromArgb(228, 255, 190, 48));
+                    _pnlConfigResHighlight.BorderThickness = new Thickness(1.4);
+                    _pnlConfigResHighlight.Effect = new DropShadowEffect {
+                        Color = Color.FromRgb(255, 168, 0),
+                        BlurRadius = 16,
+                        ShadowDepth = 0,
+                        Opacity = 0.65
+                    };
+                } else {
+                    _pnlConfigResHighlight.Background = Brushes.Transparent;
+                    _pnlConfigResHighlight.BorderBrush = Brushes.Transparent;
+                    _pnlConfigResHighlight.BorderThickness = new Thickness(0);
+                    _pnlConfigResHighlight.Effect = null;
+                }
+            }
+            if (_lblDisplayHint != null) {
+                _lblDisplayHint.Foreground = FreezeBrush(warn4k ? Color.FromRgb(255, 222, 130) : ColPlat3);
+            }
+            if (_lblTelRes != null) {
+                _lblTelRes.Foreground = FreezeBrush(warn4k ? Color.FromRgb(255, 214, 102) : ColPlat2);
+                _lblTelRes.FontWeight = warn4k ? FontWeights.SemiBold : FontWeights.Normal;
+            }
+            UpdateAmbientAnimationState();
         }
 
         private void UpdateStepFilamentsUi(double[] stepProgressSnapshot, string[] activeLabelsSnapshot) {
@@ -3092,19 +3411,19 @@ namespace GTA6Launcher {
                     _lblTelDisk.Text = LauncherStrings.T("home.tel.disk_unchecked");
                 }
             }
-            // Resolution & KBM short summary
+            // Resolution & KBM short summary (explicit WxH only, no auto)
             string canon;
             int rw, rh;
             string rerr;
-            if (TryParseDisplayModeStatic(_displayMode, out canon, out rw, out rh, out rerr) && canon != DefaultDisplayMode) {
-                bool isWin = rw < _deskWidth || rh < _deskHeight;
-                _lblTelRes.Text = LauncherStrings.F("home.tel.res_fmt", rw, rh, LauncherStrings.T(isWin ? "home.tel.res_windowed" : "home.tel.res_borderless"));
-                if (_lblDisplayModeBadge != null) _lblDisplayModeBadge.Text = LauncherStrings.T(isWin ? "cfg.disp.badge.windowed" : "cfg.disp.badge.borderless");
-            } else {
-                _lblTelRes.Text = LauncherStrings.F("home.tel.res_fmt", _deskWidth, _deskHeight, LauncherStrings.T("home.tel.res_borderless"));
-                if (_lblDisplayModeBadge != null) _lblDisplayModeBadge.Text = LauncherStrings.T("cfg.disp.badge.borderless");
+            if (!TryParseDisplayModeStatic(_displayMode, out canon, out rw, out rh, out rerr)) {
+                rw = DefaultDisplayWidth;
+                rh = DefaultDisplayHeight;
             }
+            bool isWin = rw < _deskWidth || rh < _deskHeight;
+            _lblTelRes.Text = LauncherStrings.F("home.tel.res_fmt", rw, rh, LauncherStrings.T(isWin ? "home.tel.res_windowed" : "home.tel.res_borderless"));
+            if (_lblDisplayModeBadge != null) _lblDisplayModeBadge.Text = LauncherStrings.T(isWin ? "cfg.disp.badge.windowed" : "cfg.disp.badge.borderless");
             _lblTelKbm.Text = LauncherStrings.F("home.tel.kbm_fmt", _mouseSensDegPerCount);
+            Refresh4kResolutionWarningUi();
 
             // Overall hardware dot & Config summary badge
             int errs = 0, warns = 0, oks = 0;
@@ -3415,7 +3734,14 @@ namespace GTA6Launcher {
                 for (int s = 1; s <= TotalSteps; s++) {
                     if (_filNames[s] != null) _filNames[s].Text = GetFilamentShortName(s);
                 }
-                if (_btnExportLogs != null) _btnExportLogs.Content = LauncherStrings.T("home.btn.export_logs");
+                if (_btnExportLogs != null) {
+                    _btnExportLogs.Content = LauncherStrings.T("home.btn.export_logs");
+                    _btnExportLogs.ToolTip = LauncherStrings.T("home.btn.export_logs_tip");
+                }
+                if (_btnExportRepro != null) {
+                    _btnExportRepro.Content = LauncherStrings.T("home.btn.export_repro");
+                    _btnExportRepro.ToolTip = LauncherStrings.T("home.btn.export_repro_tip");
+                }
                 if (_btnToggleLog != null) _btnToggleLog.Content = LauncherStrings.T(_logExpanded ? "home.btn.collapse_log" : "home.btn.expand_log");
 
                 // Config page static elements & combo items
@@ -3429,23 +3755,33 @@ namespace GTA6Launcher {
 
                 if (_lblKickerCtrl != null) _lblKickerCtrl.Text = LauncherStrings.T("cfg.kicker.ctrl");
                 if (_lblDisplayTitle != null) _lblDisplayTitle.Text = LauncherStrings.T("cfg.disp.title");
-                if (_cmbDisplayMode != null && _cmbDisplayMode.Items.Count >= 7) {
+                if (_cmbDisplayMode != null && _cmbDisplayMode.Items.Count >= 6) {
                     int prevDispIdx = _cmbDisplayMode.SelectedIndex;
-                    _cmbDisplayMode.Items[0] = LauncherStrings.T("cfg.disp.item.auto");
-                    _cmbDisplayMode.Items[6] = LauncherStrings.T("cfg.disp.item.custom");
+                    _cmbDisplayMode.Items[5] = LauncherStrings.T("cfg.disp.item.custom");
                     _cmbDisplayMode.SelectedIndex = prevDispIdx;
                 }
                 if (_btnApplyCustomRes != null) _btnApplyCustomRes.Content = LauncherStrings.T("cfg.disp.apply");
                 if (_lblDisplayHint != null) {
-                    _lblDisplayHint.Foreground = FreezeBrush(ColPlat3);
+                    _lblDisplayHint.Foreground = FreezeBrush(IsHighRes4kWarningActiveStatic(_displayMode) ? Color.FromRgb(255, 222, 130) : ColPlat3);
                     _lblDisplayHint.Text = FormatDisplayModeHintStatic(_displayMode, _deskWidth, _deskHeight);
                 }
+                Refresh4kResolutionWarningUi();
 
                 if (_lblKbmTitle != null) _lblKbmTitle.Text = LauncherStrings.T("cfg.kbm.title");
                 if (_lblKbmCoexist != null) _lblKbmCoexist.Text = LauncherStrings.T("cfg.kbm.coexist");
                 if (_lblMouseSensTitle != null) _lblMouseSensTitle.Text = LauncherStrings.T("cfg.kbm.sens");
                 if (_lblMouseSensUnit != null) _lblMouseSensUnit.Text = LauncherStrings.T("cfg.kbm.unit");
                 if (_lblInvertYTitle != null) _lblInvertYTitle.Text = LauncherStrings.T("cfg.kbm.inverty");
+                if (_lblF9ReproTitle != null) {
+                    _lblF9ReproTitle.Text = LauncherStrings.T("cfg.f9.repro");
+                    _lblF9ReproTitle.ToolTip = LauncherStrings.T("cfg.f9.repro_tip");
+                }
+                if (_chkF9Repro != null) _chkF9Repro.ToolTip = LauncherStrings.T("cfg.f9.repro_tip");
+                if (_lblF9IncludeSaveTitle != null) {
+                    _lblF9IncludeSaveTitle.Text = LauncherStrings.T("cfg.f9.include_save");
+                    _lblF9IncludeSaveTitle.ToolTip = LauncherStrings.T("cfg.f9.include_save_tip");
+                }
+                if (_chkF9IncludeSave != null) _chkF9IncludeSave.ToolTip = LauncherStrings.T("cfg.f9.include_save_tip");
                 if (_lblSpaceSavingTitle != null) {
                     _lblSpaceSavingTitle.Text = LauncherStrings.T("cfg.disk.space_saving");
                     _lblSpaceSavingTitle.ToolTip = LauncherStrings.T("cfg.disk.space_saving_tip");
@@ -3527,7 +3863,14 @@ namespace GTA6Launcher {
 
                 // Log view static elements
                 if (_btnLogFoldToggle != null) _btnLogFoldToggle.Content = LauncherStrings.T(_logCompactTail ? "log.btn.full" : "log.btn.compact");
-                if (_btnLogExport != null) _btnLogExport.Content = LauncherStrings.T("home.btn.export_logs");
+                if (_btnLogExport != null) {
+                    _btnLogExport.Content = LauncherStrings.T("home.btn.export_logs");
+                    _btnLogExport.ToolTip = LauncherStrings.T("home.btn.export_logs_tip");
+                }
+                if (_btnLogExportRepro != null) {
+                    _btnLogExportRepro.Content = LauncherStrings.T("home.btn.export_repro");
+                    _btnLogExportRepro.ToolTip = LauncherStrings.T("home.btn.export_repro_tip");
+                }
                 if (_btnLogBack != null) _btnLogBack.Content = LauncherStrings.T("cfg.foot.back");
                 if (_lblLogPathHeader != null) {
                     string p = !string.IsNullOrEmpty(_launcherLogPath) ? _launcherLogPath : LauncherStrings.T("log.default_path");
@@ -3591,6 +3934,139 @@ namespace GTA6Launcher {
                 _loadingKbmPrefs = prevLoading;
                 _isApplyingLanguage = false;
             }
+        }
+
+        private bool ShowF9ReproExportDialog(
+            List<F9MarkCandidate> candidates,
+            out F9MarkCandidate chosen,
+            out bool includeSave)
+        {
+            chosen = null;
+            includeSave = false;
+            if (candidates == null || candidates.Count == 0) return false;
+
+            var dlg = new Window {
+                Title = LauncherStrings.T("msg.export_repro.title"),
+                Width = 600,
+                SizeToContent = SizeToContent.Height,
+                MinHeight = 380,
+                MaxHeight = 560,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                ResizeMode = ResizeMode.NoResize,
+                Background = FreezeBrush(Color.FromRgb(10, 16, 14)),
+                Foreground = FreezeBrush(ColPlat1),
+                FontFamily = LauncherStrings.Current == LauncherLanguage.EnUs ? FontUiEn : FontUiZh
+            };
+
+            var root = new DockPanel { Margin = new Thickness(18), LastChildFill = true };
+
+            var btnRow = new StackPanel {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 14, 0, 0)
+            };
+            var btnCancel = CreateGhostPillButton(LauncherStrings.T("msg.export_repro.btn_cancel"), 30, 11.5);
+            btnCancel.Margin = new Thickness(0, 0, 8, 0);
+            btnCancel.Click += delegate { dlg.DialogResult = false; dlg.Close(); };
+
+            var btnOk = CreateObsidianRectButton(LauncherStrings.T("msg.export_repro.btn_export"), 30, 11.5);
+            btnOk.Background = CreateLinearBrush(ColEmeraldMid, ColEmeraldDeep, 90);
+            btnOk.BorderBrush = FreezeBrush(Color.FromArgb(140, 130, 245, 198));
+            btnOk.Foreground = FreezeBrush(Colors.White);
+            btnOk.Click += delegate { dlg.DialogResult = true; dlg.Close(); };
+
+            btnRow.Children.Add(btnCancel);
+            btnRow.Children.Add(btnOk);
+            DockPanel.SetDock(btnRow, Dock.Bottom);
+            root.Children.Add(btnRow);
+
+            var body = new StackPanel();
+            body.Children.Add(new TextBlock {
+                Text = LauncherStrings.T("msg.export_repro.desc"),
+                FontSize = 12,
+                Foreground = FreezeBrush(ColPlat1),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 10)
+            });
+            body.Children.Add(new TextBlock {
+                Text = LauncherStrings.T("msg.export_repro.select_label"),
+                FontSize = 11.5,
+                Foreground = FreezeBrush(ColPlat2),
+                Margin = new Thickness(0, 0, 0, 5)
+            });
+
+            var cmb = CreateObsidianComboBox();
+            cmb.Height = 30;
+            cmb.FontSize = 11.5;
+            foreach (var c in candidates) {
+                cmb.Items.Add(c.DisplayLabel);
+            }
+            cmb.SelectedIndex = 0;
+            body.Children.Add(cmb);
+
+            var lblSessionNote = new TextBlock {
+                FontSize = 11,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 0)
+            };
+            body.Children.Add(lblSessionNote);
+
+            // Secondary save snapshot checkbox — checked by default when save snapshot exists!
+            var chkSave = new CheckBox {
+                IsChecked = true,
+                Foreground = FreezeBrush(ColPlat1),
+                FontSize = 11.5,
+                Margin = new Thickness(0, 12, 0, 0),
+                Content = new TextBlock {
+                    Text = LauncherStrings.T("msg.export_repro.chk_save"),
+                    Foreground = FreezeBrush(ColPlat1),
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 11.5
+                }
+            };
+            Action syncSelectionUi = delegate {
+                int idx = cmb.SelectedIndex;
+                F9MarkCandidate sel = (idx >= 0 && idx < candidates.Count) ? candidates[idx] : null;
+                bool hasSav = sel != null && sel.HasSaveSnapshot;
+                chkSave.IsChecked = hasSav;
+                chkSave.IsEnabled = hasSav;
+                var tb = chkSave.Content as TextBlock;
+                if (tb != null) {
+                    tb.Text = LauncherStrings.T(hasSav ? "msg.export_repro.chk_save" : "msg.export_repro.chk_save_unavail");
+                    tb.Foreground = FreezeBrush(hasSav ? ColPlat1 : ColPlat3);
+                }
+                if (sel != null) {
+                    if (sel.IsFromLatestSession) {
+                        lblSessionNote.Text = LauncherStrings.F("msg.export_repro.session_latest_note", sel.SessionTimeDisplay);
+                        lblSessionNote.Foreground = FreezeBrush(ColPlat2);
+                    } else {
+                        lblSessionNote.Text = LauncherStrings.F("msg.export_repro.session_mismatch_note", sel.SessionTimeDisplay, sel.SessionName);
+                        lblSessionNote.Foreground = FreezeBrush(Color.FromRgb(245, 206, 128));
+                    }
+                }
+            };
+            cmb.SelectionChanged += delegate { syncSelectionUi(); };
+            syncSelectionUi();
+            body.Children.Add(chkSave);
+
+            body.Children.Add(new TextBlock {
+                Text = LauncherStrings.T("msg.export_repro.privacy_note"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat3),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 12, 0, 0)
+            });
+
+            root.Children.Add(body);
+            dlg.Content = root;
+
+            if (dlg.ShowDialog() == true && cmb.SelectedIndex >= 0 && cmb.SelectedIndex < candidates.Count) {
+                chosen = candidates[cmb.SelectedIndex];
+                includeSave = chosen.HasSaveSnapshot && (chkSave.IsChecked == true);
+                return true;
+            }
+            return false;
         }
 
         // =========================================================================

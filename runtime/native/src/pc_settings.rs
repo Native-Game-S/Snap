@@ -2826,7 +2826,8 @@ fn encode_cstr_fixed_16(s: &str) -> [u8; 16] {
 /// Exact Series X (`0xbeefbabe`) baseline defaults, preferring runtime-captured
 /// `[CSettings_ORIG_117]` whenever available and falling back to Phase 2 verified constants.
 pub fn series_x_defaults_flat() -> PcSettingsFlatC {
-    let (def_w, def_h) = crate::present::desktop_physical_size().unwrap_or((2560, 1440));
+    // Pinned Series X native 4K baseline (3840x2160 @ 100% native render scale, no console 2/3 compromise).
+    let (def_w, def_h) = (3840u32, 2160u32);
     let mut f = PcSettingsFlatC {
         abi_version: PC_SETTINGS_CABI_VER,
         struct_size: std::mem::size_of::<PcSettingsFlatC>() as u32,
@@ -4461,7 +4462,14 @@ mod tests {
 
     #[test]
     fn phase4_frame_generation_settings_v2_roundtrip_and_flat_abi() {
+        let defs = series_x_defaults_flat();
+        assert_eq!((defs.width, defs.height), (3840, 2160));
+        assert_eq!(defs.render_scale_pct, 100);
+        assert_eq!(defs.frame_gen_mode, 0);
+
         let mut cfg = PcSettingsV2::default();
+        cfg.display.width = Some(defs.width);
+        cfg.display.height = Some(defs.height);
         cfg.frame_generation.mode = Some("fsr3_fg".into());
         let json = serialize_settings_json(&cfg);
         assert!(json.contains("\"mode\": \"fsr3_fg\""));
@@ -4474,8 +4482,6 @@ mod tests {
         assert_eq!(parsed_bad.frame_generation.mode.as_deref(), Some("off"));
 
         // Flat conversion + safety clamp + immediate (non-restart) + VRAM delta (+120 MB).
-        let defs = series_x_defaults_flat();
-        assert_eq!(defs.frame_gen_mode, 0);
         let mut flat = settings_v2_to_flat(&parsed, &defs);
         assert_eq!(flat.frame_gen_mode, 1);
         assert!(!compute_restart_required(&flat, &defs));
@@ -4488,29 +4494,34 @@ mod tests {
         assert_eq!(back.frame_generation.mode.as_deref(), Some("fsr3_fg"));
 
         // Intel XeSS 3 + XeFG x2..x4 + AMD Anti-Lag 2 + Intel XeLL roundtrip & live apply.
-        let mut x = defs;
-        x.width = 2560;
-        x.height = 1440;
+        let mut defs_1440 = defs;
+        defs_1440.width = 2560;
+        defs_1440.height = 1440;
+        let mut x = defs_1440;
         x.upscale_mode = 3; // XeSS
         x.frame_gen_mode = 7; // XeFG x2
         x.reflex_mode = 3; // Anti-Lag 2
-        let xjson = serialize_settings_json(&flat_to_settings_v2(&x, &defs));
+        let xjson = serialize_settings_json(&flat_to_settings_v2(&x, &defs_1440));
         assert!(xjson.contains("\"mode\": \"xess\""));
         assert!(xjson.contains("\"mode\": \"xefg_x2\""));
         assert!(xjson.contains("\"mode\": \"antilag2\""));
         let (xp, _) = parse_settings_json(&xjson).expect("xess+al2 json must parse");
-        let xf = settings_v2_to_flat(&xp, &defs);
+        let xf = settings_v2_to_flat(&xp, &defs_1440);
         assert_eq!((xf.upscale_mode, xf.frame_gen_mode, xf.reflex_mode), (3, 7, 3));
-        assert!(!compute_restart_required(&xf, &defs));
-        assert_eq!(estimate_vram_delta_mb(&xf, &defs), 360);
+        assert!(!compute_restart_required(&xf, &defs_1440));
+        assert_eq!(estimate_vram_delta_mb(&xf, &defs_1440), 360);
+        let mut xf_4k = defs;
+        xf_4k.upscale_mode = 3;
+        xf_4k.frame_gen_mode = 7;
+        assert_eq!(estimate_vram_delta_mb(&xf_4k, &defs), 580);
 
         x.frame_gen_mode = 9; // XeFG x4
         x.reflex_mode = 4; // Intel XeLL
-        let xjson4 = serialize_settings_json(&flat_to_settings_v2(&x, &defs));
+        let xjson4 = serialize_settings_json(&flat_to_settings_v2(&x, &defs_1440));
         assert!(xjson4.contains("\"mode\": \"xefg_x4\""));
         assert!(xjson4.contains("\"mode\": \"xell\""));
         let (xp4, _) = parse_settings_json(&xjson4).expect("xefg4+xell json must parse");
-        let xf4 = settings_v2_to_flat(&xp4, &defs);
+        let xf4 = settings_v2_to_flat(&xp4, &defs_1440);
         assert_eq!((xf4.frame_gen_mode, xf4.reflex_mode), (9, 4));
     }
 

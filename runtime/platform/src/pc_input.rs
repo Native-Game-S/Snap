@@ -386,6 +386,9 @@ fn pad_state_nonzero(st: &PcGamepadState) -> bool {
 /// connected or an automation script is actively outputting gamepad state. Keyboard keys are NEVER
 /// translated into gamepad buttons or sticks.
 fn poll_xinput_pad() -> (PcGamepadState, bool) {
+    if crate::diag_f9_replay::is_active() {
+        return crate::diag_f9_replay::poll_replay_pad_state();
+    }
     let auto_gp = auto_script_state();
     let auto_active = pad_state_nonzero(&auto_gp);
     if isolate_script_input() {
@@ -546,7 +549,8 @@ pub(crate) fn tick_diag_if_pad_unpolled() {
             let on = std::env::var("GTA6_TELEPORT")
                 .is_ok_and(|s| !s.trim().is_empty() && s.trim() != "0")
                 || std::env::var("GTA6_PRINT_POS").is_ok_and(|s| s.trim() == "1")
-                || native_user_mark_enabled();
+                || native_user_mark_enabled()
+                || crate::diag_f9_replay::is_active();
             DIAG_TP_UNPOLLED_FLAG.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             if on {
                 crate::diag_teleport::on_main_update_poll(&mut dummy);
@@ -586,7 +590,8 @@ pub unsafe extern "system" fn gta6_pc_pad_poll_state(
             let on = std::env::var("GTA6_TELEPORT")
                 .is_ok_and(|s| !s.trim().is_empty() && s.trim() != "0")
                 || std::env::var("GTA6_PRINT_POS").is_ok_and(|s| s.trim() == "1")
-                || native_user_mark_enabled();
+                || native_user_mark_enabled()
+                || crate::diag_f9_replay::is_active();
             DIAG_TP_FLAG.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             if on {
                 crate::diag_teleport::on_main_update_poll(&mut gp);
@@ -601,6 +606,24 @@ pub unsafe extern "system" fn gta6_pc_pad_poll_state(
     }
     if pad_state_nonzero(&gp) {
         pad_active = true;
+    }
+    static HAS_AUTO_SCRIPT: OnceLock<bool> = OnceLock::new();
+    let auto_script_on = *HAS_AUTO_SCRIPT.get_or_init(|| {
+        std::env::var("GTA6_AUTO_SCRIPT")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    if crate::pc_kbm::has_focus_fast() || auto_script_on {
+        crate::diag_f9_repro::record_pad_state(
+            0,
+            &gp,
+            pad_active,
+            auto_script_on,
+            false,
+            crate::pc_kbm::query_qpc().max(0) as u64,
+        );
+    } else if pad_active {
+        crate::diag_f9_repro::note_filtered_input();
     }
     static PREV_PAD_ACTIVE: AtomicBool = AtomicBool::new(false);
     let was_active = PREV_PAD_ACTIVE.swap(pad_active, Ordering::Relaxed);
@@ -635,7 +658,7 @@ pub unsafe extern "system" fn gta6_pc_pad_check_active(
         return;
     }
     let (_gp, active) = poll_xinput_pad();
-    let replay_active = crate::diag_input_rec::mode_fast() == 3;
+    let replay_active = crate::diag_input_rec::mode_fast() == 3 || crate::diag_f9_replay::is_active();
     if active || replay_active {
         let copy_slot: unsafe extern "C" fn(*mut u8, *const u8) =
             unsafe { std::mem::transmute(base + RVA_PAD_SLOT_COPY) };

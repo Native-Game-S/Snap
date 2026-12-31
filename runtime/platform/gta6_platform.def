@@ -224,3 +224,14 @@ EXPORTS
 
     ; Default-OFF Deterministic Performance Benchmark Director (Route 1A, `GTA6_BENCH_SCENE`)
     gta6_pc_bench_script_tick
+
+    ; F9 Repro Package Recording (Round 1: input trace + in-memory save snapshot, active with GTA6_USER_MARK=1)
+    gta6_pc_f9_begin_mark_capture
+    gta6_pc_f9_finalize_mark_capture
+    gta6_pc_f9_free_buf
+
+    ; Default-OFF F9 Repro Package Replayer (Round 2: --replay <mark_dir>)
+    gta6_pc_f9_replay_active
+    gta6_pc_f9_replay_poll_dt_f32
+    gta6_pc_f9_replay_poll_native_cmd
+    gta6_pc_f9_replay_notify_native_flushed

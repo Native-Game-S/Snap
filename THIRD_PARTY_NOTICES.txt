@@ -1,11 +1,16 @@
 THIRD-PARTY SOFTWARE NOTICES AND LICENSES
 =========================================
 
-This distribution contains proprietary closed-source components (runtime DLLs,
-launcher, and offline preparation tools), permissively licensed third-party
-components, Microsoft Windows SDK redistributable components, NVIDIA Streamline
-/ DLSS / Reflex redistributable components, and ONE separately isolated GNU GPL
-v3.0 standalone CLI executable (`tools/shader_compiler.exe`).
+This distribution contains open-source components of the Snap project (runtime
+DLLs and offline preparation tools licensed under GNU GPL v3.0, see `LICENSE`;
+the WPF launcher under `tools/installer/` licensed under MIT), permissively
+licensed third-party components, Microsoft Windows SDK and Direct3D 12 Agility
+SDK redistributable components (`tools/dxil.dll`, `tools/dxcompiler.dll`,
+`d3d12/D3D12Core.dll`), AMD FidelityFX SDK redistributable components, NVIDIA
+Streamline / DLSS / Reflex redistributable components, Intel XeSS 3 SDK
+redistributable components, and the separately isolated GNU GPL v3.0 standalone
+CLI executable `tools/shader_compiler.exe` (derived from `victory-shader`; see
+`tools/shader_compiler_NOTICE.txt`).
 
 ==============================================================================
 PART A — STANDALONE GPL-3.0 EXTERNAL CLI TOOL (`tools/shader_compiler.exe`)
@@ -302,13 +307,13 @@ Governing Licenses (verbatim copies included under `assets/streamline/`):
      §1.2).
 
 Redistribution & Trademark Notice:
-- These NVIDIA binaries are redistributed strictly unmodified as integrated
-  components of this proprietary closed-source application, for execution solely
-  on supported NVIDIA GPU hardware, and may NOT be extracted or redistributed
-  as a standalone product or relicensed under any copyleft license.
-- No GPL/LGPL/copyleft code links to or loads these binaries (the isolated
-  standalone GPL-3.0 CLI `tools/shader_compiler.exe` runs only offline and
-  never links or loads Streamline).
+- These NVIDIA binaries are redistributed strictly unmodified as optional,
+  dynamically loaded runtime components of this application, for execution
+  solely on supported NVIDIA GPU hardware, and may NOT be extracted or
+  redistributed as a standalone product or relicensed under any copyleft
+  license.
+- `tools/shader_compiler.exe` runs only offline as a separate CLI process and
+  never links or loads Streamline.
 - This software is an independent project and is NOT sponsored, endorsed, or
   affiliated with NVIDIA Corporation. NVIDIA, GeForce, RTX, DLSS, and Reflex
   are trademarks and/or registered trademarks of NVIDIA Corporation.

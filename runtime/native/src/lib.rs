@@ -925,6 +925,11 @@ pub extern "C" fn gta6_native_mark_trigger() -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gta6_native_mark_current_frame() -> u64 {
+    user_mark::current_frame()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta6_native_sr_clear_radiance(ctx: *mut u8, mode: u32) {
     unsafe { cmdlist::sr_clear_radiance(ctx, mode) };
 }
@@ -945,6 +950,8 @@ pub extern "C" fn gta6_native_diag_main_sync(wait_flag: u8) -> u64 {
     streamline::on_simulation_start();
     xess::on_simulation_start();
     antilag2::on_simulation_start();
+    // Must run right before fwTimer::Update (after any Reflex sleep) so injected dt is exact.
+    user_mark::on_main_sync_before_fwtimer();
     ret
 }
 

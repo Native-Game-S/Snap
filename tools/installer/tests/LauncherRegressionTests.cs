@@ -2361,11 +2361,11 @@ namespace GTA6Launcher
             string canon, err;
             int w, h;
 
-            Assert(LauncherForm.TryParseDisplayModeStatic(null, out canon, out w, out h, out err) && canon == "auto" && w == 0 && h == 0, "disp_null_auto");
-            Assert(LauncherForm.TryParseDisplayModeStatic("", out canon, out w, out h, out err) && canon == "auto", "disp_empty_auto");
-            Assert(LauncherForm.TryParseDisplayModeStatic("AUTO", out canon, out w, out h, out err) && canon == "auto", "disp_auto_ci");
-            Assert(LauncherForm.TryParseDisplayModeStatic("desktop", out canon, out w, out h, out err) && canon == "auto", "disp_desktop_auto");
-            Assert(LauncherForm.TryParseDisplayModeStatic("跟随桌面（自动）", out canon, out w, out h, out err) && canon == "auto", "disp_cn_auto");
+            Assert(LauncherForm.TryParseDisplayModeStatic(null, out canon, out w, out h, out err) && canon == "3840x2160" && w == 3840 && h == 2160, "disp_null_default_4k");
+            Assert(LauncherForm.TryParseDisplayModeStatic("", out canon, out w, out h, out err) && canon == "3840x2160" && w == 3840 && h == 2160, "disp_empty_default_4k");
+            Assert(!LauncherForm.TryParseDisplayModeStatic("AUTO", out canon, out w, out h, out err), "disp_auto_removed_rejected");
+            Assert(!LauncherForm.TryParseDisplayModeStatic("desktop", out canon, out w, out h, out err), "disp_desktop_removed_rejected");
+            Assert(!LauncherForm.TryParseDisplayModeStatic("跟随桌面（自动）", out canon, out w, out h, out err), "disp_cn_auto_removed_rejected");
             Assert(LauncherForm.TryParseDisplayModeStatic("720p", out canon, out w, out h, out err) && canon == "1280x720" && w == 1280 && h == 720, "disp_720p");
             Assert(LauncherForm.TryParseDisplayModeStatic("900p", out canon, out w, out h, out err) && canon == "1600x900" && w == 1600 && h == 900, "disp_900p");
             Assert(LauncherForm.TryParseDisplayModeStatic("1080p", out canon, out w, out h, out err) && canon == "1920x1080" && w == 1920 && h == 1080, "disp_1080p");
@@ -2387,33 +2387,45 @@ namespace GTA6Launcher
             Assert(!LauncherForm.TryParseDisplayModeStatic("notares", out canon, out w, out h, out err), "disp_reject_garbage");
             Assert(!LauncherForm.TryParseDisplayModeStatic("1920", out canon, out w, out h, out err), "disp_reject_single_num");
 
-            Assert(LauncherForm.NormalizeDisplayModeOrFallbackStatic("4k", "auto") == "3840x2160", "disp_norm_valid");
+            Assert(LauncherForm.NormalizeDisplayModeOrFallbackStatic("4k", "1920x1080") == "3840x2160", "disp_norm_valid");
             Assert(LauncherForm.NormalizeDisplayModeOrFallbackStatic("1921x1080", "1920x1080") == "1920x1080", "disp_norm_fallback");
-            Assert(LauncherForm.NormalizeDisplayModeOrFallbackStatic("bad", "also_bad") == "auto", "disp_norm_default_auto");
+            Assert(LauncherForm.NormalizeDisplayModeOrFallbackStatic("bad", "also_bad") == "3840x2160", "disp_norm_default_4k");
+            Assert(LauncherForm.NormalizeDisplayModeOrFallbackStatic("auto", "3840x2160") == "3840x2160", "disp_norm_legacy_auto_to_4k");
+            Assert(LauncherForm.IsHighRes4kWarningActiveStatic("3840x2160")
+                && LauncherForm.IsHighRes4kWarningActiveStatic("")
+                && LauncherForm.IsHighRes4kWarningActiveStatic("auto")
+                && !LauncherForm.IsHighRes4kWarningActiveStatic("2560x1440")
+                && !LauncherForm.IsHighRes4kWarningActiveStatic("1920x1080"),
+                "disp_4k_warning_predicate_exact");
+            int qw1, qh1, qw2, qh2;
+            LauncherForm.ComputeQuickNon4kTargetStatic(1920, 1080, out qw1, out qh1);
+            LauncherForm.ComputeQuickNon4kTargetStatic(3840, 2160, out qw2, out qh2);
+            Assert(qw1 == 1920 && qh1 == 1080 && qw2 == 2560 && qh2 == 1440, "disp_quick_non4k_target_logic");
 
-            string hintAuto = LauncherForm.FormatDisplayModeHintStatic("auto", 2560, 1440);
-            Assert(hintAuto.Contains("2560\u00D71440") && hintAuto.Contains("无边框全屏"), "disp_hint_auto");
             string hintWin = LauncherForm.FormatDisplayModeHintStatic("1920x1080", 2560, 1440);
             Assert(hintWin.Contains("窗口模式") && hintWin.Contains("1920\u00D71080"), "disp_hint_windowed");
             string hintEq = LauncherForm.FormatDisplayModeHintStatic("2560x1440", 2560, 1440);
             Assert(hintEq.Contains("无边框全屏") && hintEq.Contains("= 桌面"), "disp_hint_equal_desktop");
             string hint4k = LauncherForm.FormatDisplayModeHintStatic("3840x2160", 2560, 1440);
-            Assert(hint4k.Contains("无边框全屏") && hint4k.Contains("3840\u00D72160"), "disp_hint_above_desktop_4k");
+            Assert(hint4k.Contains("3840\u00D72160") && hint4k.Contains("100%"), "disp_hint_above_desktop_4k");
 
             var envMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             LauncherForm.ApplyDisplayLaunchEnvStatic(delegate(string k, string v) { envMap[k] = v; }, "auto");
-            Assert(envMap["GTA6_DISPLAY_MODE"] == "auto", "disp_env_auto");
+            Assert(envMap["GTA6_DISPLAY_MODE"] == "3840x2160", "disp_env_legacy_auto_normalizes_to_4k");
             LauncherForm.ApplyDisplayLaunchEnvStatic(delegate(string k, string v) { envMap[k] = v; }, "1920x1080");
             Assert(envMap["GTA6_DISPLAY_MODE"] == "1920x1080", "disp_env_1080p");
             LauncherForm.ApplyDisplayLaunchEnvStatic(delegate(string k, string v) { envMap[k] = v; }, "4k");
             Assert(envMap["GTA6_DISPLAY_MODE"] == "3840x2160", "disp_env_4k_canonical");
             LauncherForm.ApplyDisplayLaunchEnvStatic(delegate(string k, string v) { envMap[k] = v; }, "1921x1080");
-            Assert(envMap["GTA6_DISPLAY_MODE"] == "auto", "disp_env_invalid_fallback_auto");
+            Assert(envMap["GTA6_DISPLAY_MODE"] == "3840x2160", "disp_env_invalid_fallback_4k");
 
-            // Unified launcher_prefs.txt parsing & roundtrip (auto-update disabled by default since 0.1.3a)
+            // Unified launcher_prefs.txt parsing & roundtrip (default pinned to explicit 3840x2160, no auto)
             var pDef = LauncherForm.ParseLauncherPrefsStatic(null);
-            Assert(Math.Abs(pDef.MouseSens - 0.07) < 1e-6 && !pDef.InvertY && pDef.DisplayMode == "auto" && !pDef.AutoUpdate && pDef.UpdateFeed == "",
+            Assert(Math.Abs(pDef.MouseSens - 0.07) < 1e-6 && !pDef.InvertY && pDef.DisplayMode == "3840x2160" && !pDef.AutoUpdate && pDef.UpdateFeed == "",
                 "prefs_defaults");
+
+            var pLegacyAuto = LauncherForm.ParseLauncherPrefsStatic("display_mode=auto\n");
+            Assert(pLegacyAuto.DisplayMode == "3840x2160", "prefs_legacy_auto_migrates_to_explicit_4k");
 
             var pCustom = new LauncherForm.LauncherPrefsData {
                 MouseSens = 0.14,
@@ -2428,7 +2440,7 @@ namespace GTA6Launcher
                 "prefs_roundtrip");
 
             var pCorrupt = LauncherForm.ParseLauncherPrefsStatic("display_mode=1921x999\nauto_update=off\nupdate_feed=file:///C:/evil\n");
-            Assert(pCorrupt.DisplayMode == "auto" && !pCorrupt.AutoUpdate && pCorrupt.UpdateFeed == "",
+            Assert(pCorrupt.DisplayMode == "3840x2160" && !pCorrupt.AutoUpdate && pCorrupt.UpdateFeed == "",
                 "prefs_corrupt_display_fallback_and_safe_feed");
 
             // Legacy %LocalAppData%\{doomsdy,GTA6NativePC} -> %LocalAppData%\snap one-time migration (launcher_prefs + kbm_prefs + last_source/output)
@@ -3048,15 +3060,23 @@ namespace GTA6Launcher
                         Assert(form.CurrentTab == LauncherTab.Config && Math.Abs(form.Height - 580.0) < 0.1,
                             "ui_h_switch_to_config_fixed_height");
 
-                        // Config controls: 7 display modes, custom resolution validation & apply, KBM & auto-update
-                        Assert(form.DisplayModeComboCount == 7, "ui_h_display_combo_has_7_items");
-                        form.SelectDisplayModeIndexForTest(6); // "自定义…"
+                        // Fresh default pinned to Series X native 4K (3840x2160 @ 100%, no auto) with glowing 4K warning active
+                        Assert(form.DisplayModeValue == "3840x2160"
+                            && form.IsHome4kAlertVisible
+                            && form.IsConfigRes4kHighlightActive,
+                            "ui_h_fresh_default_native_4k_and_warning_active",
+                            form.DisplayModeValue + "|home=" + form.IsHome4kAlertVisible + "|cfg=" + form.IsConfigRes4kHighlightActive);
+
+                        // Config controls: 6 explicit display modes (no auto), custom resolution validation & apply, KBM & auto-update
+                        Assert(form.DisplayModeComboCount == 6, "ui_h_display_combo_has_6_explicit_items");
+                        form.SelectDisplayModeIndexForTest(5); // "自定义…"
                         Assert(form.IsCustomResInputVisible, "ui_h_custom_res_input_visible_on_select");
                         form.ApplyCustomResTextForTest("1921x1080");
-                        Assert(form.GetDisplayModeStateForTest() == "auto" && form.DisplayHintText.Contains("自定义分辨率无效"),
+                        Assert(form.GetDisplayModeStateForTest() == "3840x2160" && form.DisplayHintText.Contains("自定义分辨率无效"),
                             "ui_h_custom_res_rejects_odd_width");
                         form.ApplyCustomResTextForTest("2048x1152");
-                        Assert(form.GetDisplayModeStateForTest() == "2048x1152" && !form.DisplayHintText.Contains("无效"),
+                        Assert(form.GetDisplayModeStateForTest() == "2048x1152" && !form.DisplayHintText.Contains("无效")
+                            && !form.IsHome4kAlertVisible && !form.IsConfigRes4kHighlightActive,
                             "ui_h_custom_res_applies_valid_even");
 
                         form.SetMouseSensTextForTest("0.18");
@@ -3217,20 +3237,20 @@ namespace GTA6Launcher
                 string gpuNv8En = LauncherForm.FormatGpuAdvisoryNoteStatic(true, 8192, out gw);
                 string exitOomEn = LauncherForm.FormatGameExitErrorStatic(unchecked((int)0xDEAD0001u));
                 string exitOtherEn = LauncherForm.FormatGameExitErrorStatic(unchecked((int)0xC0000005u));
-                string dispHintAutoEn = LauncherForm.FormatDisplayModeHintStatic("auto", 2560, 1440);
+                string dispHint4kEn = LauncherForm.FormatDisplayModeHintStatic("3840x2160", 2560, 1440);
                 string dispHintWinEn = LauncherForm.FormatDisplayModeHintStatic("1920x1080", 2560, 1440);
                 string canonDisp, dispErrEn;
                 int dw, dh;
-                bool okAutoEn = LauncherForm.TryParseDisplayModeStatic("Follow Desktop (Auto)", out canonDisp, out dw, out dh, out dispErrEn);
+                bool ok4kEn = LauncherForm.TryParseDisplayModeStatic("4K", out canonDisp, out dw, out dh, out dispErrEn);
                 bool okBadEn = LauncherForm.TryParseDisplayModeStatic("1921x1080", out canonDisp, out dw, out dh, out dispErrEn);
-                Assert(okAutoEn && canonDisp == "auto" && !okBadEn && !string.IsNullOrEmpty(dispErrEn)
+                Assert(ok4kEn && !okBadEn && !string.IsNullOrEmpty(dispErrEn)
                     && !LauncherStrings.ContainsCjk(ram8En)
                     && !LauncherStrings.ContainsCjk(ram16En)
                     && !LauncherStrings.ContainsCjk(ram32En)
                     && !LauncherStrings.ContainsCjk(gpuNv8En)
                     && !LauncherStrings.ContainsCjk(exitOomEn) && exitOomEn.Contains("0xDEAD0001")
                     && !LauncherStrings.ContainsCjk(exitOtherEn) && exitOtherEn.Contains("0xC0000005")
-                    && !LauncherStrings.ContainsCjk(dispHintAutoEn)
+                    && !LauncherStrings.ContainsCjk(dispHint4kEn)
                     && !LauncherStrings.ContainsCjk(dispHintWinEn)
                     && !LauncherStrings.ContainsCjk(dispErrEn),
                     "i18n_en_backend_formatters_zero_cjk");
@@ -4104,12 +4124,12 @@ namespace GTA6Launcher
                 var defPrefs = LauncherForm.ParseLauncherPrefsStatic("");
                 Assert(!defPrefs.SpaceSavingInstall, "r2_prefs_space_saving_default_off");
                 string fmtOn = LauncherForm.FormatLauncherPrefsStatic(new LauncherForm.LauncherPrefsData {
-                    DisplayMode = "auto", MouseSens = 0.07, InvertY = false, AutoUpdate = false,
+                    DisplayMode = "3840x2160", MouseSens = 0.07, InvertY = false, AutoUpdate = false,
                     UpdateFeed = "", Language = "auto", SpaceSavingInstall = true
                 });
                 var parsedOn = LauncherForm.ParseLauncherPrefsStatic(fmtOn);
                 string fmtOff = LauncherForm.FormatLauncherPrefsStatic(new LauncherForm.LauncherPrefsData {
-                    DisplayMode = "auto", MouseSens = 0.07, InvertY = false, AutoUpdate = false,
+                    DisplayMode = "3840x2160", MouseSens = 0.07, InvertY = false, AutoUpdate = false,
                     UpdateFeed = "", Language = "auto", SpaceSavingInstall = false
                 });
                 var parsedOff = LauncherForm.ParseLauncherPrefsStatic(fmtOff);
@@ -4559,7 +4579,7 @@ namespace GTA6Launcher
             // 10. Prefs default OFF & reversible roundtrip for ro_reuse_install
             var r4DefPrefs = LauncherForm.ParseLauncherPrefsStatic("");
             string r4OnFmt = LauncherForm.FormatLauncherPrefsStatic(new LauncherForm.LauncherPrefsData {
-                DisplayMode = "auto", MouseSens = 0.07, InvertY = false, AutoUpdate = false,
+                DisplayMode = "3840x2160", MouseSens = 0.07, InvertY = false, AutoUpdate = false,
                 UpdateFeed = "", Language = "auto", SpaceSavingInstall = false, RoReuseInstall = true
             });
             var r4ParsedOn = LauncherForm.ParseLauncherPrefsStatic(r4OnFmt);
@@ -4997,6 +5017,655 @@ namespace GTA6Launcher
             Assert(staErr == null, "v016a_crash_diag_sta_clean", staErr != null ? staErr.ToString() : "");
         }
 
+        private static void TestF9ReproOptInAndDualTierExport(string workDir) {
+            Console.WriteLine("=== [F9-REPRO] Default-ON switches, env gating, dual-tier feedback export & zero-player-save-touch ===");
+            string dir = Path.Combine(workDir, "f9_repro_dual_export");
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+
+            // 1. Prefs default ON & dependent clamp (F9ReproIncludeSave cannot stay true if F9ReproRecord=false)
+            var defP = LauncherForm.ParseLauncherPrefsStatic("");
+            Assert(defP.F9ReproRecord && defP.F9ReproIncludeSave, "f9_prefs_default_on");
+
+            var clampedP = LauncherForm.ParseLauncherPrefsStatic("f9_repro_record=0\nf9_repro_include_save=1\n");
+            Assert(!clampedP.F9ReproRecord && !clampedP.F9ReproIncludeSave, "f9_prefs_save_clamped_off_when_repro_off");
+
+            string fmtInputOnly = LauncherForm.FormatLauncherPrefsStatic(new LauncherForm.LauncherPrefsData {
+                F9ReproRecord = true, F9ReproIncludeSave = false
+            });
+            var rtInputOnly = LauncherForm.ParseLauncherPrefsStatic(fmtInputOnly);
+            Assert(rtInputOnly.F9ReproRecord && !rtInputOnly.F9ReproIncludeSave
+                && fmtInputOnly.Contains("f9_repro_record=1") && fmtInputOnly.Contains("f9_repro_include_save=0"),
+                "f9_prefs_roundtrip_input_only");
+
+            string fmtWithSave = LauncherForm.FormatLauncherPrefsStatic(new LauncherForm.LauncherPrefsData {
+                F9ReproRecord = true, F9ReproIncludeSave = true
+            });
+            var rtWithSave = LauncherForm.ParseLauncherPrefsStatic(fmtWithSave);
+            Assert(rtWithSave.F9ReproRecord && rtWithSave.F9ReproIncludeSave
+                && fmtWithSave.Contains("f9_repro_record=1") && fmtWithSave.Contains("f9_repro_include_save=1"),
+                "f9_prefs_roundtrip_with_save");
+
+            // 2. ApplyGameDiagEnvStatic default ON in gameplay, explicit opt-out, and forced OFF in prewarm
+            var envDef = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envDef[k] = v; },
+                @"Y:\a", @"Y:\b", false, "1920x1080", 0.07, false, @"Y:\sess");
+            Assert(envDef["GTA6_USER_MARK"] == "1"
+                && envDef["GTA6_F9_REPRO"] == "1"
+                && envDef["GTA6_F9_INCLUDE_SAVE"] == "1",
+                "f9_env_default_on_with_user_mark");
+
+            var envReproOnly = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envReproOnly[k] = v; },
+                @"Y:\a", @"Y:\b", false, "1920x1080", 0.07, false, @"Y:\sess", null, false, true, false);
+            Assert(envReproOnly["GTA6_F9_REPRO"] == "1" && envReproOnly["GTA6_F9_INCLUDE_SAVE"] == "0",
+                "f9_env_repro_input_only");
+
+            var envReproOff = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envReproOff[k] = v; },
+                @"Y:\a", @"Y:\b", false, "1920x1080", 0.07, false, @"Y:\sess", null, false, false, true);
+            Assert(envReproOff["GTA6_F9_REPRO"] == "0" && envReproOff["GTA6_F9_INCLUDE_SAVE"] == "0",
+                "f9_env_repro_explicit_opt_out");
+
+            var envPrewarm = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envPrewarm[k] = v; },
+                @"Y:\a", @"Y:\b", true, "1920x1080", 0.07, false, @"Y:\sess", null, true, true, true);
+            Assert(envPrewarm["GTA6_F9_REPRO"] == "0" && envPrewarm["GTA6_F9_INCLUDE_SAVE"] == "0",
+                "f9_env_prewarm_forces_both_off");
+
+            // 3. Build synthetic bloated multi-session buildDir (simulating #15/#32/#34 5-day crash & mark backlog)
+            string buildDir = Path.Combine(dir, "build");
+            Directory.CreateDirectory(buildDir);
+            Directory.CreateDirectory(Path.Combine(buildDir, "saves", "xgamesave", "SARC0000"));
+            string playerSaveFile = Path.Combine(buildDir, "saves", "xgamesave", "SARC0000", "Save Game Data");
+            File.WriteAllText(playerSaveFile, "PLAYER_REAL_SAVE_DO_NOT_TOUCH", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(buildDir, "launcher.log"), "launcher ok\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(buildDir, "snap.log"), "game ok\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(buildDir, "snap_native.log"), "native ok\n", new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(buildDir, "version.txt"), "0.1.6a\n", new UTF8Encoding(false));
+
+            string newestMarkDir = null;
+            for (int si = 1; si <= 5; si++) {
+                string sDir = Path.Combine(buildDir, "playtests", string.Format("session_2026122{0}_120000", si));
+                string sLogs = Path.Combine(sDir, "logs");
+                Directory.CreateDirectory(sLogs);
+                DateTime ts = new DateTime(2026, 12, 20 + si, 12, 0, 0, DateTimeKind.Utc);
+                string dmp = Path.Combine(sLogs, string.Format("crash-2026122{0}-120000-100{0}.dmp", si));
+                string bb = Path.Combine(sLogs, string.Format("blackbox_exit-2026122{0}-120000-100{0}.txt", si));
+                File.WriteAllBytes(dmp, new byte[4096]);
+                File.WriteAllText(bb, "bb " + si, new UTF8Encoding(false));
+                File.SetLastWriteTimeUtc(dmp, ts);
+                File.SetLastWriteTimeUtc(bb, ts);
+
+                string mDir = Path.Combine(sDir, string.Format("mark_001_t{0}0.0s_f{0}00", si));
+                string mSave = Path.Combine(mDir, "save");
+                Directory.CreateDirectory(mSave);
+                File.WriteAllText(Path.Combine(mDir, "mark.json"), "{\"mark_index\":1}\n", new UTF8Encoding(false));
+                File.WriteAllText(Path.Combine(mDir, "telemetry_30s.tsv"), "frame\n1\n", new UTF8Encoding(false));
+                File.WriteAllBytes(Path.Combine(mDir, "frame.png"), new byte[2048]);
+                File.WriteAllBytes(Path.Combine(mDir, "clip.mp4"), new byte[16384]);
+                File.WriteAllBytes(Path.Combine(mDir, "input_trace.bin"), new byte[512]);
+                File.WriteAllText(Path.Combine(mDir, "replay.json"), "{\"schema_version\":1}\n", new UTF8Encoding(false));
+                File.WriteAllBytes(Path.Combine(mSave, "slot.sav"), new byte[1024]);
+                File.WriteAllBytes(Path.Combine(mSave, "slot.hdr"), new byte[296]);
+                File.WriteAllBytes(Path.Combine(mSave, "slot_at_mark.sav"), new byte[1024]);
+                File.WriteAllBytes(Path.Combine(mSave, "slot_at_mark.hdr"), new byte[296]);
+                Directory.SetLastWriteTimeUtc(mDir, ts.AddMinutes(5));
+                Directory.SetLastWriteTimeUtc(sDir, ts.AddMinutes(6));
+                if (si == 5) newestMarkDir = mDir;
+            }
+
+            // 4. Tier-1 Feedback Export: trims old dumps/sessions & clip.mp4 bulk, while including latest 2 marks' F9 repro data + snapshots
+            string liteZip = Path.Combine(dir, "lite.zip");
+            int liteCount = LauncherForm.ExportLightweightFeedbackZipFiles(buildDir, liteZip, false, null, null);
+            Assert(liteCount > 0 && File.Exists(liteZip), "f9_lite_export_created");
+            using (var za = ZipFile.OpenRead(liteZip)) {
+                int dmpCnt = 0, bbCnt = 0, pngCnt = 0, mp4Cnt = 0, traceCnt = 0, replayCnt = 0, saveCnt = 0;
+                bool hasOldSess1 = false, hasSnapLog = false, hasPlayerSave = false;
+                foreach (var e in za.Entries) {
+                    string n = e.FullName;
+                    if (n.EndsWith(".dmp", StringComparison.OrdinalIgnoreCase)) dmpCnt++;
+                    if (n.StartsWith("blackbox_", StringComparison.OrdinalIgnoreCase)) bbCnt++;
+                    if (n.EndsWith("/frame.png", StringComparison.OrdinalIgnoreCase)) pngCnt++;
+                    if (n.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)) mp4Cnt++;
+                    if (n.EndsWith("input_trace.bin", StringComparison.OrdinalIgnoreCase)) traceCnt++;
+                    if (n.EndsWith("replay.json", StringComparison.OrdinalIgnoreCase)) replayCnt++;
+                    if (n.IndexOf("/save/", StringComparison.OrdinalIgnoreCase) >= 0 && (n.EndsWith(".sav", StringComparison.OrdinalIgnoreCase) || n.EndsWith(".hdr", StringComparison.OrdinalIgnoreCase))) saveCnt++;
+                    if (n.IndexOf("session_20261221", StringComparison.OrdinalIgnoreCase) >= 0) hasOldSess1 = true;
+                    if (string.Equals(n, "snap.log", StringComparison.OrdinalIgnoreCase)) hasSnapLog = true;
+                    if (n.IndexOf("SARC0000", StringComparison.OrdinalIgnoreCase) >= 0) hasPlayerSave = true;
+                }
+                Assert(dmpCnt == 1 && bbCnt <= 2 && pngCnt == 2 && mp4Cnt == 0
+                    && traceCnt == 2 && replayCnt == 2 && saveCnt == 8
+                    && hasSnapLog && !hasOldSess1 && !hasPlayerSave,
+                    "f9_lite_export_trimmed_with_default_repro_data",
+                    string.Format("dmp={0} bb={1} png={2} mp4={3} trace={4} replay={5} save={6} snap={7} old1={8} psav={9}",
+                        dmpCnt, bbCnt, pngCnt, mp4Cnt, traceCnt, replayCnt, saveCnt, hasSnapLog, hasOldSess1, hasPlayerSave));
+            }
+
+            // 5. Legacy ExportFeedbackZipFiles includes F9 repro data and never touches player SARC0000
+            string legZip = Path.Combine(dir, "legacy.zip");
+            int legCount = LauncherForm.ExportFeedbackZipFiles(buildDir, legZip, false, null, null);
+            Assert(legCount > 0 && File.Exists(legZip), "f9_legacy_export_created");
+            using (var za = ZipFile.OpenRead(legZip)) {
+                bool leakedPlayerSave = false;
+                bool hasLegTrace = false, hasLegReplay = false, hasLegMarkSave = false;
+                foreach (var e in za.Entries) {
+                    if (e.FullName.IndexOf("SARC0000", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        leakedPlayerSave = true;
+                    }
+                    if (e.FullName.EndsWith("input_trace.bin", StringComparison.OrdinalIgnoreCase)) hasLegTrace = true;
+                    if (e.FullName.EndsWith("replay.json", StringComparison.OrdinalIgnoreCase)) hasLegReplay = true;
+                    if (e.FullName.IndexOf("/save/slot.sav", StringComparison.OrdinalIgnoreCase) >= 0) hasLegMarkSave = true;
+                }
+                Assert(!leakedPlayerSave && hasLegTrace && hasLegReplay && hasLegMarkSave,
+                    "f9_legacy_export_includes_repro_never_touches_player_saves");
+            }
+
+            // 6. ListF9MarkCandidatesStatic returns newest-first with accurate flags
+            var cands = LauncherForm.ListF9MarkCandidatesStatic(buildDir);
+            Assert(cands.Count == 5 && cands[0].SessionName == "session_20261225_120000"
+                && cands[0].HasInputTrace && cands[0].HasReplayJson && cands[0].HasSaveSnapshot && cands[0].HasClipMp4,
+                "f9_mark_candidates_sorted_and_detected");
+
+            // 7. Tier-2 Single-Mark Export WITHOUT save opt-in
+            string reproNoSaveZip = Path.Combine(dir, "repro_nosave.zip");
+            LauncherForm.F9ReproExportSummary sumNoSave;
+            int cntNoSave = LauncherForm.ExportF9ReproBundleZipStatic(buildDir, newestMarkDir, reproNoSaveZip, false, null, null, out sumNoSave);
+            Assert(cntNoSave > 0 && sumNoSave.IncludedInputTrace && sumNoSave.IncludedReplayJson && !sumNoSave.IncludedSaveSnapshot,
+                "f9_repro_export_without_save_summary");
+            using (var za = ZipFile.OpenRead(reproNoSaveZip)) {
+                bool hasTrace = false, hasReplay = false, hasClip = false, hasAnySave = false, hasOtherSess = false, hasSnapLog = false;
+                foreach (var e in za.Entries) {
+                    if (e.FullName.EndsWith("input_trace.bin", StringComparison.OrdinalIgnoreCase)) hasTrace = true;
+                    if (e.FullName.EndsWith("replay.json", StringComparison.OrdinalIgnoreCase)) hasReplay = true;
+                    if (e.FullName.EndsWith("clip.mp4", StringComparison.OrdinalIgnoreCase)) hasClip = true;
+                    if (e.FullName.EndsWith(".sav", StringComparison.OrdinalIgnoreCase) || e.FullName.EndsWith(".hdr", StringComparison.OrdinalIgnoreCase)) hasAnySave = true;
+                    if (e.FullName.IndexOf("session_20261224", StringComparison.OrdinalIgnoreCase) >= 0) hasOtherSess = true;
+                    if (string.Equals(e.FullName, "snap.log", StringComparison.OrdinalIgnoreCase)) hasSnapLog = true;
+                }
+                Assert(hasTrace && hasReplay && hasClip && hasSnapLog && !hasAnySave && !hasOtherSess,
+                    "f9_repro_export_without_save_entries_strict");
+            }
+
+            // 8. Tier-2 Single-Mark Export WITH save snapshot
+            string reproSaveZip = Path.Combine(dir, "repro_withsave.zip");
+            LauncherForm.F9ReproExportSummary sumSave;
+            int cntSave = LauncherForm.ExportF9ReproBundleZipStatic(buildDir, newestMarkDir, reproSaveZip, true, null, null, out sumSave);
+            Assert(cntSave == cntNoSave + 4 && sumSave.IncludedSaveSnapshot, "f9_repro_export_with_save_summary");
+            using (var za = ZipFile.OpenRead(reproSaveZip)) {
+                Assert(za.GetEntry("marks/session_20261225_120000/mark_001_t50.0s_f500/save/slot.sav") != null
+                    && za.GetEntry("marks/session_20261225_120000/mark_001_t50.0s_f500/save/slot.hdr") != null
+                    && za.GetEntry("marks/session_20261225_120000/mark_001_t50.0s_f500/save/slot_at_mark.sav") != null
+                    && za.GetEntry("marks/session_20261225_120000/mark_001_t50.0s_f500/save/slot_at_mark.hdr") != null,
+                    "f9_repro_export_with_save_entries");
+            }
+            Assert(File.ReadAllText(playerSaveFile, Encoding.UTF8) == "PLAYER_REAL_SAVE_DO_NOT_TOUCH",
+                "f9_repro_export_never_touches_player_saves");
+
+            // 9. All new bilingual strings exist with zero CJK in English
+            string[] newKeys = new[] {
+                "home.btn.export_logs_tip", "home.btn.export_repro", "home.btn.export_repro_tip",
+                "cfg.f9.repro", "cfg.f9.repro_tip", "cfg.f9.include_save", "cfg.f9.include_save_tip",
+                "msg.export.lite_ok_body", "msg.export_repro.title", "msg.export_repro.empty",
+                "msg.export_repro.desc", "msg.export_repro.select_label",
+                "msg.export_repro.item_fmt", "msg.export_repro.item_fmt_earlier",
+                "msg.export_repro.session_latest_note", "msg.export_repro.session_mismatch_note",
+                "msg.export_repro.chk_save", "msg.export_repro.chk_save_unavail", "msg.export_repro.privacy_note",
+                "msg.export_repro.btn_export", "msg.export_repro.btn_cancel",
+                "msg.export_repro.ok_title", "msg.export_repro.ok_body",
+                "msg.export_repro.ok_body_with_save", "msg.export_repro.ok_latest_session_note",
+                "msg.export_repro.fail"
+            };
+            bool i18nOk = true;
+            LauncherLanguage prevLang = LauncherStrings.Current;
+            try {
+                foreach (string k in newKeys) {
+                    LauncherStrings.Current = LauncherLanguage.ZhCn;
+                    string zh = LauncherStrings.T(k);
+                    LauncherStrings.Current = LauncherLanguage.EnUs;
+                    string en = LauncherStrings.T(k);
+                    if (string.IsNullOrWhiteSpace(zh) || string.IsNullOrWhiteSpace(en) || zh == k || en == k || LauncherStrings.ContainsCjk(en)) {
+                        i18nOk = false;
+                    }
+                }
+            } finally {
+                LauncherStrings.Current = prevLang;
+            }
+            Assert(i18nOk, "f9_new_launcher_strings_zh_en_zero_cjk_in_en");
+        }
+
+        private static string ReadZipEntryText(ZipArchive za, string entryName) {
+            var e = za.GetEntry(entryName);
+            if (e == null) return null;
+            using (var sr = new StreamReader(e.Open(), Encoding.UTF8)) {
+                return sr.ReadToEnd();
+            }
+        }
+
+        private static void TestF9ReproCrossSessionNoMixing(string workDir) {
+            Console.WriteLine("=== [F9-REPRO-SESSION] Cross-session isolation, latest crash preservation & zero save leak ===");
+            var utf8 = new UTF8Encoding(false);
+            string dir = Path.Combine(workDir, "f9_repro_cross_session");
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+
+            // --- Scenario A: Exact 0.1.6a-rc1 feedback bug reproduction ---
+            // Older session 11:17:19 has F9 mark_001 + archived logs;
+            // Latest session 12:35:53 has NO F9 mark, crashed at 12:42:15 (0xDEAD6900) with snap_native.log,
+            // blackbox_exit, crash dump, env_snapshot, wer_events.txt; plus old backlog dumps & player saves.
+            {
+                string buildDir = Path.Combine(dir, "case_a_build");
+                Directory.CreateDirectory(buildDir);
+                string playerSaveDir = Path.Combine(buildDir, "saves", "xgamesave", "SARC0000");
+                Directory.CreateDirectory(playerSaveDir);
+                string playerSaveFile = Path.Combine(playerSaveDir, "Save Game Data");
+                File.WriteAllText(playerSaveFile, "PLAYER_SAVE_PRIVATE_DO_NOT_EXPORT", utf8);
+
+                File.WriteAllText(Path.Combine(buildDir, "launcher.log"), "launcher 11:17:19 -> 12:35:53 -> 0xDEAD6900\n", utf8);
+                File.WriteAllText(Path.Combine(buildDir, "version.txt"), "0.1.6a-rc1\n", utf8);
+
+                // Older session with F9 mark_001
+                string oldSessDir = Path.Combine(buildDir, "playtests", "session_20261231_111719");
+                string oldLogsDir = Path.Combine(oldSessDir, "logs");
+                string oldMarkDir = Path.Combine(oldSessDir, "mark_001_t12.0s_f120");
+                string oldMarkSaveDir = Path.Combine(oldMarkDir, "save");
+                Directory.CreateDirectory(oldLogsDir);
+                Directory.CreateDirectory(oldMarkSaveDir);
+
+                File.WriteAllText(Path.Combine(oldLogsDir, "snap_native.log"), "OLD_SESSION_111719_NATIVE_LOG\n", utf8);
+                File.WriteAllText(Path.Combine(oldLogsDir, "snap.log"), "OLD_SESSION_111719_SNAP_LOG\n", utf8);
+                File.WriteAllText(Path.Combine(oldLogsDir, "version.txt"), "0.1.6a-rc1-old\n", utf8);
+                File.WriteAllText(Path.Combine(oldLogsDir, "env_snapshot-20261231-111720-11111.txt"), "OLD_ENV_111720\n", utf8);
+                File.WriteAllText(Path.Combine(oldLogsDir, "blackbox_exit-20261231-112000-11111.txt"), "OLD_BB_112000\n", utf8);
+
+                File.WriteAllText(Path.Combine(oldMarkDir, "mark.json"), "{\"mark_index\":1}\n", utf8);
+                File.WriteAllText(Path.Combine(oldMarkDir, "telemetry_30s.tsv"), "frame\n120\n", utf8);
+                File.WriteAllBytes(Path.Combine(oldMarkDir, "frame.png"), new byte[1024]);
+                File.WriteAllBytes(Path.Combine(oldMarkDir, "clip.mp4"), new byte[4096]);
+                File.WriteAllBytes(Path.Combine(oldMarkDir, "input_trace.bin"), new byte[256]);
+                File.WriteAllText(Path.Combine(oldMarkDir, "replay.json"), "{\"schema_version\":1}\n", utf8);
+                File.WriteAllBytes(Path.Combine(oldMarkSaveDir, "slot.sav"), new byte[512]);
+                File.WriteAllBytes(Path.Combine(oldMarkSaveDir, "slot.hdr"), new byte[128]);
+                File.WriteAllBytes(Path.Combine(oldMarkSaveDir, "slot_at_mark.sav"), new byte[512]);
+                File.WriteAllBytes(Path.Combine(oldMarkSaveDir, "slot_at_mark.hdr"), new byte[128]);
+
+                // Stale old-session files & ancient multi-day backlog sitting in buildDir
+                File.WriteAllText(Path.Combine(buildDir, "env_snapshot-20261231-111720-11111.txt"), "OLD_ENV_111720\n", utf8);
+                File.WriteAllText(Path.Combine(buildDir, "blackbox_exit-20261231-112000-11111.txt"), "OLD_BB_112000\n", utf8);
+                for (int d = 1; d <= 3; d++) {
+                    string oldBacklogDmp = Path.Combine(buildDir, string.Format("crash-2026122{0}-090000-9999.dmp", d));
+                    string oldBacklogBb = Path.Combine(buildDir, string.Format("blackbox_exit-2026122{0}-090000-9999.txt", d));
+                    File.WriteAllBytes(oldBacklogDmp, new byte[2048]);
+                    File.WriteAllText(oldBacklogBb, "ANCIENT_BB_" + d + "\n", utf8);
+                    DateTime oldTs = new DateTime(2026, 12, 20 + d, 9, 0, 0, DateTimeKind.Utc);
+                    File.SetLastWriteTimeUtc(oldBacklogDmp, oldTs);
+                    File.SetLastWriteTimeUtc(oldBacklogBb, oldTs);
+                }
+
+                // Latest crash session 12:35:53 (NO F9 mark!)
+                string newSessDir = Path.Combine(buildDir, "playtests", "session_20261231_123553");
+                string newLogsDir = Path.Combine(newSessDir, "logs");
+                Directory.CreateDirectory(newLogsDir);
+                string newNativeText = "NEW_SESSION_123553_CRASH_0xDEAD6900_NATIVE_LOG\n";
+                string newSnapText = "NEW_SESSION_123553_SNAP_LOG\n";
+                string newEnvText = "NEW_ENV_123554_47468\n";
+                string newBbText = "NEW_BB_124215_GPU_HANG_0xDEAD6900\n";
+                string newWerText = "WER_LIVEKERNELEVENT_141\n";
+                byte[] newDmpBytes = new byte[4096];
+                newDmpBytes[0] = (byte)'M'; newDmpBytes[1] = (byte)'D'; newDmpBytes[2] = (byte)'M'; newDmpBytes[3] = (byte)'P';
+
+                foreach (string targetDir in new string[] { buildDir, newLogsDir }) {
+                    File.WriteAllText(Path.Combine(targetDir, "snap_native.log"), newNativeText, utf8);
+                    File.WriteAllText(Path.Combine(targetDir, "snap.log"), newSnapText, utf8);
+                    File.WriteAllText(Path.Combine(targetDir, "env_snapshot-20261231-123554-47468.txt"), newEnvText, utf8);
+                    File.WriteAllText(Path.Combine(targetDir, "blackbox_exit-20261231-124215-47468.txt"), newBbText, utf8);
+                    File.WriteAllBytes(Path.Combine(targetDir, "crash-20261231-124215-47468.dmp"), newDmpBytes);
+                    File.WriteAllText(Path.Combine(targetDir, "wer_events.txt"), newWerText, utf8);
+                }
+
+                // Verify candidate metadata & bilingual DisplayLabel
+                var cands = LauncherForm.ListF9MarkCandidatesStatic(buildDir);
+                LauncherLanguage prevLang = LauncherStrings.Current;
+                string labelZh = "", labelEn = "";
+                try {
+                    LauncherStrings.Current = LauncherLanguage.ZhCn;
+                    labelZh = cands.Count > 0 ? cands[0].DisplayLabel : "";
+                    LauncherStrings.Current = LauncherLanguage.EnUs;
+                    labelEn = cands.Count > 0 ? cands[0].DisplayLabel : "";
+                } finally {
+                    LauncherStrings.Current = prevLang;
+                }
+                Assert(cands.Count == 1
+                    && !cands[0].IsFromLatestSession
+                    && cands[0].SessionTimeDisplay == "2026-12-31 11:17:19"
+                    && labelZh.Contains("2026-12-31 11:17:19") && labelZh.Contains("较早场次")
+                    && labelEn.Contains("2026-12-31 11:17:19") && labelEn.Contains("Earlier")
+                    && !LauncherStrings.ContainsCjk(labelEn),
+                    "f9_cross_session_candidate_label_marks_earlier_timestamp",
+                    "zh='" + labelZh + "' en='" + labelEn + "'");
+
+                // Export WITHOUT save snapshot (includeSaveSnapshot = false)
+                string zipNoSave = Path.Combine(dir, "case_a_nosave.zip");
+                LauncherForm.F9ReproExportSummary sumNoSave;
+                int cntNoSave = LauncherForm.ExportF9ReproBundleZipStatic(
+                    buildDir, oldMarkDir, zipNoSave, false, null, null, out sumNoSave);
+                Assert(cntNoSave > 0
+                    && !sumNoSave.MarkMatchesLatestSession
+                    && sumNoSave.IncludedLatestSessionLogs
+                    && sumNoSave.IncludedLatestSessionCrashArtifacts
+                    && !sumNoSave.IncludedSaveSnapshot
+                    && sumNoSave.MarkSessionName == "session_20261231_111719"
+                    && sumNoSave.LatestSessionName == "session_20261231_123553",
+                    "f9_cross_session_case_a_summary");
+
+                using (var za = ZipFile.OpenRead(zipNoSave)) {
+                    // 1. Root has ONLY cross-session metadata (launcher.log + version.txt), NO mixed session logs at root
+                    bool rootClean = za.GetEntry("launcher.log") != null
+                        && za.GetEntry("version.txt") != null
+                        && za.GetEntry("snap_native.log") == null
+                        && za.GetEntry("snap.log") == null
+                        && za.GetEntry("wer_events.txt") == null;
+                    bool rootHasEnvOrBbOrDmp = false;
+                    bool leakedSaveOrHdr = false;
+                    bool leakedPlayerSave = false;
+                    bool leakedAncientBacklog = false;
+                    bool markLogsMixedNew = false;
+                    bool latestLogsMixedOld = false;
+                    foreach (var e in za.Entries) {
+                        string n = e.FullName;
+                        if (n.IndexOf('/') < 0 && (
+                            n.StartsWith("env_snapshot", StringComparison.OrdinalIgnoreCase)
+                            || n.StartsWith("blackbox_", StringComparison.OrdinalIgnoreCase)
+                            || n.EndsWith(".dmp", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            rootHasEnvOrBbOrDmp = true;
+                        }
+                        if (n.EndsWith(".sav", StringComparison.OrdinalIgnoreCase) || n.EndsWith(".hdr", StringComparison.OrdinalIgnoreCase)) {
+                            leakedSaveOrHdr = true;
+                        }
+                        if (n.IndexOf("SARC0000", StringComparison.OrdinalIgnoreCase) >= 0) {
+                            leakedPlayerSave = true;
+                        }
+                        if (n.IndexOf("2026122", StringComparison.OrdinalIgnoreCase) >= 0) {
+                            leakedAncientBacklog = true;
+                        }
+                        if (n.StartsWith("marks/session_20261231_111719/logs/", StringComparison.OrdinalIgnoreCase)
+                            && (n.IndexOf("123554", StringComparison.OrdinalIgnoreCase) >= 0 || n.IndexOf("124215", StringComparison.OrdinalIgnoreCase) >= 0))
+                        {
+                            markLogsMixedNew = true;
+                        }
+                        if (n.StartsWith("latest_session/", StringComparison.OrdinalIgnoreCase)
+                            && (n.IndexOf("111720", StringComparison.OrdinalIgnoreCase) >= 0 || n.IndexOf("112000", StringComparison.OrdinalIgnoreCase) >= 0))
+                        {
+                            latestLogsMixedOld = true;
+                        }
+                    }
+
+                    // 2. Old mark session logs strictly under marks/session_20261231_111719/logs/
+                    string oldNative = ReadZipEntryText(za, "marks/session_20261231_111719/logs/snap_native.log");
+                    string oldSnap = ReadZipEntryText(za, "marks/session_20261231_111719/logs/snap.log");
+                    string oldVer = ReadZipEntryText(za, "marks/session_20261231_111719/logs/version.txt");
+                    string oldEnv = ReadZipEntryText(za, "marks/session_20261231_111719/logs/env_snapshot-20261231-111720-11111.txt");
+                    string oldBb = ReadZipEntryText(za, "marks/session_20261231_111719/logs/blackbox_exit-20261231-112000-11111.txt");
+
+                    // 3. Latest crash session logs strictly under latest_session/
+                    string newNative = ReadZipEntryText(za, "latest_session/snap_native.log");
+                    string newSnap = ReadZipEntryText(za, "latest_session/snap.log");
+                    string newEnv = ReadZipEntryText(za, "latest_session/env_snapshot-20261231-123554-47468.txt");
+                    string newBb = ReadZipEntryText(za, "latest_session/blackbox_exit-20261231-124215-47468.txt");
+                    string newWer = ReadZipEntryText(za, "latest_session/wer_events.txt");
+                    bool hasNewDmp = za.GetEntry("latest_session/crash-20261231-124215-47468.dmp") != null;
+
+                    Assert(rootClean && !rootHasEnvOrBbOrDmp && !markLogsMixedNew && !latestLogsMixedOld && !leakedAncientBacklog,
+                        "f9_cross_session_case_a_zero_mixing_zero_backlog",
+                        string.Format("rootClean={0} rootDiag={1} mixNew={2} mixOld={3} ancient={4}",
+                            rootClean, rootHasEnvOrBbOrDmp, markLogsMixedNew, latestLogsMixedOld, leakedAncientBacklog));
+                    Assert(oldNative == "OLD_SESSION_111719_NATIVE_LOG\n"
+                        && oldSnap == "OLD_SESSION_111719_SNAP_LOG\n"
+                        && oldVer == "0.1.6a-rc1-old\n"
+                        && oldEnv == "OLD_ENV_111720\n"
+                        && oldBb == "OLD_BB_112000\n",
+                        "f9_cross_session_case_a_old_session_logs_intact");
+                    Assert(newNative == newNativeText
+                        && newSnap == newSnapText
+                        && newEnv == newEnvText
+                        && newBb == newBbText
+                        && newWer == newWerText
+                        && hasNewDmp,
+                        "f9_cross_session_case_a_latest_crash_scene_preserved");
+                    Assert(!leakedSaveOrHdr && !leakedPlayerSave
+                        && za.GetEntry("marks/session_20261231_111719/mark_001_t12.0s_f120/input_trace.bin") != null
+                        && za.GetEntry("marks/session_20261231_111719/mark_001_t12.0s_f120/clip.mp4") != null,
+                        "f9_cross_session_case_a_nosave_privacy_and_mark_preserved");
+                }
+
+                // Export WITH save snapshot (includeSaveSnapshot = true): includes mark's save/, never SARC0000
+                string zipWithSave = Path.Combine(dir, "case_a_withsave.zip");
+                LauncherForm.F9ReproExportSummary sumWithSave;
+                int cntWithSave = LauncherForm.ExportF9ReproBundleZipStatic(
+                    buildDir, oldMarkDir, zipWithSave, true, null, null, out sumWithSave);
+                using (var za = ZipFile.OpenRead(zipWithSave)) {
+                    bool hasPlayerSave = false;
+                    foreach (var e in za.Entries) {
+                        if (e.FullName.IndexOf("SARC0000", StringComparison.OrdinalIgnoreCase) >= 0) hasPlayerSave = true;
+                    }
+                    Assert(cntWithSave == cntNoSave + 4 && sumWithSave.IncludedSaveSnapshot
+                        && za.GetEntry("marks/session_20261231_111719/mark_001_t12.0s_f120/save/slot.sav") != null
+                        && za.GetEntry("marks/session_20261231_111719/mark_001_t12.0s_f120/save/slot.hdr") != null
+                        && !hasPlayerSave,
+                        "f9_cross_session_case_a_with_save_respects_boundary");
+                }
+                Assert(File.ReadAllText(playerSaveFile, Encoding.UTF8) == "PLAYER_SAVE_PRIVATE_DO_NOT_EXPORT",
+                    "f9_cross_session_case_a_player_save_untouched");
+            }
+
+            // --- Scenario B: Standalone newer crash in buildDir WITHOUT a second session_* dir + backlog cap ---
+            {
+                string buildDir = Path.Combine(dir, "case_b_build");
+                Directory.CreateDirectory(buildDir);
+                string oldSessDir = Path.Combine(buildDir, "playtests", "session_20261231_111719");
+                string oldLogsDir = Path.Combine(oldSessDir, "logs");
+                string oldMarkDir = Path.Combine(oldSessDir, "mark_001_t5.0s_f50");
+                string oldMarkSaveDir = Path.Combine(oldMarkDir, "save");
+                Directory.CreateDirectory(oldLogsDir);
+                Directory.CreateDirectory(oldMarkSaveDir);
+
+                File.WriteAllText(Path.Combine(oldLogsDir, "snap_native.log"), "OLD_NATIVE_111719\n", utf8);
+                File.WriteAllText(Path.Combine(oldLogsDir, "snap.log"), "OLD_SNAP_111719\n", utf8);
+                File.WriteAllText(Path.Combine(oldLogsDir, "env_snapshot-20261231-111720-11111.txt"), "OLD_ENV_111720\n", utf8);
+                File.WriteAllText(Path.Combine(oldMarkDir, "mark.json"), "{\"mark_index\":1}\n", utf8);
+                File.WriteAllBytes(Path.Combine(oldMarkSaveDir, "slot.sav"), new byte[256]);
+                File.WriteAllBytes(Path.Combine(oldMarkSaveDir, "slot.hdr"), new byte[64]);
+
+                // buildDir overwritten by newer standalone crash run (no session_20261231_123553 dir created)
+                File.WriteAllText(Path.Combine(buildDir, "launcher.log"), "launcher standalone\n", utf8);
+                File.WriteAllText(Path.Combine(buildDir, "snap_native.log"), "STANDALONE_NEW_CRASH_NATIVE\n", utf8);
+                File.WriteAllText(Path.Combine(buildDir, "snap.log"), "STANDALONE_NEW_SNAP\n", utf8);
+                File.WriteAllText(Path.Combine(buildDir, "env_snapshot-20261231-111720-11111.txt"), "OLD_ENV_111720\n", utf8);
+                File.WriteAllText(Path.Combine(buildDir, "env_snapshot-20261231-123554-47468.txt"), "STANDALONE_NEW_ENV\n", utf8);
+                for (int i = 1; i <= 4; i++) {
+                    File.WriteAllText(Path.Combine(buildDir, string.Format("blackbox_exit-20261231-12421{0}-47468.txt", i)), "BB_" + i + "\n", utf8);
+                    File.WriteAllBytes(Path.Combine(buildDir, string.Format("crash-20261231-12421{0}-47468.dmp", i)), new byte[2048]);
+                }
+
+                string zipB = Path.Combine(dir, "case_b_standalone.zip");
+                LauncherForm.F9ReproExportSummary sumB;
+                int cntB = LauncherForm.ExportF9ReproBundleZipStatic(buildDir, oldMarkDir, zipB, false, null, null, out sumB);
+                Assert(cntB > 0 && !sumB.MarkMatchesLatestSession && sumB.IncludedLatestSessionLogs && sumB.IncludedLatestSessionCrashArtifacts,
+                    "f9_cross_session_case_b_detected_without_second_session_dir");
+
+                using (var za = ZipFile.OpenRead(zipB)) {
+                    int latestEnvCnt = 0, latestBbCnt = 0, latestDmpCnt = 0;
+                    bool hasSavOrHdr = false;
+                    foreach (var e in za.Entries) {
+                        string n = e.FullName;
+                        if (n.EndsWith(".sav", StringComparison.OrdinalIgnoreCase) || n.EndsWith(".hdr", StringComparison.OrdinalIgnoreCase)) hasSavOrHdr = true;
+                        if (n.StartsWith("latest_session/env_snapshot", StringComparison.OrdinalIgnoreCase)) latestEnvCnt++;
+                        if (n.StartsWith("latest_session/blackbox_", StringComparison.OrdinalIgnoreCase)) latestBbCnt++;
+                        if (n.StartsWith("latest_session/crash-", StringComparison.OrdinalIgnoreCase) && n.EndsWith(".dmp", StringComparison.OrdinalIgnoreCase)) latestDmpCnt++;
+                    }
+                    Assert(ReadZipEntryText(za, "marks/session_20261231_111719/logs/snap_native.log") == "OLD_NATIVE_111719\n"
+                        && ReadZipEntryText(za, "latest_session/snap_native.log") == "STANDALONE_NEW_CRASH_NATIVE\n"
+                        && ReadZipEntryText(za, "latest_session/env_snapshot-20261231-123554-47468.txt") == "STANDALONE_NEW_ENV\n"
+                        && za.GetEntry("latest_session/env_snapshot-20261231-111720-11111.txt") == null
+                        && za.GetEntry("latest_session/blackbox_exit-20261231-124214-47468.txt") != null
+                        && za.GetEntry("latest_session/blackbox_exit-20261231-124213-47468.txt") != null
+                        && za.GetEntry("latest_session/blackbox_exit-20261231-124211-47468.txt") == null
+                        && za.GetEntry("latest_session/crash-20261231-124214-47468.dmp") != null
+                        && za.GetEntry("latest_session/crash-20261231-124211-47468.dmp") == null
+                        && latestEnvCnt == 1 && latestBbCnt == 2 && latestDmpCnt == 2 && !hasSavOrHdr,
+                        "f9_cross_session_case_b_bounded_latest_and_no_save_leak",
+                        string.Format("env={0} bb={1} dmp={2} sav={3}", latestEnvCnt, latestBbCnt, latestDmpCnt, hasSavOrHdr));
+                }
+            }
+
+            // --- Scenario C: Mark from the LATEST session keeps logs cleanly at ZIP root (no latest_session/ duplication) ---
+            {
+                string buildDir = Path.Combine(dir, "case_c_build");
+                Directory.CreateDirectory(buildDir);
+                string oldSessLogs = Path.Combine(buildDir, "playtests", "session_20261231_111719", "logs");
+                Directory.CreateDirectory(oldSessLogs);
+                File.WriteAllText(Path.Combine(oldSessLogs, "env_snapshot-20261231-111720-11111.txt"), "OLD_ENV\n", utf8);
+                File.WriteAllText(Path.Combine(oldSessLogs, "blackbox_exit-20261231-112000-11111.txt"), "OLD_BB\n", utf8);
+                File.WriteAllText(Path.Combine(buildDir, "env_snapshot-20261231-111720-11111.txt"), "OLD_ENV\n", utf8);
+                File.WriteAllText(Path.Combine(buildDir, "blackbox_exit-20261231-112000-11111.txt"), "OLD_BB\n", utf8);
+
+                string curSessDir = Path.Combine(buildDir, "playtests", "session_20261231_123553");
+                string curLogsDir = Path.Combine(curSessDir, "logs");
+                string curMarkDir = Path.Combine(curSessDir, "mark_001_t20.0s_f200");
+                Directory.CreateDirectory(curLogsDir);
+                Directory.CreateDirectory(curMarkDir);
+                File.WriteAllText(Path.Combine(curMarkDir, "mark.json"), "{\"mark_index\":1}\n", utf8);
+
+                File.WriteAllText(Path.Combine(buildDir, "launcher.log"), "launcher same session\n", utf8);
+                foreach (string targetDir in new string[] { buildDir, curLogsDir }) {
+                    File.WriteAllText(Path.Combine(targetDir, "snap_native.log"), "SAME_SESSION_NATIVE\n", utf8);
+                    File.WriteAllText(Path.Combine(targetDir, "snap.log"), "SAME_SESSION_SNAP\n", utf8);
+                    File.WriteAllText(Path.Combine(targetDir, "env_snapshot-20261231-123554-47468.txt"), "SAME_SESSION_ENV\n", utf8);
+                    File.WriteAllText(Path.Combine(targetDir, "blackbox_exit-20261231-124215-47468.txt"), "SAME_SESSION_BB\n", utf8);
+                }
+
+                string zipC = Path.Combine(dir, "case_c_same_session.zip");
+                LauncherForm.F9ReproExportSummary sumC;
+                int cntC = LauncherForm.ExportF9ReproBundleZipStatic(buildDir, curMarkDir, zipC, false, null, null, out sumC);
+                Assert(cntC > 0 && sumC.MarkMatchesLatestSession && !sumC.IncludedLatestSessionLogs,
+                    "f9_cross_session_case_c_same_session_summary");
+                using (var za = ZipFile.OpenRead(zipC)) {
+                    bool hasLatestPrefix = false, hasStaleOld = false;
+                    foreach (var e in za.Entries) {
+                        if (e.FullName.StartsWith("latest_session/", StringComparison.OrdinalIgnoreCase)) hasLatestPrefix = true;
+                        if (e.FullName.IndexOf("111720", StringComparison.OrdinalIgnoreCase) >= 0
+                            || e.FullName.IndexOf("112000", StringComparison.OrdinalIgnoreCase) >= 0) hasStaleOld = true;
+                    }
+                    Assert(ReadZipEntryText(za, "snap_native.log") == "SAME_SESSION_NATIVE\n"
+                        && ReadZipEntryText(za, "snap.log") == "SAME_SESSION_SNAP\n"
+                        && ReadZipEntryText(za, "env_snapshot-20261231-123554-47468.txt") == "SAME_SESSION_ENV\n"
+                        && ReadZipEntryText(za, "blackbox_exit-20261231-124215-47468.txt") == "SAME_SESSION_BB\n"
+                        && !hasLatestPrefix && !hasStaleOld,
+                        "f9_cross_session_case_c_root_clean_no_duplication_no_stale_old");
+                }
+            }
+
+            // --- Scenario D: Bilingual hints mention Export Logs + latest_session/ ---
+            {
+                string zhTip = LauncherStrings.T(LauncherLanguage.ZhCn, "home.btn.export_repro_tip");
+                string enTip = LauncherStrings.T(LauncherLanguage.EnUs, "home.btn.export_repro_tip");
+                string zhDesc = LauncherStrings.T(LauncherLanguage.ZhCn, "msg.export_repro.desc");
+                string enDesc = LauncherStrings.T(LauncherLanguage.EnUs, "msg.export_repro.desc");
+                Assert(zhTip.Contains("导出日志") && zhTip.Contains("latest_session/")
+                    && enTip.Contains("Export Logs") && enTip.Contains("latest_session/")
+                    && zhDesc.Contains("导出日志") && zhDesc.Contains("latest_session/")
+                    && enDesc.Contains("Export Logs") && enDesc.Contains("latest_session/")
+                    && !LauncherStrings.ContainsCjk(enTip) && !LauncherStrings.ContainsCjk(enDesc),
+                    "f9_cross_session_ui_hints_bilingual_complete");
+            }
+        }
+
+        private static void TestGateV4Native4kDefaultAndWarningUi(string workDir) {
+            Console.WriteLine("=== [GATE V4] Native 4K Default (No Auto), Glowing Alert Banner & One-Click Explicit Switch ===");
+            string[] newKeys = new string[] {
+                "home.res4k.title",
+                "home.res4k.body",
+                "home.res4k.btn_quick",
+                "home.res4k.btn_config",
+                "cfg.disp.res4k_pill"
+            };
+            for (int i = 0; i < newKeys.Length; i++) {
+                string zhVal = LauncherStrings.T(LauncherLanguage.ZhCn, newKeys[i]);
+                string enVal = LauncherStrings.T(LauncherLanguage.EnUs, newKeys[i]);
+                Assert(!string.IsNullOrEmpty(zhVal) && !string.IsNullOrEmpty(enVal)
+                    && zhVal != newKeys[i] && enVal != newKeys[i]
+                    && !LauncherStrings.ContainsCjk(enVal),
+                    "gate_v4_i18n_key_valid_zero_cjk_en_" + newKeys[i], enVal);
+            }
+
+            string isoLocalApp = Path.Combine(workDir, "gate_v4_4k_warn_localappdata");
+            if (Directory.Exists(isoLocalApp)) Directory.Delete(isoLocalApp, true);
+            Directory.CreateDirectory(isoLocalApp);
+            string prevLocalApp = Environment.GetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA");
+            string rootPrefsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/'), "launcher_prefs.txt");
+            Exception staErr = null;
+
+            var sta = new Thread(delegate() {
+                try {
+                    if (File.Exists(rootPrefsPath)) File.Delete(rootPrefsPath);
+                    Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", isoLocalApp);
+
+                    // 1. Fresh install starts at pinned explicit 3840x2160 (no auto) with prominent alert & highlight
+                    string switchedMode = null;
+                    var form1 = new LauncherForm(null, null, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                    try {
+                        Assert(form1.DisplayModeValue == "3840x2160"
+                            && form1.DisplayModeComboCount == 6
+                            && form1.IsHome4kAlertVisible
+                            && form1.IsConfigRes4kHighlightActive,
+                            "gate_v4_fresh_form_4k_alert_visible_no_auto");
+
+                        // One-click quick switch picks explicit numeric non-4K WxH (never "auto"), clears 4K alert & persists
+                        form1.ClickQuickSwitchNon4kForTest();
+                        switchedMode = form1.DisplayModeValue;
+                        string c;
+                        int sw, sh;
+                        string e2;
+                        Assert(switchedMode != "auto"
+                            && switchedMode != "3840x2160"
+                            && LauncherForm.TryParseDisplayModeStatic(switchedMode, out c, out sw, out sh, out e2)
+                            && (sw < 3840 || sh < 2160)
+                            && !form1.IsHome4kAlertVisible
+                            && !form1.IsConfigRes4kHighlightActive,
+                            "gate_v4_quick_switch_picks_explicit_non4k_and_clears_alert", switchedMode);
+
+                        string prefsPath = Path.Combine(isoLocalApp, "snap", "launcher_prefs.txt");
+                        Assert(File.Exists(prefsPath) && File.ReadAllText(prefsPath, Encoding.UTF8).Contains("display_mode=" + switchedMode),
+                            "gate_v4_quick_switch_persists_explicit_res", switchedMode);
+                    } finally {
+                        form1.Close();
+                    }
+
+                    // 2. Subsequent launch preserves saved explicit resolution and keeps 4K warning off
+                    var form2 = new LauncherForm(null, null, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                    try {
+                        form2.LoadLauncherPrefsForTest();
+                        Assert(form2.DisplayModeValue == switchedMode
+                            && !form2.IsHome4kAlertVisible
+                            && !form2.IsConfigRes4kHighlightActive,
+                            "gate_v4_reload_preserves_saved_explicit_res", form2.DisplayModeValue);
+                    } finally {
+                        form2.Close();
+                    }
+                } catch (Exception ex) {
+                    staErr = ex;
+                } finally {
+                    Environment.SetEnvironmentVariable("GTA6_TEST_LOCALAPPDATA", prevLocalApp);
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join();
+            Assert(staErr == null, "gate_v4_sta_4k_warning_suite_no_exception", staErr == null ? "" : staErr.ToString());
+        }
+
         public static int Main(string[] args) {
             Console.OutputEncoding = Encoding.UTF8;
             if (args != null && args.Length > 0 && args[0] == "--step5-worker-double") {
@@ -5045,6 +5714,9 @@ namespace GTA6Launcher
             TestWorkerThreadBudgetPlanAnd014CanonicalSha(workDir);
             TestSaveVaultAndLegacyInheritance(workDir);
             TestCrashDiagModeSwitch(workDir);
+            TestF9ReproOptInAndDualTierExport(workDir);
+            TestF9ReproCrossSessionNoMixing(workDir);
+            TestGateV4Native4kDefaultAndWarningUi(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "LAUNCHER_REGRESSION_SUMMARY passed={0} failed={1}", _passed, _failed));

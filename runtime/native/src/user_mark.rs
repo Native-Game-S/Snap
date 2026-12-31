@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Resource,
 };
 use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::d3d12_video::{
@@ -62,9 +62,31 @@ const AUTO_LOW_FPS_MAX_PER_SESSION: u32 = 2;
 const MAX_VIDEO_RING_BYTES: usize = 160 * 1024 * 1024; // hard cap <= 160 MiB (keeps total extra RAM <= 256 MiB)
 const TELEMETRY_RING_CAP: usize = 6144; // >= 30s even at 200 fps (~1.2 MiB)
 const TELEMETRY_KEEP_SEC: f64 = 32.0; // >= 30.0s guaranteed
+const DT_RING_KEEP_SEC: f64 = 36.0; // covers >= 15s + rolling 15s pre-window save interval
 const TRIGGER_COOLDOWN_MS: u64 = 1200;
 
+// Verified RAGE v1.0.2.1 timer & global mthRandom RVAs (game_scarlett_master.exe)
+const RVA_GAME_TIMER_FRAME: usize = 0x0abb_ef44;
+const RVA_GAME_TIMER_DT: usize = 0x0abb_ef4c;
+const RVA_UNPAUSED_GAME_DT: usize = 0x0a94_3774;
+const RVA_SYS_TIMER_FRAME: usize = 0x0a94_378c;
+const RVA_SYS_TIMER_DT: usize = 0x0a94_3794;
+const RVA_TIME_SCALE: usize = 0x06df_5b80;
+const RVA_PAUSE_USER_FLAG: usize = 0x0abb_e2e0;
+const RVA_PAUSE_SYS_FLAG: usize = 0x0abb_e2e1;
+const RVA_MTH_RNG_PRIMARY: usize = 0x06df_5b88;
+const RVA_MTH_RNG_SECONDARY: usize = 0x0ab7_ef38;
+const RVA_MTH_RNG_AMBIENT: usize = 0x0ab4_e7c0;
+const RVA_FWTIMER_LAST_QPC: usize = 0x0744_6270; // u64 sm_LastQpc read at 0x022266bd
+const RVA_FWTIMER_QPC_TO_SEC: usize = 0x09e4_f5c0; // f32 (1.0 / qpc_freq_hz) read at 0x022266d4
+
+const REPLAY_CMD_ENCODE_VIDEO: u32 = 1 << 1;
+const REPLAY_CMD_CAPTURE_PNG: u32 = 1 << 2;
+const REPLAY_CMD_FLUSH_VIDEO: u32 = 1 << 3;
+
 static MARK_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
+static REPLAY_ACTIVE_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
+static CURRENT_PRESENT_FRAME: AtomicU64 = AtomicU64::new(0);
 static PENDING_TRIGGER: AtomicBool = AtomicBool::new(false);
 static LAST_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
 static MARK_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -151,9 +173,166 @@ pub struct MarkSubsysCounters {
 
 #[cold]
 #[inline(never)]
+fn init_replay_active() -> bool {
+    type FnActive = extern "C" fn() -> u32;
+    let on = unsafe {
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
+        if h.is_null() {
+            false
+        } else if let Some(p) = GetProcAddress(h, b"gta6_pc_f9_replay_active\0".as_ptr()) {
+            let f: FnActive = std::mem::transmute(p);
+            f() != 0
+        } else {
+            false
+        }
+    };
+    REPLAY_ACTIVE_STATE.store(if on { STATE_ON } else { STATE_OFF }, Ordering::Relaxed);
+    on
+}
+
+#[inline(always)]
+pub fn replay_active() -> bool {
+    match REPLAY_ACTIVE_STATE.load(Ordering::Relaxed) {
+        STATE_OFF => false,
+        STATE_ON => true,
+        _ => init_replay_active(),
+    }
+}
+
+/// Computes `sm_LastQpc` (`[exe + 0x07446270]`) immediately before `fwTimer::Update` (`0x022264d0`)
+/// so `(cur_qpc - sm_LastQpc) * qpc_to_sec == desired_dt_sec` natively into all 8 `fwTimer::Clock`s.
+#[inline]
+pub(crate) fn compute_forced_last_qpc_native(
+    cur_qpc: u64,
+    desired_dt_sec: f32,
+    qpc_to_sec: f32,
+) -> Option<u64> {
+    if !desired_dt_sec.is_finite()
+        || !qpc_to_sec.is_finite()
+        || desired_dt_sec <= 0.0
+        || qpc_to_sec <= 0.0
+    {
+        return None;
+    }
+    let clamped = desired_dt_sec.clamp(1.0 / 3000.0, 1.0 / 15.0) as f64;
+    let ticks = (clamped / (qpc_to_sec as f64)).round().max(1.0) as u64;
+    Some(cur_qpc.wrapping_sub(ticks))
+}
+
+fn platform_f9_replay_poll_dt_f32() -> f32 {
+    type FnPollDt = extern "C" fn() -> f32;
+    static FN: OnceLock<Option<FnPollDt>> = OnceLock::new();
+    let f_opt = *FN.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"gta6_pc_f9_replay_poll_dt_f32\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnPollDt>(p))
+    });
+    f_opt.map_or(0.0, |f| f())
+}
+
+fn platform_f9_replay_poll_native_cmd() -> (u32, Option<PathBuf>, Option<String>) {
+    type FnPollCmd =
+        unsafe extern "C" fn(*mut u8, usize, *mut usize, *mut u8, usize, *mut usize) -> u32;
+    static FN: OnceLock<Option<FnPollCmd>> = OnceLock::new();
+    let f_opt = *FN.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"gta6_pc_f9_replay_poll_native_cmd\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnPollCmd>(p))
+    });
+    let Some(f) = f_opt else {
+        return (0, None, None);
+    };
+    let mut dir_buf = [0u8; 512];
+    let mut dir_len = 0usize;
+    let mut tag_buf = [0u8; 128];
+    let mut tag_len = 0usize;
+    let flags = unsafe {
+        f(
+            dir_buf.as_mut_ptr(),
+            dir_buf.len(),
+            &mut dir_len,
+            tag_buf.as_mut_ptr(),
+            tag_buf.len(),
+            &mut tag_len,
+        )
+    };
+    let out_dir = if dir_len > 0 && dir_len <= dir_buf.len() {
+        std::str::from_utf8(&dir_buf[..dir_len]).ok().map(PathBuf::from)
+    } else {
+        None
+    };
+    let png_tag = if tag_len > 0 && tag_len <= tag_buf.len() {
+        std::str::from_utf8(&tag_buf[..tag_len]).ok().map(str::to_string)
+    } else {
+        None
+    };
+    (flags, out_dir, png_tag)
+}
+
+fn platform_f9_replay_notify_native_flushed(
+    video_ok: bool,
+    start_png_ok: bool,
+    mark_png_ok: bool,
+    diverge_png_ok: bool,
+    extra_png_count: u32,
+) {
+    type FnNotify = extern "C" fn(u32, u32, u32, u32, u32);
+    static FN: OnceLock<Option<FnNotify>> = OnceLock::new();
+    let f_opt = *FN.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"gta6_pc_f9_replay_notify_native_flushed\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnNotify>(p))
+    });
+    if let Some(f) = f_opt {
+        f(
+            u32::from(video_ok),
+            u32::from(start_png_ok),
+            u32::from(mark_png_ok),
+            u32::from(diverge_png_ok),
+            extra_png_count,
+        );
+    }
+}
+
+/// Invoked from `gta6_native_diag_main_sync` (`0x008126a2`) ~100ns before `0x008126c6: call fwTimer::Update`.
+/// Zero overhead when OFF (single relaxed atomic check); when `--replay` is actively stepping in
+/// `recorded`/`fixed60`/`fixed30` mode, adjusts `sm_LastQpc` (`[exe + 0x07446270]`) so RAGE's own
+/// `fwTimer::Update` computes the exact target `dt_sec` into all 8 engine clocks with zero EXE patches.
+#[inline]
+pub fn on_main_sync_before_fwtimer() {
+    if !replay_active() {
+        return;
+    }
+    let dt = platform_f9_replay_poll_dt_f32();
+    if dt <= 0.0 {
+        return;
+    }
+    let base = cached_exe_base();
+    if base == 0 {
+        return;
+    }
+    let qpc_to_sec = unsafe { std::ptr::read_volatile((base + RVA_FWTIMER_QPC_TO_SEC) as *const f32) };
+    let cur_qpc = present::qpc_now_raw();
+    if let Some(forced_last) = compute_forced_last_qpc_native(cur_qpc, dt, qpc_to_sec) {
+        unsafe { std::ptr::write_volatile((base + RVA_FWTIMER_LAST_QPC) as *mut u64, forced_last) };
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn init_enabled() -> bool {
-    let on = std::env::var("GTA6_USER_MARK")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+    let on = replay_active()
+        || std::env::var("GTA6_USER_MARK")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
         || std::env::var("GTA6_USER_MARK_DIR")
             .is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
         || std::env::var("GTA6_USER_MARK_AUTO_SEC")
@@ -252,15 +431,592 @@ fn configured_max_enc_fps() -> f64 {
     })
 }
 
+#[inline(always)]
+pub fn current_frame() -> u64 {
+    CURRENT_PRESENT_FRAME.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn cached_exe_base() -> usize {
+    static EXE_BASE: OnceLock<usize> = OnceLock::new();
+    *EXE_BASE.get_or_init(|| unsafe { GetModuleHandleA(std::ptr::null()) as usize })
+}
+
 #[inline]
 fn is_game_paused_fast() -> bool {
-    static EXE_BASE: OnceLock<usize> = OnceLock::new();
-    let base = *EXE_BASE.get_or_init(|| unsafe { GetModuleHandleA(std::ptr::null()) as usize });
+    let base = cached_exe_base();
     if base == 0 {
         return false;
     }
-    let dt_game = unsafe { std::ptr::read_volatile((base + 0x0abb_ef40 + 0x0c) as *const f32) };
+    let dt_game = unsafe { std::ptr::read_volatile((base + RVA_GAME_TIMER_DT) as *const f32) };
     dt_game <= 1e-5
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DtFrameRow {
+    native_frame: u64,
+    rage_game_frame: u32,
+    rage_sys_frame: u32,
+    qpc_raw: u64,
+    t_sec: f64,
+    wall_frame_ms: f64,
+    game_dt_sec: f32,
+    unpaused_dt_sec: f32,
+    sys_dt_sec: f32,
+    time_scale: f32,
+    pause_flags: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RngSeedsNative {
+    primary: u64,
+    secondary: u64,
+    ambient: u64,
+}
+
+#[inline]
+fn sample_dt_row(frame: u64, qpc_raw: u64, t_sec: f64, wall_frame_ms: f64) -> DtFrameRow {
+    let base = cached_exe_base();
+    if base == 0 {
+        return DtFrameRow {
+            native_frame: frame,
+            qpc_raw,
+            t_sec,
+            wall_frame_ms,
+            ..Default::default()
+        };
+    }
+    unsafe {
+        let gf = std::ptr::read_volatile((base + RVA_GAME_TIMER_FRAME) as *const u32);
+        let sf = std::ptr::read_volatile((base + RVA_SYS_TIMER_FRAME) as *const u32);
+        let gdt = std::ptr::read_volatile((base + RVA_GAME_TIMER_DT) as *const f32);
+        let udt = std::ptr::read_volatile((base + RVA_UNPAUSED_GAME_DT) as *const f32);
+        let sdt = std::ptr::read_volatile((base + RVA_SYS_TIMER_DT) as *const f32);
+        let ts = std::ptr::read_volatile((base + RVA_TIME_SCALE) as *const f32);
+        let pu = std::ptr::read_volatile((base + RVA_PAUSE_USER_FLAG) as *const u8) & 1;
+        let ps = std::ptr::read_volatile((base + RVA_PAUSE_SYS_FLAG) as *const u8) & 1;
+        DtFrameRow {
+            native_frame: frame,
+            rage_game_frame: gf,
+            rage_sys_frame: sf,
+            qpc_raw,
+            t_sec,
+            wall_frame_ms,
+            game_dt_sec: gdt,
+            unpaused_dt_sec: udt,
+            sys_dt_sec: sdt,
+            time_scale: ts,
+            pause_flags: pu | (ps << 1),
+        }
+    }
+}
+
+#[inline]
+fn sample_rng_seeds_native() -> RngSeedsNative {
+    let base = cached_exe_base();
+    if base == 0 {
+        return RngSeedsNative::default();
+    }
+    unsafe {
+        RngSeedsNative {
+            primary: std::ptr::read_volatile((base + RVA_MTH_RNG_PRIMARY) as *const u64),
+            secondary: std::ptr::read_volatile((base + RVA_MTH_RNG_SECONDARY) as *const u64),
+            ambient: std::ptr::read_volatile((base + RVA_MTH_RNG_AMBIENT) as *const u64),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BuildAssetInfo {
+    version: String,
+    exe_name: String,
+    exe_size: u64,
+    exe_blake3: String,
+    native_dll_size: u64,
+    platform_dll_size: u64,
+    rpf9_manifest_sha256: Option<String>,
+    rt_geom_manifest_sha256: Option<String>,
+    is_warp: bool,
+}
+
+static BUILD_INFO: OnceLock<Mutex<Option<BuildAssetInfo>>> = OnceLock::new();
+
+fn sha256_file_hex(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut h = crate::rpf9_verify::Sha256::new();
+    h.update(&bytes);
+    let dig = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in dig {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    Some(s)
+}
+
+fn blake3_file_hex(path: &std::path::Path) -> Option<(u64, String)> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let sz = f.metadata().ok()?.len();
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some((sz, hasher.finalize().to_hex().to_string()))
+}
+
+fn compute_build_asset_info() -> BuildAssetInfo {
+    let exe_path = std::env::current_exe().ok();
+    let exe_name = exe_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "snap.exe".to_string());
+    let (exe_size, exe_blake3) = exe_path
+        .as_ref()
+        .and_then(|p| blake3_file_hex(p))
+        .unwrap_or((0, String::new()));
+
+    let exe_dir = exe_path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let native_dll_size = exe_dir
+        .as_ref()
+        .and_then(|d| std::fs::metadata(d.join("snap_native.dll")).ok())
+        .map_or(0, |m| m.len());
+    let platform_dll_size = exe_dir
+        .as_ref()
+        .and_then(|d| std::fs::metadata(d.join("snap_platform.dll")).ok())
+        .map_or(0, |m| m.len());
+
+    let assets_dir = std::env::var("GTA6_ASSETS_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| exe_dir.clone())
+        .unwrap_or_else(|| PathBuf::from("assets"));
+    let rpf9_manifest_sha256 = sha256_file_hex(&assets_dir.join("pc_rpf9_signatures.tsv"));
+    let rt_geom_manifest_sha256 = sha256_file_hex(&assets_dir.join("pc_rt_geom_signatures.tsv"));
+
+    let version = safety::build_dir()
+        .parent()
+        .and_then(|root| std::fs::read_to_string(root.join("VERSION")).ok())
+        .or_else(|| std::fs::read_to_string("VERSION").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+
+    BuildAssetInfo {
+        version,
+        exe_name,
+        exe_size,
+        exe_blake3,
+        native_dll_size,
+        platform_dll_size,
+        rpf9_manifest_sha256,
+        rt_geom_manifest_sha256,
+        is_warp: safety::adapter_is_warp(),
+    }
+}
+
+/// Gate for F9 repro recording (`GTA6_F9_REPRO`, default ON whenever `GTA6_USER_MARK=1` is active;
+/// set `GTA6_F9_REPRO=0` to disable). Automated benchmarks & prewarm set `GTA6_USER_MARK=0`.
+fn parse_repro_opt_in_flag(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v) if !v.is_empty() => !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        _ => true,
+    }
+}
+
+fn repro_opt_in_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_repro_opt_in_flag(std::env::var("GTA6_F9_REPRO").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClipSamplingStats {
+    frame_step_min: u64,
+    frame_step_max: u64,
+    even_frames: usize,
+    odd_frames: usize,
+}
+
+fn compute_clip_sampling_stats(frames: &[u64]) -> ClipSamplingStats {
+    let mut even_frames = 0usize;
+    let mut odd_frames = 0usize;
+    for &f in frames {
+        if (f & 1) == 0 {
+            even_frames += 1;
+        } else {
+            odd_frames += 1;
+        }
+    }
+    let mut step_min = u64::MAX;
+    let mut step_max = 0u64;
+    for w in frames.windows(2) {
+        let d = w[1].saturating_sub(w[0]);
+        if d < step_min {
+            step_min = d;
+        }
+        if d > step_max {
+            step_max = d;
+        }
+    }
+    if frames.len() < 2 {
+        step_min = 0;
+    }
+    ClipSamplingStats {
+        frame_step_min: step_min,
+        frame_step_max: step_max,
+        even_frames,
+        odd_frames,
+    }
+}
+
+fn start_build_info_precompute() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::AcqRel) {
+        let cell = BUILD_INFO.get_or_init(|| Mutex::new(None));
+        let _ = std::thread::Builder::new()
+            .name("gta6-f9-hash".into())
+            .spawn(move || {
+                let info = compute_build_asset_info();
+                *cell.lock() = Some(info);
+            });
+    }
+}
+
+fn get_build_asset_info() -> BuildAssetInfo {
+    let cell = BUILD_INFO.get_or_init(|| Mutex::new(None));
+    if let Some(info) = cell.lock().clone() {
+        return info;
+    }
+    let info = compute_build_asset_info();
+    *cell.lock() = Some(info.clone());
+    info
+}
+
+fn platform_f9_begin_mark_capture(
+    mark_idx: u32,
+    mark_frame: u64,
+    mark_qpc: u64,
+    qpc_freq_hz: f64,
+    mode: &str,
+) -> u64 {
+    type FnBegin = extern "C" fn(u32, u64, u64, f64, u32) -> u64;
+    static FN: OnceLock<Option<FnBegin>> = OnceLock::new();
+    let f_opt = *FN.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"gta6_pc_f9_begin_mark_capture\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnBegin>(p))
+    });
+    let mode_code = match mode {
+        "BOOT_MENU" => 0,
+        "PAUSE_MENU" => 1,
+        "CUTSCENE" => 2,
+        _ => 3,
+    };
+    f_opt.map_or(0, |f| f(mark_idx, mark_frame, mark_qpc, qpc_freq_hz, mode_code))
+}
+
+fn platform_f9_finalize_mark_capture(
+    token: u64,
+    mark_dir: &std::path::Path,
+    wait_at_mark_ms: u32,
+) -> Option<String> {
+    if token == 0 {
+        return None;
+    }
+    type FnFin = unsafe extern "C" fn(u64, *const u8, usize, u32, *mut *mut u8, *mut usize) -> u32;
+    type FnFree = unsafe extern "C" fn(*mut u8, usize);
+    static FNS: OnceLock<Option<(FnFin, FnFree)>> = OnceLock::new();
+    let (fin, free_fn) = (*FNS.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"snap_platform.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p_fin = GetProcAddress(h, b"gta6_pc_f9_finalize_mark_capture\0".as_ptr())?;
+        let p_free = GetProcAddress(h, b"gta6_pc_f9_free_buf\0".as_ptr())?;
+        Some((
+            std::mem::transmute::<_, FnFin>(p_fin),
+            std::mem::transmute::<_, FnFree>(p_free),
+        ))
+    }))?;
+    let dir_s = mark_dir.to_string_lossy();
+    let dir_b = dir_s.as_bytes();
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut len: usize = 0;
+    let ok = unsafe { fin(token, dir_b.as_ptr(), dir_b.len(), wait_at_mark_ms, &mut ptr, &mut len) };
+    if ok == 0 || ptr.is_null() || len == 0 {
+        if !ptr.is_null() && len > 0 {
+            unsafe { free_fn(ptr, len) };
+        }
+        return None;
+    }
+    let out = unsafe {
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let s = String::from_utf8_lossy(slice).into_owned();
+        free_fn(ptr, len);
+        s
+    };
+    Some(out)
+}
+
+/// Extracts the raw JSON value substring for `"key":<value>` from a top-level JSON object string.
+fn extract_json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":");
+    let pos = json.find(&needle)?;
+    let rest = json[pos + needle.len()..].trim_start();
+    let first = rest.as_bytes().first().copied()?;
+    match first {
+        b'{' | b'[' => {
+            let open = first;
+            let close = if first == b'{' { b'}' } else { b']' };
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut esc = false;
+            for (i, &b) in rest.as_bytes().iter().enumerate() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&rest[..=i]);
+                    }
+                }
+            }
+            None
+        }
+        b'"' => {
+            let mut esc = false;
+            for (i, &b) in rest.as_bytes().iter().enumerate().skip(1) {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    return Some(&rest[..=i]);
+                }
+            }
+            None
+        }
+        _ => {
+            let end = rest
+                .find(|c: char| matches!(c, ',' | '}' | ']' | ' ' | '\n' | '\r' | '\t'))
+                .unwrap_or(rest.len());
+            Some(&rest[..end])
+        }
+    }
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_replay_json(
+    mark_idx: u32,
+    mark_frame: u64,
+    mark_qpc: u64,
+    qpc_freq_hz: f64,
+    mark_mode: &str,
+    display_w: u32,
+    display_h: u32,
+    rng_at_mark: RngSeedsNative,
+    build_info: &BuildAssetInfo,
+    pc_settings_json: &str,
+    dt_frames: &[DtFrameRow],
+    plat_json: Option<&str>,
+) -> (String, usize, String) {
+    let created_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    let plat_window_qpc = plat_json
+        .and_then(|j| extract_json_field(j, "window_start_qpc"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or_else(|| mark_qpc.saturating_sub((qpc_freq_hz * 16.5) as u64));
+
+    let save_json = plat_json
+        .and_then(|j| extract_json_field(j, "save"))
+        .unwrap_or("{\"status\":\"unavailable:platform_handoff_failed\",\"slot_role\":\"none\"}");
+    let trace_json = plat_json
+        .and_then(|j| extract_json_field(j, "input_trace"))
+        .unwrap_or("{\"ok\":false,\"file\":\"input_trace.bin\",\"bytes\":0,\"record_count\":0}");
+    let rng_at_save_json = plat_json
+        .and_then(|j| extract_json_field(j, "rng_at_save"))
+        .unwrap_or("null");
+    let kbm_cfg_json = plat_json
+        .and_then(|j| extract_json_field(j, "kbm_config"))
+        .unwrap_or("null");
+    let plat_missing_raw = plat_json
+        .and_then(|j| extract_json_field(j, "platform_missing"))
+        .unwrap_or("[]");
+
+    // Trim dt_frames cleanly to `[plat_window_qpc .. mark_qpc]`
+    let trimmed_dt: Vec<&DtFrameRow> = dt_frames
+        .iter()
+        .filter(|r| r.qpc_raw >= plat_window_qpc && r.qpc_raw <= mark_qpc)
+        .collect();
+    let start_nf = trimmed_dt
+        .first()
+        .map_or(mark_frame, |r| r.native_frame);
+    let start_gf = trimmed_dt
+        .first()
+        .map_or(0, |r| r.rage_game_frame);
+    let mark_gf = trimmed_dt
+        .last()
+        .map_or(0, |r| r.rage_game_frame);
+    let span_sec = mark_qpc.saturating_sub(plat_window_qpc) as f64 / qpc_freq_hz.max(1.0);
+
+    // Combine honest missing list
+    let mut missing_items: Vec<String> = Vec::new();
+    // Pull quoted strings from `platform_missing` array
+    let inner = plat_missing_raw.trim().trim_start_matches('[').trim_end_matches(']');
+    for part in inner.split(',') {
+        let t = part.trim().trim_matches('"');
+        if !t.is_empty() {
+            missing_items.push(t.to_string());
+        }
+    }
+    if plat_json.is_none() {
+        missing_items.push("platform_repro_handoff".to_string());
+    }
+    if build_info.rpf9_manifest_sha256.is_none() {
+        missing_items.push("rpf9_manifest_sha256".to_string());
+    }
+    if build_info.rt_geom_manifest_sha256.is_none() {
+        missing_items.push("rt_geom_manifest_sha256".to_string());
+    }
+    if build_info.exe_blake3.is_empty() {
+        missing_items.push("exe_blake3".to_string());
+    }
+    missing_items.push("thread_local_mth_random_and_crt_rand".to_string());
+    missing_items.push("async_streaming_and_worker_schedule".to_string());
+
+    let missing_json: String = missing_items
+        .iter()
+        .map(|m| format!("\"{}\"", json_escape_str(m)))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut dt_buf = String::with_capacity(trimmed_dt.len() * 88 + 16);
+    dt_buf.push('[');
+    for (i, r) in trimmed_dt.iter().enumerate() {
+        use std::fmt::Write as _;
+        if i > 0 {
+            dt_buf.push(',');
+        }
+        let _ = write!(
+            dt_buf,
+            "\n    [{},{},{},{},{:.4},{:.6},{:.6},{:.6},{:.4},{}]",
+            r.native_frame,
+            r.rage_game_frame,
+            r.rage_sys_frame,
+            r.qpc_raw,
+            r.wall_frame_ms,
+            r.game_dt_sec,
+            r.unpaused_dt_sec,
+            r.sys_dt_sec,
+            r.time_scale,
+            r.pause_flags
+        );
+    }
+    if !trimmed_dt.is_empty() {
+        dt_buf.push('\n');
+        dt_buf.push_str("  ");
+    }
+    dt_buf.push(']');
+
+    let rpf9_json = match build_info.rpf9_manifest_sha256 {
+        Some(ref h) => format!("\"{h}\""),
+        None => "null".to_string(),
+    };
+    let rt_geom_json = match build_info.rt_geom_manifest_sha256 {
+        Some(ref h) => format!("\"{h}\""),
+        None => "null".to_string(),
+    };
+
+    let replay_json = format!(
+        "{{\n  \"schema_version\": 1,\n  \"mark_index\": {},\n  \"created_unix_sec\": {},\n  \"mode\": \"{}\",\n  \"qpc_freq_hz\": {:.0},\n  \"build\": {{\n    \"version\": \"{}\",\n    \"exe_name\": \"{}\",\n    \"exe_size\": {},\n    \"exe_blake3\": \"{}\",\n    \"native_dll_size\": {},\n    \"platform_dll_size\": {},\n    \"rpf9_manifest_sha256\": {},\n    \"rt_geom_manifest_sha256\": {}\n  }},\n  \"window\": {{\n    \"start_native_frame\": {},\n    \"mark_native_frame\": {},\n    \"start_rage_game_frame\": {},\n    \"mark_rage_game_frame\": {},\n    \"start_qpc\": {},\n    \"mark_qpc\": {},\n    \"span_sec\": {:.3}\n  }},\n  \"save\": {},\n  \"input_trace\": {},\n  \"rng_seeds\": {{\n    \"at_save\": {},\n    \"at_mark\": {{\n      \"mth_primary_0x06df5b88\": \"{:#018x}\",\n      \"mth_secondary_0x0ab7ef38\": \"{:#018x}\",\n      \"mth_ambient_0x0ab4e7c0\": \"{:#018x}\"\n    }}\n  }},\n  \"settings\": {{\n    \"display_resolution\": [{}, {}],\n    \"is_warp\": {},\n    \"pc_settings_v2\": {},\n    \"kbm_config\": {}\n  }},\n  \"dt_columns\": [\"native_frame\",\"rage_game_frame\",\"rage_sys_frame\",\"qpc_raw\",\"wall_frame_ms\",\"game_dt_sec\",\"unpaused_dt_sec\",\"sys_dt_sec\",\"time_scale\",\"pause_flags\"],\n  \"dt_frames\": {},\n  \"missing\": [{}]\n}}\n",
+        mark_idx,
+        created_unix,
+        mark_mode,
+        qpc_freq_hz,
+        json_escape_str(&build_info.version),
+        json_escape_str(&build_info.exe_name),
+        build_info.exe_size,
+        json_escape_str(&build_info.exe_blake3),
+        build_info.native_dll_size,
+        build_info.platform_dll_size,
+        rpf9_json,
+        rt_geom_json,
+        start_nf,
+        mark_frame,
+        start_gf,
+        mark_gf,
+        plat_window_qpc,
+        mark_qpc,
+        span_sec,
+        save_json,
+        trace_json,
+        rng_at_save_json,
+        rng_at_mark.primary,
+        rng_at_mark.secondary,
+        rng_at_mark.ambient,
+        display_w,
+        display_h,
+        build_info.is_warp,
+        pc_settings_json.trim(),
+        kbm_cfg_json,
+        dt_buf,
+        missing_json,
+    );
+
+    let mark_repro_summary = format!(
+        "{{\"replay_json\":\"replay.json\",\"dt_frames_count\":{},\"window_span_sec\":{:.3},\"save\":{},\"input_trace\":{},\"missing\":[{}]}}",
+        trimmed_dt.len(),
+        span_sec,
+        save_json,
+        trace_json,
+        missing_json,
+    );
+
+    (replay_json, trimmed_dt.len(), mark_repro_summary)
 }
 
 pub fn session_dir() -> &'static PathBuf {
@@ -429,7 +1185,16 @@ struct MarkDumpRequest {
     mark_mode: &'static str,
     mark_world: UserMarkWorldC,
     qpc_freq_hz: f64,
+    display_width: u32,
+    display_height: u32,
     telemetry: Vec<TelemetryRow>,
+    dt_frames: Vec<DtFrameRow>,
+    rng_at_mark: RngSeedsNative,
+    pc_settings: crate::pc_settings::PcSettingsV2,
+    repro_token: u64,
+    repro_enabled: bool,
+    requested_fg_mode: &'static str,
+    fg_actively_generating: bool,
     png_cap: Option<MarkPngCapture>,
     mem_ledger: crate::mem_pressure::LiveMemLedgerSnapshot,
 }
@@ -446,6 +1211,15 @@ enum EncodeCmd {
         dt_ms: f64,
     },
     TriggerMark(MarkDumpRequest),
+    ReplayPng {
+        out_dir: PathBuf,
+        filename: String,
+        cap: MarkPngCapture,
+    },
+    ReplayFlushVideo {
+        out_dir: PathBuf,
+        qpc_freq_hz: f64,
+    },
     Shutdown,
 }
 
@@ -462,10 +1236,30 @@ struct WriteJob {
     video_ring_bytes: usize,
 }
 
+enum WriteCmd {
+    Mark(WriteJob),
+    ReplayPng {
+        out_dir: PathBuf,
+        filename: String,
+        cap: MarkPngCapture,
+    },
+    ReplayVideo {
+        out_dir: PathBuf,
+        qpc_freq_hz: f64,
+        video_width: u32,
+        video_height: u32,
+        sps_nal: Vec<u8>,
+        pps_nal: Vec<u8>,
+        packets: Vec<SharedPacket>,
+    },
+}
+
 pub struct PreparedPresentMark {
     enc_slot: Option<usize>,
     mark_triggered: bool,
     png_cap: Option<MarkPngCapture>,
+    replay_png_job: Option<(PathBuf, String)>,
+    replay_flush_dir: Option<PathBuf>,
     pub(crate) did_transition_to_present: bool,
 }
 
@@ -487,6 +1281,7 @@ struct UserMarkRuntime {
     enc_tx: std::sync::mpsc::Sender<EncodeCmd>,
     enc_join: Option<std::thread::JoinHandle<()>>,
     telemetry_ring: VecDeque<TelemetryRow>,
+    dt_ring: VecDeque<DtFrameRow>,
     cached_vram_mb: f32,
     cached_commit_mb: f32,
     last_mem_poll_frame: u64,
@@ -560,11 +1355,136 @@ fn format_teleport_preset(mark_idx: u32, w: &UserMarkWorldC) -> String {
     )
 }
 
-fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteJob>, main_fence: ID3D12Fence) {
+fn write_png_capture_to_path(
+    cap: MarkPngCapture,
+    path: &std::path::Path,
+    main_fence: &ID3D12Fence,
+    ev: HANDLE,
+) -> bool {
+    unsafe {
+        if !ev.0.is_null() && main_fence.GetCompletedValue() < cap.wait_main_fv {
+            if main_fence.SetEventOnCompletion(cap.wait_main_fv, ev).is_ok() {
+                WaitForSingleObject(ev.0, 5000);
+            }
+        }
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        if cap.rb.Map(0, None, Some(&mut ptr)).is_ok() && !ptr.is_null() {
+            let slice = std::slice::from_raw_parts(ptr as *const u8, cap.pitch * cap.h as usize);
+            let png_bytes = present::encode_rgba_to_png_bytes(slice, cap.w, cap.h, cap.pitch);
+            cap.rb.Unmap(0, None);
+            if let Some(bytes) = png_bytes {
+                return std::fs::write(path, &bytes).is_ok();
+            }
+        }
+    }
+    false
+}
+
+fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteCmd>, main_fence: ID3D12Fence) {
     let ev_raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
     let ev = HANDLE(ev_raw);
+    let mut rep_start_png_ok = false;
+    let mut rep_mark_png_ok = false;
+    let mut rep_diverge_png_ok = false;
+    let mut rep_extra_png_count: u32 = 0;
 
-    while let Ok(job) = rx.recv() {
+    while let Ok(cmd) = rx.recv() {
+        let job = match cmd {
+            WriteCmd::ReplayPng {
+                out_dir,
+                filename,
+                cap,
+            } => {
+                let _ = std::fs::create_dir_all(&out_dir);
+                let ok = write_png_capture_to_path(cap, &out_dir.join(&filename), &main_fence, ev);
+                match filename.as_str() {
+                    "frame_start.png" => rep_start_png_ok |= ok,
+                    "frame_mark.png" => rep_mark_png_ok |= ok,
+                    "frame_diverge.png" => rep_diverge_png_ok |= ok,
+                    _ if ok => rep_extra_png_count = rep_extra_png_count.saturating_add(1),
+                    _ => {}
+                }
+                safety::log_line(&format!(
+                    "[F9_REPLAY_VISUAL] saved png '{}' ok={ok}",
+                    out_dir.join(&filename).display()
+                ));
+                continue;
+            }
+            WriteCmd::ReplayVideo {
+                out_dir,
+                qpc_freq_hz,
+                video_width,
+                video_height,
+                sps_nal,
+                pps_nal,
+                packets,
+            } => {
+                let _ = std::fs::create_dir_all(&out_dir);
+                let mut video_ok = false;
+                if !packets.is_empty() && !sps_nal.is_empty() {
+                    let pkt_refs: Vec<Mp4PacketRef<'_>> = packets
+                        .iter()
+                        .map(|p| Mp4PacketRef {
+                            qpc_raw: p.qpc_raw,
+                            is_idr: p.is_idr,
+                            annexb_vcl: p.annexb_vcl.as_slice(),
+                        })
+                        .collect();
+                    match write_vfr_h264_mp4_refs(
+                        &out_dir.join("replay.mp4"),
+                        video_width,
+                        video_height,
+                        &sps_nal,
+                        &pps_nal,
+                        &pkt_refs,
+                        qpc_freq_hz,
+                    ) {
+                        Ok(bytes) => {
+                            video_ok = bytes > 0;
+                            safety::log_line(&format!(
+                                "[F9_REPLAY_VISUAL] saved replay.mp4 ({:.2} MiB, {} frames)",
+                                bytes as f64 / (1024.0 * 1024.0),
+                                packets.len()
+                            ));
+                        }
+                        Err(e) => safety::log_line(&format!(
+                            "[F9_REPLAY_VISUAL] write replay.mp4 failed: {e}"
+                        )),
+                    }
+                    if let Ok(f) = std::fs::File::create(out_dir.join("replay_frames_pts.tsv")) {
+                        let mut bw = std::io::BufWriter::new(f);
+                        let _ = writeln!(
+                            bw,
+                            "clip_idx\tframe\twf\tqpc_raw\tt_sec\tt_anc\tdt_ms\tkeyframe\tbytes"
+                        );
+                        for (i, p) in packets.iter().enumerate() {
+                            let _ = writeln!(
+                                bw,
+                                "{i}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.3}\t{}\t{}",
+                                p.frame,
+                                p.wf_cur,
+                                p.qpc_raw,
+                                p.t_sec,
+                                p.t_anc,
+                                p.dt_ms,
+                                u8::from(p.is_idr),
+                                p.annexb_vcl.len()
+                            );
+                        }
+                        let _ = bw.flush();
+                    }
+                }
+                platform_f9_replay_notify_native_flushed(
+                    video_ok,
+                    rep_start_png_ok,
+                    rep_mark_png_ok,
+                    rep_diverge_png_ok,
+                    rep_extra_png_count,
+                );
+                continue;
+            }
+            WriteCmd::Mark(j) => j,
+        };
         // 1. Instant audio confirmation (zero visual overlay!)
         if !mute_beep() {
             unsafe {
@@ -578,26 +1498,12 @@ fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteJob>, main_fence: ID3D1
         let _ = std::fs::create_dir_all(&req.mark_dir);
 
         // 2. Write exact lossless marked-frame PNG (waiting on main_fence off render thread)
-        let mut png_ok = false;
-        if let Some(cap) = req.png_cap {
-            unsafe {
-                if !ev.0.is_null() && main_fence.GetCompletedValue() < cap.wait_main_fv {
-                    if main_fence.SetEventOnCompletion(cap.wait_main_fv, ev).is_ok() {
-                        WaitForSingleObject(ev.0, 5000);
-                    }
-                }
-                let mut ptr: *mut c_void = std::ptr::null_mut();
-                if cap.rb.Map(0, None, Some(&mut ptr)).is_ok() && !ptr.is_null() {
-                    let slice = std::slice::from_raw_parts(ptr as *const u8, cap.pitch * cap.h as usize);
-                    let png_bytes = present::encode_rgba_to_png_bytes(slice, cap.w, cap.h, cap.pitch);
-                    cap.rb.Unmap(0, None);
-                    if let Some(bytes) = png_bytes {
-                        png_ok = std::fs::write(req.mark_dir.join("frame.png"), &bytes).is_ok();
-                    }
-                }
-                // `cap` (including on-demand readback buffer) drops immediately here, releasing 14 MiB RAM.
+        let png_ok = match req.png_cap {
+            Some(cap) => {
+                write_png_capture_to_path(cap, &req.mark_dir.join("frame.png"), &main_fence, ev)
             }
-        }
+            None => false,
+        };
 
         // 3. Mux pure-Rust VFR MP4 + write frames_pts.tsv
         let mut mp4_bytes = 0u64;
@@ -615,6 +1521,8 @@ fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteJob>, main_fence: ID3D1
         };
         let mut clip_gaps = 0u64;
         let max_fps = configured_max_enc_fps();
+        let clip_frame_ids: Vec<u64> = job.packets.iter().map(|p| p.frame).collect();
+        let sampling_stats = compute_clip_sampling_stats(&clip_frame_ids);
         let max_expected_dt = if max_fps > 0.0 {
             (2.4 / max_fps).max(0.120)
         } else {
@@ -740,16 +1648,41 @@ fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteJob>, main_fence: ID3D1
             }
         }
 
-        // 5. Write teleport.txt, mem_ledger.txt, and mark.json (with embedded mem_vram_ledger)
+        // 5. Write teleport.txt, mem_ledger.txt, F9 repro files (`save/*`, `input_trace.bin`, `replay.json`), and mark.json
         let tp_line = format_teleport_preset(req.mark_idx, &req.mark_world);
         let _ = std::fs::write(req.mark_dir.join("teleport.txt"), format!("{tp_line}\n"));
         let ledger_txt = crate::mem_pressure::format_ledger_text(&req.mem_ledger);
         let _ = std::fs::write(req.mark_dir.join("mem_ledger.txt"), ledger_txt);
         let ledger_json = crate::mem_pressure::format_ledger_json_object(&req.mem_ledger);
 
+        let (replay_ok, dt_count, replay_bytes, repro_summary_json) = if req.repro_enabled {
+            let plat_json = platform_f9_finalize_mark_capture(req.repro_token, &req.mark_dir, 2500);
+            let build_info = get_build_asset_info();
+            let pc_settings_json = crate::pc_settings::serialize_settings_json(&req.pc_settings);
+            let (replay_json_body, dt_cnt, summary_json) = build_replay_json(
+                req.mark_idx,
+                req.mark_frame,
+                req.mark_qpc,
+                req.qpc_freq_hz,
+                req.mark_mode,
+                req.display_width,
+                req.display_height,
+                req.rng_at_mark,
+                &build_info,
+                &pc_settings_json,
+                &req.dt_frames,
+                plat_json.as_deref(),
+            );
+            let rbytes = replay_json_body.len();
+            let rok = std::fs::write(req.mark_dir.join("replay.json"), &replay_json_body).is_ok();
+            (rok && plat_json.is_some(), dt_cnt, rbytes, summary_json)
+        } else {
+            (false, 0usize, 0usize, "null".to_string())
+        };
+
         let w = &req.mark_world;
         let json = format!(
-            "{{\n  \"mark_index\": {},\n  \"frame\": {},\n  \"wf\": {},\n  \"qpc_raw\": {},\n  \"qpc_freq_hz\": {:.0},\n  \"t_sec\": {:.4},\n  \"t_anc\": {:.4},\n  \"mode\": \"{}\",\n  \"resolution\": [{} , {}],\n  \"codec\": \"h264_d3d12_main_cqp\",\n  \"clip_frames\": {},\n  \"clip_span_sec\": {:.3},\n  \"clip_mp4_bytes\": {},\n  \"clip_gaps\": {},\n  \"png_ok\": {},\n  \"telemetry_rows\": {},\n  \"telemetry_span_sec\": {:.3},\n  \"video_ring_bytes\": {},\n  \"encoded_total\": {},\n  \"dropped_3d\": {},\n  \"dropped_boot\": {},\n  \"teleport\": \"{}\",\n  \"mem_vram_ledger\": {},\n  \"world\": {{\n    \"valid\": {},\n    \"ped\": [{:.3}, {:.3}, {:.3}],\n    \"ped_heading_deg\": {:.2},\n    \"cam\": [{:.3}, {:.3}, {:.3}],\n    \"cam_heading_deg\": {:.2},\n    \"cam_pitch_deg\": {:.2},\n    \"cam_fov_deg\": {:.2},\n    \"clock\": \"{:02}:{:02}:{:02}\",\n    \"clock_paused\": {},\n    \"weather_prev\": {},\n    \"weather_next\": {},\n    \"weather_interp\": {:.3},\n    \"weather_hash\": \"{:#010x}\"\n  }}\n}}\n",
+            "{{\n  \"mark_index\": {},\n  \"frame\": {},\n  \"wf\": {},\n  \"qpc_raw\": {},\n  \"qpc_freq_hz\": {:.0},\n  \"t_sec\": {:.4},\n  \"t_anc\": {:.4},\n  \"mode\": \"{}\",\n  \"resolution\": [{} , {}],\n  \"codec\": \"h264_d3d12_main_cqp\",\n  \"capture_stage\": \"pre_fg_native_only\",\n  \"configured_max_enc_fps\": {:.1},\n  \"requested_fg_mode\": \"{}\",\n  \"fg_actively_generating\": {},\n  \"clip_frames\": {},\n  \"clip_span_sec\": {:.3},\n  \"clip_mp4_bytes\": {},\n  \"clip_gaps\": {},\n  \"clip_frame_step_min\": {},\n  \"clip_frame_step_max\": {},\n  \"clip_even_frames\": {},\n  \"clip_odd_frames\": {},\n  \"png_ok\": {},\n  \"telemetry_rows\": {},\n  \"telemetry_span_sec\": {:.3},\n  \"video_ring_bytes\": {},\n  \"encoded_total\": {},\n  \"dropped_3d\": {},\n  \"dropped_boot\": {},\n  \"teleport\": \"{}\",\n  \"repro_enabled\": {},\n  \"repro_ok\": {},\n  \"repro\": {},\n  \"mem_vram_ledger\": {},\n  \"world\": {{\n    \"valid\": {},\n    \"ped\": [{:.3}, {:.3}, {:.3}],\n    \"ped_heading_deg\": {:.2},\n    \"cam\": [{:.3}, {:.3}, {:.3}],\n    \"cam_heading_deg\": {:.2},\n    \"cam_pitch_deg\": {:.2},\n    \"cam_fov_deg\": {:.2},\n    \"clock\": \"{:02}:{:02}:{:02}\",\n    \"clock_paused\": {},\n    \"weather_prev\": {},\n    \"weather_next\": {},\n    \"weather_interp\": {:.3},\n    \"weather_hash\": \"{:#010x}\"\n  }}\n}}\n",
             req.mark_idx,
             req.mark_frame,
             req.mark_wf,
@@ -760,10 +1693,17 @@ fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteJob>, main_fence: ID3D1
             req.mark_mode,
             job.video_width,
             job.video_height,
+            max_fps,
+            req.requested_fg_mode,
+            req.fg_actively_generating,
             clip_frames,
             clip_span_sec,
             mp4_bytes,
             clip_gaps,
+            sampling_stats.frame_step_min,
+            sampling_stats.frame_step_max,
+            sampling_stats.even_frames,
+            sampling_stats.odd_frames,
             png_ok,
             req.telemetry.len(),
             tel_span_sec,
@@ -772,6 +1712,9 @@ fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteJob>, main_fence: ID3D1
             job.dropped_3d,
             job.dropped_boot,
             tp_line.replace('\\', "\\\\").replace('"', "\\\""),
+            req.repro_enabled,
+            replay_ok,
+            repro_summary_json,
             ledger_json,
             w.valid != 0,
             w.ped_x,
@@ -796,7 +1739,7 @@ fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteJob>, main_fence: ID3D1
         let _ = std::fs::write(req.mark_dir.join("mark.json"), json);
 
         safety::log_line(&format!(
-            "[USER_MARK_SAVED] #{} dir={} png_ok={} clip=({}f/{:.2}s/{:.2}MiB/gaps={}) tel=({}f/{:.2}s) ring={:.1}MiB dropped_3d={} dropped_boot={} write_ms={:.1}",
+            "[USER_MARK_SAVED] #{} dir={} png_ok={} clip=({}f/{:.2}s/{:.2}MiB/gaps={}/step={}..{}) fg=({}/live={}) tel=({}f/{:.2}s) repro=(en={},ok={},dt={},replay={:.1}KiB) ring={:.1}MiB dropped_3d={} dropped_boot={} write_ms={:.1}",
             req.mark_idx,
             req.mark_dir.display(),
             png_ok,
@@ -804,8 +1747,16 @@ fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteJob>, main_fence: ID3D1
             clip_span_sec,
             mp4_bytes as f64 / (1024.0 * 1024.0),
             clip_gaps,
+            sampling_stats.frame_step_min,
+            sampling_stats.frame_step_max,
+            req.requested_fg_mode,
+            req.fg_actively_generating,
             req.telemetry.len(),
             tel_span_sec,
+            req.repro_enabled,
+            replay_ok,
+            dt_count,
+            replay_bytes as f64 / 1024.0,
             job.video_ring_bytes as f64 / (1024.0 * 1024.0),
             job.dropped_3d,
             job.dropped_boot,
@@ -823,14 +1774,18 @@ fn writer_thread_main(rx: std::sync::mpsc::Receiver<WriteJob>, main_fence: ID3D1
 
 fn encode_thread_main(
     rx: std::sync::mpsc::Receiver<EncodeCmd>,
-    writer_tx: std::sync::mpsc::Sender<WriteJob>,
+    writer_tx: std::sync::mpsc::Sender<WriteCmd>,
     mut encoder: Option<D3d12H264Encoder>,
     main_fence: ID3D12Fence,
     slot_busy: [Arc<AtomicBool>; VIDEO_RING_SLOTS],
     width: u32,
     height: u32,
 ) {
-    let keep_sec = target_keep_sec();
+    let keep_sec = if replay_active() {
+        45.0
+    } else {
+        target_keep_sec()
+    };
     let mut pending: VecDeque<EncodedSlotPending> = VecDeque::with_capacity(VIDEO_RING_SLOTS);
     let mut ring: VecDeque<SharedPacket> = VecDeque::with_capacity(2048);
     let mut ring_bytes: usize = 0;
@@ -986,7 +1941,7 @@ fn encode_thread_main(
                     .as_ref()
                     .map(|e| (e.sps_nal.clone(), e.pps_nal.clone()))
                     .unwrap_or_default();
-                let _ = writer_tx.send(WriteJob {
+                let _ = writer_tx.send(WriteCmd::Mark(WriteJob {
                     req,
                     video_width: width,
                     video_height: height,
@@ -997,6 +1952,47 @@ fn encode_thread_main(
                     dropped_boot: DROPPED_ENC_BOOT_FRAMES.load(Ordering::Relaxed),
                     encoded_total: ENCODED_ENC_FRAMES.load(Ordering::Relaxed),
                     video_ring_bytes: ring_bytes,
+                }));
+            }
+            EncodeCmd::ReplayPng {
+                out_dir,
+                filename,
+                cap,
+            } => {
+                let _ = writer_tx.send(WriteCmd::ReplayPng {
+                    out_dir,
+                    filename,
+                    cap,
+                });
+            }
+            EncodeCmd::ReplayFlushVideo {
+                out_dir,
+                qpc_freq_hz,
+            } => {
+                if let Some(ref enc) = encoder {
+                    while !pending.is_empty() {
+                        drain_one(enc, &mut pending, &mut ring, &mut ring_bytes, &mut enc_err_logged);
+                    }
+                }
+                let mut snap_pkts: Vec<SharedPacket> = Vec::new();
+                if let Some(first_idr) = ring.iter().position(|p| p.is_idr) {
+                    snap_pkts.reserve(ring.len().saturating_sub(first_idr));
+                    for p in ring.iter().skip(first_idr) {
+                        snap_pkts.push(p.clone());
+                    }
+                }
+                let (sps, pps) = encoder
+                    .as_ref()
+                    .map(|e| (e.sps_nal.clone(), e.pps_nal.clone()))
+                    .unwrap_or_default();
+                let _ = writer_tx.send(WriteCmd::ReplayVideo {
+                    out_dir,
+                    qpc_freq_hz,
+                    video_width: width,
+                    video_height: height,
+                    sps_nal: sps,
+                    pps_nal: pps,
+                    packets: snap_pkts,
                 });
             }
             EncodeCmd::Shutdown => {
@@ -1014,7 +2010,12 @@ fn encode_thread_main(
 
 #[cold]
 fn init_runtime(g: &device::NativeGpu, width: u32, height: u32) -> UserMarkRuntime {
-    let sdir = session_dir();
+    let is_rep = replay_active();
+    let sdir_disp = if is_rep {
+        "<replay_out>".to_string()
+    } else {
+        session_dir().display().to_string()
+    };
     let (qp_i, qp_p) = configured_qp();
     let max_h = configured_max_enc_height();
     let max_fps = configured_max_enc_fps();
@@ -1042,7 +2043,7 @@ fn init_runtime(g: &device::NativeGpu, width: u32, height: u32) -> UserMarkRunti
                 enc.readback_ram_bytes as f64 / (1024.0 * 1024.0),
                 MAX_VIDEO_RING_BYTES / (1024 * 1024),
                 hotkey_vk(),
-                sdir.display(),
+                sdir_disp,
             ));
             let arr: [ID3D12Resource; VIDEO_RING_SLOTS] =
                 std::array::from_fn(|i| enc.rgba_inputs[i].clone());
@@ -1052,7 +2053,7 @@ fn init_runtime(g: &device::NativeGpu, width: u32, height: u32) -> UserMarkRunti
             safety::log_line(&format!(
                 "USER_MARK: running telemetry+PNG mode without HW video encoder ({reason}) | key=VK_{:#x} session={}",
                 hotkey_vk(),
-                sdir.display(),
+                sdir_disp,
             ));
             (false, None, None)
         }
@@ -1093,7 +2094,7 @@ fn init_runtime(g: &device::NativeGpu, width: u32, height: u32) -> UserMarkRunti
     let slot_busy_bg: [Arc<AtomicBool>; VIDEO_RING_SLOTS] =
         std::array::from_fn(|i| slot_busy[i].clone());
 
-    let (writer_tx, writer_rx) = std::sync::mpsc::channel::<WriteJob>();
+    let (writer_tx, writer_rx) = std::sync::mpsc::channel::<WriteCmd>();
     let main_f_w = g.main_fence.clone();
     let _ = std::thread::Builder::new()
         .name("gta6-mark-writer".into())
@@ -1116,6 +2117,11 @@ fn init_runtime(g: &device::NativeGpu, width: u32, height: u32) -> UserMarkRunti
         })
         .ok();
 
+    let repro_on = !is_rep && repro_opt_in_enabled();
+    if repro_on {
+        start_build_info_precompute();
+    }
+
     UserMarkRuntime {
         width,
         height,
@@ -1131,6 +2137,11 @@ fn init_runtime(g: &device::NativeGpu, width: u32, height: u32) -> UserMarkRunti
         enc_tx,
         enc_join,
         telemetry_ring: VecDeque::with_capacity(TELEMETRY_RING_CAP),
+        dt_ring: if repro_on {
+            VecDeque::with_capacity(TELEMETRY_RING_CAP)
+        } else {
+            VecDeque::new()
+        },
         cached_vram_mb: 0.0,
         cached_commit_mb: 0.0,
         last_mem_poll_frame: 0,
@@ -1158,7 +2169,10 @@ pub fn prepare_present_copy(
     if !enabled() || width < 64 || height < 64 {
         return None;
     }
-    poll_auto_triggers();
+    let is_rep = replay_active();
+    if !is_rep {
+        poll_auto_triggers();
+    }
 
     let mtx = RUNTIME.get_or_init(|| Mutex::new(None));
     let mut guard = mtx.lock();
@@ -1180,13 +2194,32 @@ pub fn prepare_present_copy(
     }
     let rt = guard.as_mut()?;
 
-    let mark_triggered = PENDING_TRIGGER.swap(false, Ordering::AcqRel);
+    let mut mark_triggered = false;
+    let mut replay_png_job: Option<(PathBuf, String)> = None;
+    let mut replay_flush_dir: Option<PathBuf> = None;
+    let mut want_png = false;
+    let mut replay_encode_now = false;
+    if is_rep {
+        let (rflags, out_dir_opt, tag_opt) = platform_f9_replay_poll_native_cmd();
+        replay_encode_now = (rflags & REPLAY_CMD_ENCODE_VIDEO) != 0;
+        if (rflags & REPLAY_CMD_CAPTURE_PNG) != 0 {
+            if let (Some(d), Some(tag)) = (out_dir_opt.clone(), tag_opt) {
+                want_png = true;
+                replay_png_job = Some((d, tag));
+            }
+        }
+        if (rflags & REPLAY_CMD_FLUSH_VIDEO) != 0 {
+            replay_flush_dir = out_dir_opt;
+        }
+    } else {
+        mark_triggered = PENDING_TRIGGER.swap(false, Ordering::AcqRel);
+        want_png = mark_triggered;
+    }
     let dims_ok = rt.width == width && rt.height == height;
 
     // 1. Pick a free video input slot (non-blocking!), skipping BOOT/PAUSE menus and capping
     //    cadence to `configured_max_enc_fps()` (default 30 fps) to cut GPU copy + HW encode
-    //    bandwidth ~8x at 1440p. Always force-encode on `mark_triggered` so the marked frame is
-    //    guaranteed present in `clip.mp4`.
+    //    bandwidth ~8x at 1440p. Always force-encode on `want_png` so key frames are present in MP4.
     let mut enc_slot = None;
     let now_t_sec = safety::elapsed_ms() as f64 / 1000.0;
     let max_fps = configured_max_enc_fps();
@@ -1197,7 +2230,11 @@ pub fn prepare_present_copy(
         let min_dt = (1.0 / max_fps) - 0.002;
         (now_t_sec - rt.last_enc_t_sec) >= min_dt
     };
-    let should_encode = mark_triggered || (in_active_3d && cadence_ok);
+    let should_encode = if is_rep {
+        replay_encode_now && (want_png || cadence_ok)
+    } else {
+        mark_triggered || (in_active_3d && cadence_ok)
+    };
     if rt.has_video_enc && dims_ok && should_encode {
         let cand = rt.next_slot;
         if !rt.slot_busy[cand].load(Ordering::Acquire) {
@@ -1212,9 +2249,9 @@ pub fn prepare_present_copy(
         }
     }
 
-    // 2. If marked on this frame, allocate exact-frame PNG readback buffer on demand (freed on write complete)
+    // 2. If marked / replay keyframe requested, allocate exact-frame PNG readback buffer on demand
     let mut png_cap = None;
-    if mark_triggered && dims_ok && rt.png_rb_bytes > 0 {
+    if want_png && dims_ok && rt.png_rb_bytes > 0 {
         if let Some(rb) = mem_support::create_buffer_raw(
             &g.device,
             rt.png_rb_bytes,
@@ -1232,7 +2269,11 @@ pub fn prepare_present_copy(
         }
     }
 
-    if enc_slot.is_none() && png_cap.is_none() && !mark_triggered {
+    if enc_slot.is_none()
+        && png_cap.is_none()
+        && !mark_triggered
+        && replay_flush_dir.is_none()
+    {
         return None;
     }
 
@@ -1314,6 +2355,8 @@ pub fn prepare_present_copy(
         enc_slot,
         mark_triggered,
         png_cap,
+        replay_png_job,
+        replay_flush_dir,
         did_transition_to_present,
     })
 }
@@ -1335,6 +2378,7 @@ pub fn on_frame_presented(
     if !enabled() {
         return;
     }
+    CURRENT_PRESENT_FRAME.store(frame, Ordering::Relaxed);
     let Some(mtx) = RUNTIME.get() else {
         return;
     };
@@ -1393,8 +2437,23 @@ pub fn on_frame_presented(
         rt.telemetry_ring.pop_front();
     }
 
-    // 2. Dispatch async video encode job for this frame
+    // 1b. Push into >= 36s pre-allocated RAGE fwTimer dt ring (0 heap alloc after warm-up)
+    if repro_opt_in_enabled() {
+        if rt.dt_ring.len() >= TELEMETRY_RING_CAP {
+            rt.dt_ring.pop_front();
+        }
+        rt.dt_ring.push_back(sample_dt_row(frame, qpc_raw, t_sec, frame_ms));
+        while rt.dt_ring.len() > 2
+            && (t_sec - rt.dt_ring.front().unwrap().t_sec) > DT_RING_KEEP_SEC + 2.0
+        {
+            rt.dt_ring.pop_front();
+        }
+    }
+
+    // 2. Dispatch async video encode job (and replay PNG/video flush when in `--replay` mode)
     let (mut mark_triggered, mut png_cap) = (false, None);
+    let mut replay_png_job = None;
+    let mut replay_flush_dir = None;
     if let Some(mut p) = prep {
         if let Some(slot) = p.enc_slot {
             if rt
@@ -1419,6 +2478,25 @@ pub fn on_frame_presented(
             c.wait_main_fv = main_fv;
         }
         png_cap = p.png_cap;
+        replay_png_job = p.replay_png_job;
+        replay_flush_dir = p.replay_flush_dir;
+    }
+
+    if replay_active() {
+        if let (Some((out_dir, filename)), Some(cap)) = (replay_png_job, png_cap) {
+            let _ = rt.enc_tx.send(EncodeCmd::ReplayPng {
+                out_dir,
+                filename,
+                cap,
+            });
+        }
+        if let Some(out_dir) = replay_flush_dir {
+            let _ = rt.enc_tx.send(EncodeCmd::ReplayFlushVideo {
+                out_dir,
+                qpc_freq_hz,
+            });
+        }
+        return;
     }
 
     // 3. If mark triggered on this frame, emit log marker & dispatch non-blocking background dump
@@ -1439,6 +2517,26 @@ pub fn on_frame_presented(
             mark_dir.display(),
         ));
         let tel_snap: Vec<TelemetryRow> = rt.telemetry_ring.iter().copied().collect();
+        let repro_enabled = repro_opt_in_enabled();
+        let dt_snap: Vec<DtFrameRow> = if repro_enabled {
+            rt.dt_ring.iter().copied().collect()
+        } else {
+            Vec::new()
+        };
+        let rng_at_mark = if repro_enabled {
+            sample_rng_seeds_native()
+        } else {
+            RngSeedsNative::default()
+        };
+        let pc_settings = crate::pc_settings::active_settings();
+        let repro_token = if repro_enabled {
+            platform_f9_begin_mark_capture(idx, frame, qpc_raw, qpc_freq_hz, mode)
+        } else {
+            0
+        };
+        let requested_fg_mode = crate::framegen::requested_mode().as_str();
+        let fg_actively_generating =
+            crate::framegen::is_actively_generating() || crate::streamline::dlssg_live().0;
         let mem_ledger = crate::mem_pressure::live_snapshot();
         INFLIGHT_MARKS.fetch_add(1, Ordering::AcqRel);
         let req = MarkDumpRequest {
@@ -1452,7 +2550,16 @@ pub fn on_frame_presented(
             mark_mode: mode,
             mark_world: world,
             qpc_freq_hz,
+            display_width: rt.width,
+            display_height: rt.height,
             telemetry: tel_snap,
+            dt_frames: dt_snap,
+            rng_at_mark,
+            pc_settings,
+            repro_token,
+            repro_enabled,
+            requested_fg_mode,
+            fg_actively_generating,
             png_cap,
             mem_ledger,
         };
@@ -1525,6 +2632,11 @@ pub fn flush_on_exit(reason: &str) {
     while INFLIGHT_MARKS.load(Ordering::Acquire) > 0 && t0.elapsed().as_secs_f64() < 6.0 {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    let sdir_disp = if replay_active() {
+        "<replay_out>".to_string()
+    } else {
+        session_dir().display().to_string()
+    };
     safety::log_line(&format!(
         "USER_MARK_SUMMARY [{reason}]: marks={} encoded={} dropped_3d={} dropped_boot={} inflight={} session={}",
         MARK_SEQ.load(Ordering::Relaxed),
@@ -1532,7 +2644,7 @@ pub fn flush_on_exit(reason: &str) {
         DROPPED_ENC_3D_FRAMES.load(Ordering::Relaxed),
         DROPPED_ENC_BOOT_FRAMES.load(Ordering::Relaxed),
         INFLIGHT_MARKS.load(Ordering::Relaxed),
-        session_dir().display(),
+        sdir_disp,
     ));
 }
 
@@ -1567,5 +2679,151 @@ mod tests {
         };
         let s = format_mark_teleport_for_test(1, &w);
         assert_eq!(s, "@raw:mark_001:-649.600:-195.000:2.880:175.50:-2.25:1:13_45:58:178.00");
+    }
+
+    #[test]
+    fn extract_json_field_handles_nested_and_primitives() {
+        let sample = r#"{"window_start_qpc":123456,"save":{"status":"ok","nested":{"a":"b}\"c"}},"platform_missing":["x","y"]}"#;
+        assert_eq!(extract_json_field(sample, "window_start_qpc"), Some("123456"));
+        assert_eq!(
+            extract_json_field(sample, "save"),
+            Some(r#"{"status":"ok","nested":{"a":"b}\"c"}}"#)
+        );
+        assert_eq!(
+            extract_json_field(sample, "platform_missing"),
+            Some(r#"["x","y"]"#)
+        );
+    }
+
+    #[test]
+    fn build_replay_json_trims_dt_and_merges_missing() {
+        let dt_rows = vec![
+            DtFrameRow {
+                native_frame: 10,
+                rage_game_frame: 10,
+                rage_sys_frame: 10,
+                qpc_raw: 1_000,
+                t_sec: 1.0,
+                wall_frame_ms: 16.5,
+                game_dt_sec: 0.0165,
+                unpaused_dt_sec: 0.0165,
+                sys_dt_sec: 0.0165,
+                time_scale: 1.0,
+                pause_flags: 0,
+            },
+            DtFrameRow {
+                native_frame: 11,
+                rage_game_frame: 11,
+                rage_sys_frame: 11,
+                qpc_raw: 2_000,
+                t_sec: 2.0,
+                wall_frame_ms: 16.6,
+                game_dt_sec: 0.0166,
+                unpaused_dt_sec: 0.0166,
+                sys_dt_sec: 0.0166,
+                time_scale: 1.0,
+                pause_flags: 0,
+            },
+            DtFrameRow {
+                native_frame: 12,
+                rage_game_frame: 12,
+                rage_sys_frame: 12,
+                qpc_raw: 3_000,
+                t_sec: 3.0,
+                wall_frame_ms: 16.7,
+                game_dt_sec: 0.0167,
+                unpaused_dt_sec: 0.0167,
+                sys_dt_sec: 0.0167,
+                time_scale: 1.0,
+                pause_flags: 0,
+            },
+        ];
+        let plat = r#"{"window_start_qpc":2000,"save":{"status":"ok","slot_role":"pre_window"},"input_trace":{"ok":true,"bytes":112,"record_count":1},"rng_at_save":null,"kbm_config":{},"platform_missing":["mission_transient_script_stack"]}"#;
+        let binfo = BuildAssetInfo {
+            version: "0.1.0".into(),
+            exe_name: "snap.exe".into(),
+            exe_size: 1234,
+            exe_blake3: "deadbeef".into(),
+            native_dll_size: 100,
+            platform_dll_size: 200,
+            rpf9_manifest_sha256: Some("aaaa".into()),
+            rt_geom_manifest_sha256: Some("bbbb".into()),
+            is_warp: false,
+        };
+        let (rj, cnt, summary) = build_replay_json(
+            1,
+            12,
+            3_000,
+            1_000.0,
+            "3D_WORLD",
+            2560,
+            1440,
+            RngSeedsNative {
+                primary: 1,
+                secondary: 2,
+                ambient: 3,
+            },
+            &binfo,
+            "{}",
+            &dt_rows,
+            Some(plat),
+        );
+        assert_eq!(cnt, 2);
+        assert!(rj.contains("\"schema_version\": 1"));
+        assert!(rj.contains("\"mission_transient_script_stack\""));
+        assert!(rj.contains("\"thread_local_mth_random_and_crt_rand\""));
+        assert!(summary.contains("\"dt_frames_count\":2"));
+    }
+
+    #[test]
+    fn forced_last_qpc_native_matches_target_dt() {
+        let qpc_to_sec = (1.0f64 / 10_000_000.0) as f32;
+        let cur = 9_876_543_210u64;
+        let want = 0.016_667f32;
+        let last = compute_forced_last_qpc_native(cur, want, qpc_to_sec).unwrap();
+        let got = ((cur - last) as f32) * qpc_to_sec;
+        assert!((got - want).abs() < 1e-6);
+        assert!(compute_forced_last_qpc_native(cur, 0.0, qpc_to_sec).is_none());
+        assert!(compute_forced_last_qpc_native(cur, f32::NAN, qpc_to_sec).is_none());
+    }
+
+    #[test]
+    fn repro_opt_in_flag_defaults_on() {
+        assert!(parse_repro_opt_in_flag(None));
+        assert!(parse_repro_opt_in_flag(Some("")));
+        assert!(!parse_repro_opt_in_flag(Some("0")));
+        assert!(!parse_repro_opt_in_flag(Some("false")));
+        assert!(!parse_repro_opt_in_flag(Some("off")));
+        assert!(parse_repro_opt_in_flag(Some("1")));
+        assert!(parse_repro_opt_in_flag(Some("true")));
+        assert!(parse_repro_opt_in_flag(Some("ON")));
+    }
+
+    #[test]
+    fn clip_sampling_stats_detects_even_step2_and_step1() {
+        // Matches streetlight 41090ef5 step 151 even-only step=2 phase lock
+        let even_step2: Vec<u64> = (0..431).map(|i| 83364 + i * 2).collect();
+        let st2 = compute_clip_sampling_stats(&even_step2);
+        assert_eq!(st2.frame_step_min, 2);
+        assert_eq!(st2.frame_step_max, 2);
+        assert_eq!(st2.even_frames, 431);
+        assert_eq!(st2.odd_frames, 0);
+
+        // Full native step=1 capture
+        let step1 = [100u64, 101, 102, 103, 104];
+        let st1 = compute_clip_sampling_stats(&step1);
+        assert_eq!(st1.frame_step_min, 1);
+        assert_eq!(st1.frame_step_max, 1);
+        assert_eq!(st1.even_frames, 3);
+        assert_eq!(st1.odd_frames, 2);
+
+        // Edge case: 0 or 1 frame
+        let empty = compute_clip_sampling_stats(&[]);
+        assert_eq!(empty.frame_step_min, 0);
+        assert_eq!(empty.frame_step_max, 0);
+        let single = compute_clip_sampling_stats(&[42]);
+        assert_eq!(single.frame_step_min, 0);
+        assert_eq!(single.even_frames, 1);
+        assert_eq!(single.odd_frames, 0);
     }
 }
