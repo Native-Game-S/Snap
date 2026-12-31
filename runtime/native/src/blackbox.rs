@@ -1878,6 +1878,23 @@ fn execute_dump_request(req: &DumpRequest, self_tid: u32) {
     let t_sec = now_us as f64 / 1_000_000.0;
     let last_f = safety::last_present_frame();
     let (ws, pws, cm, pcm) = safety::process_memory_mib();
+    let host_mem_line = {
+        let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
+            let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+            Some(format!(
+                "avail_phys={:.2}/{:.2} GiB ({}% load) | avail_pagefile={:.2}/{:.2} GiB",
+                gib(ms.ullAvailPhys),
+                gib(ms.ullTotalPhys),
+                ms.dwMemoryLoad,
+                gib(ms.ullAvailPageFile),
+                gib(ms.ullTotalPageFile),
+            ))
+        } else {
+            None
+        }
+    };
     let bdir = CACHED_BUILD_DIR
         .get()
         .cloned()
@@ -1914,6 +1931,9 @@ fn execute_dump_request(req: &DumpRequest, self_tid: u32) {
         stage1,
         "Memory          : ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M"
     );
+    if let Some(ref hm) = host_mem_line {
+        let _ = writeln!(stage1, "HostMemory      : {hm}");
+    }
     let _ = writeln!(stage1);
     let _ = writeln!(stage1, "[GameState]");
     stage1.push_str(&game_state);
@@ -1992,6 +2012,9 @@ fn execute_dump_request(req: &DumpRequest, self_tid: u32) {
         report,
         "Memory          : ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M"
     );
+    if let Some(ref hm) = host_mem_line {
+        let _ = writeln!(report, "HostMemory      : {hm}");
+    }
     match &dump_res {
         Some((p, sz)) => {
             let _ = writeln!(

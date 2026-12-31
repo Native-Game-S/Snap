@@ -11,32 +11,12 @@
 // hoists the loop-invariant 24-bit ray jitter hash out of the raymarch loop, and collapses
 // 8x duplicated cloud-layer evaluations and software 64-bit div/mod sequences into clean HLSL.
 
-#include "rage_abi.hlsli"
+#include "cloud_density_common.hlsli"
 
 SamplerState g_samp0 : register(s0, space0); // linear clamp (atmosphere LUTs)
 SamplerState g_samp1 : register(s1, space0); // linear wrap XY, border Z (cloud 3D volumes)
 SamplerState g_samp2 : register(s2, space0); // linear wrap XYZ (detail noise & skybox)
 SamplerState g_samp3 : register(s3, space0); // linear clamp (cloud shadow 2D & solar ramp 1D)
-
-static inline Texture1D<float4> rage_tex1d_f4(uint table_base_bytes, uint slot)
-{
-    return ResourceDescriptorHeap[rage_table_view_slot(table_base_bytes, slot, RAGE_NULL_SRV_TEX1D)];
-}
-
-static inline Texture2D<float4> rage_tex2d_f4(uint table_base_bytes, uint slot)
-{
-    return ResourceDescriptorHeap[rage_table_view_slot(table_base_bytes, slot, RAGE_NULL_SRV_TEX2D)];
-}
-
-static inline Texture3D<float4> rage_tex3d_f4(uint table_base_bytes, uint slot)
-{
-    return ResourceDescriptorHeap[rage_table_view_slot(table_base_bytes, slot, RAGE_NULL_SRV_TEX3D)];
-}
-
-static inline RWTexture2D<float4> rage_rwtex2d_f4(uint table_base_bytes, uint slot)
-{
-    return ResourceDescriptorHeap[rage_table_view_slot(table_base_bytes, slot, RAGE_NULL_UAV_TEX2D)];
-}
 
 static inline float ray_jitter_24bit(float3 dir)
 {
@@ -58,107 +38,6 @@ static inline float ray_jitter_24bit(float3 dir)
 
     hy += (hx & 0x00FFFFFFu) * (hz & 0x00FFFFFFu);
     return float(hy & 0x00FFFFFFu) * (1.0f / 16777216.0f);
-}
-
-static inline float eval_cloud_layer_density(
-    RageCBV cb_cloud,
-    uint base_off,
-    float cov,
-    float alt_norm,
-    float2 n0_snorm,
-    float2 n1_snorm,
-    float4 edge_params,
-    bool is_shadow)
-{
-    float4 p0 = cb_cloud.Load<float4>(base_off + 0u);
-    float4 p1 = cb_cloud.Load<float4>(base_off + 16u);
-    float4 p2 = cb_cloud.Load<float4>(base_off + 32u);
-    float4 p3 = cb_cloud.Load<float4>(base_off + 48u);
-    float4 p4 = cb_cloud.Load<float4>(base_off + 64u);
-
-    float h_t   = saturate(mad(alt_norm, p2.w, p2.z));
-    float f0    = mad(p4.x, n0_snorm.y, p3.x * n0_snorm.x);
-    float f1    = mad(p4.y, n1_snorm.y, p3.y * n1_snorm.x);
-    float d_base = mad(p4.w - p3.w, cov, p3.w);
-
-    float w0    = mad(p1.x - p0.x, h_t, p0.x);
-    float w1    = mad(p1.y - p0.y, h_t, p0.y);
-    float w_amp = mad(p1.w - p0.w, h_t, p0.w) * saturate(p2.x * cov);
-
-    float raw_d = max(0.0f, w_amp * mad(f0, w0, mad(f1, w1, d_base)));
-    float scaled_d = raw_d;
-    float edge_diff;
-    if (is_shadow)
-    {
-        float shadow_s = cb_cloud.Load<float>(base_off + 96u);
-        edge_diff = abs(mad(-raw_d, shadow_s, cov));
-        scaled_d = shadow_s * raw_d;
-    }
-    else
-    {
-        edge_diff = abs(cov - raw_d);
-    }
-
-    float edge_t = saturate(mad(edge_diff, edge_params.y, edge_params.x));
-    float edge_w = mad(edge_params.w - edge_params.z, edge_t, edge_params.z);
-    return max(0.0f, edge_w * scaled_d);
-}
-
-static inline float eval_clouds_4layers(
-    RageCBV cb_cloud,
-    Texture3D<float4> cloud_map_3d,
-    Texture3D<float4> cloud_noise_3d,
-    float px_a,
-    float py_b,
-    float dz_off,
-    float alt_norm,
-    float uv_scale,
-    float2 noise_scales,
-    float4 edge_params,
-    float noise_lod,
-    bool is_shadow)
-{
-    float3 map_uvw = float3(mad(uv_scale, py_b, 0.5f), mad(uv_scale, px_a, 0.5f), alt_norm);
-    float4 cov_raw = cloud_map_3d.SampleLevel(g_samp1, map_uvw, 0.0f);
-    if (!any(cov_raw > 0.0f))
-        return 0.0f;
-
-    float3 off0 = cb_cloud.Load<float3>(1968u);
-    float3 off1 = cb_cloud.Load<float3>(1984u);
-
-    float3 uvw0 = float3(
-        mad(noise_scales.x, py_b, off0.x),
-        mad(noise_scales.x, px_a, off0.y),
-        mad(noise_scales.x, dz_off, off0.z));
-    float3 uvw1 = float3(
-        mad(noise_scales.y, py_b, off1.x),
-        mad(noise_scales.y, px_a, off1.y),
-        mad(noise_scales.y, dz_off, off1.z));
-
-    float2 n0 = mad(cloud_noise_3d.SampleLevel(g_samp2, uvw0, noise_lod).rg, 2.0f, -1.0f);
-    float2 n1 = mad(cloud_noise_3d.SampleLevel(g_samp2, uvw1, noise_lod).rg, 2.0f, -1.0f);
-
-    float4 cov = saturate(32.0f * alt_norm) * cov_raw;
-    float max_d = 0.0f;
-    if (cov.x > 0.0f)
-        max_d = max(max_d, eval_cloud_layer_density(cb_cloud, 2976u, cov.x, alt_norm, n0, n1, edge_params, is_shadow));
-    if (cov.y > 0.0f)
-        max_d = max(max_d, eval_cloud_layer_density(cb_cloud, 3088u, cov.y, alt_norm, n0, n1, edge_params, is_shadow));
-    if (cov.z > 0.0f)
-        max_d = max(max_d, eval_cloud_layer_density(cb_cloud, 3200u, cov.z, alt_norm, n0, n1, edge_params, is_shadow));
-    if (cov.w > 0.0f)
-        max_d = max(max_d, eval_cloud_layer_density(cb_cloud, 3312u, cov.w, alt_norm, n0, n1, edge_params, is_shadow));
-    return saturate(max_d);
-}
-
-static inline float2 solve_sphere_roots(float a, float b, float c, float miss_val)
-{
-    float disc = mad(b, b, -(4.0f * a * c));
-    if (a == 0.0f || disc < 0.0f)
-        return float2(miss_val, miss_val);
-    float sd = sqrt(disc);
-    float inv_2a = rcp(a + a);
-    return float2((-b - sd) * inv_2a, (sd - b) * inv_2a);
 }
 
 [numthreads(8, 8, 1)]
@@ -263,7 +142,7 @@ void CS_SkyRadianceCache(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 accum_L = float3(0.0f, 0.0f, 0.0f);
     float3 accum_T = float3(1.0f, 1.0f, 1.0f);
 
-    if (min_trans < 1.0f && t_start <= t_max)
+    if (min_trans < 1.0f && is_finite_f32(t_start) && is_finite_f32(t_max) && t_start <= t_max)
     {
         // Precompute loop-invariant atmosphere & cloud phase parameters
         const float atmo_top_km = cb_atmo.Load<float>(80u);
@@ -454,7 +333,7 @@ void CS_SkyRadianceCache(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (alt_norm > 0.0f && alt_norm < 1.0f)
             {
                 cloud_d = eval_clouds_4layers(
-                    cb_cloud, cloud_map_3d, cloud_noise3d,
+                    cb_cloud, cloud_map_3d, g_samp1, cloud_noise3d, g_samp2,
                     sp_a, sp_b, dz_s, alt_norm,
                     cloud_uv_s, noise_scales, edge_params, 0.0f, false);
                 total_ext     = mad(cloud_ext, cloud_d, total_ext);
@@ -513,7 +392,7 @@ void CS_SkyRadianceCache(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     if (q_alt > 0.0f && q_alt < 1.0f)
                     {
                         float sh_cd = eval_clouds_4layers(
-                            cb_cloud, cloud_map_3d, cloud_noise3d,
+                            cb_cloud, cloud_map_3d, g_samp1, cloud_noise3d, g_samp2,
                             qa, qb, qz, q_alt,
                             cloud_uv_s, noise_scales, edge_params, 2.0f, true);
                         sh_ext = cloud_ext * sh_cd;
@@ -545,20 +424,23 @@ void CS_SkyRadianceCache(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             accum_L = mad(dL, accum_T, accum_L);
             accum_T *= step_T;
 
-            t_cur += dt;
+            // Strict FP32 progress check: prevents 10,000-iteration stagnation when
+            // t_cur >= 262,144m (where 0.01f < 0.5*ULP) or t_start == t_max (dt = 1e-6f).
+            const float t_next = t_cur + dt;
             step_idx += 1;
-            if (t_cur > t_max || step_idx > 9999)
+            if (!is_finite_f32(t_next) || asuint(t_next) == asuint(t_cur) || t_next > t_max || step_idx > 9999)
                 break;
+            t_cur = t_next;
             if (accum_T.r <= min_trans && accum_T.g <= min_trans && accum_T.b <= min_trans)
                 break;
         }
     }
 
     // 3. Skybox background fallback when transmittance remains
-    float inv_T_range = rcp(1.0f - min_trans);
-    if (isinf(inv_T_range))
-        inv_T_range = abs(inv_T_range);
-    float3 T_rem = saturate((accum_T - min_trans) * inv_T_range);
+    float T_denom = 1.0f - min_trans;
+    float3 T_rem = (T_denom != 0.0f)
+        ? saturate((accum_T - min_trans) * rcp(T_denom))
+        : float3(0.0f, 0.0f, 0.0f);
     if (any(T_rem > 0.0f))
     {
         float az = abs(dir.z);

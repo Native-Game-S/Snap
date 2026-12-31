@@ -14,7 +14,7 @@
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
-use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Exit, Inst, M0, Program, Reg, Value};
 use crate::native::{HwStage, RootParam, RootType};
 use crate::structure::{Bool, LaneExit, Meets, Structured};
 
@@ -219,10 +219,24 @@ pub fn track(
     // Group accesses in the same loop so a shared mask can select several
     // descriptors together.
     let mut first_lane_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+    // Uniform descriptors kept per lane in VGPRs (`Tracer::lane_copies`):
+    // best-effort waterfall proof eliminates redundant loops whose compare
+    // operands did not constant-fold across join paths.
+    let mut kept_first_lane_at =
+        std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
     // The console compiler's waterfall reads the first lane's table offset
     // and loads that entry: accesses, offset reads and loads by block.
     let mut offset_at =
         std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>, Vec<Site>)>::new();
+    // Scalar table/heap descriptor loads whose result is read as descriptor
+    // metadata (`descriptor_data` / `getDimensions` / base-level) rather than
+    // passed directly to an image/buffer op in the same block.
+    let mut sload_offset_at =
+        std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>, Vec<Site>)>::new();
+    // M0-relative VGPR indexing (`v_movrels/d/sd_b32`) wrapped in a scalar M0
+    // waterfall on GFX10: DXIL lowers M0-relative moves to pure per-lane
+    // selects, so the waterfall loop is redundant.
+    let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
     for (b, block) in p.blocks.iter().enumerate() {
         t.at.set(Some(b));
         for (i, inst) in block.insts.iter().enumerate() {
@@ -233,14 +247,20 @@ pub fn track(
                 what,
             };
             let mut first_lane = Vec::new();
+            let mut kept_first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
                 let source = t.descriptor(inst, op, b).map_err(fail)?;
                 // A descriptor the code keeps per lane ([`Tracer::lane_copies`])
-                // is the same in every lane: its loop is lowered as it stands
-                // and needs no proof.
-                if !t.kept_per_lane(inst, op) {
-                    first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
+                // is the same in every lane: it does not require a waterfall,
+                // but when wrapped in one we still try to prove and fold it so
+                // redundant `WaveReadLaneFirst` loops are not emitted.
+                if let Some(words) = t.first_lane_words(inst, op) {
+                    if t.kept_per_lane(inst, op) {
+                        kept_first_lane.extend(words);
+                    } else {
+                        first_lane.extend(words);
+                    }
                 }
                 if let Source::Loaded { load, .. } = source
                     && out.scalar.iter().any(|s| s.0 == load)
@@ -304,6 +324,16 @@ pub fn track(
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
                     out.scalar.push((site, address));
+                    if inst.name().starts_with("s_load_")
+                        && address.param != CODE
+                        && address.param != MEMORY
+                        && let Some(v) = t.first_lane_offset(site)
+                    {
+                        let (accesses, reads, loads) = sload_offset_at.entry(b).or_default();
+                        accesses.push(i);
+                        reads.push(v);
+                        loads.push(site);
+                    }
                 }
                 Fields::Flat {
                     addr,
@@ -317,12 +347,32 @@ pub fn track(
                         .map_err(fail)?;
                     out.scalar.push((site, address));
                 }
+                Fields::Valu(_)
+                    if matches!(
+                        inst.name(),
+                        "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32"
+                    ) =>
+                {
+                    if let Some(m0) = inst.read(Reg::S(M0))
+                        && let Term::Value(rfl) = t.origin(m0)
+                        && t.first_lane_source(rfl).is_some()
+                    {
+                        let (accesses, reads) = movrel_at.entry(b).or_default();
+                        accesses.push(i);
+                        reads.push(rfl);
+                    }
+                }
                 _ => {}
             }
             if !first_lane.is_empty() {
                 let (accesses, reads) = first_lane_at.entry(b).or_default();
                 accesses.push(i);
                 reads.extend(first_lane);
+            }
+            if !kept_first_lane.is_empty() {
+                let (accesses, reads) = kept_first_lane_at.entry(b).or_default();
+                accesses.push(i);
+                reads.extend(kept_first_lane);
             }
             if !offset.is_empty() {
                 let (accesses, reads, loads) = offset_at.entry(b).or_default();
@@ -365,6 +415,99 @@ pub fn track(
             out.waterfall.loads.extend(loads);
         }
     }
+    // Descriptor-metadata (`descriptor_data` / `getDimensions` / base-level)
+    // and deferred-use `s_load_*` waterfalls: convert to per-lane non-uniform
+    // handles and eliminate the explicit `WaveReadLaneFirst` loop (which
+    // otherwise leaves either a divergent `getDimensions` waterfall or a
+    // dead empty spin-loop after `base_level` constant-folds to 0).
+    for (block, (accesses, mut reads, loads)) in sload_offset_at {
+        if out.waterfall.compares.iter().any(|&(cb, _)| cb == block) {
+            continue;
+        }
+        reads.sort_unstable();
+        reads.dedup();
+        if t.is_safe_extra_waterfall_block(block, &reads, ExtraWaterfallKind::ScalarDescData)
+            && t.reads_local_to_block(block, &reads)
+            && let Ok(proof) = t.waterfall(block, &accesses, &reads)
+        {
+            out.waterfall.compares.extend(proof.compares);
+            out.waterfall.reads.extend(proof.reads);
+            out.waterfall.loads.extend(loads);
+        }
+    }
+    // Uniform descriptors kept per lane in VGPRs (`lane_copies`): eliminate
+    // redundant sampler/resource waterfalls so `WaveReadLaneFirst` loops are
+    // not emitted around already-uniform handles.
+    for (block, (accesses, mut reads)) in kept_first_lane_at {
+        if out.waterfall.compares.iter().any(|&(cb, _)| cb == block) {
+            continue;
+        }
+        reads.sort_unstable();
+        reads.dedup();
+        if t.is_safe_extra_waterfall_block(block, &reads, ExtraWaterfallKind::KeptPerLane)
+            && t.reads_local_to_block(block, &reads)
+            && let Ok(proof) = t.waterfall(block, &accesses, &reads)
+        {
+            out.waterfall.compares.extend(proof.compares);
+            out.waterfall.reads.extend(proof.reads);
+        }
+    }
+    // M0-relative VGPR indexing (`v_movrels/d/sd_b32`): DXIL lowers M0 as a
+    // per-lane select chain, so the scalar-M0 waterfall is redundant.
+    for (block, (accesses, mut reads)) in movrel_at {
+        if out.waterfall.compares.iter().any(|&(cb, _)| cb == block) {
+            continue;
+        }
+        reads.sort_unstable();
+        reads.dedup();
+        if t.is_safe_extra_waterfall_block(block, &reads, ExtraWaterfallKind::MovRel)
+            && t.reads_local_to_block(block, &reads)
+            && let Ok(proof) = t.waterfall(block, &accesses, &reads)
+        {
+            out.waterfall.compares.extend(proof.compares);
+            out.waterfall.reads.extend(proof.reads);
+        }
+    }
+    // Empty console waterfall scaffolding (body already dead-code-eliminated by
+    // the console compiler, leaving only `v_readfirstlane` + `v_cmp(x)_eq` +
+    // EXEC restore + `s_cbranch_execnz`): fold cleanly to a single pass so no
+    // pure side-effect-free `WaveReadLaneFirst` spin-loop reaches DXIL.
+    for (block, blk) in p.blocks.iter().enumerate() {
+        if out.waterfall.compares.iter().any(|&(cb, _)| cb == block) {
+            continue;
+        }
+        if !matches!(blk.exit, Exit::Branch { taken, not_taken } if taken == block && not_taken != block)
+            || blk.insts.len() < 4
+            || blk.insts.last().is_none_or(|i| i.name() != "s_cbranch_execnz")
+        {
+            continue;
+        }
+        let mut reads: Vec<Value> = blk
+            .insts
+            .iter()
+            .filter(|i| i.name() == "v_readfirstlane_b32")
+            .filter_map(|i| i.writes.first().map(|w| w.1))
+            .collect();
+        if reads.is_empty() {
+            continue;
+        }
+        reads.sort_unstable();
+        reads.dedup();
+        let restore_idx = blk.insts.len() - 2;
+        if t.is_safe_extra_waterfall_block(block, &reads, ExtraWaterfallKind::Empty)
+            && t.reads_local_to_block(block, &reads)
+            && let Ok(proof) = t.waterfall(block, &[restore_idx], &reads)
+        {
+            out.waterfall.compares.extend(proof.compares);
+            out.waterfall.reads.extend(proof.reads);
+        }
+    }
+    out.waterfall.compares.sort_unstable();
+    out.waterfall.compares.dedup();
+    out.waterfall.reads.sort_unstable();
+    out.waterfall.reads.dedup();
+    out.waterfall.loads.sort_unstable();
+    out.waterfall.loads.dedup();
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
@@ -374,6 +517,15 @@ pub fn track(
         .filter_map(|d| t.root_indexed_view(d, &out.scalar))
         .collect();
     Ok(out)
+}
+
+/// Kind of extra best-effort single-block waterfall loop proved by [`track`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtraWaterfallKind {
+    ScalarDescData,
+    KeptPerLane,
+    MovRel,
+    Empty,
 }
 
 /// A dword after copy propagation.
@@ -1970,6 +2122,163 @@ impl<'a> Tracer<'a> {
         self.waterfall_single(b, accesses, reads)
     }
 
+    /// The active EXEC mask at instruction `idx` of block `b`. Vector/branch
+    /// instructions read `EXEC` explicitly; scalar instructions (such as
+    /// `s_load_dword*`) inherit the latest write to `EXEC` earlier in `b`
+    /// (or `b`'s entry `EXEC` phi).
+    fn exec_at(&self, b: usize, idx: usize) -> Option<Bool> {
+        let lanes = self.lanes?;
+        let block = &self.p.blocks[b];
+        let inst = &block.insts[idx];
+        let mask = |low: Option<Value>, high: Option<Value>| {
+            let high = if self.p.wave64 { Some(high?) } else { None };
+            lanes.mask_bits(low?, high)
+        };
+        if let Some(m) = mask(inst.read(Reg::S(EXEC)), inst.read(Reg::S(EXEC + 1))) {
+            return Some(m);
+        }
+        let find_exec = |reg: Reg| {
+            block.insts[..idx]
+                .iter()
+                .rev()
+                .find_map(|prev| prev.write(reg))
+                .or_else(|| {
+                    block
+                        .phis
+                        .iter()
+                        .find(|phi| phi.reg == reg)
+                        .map(|phi| phi.value)
+                })
+        };
+        mask(find_exec(Reg::S(EXEC)), find_exec(Reg::S(EXEC + 1)))
+    }
+
+    /// True when every `v_readfirstlane_b32` result in `reads` is consumed
+    /// exclusively inside block `b` (never escapes to another block or phi).
+    fn reads_local_to_block(&self, b: usize, reads: &[Value]) -> bool {
+        for (ob, oblk) in self.p.blocks.iter().enumerate() {
+            if ob == b {
+                continue;
+            }
+            if oblk
+                .phis
+                .iter()
+                .any(|phi| phi.args.iter().any(|a| reads.contains(a)))
+            {
+                return false;
+            }
+            if oblk
+                .insts
+                .iter()
+                .any(|ins| ins.reads.iter().any(|r| reads.contains(&r.1)))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Verifies that single-block self-loop `b` contains only instructions
+    /// whose semantics are preserved when `reads` evaluate per-lane and the
+    /// waterfall executes in a single pass.
+    fn is_safe_extra_waterfall_block(
+        &self,
+        b: usize,
+        reads: &[Value],
+        kind: ExtraWaterfallKind,
+    ) -> bool {
+        let block = &self.p.blocks[b];
+        if !matches!(block.exit, Exit::Branch { taken, not_taken } if taken == b && not_taken != b)
+        {
+            return false;
+        }
+        let last = block.insts.len().saturating_sub(1);
+        for (i, inst) in block.insts.iter().enumerate() {
+            let name = inst.name();
+            if i == last {
+                if name != "s_cbranch_execnz" {
+                    return false;
+                }
+                continue;
+            }
+            match &inst.fields {
+                Fields::Sopp { .. } => return false,
+                Fields::Ds { .. } | Fields::Flat { .. } => return false,
+                Fields::Sop { .. } => {
+                    if name.starts_with("s_bcnt")
+                        || name.starts_with("s_ff1_")
+                        || name.starts_with("s_flbit_")
+                        || name.starts_with("s_wqm_")
+                        || name.starts_with("s_quadmask_")
+                        || name.contains("branch")
+                        || name.contains("sendmsg")
+                        || name.contains("barrier")
+                    {
+                        return false;
+                    }
+                    if kind == ExtraWaterfallKind::Empty {
+                        // Empty waterfall scaffolding may only combine/restore
+                        // EXEC/mask bits (never write unrelated live-out SGPRs).
+                        if !(name.starts_with("s_and")
+                            || name.starts_with("s_or")
+                            || name.starts_with("s_xor")
+                            || name.starts_with("s_mov"))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                Fields::Smem { .. } => match kind {
+                    ExtraWaterfallKind::ScalarDescData | ExtraWaterfallKind::KeptPerLane => {
+                        if !name.starts_with("s_load_") {
+                            return false;
+                        }
+                    }
+                    ExtraWaterfallKind::MovRel | ExtraWaterfallKind::Empty => return false,
+                },
+                Fields::Image { .. } | Fields::Buffer { .. } => {
+                    if kind != ExtraWaterfallKind::KeptPerLane
+                        || name.contains("store")
+                        || name.contains("atomic")
+                    {
+                        return false;
+                    }
+                }
+                Fields::Valu(f) => {
+                    if f.dpp.is_some()
+                        || name.starts_with("v_readlane_")
+                        || name.starts_with("v_writelane_")
+                        || name.starts_with("v_mbcnt_")
+                        || name.starts_with("v_permlane")
+                        || name.starts_with("v_swizzle")
+                    {
+                        return false;
+                    }
+                    if name == "v_readfirstlane_b32" {
+                        if !inst.writes.first().is_some_and(|w| reads.contains(&w.1)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    let is_movrel = matches!(
+                        name,
+                        "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32"
+                    );
+                    if is_movrel && kind != ExtraWaterfallKind::MovRel {
+                        return false;
+                    }
+                    if kind == ExtraWaterfallKind::Empty
+                        && !(name.starts_with("v_cmp_eq_") || name.starts_with("v_cmpx_eq_"))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn waterfall_single(
         &self,
         b: usize,
@@ -1988,10 +2297,10 @@ impl<'a> Tracer<'a> {
             lanes.mask_bits(low?, high)
         };
         let exec = |inst: &Inst| mask(inst.read(Reg::S(EXEC)), inst.read(Reg::S(EXEC + 1)));
-        let selected = exec(&block.insts[access]).ok_or(SELECT)?;
+        let selected = self.exec_at(b, access).ok_or(SELECT)?;
         if accesses
             .iter()
-            .any(|&i| exec(&block.insts[i]) != Some(selected))
+            .any(|&i| self.exec_at(b, i) != Some(selected))
         {
             return Err(SELECT);
         }
@@ -4040,5 +4349,130 @@ pub(crate) mod tests {
         assert_eq!(table_offset(&r, other), 0x20);
         assert_eq!(r.waterfall.compares.len(), 2);
         assert_eq!(r.waterfall.reads.len(), 4);
+    }
+
+    /// Descriptor-metadata (`getDimensions` + `base_level`) scalar waterfalls
+    /// matching `CS_IrradianceCache_GatherVBuffer` blocks 241 and 243: each
+    /// lane holds its entry's byte offset in `v7 = (lane & 1) * 32`, loads
+    /// `T#` via `s_load_dwordx8` with `desc_uses = 0`, extracts width-1 in
+    /// loop 1 (`v_alignbit_b32`) and `base_level` in loop 2 (`s_bfe_u32`),
+    /// adds 1 + base_level, and stores the width to the raw UAV at dword 16.
+    pub(crate) const WATERFALL_DESC_DATA_WAVE32: &[u32] = &[
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40 (raw UAV)
+        0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+        0x360E_0081, // v_and_b32 v7, 1, v0
+        0x340E_0E85, // v_lshlrev_b32 v7, 5, v7
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBE97_037E, // s_mov_b32 s23, exec_lo
+        // Loop 1: getDimensions width-1 from s_load_dwordx8 dwords 1..2
+        0xBE95_037E, // s_mov_b32 s21, exec_lo
+        0x7E28_0507, // L1: v_readfirstlane_b32 s20, v7
+        0x7DA4_0E14, //     v_cmpx_eq_u32 exec_lo, s20, v7
+        0xF40C_0302,
+        0x2800_0000, //     s_load_dwordx8 s[12:19], s[4:5], s20
+        0xBF8C_C07F, //     s_waitcnt lgkmcnt(0)
+        0xD54E_000C,
+        0x0278_1A0E, //     v_alignbit_b32 v12, s14, s13, 30
+        0xBE95_4715, //     s_andn2_wrexec_b32 s21, s21
+        0xBF89_FFF6, //     s_cbranch_execnz L1 (-10 dwords)
+        0xBEFE_0317, // s_mov_b32 exec_lo, s23
+        // Loop 2: base_level from s_load_dwordx8 dword 3 (constant-folds to 0)
+        0xBE95_037E, // s_mov_b32 s21, exec_lo
+        0x7E28_0507, // L2: v_readfirstlane_b32 s20, v7
+        0x7DA4_0E14, //     v_cmpx_eq_u32 exec_lo, s20, v7
+        0xF40C_0302,
+        0x2800_0000, //     s_load_dwordx8 s[12:19], s[4:5], s20
+        0xBF8C_C07F, //     s_waitcnt lgkmcnt(0)
+        0x9394_FF0F,
+        0x0004_000C, //     s_bfe_u32 s20, s15, 0x0004000c
+        0xBE95_4715, //     s_andn2_wrexec_b32 s21, s21
+        0xBF89_FFF6, //     s_cbranch_execnz L2 (-10 dwords)
+        0xBEFE_0317, // s_mov_b32 exec_lo, s23
+        0x4A18_1881, // v_add_nc_u32 v12, 1, v12
+        0x4A18_1814, // v_add_nc_u32 v12, s20, v12
+        0xE070_1000,
+        0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+
+    #[test]
+    fn scalar_descriptor_metadata_waterfall_is_proven() {
+        let r = waterfall(WATERFALL_DESC_DATA_WAVE32, false).unwrap();
+        assert_eq!(r.waterfall.compares.len(), 2);
+        assert_eq!(r.waterfall.reads.len(), 2);
+        assert_eq!(r.waterfall.loads.len(), 2);
+    }
+
+    #[test]
+    fn kept_per_lane_descriptor_waterfall_is_proven() {
+        // Same as WATERFALL_JOINED_WAVE32, but both arms load from offset 0x0
+        // so `lane_copies` recognises the descriptor as uniform while the
+        // redundant waterfall loop is still proven and eliminated.
+        let mut words = WATERFALL_JOINED_WAVE32.to_vec();
+        let second_off = word_at(&words, 0xFA00_0020);
+        words[second_off] = 0xFA00_0000;
+        let r = waterfall(&words, false).unwrap();
+        assert!(!r.lane_copied.is_empty());
+        assert_eq!(r.waterfall.compares.len(), 4);
+        assert_eq!(r.waterfall.reads.len(), 8);
+    }
+
+    #[test]
+    fn movrel_m0_waterfall_is_proven() {
+        let words: &[u32] = &[
+            0x360E_0081, // v_and_b32 v7, 1, v0
+            0xBE97_037E, // s_mov_b32 s23, exec_lo
+            0x7E28_0507, // L: v_readfirstlane_b32 s20, v7
+            0x7D84_0E14, //    v_cmp_eq_u32 vcc_lo, s20, v7
+            0xBE95_3C6A, //    s_and_saveexec_b32 s21, vcc_lo
+            0xBEFC_0314, //    s_mov_b32 m0, s20
+            0x7E18_8704, //    v_movrels_b32 v12, v4
+            0x897E_157E, //    s_xor_b32 exec_lo, exec_lo, s21
+            0xBF89_FFF9, //    s_cbranch_execnz L (-7 dwords)
+            0xBEFE_0317, // s_mov_b32 exec_lo, s23
+            0xBF81_0000, // s_endpgm
+        ];
+        let r = waterfall(words, false).unwrap();
+        assert_eq!(r.waterfall.compares.len(), 1);
+        assert_eq!(r.waterfall.reads.len(), 1);
+    }
+
+    #[test]
+    fn empty_console_waterfall_is_proven_and_readlane_is_not() {
+        let empty: &[u32] = &[
+            0x360E_0081, // v_and_b32 v7, 1, v0
+            0xBE97_037E, // s_mov_b32 s23, exec_lo
+            0xBE95_037E, // s_mov_b32 s21, exec_lo
+            0x7E28_0507, // L: v_readfirstlane_b32 s20, v7
+            0x7DA4_0E14, //    v_cmpx_eq_u32 exec_lo, s20, v7
+            0xBE95_4715, //    s_andn2_wrexec_b32 s21, s21
+            0xBF89_FFFC, //    s_cbranch_execnz L (-4 dwords)
+            0xBEFE_0317, // s_mov_b32 exec_lo, s23
+            0xBF81_0000, // s_endpgm
+        ];
+        let r = waterfall(empty, false).unwrap();
+        assert_eq!(r.waterfall.compares.len(), 1);
+        assert_eq!(r.waterfall.reads.len(), 1);
+
+        // A dynamic-lane `v_readlane_b32` waterfall must NOT be falsely proven.
+        let readlane: &[u32] = &[
+            0x360E_0081, // v_and_b32 v7, 1, v0
+            0xBE97_037E, // s_mov_b32 s23, exec_lo
+            0xBE95_037E, // s_mov_b32 s21, exec_lo
+            0x7E28_0507, // L: v_readfirstlane_b32 s20, v7
+            0x7DA4_0E14, //    v_cmpx_eq_u32 exec_lo, s20, v7
+            0xD760_0016,
+            0x0000_2901, //    v_readlane_b32 s22, v1, s20
+            0x7E18_0216, //    v_mov_b32 v12, s22
+            0xBE95_4715, //    s_andn2_wrexec_b32 s21, s21
+            0xBF89_FFF9, //    s_cbranch_execnz L (-7 dwords)
+            0xBEFE_0317, // s_mov_b32 exec_lo, s23
+            0xBF81_0000, // s_endpgm
+        ];
+        let r2 = waterfall(readlane, false).unwrap();
+        assert!(r2.waterfall.compares.is_empty(), "{:?}", r2.waterfall);
     }
 }

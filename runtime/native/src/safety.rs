@@ -92,36 +92,68 @@ struct ProcessMemoryCountersEx {
 
 const JOB_MEMORY_LIMIT_BYTES: usize = 32usize * 1024 * 1024 * 1024;
 const TIGHT_PAGEFILE_WARN_BYTES: u64 = 1536u64 * 1024 * 1024;
+/// Available physical RAM threshold (2.0 GiB) separating genuine physical+commit starvation from
+/// Windows' lazy system-managed pagefile steady state. When `AvailPhys >= 2.0 GiB` (e.g. a 64 GiB
+/// Strix Halo APU with 32 GiB carved to VRAM, leaving 8–10 GiB free physical RAM while
+/// `AvailPageFile` settles at 288–505 MiB with zero allocation failures), Windows intentionally
+/// holds `pagefile.sys` until commit actually presses near zero; only extreme exhaustion
+/// (`< 128 MiB` for 4.0s or `< 64 MiB` for 1.5s) indicates an unexpandable fixed/full-disk limit.
+const AMPLE_PHYS_FOR_PAGEFILE_BYTES: u64 = 2u64 * 1024 * 1024 * 1024;
 const MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES: u64 = 512u64 * 1024 * 1024;
 const MIN_AVAIL_PAGEFILE_CRITICAL_BYTES: u64 = 256u64 * 1024 * 1024;
+const MIN_AVAIL_PAGEFILE_AMPLE_PHYS_EMERGENCY_BYTES: u64 = 128u64 * 1024 * 1024;
+const MIN_AVAIL_PAGEFILE_AMPLE_PHYS_CRITICAL_BYTES: u64 = 64u64 * 1024 * 1024;
+/// Commit-limit growth step (+64 MiB) proving Windows just auto-expanded `pagefile.sys`.
+const PAGEFILE_GROWTH_RESET_BYTES: u64 = 64u64 * 1024 * 1024;
 const COMFORTABLE_PAGEFILE_BYTES: u64 = 4u64 * 1024 * 1024 * 1024;
 const LOW_PHYS_EMERGENCY_BYTES: u64 = 256u64 * 1024 * 1024;
 const LOW_PHYS_DEEP_EMERGENCY_BYTES: u64 = 128u64 * 1024 * 1024;
 
-/// Evaluates host commit/pagefile exhaustion while giving Windows Memory Manager time to
-/// auto-expand a system-managed `pagefile.sys` on 16 GiB PCs (where `ullAvailPageFile` only
-/// reflects the *current* commit limit and routinely dips to ~1.0–1.5 GiB right before Windows
-/// grows the pagefile, even with >5 GiB free physical RAM):
-/// - Critical tier (`< 256 MiB` available commit): trips after `1.5 s` (`3` ticks @ 500 ms).
-/// - Sustained emergency tier (`< 512 MiB` available commit): trips after `4.0 s` (`8` ticks @ 500 ms),
-///   proving Windows could not expand the pagefile (e.g. small fixed pagefile or full system drive).
-/// - `>= 512 MiB` available commit: never trips (pressure monitor & PSO prewarm throttle handle
-///   headroom between `512 MiB` and `2.0 GiB` gracefully without killing the game).
+/// Evaluates host commit/pagefile exhaustion while distinguishing genuine exhaustion from Windows'
+/// lazy system-managed `pagefile.sys` expansion:
+/// - If `total_pagefile` just grew by `>= 64 MiB` since the prior tick, Windows actively expanded
+///   the pagefile: reset streaks immediately so staged expansion is never interrupted mid-grow.
+/// - When physical RAM is genuinely tight (`avail_phys < 2.0 GiB`):
+///     * Critical tier (`< 256 MiB` available commit): trips after `1.5 s` (`3` ticks @ 500 ms).
+///     * Sustained emergency tier (`< 512 MiB` available commit): trips after `4.0 s` (`8` ticks).
+/// - When physical RAM is ample (`avail_phys >= 2.0 GiB`), Windows commonly settles at 256–512 MiB
+///   free commit in steady state without expanding `pagefile.sys` and with zero allocation errors:
+///     * Critical tier (`< 64 MiB` available commit): trips after `1.5 s` (`3` ticks @ 500 ms).
+///     * Sustained emergency tier (`< 128 MiB` available commit): trips after `4.0 s` (`8` ticks),
+///       releasing the 128 MiB `OOM_BALLAST` cleanly before OS commit hits 0 on fixed/full-disk PCs.
 pub(crate) fn eval_pagefile_emergency(
+    avail_phys: u64,
     avail_pagefile: u64,
     total_pagefile: u64,
+    prev_total_pagefile: u64,
     prev_low_streak: u32,
     prev_crit_streak: u32,
 ) -> (u32, u32, bool) {
     if total_pagefile == 0 {
         return (0, 0, false);
     }
-    let next_low = if avail_pagefile < MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES {
+    if prev_total_pagefile > 0
+        && total_pagefile >= prev_total_pagefile.saturating_add(PAGEFILE_GROWTH_RESET_BYTES)
+    {
+        return (0, 0, false);
+    }
+    let (low_floor, crit_floor) = if avail_phys >= AMPLE_PHYS_FOR_PAGEFILE_BYTES {
+        (
+            MIN_AVAIL_PAGEFILE_AMPLE_PHYS_EMERGENCY_BYTES,
+            MIN_AVAIL_PAGEFILE_AMPLE_PHYS_CRITICAL_BYTES,
+        )
+    } else {
+        (
+            MIN_AVAIL_PAGEFILE_EMERGENCY_BYTES,
+            MIN_AVAIL_PAGEFILE_CRITICAL_BYTES,
+        )
+    };
+    let next_low = if avail_pagefile < low_floor {
         prev_low_streak.saturating_add(1)
     } else {
         0
     };
-    let next_crit = if avail_pagefile < MIN_AVAIL_PAGEFILE_CRITICAL_BYTES {
+    let next_crit = if avail_pagefile < crit_floor {
         prev_crit_streak.saturating_add(1)
     } else {
         0
@@ -2270,6 +2302,7 @@ fn spawn_watchdog_thread() {
             let low_phys_streak = AtomicU32::new(0);
             let low_pf_streak = AtomicU32::new(0);
             let crit_pf_streak = AtomicU32::new(0);
+            let mut prev_total_pf: u64 = 0;
             let mut last_pf_warn_ms: u64 = 0;
             let mut last_slow_log_frame: u64 = 0;
             let mut last_slow_log_ms: u64 = 0;
@@ -2613,11 +2646,16 @@ fn spawn_watchdog_thread() {
                         let explicit_trip = explicit_min_free_ram_bytes()
                             .is_some_and(|floor| ms.ullAvailPhys < floor);
                         let (next_pf_low, next_pf_crit, pf_trip) = eval_pagefile_emergency(
+                            ms.ullAvailPhys,
                             ms.ullAvailPageFile,
                             ms.ullTotalPageFile,
+                            prev_total_pf,
                             low_pf_streak.load(Ordering::Relaxed),
                             crit_pf_streak.load(Ordering::Relaxed),
                         );
+                        if ms.ullTotalPageFile > 0 {
+                            prev_total_pf = ms.ullTotalPageFile;
+                        }
                         low_pf_streak.store(next_pf_low, Ordering::Relaxed);
                         crit_pf_streak.store(next_pf_crit, Ordering::Relaxed);
                         if ms.ullTotalPageFile > 0
@@ -2626,8 +2664,13 @@ fn spawn_watchdog_thread() {
                                 || now_ms.saturating_sub(last_pf_warn_ms) >= 10_000)
                         {
                             last_pf_warn_ms = now_ms.max(1);
+                            let floor_desc = if ms.ullAvailPhys >= AMPLE_PHYS_FOR_PAGEFILE_BYTES {
+                                "<128 MiB x 4.0s or <64 MiB x 1.5s (ample phys)"
+                            } else {
+                                "<512 MiB x 4.0s or <256 MiB x 1.5s (tight phys)"
+                            };
                             log_line(&format!(
-                                "WARN: host commit headroom tight: AvailPageFile={:.2}/{:.2} GiB AvailPhys={:.2} GiB pf_streak=({next_pf_low}/{next_pf_crit}) — waiting for Windows pagefile expansion / native trim (hard floor: <512 MiB x 4.0s or <256 MiB x 1.5s)",
+                                "WARN: host commit headroom tight: AvailPageFile={:.2}/{:.2} GiB AvailPhys={:.2} GiB pf_streak=({next_pf_low}/{next_pf_crit}) — waiting for Windows pagefile expansion / native trim (hard floor: {floor_desc})",
                                 ms.ullAvailPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
                                 ms.ullTotalPageFile as f64 / (1024.0 * 1024.0 * 1024.0),
                                 ms.ullAvailPhys as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -2910,6 +2953,7 @@ fn spawn_prewarm_watchdog() {
             let mut low_phys_streak = 0u32;
             let mut low_pf_streak = 0u32;
             let mut crit_pf_streak = 0u32;
+            let mut prev_total_pf = 0u64;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if WATCHDOG_EXITING.load(Ordering::Acquire) {
@@ -2930,11 +2974,16 @@ fn spawn_prewarm_watchdog() {
                 ms.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
                 if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
                     let (next_pf_low, next_pf_crit, pf_trip) = eval_pagefile_emergency(
+                        ms.ullAvailPhys,
                         ms.ullAvailPageFile,
                         ms.ullTotalPageFile,
+                        prev_total_pf,
                         low_pf_streak,
                         crit_pf_streak,
                     );
+                    if ms.ullTotalPageFile > 0 {
+                        prev_total_pf = ms.ullTotalPageFile;
+                    }
                     low_pf_streak = next_pf_low;
                     crit_pf_streak = next_pf_crit;
                     let explicit_trip = explicit_floor.is_some_and(|f| ms.ullAvailPhys < f);
@@ -3342,55 +3391,137 @@ mod tests {
         let gib = 1024u64 * 1024 * 1024;
         let mib = 1024u64 * 1024;
         let total_pf_16g = 24 * gib;
+        let total_pf_apu = 42 * gib;
+        let ample_phys = 9 * gib;
+        let tight_phys = 1500 * mib; // < 2.0 GiB
 
-        // Exact player crash reproduction (16 GB RAM, 5.23 GiB free phys, 1.39 GiB free commit
-        // right before Windows auto-expands pagefile.sys): MUST NOT trip even across 100 ticks.
+        // 1. Exact Strix Halo 64 GiB APU player crash reproduction (8.2-9.8 GiB free phys RAM,
+        //    Windows system-managed pagefile settling at 288-505 MiB free commit in steady state):
+        //    MUST NEVER trip even across 100 ticks!
         let (mut low, mut crit) = (0u32, 0u32);
+        for avail_pf in [505 * mib, 484 * mib, 460 * mib, 390 * mib, 343 * mib, 288 * mib, 140 * mib] {
+            for _ in 0..20 {
+                let (nl, nc, trip) = eval_pagefile_emergency(
+                    ample_phys,
+                    avail_pf,
+                    total_pf_apu,
+                    total_pf_apu,
+                    low,
+                    crit,
+                );
+                assert!(!trip, "must not false-trip at avail_pf={} MiB with 9 GiB free phys", avail_pf / mib);
+                assert_eq!((nl, nc), (0, 0));
+                low = nl;
+                crit = nc;
+            }
+        }
+
+        // 2. Exact 16 GB RAM startup reproduction (5.23 GiB free phys, 1.39 GiB free commit):
+        //    MUST NOT trip even across 100 ticks.
+        (low, crit) = (0, 0);
         for _ in 0..100 {
-            let (nl, nc, trip) = eval_pagefile_emergency(1423 * mib, total_pf_16g, low, crit);
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                5355 * mib,
+                1423 * mib,
+                total_pf_16g,
+                total_pf_16g,
+                low,
+                crit,
+            );
             assert!(!trip);
             assert_eq!((nl, nc), (0, 0));
             low = nl;
             crit = nc;
         }
-        // Transient dip to 384 MiB during Windows pagefile expansion (5 ticks = 2.5s), then recovery.
+
+        // 3. Genuine fixed-pagefile / full-disk exhaustion WITH ample physical RAM (9 GiB free):
+        //    - < 128 MiB sustained for 4.0s (8 ticks) MUST trip.
+        (low, crit) = (0, 0);
+        for tick in 1..=8 {
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                ample_phys,
+                100 * mib,
+                total_pf_apu,
+                total_pf_apu,
+                low,
+                crit,
+            );
+            assert_eq!((nl, nc, trip), (tick, 0, tick == 8));
+            low = nl;
+            crit = nc;
+        }
+        //    - < 64 MiB critical (including literal 0 B remaining) trips fast in 1.5s (3 ticks).
+        (low, crit) = (0, 0);
+        for tick in 1..=3 {
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                ample_phys,
+                if tick == 3 { 0 } else { 48 * mib },
+                total_pf_apu,
+                total_pf_apu,
+                low,
+                crit,
+            );
+            assert_eq!((nl, nc, trip), (tick, tick, tick == 3));
+            low = nl;
+            crit = nc;
+        }
+
+        // 4. Active Windows staged pagefile expansion (+1 GiB commit limit) MUST reset streaks!
+        assert_eq!(
+            eval_pagefile_emergency(tight_phys, 200 * mib, 41 * gib, 40 * gib, 7, 2),
+            (0, 0, false)
+        );
+
+        // 5. Genuine tight physical RAM (< 2.0 GiB) + tight pagefile keeps strict 512 / 256 MiB:
+        //    - Transient dip to 384 MiB during expansion (5 ticks = 2.5s), then recovery.
+        (low, crit) = (0, 0);
         for expected in 1..=5 {
-            let (nl, nc, trip) = eval_pagefile_emergency(384 * mib, total_pf_16g, low, crit);
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                tight_phys,
+                384 * mib,
+                total_pf_16g,
+                total_pf_16g,
+                low,
+                crit,
+            );
             assert_eq!((nl, nc, trip), (expected, 0, false));
             low = nl;
             crit = nc;
         }
         assert_eq!(
-            eval_pagefile_emergency(2 * gib, 32 * gib, low, crit),
+            eval_pagefile_emergency(tight_phys, 2 * gib, 32 * gib, total_pf_16g, low, crit),
             (0, 0, false)
         );
-        // Sustained fixed-pagefile exhaustion (< 512 MiB for 4.0s = 8 ticks @ 500ms) MUST trip.
-        low = 0;
-        crit = 0;
+        //    - Sustained < 512 MiB for 4.0s (8 ticks) MUST trip.
+        (low, crit) = (0, 0);
         for tick in 1..=8 {
-            let (nl, nc, trip) = eval_pagefile_emergency(400 * mib, total_pf_16g, low, crit);
+            let (nl, nc, trip) = eval_pagefile_emergency(
+                tight_phys,
+                400 * mib,
+                total_pf_16g,
+                total_pf_16g,
+                low,
+                crit,
+            );
             assert_eq!((nl, nc, trip), (tick, 0, tick == 8));
             low = nl;
             crit = nc;
         }
-        // Critical commit exhaustion (< 256 MiB for 1.5s = 3 ticks @ 500ms) MUST trip fast,
-        // while surviving a 2-tick (1.0s) transient allocation spike.
-        low = 0;
-        crit = 0;
+        //    - Critical < 256 MiB for 1.5s (3 ticks) MUST trip fast while surviving 1.0s spike.
         assert_eq!(
-            eval_pagefile_emergency(200 * mib, total_pf_16g, low, crit),
+            eval_pagefile_emergency(tight_phys, 200 * mib, total_pf_16g, total_pf_16g, 0, 0),
             (1, 1, false)
         );
         assert_eq!(
-            eval_pagefile_emergency(200 * mib, total_pf_16g, 1, 1),
+            eval_pagefile_emergency(tight_phys, 200 * mib, total_pf_16g, total_pf_16g, 1, 1),
             (2, 2, false)
         );
         assert_eq!(
-            eval_pagefile_emergency(200 * mib, total_pf_16g, 2, 2),
+            eval_pagefile_emergency(tight_phys, 200 * mib, total_pf_16g, total_pf_16g, 2, 2),
             (3, 3, true)
         );
-        // Zero total_pagefile (failed/unpopulated struct) must not spuriously trip.
-        assert_eq!(eval_pagefile_emergency(0, 0, 7, 2), (0, 0, false));
+        // 6. Zero total_pagefile (failed/unpopulated struct) must not spuriously trip.
+        assert_eq!(eval_pagefile_emergency(0, 0, 0, 0, 7, 2), (0, 0, false));
     }
 
     #[test]

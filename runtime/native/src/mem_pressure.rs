@@ -181,14 +181,31 @@ pub fn is_local_vram_tight() -> bool {
 pub const SYS_RAM_TIGHT_PHYS_BYTES: u64 = 4_608 * MIB;
 pub const SYS_RAM_HOLD_TIGHT_PHYS_BYTES: u64 = 5_120 * MIB;
 
-/// Pure evaluator for genuine host physical RAM tightness (`avail_phys < 4.5 GiB`).
+/// Extreme OS commit exhaustion backstop floors consulted even when `avail_phys >= 4.5 GiB`
+/// (e.g. fixed/disabled pagefile or full system drive where Windows cannot expand `pagefile.sys`).
+/// Normal Windows system-managed pagefile steady states (`>= 384 MiB`, including Round 21's
+/// 800–1400 MiB and Strix Halo's 390–505 MiB steady state) stay completely `Normal` with zero
+/// cache churn; only when commit drops dangerously close to the `< 128 MiB` hard RAM breaker do
+/// we progressively shed idle VRAM heaps (`< 384 MiB` Moderate) and host-RAM caches (`< 256 MiB`
+/// High / `< 192 MiB` Critical) to save the process before hitting `host_ram_breaker`.
+pub const EXTREME_COMMIT_MODERATE_BYTES: u64 = 384 * MIB;
+pub const EXTREME_COMMIT_HOLD_MODERATE_BYTES: u64 = 512 * MIB;
+pub const EXTREME_COMMIT_HIGH_BYTES: u64 = 256 * MIB;
+pub const EXTREME_COMMIT_HOLD_HIGH_BYTES: u64 = 384 * MIB;
+pub const EXTREME_COMMIT_CRITICAL_BYTES: u64 = 192 * MIB;
+pub const EXTREME_COMMIT_HOLD_CRITICAL_BYTES: u64 = 256 * MIB;
+
+/// Pure evaluator for genuine host physical RAM tightness (`avail_phys < 4.5 GiB`) or extreme OS
+/// commit cliff (`avail_pagefile < 256 MiB`, right ahead of the `< 128 MiB` hard RAM breaker).
 /// Host-RAM-only caches (`PsoLru`, `dxr_geom_sidecar` predecode, `dxr` standby LRU, `vmem` warm
 /// page cache, `cmdlist` allocator spares, background PSO workers) are ONLY shed on
-/// `Moderate`/`High`/`Critical` when this returns `true`, preventing VRAM-only `Critical` from
-/// wiping host-RAM caches on systems with 10+ GiB of free physical RAM.
+/// `Moderate`/`High`/`Critical` when this returns `true`, preventing VRAM-only `Critical` or
+/// normal Windows pagefile dips (`>= 256 MiB`) from wiping host-RAM caches on systems with ample
+/// free physical RAM.
 #[inline]
-pub fn is_sys_ram_tight_eval(avail_phys: u64, _avail_pagefile: u64) -> bool {
-    avail_phys > 0 && avail_phys < SYS_RAM_TIGHT_PHYS_BYTES
+pub fn is_sys_ram_tight_eval(avail_phys: u64, avail_pagefile: u64) -> bool {
+    (avail_phys > 0 && avail_phys < SYS_RAM_TIGHT_PHYS_BYTES)
+        || (avail_pagefile > 0 && avail_pagefile < EXTREME_COMMIT_HIGH_BYTES)
 }
 
 #[inline]
@@ -677,6 +694,7 @@ pub fn classify_pressure_full(
         dedicated_vram,
         diag_budget_cap,
     );
+    let phys_ram_tight = avail_phys > 0 && avail_phys < SYS_RAM_TIGHT_PHYS_BYTES;
     let sys_ram_tight = is_sys_ram_tight_eval(avail_phys, avail_pagefile);
     let phys_ram_hold_tight = avail_phys > 0 && avail_phys < SYS_RAM_HOLD_TIGHT_PHYS_BYTES;
     let vram_tight = eff_budget > 0
@@ -715,12 +733,14 @@ pub fn classify_pressure_full(
     //             OR nonlocal >= 4096 MiB
     let raw = if vram_pct >= 97
         || (avail_phys > 0 && avail_phys < 1024 * MIB)
-        || (sys_ram_tight && avail_pagefile > 0 && avail_pagefile < 1024 * MIB)
+        || (phys_ram_tight && avail_pagefile > 0 && avail_pagefile < 1024 * MIB)
+        || (avail_pagefile > 0 && avail_pagefile < EXTREME_COMMIT_CRITICAL_BYTES)
     {
         PressureLevel::Critical
     } else if vram_high
         || (avail_phys > 0 && avail_phys < 1800 * MIB)
-        || (sys_ram_tight && avail_pagefile > 0 && avail_pagefile < 1536 * MIB)
+        || (phys_ram_tight && avail_pagefile > 0 && avail_pagefile < 1536 * MIB)
+        || (avail_pagefile > 0 && avail_pagefile < EXTREME_COMMIT_HIGH_BYTES)
         || vram_high_nonlocal
         || (avail_phys > 0 && avail_phys < 4096 * MIB && nonlocal_usage >= 2816 * MIB)
         || nonlocal_usage >= 5120 * MIB
@@ -728,7 +748,8 @@ pub fn classify_pressure_full(
         PressureLevel::High
     } else if vram_moderate
         || (avail_phys > 0 && avail_phys < 3072 * MIB)
-        || (sys_ram_tight && avail_pagefile > 0 && avail_pagefile < 2048 * MIB)
+        || (phys_ram_tight && avail_pagefile > 0 && avail_pagefile < 2048 * MIB)
+        || (avail_pagefile > 0 && avail_pagefile < EXTREME_COMMIT_MODERATE_BYTES)
         || (vram_tight && nonlocal_usage >= 1600 * MIB)
         || (avail_phys > 0 && avail_phys < 4608 * MIB && nonlocal_usage >= 2560 * MIB)
         || nonlocal_usage >= 4096 * MIB
@@ -757,16 +778,19 @@ pub fn classify_pressure_full(
         && (vram_pct >= 81 || (vram_pct >= 71 && vram_free < VRAM_HOLD_HEADROOM_BYTES));
     let hold_critical = vram_pct >= 93
         || (avail_phys > 0 && avail_phys < 1280 * MIB)
-        || (phys_ram_hold_tight && avail_pagefile > 0 && avail_pagefile < 1280 * MIB);
+        || (phys_ram_hold_tight && avail_pagefile > 0 && avail_pagefile < 1280 * MIB)
+        || (avail_pagefile > 0 && avail_pagefile < EXTREME_COMMIT_HOLD_CRITICAL_BYTES);
     let hold_high = vram_hold_high
         || (avail_phys > 0 && avail_phys < 2048 * MIB)
         || (phys_ram_hold_tight && avail_pagefile > 0 && avail_pagefile < 1792 * MIB)
+        || (avail_pagefile > 0 && avail_pagefile < EXTREME_COMMIT_HOLD_HIGH_BYTES)
         || vram_hold_high_nonlocal
         || (avail_phys > 0 && avail_phys < 4608 * MIB && nonlocal_usage >= 2560 * MIB)
         || nonlocal_usage >= 4608 * MIB;
     let hold_moderate = vram_hold_moderate
         || (avail_phys > 0 && avail_phys < 3328 * MIB)
         || (phys_ram_hold_tight && avail_pagefile > 0 && avail_pagefile < 2304 * MIB)
+        || (avail_pagefile > 0 && avail_pagefile < EXTREME_COMMIT_HOLD_MODERATE_BYTES)
         || (vram_hold_tight && nonlocal_usage >= 1344 * MIB)
         || (avail_phys > 0 && avail_phys < 5120 * MIB && nonlocal_usage >= 2304 * MIB)
         || nonlocal_usage >= 3584 * MIB;
@@ -939,6 +963,9 @@ pub fn poll_and_trim(frame: u64) {
         LAST_AVAIL_PAGEFILE.store(avail_pf, Ordering::Relaxed);
         LAST_TOTAL_PAGEFILE.store(total_pf, Ordering::Relaxed);
     }
+    // Preserve `0 = unknown` sentinel when `total_pf == 0`, while ensuring a genuine `0 B`
+    // remaining commit (when `total_pf > 0`) still triggers the extreme commit backstop.
+    let eff_avail_pf = if total_pf > 0 { avail_pf.max(1) } else { 0 };
 
     let prev = level();
     let diag_cap = diag_pressure_budget_bytes();
@@ -948,13 +975,13 @@ pub fn poll_and_trim(frame: u64) {
         dedicated_vram,
         nl_usage,
         avail_phys,
-        avail_pf,
+        eff_avail_pf,
         diag_cap,
         prev,
     );
     let eff_b = effective_vram_budget(loc_budget, diag_cap);
     let vram_tight = is_local_vram_tight_with_phys_eval(loc_usage, loc_budget, dedicated_vram, diag_cap);
-    let sys_ram_tight = is_sys_ram_tight_eval(avail_phys, avail_pf);
+    let sys_ram_tight = is_sys_ram_tight_eval(avail_phys, eff_avail_pf);
     let mut up_s = UPGRADE_MODERATE_STREAK.load(Ordering::Relaxed);
     let mut dn_s = DOWNGRADE_STREAK.load(Ordering::Relaxed);
     let next = step_pressure_transition(prev, cand, vram_tight, &mut up_s, &mut dn_s);
@@ -1845,6 +1872,47 @@ mod tests {
                 PressureLevel::Normal
             ),
             PressureLevel::Critical
+        );
+
+        // (5) Extreme commit cliff backstop even when `avail_phys` is ample (9 GiB free, e.g.
+        //     fixed/unexpandable pagefile):
+        //     - 450 MiB steady state: stays Normal, `sys_ram_tight == false` (zero cache churn).
+        //     - 320 MiB (< 384 MiB): gently enters Moderate (`sys_ram_tight == false`, idle VRAM only).
+        //     - 220 MiB (< 256 MiB): enters High + `sys_ram_tight == true` (proactive commit trim
+        //       well ahead of the < 128 MiB hard RAM breaker).
+        //     - 160 MiB (< 192 MiB): enters Critical + `sys_ram_tight == true`.
+        //     - Hysteresis steps back down cleanly past 256 / 384 / 512 MiB.
+        assert!(!is_sys_ram_tight_eval(9_216 * MIB, 450 * MIB));
+        assert_eq!(
+            classify_pressure_full(12_000 * MIB, 48_000 * MIB, 32_590 * MIB, 0, 9_216 * MIB, 450 * MIB, 0, PressureLevel::Normal),
+            PressureLevel::Normal
+        );
+        assert!(!is_sys_ram_tight_eval(9_216 * MIB, 320 * MIB));
+        assert_eq!(
+            classify_pressure_full(12_000 * MIB, 48_000 * MIB, 32_590 * MIB, 0, 9_216 * MIB, 320 * MIB, 0, PressureLevel::Normal),
+            PressureLevel::Moderate
+        );
+        assert!(is_sys_ram_tight_eval(9_216 * MIB, 220 * MIB));
+        assert_eq!(
+            classify_pressure_full(12_000 * MIB, 48_000 * MIB, 32_590 * MIB, 0, 9_216 * MIB, 220 * MIB, 0, PressureLevel::Moderate),
+            PressureLevel::High
+        );
+        assert!(is_sys_ram_tight_eval(9_216 * MIB, 160 * MIB));
+        assert_eq!(
+            classify_pressure_full(12_000 * MIB, 48_000 * MIB, 32_590 * MIB, 0, 9_216 * MIB, 160 * MIB, 0, PressureLevel::High),
+            PressureLevel::Critical
+        );
+        assert_eq!(
+            classify_pressure_full(12_000 * MIB, 48_000 * MIB, 32_590 * MIB, 0, 9_216 * MIB, 300 * MIB, 0, PressureLevel::Critical),
+            PressureLevel::High
+        );
+        assert_eq!(
+            classify_pressure_full(12_000 * MIB, 48_000 * MIB, 32_590 * MIB, 0, 9_216 * MIB, 450 * MIB, 0, PressureLevel::High),
+            PressureLevel::Moderate
+        );
+        assert_eq!(
+            classify_pressure_full(12_000 * MIB, 48_000 * MIB, 32_590 * MIB, 0, 9_216 * MIB, 600 * MIB, 0, PressureLevel::Moderate),
+            PressureLevel::Normal
         );
     }
 

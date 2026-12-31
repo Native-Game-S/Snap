@@ -2895,3 +2895,154 @@ flags_override = { fold_1d_x4 = false }
 pc_semantic_contract = "none"
 wave_policy = "no_wave_define"
 verify_gate = "nv_irradiance_cache"
+
+# --- Scattering & Volumetric Cloud Density Shadow Root-Cause Clean-Room HLSL ---
+# Eliminates FP32 raymarch stagnation (t_cur + dt == t_cur), NaN/2^24 infinite blur loops,
+# unbounded FP32 += 1.0f loops, 99-inst software rcp chains, and Wave32 2x loop bloat.
+
+[[shaders]]
+key = "13b910963264f58ace836be3422ad61c"
+name = "scattering_transmittance_system:CS_SkyRadianceCache_Camera_Gather_8421f5b6_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_sky_radiance_cache_camera_gather.hlsl"
+entry = "CS_SkyRadianceCache_Camera_Gather"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+[[shaders]]
+key = "b52b4f9452184b3bf83c99fe63a6e2f7"
+name = "scattering_transmittance_system:CS_DensityShadowBlur_H_12dd9302_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_density_shadow_blur.hlsl"
+entry = "CS_DensityShadowBlur"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["BLUR_VERTICAL=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+[[shaders]]
+key = "6744b93724f2023a866065d6a20363cf"
+name = "scattering_transmittance_system:CS_DensityShadowBlur_V_12dd9302_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_density_shadow_blur.hlsl"
+entry = "CS_DensityShadowBlur"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["BLUR_VERTICAL=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+[[shaders]]
+key = "3d552943ae06458a9245ac2bffd52d16"
+name = "scattering_transmittance_system:CS_DensityShadowMap_7a7c304b_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_density_shadow_map.hlsl"
+entry = "CS_DensityShadowMap"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["DSM_MODE=0"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+[[shaders]]
+key = "d10b930cff6771acd27c1b7f6018ccf4"
+name = "scattering_transmittance_system:CS_DensityShadowMapCheckerboard_7a7c304b_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_density_shadow_map.hlsl"
+entry = "CS_DensityShadowMap"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["DSM_MODE=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+[[shaders]]
+key = "4aac12dfe93f199d5ecb2cfb778e7114"
+name = "scattering_transmittance_system:CS_DensityShadowMapTimeSlice2x2_7a7c304b_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_density_shadow_map.hlsl"
+entry = "CS_DensityShadowMap"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["DSM_MODE=2"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+[[shaders]]
+key = "9492dd362cec1532b7f0867d6d730292"
+name = "scattering_transmittance_system:CS_DensityShadowMapTimeSlice4x4_7a7c304b_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_density_shadow_map.hlsl"
+entry = "CS_DensityShadowMap"
+stage = "CS"
+profile = "cs_6_6"
+defines = ["DSM_MODE=3"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
