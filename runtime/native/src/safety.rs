@@ -17,7 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -1107,6 +1107,238 @@ pub fn note_exec_cl() {
 #[inline]
 pub fn note_new_tex() {
     NEW_TEX_SINCE_PRESENT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub const CLEAN_EXIT_NONE: u8 = 0;
+pub const CLEAN_EXIT_WATCHDOG_MAX_SECONDS: u8 = 1;
+pub const CLEAN_EXIT_WINDOW_CLOSED: u8 = 2;
+
+static CLEAN_EXIT_REQUEST: AtomicU8 = AtomicU8::new(CLEAN_EXIT_NONE);
+static CLEAN_EXIT_CLAIMED: AtomicBool = AtomicBool::new(false);
+static MAX_SECONDS_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn request_frame_boundary_clean_exit(kind: u8) {
+    let _ = CLEAN_EXIT_REQUEST.compare_exchange(
+        CLEAN_EXIT_NONE,
+        kind,
+        Ordering::SeqCst,
+        Ordering::Acquire,
+    );
+}
+
+#[inline]
+pub fn pending_frame_boundary_clean_exit() -> u8 {
+    CLEAN_EXIT_REQUEST.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn try_claim_clean_exit() -> bool {
+    !CLEAN_EXIT_CLAIMED.swap(true, Ordering::SeqCst)
+}
+
+#[inline]
+pub fn is_clean_exit_claimed() -> bool {
+    CLEAN_EXIT_CLAIMED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn max_seconds_limit() -> Option<u64> {
+    let v = MAX_SECONDS_LIMIT.load(Ordering::Acquire);
+    (v > 0).then_some(v)
+}
+
+/// Parks a RAGE render/submission/worker thread once shutdown has frozen GPU submissions,
+/// preventing premature fence-wait returns from overwriting or freeing GPU-in-flight buffers
+/// while clean exit drains hardware queues and terminates the process.
+#[inline]
+pub fn park_if_submission_frozen() {
+    if is_submission_frozen() {
+        while is_submission_frozen() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Signals a final fence on every registered D3D12 command queue (under each queue's own lock,
+/// bounded) and waits up to `max_wait` total wall-clock time for all submitted GPU work to
+/// complete on hardware. Returns `true` ONLY when every registered queue drained cleanly on a
+/// healthy device (`GetDeviceRemovedReason() == S_OK`).
+///
+/// Must be called AFTER `freeze_submissions_for_clean_exit()` so no new work enters the queues.
+pub fn drain_all_registered_queues_bounded(reason: &str, max_wait: Duration) -> bool {
+    let t0 = Instant::now();
+    let Some(g) = crate::device::try_gpu() else {
+        return true;
+    };
+    if let Err(e) = unsafe { g.device.GetDeviceRemovedReason() } {
+        log_fatal_nonblocking(&format!(
+            "GPU_EXIT_DRAIN[{reason}]: idle=false dev_removed={:#010x} elapsed_ms={:.1}",
+            e.code().0 as u32,
+            t0.elapsed().as_secs_f64() * 1000.0
+        ));
+        return false;
+    }
+
+    let snapshot: Vec<(usize, String, ID3D12CommandQueue, ID3D12Fence)> = {
+        let Some(slots) = queue_registry().slots.try_lock_for(Duration::from_millis(250)) else {
+            log_fatal_nonblocking(&format!(
+                "GPU_EXIT_DRAIN[{reason}]: idle=false registry_lock_timeout=1 elapsed_ms={:.1}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            ));
+            return false;
+        };
+        slots
+            .iter()
+            .enumerate()
+            .map(|(i, q)| (i, q.name.clone(), q.queue.clone(), q.fence.clone()))
+            .collect()
+    };
+    let total = snapshot.len();
+    if total == 0 {
+        return true;
+    }
+
+    let mut targets: Vec<(String, ID3D12Fence, u64)> = Vec::with_capacity(total);
+    let mut lock_miss = 0usize;
+    let mut sig_err = 0usize;
+    for (slot_idx, name, queue, fence) in snapshot {
+        let Some(_ql) = g.try_lock_queue_for(&queue, Duration::from_millis(250)) else {
+            lock_miss += 1;
+            continue;
+        };
+        let next_fv = {
+            let Some(slots) = queue_registry().slots.try_lock_for(Duration::from_millis(100))
+            else {
+                lock_miss += 1;
+                continue;
+            };
+            let Some(q) = slots.get(slot_idx) else {
+                continue;
+            };
+            q.dirty_unflushed.store(false, Ordering::Release);
+            q.dirty_since_ms.store(0, Ordering::Release);
+            q.submitted.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        if unsafe { queue.Signal(&fence, next_fv) }.is_err() {
+            sig_err += 1;
+            continue;
+        }
+        targets.push((name, fence, next_fv));
+    }
+
+    let ev = unsafe {
+        windows_sys::Win32::System::Threading::CreateEventW(
+            std::ptr::null(),
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    let deadline = t0 + max_wait;
+    let mut drained = 0usize;
+    let mut dev_removed = false;
+    let mut stalled_names: Vec<String> = Vec::new();
+    for (name, fence, want) in targets {
+        let cur0 = unsafe { fence.GetCompletedValue() };
+        if cur0 == u64::MAX {
+            dev_removed = true;
+            stalled_names.push(format!("{name}(dev_rem)"));
+            continue;
+        }
+        if cur0 >= want {
+            drained += 1;
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            stalled_names.push(format!("{name}({cur0}/{want})"));
+            continue;
+        }
+        let rem_ms = (deadline - now).as_millis().clamp(1, u32::MAX as u128) as u32;
+        if !ev.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::System::Threading::ResetEvent(ev);
+                if fence
+                    .SetEventOnCompletion(want, windows::Win32::Foundation::HANDLE(ev))
+                    .is_ok()
+                {
+                    let _ = windows_sys::Win32::System::Threading::WaitForSingleObject(ev, rem_ms);
+                }
+            }
+        } else {
+            while Instant::now() < deadline {
+                let c = unsafe { fence.GetCompletedValue() };
+                if c == u64::MAX || c >= want {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let cur1 = unsafe { fence.GetCompletedValue() };
+        if cur1 == u64::MAX {
+            dev_removed = true;
+            stalled_names.push(format!("{name}(dev_rem)"));
+        } else if cur1 >= want {
+            drained += 1;
+        } else {
+            stalled_names.push(format!("{name}({cur1}/{want})"));
+        }
+    }
+    if !ev.is_null() {
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(ev);
+        }
+    }
+
+    let all_idle =
+        !dev_removed && lock_miss == 0 && sig_err == 0 && drained == total && stalled_names.is_empty();
+    let stalled_str = if stalled_names.is_empty() {
+        String::new()
+    } else {
+        format!(" stalled=[{}]", stalled_names.join(","))
+    };
+    log_fatal_nonblocking(&format!(
+        "GPU_EXIT_DRAIN[{reason}]: idle={all_idle} drained={drained}/{total} elapsed_ms={:.1} (lock_miss={lock_miss} sig_err={sig_err} dev_removed={dev_removed}){stalled_str}",
+        t0.elapsed().as_secs_f64() * 1000.0
+    ));
+    all_idle
+}
+
+/// Executes the unified `WATCHDOG_MAX_SECONDS` clean termination sequence, preferably handed off
+/// to the Present thread at an exact frame boundary (`on_present_thread = true`) so cross-queue
+/// `Wait`/`Signal` pairs are never split mid-frame and all GPU queues drain cleanly to idle.
+pub fn run_watchdog_max_seconds_clean_exit(lim: u64, on_present_thread: bool) -> ! {
+    WATCHDOG_EXITING.store(true, Ordering::SeqCst);
+    crate::osd::shutdown();
+    crate::present::drain_video_rec_on_exit();
+    freeze_submissions_for_clean_exit();
+    crate::stutter::flush_on_exit("WATCHDOG_MAX_SECONDS");
+    crate::user_mark::flush_on_exit("WATCHDOG_MAX_SECONDS");
+    crate::mem_stats::on_clean_exit_mem_stats("WATCHDOG_MAX_SECONDS");
+    crate::present::flush_platform_input_on_exit(4);
+    crate::present::dump_timing_frames_tsv_now();
+    let _ = crate::pipeline::flush_disk_cache_bounded(Duration::from_secs(2));
+    crate::pipeline::log_pso_and_com_exit_summary("WATCHDOG_MAX_SECONDS");
+    crate::profile::flush_report_on_exit("reached GTA6_MAX_SECONDS");
+    let (ws, pws, cm, pcm) = process_memory_mib();
+    let fg_tot = crate::pipeline::fg_fresh_pso_summary();
+    if crate::diag_hang::enabled() {
+        log_fatal_nonblocking(&format!(
+            "DIAG_HANG_FINAL_STATS (GTA6_MAX_SECONDS): {}",
+            crate::diag_hang::format_summary()
+        ));
+    }
+    log_fatal_nonblocking(&format!(
+        "WATCHDOG: reached GTA6_MAX_SECONDS={lim}s — clean termination (frame_boundary={on_present_thread}) | {fg_tot} | mem=(ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M)"
+    ));
+    crate::present::log_debug_error_summary("WATCHDOG_MAX_SECONDS");
+    crate::timer_res::shutdown("WATCHDOG_MAX_SECONDS", true);
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    #[allow(unreachable_code)]
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 pub fn is_submission_frozen() -> bool {
@@ -2289,6 +2521,9 @@ fn spawn_watchdog_thread() {
     let max_secs: Option<u64> = std::env::var("GTA6_MAX_SECONDS")
         .ok()
         .and_then(|s| s.trim().parse().ok());
+    if let Some(lim) = max_secs {
+        MAX_SECONDS_LIMIT.store(lim, Ordering::Release);
+    }
 
     // Thread 1: Lock-free, ZERO-COM hard watchdog (`GTA6_MAX_SECONDS`, `inside_present` 3s,
     // `gpu_wd_thread_blocked` 3s, `no_new_present_loading` 15s, RAM floor).
@@ -2310,32 +2545,31 @@ fn spawn_watchdog_thread() {
                 std::thread::sleep(Duration::from_millis(100));
                 let now_ms = start.elapsed().as_millis() as u64;
 
-                // 1. Hard duration cap
+                // 1. Hard duration cap: prefer handing off to the Present thread at a clean frame
+                //    boundary (so cross-queue Wait/Signal pairs are never cut mid-frame), falling
+                //    back to bounded direct teardown if Present is idle/loading/stalled > 1.5s.
                 if let Some(lim) = max_secs {
                     if now_ms >= lim * 1000 {
-                        freeze_submissions_for_clean_exit();
-                        crate::stutter::flush_on_exit("WATCHDOG_MAX_SECONDS");
-                        crate::user_mark::flush_on_exit("WATCHDOG_MAX_SECONDS");
-                        crate::mem_stats::on_clean_exit_mem_stats("WATCHDOG_MAX_SECONDS");
-                        crate::present::flush_platform_input_on_exit(4);
-                        crate::present::dump_timing_frames_tsv_now();
-                        let _ = crate::pipeline::flush_disk_cache_bounded(Duration::from_secs(2));
-                        crate::pipeline::log_pso_and_com_exit_summary("WATCHDOG_MAX_SECONDS");
-                        crate::profile::flush_report_on_exit("reached GTA6_MAX_SECONDS");
-                        let (ws, pws, cm, pcm) = process_memory_mib();
-                        let fg_tot = crate::pipeline::fg_fresh_pso_summary();
-                        if crate::diag_hang::enabled() {
-                            log_fatal_nonblocking(&format!(
-                                "DIAG_HANG_FINAL_STATS (GTA6_MAX_SECONDS): {}",
-                                crate::diag_hang::format_summary()
-                            ));
+                        WATCHDOG_EXITING.store(true, Ordering::SeqCst);
+                        crate::osd::shutdown();
+                        let pres_active = LAST_PRESENT_FRAME.load(Ordering::Acquire) > 0
+                            && IN_PRESENT_SINCE_MS.load(Ordering::Acquire) == 0;
+                        if pres_active {
+                            request_frame_boundary_clean_exit(CLEAN_EXIT_WATCHDOG_MAX_SECONDS);
+                            let handoff_deadline = Instant::now() + Duration::from_millis(1500);
+                            while !is_clean_exit_claimed() && Instant::now() < handoff_deadline {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
                         }
-                        log_fatal_nonblocking(&format!(
-                            "WATCHDOG: reached GTA6_MAX_SECONDS={lim}s — clean termination | {fg_tot} | mem=(ws={ws:.1}M peak_ws={pws:.1}M commit={cm:.1}M peak_commit={pcm:.1}M)"
-                        ));
-                        crate::present::log_debug_error_summary("WATCHDOG_MAX_SECONDS");
-                        crate::timer_res::shutdown("WATCHDOG_MAX_SECONDS", true);
-                        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+                        if try_claim_clean_exit() {
+                            run_watchdog_max_seconds_clean_exit(lim, false);
+                        } else {
+                            // Claimed by Present thread (or WM_DESTROY / PROF_AUTO_EXIT); allow
+                            // clean drain + flush to finish, with a hard 8s backstop.
+                            std::thread::sleep(Duration::from_secs(8));
+                            crate::timer_res::shutdown("WATCHDOG_MAX_SECONDS_BACKSTOP", false);
+                            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+                        }
                     }
                 }
 
@@ -3740,5 +3974,53 @@ mod tests {
         assert_eq!(f2[3], 500);
         // Future epoch not yet presented returns None
         assert_eq!(ring.lookup_at_or_newer(21), None);
+    }
+
+    #[test]
+    fn clean_exit_handoff_and_single_claim_semantics() {
+        use std::sync::atomic::Ordering;
+        use super::{
+            CLEAN_EXIT_CLAIMED, CLEAN_EXIT_NONE, CLEAN_EXIT_REQUEST,
+            CLEAN_EXIT_WATCHDOG_MAX_SECONDS, CLEAN_EXIT_WINDOW_CLOSED, is_clean_exit_claimed,
+            pending_frame_boundary_clean_exit, request_frame_boundary_clean_exit,
+            try_claim_clean_exit,
+        };
+        let prev_req = CLEAN_EXIT_REQUEST.swap(CLEAN_EXIT_NONE, Ordering::SeqCst);
+        let prev_clm = CLEAN_EXIT_CLAIMED.swap(false, Ordering::SeqCst);
+        struct Restore(u8, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CLEAN_EXIT_REQUEST.store(self.0, Ordering::SeqCst);
+                CLEAN_EXIT_CLAIMED.store(self.1, Ordering::SeqCst);
+            }
+        }
+        let _r = Restore(prev_req, prev_clm);
+
+        assert_eq!(pending_frame_boundary_clean_exit(), CLEAN_EXIT_NONE);
+        assert!(!is_clean_exit_claimed());
+
+        // First clean-exit request wins and is never overwritten by a later secondary request.
+        request_frame_boundary_clean_exit(CLEAN_EXIT_WATCHDOG_MAX_SECONDS);
+        request_frame_boundary_clean_exit(CLEAN_EXIT_WINDOW_CLOSED);
+        assert_eq!(
+            pending_frame_boundary_clean_exit(),
+            CLEAN_EXIT_WATCHDOG_MAX_SECONDS
+        );
+
+        // Exactly one thread can claim clean-exit execution.
+        assert!(try_claim_clean_exit());
+        assert!(is_clean_exit_claimed());
+        assert!(!try_claim_clean_exit());
+    }
+
+    #[test]
+    fn drain_all_registered_queues_without_device_is_idle() {
+        // Before NativeGpu initializes, draining returns true immediately without blocking.
+        if crate::device::try_gpu().is_none() {
+            assert!(super::drain_all_registered_queues_bounded(
+                "UNIT_TEST",
+                std::time::Duration::from_millis(50)
+            ));
+        }
     }
 }

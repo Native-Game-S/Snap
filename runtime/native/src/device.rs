@@ -91,6 +91,26 @@ impl NativeGpu {
             self.copy_queue_lock.try_lock()
         }
     }
+
+    #[inline]
+    pub fn try_lock_queue_for(
+        &self,
+        q: &ID3D12CommandQueue,
+        timeout: std::time::Duration,
+    ) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        let raw = q.as_raw();
+        if raw == self.direct_queue.as_raw() {
+            self.direct_queue_lock.try_lock_for(timeout)
+        } else if raw == self.upload_queue.as_raw() {
+            self.upload_queue_lock.try_lock_for(timeout)
+        } else if raw == self.tex_copy_queue.as_raw() {
+            self.tex_copy_queue_lock.try_lock_for(timeout)
+        } else if raw == self.compute_queue.as_raw() {
+            self.compute_queue_lock.try_lock_for(timeout)
+        } else {
+            self.copy_queue_lock.try_lock_for(timeout)
+        }
+    }
 }
 
 pub fn check_device_removed(hr: i32, ctx: &str) {

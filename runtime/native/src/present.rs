@@ -718,6 +718,21 @@ struct Anchor3dTracker {
 
 static ANCHOR_3D_TRACKER: OnceLock<Mutex<Anchor3dTracker>> = OnceLock::new();
 
+/// Pure helper deciding whether `SETTLE_AUTO_EXIT` / `ANCHOR_AUTO_EXIT` should defer to
+/// `profile.rs`. When `GTA6_PROFILE=1` and `GTA6_PROF_AUTO_EXIT=1`, `profile.rs` owns exit;
+/// when `GTA6_PROF_AUTO_EXIT=0`, defer ONLY until `profile_report.txt` has been written so
+/// `GTA6_EXIT_AFTER_SETTLE_SEC` still triggers clean frame-boundary exit instead of falling
+/// through to `GTA6_MAX_SECONDS`.
+#[inline]
+pub(crate) fn should_defer_auto_exit_to_profile(
+    prof_enabled: bool,
+    trace_mode: bool,
+    prof_auto_exit: bool,
+    report_written: bool,
+) -> bool {
+    prof_enabled && !trace_mode && (prof_auto_exit || !report_written)
+}
+
 fn record_and_maybe_exit_anchor_3d(frame: u64, wf_cur: u64, rt_disp_now: u64, rtas_now: u64) {
     if wf_cur == 0 {
         return;
@@ -746,7 +761,19 @@ fn record_and_maybe_exit_anchor_3d(frame: u64, wf_cur: u64, rt_disp_now: u64, rt
         secs_since_teleport_settled(),
         teleport_settled_anc_sec(),
     ) {
-        if (!crate::profile::enabled() || crate::profile::trace_mode()) && t_settle >= exit_settle {
+        let prof_defers_exit = should_defer_auto_exit_to_profile(
+            crate::profile::enabled(),
+            crate::profile::trace_mode(),
+            crate::profile::auto_exit_enabled(),
+            crate::profile::report_written(),
+        );
+        if !prof_defers_exit && t_settle >= exit_settle {
+            safety::mark_clean_exit();
+            if !safety::try_claim_clean_exit() {
+                drop(tr);
+                return;
+            }
+            crate::osd::shutdown();
             let (off_s, dur_s) = prof_after_settle_cfg().unwrap_or((2.0, 30.0));
             let w0 = settle_anc + off_s;
             let w1 = w0 + dur_s;
@@ -836,9 +863,21 @@ fn record_and_maybe_exit_anchor_3d(frame: u64, wf_cur: u64, rt_disp_now: u64, rt
     let Some(exit_sec) = anchor_exit_sec() else {
         return;
     };
-    if (crate::profile::enabled() && !crate::profile::trace_mode()) || t_anc < exit_sec {
+    let prof_defers_exit = should_defer_auto_exit_to_profile(
+        crate::profile::enabled(),
+        crate::profile::trace_mode(),
+        crate::profile::auto_exit_enabled(),
+        crate::profile::report_written(),
+    );
+    if prof_defers_exit || t_anc < exit_sec {
         return;
     }
+    safety::mark_clean_exit();
+    if !safety::try_claim_clean_exit() {
+        drop(tr);
+        return;
+    }
+    crate::osd::shutdown();
 
     let rt_disp_3d = rt_disp_now.saturating_sub(tr.rt_dispatches_at_anchor);
     let rtas_3d = rtas_now.saturating_sub(tr.rtas_builds_at_anchor);
@@ -2861,32 +2900,49 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
         WM_CLOSE => {
             safety::mark_clean_exit();
             unsafe { apply_mouse_capture_on_wnd_thread(hwnd, false, CAP_REASON_EXIT, false) };
-            safety::log_line("NativeSingleWindow: WM_CLOSE received — destroying window");
+            crate::osd::shutdown();
+            crate::keybind_hud::shutdown();
+            safety::log_line("NativeSingleWindow: WM_CLOSE received — requesting clean frame-boundary exit");
+            if current_frame() > 0 {
+                safety::request_frame_boundary_clean_exit(safety::CLEAN_EXIT_WINDOW_CLOSED);
+                let deadline = Instant::now() + std::time::Duration::from_millis(1000);
+                while !safety::is_clean_exit_claimed() && Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if safety::is_clean_exit_claimed() {
+                    // Present thread is running clean GPU drain + ExitProcess(0) while HWND stays alive.
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                    unsafe { ExitProcess(0) };
+                }
+            }
+            safety::log_line("NativeSingleWindow: WM_CLOSE fallback — destroying window");
             unsafe { DestroyWindow(hwnd) };
             return 0;
         }
         WM_DESTROY => {
             safety::mark_clean_exit();
             unsafe { apply_mouse_capture_on_wnd_thread(hwnd, false, CAP_REASON_EXIT, false) };
-            safety::log_line("Window closed by user — exiting cleanly");
-            dump_frame_times_tsv_now();
-            log_render_1to1_verify(
-                current_frame(),
-                WORLD_FRAME_COUNT.load(Ordering::Relaxed),
-                "WINDOW_CLOSED",
-            );
-            crate::stutter::flush_on_exit("WINDOW_CLOSED");
-            crate::user_mark::flush_on_exit("WINDOW_CLOSED");
             crate::osd::shutdown();
             crate::keybind_hud::shutdown();
-            crate::mem_stats::on_clean_exit_mem_stats("WINDOW_CLOSED");
-            flush_platform_input_on_exit(3);
-            let _ = crate::pipeline::flush_disk_cache_bounded(std::time::Duration::from_secs(2));
-            crate::pipeline::log_pso_and_com_exit_summary("WINDOW_CLOSED");
-            log_debug_error_summary("WINDOW_CLOSED");
-            crate::timer_res::shutdown("WINDOW_CLOSED", true);
-            #[allow(unreachable_code)]
-            { unsafe { PostQuitMessage(0); ExitProcess(0); } return 0; }
+            if current_frame() > 0 {
+                safety::request_frame_boundary_clean_exit(safety::CLEAN_EXIT_WINDOW_CLOSED);
+                let deadline = Instant::now() + std::time::Duration::from_millis(1000);
+                while !safety::is_clean_exit_claimed() && Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            if safety::try_claim_clean_exit() {
+                execute_window_closed_clean_exit(false);
+            } else {
+                unsafe { PostQuitMessage(0) };
+                // Present thread is running clean frame-boundary drain + ExitProcess(0).
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                #[allow(unreachable_code)]
+                {
+                    unsafe { ExitProcess(0) };
+                    return 0;
+                }
+            }
         }
         WM_KEYDOWN => {
             if wparam == crate::osd::hotkey_vk() as usize {
@@ -5311,6 +5367,7 @@ pub fn drain_outdoor_caps_on_exit() {
 
 pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource>) {
     if safety::is_submission_frozen() {
+        safety::park_if_submission_frozen();
         return;
     }
     crate::stutter::mark_render_thread();
@@ -6568,6 +6625,55 @@ pub fn present_resource(src: Option<&ID3D12Resource>, ui: Option<&ID3D12Resource
         cs_now.rt_dispatches,
         crate::dxr::rtas_build_calls(),
     );
+
+    let pending_exit = safety::pending_frame_boundary_clean_exit();
+    if pending_exit != safety::CLEAN_EXIT_NONE && safety::try_claim_clean_exit() {
+        match pending_exit {
+            safety::CLEAN_EXIT_WATCHDOG_MAX_SECONDS => {
+                let lim = safety::max_seconds_limit().unwrap_or(0);
+                safety::run_watchdog_max_seconds_clean_exit(lim, true);
+            }
+            safety::CLEAN_EXIT_WINDOW_CLOSED => {
+                execute_window_closed_clean_exit(true);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cold]
+fn execute_window_closed_clean_exit(on_present_thread: bool) -> ! {
+    safety::mark_clean_exit();
+    safety::log_line(&format!(
+        "Window closed by user — exiting cleanly (frame_boundary={on_present_thread})"
+    ));
+    dump_frame_times_tsv_now();
+    log_render_1to1_verify(
+        current_frame(),
+        WORLD_FRAME_COUNT.load(Ordering::Relaxed),
+        "WINDOW_CLOSED",
+    );
+    crate::stutter::flush_on_exit("WINDOW_CLOSED");
+    crate::user_mark::flush_on_exit("WINDOW_CLOSED");
+    crate::osd::shutdown();
+    crate::keybind_hud::shutdown();
+    drain_video_rec_on_exit();
+    crate::mem_stats::on_clean_exit_mem_stats("WINDOW_CLOSED");
+    flush_platform_input_on_exit(3);
+    let _ = crate::pipeline::flush_disk_cache_bounded(std::time::Duration::from_secs(2));
+    crate::pipeline::log_pso_and_com_exit_summary("WINDOW_CLOSED");
+    log_debug_error_summary("WINDOW_CLOSED");
+    crate::timer_res::shutdown("WINDOW_CLOSED", true);
+    unsafe {
+        if !on_present_thread {
+            PostQuitMessage(0);
+        }
+        ExitProcess(0);
+    }
+    #[allow(unreachable_code)]
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 /// Edge-triggered and per-frame notifications to `snap_platform.dll` native Mod Loader.
@@ -6736,5 +6842,20 @@ mod tests {
         let custom = collect_rage_display_modes(&[], (1600, 1000), None);
         assert!(custom.contains(&(1600, 1000)));
         assert!(custom.contains(&(2560, 1600)));
+    }
+
+    #[test]
+    fn settle_and_anchor_auto_exit_respect_prof_auto_exit_zero() {
+        // Profile disabled -> never defer
+        assert!(!should_defer_auto_exit_to_profile(false, false, false, false));
+        assert!(!should_defer_auto_exit_to_profile(false, false, true, false));
+        // Trace mode -> never defer
+        assert!(!should_defer_auto_exit_to_profile(true, true, true, false));
+        // Profile enabled + PROF_AUTO_EXIT=1 -> profile.rs owns exit even after report written
+        assert!(should_defer_auto_exit_to_profile(true, false, true, false));
+        assert!(should_defer_auto_exit_to_profile(true, false, true, true));
+        // Profile enabled + PROF_AUTO_EXIT=0 -> defer ONLY until report_written, then allow SETTLE/ANCHOR exit!
+        assert!(should_defer_auto_exit_to_profile(true, false, false, false));
+        assert!(!should_defer_auto_exit_to_profile(true, false, false, true));
     }
 }

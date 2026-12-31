@@ -191,8 +191,15 @@ pub extern "C" fn fence_wait_rage(fence_raw: *mut c_void, val_encoded: u64, _spi
     );
     let t_wait = crate::stutter::io_tex_enabled().then(Instant::now);
     crate::profile::lowframe_note_fence_wait(true);
-    let _ = device::wait_fence_until_complete(fence, val, std::ptr::null_mut(), "fence_wait_rage");
+    let wait_ok =
+        device::wait_fence_until_complete(fence, val, std::ptr::null_mut(), "fence_wait_rage");
     crate::profile::lowframe_note_fence_wait(false);
+    if !wait_ok {
+        // Never return early to RAGE as if the GPU fence completed while shutdown is draining
+        // in-flight queues: parking prevents CPU threads from overwriting GPU-in-flight buffers.
+        safety::park_if_submission_frozen();
+        return;
+    }
     if let Some(t0) = t_wait {
         let wus = t0.elapsed().as_micros() as u64;
         crate::stutter::deep_event(crate::stutter::DEV_FENCE_WAIT_OUT, wus, val);
@@ -229,8 +236,10 @@ pub extern "C" fn queue_exec_rage(
     _token: u64,
     _flags: u32,
 ) {
-    // Watchdog shutdown: never submit new work after the queue has been frozen.
+    // Watchdog/clean shutdown: never submit new work after the queue has been frozen; park so
+    // RAGE's submission thread cannot advance and recycle in-flight GPU memory during exit drain.
     if safety::is_submission_frozen() {
+        safety::park_if_submission_frozen();
         return;
     }
     let _bb_exec = crate::blackbox::ScopedThreadOp::enter(
@@ -481,8 +490,9 @@ pub extern "C" fn queue_exec_rage(
 /// `NODE_TYPE_NATIVE_WAIT` (`5`): issues real `ID3D12CommandQueue::Signal` / `Wait` directly on
 /// `queue_raw` using the real PC `ID3D12Fence*` stored at `[node + 0x10]` and value at `[node + 0x18]`.
 pub extern "C" fn queue_sync_node_rage(queue_raw: *mut c_void, node: *const u8) {
-    // The watchdog has stopped ALL submissions; no further D3D calls are permitted.
+    // The watchdog/shutdown has stopped ALL submissions; no further D3D calls are permitted.
     if safety::is_submission_frozen() {
+        safety::park_if_submission_frozen();
         return;
     }
     assert!(!node.is_null(), "0x2482217: null node on queue={queue_raw:p}");
@@ -581,6 +591,10 @@ pub extern "C" fn queue_signal_rage(
     fence_raw: *mut c_void,
     value: u64,
 ) -> HRESULT {
+    if safety::is_submission_frozen() {
+        safety::park_if_submission_frozen();
+        return S_OK;
+    }
     if queue_raw.is_null() || fence_raw.is_null() {
         return E_INVALIDARG;
     }

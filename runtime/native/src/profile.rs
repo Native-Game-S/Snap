@@ -293,9 +293,14 @@ pub fn effective_window_secs() -> Option<(f64, f64)> {
 }
 
 #[inline]
-fn auto_exit_enabled() -> bool {
+pub fn auto_exit_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("GTA6_PROF_AUTO_EXIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[inline]
+pub fn report_written() -> bool {
+    REPORT_WRITTEN.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -4340,6 +4345,11 @@ pub fn on_present_frame(frame: u64) {
             t_anc >= exit_sec
         };
         if ready {
+            safety::mark_clean_exit();
+            if !safety::try_claim_clean_exit() {
+                return;
+            }
+            crate::osd::shutdown();
             flush_report_on_exit("profile auto-exit");
             present::dump_frame_times_tsv_now();
             // DIAG-ONLY (GTA6_DIAG_AR=1, default OFF): one `enabled()` load, then no-op.
