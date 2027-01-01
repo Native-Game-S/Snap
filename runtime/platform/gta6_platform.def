@@ -213,7 +213,7 @@ EXPORTS
     gta6_pc_ui_overlay_lang
     gta6_pc_ui_set_hud_cjk_font_ok
 
-    ; Native PC opt-in NTFS read-only reuse for the 14 unmodified original RPF9 archives (default OFF)
+    ; Native PC opt-in NTFS read-only reuse & extent-overlay for unmodified RPF9 / sub-RPF9 archives (default OFF)
     gta6_pc_ro_create_file_w
     gta6_pc_ro_create_file_a
     gta6_pc_ro_get_file_attrs_w
@@ -238,3 +238,19 @@ EXPORTS
 
     ; Native PC Movie Audio RAGE audRingBuffer registry (replaces exe+0x00a104b0)
     gta6_pc_movie_audio_lookup
+
+    ; Native PC opt-in extent-overlay read-only handle services (Phase 2 B-1, fast-path passthrough for real handles)
+    gta6_pc_ro_read_file
+    gta6_pc_ro_set_file_pointer_ex
+    gta6_pc_ro_get_file_size_ex
+    gta6_pc_ro_get_file_time
+    gta6_pc_ro_close_handle
+
+    ; Native PC Generic Add-on Pack Boot Order & ItemDB Catalog Priority (`assets/pc_addon_packs.tsv`)
+    gta6_pc_addon_run_group
+    gta6_pc_addon_itemdb_set_catalog
+    gta6_pc_register_path_macros
+
+    ; Native PC Mod ABI v2 XInput Gamepad Filter Channel (zero overhead when unregistered)
+    gta6_pc_register_xinput_filter_cb
+    gta6_pc_unregister_xinput_filter_cb

@@ -2511,6 +2511,19 @@ pub(crate) fn cl_needed_tex_seq(cl_raw: *mut c_void) -> Option<u64> {
     lookup_cl(cl_raw).map(|l| l.needed_tex_seq.load(Ordering::Acquire))
 }
 
+#[inline]
+pub(crate) fn invalidate_cl_pipeline_cache(cl_raw: *mut c_void) {
+    if let Some(l) = lookup_cl(cl_raw) {
+        let st = unsafe { &mut *l.state.get() };
+        st.dirty_gfx_root = true;
+        st.dirty_comp_root = true;
+        st.gfx_bound_valid = false;
+        st.gfx_bound_rs = 0;
+        st.comp_bound_valid = false;
+        st.comp_bound_rs = 0;
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn gta6_native_cl_close(cl_raw: *mut c_void) -> i32 {
     if crate::profile::diag_lowframe_enabled() {

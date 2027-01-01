@@ -724,16 +724,13 @@ fn resolve_apply_settings_dims(
     (req, false)
 }
 
-/// Wraps all 4 call sites of `0x01d70c40` (`frame_settings_mgr_apply(mgr, settings, flag)`):
-/// applies ONLY PC display settings (`settings + 0x654` width, `settings + 0x658` height,
-/// `settings + 0x660` 60 Hz, `settings + 0x594` `scalingMode = 0` `1:1`, and when `(w, h) != (3840, 2160)`
-/// RAGE's native sub-4K 4K-UI canvas `+0x638 = 1`, `+0x63c = 3840`, `+0x640 = 2160` read by `0x05eb2590`)
-/// while leaving all console graphics/raytracing `CSettings` fields completely untouched.
+/// Pre-apply hook invoked from `0x01d70c53` (immediately after the untouched 19-byte prologue of
+/// `frame_settings_mgr_apply` `0x01d70c40`, before any `CSettings` field is read, via `.gta6pc`
+/// `CallExportJmpBack` that saves/restores `rcx`/`rdx`/`r8` and resumes at `0x01d70c59`):
+/// applies PC display resolution/scalingMode/4K-UI canvas and any verified-active user graphics
+/// overrides to `*settings`, while leaving `settings:apply-pending` (`0x02246720..0x02246739`)
+/// completely untouched for VIrage's settings reader.
 pub extern "C" fn apply_settings_rage(mgr: *mut c_void, settings: *mut u8, flag: u32) {
-    let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
-    if base == 0 {
-        return;
-    }
     if !settings.is_null() {
         let req_dims = present::display_size();
         let live_sc = present::read_engine_swapchain_dims();
@@ -801,9 +798,6 @@ pub extern "C" fn apply_settings_rage(mgr: *mut c_void, settings: *mut u8, flag:
             }
         }
     }
-    let orig: unsafe extern "C" fn(*mut c_void, *mut u8, u32) =
-        unsafe { std::mem::transmute(base + 0x01d7_0c40) };
-    unsafe { orig(mgr, settings, flag) };
 }
 
 // =============================================================================

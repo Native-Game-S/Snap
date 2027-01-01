@@ -64,6 +64,8 @@ pub enum UpscaleMode {
     Dlss,
     /// Intel XeSS 3 Super Resolution dispatched directly from RAGE's native upscaler slot.
     Xess,
+    /// Opt-in External PC NGX (`nvngx.dll` / OptiScaler) Super Resolution channel (default OFF).
+    ExtNgx,
 }
 
 impl UpscaleMode {
@@ -74,6 +76,7 @@ impl UpscaleMode {
             Self::Fsr => "fsr3",
             Self::Dlss => "dlss",
             Self::Xess => "xess",
+            Self::ExtNgx => "ext_ngx",
         }
     }
 
@@ -82,6 +85,7 @@ impl UpscaleMode {
             1 => Self::Fsr,
             2 => Self::Dlss,
             3 => Self::Xess,
+            4 => Self::ExtNgx,
             _ => Self::Taa2,
         }
     }
@@ -93,6 +97,7 @@ const BACKEND_NONE: u32 = 0;
 const BACKEND_FFX: u32 = 1;
 const BACKEND_DLSS: u32 = 2;
 const BACKEND_XESS: u32 = 3;
+const BACKEND_EXT_NGX: u32 = 4;
 
 /// True while RAGE's live external-upscaler slot currently holds an active DLSS context
 /// (remains true across in-flight frames after `set_live_config(Taa2/Fsr/Xess)` until
@@ -106,6 +111,8 @@ pub fn is_dlss_live() -> bool {
 static DLSS_CONTEXT_TAG: u8 = 0;
 /// Non-null sentinel handle stored in `[fsr_obj + 0x128]` while XeSS-SR drives RAGE's external slot.
 static XESS_CONTEXT_TAG: u8 = 0;
+/// Non-null sentinel handle stored in `[fsr_obj + 0x128]` while External NGX drives RAGE's external slot.
+static EXT_NGX_CONTEXT_TAG: u8 = 0;
 
 fn dlss_context() -> *mut c_void {
     (&raw const DLSS_CONTEXT_TAG).cast_mut().cast()
@@ -115,12 +122,20 @@ fn xess_context() -> *mut c_void {
     (&raw const XESS_CONTEXT_TAG).cast_mut().cast()
 }
 
+fn ext_ngx_context() -> *mut c_void {
+    (&raw const EXT_NGX_CONTEXT_TAG).cast_mut().cast()
+}
+
 unsafe fn is_dlss_context_ptr(ptr: *mut c_void) -> bool {
     ptr == dlss_context()
 }
 
 unsafe fn is_xess_context_ptr(ptr: *mut c_void) -> bool {
     ptr == xess_context()
+}
+
+unsafe fn is_ext_ngx_context_ptr(ptr: *mut c_void) -> bool {
+    ptr == ext_ngx_context()
 }
 
 const RVA_RAGE_IMG_BARRIER_LIMIT: usize = 0x0a94_3ab8;
@@ -259,6 +274,9 @@ pub fn parse_upscale_mode_str(raw: &str) -> Option<UpscaleMode> {
         "dlss" | "dlaa" => Some(UpscaleMode::Dlss),
         "xess" | "xess2" | "xess3" | "xess_sr" | "xess-sr" | "xess_aa" | "3" => {
             Some(UpscaleMode::Xess)
+        }
+        "ext_ngx" | "ext-ngx" | "ngx" | "external_ngx" | "optiscaler" | "4" => {
+            Some(UpscaleMode::ExtNgx)
         }
         _ => None,
     }
@@ -413,7 +431,7 @@ pub fn compute_render_dims(display_w: u32, display_h: u32, scale: f32) -> (u32, 
 pub fn select_mode_from_inputs(requested: UpscaleMode, avail_mask: u8, backend_ready: bool) -> u32 {
     match requested {
         UpscaleMode::Taa2 => RAGE_UPSCALER_TAA2,
-        UpscaleMode::Fsr | UpscaleMode::Dlss | UpscaleMode::Xess => {
+        UpscaleMode::Fsr | UpscaleMode::Dlss | UpscaleMode::Xess | UpscaleMode::ExtNgx => {
             if (avail_mask & AVAIL_BIT_FSR) != 0 && backend_ready {
                 RAGE_UPSCALER_FSR
             } else {
@@ -423,14 +441,15 @@ pub fn select_mode_from_inputs(requested: UpscaleMode, avail_mask: u8, backend_r
     }
 }
 
-/// FSR, DLSS, and XeSS share RAGE's external-upscaler slot, so switching directly between them
-/// routes through one TAA2 teardown frame so RAGE destroys the old context and creates the new one.
+/// FSR, DLSS, XeSS, and External NGX share RAGE's external-upscaler slot, so switching directly
+/// between them routes through one TAA2 teardown frame so RAGE destroys the old context first.
 fn must_recreate_context(requested: UpscaleMode, live_backend: u32) -> bool {
     match requested {
         UpscaleMode::Taa2 => false,
         UpscaleMode::Fsr => live_backend != BACKEND_NONE && live_backend != BACKEND_FFX,
         UpscaleMode::Dlss => live_backend != BACKEND_NONE && live_backend != BACKEND_DLSS,
         UpscaleMode::Xess => live_backend != BACKEND_NONE && live_backend != BACKEND_XESS,
+        UpscaleMode::ExtNgx => live_backend != BACKEND_NONE && live_backend != BACKEND_EXT_NGX,
     }
 }
 
@@ -618,6 +637,7 @@ pub fn update_live_upscale_config(mode: UpscaleMode, scale: RenderScaleConfig, s
     if let Some(s) = FSR_SHARPNESS_CFG.get() {
         *s.lock() = clamped_sharp;
     }
+    crate::streamline::on_dlss_config_changed("upscale_config");
     safety::log_line(&format!(
         "[NativeUpscale] live config updated: mode={mode:?} scale={:.4}({}) sm={} rcas={clamped_sharp:.3}",
         clamped_scale.scale, clamped_scale.label, clamped_scale.scaling_mode
@@ -632,7 +652,11 @@ pub fn active_upscaler_osd_info(display_w: u32, display_h: u32) -> (UpscaleMode,
         0 => match requested_upscale_mode() {
             UpscaleMode::Fsr if is_available() => UpscaleMode::Fsr,
             UpscaleMode::Dlss if crate::streamline::dlss_ready() => UpscaleMode::Dlss,
+            UpscaleMode::Dlss if !crate::streamline::is_nvidia_gpu() && crate::ngx::sr_ready() => {
+                UpscaleMode::ExtNgx
+            }
             UpscaleMode::Xess if crate::xess::sr_ready() => UpscaleMode::Xess,
+            UpscaleMode::ExtNgx if crate::ngx::sr_ready() => UpscaleMode::ExtNgx,
             _ => UpscaleMode::Taa2,
         },
         _ => UpscaleMode::Taa2,
@@ -644,10 +668,11 @@ pub fn active_upscaler_osd_info(display_w: u32, display_h: u32) -> (UpscaleMode,
     (active, rw, rh, scale_pct, rcas_pct)
 }
 
-fn active_external_mode() -> UpscaleMode {
+pub(crate) fn active_external_mode() -> UpscaleMode {
     match LIVE_BACKEND.load(Ordering::Relaxed) {
         BACKEND_DLSS => UpscaleMode::Dlss,
         BACKEND_XESS => UpscaleMode::Xess,
+        BACKEND_EXT_NGX => UpscaleMode::ExtNgx,
         BACKEND_FFX => UpscaleMode::Fsr,
         _ => requested_upscale_mode(),
     }
@@ -946,13 +971,26 @@ pub fn detected_upscaler_short_tag() -> &'static str {
 /// Replaces `0x007e9411..0x007e9429` inside `SelectUpscalerMode` (`0x007e93f0`).
 /// Returns `6` (TAA2) by default, or `7` (FSR) only when explicitly requested,
 /// advertised in `avail_mask` (`bit 0x40`), and backed by official PC FFX DLLs.
-pub fn select_upscaler_mode(avail_mask: u8) -> u32 {
+fn effective_requested_mode() -> UpscaleMode {
     let req = requested_upscale_mode();
+    if req == UpscaleMode::Dlss
+        && !crate::streamline::is_nvidia_gpu()
+        && crate::ngx::is_opt_in_enabled()
+    {
+        UpscaleMode::ExtNgx
+    } else {
+        req
+    }
+}
+
+pub fn select_upscaler_mode(avail_mask: u8) -> u32 {
+    let req = effective_requested_mode();
     let backend_ok = match req {
-        UpscaleMode::Taa2 => false, // Avoid loading FSR/Streamline/XeSS DLLs on default native TAA2 runs.
+        UpscaleMode::Taa2 => false, // Avoid loading FSR/Streamline/XeSS/NGX DLLs on default native TAA2 runs.
         UpscaleMode::Fsr => is_available(),
         UpscaleMode::Dlss => crate::streamline::dlss_ready(),
         UpscaleMode::Xess => crate::xess::sr_ready(),
+        UpscaleMode::ExtNgx => crate::ngx::sr_ready(),
     };
     let chosen = if must_recreate_context(req, LIVE_BACKEND.load(Ordering::Acquire)) {
         RAGE_UPSCALER_TAA2
@@ -967,6 +1005,7 @@ pub fn select_upscaler_mode(avail_mask: u8) -> u32 {
             match (chosen == RAGE_UPSCALER_FSR, req) {
                 (true, UpscaleMode::Dlss) => "DLSS",
                 (true, UpscaleMode::Xess) => "XeSS",
+                (true, UpscaleMode::ExtNgx) => "ExtNGX",
                 (true, _) => "FSR",
                 _ => "TAA2",
             }
@@ -1086,6 +1125,12 @@ pub fn active_upscaler_summary(display_w: u32, display_h: u32) -> String {
             cfg.label,
             cfg.scale * 100.0,
             crate::xess::sr_version_str()
+        )
+    } else if mode == RAGE_UPSCALER_FSR && active_external_mode() == UpscaleMode::ExtNgx {
+        format!(
+            "Render={rw}x{rh} ({}, {:.2}%), Upscaler=ExtNGX, FrameGen={fg_str}",
+            cfg.label,
+            cfg.scale * 100.0
         )
     } else if mode == RAGE_UPSCALER_FSR {
         let (fsr_maj, fsr_ver) = detected_upscaler_version();
@@ -1329,7 +1374,7 @@ pub unsafe fn dlss_try_create(fsr_obj: *mut u8) -> u32 {
     if fsr_obj.is_null() {
         return 0;
     }
-    let req = requested_upscale_mode();
+    let req = effective_requested_mode();
     if req == UpscaleMode::Dlss && crate::streamline::dlss_ready() {
         CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
         unsafe {
@@ -1345,6 +1390,25 @@ pub unsafe fn dlss_try_create(fsr_obj: *mut u8) -> u32 {
             CREATE_OK.fetch_add(1, Ordering::Relaxed);
             safety::log_line(&format!(
                 "[NativeUpscale] DLSS native context created: render={rw}x{rh} display={dw}x{dh} phases={phases} hdr={hdr}"
+            ));
+        }
+        return 1;
+    }
+    if req == UpscaleMode::ExtNgx && crate::ngx::sr_ready() {
+        CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        unsafe {
+            let rw = *(fsr_obj.add(0xf8) as *const u32);
+            let rh = *(fsr_obj.add(0xfc) as *const u32);
+            let dw = *(fsr_obj.add(0x100) as *const u32);
+            let dh = *(fsr_obj.add(0x104) as *const u32);
+            let hdr = *fsr_obj.add(0x145) != 0;
+            let phases = crate::streamline::jitter_phase_count(rw, dw);
+            *(fsr_obj.add(0x10c) as *mut i32) = phases;
+            *(fsr_obj.add(0x128) as *mut *mut c_void) = ext_ngx_context();
+            LIVE_BACKEND.store(BACKEND_EXT_NGX, Ordering::Release);
+            CREATE_OK.fetch_add(1, Ordering::Relaxed);
+            safety::log_line(&format!(
+                "[NativeUpscale] External NGX context armed: render={rw}x{rh} display={dw}x{dh} phases={phases} hdr={hdr}"
             ));
         }
         return 1;
@@ -1384,6 +1448,7 @@ pub unsafe fn upscaler_destroy_ctx(context: *mut *mut c_void, mem_cb: *const c_v
         DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
         LIVE_BACKEND.store(BACKEND_NONE, Ordering::Release);
         unsafe { *context = std::ptr::null_mut() };
+        crate::streamline::on_dlss_context_destroyed();
         safety::log_line("[NativeUpscale] DLSS native context destroyed");
         return FFX_API_RETURN_OK;
     }
@@ -1393,6 +1458,14 @@ pub unsafe fn upscaler_destroy_ctx(context: *mut *mut c_void, mem_cb: *const c_v
         unsafe { *context = std::ptr::null_mut() };
         crate::xess::destroy_sr_context();
         safety::log_line("[NativeUpscale] XeSS-SR native context destroyed");
+        return FFX_API_RETURN_OK;
+    }
+    if unsafe { is_ext_ngx_context_ptr(*context) } {
+        DESTROY_CALLS.fetch_add(1, Ordering::Relaxed);
+        LIVE_BACKEND.store(BACKEND_NONE, Ordering::Release);
+        unsafe { *context = std::ptr::null_mut() };
+        crate::ngx::destroy_sr_context();
+        safety::log_line("[NativeUpscale] External NGX context destroyed");
         return FFX_API_RETURN_OK;
     }
     unsafe { gta6_native_fsr_destroy(context, mem_cb) }
@@ -1410,7 +1483,11 @@ pub unsafe fn dlss_try_jitter(
         return 0;
     }
     let ctx_ptr = unsafe { *(fsr_obj.add(0x128) as *const *mut c_void) };
-    if !unsafe { is_dlss_context_ptr(ctx_ptr) || is_xess_context_ptr(ctx_ptr) } {
+    if !unsafe {
+        is_dlss_context_ptr(ctx_ptr)
+            || is_xess_context_ptr(ctx_ptr)
+            || is_ext_ngx_context_ptr(ctx_ptr)
+    } {
         return 0;
     }
     let phases = unsafe { *(fsr_obj.add(0x10c) as *const i32) };
@@ -1437,7 +1514,8 @@ pub unsafe fn dlss_try_dispatch(
     let ctx_ptr = unsafe { *(fsr_obj.add(0x128) as *const *mut c_void) };
     let is_dlss = unsafe { is_dlss_context_ptr(ctx_ptr) };
     let is_xess = !is_dlss && unsafe { is_xess_context_ptr(ctx_ptr) };
-    if !is_dlss && !is_xess {
+    let is_ext_ngx = !is_dlss && !is_xess && unsafe { is_ext_ngx_context_ptr(ctx_ptr) };
+    if !is_dlss && !is_xess && !is_ext_ngx {
         return 0;
     }
     let base = crate::big0::exe_base();
@@ -1455,7 +1533,7 @@ pub unsafe fn dlss_try_dispatch(
         // 1. Optional exposure texture (`params + 0x30` is direct `sga::Image*`, matching 0x028f008c).
         let exp_img = *(params.add(0x30) as *const *mut u8);
         let auto_exp = *fsr_obj.add(0x146) != 0;
-        let exposure = if is_dlss && !exp_img.is_null() && !auto_exp {
+        let exposure = if (is_dlss || is_ext_ngx) && !exp_img.is_null() && !auto_exp {
             let tid = *(exp_img.add(0x12) as *const u16);
             let limit = *((base + RVA_RAGE_IMG_BARRIER_LIMIT) as *const u16);
             if tid.wrapping_sub(1) < limit {
@@ -1548,6 +1626,22 @@ pub unsafe fn dlss_try_dispatch(
                 hdr,
                 reset,
             })
+        } else if is_ext_ngx {
+            crate::ngx::evaluate_sr(&crate::ngx::ExtNgxInputs {
+                command_list: cl_raw,
+                color: color_res,
+                depth: depth_res,
+                motion_vectors: mvec_res,
+                exposure: exposure.map_or(std::ptr::null_mut(), |e| e.resource),
+                output: output_res,
+                render: render_dims,
+                upscale: upscale_dims,
+                jitter,
+                mv_scale: (1.0, 1.0),
+                pre_exposure: 1.0,
+                hdr,
+                reset,
+            })
         } else {
             crate::xess::evaluate_sr(&crate::xess::XeSrInputs {
                 command_list: cl_raw,
@@ -1588,6 +1682,12 @@ pub unsafe fn dlss_try_gpu_mem(fsr_obj: *const u8, out_bytes: *mut u64) -> u32 {
         }
         return 1;
     }
+    if unsafe { is_ext_ngx_context_ptr(ctx_ptr) } {
+        if !out_bytes.is_null() {
+            unsafe { *out_bytes = 0 };
+        }
+        return 1;
+    }
     0
 }
 
@@ -1608,8 +1708,11 @@ mod tests {
         assert_eq!(parse_upscale_mode_str("dlaa"), Some(UpscaleMode::Dlss));
         assert_eq!(parse_upscale_mode_str("xess"), Some(UpscaleMode::Xess));
         assert_eq!(parse_upscale_mode_str("xess3"), Some(UpscaleMode::Xess));
+        assert_eq!(parse_upscale_mode_str("ext_ngx"), Some(UpscaleMode::ExtNgx));
+        assert_eq!(parse_upscale_mode_str("ngx"), Some(UpscaleMode::ExtNgx));
+        assert_eq!(parse_upscale_mode_str("optiscaler"), Some(UpscaleMode::ExtNgx));
         assert_eq!(parse_upscale_mode_str("bogus_up"), None);
-        for v in 0..=3 {
+        for v in 0..=4 {
             let m = UpscaleMode::from_u32(v);
             assert_eq!(m as u32, v);
         }

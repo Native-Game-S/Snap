@@ -1145,6 +1145,7 @@ impl<'a> D3d12Nv12ClipEncoder<'a> {
         peak_bps: u32,
         is_alpha: bool,
         expected_frames: usize,
+        cqp_override: Option<(u32, u32)>,
     ) -> Result<Self> {
         let fps_n = if fps_num > 0 && fps_den > 0 { fps_num } else { 30 };
         let fps_d = if fps_num > 0 && fps_den > 0 { fps_den } else { 1 };
@@ -1173,20 +1174,37 @@ impl<'a> D3d12Nv12ClipEncoder<'a> {
             Height: enc_h,
         };
 
-        // Negotiate rate control: VBR (driver VBV) -> VBR (explicit VBV) -> CQP (20/22)
-        let rc_candidates = [
-            RateControlChoice::Vbr {
-                avg_bps: avg_bps as u64,
-                peak_bps: (peak_bps as u64).max(avg_bps as u64),
-                use_vbv: false,
-            },
-            RateControlChoice::Vbr {
-                avg_bps: avg_bps as u64,
-                peak_bps: (peak_bps as u64).max(avg_bps as u64),
-                use_vbv: true,
-            },
-            RateControlChoice::Cqp { qp_i: 20, qp_p: 22 },
-        ];
+        // Negotiate rate control: when explicit CQP is requested, prefer CQP first then VBR fallback;
+        // otherwise VBR (driver VBV) -> VBR (explicit VBV) -> CQP (20/22).
+        let rc_candidates: [RateControlChoice; 3] = if let Some((qp_i, qp_p)) = cqp_override {
+            [
+                RateControlChoice::Cqp { qp_i, qp_p },
+                RateControlChoice::Vbr {
+                    avg_bps: avg_bps as u64,
+                    peak_bps: (peak_bps as u64).max(avg_bps as u64),
+                    use_vbv: false,
+                },
+                RateControlChoice::Vbr {
+                    avg_bps: avg_bps as u64,
+                    peak_bps: (peak_bps as u64).max(avg_bps as u64),
+                    use_vbv: true,
+                },
+            ]
+        } else {
+            [
+                RateControlChoice::Vbr {
+                    avg_bps: avg_bps as u64,
+                    peak_bps: (peak_bps as u64).max(avg_bps as u64),
+                    use_vbv: false,
+                },
+                RateControlChoice::Vbr {
+                    avg_bps: avg_bps as u64,
+                    peak_bps: (peak_bps as u64).max(avg_bps as u64),
+                    use_vbv: true,
+                },
+                RateControlChoice::Cqp { qp_i: 20, qp_p: 22 },
+            ]
+        };
 
         let mut chosen_rc = None;
         let mut chosen_level = if enc_w > 1920 || enc_h > 1088 {

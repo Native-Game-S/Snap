@@ -1,16 +1,26 @@
-//! Default-OFF MSI-Afterburner-style in-game performance monitor OSD.
+//! Default-OFF Aero smoked-glass 3-tier in-game performance monitor OSD (Pure Native D3D12).
 //!
 //! Design constraints:
-//! - Zero extra windows, zero tray icons, zero settings UI, zero launcher changes.
-//! - Default OFF (`OSD_STATE == 1`): single relaxed atomic load per Present frame;
+//! - Zero extra windows, zero tray icons, zero launcher changes, zero GPU backdrop blur pass.
+//! - Default OFF (`OSD_STATE == STATE_OFF`): single relaxed atomic load per Present frame;
 //!   zero D3D12 allocations, zero telemetry threads, zero GPU timestamp queries.
-//! - Hotkey toggle: default `F10` (`VK_F10 = 0x79`), overridable via `GTA6_OSD_HOTKEY=<hex VK>`.
-//!   `GTA6_OSD_START=1` starts enabled for automated verification and screenshots.
+//! - Three narrow-width information tiers (`OsdMode`):
+//!   - `Compact`  (0, 精简): ~166-186 logical px wide — FPS (mandatory `Nat -> Disp` when FG active),
+//!     frame time, 30s `1% low`, `>33.3ms` count.
+//!   - `Standard` (1, 标准, default): ~194 logical px wide — Compact + live 15s frame-time sparkline
+//!     + vertical GPU % / busy / temp, VRAM, CPU %, RAM bars.
+//!   - `Detailed` (2, 详细): ~212 logical px wide — Standard + `0.1% low`, dual-track Frame vs GPU Busy
+//!     sparkline, clock / power / shared VRAM, split narrow UPSC / RES / FG / Low-Latency / PSO rows.
+//! - Hotkeys:
+//!   - `F10` (`VK_F10 = 0x79`, overridable via `GTA6_OSD_HOTKEY`): toggles OSD On/Off.
+//!   - `Shift+F10` / `Ctrl+F10`: cycles `Compact -> Standard -> Detailed -> Compact` live.
+//!   - `GTA6_OSD_START=1` starts enabled; `GTA6_OSD_MODE=compact|standard|detailed` overrides tier.
 //! - Drawn directly onto the SwapChain backbuffer in `present.rs` prior to `Present`,
-//!   using offline-precompiled DXIL (`VS_OSD`/`PS_OSD`) and an embedded 8x16 bitmap atlas.
+//!   reusing offline-precompiled `VS_UI_COMPOSITE` / `PS_UI_COMPOSITE` (`DrawInstanced(3, 1, 0, 0)`,
+//!   ~0.005 ms GPU cost) with 4 Hz CPU premultiplied `RGBA8` rasterization in `osd_ui.rs`.
 //! - Hardware telemetry (PDH GPU Engine %, `GetSystemTimes` CPU %, `GlobalMemoryStatusEx` RAM,
-//!   DXGI `QueryVideoMemoryInfo` VRAM, optional read-only AMD ADL2 PMLog temp/clock/power) runs
-//!   on an on-demand worker thread that starts only when OSD is toggled ON and exits on OFF.
+//!   DXGI local + shared VRAM, optional read-only AMD ADL2 / NVIDIA NVAPI sensors) runs on an
+//!   on-demand worker thread that starts only when OSD is ON and exits cleanly on OFF.
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
@@ -24,38 +34,60 @@ use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
-use windows_core::{Interface, PCSTR, PCWSTR};
+use windows_core::{Interface, PCWSTR};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
-use crate::osd_font::{ATLAS_COLS, ATLAS_H, ATLAS_W, FONT_8X16, GLYPH_H, GLYPH_W};
+use crate::osd_ui::{OsdRectPx, PipelineOsdSnapshot, rasterize_aero_osd};
 use crate::{device, mem_support, present, safety};
 
 const STATE_UNINIT: u8 = 0;
 const STATE_OFF: u8 = 1;
 const STATE_ON: u8 = 2;
+const MODE_UNINIT: u8 = 0xFF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum OsdMode {
     Compact = 0,
-    Detailed = 1,
+    Standard = 1,
+    Detailed = 2,
 }
 
 impl OsdMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "compact" | "simple" | "mini" => Some(Self::Compact),
+            "compact" | "simple" | "mini" | "minimal" => Some(Self::Compact),
+            "standard" | "normal" | "balanced" | "mid" | "medium" => Some(Self::Standard),
             "detailed" | "full" | "detail" => Some(Self::Detailed),
             _ => None,
         }
     }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Compact,
+            1 => Self::Standard,
+            _ => Self::Detailed,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Standard,
+            Self::Standard => Self::Detailed,
+            Self::Detailed => Self::Compact,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Compact => "compact",
+            Self::Standard => "standard",
             Self::Detailed => "detailed",
         }
     }
@@ -67,17 +99,15 @@ pub const LOW1_WINDOW_SEC: f64 = 30.0;
 pub const SLOW_FRAME_THRESHOLD_MS: f64 = 33.3;
 const MAX_FRAME_RING: usize = 16_384;
 const MAX_GPU_BUSY_RING: usize = 512;
-const REFRESH_INTERVAL_SEC: f64 = 0.25; // 4 Hz text/mesh rebuild
-const MAX_QUADS: usize = 1024;
-const MAX_VERTS: usize = MAX_QUADS * 6;
-const OSD_MARGIN_PX: i32 = 16;
+const SPARK_HISTORY_LEN: usize = 64; // 64 * 0.25s = 16s visible sparkline history
+const REFRESH_INTERVAL_SEC: f64 = 0.25; // 4 Hz refresh
 
 static OSD_STATE: AtomicU8 = AtomicU8::new(STATE_UNINIT);
-static OSD_MODE: AtomicU8 = AtomicU8::new(2); // 0=Compact, 1=Detailed, 2=Uninit
+static OSD_MODE: AtomicU8 = AtomicU8::new(MODE_UNINIT);
 static OSD_GEN: AtomicU64 = AtomicU64::new(1);
 
 // =============================================================================
-// 1. Hotkey parsing & enable/toggle lifecycle
+// 1. Hotkey parsing & enable/toggle/cycle lifecycle
 // =============================================================================
 
 pub fn parse_hex_vk(raw: &str) -> Option<u32> {
@@ -122,19 +152,22 @@ fn init_osd_mode() -> OsdMode {
         .ok()
         .and_then(|s| OsdMode::parse(&s))
         .or_else(crate::pc_settings::osd_mode_from_settings)
-        .unwrap_or(OsdMode::Detailed);
-    let _ = OSD_MODE.compare_exchange(2, mode as u8, Ordering::AcqRel, Ordering::Acquire);
-    match OSD_MODE.load(Ordering::Acquire) {
-        0 => OsdMode::Compact,
-        _ => OsdMode::Detailed,
-    }
+        .unwrap_or(OsdMode::Standard);
+    let _ = OSD_MODE.compare_exchange(
+        MODE_UNINIT,
+        mode as u8,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    OsdMode::from_u8(OSD_MODE.load(Ordering::Acquire))
 }
 
 #[inline]
 pub fn current_mode() -> OsdMode {
     match OSD_MODE.load(Ordering::Relaxed) {
         0 => OsdMode::Compact,
-        1 => OsdMode::Detailed,
+        1 => OsdMode::Standard,
+        2 => OsdMode::Detailed,
         _ => init_osd_mode(),
     }
 }
@@ -143,11 +176,24 @@ pub fn set_mode(mode: OsdMode, source: &str) {
     let prev = OSD_MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
         OSD_GEN.fetch_add(1, Ordering::AcqRel);
-        safety::log_line(&format!(
-            "OSD: mode={} (source={source})",
-            mode.as_str()
-        ));
+        safety::log_line(&format!("OSD: mode={} (source={source})", mode.as_str()));
     }
+}
+
+/// Cycles `Compact -> Standard -> Detailed -> Compact` live (e.g. `Shift+F10` / `Ctrl+F10`).
+/// If OSD is currently OFF, turns it ON at the current mode so the user sees it immediately.
+pub fn cycle_mode(source: &str) -> OsdMode {
+    let was_on = is_visible();
+    let cur = current_mode();
+    if !was_on {
+        set_visible(true, source);
+        crate::pc_settings::sync_osd_enabled_from_hotkey(true);
+        return cur;
+    }
+    let next = cur.next();
+    set_mode(next, source);
+    crate::pc_settings::sync_osd_mode_from_hotkey(next);
+    next
 }
 
 #[cold]
@@ -201,7 +247,6 @@ pub fn set_visible(enabled: bool, source: &str) -> bool {
 }
 
 pub fn toggle_visible(source: &str) -> bool {
-    // Ensure initialized from env/settings before toggling.
     let _ = is_visible();
     let new_on = loop {
         let cur = OSD_STATE.load(Ordering::Acquire);
@@ -231,7 +276,11 @@ fn on_turned_on(source: &str) {
     crate::profile::set_osd_gpu_ts_active(true);
     start_telemetry_thread();
     let vk = hotkey_vk();
-    safety::log_line(&format!("OSD: on (source={source}, hotkey={vk:#04x})"));
+    let mode = current_mode();
+    safety::log_line(&format!(
+        "OSD: on (source={source}, mode={}, hotkey={vk:#04x})",
+        mode.as_str()
+    ));
 }
 
 fn on_turned_off(source: &str) {
@@ -248,22 +297,26 @@ pub fn shutdown() {
 }
 
 // =============================================================================
-// 2. Pure testable rolling window metrics (FPS / 1% low / >33.3ms / GPU busy)
+// 2. Pure testable rolling window metrics (FPS / 1% / 0.1% / >33.3ms / sparkline)
 // =============================================================================
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameWindowStats {
     pub sample_count_30s: usize,
     pub avg_frame_ms_05s: Option<f64>,
     pub fps_05s: Option<f64>,
     pub low1_ms_30s: Option<f64>,
+    pub low01_ms_30s: Option<f64>,
     pub gt_33_3_count_30s: u32,
     pub gpu_busy_ms_05s: Option<f64>,
+    pub spark_frame_ms: Vec<f32>,
+    pub spark_gpu_busy_ms: Vec<f32>,
 }
 
 pub struct OsdMetricsWindow {
     frames: VecDeque<(f64, f64)>,   // (t_sec, frame_ms) over 30s
     gpu_busy: VecDeque<(f64, f64)>, // (t_sec, gpu_busy_ms) over 0.5s
+    spark_bins: VecDeque<(f32, f32)>,
     scratch: Vec<f64>,
 }
 
@@ -272,6 +325,7 @@ impl OsdMetricsWindow {
         Self {
             frames: VecDeque::with_capacity(2048),
             gpu_busy: VecDeque::with_capacity(128),
+            spark_bins: VecDeque::with_capacity(SPARK_HISTORY_LEN),
             scratch: Vec::with_capacity(2048),
         }
     }
@@ -279,6 +333,7 @@ impl OsdMetricsWindow {
     pub fn clear(&mut self) {
         self.frames.clear();
         self.gpu_busy.clear();
+        self.spark_bins.clear();
     }
 
     pub fn push_frame(&mut self, t_sec: f64, frame_ms: f64) {
@@ -319,15 +374,30 @@ impl OsdMetricsWindow {
         }
     }
 
+    #[cfg(test)]
     pub fn compute_stats(&mut self) -> FrameWindowStats {
+        self.compute_stats_internal(false)
+    }
+
+    pub fn compute_stats_and_sample_spark(&mut self) -> FrameWindowStats {
+        self.compute_stats_internal(true)
+    }
+
+    fn compute_stats_internal(&mut self, record_spark_bin: bool) -> FrameWindowStats {
         let n = self.frames.len();
         let mut out = FrameWindowStats {
             sample_count_30s: n,
             ..Default::default()
         };
+
+        let mut bin_sum_250ms = 0.0f64;
+        let mut bin_cnt_250ms = 0u32;
+        let mut bin_max_250ms = 0.0f64;
+
         if n > 0 {
             let latest_t = self.frames.back().map_or(0.0, |&(t, _)| t);
             let fps_cutoff = latest_t - FPS_SMOOTH_WINDOW_SEC;
+            let bin_cutoff = latest_t - REFRESH_INTERVAL_SEC;
 
             let mut sum_05s = 0.0f64;
             let mut cnt_05s = 0u32;
@@ -339,6 +409,13 @@ impl OsdMetricsWindow {
                 if ts >= fps_cutoff {
                     sum_05s += ms;
                     cnt_05s += 1;
+                }
+                if ts >= bin_cutoff {
+                    bin_sum_250ms += ms;
+                    bin_cnt_250ms += 1;
+                    if ms > bin_max_250ms {
+                        bin_max_250ms = ms;
+                    }
                 }
                 if ms > SLOW_FRAME_THRESHOLD_MS {
                     gt33 += 1;
@@ -353,12 +430,20 @@ impl OsdMetricsWindow {
             out.gt_33_3_count_30s = gt33;
 
             // 1% low = arithmetic mean of slowest ceil(0.01 * n) frames in the 30s window.
-            let k = ((n as f64) * 0.01).ceil() as usize;
-            let k = k.clamp(1, n);
-            let split = n - k;
-            self.scratch.select_nth_unstable_by(split, |a, b| a.total_cmp(b));
-            let slow_sum: f64 = self.scratch[split..].iter().sum();
-            out.low1_ms_30s = Some(slow_sum / (k as f64));
+            let k1 = (((n as f64) * 0.01).ceil() as usize).clamp(1, n);
+            let split1 = n - k1;
+            self.scratch.select_nth_unstable_by(split1, |a, b| a.total_cmp(b));
+            let slow1_sum: f64 = self.scratch[split1..].iter().sum();
+            out.low1_ms_30s = Some(slow1_sum / (k1 as f64));
+
+            // 0.1% low = arithmetic mean of slowest ceil(0.001 * n) frames in the 30s window
+            // (subset of the already-partitioned top-1% slice!).
+            let k01 = (((n as f64) * 0.001).ceil() as usize).clamp(1, k1);
+            let top1_slice = &mut self.scratch[split1..];
+            let sub_split = top1_slice.len() - k01;
+            top1_slice.select_nth_unstable_by(sub_split, |a, b| a.total_cmp(b));
+            let slow01_sum: f64 = top1_slice[sub_split..].iter().sum();
+            out.low01_ms_30s = Some(slow01_sum / (k01 as f64));
         }
 
         if !self.gpu_busy.is_empty() {
@@ -382,6 +467,51 @@ impl OsdMetricsWindow {
                 out.gpu_busy_ms_05s = Some(sum / (cnt as f64));
             }
         }
+
+        // Peak-preserving 4 Hz sparkline bin (preserves >33.3ms stutter spikes across the 16s timeline!)
+        if record_spark_bin && n > 0 {
+            let frame_sample = if bin_max_250ms > SLOW_FRAME_THRESHOLD_MS {
+                bin_max_250ms
+            } else if bin_cnt_250ms > 0 {
+                bin_sum_250ms / (bin_cnt_250ms as f64)
+            } else {
+                out.avg_frame_ms_05s.unwrap_or(0.0)
+            };
+            let gpu_sample = out.gpu_busy_ms_05s.unwrap_or(0.0);
+            if frame_sample > 0.0 {
+                if self.spark_bins.len() >= SPARK_HISTORY_LEN {
+                    self.spark_bins.pop_front();
+                }
+                self.spark_bins.push_back((frame_sample as f32, gpu_sample as f32));
+            }
+        }
+
+        if self.spark_bins.len() >= 2 {
+            out.spark_frame_ms = self.spark_bins.iter().map(|&(f, _)| f).collect();
+            if self.spark_bins.iter().any(|&(_, g)| g > 0.0) {
+                out.spark_gpu_busy_ms = self.spark_bins.iter().map(|&(_, g)| g).collect();
+            }
+        } else if n >= 2 {
+            let take = n.min(SPARK_HISTORY_LEN);
+            let skip = n - take;
+            out.spark_frame_ms = self
+                .frames
+                .iter()
+                .skip(skip)
+                .map(|&(_, ms)| ms as f32)
+                .collect();
+            let gn = self.gpu_busy.len();
+            if gn >= 2 {
+                let gtake = gn.min(SPARK_HISTORY_LEN);
+                out.spark_gpu_busy_ms = self
+                    .gpu_busy
+                    .iter()
+                    .skip(gn - gtake)
+                    .map(|&(_, ms)| ms as f32)
+                    .collect();
+            }
+        }
+
         out
     }
 }
@@ -409,7 +539,7 @@ pub fn record_gpu_busy_ms(_frame: u64, busy_ms: f64) {
 }
 
 // =============================================================================
-// 3. Hardware telemetry snapshot + PDH / SystemTimes / GlobalMemoryStatusEx / ADL2
+// 3. Hardware telemetry snapshot + PDH / SystemTimes / GlobalMemoryStatusEx / ADL2 / NVAPI
 // =============================================================================
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -417,24 +547,26 @@ pub struct HardwareTelemetry {
     pub gpu_util_pct: Option<f64>,
     pub vram_used_gb: Option<f64>,
     pub vram_budget_gb: Option<f64>,
+    pub vram_shared_gb: Option<f64>,
     pub cpu_util_pct: Option<f64>,
     pub ram_used_gb: Option<f64>,
     pub ram_total_gb: Option<f64>,
-    pub amd_temp_c: Option<i32>,
-    pub amd_clk_mhz: Option<i32>,
-    pub amd_pwr_w: Option<i32>,
+    pub gpu_temp_c: Option<i32>,
+    pub gpu_clk_mhz: Option<i32>,
+    pub gpu_pwr_w: Option<i32>,
 }
 
 static LATEST_HW: Mutex<HardwareTelemetry> = Mutex::new(HardwareTelemetry {
     gpu_util_pct: None,
     vram_used_gb: None,
     vram_budget_gb: None,
+    vram_shared_gb: None,
     cpu_util_pct: None,
     ram_used_gb: None,
     ram_total_gb: None,
-    amd_temp_c: None,
-    amd_clk_mhz: None,
-    amd_pwr_w: None,
+    gpu_temp_c: None,
+    gpu_clk_mhz: None,
+    gpu_pwr_w: None,
 });
 
 pub fn bytes_to_gb(bytes: u64) -> f64 {
@@ -442,11 +574,6 @@ pub fn bytes_to_gb(bytes: u64) -> f64 {
 }
 
 /// Pure function aggregating `\GPU Engine(*)\Utilization Percentage` PDH samples.
-///
-/// Matches Windows Task Manager semantics for the active DXGI adapter LUID:
-/// sums across all processes sharing each `(phys, eng)` hardware engine on the adapter,
-/// clamps each engine to `100.0`, and takes the maximum across all engines on that adapter.
-/// Falls back to summing/maxing by engine type for the current process PID if no LUID match exists.
 pub fn aggregate_pdh_gpu_utilization(
     items: &[(&str, f64)],
     luid_needle_lower: &str,
@@ -513,12 +640,11 @@ pub fn aggregate_pdh_gpu_utilization(
     None
 }
 
-/// Combines Windows PDH `\GPU Engine(*)` utilization with optional AMD ADL2 hardware `ACT_GFX`.
-/// Under Windows 11 HAGS on AMD RDNA4 (e.g. RX 9070), PDH 3D/Compute counters can underreport near 0%
-/// while ADL2 `ACT_GFX` (`sensor[19]`) reports true hardware utilization; non-AMD/WARP uses pure PDH.
-pub fn combine_gpu_util_pct(pdh_pct: Option<f64>, adl_act_gfx: Option<i32>) -> Option<f64> {
-    let adl_f = adl_act_gfx.map(|v| (v as f64).clamp(0.0, 100.0));
-    match (pdh_pct, adl_f) {
+/// Combines Windows PDH `\GPU Engine(*)` utilization with optional vendor hardware activity
+/// (AMD ADL2 `ACT_GFX` or NVIDIA NVAPI dynamic pstate GPU %).
+pub fn combine_gpu_util_pct(pdh_pct: Option<f64>, hw_util_pct: Option<i32>) -> Option<f64> {
+    let hw_f = hw_util_pct.map(|v| (v as f64).clamp(0.0, 100.0));
+    match (pdh_pct, hw_f) {
         (Some(p), Some(a)) => Some(p.max(a).clamp(0.0, 100.0)),
         (Some(p), None) => Some(p.clamp(0.0, 100.0)),
         (None, Some(a)) => Some(a),
@@ -612,19 +738,25 @@ fn read_system_ram_gb() -> Option<(f64, f64)> {
     }
 }
 
-fn read_dxgi_vram_gb() -> Option<(f64, f64)> {
+fn read_dxgi_vram_gb() -> Option<(f64, f64, Option<f64>)> {
     let g = device::try_gpu()?;
     let mut loc = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     if unsafe {
         g.adapter
             .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut loc)
     }
-    .is_ok()
+    .is_err()
     {
-        Some((bytes_to_gb(loc.CurrentUsage), bytes_to_gb(loc.Budget)))
-    } else {
-        None
+        return None;
     }
+    let mut nonloc = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    let shared = unsafe {
+        g.adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut nonloc)
+    }
+    .ok()
+    .map(|()| bytes_to_gb(nonloc.CurrentUsage));
+    Some((bytes_to_gb(loc.CurrentUsage), bytes_to_gb(loc.Budget), shared))
 }
 
 fn active_adapter_luid_needle() -> String {
@@ -716,7 +848,6 @@ impl PdhGpuSampler {
                 FreeLibrary(hmod);
                 return None;
             }
-            // Prime first baseline sample.
             let _ = fn_collect(query);
             Some(Self {
                 hmod,
@@ -864,7 +995,7 @@ struct AmdAdlSampler {
 impl AmdAdlSampler {
     fn try_open() -> Option<Self> {
         let g = device::try_gpu()?;
-        if g.caps.is_warp || g.caps.effective_vendor_id() != 0x1002 {
+        if g.caps.is_warp || g.caps.vendor_id != 0x1002 {
             return None;
         }
         let target_name = g.caps.name.to_ascii_lowercase();
@@ -913,7 +1044,6 @@ impl AmdAdlSampler {
                 FreeLibrary(hmod);
                 return None;
             }
-            // Pick best matching AMD adapter (exact DXGI name match > RX/PRO discrete > first AMD).
             let mut best_exact: Option<i32> = None;
             let mut best_discrete: Option<i32> = None;
             let mut best_any: Option<i32> = None;
@@ -924,7 +1054,9 @@ impl AmdAdlSampler {
                     .position(|&b| b == 0)
                     .unwrap_or(a.str_adapter_name.len());
                 let nm = String::from_utf8_lossy(&a.str_adapter_name[..nul]).to_ascii_lowercase();
-                if !target_name.is_empty() && (nm.contains(&target_name) || target_name.contains(&nm)) {
+                if !target_name.is_empty()
+                    && (nm.contains(&target_name) || target_name.contains(&nm))
+                {
                     best_exact = Some(a.i_adapter_index);
                     break;
                 }
@@ -970,7 +1102,6 @@ impl AmdAdlSampler {
                 None
             }
         };
-        // ADL_PMLOG_SENSORS: 1=CLK_GFXCLK, 8=TEMP_EDGE, 19=ACT_GFX, 73=BOARD_POWER (fallback 58/38).
         let temp = s(8);
         let clk = s(1);
         let pwr = s(73).or_else(|| s(58)).or_else(|| s(38));
@@ -992,9 +1123,165 @@ impl Drop for AmdAdlSampler {
     }
 }
 
+// --- Optional Read-Only NVIDIA NVAPI Sensor Sampler (nvapi64.dll) ---
+
+type FnNvQuery = unsafe extern "C" fn(u32) -> *const c_void;
+type FnNvInit = unsafe extern "C" fn() -> i32;
+type FnNvEnumGpus = unsafe extern "C" fn(*mut *mut c_void, *mut u32) -> i32;
+type FnNvGetThermal = unsafe extern "C" fn(*mut c_void, u32, *mut c_void) -> i32;
+type FnNvGetClocks = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type FnNvGetPstates = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+
+struct NvapiLiveSampler {
+    hmod: HMODULE,
+    gpu: *mut c_void,
+    fn_thermal: Option<FnNvGetThermal>,
+    fn_clocks: Option<FnNvGetClocks>,
+    fn_pstates: Option<FnNvGetPstates>,
+}
+
+impl NvapiLiveSampler {
+    fn try_open() -> Option<Self> {
+        let g = device::try_gpu()?;
+        if g.caps.is_warp || g.caps.vendor_id != 0x10de {
+            return None;
+        }
+        unsafe {
+            let dll: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let Some(p_qi) = GetProcAddress(hmod, b"nvapi_QueryInterface\0".as_ptr()) else {
+                FreeLibrary(hmod);
+                return None;
+            };
+            let qi: FnNvQuery = std::mem::transmute(p_qi);
+            let p_init = qi(0x0150_e828);
+            let p_enum = qi(0xe5ac_921f);
+            if p_init.is_null() || p_enum.is_null() {
+                FreeLibrary(hmod);
+                return None;
+            }
+            let fn_init: FnNvInit = std::mem::transmute(p_init);
+            let fn_enum: FnNvEnumGpus = std::mem::transmute(p_enum);
+            if fn_init() != 0 {
+                FreeLibrary(hmod);
+                return None;
+            }
+            let mut handles = [std::ptr::null_mut::<c_void>(); 64];
+            let mut cnt: u32 = 0;
+            if fn_enum(handles.as_mut_ptr(), &mut cnt) != 0 || cnt == 0 || handles[0].is_null() {
+                FreeLibrary(hmod);
+                return None;
+            }
+            let p_th = qi(0xe364_0a56);
+            let p_clk = qi(0xdcb6_16c3);
+            let p_ps = qi(0x60de_d2ed);
+            Some(Self {
+                hmod,
+                gpu: handles[0],
+                fn_thermal: (!p_th.is_null()).then(|| std::mem::transmute(p_th)),
+                fn_clocks: (!p_clk.is_null()).then(|| std::mem::transmute(p_clk)),
+                fn_pstates: (!p_ps.is_null()).then(|| std::mem::transmute(p_ps)),
+            })
+        }
+    }
+
+    /// Returns `(temp_c, gpu_clk_mhz, mem_clk_mhz, gpu_util_pct)`.
+    fn sample(&self) -> (Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
+        let mut temp_c = None;
+        let mut gpu_clk = None;
+        let mut mem_clk = None;
+        let mut util_pct = None;
+        unsafe {
+            if let Some(fn_th) = self.fn_thermal {
+                #[repr(C)]
+                struct NvThermalSensor {
+                    controller: i32,
+                    default_min: i32,
+                    default_max: i32,
+                    current_temp: i32,
+                    target: i32,
+                }
+                #[repr(C)]
+                struct NvThermalSettingsV1 {
+                    version: u32,
+                    count: u32,
+                    sensors: [NvThermalSensor; 3],
+                }
+                let mut th: NvThermalSettingsV1 = std::mem::zeroed();
+                th.version = (1u32 << 16) | (std::mem::size_of::<NvThermalSettingsV1>() as u32);
+                if fn_th(self.gpu, 15, (&mut th as *mut NvThermalSettingsV1).cast()) == 0
+                    && th.count > 0
+                    && (1..=130).contains(&th.sensors[0].current_temp)
+                {
+                    temp_c = Some(th.sensors[0].current_temp);
+                }
+            }
+            if let Some(fn_clk) = self.fn_clocks {
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct NvClockDomain {
+                    flags: u32,
+                    freq_khz: u32,
+                }
+                #[repr(C)]
+                struct NvClockFreqsV2 {
+                    version: u32,
+                    clock_type: u32,
+                    domains: [NvClockDomain; 32],
+                }
+                let mut cf: NvClockFreqsV2 = std::mem::zeroed();
+                cf.version = (2u32 << 16) | (std::mem::size_of::<NvClockFreqsV2>() as u32);
+                cf.clock_type = 0;
+                if fn_clk(self.gpu, (&mut cf as *mut NvClockFreqsV2).cast()) == 0 {
+                    if (cf.domains[0].flags & 1) != 0 && cf.domains[0].freq_khz > 0 {
+                        gpu_clk = Some((cf.domains[0].freq_khz / 1000) as i32);
+                    }
+                    if (cf.domains[4].flags & 1) != 0 && cf.domains[4].freq_khz > 0 {
+                        mem_clk = Some((cf.domains[4].freq_khz / 1000) as i32);
+                    }
+                }
+            }
+            if let Some(fn_ps) = self.fn_pstates {
+                #[repr(C)]
+                #[derive(Clone, Copy)]
+                struct NvUtilEntry {
+                    present: u32,
+                    percentage: u32,
+                }
+                #[repr(C)]
+                struct NvDynamicPstatesV1 {
+                    version: u32,
+                    flags: u32,
+                    utilization: [NvUtilEntry; 8],
+                }
+                let mut ps: NvDynamicPstatesV1 = std::mem::zeroed();
+                ps.version = (1u32 << 16) | (std::mem::size_of::<NvDynamicPstatesV1>() as u32);
+                if fn_ps(self.gpu, (&mut ps as *mut NvDynamicPstatesV1).cast()) == 0
+                    && (ps.utilization[0].present & 1) != 0
+                    && ps.utilization[0].percentage <= 100
+                {
+                    util_pct = Some(ps.utilization[0].percentage as i32);
+                }
+            }
+        }
+        (temp_c, gpu_clk, mem_clk, util_pct)
+    }
+}
+
+impl Drop for NvapiLiveSampler {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hmod.is_null() {
+                FreeLibrary(self.hmod);
+            }
+        }
+    }
+}
+
 /// Read-only hardware GPU sensor snapshot for automatic diagnostic reports (F9 / auto low-FPS).
-/// Strictly read-only (never alters clocks, power limits, or driver profiles); fields unavailable
-/// on the current driver/GPU remain `None` and are reported honestly as unavailable.
 #[derive(Clone, Debug, Default)]
 pub struct GpuHwSensorSnapshot {
     pub adapter_name: String,
@@ -1009,129 +1296,7 @@ pub struct GpuHwSensorSnapshot {
     pub source: &'static str,
 }
 
-/// Read-only NVIDIA NVAPI physical-GPU sensor probe (thermal / clocks / utilization).
-/// Returns `(temp_c, gpu_clk_mhz, mem_clk_mhz, gpu_util_pct)`; never modifies driver state.
-fn query_nvapi_sensors_readonly() -> (Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
-    type FnQuery = unsafe extern "C" fn(u32) -> *const c_void;
-    type FnInit = unsafe extern "C" fn() -> i32;
-    type FnEnumGpus = unsafe extern "C" fn(*mut *mut c_void, *mut u32) -> i32;
-    type FnGetThermal = unsafe extern "C" fn(*mut c_void, u32, *mut c_void) -> i32;
-    type FnGetClocks = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
-    type FnGetPstates = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
-
-    let dll: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-    let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
-    if hmod.is_null() {
-        return (None, None, None, None);
-    }
-    let mut temp_c = None;
-    let mut gpu_clk = None;
-    let mut mem_clk = None;
-    let mut util_pct = None;
-    unsafe {
-        if let Some(p_qi) = GetProcAddress(hmod, b"nvapi_QueryInterface\0".as_ptr()) {
-            let qi: FnQuery = std::mem::transmute(p_qi);
-            let p_init = qi(0x0150_e828); // NvAPI_Initialize
-            let p_enum = qi(0xe5ac_921f); // NvAPI_EnumPhysicalGPUs
-            if !p_init.is_null() && !p_enum.is_null() {
-                let fn_init: FnInit = std::mem::transmute(p_init);
-                let fn_enum: FnEnumGpus = std::mem::transmute(p_enum);
-                if fn_init() == 0 {
-                    let mut handles = [std::ptr::null_mut::<c_void>(); 64];
-                    let mut cnt: u32 = 0;
-                    if fn_enum(handles.as_mut_ptr(), &mut cnt) == 0 && cnt > 0 && !handles[0].is_null() {
-                        let gpu = handles[0];
-                        // NvAPI_GPU_GetThermalSettings (V1: version = (1<<16) | 56 = 0x10038)
-                        let p_th = qi(0xe364_0a56);
-                        if !p_th.is_null() {
-                            #[repr(C)]
-                            struct NvThermalSensor {
-                                controller: i32,
-                                default_min: i32,
-                                default_max: i32,
-                                current_temp: i32,
-                                target: i32,
-                            }
-                            #[repr(C)]
-                            struct NvThermalSettingsV1 {
-                                version: u32,
-                                count: u32,
-                                sensors: [NvThermalSensor; 3],
-                            }
-                            let fn_th: FnGetThermal = std::mem::transmute(p_th);
-                            let mut th: NvThermalSettingsV1 = std::mem::zeroed();
-                            th.version = (1u32 << 16) | (std::mem::size_of::<NvThermalSettingsV1>() as u32);
-                            if fn_th(gpu, 15, (&mut th as *mut NvThermalSettingsV1).cast()) == 0
-                                && th.count > 0
-                                && (1..=130).contains(&th.sensors[0].current_temp)
-                            {
-                                temp_c = Some(th.sensors[0].current_temp);
-                            }
-                        }
-                        // NvAPI_GPU_GetAllClockFrequencies (V2: clock_type=0 current, domain 0=GPU, 4=MEM)
-                        let p_clk = qi(0xdcb6_16c3);
-                        if !p_clk.is_null() {
-                            #[repr(C)]
-                            #[derive(Clone, Copy)]
-                            struct NvClockDomain {
-                                flags: u32, // bit 0 = bIsPresent
-                                freq_khz: u32,
-                            }
-                            #[repr(C)]
-                            struct NvClockFreqsV2 {
-                                version: u32,
-                                clock_type: u32, // 0 = NV_GPU_CLOCK_FREQUENCIES_CURRENT_FREQ
-                                domains: [NvClockDomain; 32],
-                            }
-                            let fn_clk: FnGetClocks = std::mem::transmute(p_clk);
-                            let mut cf: NvClockFreqsV2 = std::mem::zeroed();
-                            cf.version = (2u32 << 16) | (std::mem::size_of::<NvClockFreqsV2>() as u32);
-                            cf.clock_type = 0;
-                            if fn_clk(gpu, (&mut cf as *mut NvClockFreqsV2).cast()) == 0 {
-                                if (cf.domains[0].flags & 1) != 0 && cf.domains[0].freq_khz > 0 {
-                                    gpu_clk = Some((cf.domains[0].freq_khz / 1000) as i32);
-                                }
-                                if (cf.domains[4].flags & 1) != 0 && cf.domains[4].freq_khz > 0 {
-                                    mem_clk = Some((cf.domains[4].freq_khz / 1000) as i32);
-                                }
-                            }
-                        }
-                        // NvAPI_GPU_GetDynamicPstatesInfoEx (V1: utilization[0]=GPU)
-                        let p_ps = qi(0x60de_d2ed);
-                        if !p_ps.is_null() {
-                            #[repr(C)]
-                            #[derive(Clone, Copy)]
-                            struct NvUtilEntry {
-                                present: u32,
-                                percentage: u32,
-                            }
-                            #[repr(C)]
-                            struct NvDynamicPstatesV1 {
-                                version: u32,
-                                flags: u32,
-                                utilization: [NvUtilEntry; 8],
-                            }
-                            let fn_ps: FnGetPstates = std::mem::transmute(p_ps);
-                            let mut ps: NvDynamicPstatesV1 = std::mem::zeroed();
-                            ps.version = (1u32 << 16) | (std::mem::size_of::<NvDynamicPstatesV1>() as u32);
-                            if fn_ps(gpu, (&mut ps as *mut NvDynamicPstatesV1).cast()) == 0
-                                && (ps.utilization[0].present & 1) != 0
-                                && ps.utilization[0].percentage <= 100
-                            {
-                                util_pct = Some(ps.utilization[0].percentage as i32);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        FreeLibrary(hmod);
-    }
-    (temp_c, gpu_clk, mem_clk, util_pct)
-}
-
 /// Captures a one-shot read-only GPU sensor + DXGI VRAM snapshot for F9 / auto low-FPS reports.
-/// Zero background threads and zero steady-state cost when not called.
 pub fn query_gpu_hw_sensors_oneshot() -> GpuHwSensorSnapshot {
     let mut snap = GpuHwSensorSnapshot {
         source: "DXGI only",
@@ -1140,9 +1305,8 @@ pub fn query_gpu_hw_sensors_oneshot() -> GpuHwSensorSnapshot {
     let Some(g) = device::try_gpu() else {
         return snap;
     };
-    let eff_vendor = g.caps.effective_vendor_id();
     snap.adapter_name = g.caps.name.clone();
-    snap.vendor_id = eff_vendor;
+    snap.vendor_id = g.caps.vendor_id;
     let mut vmi = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     if unsafe {
         g.adapter
@@ -1157,7 +1321,7 @@ pub fn query_gpu_hw_sensors_oneshot() -> GpuHwSensorSnapshot {
         snap.source = "WARP (DXGI only)";
         return snap;
     }
-    if eff_vendor == 0x1002 {
+    if g.caps.vendor_id == 0x1002 {
         if let Some(adl) = AmdAdlSampler::try_open() {
             let (temp, clk, pwr, util) = adl.sample();
             snap.temp_c = temp;
@@ -1166,17 +1330,21 @@ pub fn query_gpu_hw_sensors_oneshot() -> GpuHwSensorSnapshot {
             snap.gpu_util_pct = util;
             snap.source = "DXGI + AMD ADL2 (read-only)";
         }
-    } else if eff_vendor == 0x10de {
-        let (temp, clk, mclk, util) = query_nvapi_sensors_readonly();
-        snap.temp_c = temp;
-        snap.gpu_clk_mhz = clk;
-        snap.mem_clk_mhz = mclk;
-        snap.gpu_util_pct = util;
-        snap.source = if temp.is_some() || clk.is_some() || util.is_some() {
-            "DXGI + NVIDIA NVAPI (read-only; board power N/A via public NVAPI)"
+    } else if g.caps.vendor_id == 0x10de {
+        if let Some(nv) = NvapiLiveSampler::try_open() {
+            let (temp, clk, mclk, util) = nv.sample();
+            snap.temp_c = temp;
+            snap.gpu_clk_mhz = clk;
+            snap.mem_clk_mhz = mclk;
+            snap.gpu_util_pct = util;
+            snap.source = if temp.is_some() || clk.is_some() || util.is_some() {
+                "DXGI + NVIDIA NVAPI (read-only; board power N/A via public NVAPI)"
+            } else {
+                "DXGI only (NVAPI unavailable)"
+            };
         } else {
-            "DXGI only (NVAPI unavailable)"
-        };
+            snap.source = "DXGI only (NVAPI unavailable)";
+        }
     }
     snap
 }
@@ -1209,7 +1377,6 @@ fn start_telemetry_thread() {
             return;
         }
     }
-    // Detach any old stopping worker cleanly.
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
     let handle = std::thread::Builder::new()
@@ -1219,10 +1386,14 @@ fn start_telemetry_thread() {
             let pid_needle = format!("pid_{}_", unsafe { GetCurrentProcessId() });
             let mut pdh = PdhGpuSampler::open(luid_needle, pid_needle);
             let adl = AmdAdlSampler::try_open();
+            let nvapi = if adl.is_none() {
+                NvapiLiveSampler::try_open()
+            } else {
+                None
+            };
             let mut prev_cpu = read_system_times();
 
             while !stop_bg.load(Ordering::Acquire) {
-                // Sleep 250 ms in 25 ms slices so turning OFF exits promptly.
                 for _ in 0..10 {
                     if stop_bg.load(Ordering::Acquire) {
                         return;
@@ -1241,18 +1412,25 @@ fn start_telemetry_thread() {
                 prev_cpu = cur_cpu;
                 let ram = read_system_ram_gb();
                 let vram = read_dxgi_vram_gb();
-                let (amd_temp, amd_clk, amd_pwr, amd_act_gfx) = adl
-                    .as_ref()
-                    .map_or((None, None, None, None), |a| a.sample());
-                let gpu_pct = combine_gpu_util_pct(pdh_gpu_pct, amd_act_gfx);
+
+                let (hw_temp, hw_clk, hw_pwr, hw_util) = if let Some(ref a) = adl {
+                    a.sample()
+                } else if let Some(ref nv) = nvapi {
+                    let (t, c, _mc, u) = nv.sample();
+                    (t, c, None, u)
+                } else {
+                    (None, None, None, None)
+                };
+                let gpu_pct = combine_gpu_util_pct(pdh_gpu_pct, hw_util);
 
                 let mut dst = LATEST_HW.lock();
                 if gpu_pct.is_some() {
                     dst.gpu_util_pct = gpu_pct;
                 }
-                if let Some((u, b)) = vram {
+                if let Some((u, b, sh)) = vram {
                     dst.vram_used_gb = Some(u);
                     dst.vram_budget_gb = Some(b);
+                    dst.vram_shared_gb = sh;
                 }
                 if cpu_pct.is_some() {
                     dst.cpu_util_pct = cpu_pct;
@@ -1261,9 +1439,9 @@ fn start_telemetry_thread() {
                     dst.ram_used_gb = Some(u);
                     dst.ram_total_gb = Some(t);
                 }
-                dst.amd_temp_c = amd_temp;
-                dst.amd_clk_mhz = amd_clk;
-                dst.amd_pwr_w = amd_pwr;
+                dst.gpu_temp_c = hw_temp;
+                dst.gpu_clk_mhz = hw_clk;
+                dst.gpu_pwr_w = hw_pwr;
             }
         })
         .ok();
@@ -1289,518 +1467,142 @@ fn stop_telemetry_thread(wait_join: bool) {
 }
 
 // =============================================================================
-// 4. Pure testable text formatting & layout / vertex generation
+// 4. Structured Pipeline Snapshot & OSD_SNAP Log Summary Formatter
 // =============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OsdLine {
-    pub label: String,
-    pub value: String,
-}
-
-impl OsdLine {
-    pub fn full_text(&self) -> String {
-        let mut s = String::with_capacity(self.label.len() + self.value.len());
-        s.push_str(&self.label);
-        s.push_str(&self.value);
-        s
-    }
-
-    pub fn char_len(&self) -> usize {
-        self.label.len() + self.value.len()
-    }
-}
-
-pub fn format_osd_lines_with_mode(
-    fs: &FrameWindowStats,
-    hw: &HardwareTelemetry,
-    mode: OsdMode,
-    upscale_line: Option<String>,
-) -> Vec<OsdLine> {
-    format_osd_lines_with_mode_and_fg(
-        fs,
-        hw,
-        mode,
-        upscale_line,
-        crate::framegen::FrameGenOsdSnapshot::default(),
-    )
-}
-
-fn fg_osd_short_tag(ver_major: u8) -> &'static str {
-    match ver_major {
-        4..=9 => "FG4",
-        3 => "FG3",
-        _ => "FG",
-    }
-}
-
-/// Formats OSD lines with mandatory dual-metric FPS display whenever Frame Generation is active:
-/// ALWAYS displays native real-frame FPS/ms alongside display FPS `[FG4 x2]`/`[FG3 x2]`/`[FG x2]`
-/// (never display-only FPS!), and keeps `1% low` / `>33.3ms` strictly on native real frames (`AGENTS.md §4`).
-pub fn format_osd_lines_with_mode_and_fg(
-    fs: &FrameWindowStats,
-    hw: &HardwareTelemetry,
-    mode: OsdMode,
-    upscale_line: Option<String>,
-    fg: crate::framegen::FrameGenOsdSnapshot,
-) -> Vec<OsdLine> {
-    let (fg_tag, fg_mult) = if fg.dlssg_shown > 0 {
-        ("DLSSG", fg.dlssg_shown)
-    } else if fg.xefg_shown > 0 {
-        ("XeFG", fg.xefg_shown)
-    } else {
-        (fg_osd_short_tag(fg.ver_major), 2)
-    };
-    let fps_line = if fg.active {
-        let nat_str = match fs.fps_05s {
-            Some(f) => format!("{:>3}", f.round().clamp(0.0, 9999.0) as u32),
-            None => " --".to_string(),
+fn collect_pipeline_snapshot(width: u32, height: u32, detailed: bool) -> PipelineOsdSnapshot {
+    let fg = crate::framegen::osd_snapshot();
+    if !detailed {
+        return PipelineOsdSnapshot {
+            fg,
+            ..Default::default()
         };
-        let ms_str = match fs.avg_frame_ms_05s {
-            Some(m) => format!("{m:>4.1}"),
-            None => "  --".to_string(),
-        };
-        let disp_fps = fg.display_fps_05s.or_else(|| fs.fps_05s.map(|f| f * f64::from(fg_mult)));
-        let disp_str = match disp_fps {
-            Some(f) => format!("{:>3}", f.round().clamp(0.0, 9999.0) as u32),
-            None => " --".to_string(),
-        };
-        OsdLine {
-            label: "FPS   ".to_string(),
-            value: format!("Nat {nat_str} ({ms_str}ms) -> Disp {disp_str} [{fg_tag} x{fg_mult}]"),
+    }
+    let (active, rw, rh, scale_pct, rcas_pct) = crate::fsr::active_upscaler_osd_info(width, height);
+    let upscale_tag = match active {
+        crate::fsr::UpscaleMode::Fsr => {
+            let tag = crate::fsr::detected_upscaler_short_tag();
+            format!("{tag} {scale_pct}% RCAS {rcas_pct}%")
         }
-    } else {
-        let fps_str = match fs.fps_05s {
-            Some(f) => format!("{:>4}", f.round().clamp(0.0, 9999.0) as u32),
-            None => "  --".to_string(),
-        };
-        let ms_str = match fs.avg_frame_ms_05s {
-            Some(m) => format!("{m:>5.1}"),
-            None => "   --".to_string(),
-        };
-        OsdLine {
-            label: "FPS   ".to_string(),
-            value: format!("{fps_str}  frame {ms_str} ms"),
+        crate::fsr::UpscaleMode::Dlss => {
+            let tag = if (rw, rh) == (width, height) {
+                "DLAA"
+            } else {
+                "DLSS"
+            };
+            let preset = match crate::streamline::requested_dlss_preset() {
+                crate::streamline::DlssPreset::Default => String::new(),
+                p => format!("-{}", p.as_str().to_ascii_uppercase()),
+            };
+            format!("{tag}{preset} {scale_pct}%")
         }
+        crate::fsr::UpscaleMode::Xess => {
+            let tag = if (rw, rh) == (width, height) {
+                "XeAA"
+            } else {
+                "XeSS"
+            };
+            format!("{tag} {scale_pct}%")
+        }
+        crate::fsr::UpscaleMode::ExtNgx => format!("NGX {scale_pct}%"),
+        crate::fsr::UpscaleMode::Taa2 => format!("TAA2 {scale_pct}%"),
     };
-
-    if mode == OsdMode::Compact {
-        let mut lines = Vec::with_capacity(2);
-        lines.push(fps_line);
-        let low1_str = match fs.low1_ms_30s {
-            Some(m) => format!("{m:>5.1}"),
-            None => "   --".to_string(),
-        };
-        lines.push(OsdLine {
-            label: "1% low".to_string(),
-            value: format!(" {low1_str} ms  >33.3ms {:>3}", fs.gt_33_3_count_30s),
-        });
-        return lines;
+    let res_path = if (rw, rh) == (width, height) {
+        format!("{width}x{height} Native")
+    } else {
+        format!("{rw}x{rh}->{width}x{height}")
+    };
+    let low_latency = format_low_latency_label(crate::streamline::active_reflex_mode());
+    let fg_fresh_pso = crate::pipeline::fg_fresh_pso_total();
+    PipelineOsdSnapshot {
+        upscale_tag,
+        res_path,
+        low_latency,
+        fg_fresh_pso,
+        fg,
     }
-
-    let mut lines = format_osd_lines(fs, hw);
-    if !lines.is_empty() && fg.active {
-        lines[0] = fps_line;
-    }
-    if let Some(up_val) = upscale_line {
-        let full_up = if fg.active {
-            format!("{up_val} | {fg_tag} x{fg_mult}")
-        } else {
-            up_val
-        };
-        lines.push(OsdLine {
-            label: "UPSC  ".to_string(),
-            value: full_up,
-        });
-    }
-    if fg.active {
-        let value = if fg.dlssg_shown > 0 {
-            let avg = if fg.dlssg_shown_avg > 0.0 {
-                format!("{:.2}", fg.dlssg_shown_avg)
-            } else {
-                "--".to_string()
-            };
-            let status = if fg.dlssg_status == 0 {
-                "OK".to_string()
-            } else {
-                format!("ERR {:#x}", fg.dlssg_status)
-            };
-            format!(" gen={} shown/frame {avg} status {status}", fg.generated_frames)
-        } else if fg.xefg_shown > 0 {
-            let avg = if fg.xefg_shown_avg > 0.0 {
-                format!("{:.2}", fg.xefg_shown_avg)
-            } else {
-                "--".to_string()
-            };
-            let status = if fg.xefg_status == 0 {
-                "OK".to_string()
-            } else if fg.xefg_status > 0 {
-                format!("WARN {}", fg.xefg_status)
-            } else {
-                format!("ERR {}", fg.xefg_status)
-            };
-            format!(" gen={} shown/frame {avg} status {status}", fg.generated_frames)
-        } else {
-            format!(
-                " gen={} disp {:.1}ms pace_err {:.1}ms",
-                fg.generated_frames, fg.last_dispatch_ms, fg.last_pacing_err_ms
-            )
-        };
-        lines.push(OsdLine {
-            label: "FG    ".to_string(),
-            value,
-        });
-    }
-    lines
 }
 
-/// Low-latency row of the detailed OSD (`REFLEX`, `AL2`, or `XELL`); `None` while inactive.
-fn reflex_osd_line(mode: crate::streamline::ReflexMode) -> Option<OsdLine> {
+fn format_low_latency_label(mode: crate::streamline::ReflexMode) -> String {
     use crate::streamline::ReflexMode;
     match mode {
-        ReflexMode::On => Some(OsdLine {
-            label: "REFLEX".to_string(),
-            value: " On".to_string(),
-        }),
-        ReflexMode::Boost => Some(OsdLine {
-            label: "REFLEX".to_string(),
-            value: " On+Boost".to_string(),
-        }),
+        ReflexMode::On => "REFLEX On".to_string(),
+        ReflexMode::Boost => "REFLEX Boost".to_string(),
         ReflexMode::Off => {
             if crate::xess::xell_active() {
-                Some(OsdLine {
-                    label: "XELL  ".to_string(),
-                    value: " On".to_string(),
-                })
+                "XeLL On".to_string()
             } else if crate::antilag2::is_active() {
-                Some(OsdLine {
-                    label: "AL2   ".to_string(),
-                    value: " On".to_string(),
-                })
+                "AL2 On".to_string()
             } else {
-                None
+                "LAT Off".to_string()
             }
         }
     }
 }
 
-pub fn format_osd_lines(fs: &FrameWindowStats, hw: &HardwareTelemetry) -> Vec<OsdLine> {
-    let mut lines = Vec::with_capacity(6);
-
-    // Line 1: FPS   71   frame 14.0 ms
-    let fps_str = match fs.fps_05s {
-        Some(f) => format!("{:>4}", f.round().clamp(0.0, 9999.0) as u32),
-        None => "  --".to_string(),
-    };
-    let ms_str = match fs.avg_frame_ms_05s {
-        Some(m) => format!("{m:>5.1}"),
-        None => "   --".to_string(),
-    };
-    lines.push(OsdLine {
-        label: "FPS   ".to_string(),
-        value: format!("{fps_str}  frame {ms_str} ms"),
-    });
-
-    // Line 2: 1% low 29.0 ms  >33.3ms 2
-    let low1_str = match fs.low1_ms_30s {
-        Some(m) => format!("{m:>5.1}"),
-        None => "   --".to_string(),
-    };
-    lines.push(OsdLine {
-        label: "1% low".to_string(),
-        value: format!(" {low1_str} ms  >33.3ms {:>3}", fs.gt_33_3_count_30s),
-    });
-
-    // Line 3: GPU   98%  busy 13.9 ms
-    let gpu_pct_str = match hw.gpu_util_pct {
-        Some(p) => format!("{:>3}%", p.round().clamp(0.0, 100.0) as u32),
-        None => " --%".to_string(),
-    };
-    let busy_str = match fs.gpu_busy_ms_05s {
-        Some(b) => format!("{b:>5.1}"),
-        None => "   --".to_string(),
-    };
-    lines.push(OsdLine {
-        label: "GPU   ".to_string(),
-        value: format!("{gpu_pct_str}  busy  {busy_str} ms"),
-    });
-
-    // Line 4: VRAM  10.9/15.6 GB
-    let vram_str = match (hw.vram_used_gb, hw.vram_budget_gb) {
-        (Some(u), Some(b)) => format!("{u:>4.1}/{b:<4.1} GB"),
-        _ => "  --/--   GB".to_string(),
-    };
-    lines.push(OsdLine {
-        label: "VRAM  ".to_string(),
-        value: format!(" {vram_str}"),
-    });
-
-    // Line 5: CPU   42%  RAM 21.3/31.8 GB
-    let cpu_str = match hw.cpu_util_pct {
-        Some(p) => format!("{:>3}%", p.round().clamp(0.0, 100.0) as u32),
-        None => " --%".to_string(),
-    };
-    let ram_str = match (hw.ram_used_gb, hw.ram_total_gb) {
-        (Some(u), Some(t)) => format!("{u:>4.1}/{t:<4.1} GB"),
-        _ => "  --/--   GB".to_string(),
-    };
-    lines.push(OsdLine {
-        label: "CPU   ".to_string(),
-        value: format!("{cpu_str}  RAM {ram_str}"),
-    });
-
-    // Optional Line 6 (AMD ADL2): GPU temp 61C  clk 2712MHz  pwr 240W
-    if hw.amd_temp_c.is_some() || hw.amd_clk_mhz.is_some() || hw.amd_pwr_w.is_some() {
-        let t_str = match hw.amd_temp_c {
-            Some(t) => format!("{t:>2}C"),
-            None => "--C".to_string(),
+pub fn format_snap_summary(
+    mode: OsdMode,
+    fs: &FrameWindowStats,
+    hw: &HardwareTelemetry,
+    pipe: &PipelineOsdSnapshot,
+) -> String {
+    let fps = fs
+        .fps_05s
+        .map_or("--".to_string(), |f| format!("{}", f.round() as u32));
+    let ms = fs
+        .avg_frame_ms_05s
+        .map_or("--".to_string(), |m| format!("{m:.1}"));
+    let l1 = fs
+        .low1_ms_30s
+        .map_or("--".to_string(), |m| format!("{m:.1}"));
+    let mut parts = Vec::with_capacity(8);
+    if pipe.fg.active {
+        let mult = if pipe.fg.dlssg_shown > 0 {
+            pipe.fg.dlssg_shown
+        } else if pipe.fg.xefg_shown > 0 {
+            pipe.fg.xefg_shown
+        } else {
+            2
         };
-        let c_str = match hw.amd_clk_mhz {
-            Some(c) => format!("{c:>4}MHz"),
-            None => "----MHz".to_string(),
-        };
-        let p_str = match hw.amd_pwr_w {
-            Some(p) => format!("{p:>3}W"),
-            None => "---W".to_string(),
-        };
-        lines.push(OsdLine {
-            label: "GPU   ".to_string(),
-            value: format!(" temp {t_str}  clk {c_str}  pwr {p_str}"),
-        });
-    }
-
-    lines
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OsdVertex {
-    pub pos: [f32; 2],
-    pub uv: [f32; 2],
-    pub color: [f32; 4],
-}
-
-#[inline]
-pub fn osd_scale_for_resolution(width: u32, height: u32) -> u32 {
-    if width >= 2560 || height >= 1440 {
-        2
+        let disp = pipe
+            .fg
+            .display_fps_05s
+            .or_else(|| fs.fps_05s.map(|f| f * f64::from(mult)))
+            .map_or("--".to_string(), |f| format!("{}", f.round() as u32));
+        parts.push(format!("FPS Nat {fps} ({ms}ms) -> Disp {disp} x{mult}"));
     } else {
-        1
+        parts.push(format!("FPS {fps} frame {ms}ms"));
     }
-}
-
-#[inline]
-fn adjust_color_for_format(c: [f32; 4], hdr_linear: bool) -> [f32; 4] {
-    if !hdr_linear {
-        return c;
-    }
-    // scRGB linear FP16: convert sRGB to linear and target ~160 nits white (2.0).
-    [
-        c[0].powf(2.2) * 2.0,
-        c[1].powf(2.2) * 2.0,
-        c[2].powf(2.2) * 2.0,
-        c[3],
-    ]
-}
-
-#[inline]
-fn push_quad(
-    verts: &mut Vec<OsdVertex>,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    u0: f32,
-    v0: f32,
-    u1: f32,
-    v1: f32,
-    inv_w: f32,
-    inv_h: f32,
-    color: [f32; 4],
-) {
-    if verts.len() + 6 > MAX_VERTS {
-        return;
-    }
-    let nx0 = x0 * inv_w * 2.0 - 1.0;
-    let nx1 = x1 * inv_w * 2.0 - 1.0;
-    let ny0 = 1.0 - y0 * inv_h * 2.0;
-    let ny1 = 1.0 - y1 * inv_h * 2.0;
-
-    verts.push(OsdVertex { pos: [nx0, ny0], uv: [u0, v0], color });
-    verts.push(OsdVertex { pos: [nx1, ny0], uv: [u1, v0], color });
-    verts.push(OsdVertex { pos: [nx1, ny1], uv: [u1, v1], color });
-    verts.push(OsdVertex { pos: [nx0, ny0], uv: [u0, v0], color });
-    verts.push(OsdVertex { pos: [nx1, ny1], uv: [u1, v1], color });
-    verts.push(OsdVertex { pos: [nx0, ny1], uv: [u0, v1], color });
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OsdRectPx {
-    pub x0: i32,
-    pub y0: i32,
-    pub x1: i32,
-    pub y1: i32,
-    pub scale: u32,
-}
-
-/// Builds pixel-snapped top-right OSD vertices (backdrop + 1px dark offset outline + glyphs).
-/// Pure function, fully unit-testable without D3D12.
-pub fn build_osd_vertices(
-    lines: &[OsdLine],
-    width: u32,
-    height: u32,
-    hdr_linear: bool,
-) -> (Vec<OsdVertex>, OsdRectPx) {
-    let scale = osd_scale_for_resolution(width, height);
-    let max_cols = lines.iter().map(OsdLine::char_len).max().unwrap_or(0) as i32;
-    let num_lines = lines.len() as i32;
-    if width == 0 || height == 0 || max_cols == 0 || num_lines == 0 {
-        return (
-            Vec::new(),
-            OsdRectPx {
-                x0: 0,
-                y0: 0,
-                x1: 0,
-                y1: 0,
-                scale,
-            },
-        );
-    }
-
-    let cw = (GLYPH_W * scale) as i32;
-    let ch = (GLYPH_H * scale) as i32;
-    let line_step = ch + (2 * scale) as i32;
-    let pad_x = (8 * scale) as i32;
-    let pad_y = (6 * scale) as i32;
-
-    let text_w = max_cols * cw;
-    let text_h = (num_lines - 1) * line_step + ch;
-    let box_w = text_w + pad_x * 2;
-    let box_h = text_h + pad_y * 2;
-
-    let x0 = ((width as i32) - OSD_MARGIN_PX - box_w).max(0);
-    let y0 = OSD_MARGIN_PX.min(((height as i32) - box_h).max(0));
-    let x1 = (x0 + box_w).min(width as i32);
-    let y1 = (y0 + box_h).min(height as i32);
-
-    let inv_w = 1.0f32 / (width as f32);
-    let inv_h = 1.0f32 / (height as f32);
-
-    let bg_col = adjust_color_for_format([0.03, 0.04, 0.06, 0.72], hdr_linear);
-    let sh_col = adjust_color_for_format([0.0, 0.0, 0.0, 0.85], hdr_linear);
-    let lbl_col = adjust_color_for_format([1.00, 0.64, 0.18, 1.0], hdr_linear);
-    let val_col = adjust_color_for_format([0.95, 0.97, 1.00, 1.0], hdr_linear);
-
-    let mut verts = Vec::with_capacity(MAX_VERTS.min(6 + (max_cols * num_lines * 12) as usize));
-
-    // 1. Translucent dark backdrop strip (samples center of solid white cell 0).
-    let solid_u = 4.0f32 / (ATLAS_W as f32);
-    let solid_v = 8.0f32 / (ATLAS_H as f32);
-    push_quad(
-        &mut verts,
-        x0 as f32,
-        y0 as f32,
-        x1 as f32,
-        y1 as f32,
-        solid_u,
-        solid_v,
-        solid_u,
-        solid_v,
-        inv_w,
-        inv_h,
-        bg_col,
-    );
-
-    let cell_u = (GLYPH_W as f32) / (ATLAS_W as f32);
-    let cell_v = (GLYPH_H as f32) / (ATLAS_H as f32);
-    let sh_off = scale as f32;
-
-    // 2. Dark 1px offset backing then foreground glyphs for every non-space ASCII character.
-    for (li, line) in lines.iter().enumerate() {
-        let base_y = (y0 + pad_y + (li as i32) * line_step) as f32;
-        let label_len = line.label.len();
-        let full = line.full_text();
-        for (ci, b) in full.bytes().enumerate() {
-            if b <= 0x20 || b > 0x7E {
-                continue;
-            }
-            let cell_idx = (b - 0x20) as u32 + 1;
-            let ac = cell_idx % ATLAS_COLS;
-            let ar = cell_idx / ATLAS_COLS;
-            let u0 = (ac as f32) * cell_u;
-            let v0 = (ar as f32) * cell_v;
-            let u1 = u0 + cell_u;
-            let v1 = v0 + cell_v;
-
-            let gx0 = (x0 + pad_x + (ci as i32) * cw) as f32;
-            let gy0 = base_y;
-            let gx1 = gx0 + (cw as f32);
-            let gy1 = gy0 + (ch as f32);
-
-            push_quad(
-                &mut verts,
-                gx0 + sh_off,
-                gy0 + sh_off,
-                gx1 + sh_off,
-                gy1 + sh_off,
-                u0,
-                v0,
-                u1,
-                v1,
-                inv_w,
-                inv_h,
-                sh_col,
-            );
-            let col = if ci < label_len { lbl_col } else { val_col };
-            push_quad(
-                &mut verts, gx0, gy0, gx1, gy1, u0, v0, u1, v1, inv_w, inv_h, col,
-            );
+    parts.push(format!("1%low {l1}ms >33.3ms {}", fs.gt_33_3_count_30s));
+    if mode != OsdMode::Compact {
+        let g = hw
+            .gpu_util_pct
+            .map_or("--%".to_string(), |p| format!("{}%", p.round() as u32));
+        let b = fs
+            .gpu_busy_ms_05s
+            .map_or("--".to_string(), |m| format!("{m:.1}"));
+        parts.push(format!("GPU {g} busy {b}ms"));
+        if let (Some(u), Some(bd)) = (hw.vram_used_gb, hw.vram_budget_gb) {
+            parts.push(format!("VRAM {u:.1}/{bd:.1}GB"));
+        }
+        if let Some(c) = hw.cpu_util_pct {
+            parts.push(format!("CPU {}%", c.round() as u32));
         }
     }
-
-    (
-        verts,
-        OsdRectPx {
-            x0,
-            y0,
-            x1,
-            y1,
-            scale,
-        },
-    )
-}
-
-/// Builds the 128x128 R8_UNORM font atlas bytes (cell 0 = solid 0xFF, cells 1..=95 = ASCII).
-pub fn build_font_atlas_r8() -> Vec<u8> {
-    let mut img = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
-    // Cell 0: solid white (0xFF) for translucent backdrop rectangles.
-    for r in 0..GLYPH_H {
-        let row_off = (r * ATLAS_W) as usize;
-        for c in 0..GLYPH_W as usize {
-            img[row_off + c] = 0xFF;
+    if mode == OsdMode::Detailed {
+        if let Some(l01) = fs.low01_ms_30s {
+            parts.push(format!("0.1%low {l01:.1}ms"));
         }
-    }
-    // Cells 1..=95: ASCII 0x20..=0x7E.
-    for (gi, rows) in FONT_8X16.iter().enumerate() {
-        let cell_idx = (gi as u32) + 1;
-        let ac = cell_idx % ATLAS_COLS;
-        let ar = cell_idx / ATLAS_COLS;
-        let bx = (ac * GLYPH_W) as usize;
-        let by = (ar * GLYPH_H) as usize;
-        for (r, &bits) in rows.iter().enumerate() {
-            let row_off = (by + r) * (ATLAS_W as usize) + bx;
-            for c in 0..8usize {
-                if ((bits >> (7 - c)) & 1) != 0 {
-                    img[row_off + c] = 0xFF;
-                }
-            }
+        if !pipe.upscale_tag.is_empty() {
+            parts.push(format!("UPSC {} {}", pipe.upscale_tag, pipe.res_path));
         }
+        parts.push(format!("LAT {} PSO {}", pipe.low_latency, pipe.fg_fresh_pso));
     }
-    img
+    parts.join(" ; ")
 }
 
 // =============================================================================
-// 5. Lazy D3D12 Overlay Pipeline & Rendering
+// 5. Lazy Native D3D12 Premul-RGBA8 Overlay Pipeline (`VS/PS_UI_COMPOSITE`)
 // =============================================================================
 
 struct OsdGpuOverlay {
@@ -1808,24 +1610,25 @@ struct OsdGpuOverlay {
     pso: ID3D12PipelineState,
     pso_format: DXGI_FORMAT,
     srv_heap: ID3D12DescriptorHeap,
+    srv_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
     srv_gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
     _rtv_heap: ID3D12DescriptorHeap,
     rtv_cpu: [D3D12_CPU_DESCRIPTOR_HANDLE; 3],
     rtv_raw_ptrs: [usize; 3],
-    font_tex: ID3D12Resource,
-    font_upload: Option<ID3D12Resource>,
-    font_fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    font_uploaded: bool,
-    vb: [ID3D12Resource; 3],
-    vb_ptr: [*mut u8; 3],
-    vb_gpu: [u64; 3],
-    slot_gen: [u64; 3],
-    cached_verts: Vec<OsdVertex>,
-    mesh_gen: u64,
+    tex: ID3D12Resource,
+    tex_w: u32,
+    tex_h: u32,
+    tex_fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    tex_initialized: bool,
+    upload: [ID3D12Resource; 3],
+    upload_ptr: [*mut u8; 3],
+    retired: Vec<(u64, ID3D12Resource)>,
+    frame_seq: u64,
     last_osd_gen: u64,
     last_dims: (u32, u32),
     last_fmt: DXGI_FORMAT,
     last_refresh: Option<Instant>,
+    panel_rect: OsdRectPx,
 }
 unsafe impl Send for OsdGpuOverlay {}
 
@@ -1837,35 +1640,6 @@ fn create_osd_pso(
     rtv_fmt: DXGI_FORMAT,
 ) -> Option<ID3D12PipelineState> {
     unsafe {
-        let input_elems = [
-            D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(c"POSITION".as_ptr().cast()),
-                SemanticIndex: 0,
-                Format: DXGI_FORMAT_R32G32_FLOAT,
-                InputSlot: 0,
-                AlignedByteOffset: 0,
-                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-                InstanceDataStepRate: 0,
-            },
-            D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
-                SemanticIndex: 0,
-                Format: DXGI_FORMAT_R32G32_FLOAT,
-                InputSlot: 0,
-                AlignedByteOffset: 8,
-                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-                InstanceDataStepRate: 0,
-            },
-            D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(c"COLOR".as_ptr().cast()),
-                SemanticIndex: 0,
-                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                InputSlot: 0,
-                AlignedByteOffset: 16,
-                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-                InstanceDataStepRate: 0,
-            },
-        ];
         let mut blend = D3D12_BLEND_DESC::default();
         blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
             BlendEnable: true.into(),
@@ -1884,12 +1658,12 @@ fn create_osd_pso(
         let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
             VS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: crate::internal_shaders::VS_OSD.as_ptr().cast(),
-                BytecodeLength: crate::internal_shaders::VS_OSD.len(),
+                pShaderBytecode: crate::internal_shaders::VS_UI_COMPOSITE.as_ptr().cast(),
+                BytecodeLength: crate::internal_shaders::VS_UI_COMPOSITE.len(),
             },
             PS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: crate::internal_shaders::PS_OSD.as_ptr().cast(),
-                BytecodeLength: crate::internal_shaders::PS_OSD.len(),
+                pShaderBytecode: crate::internal_shaders::PS_UI_COMPOSITE.as_ptr().cast(),
+                BytecodeLength: crate::internal_shaders::PS_UI_COMPOSITE.len(),
             },
             BlendState: blend,
             SampleMask: u32::MAX,
@@ -1898,10 +1672,6 @@ fn create_osd_pso(
                 CullMode: D3D12_CULL_MODE_NONE,
                 DepthClipEnable: true.into(),
                 ..Default::default()
-            },
-            InputLayout: D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: input_elems.as_ptr(),
-                NumElements: input_elems.len() as u32,
             },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             NumRenderTargets: 1,
@@ -1919,20 +1689,119 @@ fn create_osd_pso(
     }
 }
 
+fn create_osd_tex_and_uploads(
+    g: &device::NativeGpu,
+    srv_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    tex_w: u32,
+    tex_h: u32,
+) -> Option<(
+    ID3D12Resource,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    [ID3D12Resource; 3],
+    [*mut u8; 3],
+)> {
+    let dev = &g.device;
+    unsafe {
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: tex_w as u64,
+            Height: tex_h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let def_hp = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut tex_opt: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &def_hp,
+            D3D12_HEAP_FLAG_NONE,
+            &tex_desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut tex_opt,
+        )
+        .ok()?;
+        let tex = tex_opt?;
+        if g.debug_enabled {
+            let w: Vec<u16> = "OSD_AeroOverlay_RGBA8\0".encode_utf16().collect();
+            let _ = tex.SetName(PCWSTR(w.as_ptr()));
+        }
+        if crate::vram_ledger::enabled() {
+            crate::vram_ledger::track_resource(dev, &tex, crate::vram_ledger::Cat::Diag);
+        }
+
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut up_bytes = 0u64;
+        dev.GetCopyableFootprints(
+            &tex_desc,
+            0,
+            1,
+            0,
+            Some(&mut fp),
+            None,
+            None,
+            Some(&mut up_bytes),
+        );
+
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        dev.CreateShaderResourceView(&tex, Some(&srv_desc), srv_cpu);
+
+        let mut ups: Vec<ID3D12Resource> = Vec::with_capacity(3);
+        let mut ptrs = [std::ptr::null_mut::<u8>(); 3];
+        for i in 0..3 {
+            let buf = mem_support::create_buffer_raw(
+                dev,
+                up_bytes,
+                D3D12_HEAP_TYPE_UPLOAD,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            )?;
+            let mut p: *mut c_void = std::ptr::null_mut();
+            buf.Map(0, None, Some(&mut p)).ok()?;
+            ptrs[i] = p.cast::<u8>();
+            if crate::vram_ledger::enabled() {
+                crate::vram_ledger::track_resource(dev, &buf, crate::vram_ledger::Cat::Diag);
+            }
+            ups.push(buf);
+        }
+        let upload: [ID3D12Resource; 3] = ups.try_into().ok()?;
+        Some((tex, fp, upload, ptrs))
+    }
+}
+
 #[cold]
 fn create_osd_gpu_overlay(
     g: &device::NativeGpu,
     rtv_fmt: DXGI_FORMAT,
+    init_w: u32,
+    init_h: u32,
 ) -> Option<OsdGpuOverlay> {
     let dev = &g.device;
     unsafe {
-        // 1. Root signature: 1 SRV descriptor table (t0) + 1 static point sampler (s0).
         let srv_range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: 1,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
-            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+            OffsetInDescriptorsFromTableStart: 0,
         };
         let root_param = D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -1944,6 +1813,7 @@ fn create_osd_gpu_overlay(
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
         };
+        // Exact 1:1 texel-to-pixel mapping via point sampler for razor-sharp UI typography.
         let static_samp = D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
             AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -1961,7 +1831,7 @@ fn create_osd_gpu_overlay(
             pParameters: &root_param,
             NumStaticSamplers: 1,
             pStaticSamplers: &static_samp,
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
         let mut rs_blob: Option<ID3DBlob> = None;
         D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None)
@@ -1974,7 +1844,6 @@ fn create_osd_gpu_overlay(
         let root_sig: ID3D12RootSignature = dev.CreateRootSignature(0, rs_bytes).ok()?;
         let pso = create_osd_pso(dev, &root_sig, rtv_fmt)?;
 
-        // 2. SRV heap (1 descriptor) & RTV heap (3 backbuffer descriptors).
         let srv_heap: ID3D12DescriptorHeap = dev
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -2005,116 +1874,13 @@ fn create_osd_gpu_overlay(
             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_base + 2 * rtv_inc },
         ];
 
-        // 3. 128x128 R8_UNORM font atlas texture + one-shot UPLOAD staging buffer.
-        let tex_desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Alignment: 0,
-            Width: ATLAS_W as u64,
-            Height: ATLAS_H,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
-        };
-        let def_hp = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let mut font_tex_opt: Option<ID3D12Resource> = None;
-        dev.CreateCommittedResource(
-            &def_hp,
-            D3D12_HEAP_FLAG_NONE,
-            &tex_desc,
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut font_tex_opt,
-        )
-        .ok()?;
-        let font_tex = font_tex_opt?;
-        if g.debug_enabled {
-            let w: Vec<u16> = "OSD_FontAtlas_R8\0".encode_utf16().collect();
-            let _ = font_tex.SetName(PCWSTR(w.as_ptr()));
-        }
-        if crate::vram_ledger::enabled() {
-            crate::vram_ledger::track_resource(dev, &font_tex, crate::vram_ledger::Cat::Diag);
-        }
-
-        let mut font_fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut up_bytes = 0u64;
-        dev.GetCopyableFootprints(
-            &tex_desc,
-            0,
-            1,
-            0,
-            Some(&mut font_fp),
-            None,
-            None,
-            Some(&mut up_bytes),
-        );
-        let font_upload = mem_support::create_buffer_raw(
-            dev,
-            up_bytes,
-            D3D12_HEAP_TYPE_UPLOAD,
-            D3D12_RESOURCE_FLAG_NONE,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-        )?;
-        let atlas_bytes = build_font_atlas_r8();
-        let mut up_ptr: *mut c_void = std::ptr::null_mut();
-        font_upload.Map(0, None, Some(&mut up_ptr)).ok()?;
-        let row_pitch = font_fp.Footprint.RowPitch as usize;
-        let dst_u8 = up_ptr.cast::<u8>();
-        for y in 0..(ATLAS_H as usize) {
-            std::ptr::copy_nonoverlapping(
-                atlas_bytes.as_ptr().add(y * (ATLAS_W as usize)),
-                dst_u8.add(y * row_pitch),
-                ATLAS_W as usize,
-            );
-        }
-        font_upload.Unmap(0, None);
-
-        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV {
-                    MostDetailedMip: 0,
-                    MipLevels: 1,
-                    ..Default::default()
-                },
-            },
-        };
-        dev.CreateShaderResourceView(&font_tex, Some(&srv_desc), srv_cpu);
-
-        // 4. Triple-buffered persistently mapped UPLOAD vertex buffers (1 per swapchain slot).
-        let vb_bytes = (MAX_VERTS * std::mem::size_of::<OsdVertex>()) as u64;
-        let mut vbs: Vec<ID3D12Resource> = Vec::with_capacity(3);
-        let mut vb_ptr = [std::ptr::null_mut::<u8>(); 3];
-        let mut vb_gpu = [0u64; 3];
-        for i in 0..3 {
-            let b = mem_support::create_buffer_raw(
-                dev,
-                vb_bytes,
-                D3D12_HEAP_TYPE_UPLOAD,
-                D3D12_RESOURCE_FLAG_NONE,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-            )?;
-            let mut p: *mut c_void = std::ptr::null_mut();
-            b.Map(0, None, Some(&mut p)).ok()?;
-            vb_ptr[i] = p.cast::<u8>();
-            vb_gpu[i] = b.GetGPUVirtualAddress();
-            if crate::vram_ledger::enabled() {
-                crate::vram_ledger::track_resource(dev, &b, crate::vram_ledger::Cat::Diag);
-            }
-            vbs.push(b);
-        }
-        let vb: [ID3D12Resource; 3] = vbs.try_into().ok()?;
+        let (tex, tex_fp, upload, upload_ptr) =
+            create_osd_tex_and_uploads(g, srv_cpu, init_w.max(32), init_h.max(32))?;
 
         safety::log_line(&format!(
-            "OSD: initialized D3D12 overlay resources (atlas={ATLAS_W}x{ATLAS_H} R8, vb_slot={}KB, rtv_fmt={})",
-            vb_bytes / 1024,
+            "OSD: initialized Aero smoked-glass D3D12 overlay (canvas={}x{} RGBA8, rtv_fmt={})",
+            init_w.max(32),
+            init_h.max(32),
             rtv_fmt.0
         ));
 
@@ -2123,24 +1889,31 @@ fn create_osd_gpu_overlay(
             pso,
             pso_format: rtv_fmt,
             srv_heap,
+            srv_cpu,
             srv_gpu,
             _rtv_heap: rtv_heap,
             rtv_cpu,
             rtv_raw_ptrs: [0; 3],
-            font_tex,
-            font_upload: Some(font_upload),
-            font_fp,
-            font_uploaded: false,
-            vb,
-            vb_ptr,
-            vb_gpu,
-            slot_gen: [0; 3],
-            cached_verts: Vec::with_capacity(1024),
-            mesh_gen: 0,
+            tex,
+            tex_w: init_w.max(32),
+            tex_h: init_h.max(32),
+            tex_fp,
+            tex_initialized: false,
+            upload,
+            upload_ptr,
+            retired: Vec::new(),
+            frame_seq: 0,
             last_osd_gen: 0,
             last_dims: (0, 0),
             last_fmt: DXGI_FORMAT_UNKNOWN,
             last_refresh: None,
+            panel_rect: OsdRectPx {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+                scale_pct: 100,
+            },
         })
     }
 }
@@ -2152,7 +1925,7 @@ pub fn invalidate_backbuffer_views() {
     }
 }
 
-/// Records the OSD overlay draw onto `backbuffers[idx]`.
+/// Records the Aero smoked-glass OSD draw onto `backbuffers[idx]`.
 ///
 /// Caller contract (`present.rs`):
 /// - `backbuffers[idx]` MUST already be in `D3D12_RESOURCE_STATE_RENDER_TARGET` (layout 2).
@@ -2173,14 +1946,71 @@ pub fn record_draw(
     let rtv_fmt = bb_desc.Format;
 
     let mut guard = GPU_OVERLAY.lock();
+    let cur_osd_gen = OSD_GEN.load(Ordering::Acquire);
+    let now = Instant::now();
+    let need_refresh = guard.as_ref().is_none_or(|ov| {
+        !ov.tex_initialized
+            || ov
+                .last_refresh
+                .is_none_or(|t| t.elapsed().as_secs_f64() >= REFRESH_INTERVAL_SEC)
+            || ov.last_dims != (width, height)
+            || ov.last_fmt != rtv_fmt
+            || ov.last_osd_gen != cur_osd_gen
+    });
+
+    // Rasterize fresh 4 Hz CPU canvas before creating/resizing GPU resources so initial dimensions match 1:1.
+    let fresh_canvas = if need_refresh {
+        let fstats = metrics_window().lock().compute_stats_and_sample_spark();
+        let mut hw = *LATEST_HW.lock();
+        if hw.vram_used_gb.is_none() {
+            if let Some((u, b, sh)) = read_dxgi_vram_gb() {
+                hw.vram_used_gb = Some(u);
+                hw.vram_budget_gb = Some(b);
+                hw.vram_shared_gb = sh;
+            }
+        }
+        if hw.ram_used_gb.is_none() {
+            if let Some((u, t)) = read_system_ram_gb() {
+                hw.ram_used_gb = Some(u);
+                hw.ram_total_gb = Some(t);
+            }
+        }
+        let mode = current_mode();
+        let pipe = collect_pipeline_snapshot(width, height, mode == OsdMode::Detailed);
+        let (canvas, rect) = rasterize_aero_osd(mode, &fstats, &hw, &pipe, width, height);
+        if log_snap_enabled() {
+            let t_anc = present::secs_since_world_anchor().unwrap_or(-1.0);
+            let summary = format_snap_summary(mode, &fstats, &hw, &pipe);
+            safety::log_line(&format!(
+                "OSD_SNAP t_anc={t_anc:.2}s mode={} res={width}x{height} scale={}% rect=({},{})..({},{}) n30s={} | {summary}",
+                mode.as_str(),
+                rect.scale_pct,
+                rect.x0,
+                rect.y0,
+                rect.x1,
+                rect.y1,
+                fstats.sample_count_30s,
+            ));
+        }
+        Some((canvas, rect))
+    } else {
+        None
+    };
+
     if guard.is_none() {
-        *guard = create_osd_gpu_overlay(g, rtv_fmt);
+        let (iw, ih) = fresh_canvas
+            .as_ref()
+            .map_or((256, 256), |(c, _)| (c.w, c.h));
+        *guard = create_osd_gpu_overlay(g, rtv_fmt, iw, ih);
     }
     let Some(ov) = guard.as_mut() else {
         return;
     };
 
-    // Rebuild PSO if swapchain format ever changed (e.g. SDR <-> HDR).
+    ov.frame_seq = ov.frame_seq.wrapping_add(1);
+    let cur_seq = ov.frame_seq;
+    ov.retired.retain(|(retire_at, _)| cur_seq < *retire_at);
+
     if ov.pso_format != rtv_fmt {
         if let Some(new_pso) = create_osd_pso(&g.device, &ov.root_sig, rtv_fmt) {
             ov.pso = new_pso;
@@ -2190,7 +2020,6 @@ pub fn record_draw(
         }
     }
 
-    // Refresh RTV descriptors if swapchain buffers changed (initial or after ResizeBuffers).
     let cur_ptrs = [
         backbuffers[0].as_raw() as usize,
         backbuffers[1].as_raw() as usize,
@@ -2206,165 +2035,109 @@ pub fn record_draw(
         ov.rtv_raw_ptrs = cur_ptrs;
     }
 
-    // One-shot font atlas upload on first visible draw (COMMON -> COPY_DEST -> PIXEL_SHADER_RESOURCE).
-    if !ov.font_uploaded {
-        if let Some(ref up_buf) = ov.font_upload {
-            present::push_transition_barrier(
-                plist,
-                &ov.font_tex,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                0,
-                8,
-            );
-            unsafe {
-                let dloc = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::ManuallyDrop::new(Some(ov.font_tex.clone())),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let sloc = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::ManuallyDrop::new(Some(up_buf.clone())),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: ov.font_fp },
-                };
-                plist.CopyTextureRegion(&dloc, 0, 0, 0, &sloc, None);
-                std::mem::ManuallyDrop::drop(&mut { dloc }.pResource);
-                std::mem::ManuallyDrop::drop(&mut { sloc }.pResource);
+    if let Some((canvas, rect)) = fresh_canvas {
+        if ov.tex_w != canvas.w || ov.tex_h != canvas.h {
+            if let Some((new_tex, new_fp, new_upload, new_ptrs)) =
+                create_osd_tex_and_uploads(g, ov.srv_cpu, canvas.w, canvas.h)
+            {
+                let retire_seq = cur_seq.wrapping_add(4);
+                let old_tex = std::mem::replace(&mut ov.tex, new_tex);
+                let old_ups = std::mem::replace(&mut ov.upload, new_upload);
+                ov.retired.push((retire_seq, old_tex));
+                for u in old_ups {
+                    ov.retired.push((retire_seq, u));
+                }
+                ov.tex_w = canvas.w;
+                ov.tex_h = canvas.h;
+                ov.tex_fp = new_fp;
+                ov.upload_ptr = new_ptrs;
+                ov.tex_initialized = false;
+            } else {
+                return;
             }
-            present::push_transition_barrier(
-                plist,
-                &ov.font_tex,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                8,
-                6,
-            );
-            ov.font_uploaded = true;
         }
-    }
 
-    // Refresh text & CPU vertices at 4 Hz (250 ms) or on resize/format/toggle change.
-    let cur_osd_gen = OSD_GEN.load(Ordering::Acquire);
-    let now = Instant::now();
-    let need_refresh = ov.last_refresh.is_none_or(|t| t.elapsed().as_secs_f64() >= REFRESH_INTERVAL_SEC)
-        || ov.last_dims != (width, height)
-        || ov.last_fmt != rtv_fmt
-        || ov.last_osd_gen != cur_osd_gen;
+        let row_pitch = ov.tex_fp.Footprint.RowPitch as usize;
+        let src_row_bytes = (ov.tex_w as usize) * 4;
+        let copy_h = (ov.tex_h as usize).min(canvas.h as usize);
+        let dst_base = ov.upload_ptr[idx];
+        unsafe {
+            for y in 0..copy_h {
+                std::ptr::copy_nonoverlapping(
+                    canvas.px.as_ptr().add(y * src_row_bytes),
+                    dst_base.add(y * row_pitch),
+                    src_row_bytes,
+                );
+            }
+        }
 
-    if need_refresh {
-        let fstats = metrics_window().lock().compute_stats();
-        let mut hw = *LATEST_HW.lock();
-        if hw.vram_used_gb.is_none() {
-            if let Some((u, b)) = read_dxgi_vram_gb() {
-                hw.vram_used_gb = Some(u);
-                hw.vram_budget_gb = Some(b);
-            }
-        }
-        if hw.ram_used_gb.is_none() {
-            if let Some((u, t)) = read_system_ram_gb() {
-                hw.ram_used_gb = Some(u);
-                hw.ram_total_gb = Some(t);
-            }
-        }
-        let mode = current_mode();
-        let upscale_line = if mode == OsdMode::Detailed {
-            let (active, rw, rh, scale_pct, rcas_pct) =
-                crate::fsr::active_upscaler_osd_info(width, height);
-            let s = match active {
-                crate::fsr::UpscaleMode::Fsr => {
-                    let tag = crate::fsr::detected_upscaler_short_tag();
-                    format!(" {tag:<4} {scale_pct:>3}% RCAS {rcas_pct:>3}%  {rw}x{rh}->{width}x{height}")
-                }
-                crate::fsr::UpscaleMode::Dlss => {
-                    let tag = if (rw, rh) == (width, height) { "DLAA" } else { "DLSS" };
-                    let preset = match crate::streamline::requested_dlss_preset() {
-                        crate::streamline::DlssPreset::Default => String::new(),
-                        p => format!("-{}", p.as_str().to_ascii_uppercase()),
-                    };
-                    format!(" {tag}{preset} {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
-                }
-                crate::fsr::UpscaleMode::Xess => {
-                    let tag = if (rw, rh) == (width, height) { "XeAA" } else { "XeSS" };
-                    format!(" {tag} {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
-                }
-                crate::fsr::UpscaleMode::Taa2 => {
-                    format!(" TAA2 {scale_pct:>3}%  {rw}x{rh}->{width}x{height}")
-                }
-            };
-            Some(s)
+        let (before_state, before_lay) = if ov.tex_initialized {
+            (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 6)
         } else {
-            None
+            (D3D12_RESOURCE_STATE_COMMON, 0)
         };
-        let fg_snap = crate::framegen::osd_snapshot();
-        let mut lines = format_osd_lines_with_mode_and_fg(&fstats, &hw, mode, upscale_line, fg_snap);
-        if mode == OsdMode::Detailed {
-            lines.extend(reflex_osd_line(crate::streamline::active_reflex_mode()));
+        present::push_transition_barrier(
+            plist,
+            &ov.tex,
+            before_state,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            before_lay,
+            8,
+        );
+        unsafe {
+            let dloc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(ov.tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let sloc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(ov.upload[idx].clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: ov.tex_fp,
+                },
+            };
+            plist.CopyTextureRegion(&dloc, 0, 0, 0, &sloc, None);
+            std::mem::ManuallyDrop::drop(&mut { dloc }.pResource);
+            std::mem::ManuallyDrop::drop(&mut { sloc }.pResource);
         }
-        let hdr_linear = rtv_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
-        let (verts, rect) = build_osd_vertices(&lines, width, height, hdr_linear);
-        if log_snap_enabled() {
-            let joined: Vec<String> = lines.iter().map(OsdLine::full_text).collect();
-            let t_anc = present::secs_since_world_anchor().unwrap_or(-1.0);
-            safety::log_line(&format!(
-                "OSD_SNAP t_anc={t_anc:.2}s res={width}x{height} scale={} rect=({},{})..({},{}) n30s={} | {}",
-                rect.scale,
-                rect.x0,
-                rect.y0,
-                rect.x1,
-                rect.y1,
-                fstats.sample_count_30s,
-                joined.join(" ; ")
-            ));
-        }
-        ov.cached_verts = verts;
-        ov.mesh_gen = ov.mesh_gen.wrapping_add(1);
+        present::push_transition_barrier(
+            plist,
+            &ov.tex,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            8,
+            6,
+        );
+
+        ov.tex_initialized = true;
+        ov.panel_rect = rect;
         ov.last_osd_gen = cur_osd_gen;
         ov.last_dims = (width, height);
         ov.last_fmt = rtv_fmt;
         ov.last_refresh = Some(now);
     }
 
-    let vcnt = ov.cached_verts.len();
-    if vcnt == 0 {
+    if !ov.tex_initialized {
         return;
     }
 
-    // Upload into this swapchain slot's VB only if mesh generation changed.
-    if ov.slot_gen[idx] != ov.mesh_gen {
-        let copy_bytes = vcnt * std::mem::size_of::<OsdVertex>();
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                ov.cached_verts.as_ptr().cast::<u8>(),
-                ov.vb_ptr[idx],
-                copy_bytes,
-            );
-        }
-        ov.slot_gen[idx] = ov.mesh_gen;
-    }
-
-    let vbv = D3D12_VERTEX_BUFFER_VIEW {
-        BufferLocation: ov.vb_gpu[idx],
-        SizeInBytes: (vcnt * std::mem::size_of::<OsdVertex>()) as u32,
-        StrideInBytes: std::mem::size_of::<OsdVertex>() as u32,
-    };
     let vp = D3D12_VIEWPORT {
-        TopLeftX: 0.0,
-        TopLeftY: 0.0,
-        Width: width as f32,
-        Height: height as f32,
+        TopLeftX: ov.panel_rect.x0 as f32,
+        TopLeftY: ov.panel_rect.y0 as f32,
+        Width: ov.tex_w as f32,
+        Height: ov.tex_h as f32,
         MinDepth: 0.0,
         MaxDepth: 1.0,
     };
     let sc_rect = windows::Win32::Foundation::RECT {
-        left: 0,
-        top: 0,
-        right: width as i32,
-        bottom: height as i32,
+        left: ov.panel_rect.x0.max(0),
+        top: ov.panel_rect.y0.max(0),
+        right: (ov.panel_rect.x0 + ov.tex_w as i32).min(width as i32),
+        bottom: (ov.panel_rect.y0 + ov.tex_h as i32).min(height as i32),
     };
 
     unsafe {
-        let _ = &ov.vb[idx]; // keep upload resource alive
         plist.SetDescriptorHeaps(&[Some(ov.srv_heap.clone())]);
         plist.SetGraphicsRootSignature(&ov.root_sig);
         plist.SetPipelineState(&ov.pso);
@@ -2373,13 +2146,12 @@ pub fn record_draw(
         plist.RSSetViewports(std::slice::from_ref(&vp));
         plist.RSSetScissorRects(std::slice::from_ref(&sc_rect));
         plist.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        plist.IASetVertexBuffers(0, Some(std::slice::from_ref(&vbv)));
-        plist.DrawInstanced(vcnt as u32, 1, 0, 0);
+        plist.DrawInstanced(3, 1, 0, 0);
     }
 }
 
 // =============================================================================
-// 6. Unit tests (pure logic: 1% low, >33.3ms, FPS smoothing, formatting, vertices, PDH)
+// 6. Unit Tests (3-tier mode, rolling stats, sparkline, PDH, narrow Aero rasterizer)
 // =============================================================================
 
 #[cfg(test)]
@@ -2398,16 +2170,33 @@ mod tests {
     }
 
     #[test]
+    fn osd_mode_three_tiers_parse_and_cycle() {
+        assert_eq!(OsdMode::parse("compact"), Some(OsdMode::Compact));
+        assert_eq!(OsdMode::parse("minimal"), Some(OsdMode::Compact));
+        assert_eq!(OsdMode::parse("standard"), Some(OsdMode::Standard));
+        assert_eq!(OsdMode::parse("normal"), Some(OsdMode::Standard));
+        assert_eq!(OsdMode::parse("detailed"), Some(OsdMode::Detailed));
+        assert_eq!(OsdMode::parse("full"), Some(OsdMode::Detailed));
+        assert_eq!(OsdMode::parse("invalid"), None);
+
+        assert_eq!(OsdMode::Compact.next(), OsdMode::Standard);
+        assert_eq!(OsdMode::Standard.next(), OsdMode::Detailed);
+        assert_eq!(OsdMode::Detailed.next(), OsdMode::Compact);
+        assert_eq!(OsdMode::from_u8(0), OsdMode::Compact);
+        assert_eq!(OsdMode::from_u8(1), OsdMode::Standard);
+        assert_eq!(OsdMode::from_u8(2), OsdMode::Detailed);
+    }
+
+    #[test]
     fn window_stats_under_full_window_and_slow_frames() {
         let mut w = OsdMetricsWindow::new();
-        // Empty window
         let s0 = w.compute_stats();
         assert_eq!(s0.sample_count_30s, 0);
         assert!(s0.fps_05s.is_none());
         assert!(s0.low1_ms_30s.is_none());
+        assert!(s0.low01_ms_30s.is_none());
         assert_eq!(s0.gt_33_3_count_30s, 0);
 
-        // Under 30s (10 frames, k = ceil(0.1) = 1 -> slowest single frame)
         let durs = [14.0, 15.0, 16.0, 14.5, 40.0, 15.5, 14.0, 15.0, 35.0, 14.0];
         let mut t = 10.0;
         for &d in &durs {
@@ -2416,37 +2205,50 @@ mod tests {
         }
         let s = w.compute_stats();
         assert_eq!(s.sample_count_30s, 10);
-        assert_eq!(s.gt_33_3_count_30s, 2); // 40.0 and 35.0
+        assert_eq!(s.gt_33_3_count_30s, 2);
         assert!((s.low1_ms_30s.unwrap() - 40.0).abs() < 1e-9);
+        assert!((s.low01_ms_30s.unwrap() - 40.0).abs() < 1e-9);
         let exp_avg: f64 = durs.iter().sum::<f64>() / 10.0;
         assert!((s.avg_frame_ms_05s.unwrap() - exp_avg).abs() < 1e-9);
         assert!((s.fps_05s.unwrap() - 1000.0 / exp_avg).abs() < 1e-6);
     }
 
     #[test]
-    fn window_stats_all_slow_frames() {
+    fn window_stats_computes_distinct_1pct_and_01pct_lows_and_peak_sparkline() {
         let mut w = OsdMetricsWindow::new();
         let mut t = 0.0;
-        for i in 0..200 {
-            let d = 50.0 + (i as f64) * 0.1; // all > 33.3 ms
+        for i in 0..1000 {
+            let d = if i == 999 {
+                52.0
+            } else if i >= 990 {
+                28.0
+            } else {
+                14.0
+            };
             t += d / 1000.0;
             w.push_frame(t, d);
+            w.push_gpu_busy(t, (d * 0.90).min(24.0));
+            if i % 16 == 0 {
+                let _ = w.compute_stats_and_sample_spark();
+            }
         }
-        let s = w.compute_stats();
-        assert_eq!(s.sample_count_30s, 200);
-        assert_eq!(s.gt_33_3_count_30s, 200);
-        // Top 1% of 200 = 2 slowest frames: 69.8 and 69.9 -> mean 69.85
-        assert!((s.low1_ms_30s.unwrap() - 69.85).abs() < 1e-6);
+        let s = w.compute_stats_and_sample_spark();
+        // Top 1% of 1000 = 10 frames: 9 * 28.0 + 1 * 52.0 = 304.0 -> 30.4 ms
+        assert!((s.low1_ms_30s.unwrap() - 30.4).abs() < 1e-6);
+        // Top 0.1% of 1000 = 1 frame: 52.0 ms
+        assert!((s.low01_ms_30s.unwrap() - 52.0).abs() < 1e-6);
+        assert_eq!(s.gt_33_3_count_30s, 1);
+        assert!(!s.spark_frame_ms.is_empty());
+        // Peak-preserving last bin must retain the 52.0ms stutter spike!
+        assert!(*s.spark_frame_ms.last().unwrap() > 50.0);
     }
 
     #[test]
     fn window_stats_rolls_off_frames_older_than_30s() {
         let mut w = OsdMetricsWindow::new();
-        // Inject 5 very slow frames at t = 1.0..1.5s
         for i in 0..5 {
             w.push_frame(1.0 + (i as f64) * 0.1, 80.0);
         }
-        // Now push 1000 fast 10ms frames from t = 25.0s..35.0s (t > 31.5 evicts the 80ms spikes)
         let mut t = 25.0;
         for _ in 0..1000 {
             t += 0.01;
@@ -2461,232 +2263,7 @@ mod tests {
     }
 
     #[test]
-    fn window_stats_fps_smoothing_only_uses_recent_half_second() {
-        let mut w = OsdMetricsWindow::new();
-        // Old 20ms frames at t=1.0..2.0s
-        for i in 0..50 {
-            w.push_frame(1.0 + (i as f64) * 0.02, 20.0);
-        }
-        // Recent 10ms frames at t=4.5..5.0s
-        for i in 0..50 {
-            w.push_frame(4.51 + (i as f64) * 0.01, 10.0);
-        }
-        let s = w.compute_stats();
-        // 0.5s window has only the 10ms frames -> 100 fps
-        assert!((s.avg_frame_ms_05s.unwrap() - 10.0).abs() < 1e-9);
-        assert!((s.fps_05s.unwrap() - 100.0).abs() < 1e-6);
-        // 30s window still has the 20ms frames -> 1% low = 20.0ms
-        assert!((s.low1_ms_30s.unwrap() - 20.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn formatting_alignment_and_optional_amd_line() {
-        let fs = FrameWindowStats {
-            sample_count_30s: 1800,
-            avg_frame_ms_05s: Some(14.0),
-            fps_05s: Some(71.4),
-            low1_ms_30s: Some(29.0),
-            gt_33_3_count_30s: 2,
-            gpu_busy_ms_05s: Some(13.9),
-        };
-        let hw_core = HardwareTelemetry {
-            gpu_util_pct: Some(98.2),
-            vram_used_gb: Some(10.9),
-            vram_budget_gb: Some(15.6),
-            cpu_util_pct: Some(42.0),
-            ram_used_gb: Some(21.3),
-            ram_total_gb: Some(31.8),
-            amd_temp_c: None,
-            amd_clk_mhz: None,
-            amd_pwr_w: None,
-        };
-        let core_lines = format_osd_lines(&fs, &hw_core);
-        assert_eq!(core_lines.len(), 5);
-        assert_eq!(core_lines[0].full_text(), "FPS     71  frame  14.0 ms");
-        assert_eq!(core_lines[1].full_text(), "1% low  29.0 ms  >33.3ms   2");
-        assert_eq!(core_lines[2].full_text(), "GPU    98%  busy   13.9 ms");
-        assert_eq!(core_lines[3].full_text(), "VRAM   10.9/15.6 GB");
-        assert_eq!(core_lines[4].full_text(), "CPU    42%  RAM 21.3/31.8 GB");
-        // All label columns aligned to 6 chars.
-        assert!(core_lines.iter().all(|l| l.label.len() == 6));
-
-        let mut hw_amd = hw_core;
-        hw_amd.amd_temp_c = Some(61);
-        hw_amd.amd_clk_mhz = Some(2712);
-        hw_amd.amd_pwr_w = Some(240);
-        let amd_lines = format_osd_lines(&fs, &hw_amd);
-        assert_eq!(amd_lines.len(), 6);
-        assert_eq!(
-            amd_lines[5].full_text(),
-            "GPU    temp 61C  clk 2712MHz  pwr 240W"
-        );
-
-        let compact = format_osd_lines_with_mode(&fs, &hw_amd, OsdMode::Compact, None);
-        assert_eq!(compact.len(), 2);
-        assert_eq!(compact[0].full_text(), "FPS     71  frame  14.0 ms");
-        assert_eq!(compact[1].full_text(), "1% low  29.0 ms  >33.3ms   2");
-
-        let detailed = format_osd_lines_with_mode(
-            &fs,
-            &hw_core,
-            OsdMode::Detailed,
-            Some(" FSR3  67% RCAS  50%  1706x960->2560x1440".into()),
-        );
-        assert_eq!(detailed.len(), 6);
-        assert_eq!(
-            detailed[5].full_text(),
-            "UPSC   FSR3  67% RCAS  50%  1706x960->2560x1440"
-        );
-
-        // Dual-metric OSD when Frame Generation is active (NEVER display-only FPS!).
-        let fg_on = crate::framegen::FrameGenOsdSnapshot {
-            active: true,
-            dlssg_shown: 0,
-            dlssg_shown_avg: 0.0,
-            dlssg_status: 0,
-            display_fps_05s: Some(141.0),
-            generated_frames: 320,
-            last_dispatch_ms: 0.7,
-            last_pacing_err_ms: 0.3,
-            ver_major: 0,
-            ..Default::default()
-        };
-        let fg_compact = format_osd_lines_with_mode_and_fg(&fs, &hw_core, OsdMode::Compact, None, fg_on);
-        assert_eq!(fg_compact.len(), 2);
-        assert_eq!(fg_compact[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG x2]");
-        assert_eq!(fg_compact[1].full_text(), "1% low  29.0 ms  >33.3ms   2");
-
-        let fg_det = format_osd_lines_with_mode_and_fg(
-            &fs,
-            &hw_core,
-            OsdMode::Detailed,
-            Some(" FSR3  67% RCAS  50%  1706x960->2560x1440".into()),
-            fg_on,
-        );
-        assert_eq!(fg_det.len(), 7);
-        assert_eq!(fg_det[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG x2]");
-        assert_eq!(fg_det[5].full_text(), "UPSC   FSR3  67% RCAS  50%  1706x960->2560x1440 | FG x2");
-        assert_eq!(fg_det[6].full_text(), "FG     gen=320 disp 0.7ms pace_err 0.3ms");
-
-        // DLSS Frame Generation + Reflex OSD formatting
-        let dlssg = crate::framegen::FrameGenOsdSnapshot {
-            active: true,
-            dlssg_shown: 3,
-            dlssg_shown_avg: 2.98,
-            display_fps_05s: Some(125.4),
-            generated_frames: 1234,
-            ..Default::default()
-        };
-        let line = |fg, i: usize| {
-            let l = format_osd_lines_with_mode_and_fg(
-                &fs,
-                &hw_core,
-                OsdMode::Detailed,
-                Some(" DLSS  75%".into()),
-                fg,
-            );
-            l[i].full_text()
-        };
-        assert_eq!(line(dlssg, 0), "FPS   Nat  71 (14.0ms) -> Disp 125 [DLSSG x3]");
-        assert_eq!(line(dlssg, 5), "UPSC   DLSS  75% | DLSSG x3");
-        assert_eq!(line(dlssg, 6), "FG     gen=1234 shown/frame 2.98 status OK");
-        let bad = crate::framegen::FrameGenOsdSnapshot {
-            dlssg_shown_avg: 0.0,
-            dlssg_status: 2,
-            ..dlssg
-        };
-        assert_eq!(line(bad, 6), "FG     gen=1234 shown/frame -- status ERR 0x2");
-
-        use crate::streamline::ReflexMode;
-        assert_eq!(reflex_osd_line(ReflexMode::Off), None);
-        assert_eq!(reflex_osd_line(ReflexMode::On).unwrap().full_text(), "REFLEX On");
-        assert_eq!(reflex_osd_line(ReflexMode::Boost).unwrap().full_text(), "REFLEX On+Boost");
-
-        // Auto-detected FSR 4 + ML FG4 badge formatting
-        let fg4_on = crate::framegen::FrameGenOsdSnapshot {
-            ver_major: 4,
-            ..fg_on
-        };
-        let fg4_det = format_osd_lines_with_mode_and_fg(
-            &fs,
-            &hw_core,
-            OsdMode::Detailed,
-            Some(" FSR4  67% RCAS  50%  1706x960->2560x1440".into()),
-            fg4_on,
-        );
-        assert_eq!(fg4_det[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG4 x2]");
-        assert_eq!(fg4_det[5].full_text(), "UPSC   FSR4  67% RCAS  50%  1706x960->2560x1440 | FG4 x2");
-
-        // Auto-detected FSR 3 + FG3 badge formatting
-        let fg3_on = crate::framegen::FrameGenOsdSnapshot {
-            ver_major: 3,
-            ..fg_on
-        };
-        let fg3_det = format_osd_lines_with_mode_and_fg(
-            &fs,
-            &hw_core,
-            OsdMode::Detailed,
-            Some(" FSR3  67% RCAS  50%  1706x960->2560x1440".into()),
-            fg3_on,
-        );
-        assert_eq!(fg3_det[0].full_text(), "FPS   Nat  71 (14.0ms) -> Disp 141 [FG3 x2]");
-        assert_eq!(fg3_det[5].full_text(), "UPSC   FSR3  67% RCAS  50%  1706x960->2560x1440 | FG3 x2");
-    }
-
-    #[test]
-    fn vertex_generation_1x_and_2x_stays_in_top_right_bounds() {
-        let lines = format_osd_lines(
-            &FrameWindowStats {
-                sample_count_30s: 600,
-                avg_frame_ms_05s: Some(14.0),
-                fps_05s: Some(71.0),
-                low1_ms_30s: Some(29.0),
-                gt_33_3_count_30s: 2,
-                gpu_busy_ms_05s: Some(13.9),
-            },
-            &HardwareTelemetry {
-                gpu_util_pct: Some(98.0),
-                vram_used_gb: Some(10.9),
-                vram_budget_gb: Some(15.6),
-                cpu_util_pct: Some(42.0),
-                ram_used_gb: Some(21.3),
-                ram_total_gb: Some(31.8),
-                amd_temp_c: Some(61),
-                amd_clk_mhz: Some(2712),
-                amd_pwr_w: Some(240),
-            },
-        );
-
-        // 1080p -> 1x scale
-        let (v1080, r1080) = build_osd_vertices(&lines, 1920, 1080, false);
-        assert_eq!(r1080.scale, 1);
-        assert_eq!(r1080.x1, 1920 - OSD_MARGIN_PX);
-        assert_eq!(r1080.y0, OSD_MARGIN_PX);
-        assert!(r1080.x0 > 1920 / 2 && r1080.y1 < 1080 / 2);
-        assert!(!v1080.is_empty() && v1080.len() % 6 == 0);
-        for v in &v1080 {
-            assert!(v.pos[0] >= -1.0 && v.pos[0] <= 1.0);
-            assert!(v.pos[1] >= -1.0 && v.pos[1] <= 1.0);
-            assert!(v.uv[0] >= 0.0 && v.uv[0] <= 1.0);
-            assert!(v.uv[1] >= 0.0 && v.uv[1] <= 1.0);
-        }
-
-        // 1440p -> 2x scale
-        let (v1440, r1440) = build_osd_vertices(&lines, 2560, 1440, false);
-        assert_eq!(r1440.scale, 2);
-        assert_eq!(r1440.x1, 2560 - OSD_MARGIN_PX);
-        assert_eq!(r1440.y0, OSD_MARGIN_PX);
-        assert_eq!((r1440.x1 - r1440.x0), 2 * (r1080.x1 - r1080.x0));
-        assert_eq!((r1440.y1 - r1440.y0), 2 * (r1080.y1 - r1080.y0));
-        assert_eq!(v1440.len(), v1080.len());
-
-        // HDR linear FP16 color scaling
-        let (vhdr, _) = build_osd_vertices(&lines, 2560, 1440, true);
-        assert!(vhdr[6 + 6].color[0] > 1.5); // foreground text boosted to linear HDR
-    }
-
-    #[test]
-    fn pdh_gpu_aggregation_matches_luid_and_falls_back_to_pid() {
+    fn pdh_gpu_aggregation_and_hw_combiner() {
         let items = [
             ("pid_100_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D", 82.5),
             ("pid_200_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D", 5.0),
@@ -2696,43 +2273,146 @@ mod tests {
         let u = aggregate_pdh_gpu_utilization(&items, "luid_0x00000000_0x00012345_", "pid_100_");
         assert!((u.unwrap() - 87.5).abs() < 1e-6);
 
-        // Fallback to PID when LUID not present
         let u_fb = aggregate_pdh_gpu_utilization(&items, "luid_0x00000000_0xdeadbeef_", "pid_100_");
         assert!((u_fb.unwrap() - 82.5).abs() < 1e-6);
 
-        // HAGS AMD fallback combines PDH + ADL2 ACT_GFX
-        assert_eq!(combine_gpu_util_pct(Some(3.0), Some(99)), Some(99.0));
-        assert_eq!(combine_gpu_util_pct(Some(98.0), None), Some(98.0));
-        assert_eq!(combine_gpu_util_pct(None, Some(95)), Some(95.0));
+        assert_eq!(combine_gpu_util_pct(Some(0.0), Some(99)), Some(99.0));
+        assert_eq!(combine_gpu_util_pct(Some(72.5), None), Some(72.5));
+        assert_eq!(combine_gpu_util_pct(None, Some(88)), Some(88.0));
         assert_eq!(combine_gpu_util_pct(None, None), None);
     }
 
     #[test]
-    fn cpu_pct_and_gb_conversion_are_exact() {
-        // kernel includes idle: d_kern=100, d_idle=60, d_user=100 => total=200, busy=140 => 70%
-        let pct = compute_cpu_pct((1000, 2000, 3000), (1060, 2100, 3100)).unwrap();
-        assert!((pct - 70.0).abs() < 1e-9);
-        assert!((bytes_to_gb(10 * 1024 * 1024 * 1024) - 10.0).abs() < 1e-9);
-    }
+    fn aero_osd_narrow_bounds_across_tiers_and_resolutions() {
+        let spark_f: Vec<f32> = (0..64)
+            .map(|i| {
+                if i == 44 {
+                    38.5
+                } else {
+                    13.8 + ((i as f32 * 0.35).sin() * 1.1)
+                }
+            })
+            .collect();
+        let spark_g: Vec<f32> = spark_f.iter().map(|&v| (v * 0.91).min(29.0)).collect();
 
-    #[test]
-    fn font_atlas_has_solid_cell_zero_and_nonempty_ascii() {
-        let img = build_font_atlas_r8();
-        assert_eq!(img.len(), (ATLAS_W * ATLAS_H) as usize);
-        // Cell 0 top-left is solid 0xFF
-        assert_eq!(img[0], 0xFF);
-        assert_eq!(img[(15 * ATLAS_W + 7) as usize], 0xFF);
-        // Cell 1 (' ') is blank 0x00
-        assert_eq!(img[8], 0x00);
-        // Cell for '0' (0x30 - 0x20 + 1 = 17 => row 1, col 1) has lit pixels
-        let mut lit = 0usize;
-        for r in 0..16usize {
-            for c in 0..8usize {
-                if img[(16 + r) * (ATLAS_W as usize) + 8 + c] != 0 {
-                    lit += 1;
+        let fs = FrameWindowStats {
+            sample_count_30s: 1800,
+            avg_frame_ms_05s: Some(13.9),
+            fps_05s: Some(71.9),
+            low1_ms_30s: Some(16.8),
+            low01_ms_30s: Some(21.4),
+            gt_33_3_count_30s: 0,
+            gpu_busy_ms_05s: Some(12.9),
+            spark_frame_ms: spark_f.clone(),
+            spark_gpu_busy_ms: spark_g.clone(),
+        };
+        let hw = HardwareTelemetry {
+            gpu_util_pct: Some(98.0),
+            vram_used_gb: Some(10.9),
+            vram_budget_gb: Some(15.6),
+            vram_shared_gb: Some(0.4),
+            cpu_util_pct: Some(34.0),
+            ram_used_gb: Some(21.4),
+            ram_total_gb: Some(31.8),
+            gpu_temp_c: Some(63),
+            gpu_clk_mhz: Some(3045),
+            gpu_pwr_w: Some(238),
+        };
+        let pipe_nat = PipelineOsdSnapshot {
+            upscale_tag: "TAA2 100%".into(),
+            res_path: "2560x1440 Native".into(),
+            low_latency: "AL2 On".into(),
+            fg_fresh_pso: 0,
+            fg: crate::framegen::FrameGenOsdSnapshot::default(),
+        };
+        let pipe_fg = PipelineOsdSnapshot {
+            upscale_tag: "FSR4 67% RCAS 50%".into(),
+            res_path: "1706x960->2560x1440".into(),
+            low_latency: "AL2 On".into(),
+            fg_fresh_pso: 0,
+            fg: crate::framegen::FrameGenOsdSnapshot {
+                active: true,
+                display_fps_05s: Some(143.0),
+                generated_frames: 14820,
+                last_dispatch_ms: 0.6,
+                last_pacing_err_ms: 0.2,
+                ver_major: 4,
+                ..Default::default()
+            },
+        };
+
+        // Verify mandatory dual-metric FG summary (never display-only FPS!).
+        let fg_sum = format_snap_summary(OsdMode::Detailed, &fs, &hw, &pipe_fg);
+        assert!(fg_sum.contains("Nat 72 (13.9ms) -> Disp 143 x2"), "fg_sum={fg_sum}");
+
+        for (w, h) in [(1920u32, 1080u32), (2560, 1440), (3840, 2160)] {
+            for mode in [OsdMode::Compact, OsdMode::Standard, OsdMode::Detailed] {
+                for (tag, pipe) in [("native", &pipe_nat), ("fg4", &pipe_fg)] {
+                    let (canvas, rect) = rasterize_aero_osd(mode, &fs, &hw, pipe, w, h);
+                    assert!(rect.x0 >= 0 && rect.x1 <= w as i32, "x out of bounds: {rect:?}");
+                    assert!(rect.y0 >= 0 && rect.y1 <= h as i32, "y out of bounds: {rect:?}");
+                    assert_eq!(rect.x1 - rect.x0, canvas.w as i32);
+                    assert_eq!(rect.y1 - rect.y0, canvas.h as i32);
+                    // Must hug the top-left corner with narrow horizontal footprint (<= 12.5% of width even with shadow pad!)
+                    assert!(
+                        rect.x0 <= 32,
+                        "{w}x{h} {mode:?}/{tag} expected top-left anchor, got x0={}",
+                        rect.x0
+                    );
+                    let width_ratio = (canvas.w as f32) / (w as f32);
+                    assert!(
+                        width_ratio <= 0.125,
+                        "{w}x{h} {mode:?}/{tag} too wide: {}px ({:.1}%)",
+                        canvas.w,
+                        width_ratio * 100.0
+                    );
+                    // At 1440p, must stay cleanly in the upper-left quadrant (well above bottom-left minimap).
+                    if h == 1440 {
+                        assert!(
+                            rect.y1 < 440,
+                            "1440p {mode:?}/{tag} too tall for upper-left corner: y1={}",
+                            rect.y1
+                        );
+                    }
+                    // Outer corners must be transparent (rounded smoked-glass pill/card).
+                    assert_eq!(canvas.px[3], 0, "top-left corner must be transparent");
+                    let visible_px = canvas.px.chunks_exact(4).filter(|p| p[3] > 30).count();
+                    assert!(visible_px > 1200, "too few visible px: {visible_px}");
+
+                    // Optional preview dump for visual inspection (`GTA6_OSD_DUMP_PREVIEW_DIR`).
+                    if h == 1440 {
+                        if let Ok(dir) = std::env::var("GTA6_OSD_DUMP_PREVIEW_DIR") {
+                            let d = std::path::PathBuf::from(dir);
+                            let _ = std::fs::create_dir_all(&d);
+                            // Composite over both a bright sky swatch and dark night swatch so visual contrast is obvious.
+                            let mut comp_bright = vec![0u8; canvas.px.len()];
+                            let mut comp_dark = vec![0u8; canvas.px.len()];
+                            for i in 0..(canvas.w as usize * canvas.h as usize) {
+                                let o = i * 4;
+                                let sr = canvas.px[o] as f32;
+                                let sg = canvas.px[o + 1] as f32;
+                                let sb = canvas.px[o + 2] as f32;
+                                let sa = canvas.px[o + 3] as f32 / 255.0;
+                                let inv = 1.0 - sa;
+                                // Bright Miami beach sky (#9BD4F5)
+                                comp_bright[o] = (sr + 155.0 * inv).clamp(0.0, 255.0) as u8;
+                                comp_bright[o + 1] = (sg + 212.0 * inv).clamp(0.0, 255.0) as u8;
+                                comp_bright[o + 2] = (sb + 245.0 * inv).clamp(0.0, 255.0) as u8;
+                                comp_bright[o + 3] = 255;
+                                // Dark night street (#111524)
+                                comp_dark[o] = (sr + 17.0 * inv).clamp(0.0, 255.0) as u8;
+                                comp_dark[o + 1] = (sg + 21.0 * inv).clamp(0.0, 255.0) as u8;
+                                comp_dark[o + 2] = (sb + 36.0 * inv).clamp(0.0, 255.0) as u8;
+                                comp_dark[o + 3] = 255;
+                            }
+                            let p_b = d.join(format!("osd_1440p_{}_{}_bright.png", mode.as_str(), tag));
+                            let p_d = d.join(format!("osd_1440p_{}_{}_dark.png", mode.as_str(), tag));
+                            crate::osd_ui::write_rgba_png_test_only(&p_b, canvas.w, canvas.h, &comp_bright);
+                            crate::osd_ui::write_rgba_png_test_only(&p_d, canvas.w, canvas.h, &comp_dark);
+                        }
+                    }
                 }
             }
         }
-        assert!(lit > 20);
     }
 }

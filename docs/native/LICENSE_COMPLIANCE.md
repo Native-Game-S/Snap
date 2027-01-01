@@ -1,16 +1,22 @@
-# GPL-3.0 合规与隔离运维文档（`LICENSE_COMPLIANCE.md`）
+# GPL-3.0 开源合规与第三方分发运维文档（`LICENSE_COMPLIANCE.md`）
 
-本文档记录 `<repo>` 分发体系中**唯一**含 GPL-3.0 衍生代码的独立工具 `tools/shader_compiler.exe` 的合规边界、随包许可文件位置、对应源码发布流程，以及 CLI 入口 `tools/shader_compiler/src/main.rs` 的处置决策。
+本文档与仓库根级 `LICENSE` 及 `THIRD_PARTY_NOTICES.txt`（公开仓及 PortWatch G0 认证现行有效口径）保持严格一致，记录 Snap 开源产物许可划分、独立 GPL-3.0 着色器编译器隔离边界、第三方可再分发组件边界（含 AMD FidelityFX SDK / NVIDIA Streamline / Intel XeSS / 微软 D3D12 Agility SDK）以及对应源码发布流程。
 
 ---
 
-## 1. GPL 组件清单与边界声明
+## 1. 组件许可清单与边界声明
 
-| 组件 | 许可证 | 衍生来源 | 调用方式与隔离边界 | 是否链接入任何闭源产物 |
-|---|---|---|---|---|
-| `tools/shader_compiler.exe` (`tools/shader_compiler/src/main.rs` + `tools/shader_compiler/gfx10_dxil/`) | **GPL-3.0** | `VIctory` / `larp` (`crates/victory-shader`, GPL-3.0) | 仅作为**独立外部 CLI 子进程**在离线安装/准备阶段执行（通过命令行参数输入只读 `.rpf`/`.exe`，输出标准文件 `shaders.*.dxil.pak`）；不作为库链接、不共享进程地址空间 | **否（0 链接、0 共享内存）** |
+| 组件 | 许可证 | 衍生/上游来源 | 边界与分发说明 |
+|---|---|---|---|
+| `assets/snap_native.dll`、`assets/snap_platform.dll`、`tools/{pe_relinker,rpf9_cooker,bink_cooker,pso_prewarm,shader_src_compiler,adapter_probe}.exe`、`tools/xm_c.dll` | **GNU GPL v3.0** | Snap 开源主干仓（含宽松许可第三方 Rust crate / MIT 上游组件，详见 `THIRD_PARTY_NOTICES.txt`） | 遵循仓库根级 `LICENSE`（GPL-3.0）完整开源；严禁将闭源/专有厂商模型权重或非 MIT 专有二进制静态链接或提交入源码树（例如 `nvngx_dlssd.dll` 严禁入仓） |
+| `tools/shader_compiler.exe`（`tools/shader_compiler/src/main.rs` + `tools/shader_compiler/gfx10_dxil/`） | **GNU GPL v3.0** | `VIctory` / `larp`（`crates/victory-shader`, GPL-3.0） | 仍保持作为**独立外部 CLI 子进程**在离线安装/准备阶段执行（输入只读 `.rpf`/`.exe`，输出标准 `shaders.*.dxil.pak`），保留独立 `tools/shader_compiler/LICENSE` 与 `NOTICE` 及 GPLv3 §5(a) 修改说明 |
+| `SnapLauncher.exe`（`tools/installer/` WPF 启动器） | **MIT License** | Snap 自研（.NET Framework 4.8 WPF） | 按 `THIRD_PARTY_NOTICES.txt` 保持 MIT 许可；负责安装编排与可选闭源厂商组件（如 Phase 2 的 `nvngx_dlssd.dll`）的按需 SHA-256 校验下载 |
+| `redist/ffx/amd_fidelityfx_{loader,upscaler,framegeneration,denoiser}_dx12.dll` | **MIT License** | AMD FidelityFX SDK v2.4.0（官方签名二进制） | 随包内置；默认关闭态按需懒加载（关闭光线再生时不加载 `amd_fidelityfx_denoiser_dx12.dll`） |
+| `redist/streamline/sl.{interposer,common,dlss,dlss_d,pcl,reflex}.dll` | **MIT License** | NVIDIA Streamline SDK v2.14.16（官方签名框架/插件） | 随包内置（`sl.reflex.dll` 另附 NVIDIA Reflex SDK 条款）；关闭光线重建时不加载 `sl.dlss_d.dll` |
+| `nvngx_dlssd.dll`（NVIDIA DLSS Ray Reconstruction 专有模型库） | **NVIDIA RTX SDK 专有许可** | NVIDIA Streamline / DLSS-D 官方发行包 | **严禁提交进开源仓**；改由 MIT 许可的 `SnapLauncher.exe` 作为可选组件按需下载并执行 SHA-256 + `WinVerifyTrust` 双重校验后安装 |
+| `tools/dxil.dll`、`tools/dxcompiler.dll`、`d3d12/D3D12Core.dll` | **Microsoft DirectX / Windows SDK 可再分发许可** | Microsoft Windows SDK & Direct3D 12 Agility SDK 1.621.0 | 原样未修改随包分发，附带 `d3d12/LICENSE.txt` |
 
-其余全部闭源分发产物（`SnapLauncher.exe`、`assets/snap_native.dll`、`assets/snap_platform.dll`、`tools/pe_relinker.exe`、`tools/rpf9_cooker.exe`、`tools/bink_cooker.exe`、`tools/pso_prewarm.exe`、`tools/adapter_probe.exe`、`tools/xm_c.dll`）与微软可再分发组件（`tools/dxil.dll`、`d3d12/D3D12Core.dll`）均**不含任何 GPL/LGPL/AGPL 衍生源码或第三方 crate**（详见 [LICENSE_AUDIT.md](./LICENSE_AUDIT.md) 与 [AGILITY_SDK.md](./AGILITY_SDK.md)）。
+全部 Rust 第三方 crate 依赖均仅使用宽松许可（MIT / Apache-2.0 / BSD / Zlib / ISC / Unicode-3.0 / CC0-1.0 / BSL-1.0），无未审计的 copyleft 外部 crate 混入（详见 [LICENSE_AUDIT.md](./LICENSE_AUDIT.md) 与 [AGILITY_SDK.md](./AGILITY_SDK.md)）。
 
 ---
 

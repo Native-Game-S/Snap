@@ -611,9 +611,39 @@ mod tests {
     use super::*;
     use crate::diag_capture_inputs::{VIEW_DIM_BUFFER, VIEW_DIM_TEX2D};
 
-    const FIXED_06_VERIFIER: &str =
-        r"<workspace-root>\target\release\shader_verify.exe";
-    const READONLY_W64_PAK: &str = r"<workspace-root>\assets\shaders.w64.dxil.pak";
+    fn resolve_shader_verify_exe() -> std::path::PathBuf {
+        if let Ok(p) = std::env::var("GTA6_SHADER_VERIFY_EXE") {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() {
+                return pb;
+            }
+        }
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        for rel in [
+            "target/release/shader_verify.exe",
+            "target/debug/shader_verify.exe",
+        ] {
+            let cand = ws.join(rel);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        ws.join("target/release/shader_verify.exe")
+    }
+
+    fn resolve_readonly_w64_pak() -> std::path::PathBuf {
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("shaders.w64.dxil.pak");
+        if ws.is_file() {
+            return ws;
+        }
+        ws
+    }
 
     fn own_run_dir(sub: &str) -> std::path::PathBuf {
         let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -628,10 +658,11 @@ mod tests {
     }
 
     fn run_fixed_06_verifier(args: &[&str]) -> (i32, String) {
-        let out = std::process::Command::new(FIXED_06_VERIFIER)
+        let exe = resolve_shader_verify_exe();
+        let out = std::process::Command::new(&exe)
             .args(args)
             .output()
-            .expect("invoke fixed read-only 06 shader_verify.exe");
+            .unwrap_or_else(|e| panic!("invoke shader_verify.exe at {}: {e}", exe.display()));
         let code = out.status.code().unwrap_or(-1);
         let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
         combined.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -918,18 +949,22 @@ mod tests {
 
     #[test]
     fn roundtrip_foliage_ms_ps_to_fixed_06_receiver() {
+        let verifier = resolve_shader_verify_exe();
         assert!(
-            std::path::Path::new(FIXED_06_VERIFIER).is_file(),
-            "fixed 06 receiver missing at {FIXED_06_VERIFIER}"
+            verifier.is_file(),
+            "shader_verify.exe missing at {} (build `-p shader_verify` first)",
+            verifier.display()
         );
+        let pak_path = resolve_readonly_w64_pak();
         assert!(
-            std::path::Path::new(READONLY_W64_PAK).is_file(),
-            "read-only w64 pak missing at {READONLY_W64_PAK}"
+            pak_path.is_file(),
+            "read-only w64 pak missing at {}",
+            pak_path.display()
         );
 
         let root = own_run_dir("item2_foliage_ms");
         let rec = mk_valid_foliage_record(101);
-        let pak = Path::new(READONLY_W64_PAK);
+        let pak = pak_path.as_path();
 
         // 1) Positive round-trip -> fixed 06 --plan-ms-replay returns exit 3
         //    (UNSUPPORTED_STAGE / ms_dispatch_mesh_unexecuted, command_plan_ready=true, overall_pass=false!)

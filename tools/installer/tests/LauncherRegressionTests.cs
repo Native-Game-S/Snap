@@ -3327,8 +3327,8 @@ namespace GTA6Launcher
                             Assert(File.Exists(prefsFile) && File.ReadAllText(prefsFile, Encoding.UTF8).Contains("language=en"),
                                 "i18n_sta_live_toggle_persisted_en");
 
-                            // Exhaustive zero-CJK + zero-forbidden-brand audit across all 9 UI states in English mode
-                            string[] demoStates = new string[] { "ready", "shatter", "converting", "config", "log", "alert", "complete", "vault_modal" };
+                            // Exhaustive zero-CJK + zero-forbidden-brand audit across all 10 UI states in English mode
+                            string[] demoStates = new string[] { "ready", "shatter", "converting", "config", "log", "alert", "complete", "vault_modal", "shrink_modal" };
                             for (int si = 0; si < demoStates.Length; si++) {
                                 fZh.InjectDemoUiStateForVerification(demoStates[si]);
                                 string vis = fZh.CollectAllUiVisibleTextForAudit();
@@ -5065,6 +5065,12 @@ namespace GTA6Launcher
             Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Snap016BinkCookerSha256)
                 == LauncherForm.LegacyByteIdenticalBinkCookerSha256,
                 "v016_snap_bink_cooker_sha_canonicalizes_to_legacy_bink");
+            Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("rpf9_cooker.exe", LauncherForm.Snap019Rpf9CookerSha256)
+                == LauncherForm.Legacy0018Rpf9CookerSha256,
+                "v019_snap_rpf9_cooker_sha_canonicalizes_to_legacy0018");
+            Assert(LauncherForm.CanonicalizeToolShaForTokenStatic("bink_cooker.exe", LauncherForm.Snap019BinkCookerSha256)
+                == LauncherForm.LegacyByteIdenticalBinkCookerSha256,
+                "v019_snap_bink_cooker_sha_canonicalizes_to_legacy_bink");
 
             // 2. Real STA WPF LauncherForm + real non-UI background thread calling BuildCurrentBudgetPlan
             string xtDir = Path.Combine(workDir, "v014a_xthread");
@@ -6047,6 +6053,81 @@ namespace GTA6Launcher
                 "net=" + audioOnlyUpd.TotalFinalPcNetNewBytes);
         }
 
+        private static void TestUniversalModConverterHelpers(string workDir) {
+            // 1. Folder name sanitization + reserved Windows/Snap names
+            Assert(LauncherForm.SanitizeModFolderNameStatic("My Cool Mod 2.1.0") == "My_Cool_Mod_2_1_0",
+                "mod_sanitize_spaces_dots");
+            Assert(LauncherForm.SanitizeModFolderNameStatic("con") == "mod_con",
+                "mod_sanitize_reserved_con");
+            Assert(LauncherForm.SanitizeModFolderNameStatic("snap") == "mod_snap",
+                "mod_sanitize_reserved_snap");
+            Assert(LauncherForm.SanitizeModFolderNameStatic("___") == "mod_pack",
+                "mod_sanitize_punctuation_only");
+
+            // 2. MOD_COOK_SUMMARY & RESTORE_VANILLA_SUMMARY parsing
+            var parsed = LauncherForm.ParseModCookSummaryStatic(
+                "MOD_COOK_SUMMARY ttpf_total=51 ttpf_cooked_v2=49 ttpf_cache_hit=2 ttpf_already_v2=0 ttpf_legacy_v1_skipped=0 ttpf_failed=0 rsc_scanned=3 rsc_with_xbox_textures=1 rsc_cooked=1 rsc_textures_cooked=4 rsc_failed=0 warnings=1 addon_packs_cooked=2 root_rpfs_cooked=1");
+            Assert(parsed.Parsed && parsed.TtpfTotal == 51 && parsed.TtpfCookedV2 == 49 && parsed.TtpfCacheHit == 2
+                && parsed.RscScanned == 3 && parsed.RscCooked == 1 && parsed.RscTexCooked == 4 && parsed.TtpfFailed == 0
+                && parsed.AddonPacksCooked == 2 && parsed.RootRpfsCooked == 1,
+                "mod_cook_summary_parse_ok");
+            Assert(!LauncherForm.ParseModCookSummaryStatic("unrelated line").Parsed,
+                "mod_cook_summary_ignores_other_lines");
+
+            var restored = LauncherForm.ParseRestoreVanillaSummaryStatic(
+                "RESTORE_VANILLA_SUMMARY restored_files=4 removed_packs=1 elapsed_s=0.12");
+            Assert(restored.Parsed && restored.RestoredFiles == 4 && restored.RemovedPacks == 1,
+                "restore_vanilla_summary_parse_ok");
+            Assert(!LauncherForm.ParseRestoreVanillaSummaryStatic("other").Parsed,
+                "restore_vanilla_summary_ignores_other");
+
+            string cookArgsFull = LauncherForm.BuildCookModAssetsArgsStatic("D:\\Out\\Mods", "D:\\Out\\assets\\_mod_ttpf_v2_cache", "D:\\Out\\assets", "D:\\Src\\game_scarlett_master.exe");
+            Assert(cookArgsFull.Contains("--assets-dir \"D:\\Out\\assets\"") && cookArgsFull.Contains("--exe \"D:\\Src\\game_scarlett_master.exe\""),
+                "mod_cook_args_include_assets_and_exe");
+
+            string fakeAssets = Path.Combine(workDir, "mod_override_probe");
+            if (Directory.Exists(fakeAssets)) Directory.Delete(fakeAssets, true);
+            Directory.CreateDirectory(fakeAssets);
+            Assert(!LauncherForm.HasModAssetOverridesStatic(fakeAssets), "mod_override_probe_clean_false");
+            File.WriteAllText(Path.Combine(fakeAssets, "pc_addon_packs.tsv"), "pack\twardrobe000\t1\n");
+            Assert(LauncherForm.HasModAssetOverridesStatic(fakeAssets), "mod_override_probe_tsv_true");
+            File.Delete(Path.Combine(fakeAssets, "pc_addon_packs.tsv"));
+            Directory.CreateDirectory(Path.Combine(fakeAssets, "_vanilla_backup"));
+            File.WriteAllText(Path.Combine(fakeAssets, "_vanilla_backup", "manifest.tsv"), "v1\tdata.rpf\t0\t0\n");
+            Assert(LauncherForm.HasModAssetOverridesStatic(fakeAssets), "mod_override_probe_backup_true");
+
+            // 3. Safe ZIP extraction: single wrapper folder stripped + Zip-Slip rejected
+            string modTestDir = Path.Combine(workDir, "mod_zip_test");
+            if (Directory.Exists(modTestDir)) Directory.Delete(modTestDir, true);
+            Directory.CreateDirectory(modTestDir);
+
+            string goodZip = Path.Combine(modTestDir, "good_mod.zip");
+            using (var za = ZipFile.Open(goodZip, ZipArchiveMode.Create)) {
+                var e1 = za.CreateEntry("OuterWrap/vise_core.dll");
+                using (var sw = new StreamWriter(e1.Open())) sw.Write("dll");
+                var e2 = za.CreateEntry("OuterWrap/plugins/sample.asi");
+                using (var sw = new StreamWriter(e2.Open())) sw.Write("asi");
+            }
+            string goodOut = Path.Combine(modTestDir, "out_good");
+            LauncherForm.ExtractModZipSafelyStatic(goodZip, goodOut);
+            Assert(File.Exists(Path.Combine(goodOut, "vise_core.dll"))
+                && File.Exists(Path.Combine(goodOut, "plugins", "sample.asi")),
+                "mod_zip_strips_single_wrapper_dir");
+
+            string badZip = Path.Combine(modTestDir, "slip.zip");
+            using (var za = ZipFile.Open(badZip, ZipArchiveMode.Create)) {
+                var e = za.CreateEntry("../evil.dll");
+                using (var sw = new StreamWriter(e.Open())) sw.Write("x");
+            }
+            bool slipBlocked = false;
+            try {
+                LauncherForm.ExtractModZipSafelyStatic(badZip, Path.Combine(modTestDir, "out_bad"));
+            } catch (InvalidDataException) {
+                slipBlocked = true;
+            }
+            Assert(slipBlocked, "mod_zip_blocks_zip_slip");
+        }
+
         public static int Main(string[] args) {
             SaveVault.EnableLongPathSwitchesStatic();
             Console.OutputEncoding = Encoding.UTF8;
@@ -6101,10 +6182,409 @@ namespace GTA6Launcher
             TestGateV4Native4kDefaultAndWarningUi(workDir);
             TestThirdPartyProxyDllScan(workDir);
             TestNativeMovieAudioStep5AndUpgradeSafety(workDir);
+            TestZeroCliGuiDiskShrinkAndRoReuseV2(rpf9Cooker, workDir);
+            TestUniversalModConverterHelpers(workDir);
+            TestExternalNgxPointAndClickUx(workDir);
 
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "LAUNCHER_REGRESSION_SUMMARY passed={0} failed={1}", _passed, _failed));
             return _failed == 0 ? 0 : 1;
+        }
+
+        private static byte[] BuildSyntheticValidG6ovV1Bytes(string relPath, byte[] baseBytes, byte[] deltaTailBytes) {
+            byte[] relUtf8 = Encoding.UTF8.GetBytes(relPath);
+            byte[] baseSha;
+            using (var sha = SHA256.Create()) baseSha = sha.ComputeHash(baseBytes);
+            ulong virtSize = (ulong)(baseBytes.Length + deltaTailBytes.Length);
+            ulong extTableOff = (ulong)((128 + relUtf8.Length + 7) & ~7);
+            const uint extCount = 2u;
+            ulong tableEnd = extTableOff + (ulong)extCount * 32UL;
+            ulong deltaDataOff = (tableEnd + 4095UL) & ~4095UL;
+            ulong totalFileSize = deltaDataOff + (ulong)deltaTailBytes.Length;
+
+            byte[] hdr = new byte[128];
+            hdr[0] = 0x47; hdr[1] = 0x36; hdr[2] = 0x4F; hdr[3] = 0x56; // "G6OV"
+            Buffer.BlockCopy(BitConverter.GetBytes(1u), 0, hdr, 0x04, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(extCount), 0, hdr, 0x08, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes((uint)relUtf8.Length), 0, hdr, 0x0C, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(virtSize), 0, hdr, 0x10, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes((ulong)baseBytes.Length), 0, hdr, 0x18, 8);
+            Buffer.BlockCopy(baseSha, 0, hdr, 0x20, 32);
+            Buffer.BlockCopy(BitConverter.GetBytes(extTableOff), 0, hdr, 0x40, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(deltaDataOff), 0, hdr, 0x48, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(totalFileSize), 0, hdr, 0x50, 8);
+
+            // 2 contiguous extents: [0..baseLen) from BASE@0, [baseLen..virtSize) from DELTA@deltaDataOff
+            byte[] tbl = new byte[extCount * 32];
+            Buffer.BlockCopy(BitConverter.GetBytes(0UL), 0, tbl, 0, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes((ulong)baseBytes.Length), 0, tbl, 8, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(0UL), 0, tbl, 16, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(1u), 0, tbl, 24, 4); // EXTENT_SRC_BASE
+
+            Buffer.BlockCopy(BitConverter.GetBytes((ulong)baseBytes.Length), 0, tbl, 32, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes((ulong)deltaTailBytes.Length), 0, tbl, 40, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(deltaDataOff), 0, tbl, 48, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(2u), 0, tbl, 56, 4); // EXTENT_SRC_DELTA
+
+            byte[] metaSha;
+            using (var sha = SHA256.Create()) {
+                sha.TransformBlock(hdr, 0, 0x58, null, 0);
+                sha.TransformBlock(relUtf8, 0, relUtf8.Length, null, 0);
+                sha.TransformFinalBlock(tbl, 0, tbl.Length);
+                metaSha = sha.Hash;
+            }
+            Buffer.BlockCopy(metaSha, 0, hdr, 0x58, 32);
+
+            byte[] full = new byte[totalFileSize];
+            Buffer.BlockCopy(hdr, 0, full, 0, 128);
+            Buffer.BlockCopy(relUtf8, 0, full, 128, relUtf8.Length);
+            Buffer.BlockCopy(tbl, 0, full, (int)extTableOff, tbl.Length);
+            Buffer.BlockCopy(deltaTailBytes, 0, full, (int)deltaDataOff, deltaTailBytes.Length);
+            return full;
+        }
+
+        private static void TestZeroCliGuiDiskShrinkAndRoReuseV2(string rpf9CookerExe, string workDir) {
+            Console.WriteLine("=== [DISK-AB GUI SHRINK] Zero-CLI Scan, RO-Reuse v2, .pc_ovl Preflight & Expand Revert ===");
+            const long GiB = DiskSpaceBudgeter.GiB;
+            string dir = Path.Combine(workDir, "disk_ab_gui_shrink");
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+
+            long wrBefore = Interlocked.Read(ref LauncherForm.RoReuseSourceWriteOrDeleteRequests);
+
+            // 1. Build pristine synthetic original Xbox source dir (NEVER mutated!)
+            string goldenSrc = Path.Combine(dir, "golden_src");
+            Directory.CreateDirectory(goldenSrc);
+            byte[] audioBytes = new byte[16 * 1024];
+            byte[] commonBytes = new byte[8 * 1024];
+            byte[] origLevelsBase = new byte[4096];
+            byte[] deltaLevelsTail = new byte[4096];
+            for (int i = 0; i < audioBytes.Length; i++) audioBytes[i] = (byte)((i * 29 + 3) & 0xFF);
+            for (int i = 0; i < commonBytes.Length; i++) commonBytes[i] = (byte)((i * 19 + 11) & 0xFF);
+            for (int i = 0; i < origLevelsBase.Length; i++) origLevelsBase[i] = (byte)((i * 7 + 5) & 0xFF);
+            for (int i = 0; i < deltaLevelsTail.Length; i++) deltaLevelsTail[i] = (byte)((i * 41 + 13) & 0xFF);
+
+            File.WriteAllBytes(Path.Combine(goldenSrc, "audio.rpf"), audioBytes);
+            File.WriteAllBytes(Path.Combine(goldenSrc, "common.rpf"), commonBytes);
+            File.WriteAllBytes(Path.Combine(goldenSrc, "levels.rpf"), origLevelsBase);
+            R4SourceTreeSnapshot goldenBefore = CaptureFullSourceAuditSnapshot(goldenSrc);
+
+            string shaAudio = Sha256File(Path.Combine(goldenSrc, "audio.rpf"));
+            string shaCommon = Sha256File(Path.Combine(goldenSrc, "common.rpf"));
+            string shaLevels = Sha256File(Path.Combine(goldenSrc, "levels.rpf"));
+
+            var synthReused = new List<LauncherForm.RoReuseSpecEntry> {
+                new LauncherForm.RoReuseSpecEntry { RelPath = "audio.rpf", Bytes = audioBytes.Length, Sha256 = shaAudio },
+                new LauncherForm.RoReuseSpecEntry { RelPath = "common.rpf", Bytes = commonBytes.Length, Sha256 = shaCommon }
+            };
+            var synthOverlaid = new List<LauncherForm.RoReuseSpecEntry> {
+                new LauncherForm.RoReuseSpecEntry { RelPath = "levels.rpf", Bytes = origLevelsBase.Length, Sha256 = shaLevels, EstOverlaySaveRatio = 0.25, EstL12ExtraRatio = 0.10 }
+            };
+
+            // 2. Populate existing PC install with v1 + v2 .g6rg, zlib + zstd .ttpf, local audio/common, full levels.rpf
+            string pcOut = Path.Combine(dir, "pc_existing");
+            string pcAssets = Path.Combine(pcOut, "assets");
+            string pcBuild = Path.Combine(pcOut, "build");
+            string pcGeom = Path.Combine(pcAssets, "pc_rt_geom");
+            Directory.CreateDirectory(pcGeom);
+            Directory.CreateDirectory(pcBuild);
+
+            byte[] g6rgV1 = new byte[64];
+            g6rgV1[0] = 0x47; g6rgV1[1] = 0x36; g6rgV1[2] = 0x52; g6rgV1[3] = 0x47; // G6RG
+            Buffer.BlockCopy(BitConverter.GetBytes(1u), 0, g6rgV1, 4, 4);
+            byte[] g6rgV2 = new byte[64];
+            g6rgV2[0] = 0x47; g6rgV2[1] = 0x36; g6rgV2[2] = 0x52; g6rgV2[3] = 0x47;
+            Buffer.BlockCopy(BitConverter.GetBytes(2u), 0, g6rgV2, 4, 4);
+            File.WriteAllBytes(Path.Combine(pcGeom, "legacy.g6rg"), g6rgV1);
+            File.WriteAllBytes(Path.Combine(pcGeom, "modern.g6rg"), g6rgV2);
+
+            byte[] ttpfZlib = new byte[64];
+            ttpfZlib[16] = 0x47; ttpfZlib[17] = 0x36; ttpfZlib[18] = 0x54; ttpfZlib[19] = 0x32; // G6T2
+            Buffer.BlockCopy(BitConverter.GetBytes(2u), 0, ttpfZlib, 20, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(1u), 0, ttpfZlib, 24, 4); // flags=1 (zlib)
+            byte[] ttpfZstd = new byte[64];
+            ttpfZstd[16] = 0x47; ttpfZstd[17] = 0x36; ttpfZstd[18] = 0x54; ttpfZstd[19] = 0x32;
+            Buffer.BlockCopy(BitConverter.GetBytes(2u), 0, ttpfZstd, 20, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(3u), 0, ttpfZstd, 24, 4); // flags=3 (zstd)
+            File.WriteAllBytes(Path.Combine(pcAssets, "old_tex.ttpf"), ttpfZlib);
+            File.WriteAllBytes(Path.Combine(pcAssets, "new_tex.ttpf"), ttpfZstd);
+
+            File.WriteAllBytes(Path.Combine(pcAssets, "audio.rpf"), audioBytes);
+            File.WriteAllBytes(Path.Combine(pcAssets, "common.rpf"), commonBytes);
+            File.WriteAllBytes(Path.Combine(pcAssets, "levels.rpf"), origLevelsBase);
+
+            var scan = LauncherForm.ScanExistingInstallShrinkStatic(pcAssets, pcBuild, goldenSrc, synthReused, synthOverlaid);
+            Assert(scan.G6rgV1Count == 1 && scan.G6rgAlreadyV2Count == 1
+                && scan.TtpfZlibCount == 1 && scan.TtpfAlreadyZstdCount == 1
+                && scan.Reused14LocalCount == 2 && scan.Reused14LocalBytes == audioBytes.Length + commonBytes.Length
+                && scan.Overlaid6LocalCount == 1 && scan.HasRecompWork && scan.HasRoWork
+                && string.Equals(scan.DetectedSourceRoDir, goldenSrc, StringComparison.OrdinalIgnoreCase),
+                "disk_ab_scan_accurately_classifies_v1_v2_zlib_zstd_ro_and_overlays");
+
+            // 3. Source overlap guard fails closed BEFORE deleting a single local file
+            var overlapRes = LauncherForm.ExecuteExistingInstallShrinkStatic(
+                pcAssets, pcBuild,
+                new LauncherForm.ShrinkOptions { EnableRoReuse14 = true, SourceRoDir = pcOut },
+                null, null, null, synthReused, synthOverlaid);
+            Assert(!overlapRes.Success && File.Exists(Path.Combine(pcAssets, "audio.rpf")),
+                "disk_ab_shrink_rejects_overlapping_source_zero_deletes", overlapRes.Error);
+
+            // 4. Low-space guard aborts BEFORE running cooker on .ttpf/.g6rg
+            var lowSpRes = LauncherForm.ExecuteExistingInstallShrinkStatic(
+                pcAssets, pcBuild,
+                new LauncherForm.ShrinkOptions { ShrinkTtpf = true, Rpf9CookerExe = rpf9CookerExe },
+                null, null, null, synthReused, synthOverlaid,
+                delegate { return 1024L; });
+            Assert(!lowSpRes.Success && File.Exists(Path.Combine(pcAssets, "old_tex.ttpf")),
+                "disk_ab_shrink_low_space_fails_closed_before_modify", lowSpRes.Error);
+
+            // 5. Execute Step A RO-Reuse on synthetic install -> verifies strictly RO, writes manifest BEFORE deleting duplicates, idempotent on re-run
+            var roRes1 = LauncherForm.ExecuteExistingInstallShrinkStatic(
+                pcAssets, pcBuild,
+                new LauncherForm.ShrinkOptions { EnableRoReuse14 = true, SourceRoDir = goldenSrc },
+                null, null, null, synthReused, synthOverlaid);
+            Assert(roRes1.Success && roRes1.Reused14FreedFiles == 2
+                && !File.Exists(Path.Combine(pcAssets, "audio.rpf"))
+                && !File.Exists(Path.Combine(pcAssets, "common.rpf"))
+                && LauncherForm.HasActiveRoReuseManifestStatic(pcBuild),
+                "disk_ab_shrink_step_a_frees_local_duplicates_and_writes_manifest", roRes1.Error);
+
+            var roRes2 = LauncherForm.ExecuteExistingInstallShrinkStatic(
+                pcAssets, pcBuild,
+                new LauncherForm.ShrinkOptions { EnableRoReuse14 = true, SourceRoDir = goldenSrc },
+                null, null, null, synthReused, synthOverlaid);
+            Assert(roRes2.Success && roRes2.Reused14FreedFiles == 0,
+                "disk_ab_shrink_step_a_idempotent_rerun", roRes2.Error);
+
+            // 6. Craft real valid G6OV v1 levels.rpf.pc_ovl + ro_reuse_v2 manifest -> test schema validation, preflight, and REAL rpf9_cooker expand-pc-ovl revert!
+            File.Delete(Path.Combine(pcAssets, "levels.rpf"));
+            byte[] ovlBytes = BuildSyntheticValidG6ovV1Bytes("levels.rpf", origLevelsBase, deltaLevelsTail);
+            string ovlPath = Path.Combine(pcAssets, "levels.rpf.pc_ovl");
+            File.WriteAllBytes(ovlPath, ovlBytes);
+
+            string parsedRel, parsedSha, parsedErr;
+            long parsedVirt, parsedBase;
+            Assert(LauncherForm.TryReadPcOvlHeaderStatic(ovlPath, out parsedRel, out parsedVirt, out parsedBase, out parsedSha, out parsedErr)
+                && parsedRel == "levels.rpf"
+                && parsedVirt == origLevelsBase.Length + deltaLevelsTail.Length
+                && parsedBase == origLevelsBase.Length
+                && string.Equals(parsedSha, shaLevels, StringComparison.OrdinalIgnoreCase),
+                "disk_ab_parse_g6ov_v1_header_exact", parsedErr);
+
+            // Write ro_reuse_v2 manifest (auto-selected when backing=extent_overlay is present!)
+            var v2Entries = new List<LauncherForm.RoReuseManifestEntry> {
+                new LauncherForm.RoReuseManifestEntry { RelPath = "audio.rpf", Bytes = audioBytes.Length, Sha256 = shaAudio, Backing = LauncherForm.RoReuseBackingSource },
+                new LauncherForm.RoReuseManifestEntry { RelPath = "common.rpf", Bytes = commonBytes.Length, Sha256 = shaCommon, Backing = LauncherForm.RoReuseBackingSource },
+                new LauncherForm.RoReuseManifestEntry { RelPath = "levels.rpf", Bytes = origLevelsBase.Length, Sha256 = shaLevels, Backing = LauncherForm.RoReuseBackingOverlay }
+            };
+            LauncherForm.WriteRoReuseManifestAtomicStatic(pcBuild, LauncherForm.RoReuseModeActive, LauncherForm.RoReuseExpectedBuild, goldenSrc, pcAssets, v2Entries);
+            LauncherForm.RoReuseManifestData readV2;
+            string readV2Err;
+            Assert(LauncherForm.TryReadRoReuseManifestStatic(pcBuild, out readV2, out readV2Err)
+                && readV2.Schema == LauncherForm.RoReuseSchemaV2
+                && readV2.Entries.Count == 3,
+                "disk_ab_ro_reuse_v2_manifest_roundtrip", readV2Err);
+
+            // Preflight PASSES with both reused_from_source + extent_overlay
+            string preSrc, preWarn, preErr;
+            Assert(LauncherForm.PreflightValidateRoReuseBeforeLaunchStatic(pcAssets, pcBuild, out preSrc, out preWarn, out preErr)
+                && !string.IsNullOrEmpty(preSrc),
+                "disk_ab_preflight_passes_ro_reuse_v2_with_extent_overlay", preErr);
+
+            // Schema guard: backing=extent_overlay under schema=ro_reuse_v1 MUST fail closed!
+            string badManDir = Path.Combine(dir, "bad_v1_ovl_man");
+            Directory.CreateDirectory(badManDir);
+            File.WriteAllText(Path.Combine(badManDir, LauncherForm.RoReuseManifestFileName),
+                "# schema=ro_reuse_v1\n# game_build=1.0.2.1\n# mode=restricted_ro_reuse\n# source_root=" + goldenSrc + "\n# output_assets_root=" + pcAssets + "\nlevels.rpf\t" + origLevelsBase.Length + "\t" + shaLevels + "\textent_overlay\n",
+                new UTF8Encoding(false));
+            LauncherForm.RoReuseManifestData badManData;
+            string badManErr;
+            Assert(!LauncherForm.TryReadRoReuseManifestStatic(badManDir, out badManData, out badManErr) && badManErr.Contains("ro_reuse_v2"),
+                "disk_ab_v1_schema_rejects_extent_overlay", badManErr);
+
+            // 7. .pc_ovl-aware Revert: low space aborts BEFORE writing; full revert restores audio+common AND expands levels.rpf.pc_ovl via REAL rpf9_cooker.exe!
+            var revLow = LauncherForm.RevertRoReuseToIndependentStatic(
+                pcAssets, pcBuild, true, delegate { return 1024L; }, 1024L, null, null, rpf9CookerExe, null);
+            Assert(!revLow.Success && File.Exists(ovlPath) && !File.Exists(Path.Combine(pcAssets, "levels.rpf")),
+                "disk_ab_revert_v2_low_space_aborts_before_expand");
+
+            var revFull = LauncherForm.RevertRoReuseToIndependentStatic(
+                pcAssets, pcBuild, true, delegate { return 10L * GiB; }, 1024L * 1024L, null, null, rpf9CookerExe, null);
+            byte[] expectedExpanded = new byte[origLevelsBase.Length + deltaLevelsTail.Length];
+            Buffer.BlockCopy(origLevelsBase, 0, expectedExpanded, 0, origLevelsBase.Length);
+            Buffer.BlockCopy(deltaLevelsTail, 0, expectedExpanded, origLevelsBase.Length, deltaLevelsTail.Length);
+            byte[] actualExpanded = File.Exists(Path.Combine(pcAssets, "levels.rpf")) ? File.ReadAllBytes(Path.Combine(pcAssets, "levels.rpf")) : new byte[0];
+            bool expandedExact = (actualExpanded.Length == expectedExpanded.Length);
+            for (int i = 0; expandedExact && i < expectedExpanded.Length; i++) {
+                if (actualExpanded[i] != expectedExpanded[i]) expandedExact = false;
+            }
+            Assert(revFull.Success
+                && revFull.CopiedFiles == 2
+                && revFull.ExpandedOverlayFiles == 1
+                && expandedExact
+                && !File.Exists(ovlPath)
+                && !LauncherForm.HasActiveRoReuseManifestStatic(pcBuild)
+                && Sha256File(Path.Combine(pcAssets, "audio.rpf")) == shaAudio
+                && Sha256File(Path.Combine(pcAssets, "common.rpf")) == shaCommon,
+                "disk_ab_revert_v2_expands_pc_ovl_bit_exact_via_rpf9_cooker", revFull.Error);
+
+            // 8. Supreme source immutability audit: 0 writes, 0 deletes, 100% identical snapshot
+            R4SourceTreeSnapshot goldenAfter = CaptureFullSourceAuditSnapshot(goldenSrc);
+            string diff;
+            long wrAfter = Interlocked.Read(ref LauncherForm.RoReuseSourceWriteOrDeleteRequests);
+            Assert(SourceSnapshotsEqual(goldenBefore, goldenAfter, out diff) && wrBefore == 0 && wrAfter == 0,
+                "disk_ab_supreme_source_audit_zero_mutations", diff);
+        }
+
+        private static void TestExternalNgxPointAndClickUx(string workDir) {
+            Console.WriteLine("=== [EXT_NGX_UX] Point-and-click External NGX Upscaler card, ZIP/DLL importer & env wiring ===");
+            string dir = Path.Combine(workDir, "ext_ngx_ux");
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            string assets = Path.Combine(dir, "assets");
+            Directory.CreateDirectory(assets);
+            File.WriteAllText(Path.Combine(assets, "snap.exe"), "stub");
+
+            // 1. Prefs default OFF, roundtrip ON/OFF, and dependent clamp (allow=0 forces auto_select=0)
+            var pDef = LauncherForm.ParseLauncherPrefsStatic("");
+            Assert(!pDef.AllowExternalNgx && !pDef.AutoSelectExternalNgx, "ext_ngx_prefs_default_off");
+            var pClamped = LauncherForm.ParseLauncherPrefsStatic("allow_external_ngx=0\nauto_select_external_ngx=1\n");
+            Assert(!pClamped.AllowExternalNgx && !pClamped.AutoSelectExternalNgx, "ext_ngx_prefs_clamp_auto_when_off");
+            string fmtOn = LauncherForm.FormatLauncherPrefsStatic(new LauncherForm.LauncherPrefsData {
+                AllowExternalNgx = true,
+                AutoSelectExternalNgx = true
+            });
+            var pOn = LauncherForm.ParseLauncherPrefsStatic(fmtOn);
+            Assert(pOn.AllowExternalNgx && pOn.AutoSelectExternalNgx
+                && fmtOn.Contains("allow_external_ngx=1") && fmtOn.Contains("auto_select_external_ngx=1"),
+                "ext_ngx_prefs_roundtrip_on");
+
+            // 2. ApplyGameDiagEnvStatic matrix: default OFF, opt-in ON, opt-in+autoSelect ON, and prewarm forced OFF
+            var envOff = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envOff[k] = v; },
+                assets, dir, false, "2560x1440", 0.07, false, null, null, false, true, true, null, false, false);
+            Assert(envOff["GTA6_EXT_NGX"] == "0" && !envOff.ContainsKey("GTA6_UPSCALE_MODE"),
+                "ext_ngx_env_default_off");
+
+            var envOnOnly = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envOnOnly[k] = v; },
+                assets, dir, false, "2560x1440", 0.07, false, null, null, false, true, true, null, true, false);
+            Assert(envOnOnly["GTA6_EXT_NGX"] == "1" && !envOnOnly.ContainsKey("GTA6_UPSCALE_MODE"),
+                "ext_ngx_env_on_no_autoselect");
+
+            var envAuto = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envAuto[k] = v; },
+                assets, dir, false, "2560x1440", 0.07, false, null, null, false, true, true, null, true, true);
+            Assert(envAuto["GTA6_EXT_NGX"] == "1" && envAuto["GTA6_UPSCALE_MODE"] == "ext_ngx",
+                "ext_ngx_env_on_with_autoselect");
+
+            var envPrewarm = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(delegate(string k, string v) { envPrewarm[k] = v; },
+                assets, dir, true, "2560x1440", 0.07, false, null, null, false, true, true, null, true, true);
+            Assert(envPrewarm["GTA6_EXT_NGX"] == "0" && !envPrewarm.ContainsKey("GTA6_UPSCALE_MODE"),
+                "ext_ngx_env_prewarm_forced_off");
+
+            // 3. Direct DLL import (OptiScaler.dll + sibling OptiScaler.ini -> auto-configured as assets\ngx\nvngx.dll)
+            string srcDrop = Path.Combine(dir, "drop_dll");
+            Directory.CreateDirectory(srcDrop);
+            string optiDll = Path.Combine(srcDrop, "OptiScaler.dll");
+            string optiIni = Path.Combine(srcDrop, "OptiScaler.ini");
+            File.WriteAllText(optiDll, "mock-optiscaler-dll");
+            File.WriteAllText(optiIni, "[Upscalers]\nDx12Upscaler=fsr4\n");
+            string instName;
+            bool renamed;
+            LauncherForm.ImportExternalNgxPluginStatic(optiDll, assets, out instName, out renamed);
+            string detName, detLoc;
+            bool detOk = LauncherForm.DetectExternalNgxPluginStatic(assets, out detName, out detLoc);
+            Assert(instName == "nvngx.dll" && renamed && detOk && detName == "nvngx.dll" && detLoc == "assets\\ngx"
+                && File.Exists(Path.Combine(assets, "ngx", "nvngx.dll"))
+                && File.Exists(Path.Combine(assets, "ngx", "OptiScaler.ini"))
+                && LauncherForm.HasImportedExternalNgxFilesStatic(assets),
+                "ext_ngx_import_optiscaler_dll_auto_renames_and_copies_ini");
+
+            // 4. One-click Remove restores clean native state without touching snap.exe
+            Assert(LauncherForm.RemoveExternalNgxPluginStatic(assets)
+                && !LauncherForm.HasImportedExternalNgxFilesStatic(assets)
+                && !LauncherForm.DetectExternalNgxPluginStatic(assets, out detName, out detLoc)
+                && File.Exists(Path.Combine(assets, "snap.exe")),
+                "ext_ngx_remove_cleans_ngx_preserves_game");
+
+            // 5. Nested OptiScaler ZIP import (auto-strips subfolder + creates nvngx.dll + preserves ini + zero temp dirs)
+            string goodZip = Path.Combine(dir, "OptiScaler_v0.7.7.zip");
+            using (ZipArchive za = ZipFile.Open(goodZip, ZipArchiveMode.Create)) {
+                var e1 = za.CreateEntry("OptiScaler_v0.7.7/OptiScaler.dll");
+                using (var sw = new StreamWriter(e1.Open())) sw.Write("zip-opti-dll");
+                var e2 = za.CreateEntry("OptiScaler_v0.7.7/OptiScaler.ini");
+                using (var sw = new StreamWriter(e2.Open())) sw.Write("[OptiScaler]\n");
+            }
+            LauncherForm.ImportExternalNgxPluginStatic(goodZip, assets, out instName, out renamed);
+            Assert(instName == "nvngx.dll" && renamed
+                && File.Exists(Path.Combine(assets, "ngx", "nvngx.dll"))
+                && File.Exists(Path.Combine(assets, "ngx", "OptiScaler.ini"))
+                && Directory.GetDirectories(assets, "_tmp_ngx_import_*").Length == 0,
+                "ext_ngx_import_nested_zip_auto_configures_cleanly");
+
+            // 6. Reject empty/invalid ZIP and ZipSlip path-traversal ZIP
+            string emptyZip = Path.Combine(dir, "no_dll.zip");
+            using (ZipArchive za = ZipFile.Open(emptyZip, ZipArchiveMode.Create)) {
+                var e = za.CreateEntry("README.txt");
+                using (var sw = new StreamWriter(e.Open())) sw.Write("no dll here");
+            }
+            bool emptyRejected = false;
+            try { LauncherForm.ImportExternalNgxPluginStatic(emptyZip, assets, out instName, out renamed); }
+            catch (InvalidDataException) { emptyRejected = true; }
+            Assert(emptyRejected && Directory.GetDirectories(assets, "_tmp_ngx_import_*").Length == 0,
+                "ext_ngx_import_rejects_zip_without_ngx_dll");
+
+            string slipZip = Path.Combine(dir, "zipslip.zip");
+            using (ZipArchive za = ZipFile.Open(slipZip, ZipArchiveMode.Create)) {
+                var e = za.CreateEntry("../../escaped_nvngx.dll");
+                using (var sw = new StreamWriter(e.Open())) sw.Write("evil");
+            }
+            bool slipRejected = false;
+            try { LauncherForm.ImportExternalNgxPluginStatic(slipZip, assets, out instName, out renamed); }
+            catch (InvalidDataException) { slipRejected = true; }
+            Assert(slipRejected && !File.Exists(Path.Combine(dir, "escaped_nvngx.dll")),
+                "ext_ngx_import_blocks_zipslip");
+
+            // 7. Proxy warning filter authorizes OptiScaler/nvngx when opt-in ON while keeping winmm/dxgi blocked
+            var mixedHits = new List<string> { "winmm.dll", "dxgi.dll", "nvngx.dll", "OptiScaler.dll", "OptiScaler.ini", "OptiScaler\\" };
+            var hitsWhenOff = LauncherForm.FilterThirdPartyProxyHitsForLaunchStatic(mixedHits, false);
+            var hitsWhenOn = LauncherForm.FilterThirdPartyProxyHitsForLaunchStatic(mixedHits, true);
+            Assert(hitsWhenOff.Count == 6 && hitsWhenOn.Count == 2
+                && hitsWhenOn.Contains("winmm.dll") && hitsWhenOn.Contains("dxgi.dll"),
+                "ext_ngx_proxy_filter_authorizes_ngx_only_when_opt_in");
+
+            // 8. Full bilingual i18n table audit (zero CJK in EN, matching format placeholders)
+            List<string> i18nIssues;
+            LauncherStrings.AuditStringTable(out i18nIssues);
+            Assert(i18nIssues.Count == 0, "ext_ngx_i18n_audit_clean",
+                i18nIssues.Count == 0 ? "ok" : string.Join(" | ", i18nIssues.ToArray()));
+
+            // 9. STA WPF control wiring & language switch test
+            Exception staErr = null;
+            var sta = new Thread(delegate() {
+                try {
+                    var form = new LauncherForm(null, dir, false, false, true, ProcessPriorityClass.Normal, null, false, null, null);
+                    form.SetExternalNgxForTest(true, true);
+                    Assert(form.AllowExternalNgxValue && form.AutoSelectExternalNgxValue, "ext_ngx_sta_toggle_on");
+                    form.SetExtNgxModalVisible(true, false);
+                    Assert(form.IsExtNgxModalOpen, "ext_ngx_sta_modal_opens");
+                    LauncherStrings.Current = LauncherLanguage.EnUs;
+                    form.ApplyLanguageToUi();
+                    LauncherStrings.Current = LauncherLanguage.ZhCn;
+                    form.ApplyLanguageToUi();
+                    form.SetExtNgxModalVisible(false, false);
+                    Assert(!form.IsExtNgxModalOpen, "ext_ngx_sta_modal_closes");
+                    form.SetExternalNgxForTest(false, true);
+                    Assert(!form.AllowExternalNgxValue && !form.AutoSelectExternalNgxValue, "ext_ngx_sta_toggle_off_clamps_auto");
+                } catch (Exception ex) {
+                    staErr = ex;
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join();
+            Assert(staErr == null, "ext_ngx_sta_wpf_wiring_no_exception", staErr == null ? "" : staErr.ToString());
         }
     }
 }

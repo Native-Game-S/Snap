@@ -1291,6 +1291,178 @@ namespace GTA6Launcher {
             Add("log.proxy_dll.user_continued",
                 "[3P_PROXY_DETECTED] 用户忽略警告继续启动（文件：{0}）",
                 "[3P_PROXY_DETECTED] User chose to launch anyway despite detected file(s): {0}");
+
+            // One-click GUI Disk Shrink & .pc_ovl-aware Revert (Zero CLI)
+            Add("home.btn.shrink", "释放空间", "Free Space");
+            Add("home.btn.shrink_tip",
+                "老用户无损释放硬盘空间（免重转）：支持无损重压几何与贴图包（省约 40 GB、流送解压更快）及只读复用原版目录（最高可省 ~155 GB），原版目录严格只读 0 修改。",
+                "Losslessly free disk space for existing installs (no recook): recompress geometry & textures (~40 GB saved, faster streaming) and/or read-only reuse original folder (up to ~155 GB saved). Original folder is strictly read-only.");
+            Add("cfg.disk.shrink_btn", "释放硬盘空间（无损瘦身）", "Free Disk Space (Shrink)");
+            Add("cfg.disk.shrink_tip",
+                "免重转、无损清理已有 PC 安装的磁盘空间：可选无损高压重压几何与贴图（无需原版目录，且流送解压提速）或只读复用原版 Xbox 目录（最高可省 ~155 GB），原版目录 0 修改，随时可一键还原。",
+                "Shrink an existing PC installation losslessly without recooking: recompress geometry & textures (no source folder needed, faster streaming) and/or read-only reuse the original Xbox folder (up to ~155 GB saved). Source stays untouched; revert anytime.");
+            Add("msg.ro_revert.body_v2",
+                "即将把 {0} 个只读复用原版 RPF9 与 {1} 个差分映射包（合计约 {2:F2} GiB）逐个校验恢复为完全独立的本地文件：\n• 原件目录仅以只读方式读取，绝不修改或删除原件\n• 需目标盘至少预留约 {3:F2} GiB 可用空间（含安全余量）\n\n确定现在开始恢复吗？",
+                "Restore {0} read-only reused RPF9 archive(s) and expand {1} overlay package(s) (~{2:F2} GiB total) back into full standalone local files?\n• Source folder is strictly read-only and never modified or deleted\n• Requires ~{3:F2} GiB free space on the target volume (incl. safety margin)\n\nProceed now?");
+            Add("msg.ro_revert.done_v2",
+                "已恢复为完全独立模式：补齐 {0} 个原版 RPF9 并还原 {1} 个差分包（合计 {2:F2} GiB），原件目录只读未改动。",
+                "Reverted to standalone mode: restored {0} RPF9 archive(s) and expanded {1} overlay package(s) ({2:F2} GiB total); source folder remained untouched.");
+
+            Add("modal.shrink.title", "释放硬盘空间 · 无损瘦身", "Free Disk Space · Lossless Shrink");
+            Add("modal.shrink.subtitle",
+                "专为已有安装的免重转空间清理工具：勾选下方选项后点击「开始瘦身」，无需输入任何命令。",
+                "Zero-recook lossless disk cleanup for existing installations: pick your options below and click Start Shrink. No commands required.");
+            Add("modal.shrink.safety_banner",
+                "安全承诺：原版 Xbox 目录全程严格只读（0 写入 / 0 删除 / 0 硬链接）；所有替换均先校验临时文件再原子生效，支持中断续跑，并可随时一键恢复独立副本。",
+                "Safety guarantee: Original Xbox folder is strictly READ-ONLY (0 writes / 0 deletes / 0 hardlinks). Every file is verified before atomic swap, crash-resumable, and 1-click revertible.");
+            Add("modal.shrink.summary_fmt",
+                "当前安装：{0:F1} GB  ·  所在盘剩余：{1:F1} GB  ·  已选预计释放：约 {2:F1} GB",
+                "Installed: {0:F1} GB  ·  Volume Free: {1:F1} GB  ·  Selected Savings: ~{2:F1} GB");
+            Add("modal.shrink.summary_none",
+                "当前安装：{0:F1} GB  ·  所在盘剩余：{1:F1} GB  ·  当前已处于最优精简状态",
+                "Installed: {0:F1} GB  ·  Volume Free: {1:F1} GB  ·  Already fully optimized");
+            Add("modal.shrink.opt1_title",
+                "无损重压几何与贴图包（推荐 · 无需原版目录）",
+                "Lossless Geometry & Texture Recompression (Recommended · No Source Needed)");
+            Add("modal.shrink.opt1_desc_fmt",
+                "检测到 {0} 个旧版几何包 + {1} 个旧版贴图包，预计省约 {2:F1} GB；同时游戏流送解压提速 ~39%，画质与帧率零损失。",
+                "Detected {0} legacy geometry + {1} legacy texture pack(s): saves ~{2:F1} GB and speeds up streaming decode by ~39% with zero visual or FPS loss.");
+            Add("modal.shrink.opt1_done",
+                "所有几何包与贴图包均已是最新高速压缩格式，无需重复处理。",
+                "All geometry and texture packs are already in the latest fast compressed format.");
+            Add("modal.shrink.opt2_title",
+                "只读复用原版 Xbox 目录（省空间最大 · 不改动原版文件）",
+                "Read-Only Reuse Original Xbox Folder (Maximum Savings · Source Untouched)");
+            Add("modal.shrink.opt2_desc_fmt",
+                "清理 {0} 个重复原版大包（立省 {1:F1} GB）+ 转换 {2} 个差分映射包（再省约 {3:F1} GB）；运行游戏时需保持原版目录在线。",
+                "Deduplicate {0} unmodified RPF9(s) ({1:F1} GB) + convert {2} cooked RPF9(s) to overlays (~{3:F1} GB); original folder must remain online while playing.");
+            Add("modal.shrink.opt2_done",
+                "当前安装已启用只读复用与差分映射，无额外重复大包可清理。",
+                "Read-only reuse and overlays are already active; no duplicate archives remain.");
+            Add("modal.shrink.opt2_src_lbl", "原版 Xbox 目录（只读）：", "Original Xbox Folder (Read-Only):");
+            Add("modal.shrink.opt2_src_hint", "请选择原版 1.0.2.1 游戏文件夹（仅只读验证，绝不写入）", "Select original 1.0.2.1 folder (strictly read-only, never modified)");
+            Add("modal.shrink.opt2_src_browse", "浏览...", "Browse...");
+            Add("modal.shrink.opt2_hdd_warn",
+                "提示：所选原版目录位于机械硬盘/慢速盘，开启只读复用可能略微增加加载耗时（不影响原盘安全）。",
+                "Note: Selected source folder is on an HDD/slow drive; RO reuse may slightly increase load times.");
+            Add("modal.shrink.opt3_title",
+                "深度压缩贴图 RPF9（可选 · 额外再省约 {0:F1} GB，耗时较长）",
+                "Deep Deflate Texture RPF9s (Optional · Extra ~{0:F1} GB, Slower)");
+            Add("modal.shrink.opt3_desc",
+                "需先勾选上方「只读复用原版 Xbox 目录」：对剩余已改贴图包启用标准高压缩率重打包（约耗时 40–60 分钟，挂机可选，0 帧率/画质回退）。",
+                "Requires Read-Only Reuse above: repacks modified RPF9 textures with high standard Deflate (~40-60 min, optional idle task, zero FPS/visual regression).");
+            Add("modal.shrink.btn_start", "开始瘦身", "Start Shrink");
+            Add("modal.shrink.btn_start_est", "开始瘦身（约省 {0:F1} GB）", "Start Shrink (~{0:F1} GB)");
+            Add("modal.shrink.btn_stop", "安全停止", "Stop Safely");
+            Add("modal.shrink.btn_revert", "恢复独立副本", "Revert to Standalone");
+            Add("modal.shrink.status_idle", "就绪：点击「开始瘦身」后将自动校验并逐个安全替换，过程可随时停止。", "Ready: click Start Shrink to verify and replace files safely. You may stop between files anytime.");
+            Add("modal.shrink.status_canceling", "正在等待当前文件校验完成后安全停止（不会损坏任何文件）...", "Waiting for current file verification to finish before stopping safely...");
+            Add("modal.shrink.confirm_title", "确认开始无损瘦身", "Confirm Lossless Disk Shrink");
+            Add("modal.shrink.confirm_body",
+                "即将对当前 PC 安装执行无损空间清理：\n• 预计释放空间：约 {0:F1} GB\n• 选定项目：{1}\n• 原版 Xbox 目录全程严格只读（0 修改 / 0 删除 / 0 硬链接）\n• 瘦身期间请勿启动游戏，过程可随时安全停止或中断续跑\n\n确认立即开始吗？",
+                "Start lossless disk shrink on your PC installation?\n• Estimated space freed: ~{0:F1} GB\n• Selected actions: {1}\n• Original Xbox folder stays strictly READ-ONLY (0 writes / 0 deletes / 0 hardlinks)\n• Do not launch the game while shrinking; safe to stop and resume anytime\n\nProceed now?");
+            Add("modal.shrink.done_title", "无损瘦身完成", "Lossless Shrink Complete");
+            Add("modal.shrink.done_body",
+                "硬盘空间清理已完成！\n\n清理前：{0:F2} GB\n清理后：{1:F2} GB\n实际释放：{2:F2} GB\n\n处理明细：只读复用 {3} 个原版大包 · 几何包 {4} 个 · 贴图包 {5} 个 · 差分映射 {6} 个。\n原版 Xbox 目录严格只读 0 修改；如需恢复完全独立安装，随时可点击「恢复独立副本」。",
+                "Disk shrink completed!\n\nBefore: {0:F2} GB\nAfter: {1:F2} GB\nActual space freed: {2:F2} GB\n\nDetails: {3} RO-reused archive(s) · {4} geometry pack(s) · {5} texture pack(s) · {6} overlay(s).\nOriginal Xbox folder remained untouched (0 writes). Revert to standalone anytime.");
+            Add("modal.shrink.canceled_body",
+                "已安全停止瘦身！已完成的文件已保留生效（已释放 {0:F2} GB），未处理的文件保持原样，下次打开点击「开始瘦身」即可断点续跑。",
+                "Shrink stopped safely! Already-completed files remain active ({0:F2} GB freed) and remaining files are untouched. Click Start Shrink again anytime to resume.");
+            Add("modal.shrink.fail_body",
+                "瘦身未能全部完成（已完成文件有效，原版目录与剩余文件均完好无损）：\n{0}",
+                "Shrink did not fully complete (completed files remain valid; source and remaining files are intact):\n{0}");
+            Add("modal.shrink.err_no_option", "请至少勾选一项可清理的项目。", "Please select at least one shrink option with eligible files.");
+            Add("modal.shrink.err_need_source", "已勾选「只读复用原版 Xbox 目录」，请先点击「浏览...」选择原版 1.0.2.1 文件夹。", "Read-Only Reuse is checked: please click Browse... to select your original 1.0.2.1 folder first.");
+            Add("modal.shrink.err_busy", "当前正在执行转译、更新或游戏运行中，请先等待完成或关闭游戏后再清理空间。", "Cannot shrink disk while converting, updating, or while the game is running.");
+            Add("modal.shrink.browse_dlg", "选择原版 Xbox 1.0.2.1 文件夹（仅只读验证与读取，绝不修改或删除任何原版文件）", "Select original Xbox 1.0.2.1 folder (strictly read-only, never modified or deleted)");
+            Add("modal.shrink.prog_ro14", "正在只读校验原版大包 ({0}/{1})：{2}", "Verifying original archive read-only ({0}/{1}): {2}");
+            Add("modal.shrink.prog_ttpf", "正在无损重压贴图包 ({0}/{1})：{2}", "Recompressing texture pack ({0}/{1}): {2}");
+            Add("modal.shrink.prog_g6rg", "正在无损重压几何包 ({0}/{1})：{2}", "Recompressing geometry sidecar ({0}/{1}): {2}");
+            Add("modal.shrink.prog_ovl", "正在生成只读差分包 ({0}/{1})：{2}", "Building read-only overlay ({0}/{1}): {2}");
+            Add("modal.shrink.prog_sigs", "正在更新完整性校验清单...", "Updating integrity signature manifest...");
+            Add("modal.shrink.tag_recomp", "无损重压几何与贴图", "Geometry & Texture Recompress");
+            Add("modal.shrink.tag_ro", "只读复用与差分映射", "Read-Only Reuse & Overlays");
+            Add("modal.shrink.tag_l12", "深度压缩 RPF9 贴图", "Deep Deflate RPF9");
+
+            // =========================================================================
+            // Mod Asset Converter (PC Native Offline Cook)
+            // =========================================================================
+            Add("cfg.kicker.mods", "05 // MOD 资产转换", "05 // MOD CONVERTER");
+            Add("cfg.mods.badge_empty", "0 个 MOD", "0 MODS");
+            Add("cfg.mods.badge_count", "{0} 个 MOD", "{0} MODS");
+            Add("cfg.mods.status_no_out", "请先选择有效游戏目录后使用 Mod 转换。", "Select a valid game folder to manage & convert mods.");
+            Add("cfg.mods.status_fmt", "Mods 目录：{0} 个 · PC v2 纹理缓存：{1} 份", "Mods folder: {0} · PC v2 texture cache: {1}");
+            Add("cfg.mods.btn_import", "导入 Mod (.zip)", "Import Mod (.zip)");
+            Add("cfg.mods.btn_import_tip", "解压第三方 Mod 压缩包到 Mods 目录并自动离线转换为 PC 原生纹理格式", "Extract a mod ZIP into Mods/ and offline-convert its textures to PC Native v2");
+            Add("cfg.mods.btn_cook", "转换全部 Mod", "Convert All Mods");
+            Add("cfg.mods.btn_cook_tip", "扫描 Mods 目录中的 .ttpf、独立 RSC8、Add-on 扩展包与 RPF9 并离线转换为 PC 原生格式（原版资产自动备份到 _vanilla_backup）", "Scan Mods/ for .ttpf, standalone RSC8, Add-on packs & RPF9 overrides and offline-cook to PC native (vanilla assets auto-backed up to _vanilla_backup)");
+            Add("cfg.mods.btn_open", "打开 Mods 目录", "Open Mods Folder");
+            Add("cfg.mods.btn_open_tip", "在资源管理器中打开游戏根目录下的 Mods 文件夹", "Open the Mods folder inside your game directory in Explorer");
+            Add("cfg.mods.btn_restore", "还原原版资产", "Restore Vanilla");
+            Add("cfg.mods.btn_restore_tip", "从 _vanilla_backup 无损恢复被 Mod 修改的原版 RPF9，并移除通过转换器导入的 Add-on 扩展包", "Losslessly restore vanilla RPF9 assets from _vanilla_backup and remove imported Add-on packs");
+            Add("msg.mods.title", "Mod 资产转换（PC 原生）", "Mod Asset Converter (PC Native)");
+            Add("msg.mods.busy", "当前正在安装、转换或运行游戏，请稍后再操作 Mod。", "Cannot convert mods while installing, converting, or running the game.");
+            Add("msg.mods.no_cooker", "未找到 tools\\rpf9_cooker.exe，请确保启动器工具目录完整。", "tools\\rpf9_cooker.exe was not found; please ensure the launcher tools folder is intact.");
+            Add("msg.mods.zip_title", "选择要导入并转换的 Mod 压缩包 (.zip)", "Select Mod Archive (.zip) to Import & Convert");
+            Add("msg.mods.zip_filter", "Mod 压缩包 (*.zip)|*.zip", "Mod Archives (*.zip)|*.zip");
+            Add("msg.mods.empty_mods", "Mods 目录暂无任何 Mod，请先点击「导入 Mod (.zip)」或将 Mod 文件夹放入：\n{0}", "No mods found in Mods/. Click Import Mod (.zip) or place a mod folder into:\n{0}");
+            Add("msg.mods.cooking", "正在离线转换 Mod 资产（.ttpf / RSC8 / Add-on Pack / RPF9 -> PC 原生）…", "Offline-converting mod assets (.ttpf / RSC8 / Add-on Pack / RPF9 -> PC native)...");
+            Add("msg.mods.cook_ok", "Mod 资产转换完成！\n\n目标目录：{0}\n.ttpf 总计：{1} 个（新转换 {2} · 缓存命中 {3} · 已是 PC v2 {4}）\n独立 RSC8 扫描：{5} 个（已转换内嵌纹理 {6} 个）{7}", "Mod asset conversion complete!\n\nTarget: {0}\n.ttpf total: {1} (cooked {2} · cached {3} · already v2 {4})\nStandalone RSC8 scanned: {5} (embedded textures cooked: {6}){7}");
+            Add("msg.mods.cook_addon_line", "\nAdd-on 扩展包已烘焙：{0} 个 · 原版 RPF9 重烘焙：{1} 个（原版已备份至 _vanilla_backup）", "\nAdd-on packs cooked: {0} · Root RPF9 recooked: {1} (originals backed up in _vanilla_backup)");
+            Add("msg.mods.cook_warn_hdr", "\n\n兼容性提示：\n", "\n\nCompatibility notices:\n");
+            Add("msg.mods.cook_fail", "Mod 资产转换失败：{0}", "Mod asset conversion failed: {0}");
+            Add("msg.mods.import_bad_zip", "导入失败：压缩包无效或包含不安全路径（{0}）。", "Import failed: archive is invalid or contains unsafe paths ({0}).");
+            Add("msg.mods.restore_none", "当前游戏目录未检测到已烘焙的 Add-on 扩展包或 _vanilla_backup 原版备份，无需还原。", "No cooked Add-on packs or _vanilla_backup snapshots were found in this game directory.");
+            Add("msg.mods.restore_confirm", "确定要还原原版 PC 资产吗？\n\n目标目录：{0}\n\n• 将从 _vanilla_backup 无损恢复原版 RPF9 与关联文件\n• 将移除通过转换器导入的 Add-on 扩展包并重建签名清单\n• 不会删除存档或 Mods\\ 目录中的原始文件", "Restore vanilla PC assets now?\n\nTarget: {0}\n\n- Restores original RPF9 files and sidecars from _vanilla_backup\n- Removes imported Add-on packs and rebuilds signature manifests\n- Your saves and original files inside Mods\\ will not be deleted");
+            Add("msg.mods.restoring", "正在从 _vanilla_backup 无损还原原版资产…", "Restoring vanilla assets from _vanilla_backup...");
+            Add("msg.mods.restore_ok", "原版资产已无损还原！\n\n已恢复原版文件：{0} 个\n已移除 Add-on 扩展包：{1} 个\n签名清单已自动重建。", "Vanilla assets restored losslessly!\n\nVanilla files restored: {0}\nAdd-on packs removed: {1}\nSignature manifests rebuilt automatically.");
+            Add("msg.mods.restore_fail", "还原原版资产失败：{0}", "Failed to restore vanilla assets: {0}");
+
+            // =========================================================================
+            // Opt-in External PC NGX Upscaler Channel (Point-and-Click Product UX)
+            // =========================================================================
+            Add("cfg.kicker.extngx", "06 // 第三方超分插件（可选）", "06 // EXTERNAL UPSCALER (OPT-IN)");
+            Add("cfg.extngx.badge_off", "已关闭 · 原生", "OFF · NATIVE");
+            Add("cfg.extngx.badge_found_off", "发现插件 · 未启用", "FOUND · OFF");
+            Add("cfg.extngx.badge_no_dll", "已开启 · 未导入", "ON · NO PLUGIN");
+            Add("cfg.extngx.badge_ready", "已就绪 · {0}", "READY · {0}");
+            Add("cfg.extngx.status_no_out", "请先选择有效游戏目录后管理第三方超分插件。", "Select a valid game folder to manage external upscaler plugins.");
+            Add("cfg.extngx.status_off", "默认关闭（零开销）。如需使用 OptiScaler 等外部超分或 NGX 摄影 Mod，点下方一键导入即可。", "Off by default (zero overhead). Import OptiScaler or an NGX plugin below to enable on any GPU.");
+            Add("cfg.extngx.status_found_off", "检测到已有插件（{0}），当前未启用；打开下方开关即可生效。", "Existing plugin detected ({0}), currently disabled; flip the toggle below to enable.");
+            Add("cfg.extngx.status_on_missing", "外部超分通道已开启，请点击「导入插件 (ZIP / DLL)…」选择您下载的 OptiScaler 压缩包或 nvngx.dll。", "Channel enabled. Click Import Plugin (ZIP / DLL)... to select your OptiScaler ZIP or nvngx.dll.");
+            Add("cfg.extngx.status_ready", "已就绪：{0}（{1}）。点击「开始游戏」后即可在游戏内画质菜单切换或自动生效。", "Ready: {0} ({1}). Launch the game to switch in Graphics Settings or auto-activate.");
+            Add("cfg.extngx.toggle_enable", "启用外部超分通道（OptiScaler / NGX）", "Enable External Upscaler (OptiScaler / NGX)");
+            Add("cfg.extngx.toggle_enable_tip", "默认关闭。开启后允许加载您自行导入的外部 nvngx.dll（如 OptiScaler），支持 AMD/Intel/NVIDIA 全系显卡且不伪造显卡型号，绝不附带任何第三方文件。", "Off by default. Lets Snap load your own imported nvngx.dll (such as OptiScaler) on AMD/Intel/NVIDIA GPUs without spoofing GPU vendor IDs. No third-party binaries are bundled.");
+            Add("cfg.extngx.toggle_autoselect", "启动游戏时默认切换到外部 NGX", "Auto-select External NGX on Launch");
+            Add("cfg.extngx.toggle_autoselect_tip", "开启后每次启动游戏将直接激活外部 NGX 超分（进游戏后仍可在「设置 → 画质 → 超分辨率」随时实时切换回 FSR / XeSS / TAA2）。", "Automatically activates External NGX when launching the game (you can still switch live to FSR / XeSS / TAA2 anytime in Settings -> Graphics -> Upscaling).");
+            Add("cfg.extngx.btn_import", "导入插件 (ZIP / DLL)…", "Import Plugin (ZIP / DLL)...");
+            Add("cfg.extngx.btn_import_tip", "选择您下载的 OptiScaler 压缩包 (.zip) 或 nvngx.dll / OptiScaler.dll，自动解压配置并开启外部超分通道，无需手动改名或编辑配置文件。", "Pick a downloaded OptiScaler .zip archive or nvngx.dll / OptiScaler.dll to extract, configure, and enable automatically with zero manual renaming or config editing.");
+            Add("cfg.extngx.btn_open", "打开插件目录", "Open Plugin Folder");
+            Add("cfg.extngx.btn_open_tip", "在资源管理器中打开游戏目录下的 assets\\ngx 插件文件夹（便于查看或微调 OptiScaler.ini）。", "Open the assets\\ngx plugin folder in Explorer (handy for viewing or tweaking OptiScaler.ini).");
+            Add("cfg.extngx.btn_remove", "移除插件", "Remove Plugin");
+            Add("cfg.extngx.btn_remove_tip", "一键清理 assets\\ngx 中的外部超分插件并关闭通道，恢复 100% 原生默认模式。", "Remove imported external upscaler files from assets\\ngx and turn off the channel to restore 100% stock native mode.");
+            Add("msg.extngx.title", "第三方超分插件（OptiScaler / NGX）", "External Upscaler Plugin (OptiScaler / NGX)");
+            Add("msg.extngx.busy", "当前正在安装、转换或运行游戏，请先等待完成或关闭游戏后再管理插件。", "Cannot manage external upscaler plugins while installing, converting, or running the game.");
+            Add("msg.extngx.pick_title", "选择 OptiScaler 压缩包 (.zip) 或外部 NGX 插件 (.dll)", "Select OptiScaler Archive (.zip) or External NGX Plugin (.dll)");
+            Add("msg.extngx.pick_filter", "超分插件 (*.zip;*.dll)|*.zip;*.dll|ZIP 压缩包 (*.zip)|*.zip|DLL 插件 (*.dll)|*.dll", "Upscaler Plugins (*.zip;*.dll)|*.zip;*.dll|ZIP Archives (*.zip)|*.zip|DLL Plugins (*.dll)|*.dll");
+            Add("msg.extngx.import_ok", "外部超分插件已导入并自动启用！\n\n已就绪文件：{0}\n存放目录：{1}{2}\n\n• 现在直接点击「开始游戏」即可自动生效\n• 进游戏后也可随时在「设置 → 画质 → 超分辨率」实时切换\n• 如需恢复纯原生模式，点「移除插件」即可一键还原", "External upscaler plugin imported and enabled!\n\nReady file: {0}\nFolder: {1}{2}\n\n- Click Play Now to use it automatically\n- You can also switch upscalers live anytime in Settings -> Graphics -> Upscaling\n- Click Remove Plugin anytime to return to 100% stock native mode");
+            Add("msg.extngx.import_renamed_note", "\n（已自动将 OptiScaler.dll 配置为 nvngx.dll，无需运行 bat 脚本或手动改名）", "\n(Automatically configured OptiScaler.dll as nvngx.dll; no bat script or manual renaming needed)");
+            Add("msg.extngx.import_fail", "导入外部超分插件失败：\n{0}", "Failed to import external upscaler plugin:\n{0}");
+            Add("msg.extngx.err_no_dll_in_zip", "该压缩包中未找到 nvngx.dll、_nvngx.dll 或 OptiScaler.dll，请确认选择的是正确的 OptiScaler / NGX 插件压缩包。", "No nvngx.dll, _nvngx.dll, or OptiScaler.dll was found inside this archive. Please select a valid OptiScaler or NGX plugin ZIP.");
+            Add("msg.extngx.err_bad_ext", "仅支持导入 .zip 压缩包或 .dll 文件。", "Only .zip archives and .dll files are supported.");
+            Add("msg.extngx.remove_confirm", "确定要移除已导入的外部超分插件并关闭外部超分通道吗？\n\n将清理目录：{0}\n\n• 不会影响游戏原版文件、存档或 Mods\\ 目录\n• 移除后游戏自动恢复 100% 原生默认模式", "Remove the imported external upscaler plugin and disable the channel?\n\nFolder to clean: {0}\n\n- Your game files, saves, and Mods\\ folder will not be touched\n- The game immediately returns to 100% stock native mode");
+            Add("msg.extngx.remove_ok", "已移除外部超分插件并关闭外部超分通道，游戏已恢复纯原生模式。", "External upscaler plugin removed and channel disabled. Stock native mode restored.");
+            Add("msg.extngx.remove_fail", "移除插件失败：{0}", "Failed to remove plugin: {0}");
+            Add("log.extngx.imported", "[EXT_NGX] 已一键导入外部超分插件：{0} -> {1}（自动启用通道与启动默认切换）", "[EXT_NGX] Imported external upscaler plugin: {0} -> {1} (channel and launch auto-select enabled)");
+            Add("log.extngx.removed", "[EXT_NGX] 已一键移除外部超分插件并关闭外部 NGX 通道（{0}）", "[EXT_NGX] Removed external upscaler plugin and disabled External NGX channel ({0})");
+            Add("log.extngx.launch_on", "[EXT_NGX] 已按用户配置启用外部 NGX 通道（auto_select={0}，plugin={1}）", "[EXT_NGX] Launching with user opt-in External NGX channel (auto_select={0}, plugin={1})");
+            Add("cfg.foot.extngx_btn", "超分插件", "Upscaler Plugin");
+            Add("cfg.foot.extngx_tip", "打开第三方超分插件管理（OptiScaler / 外部 NGX）：一键导入压缩包或 DLL，零配置文件操作。", "Open External Upscaler Plugin Manager (OptiScaler / NGX): one-click ZIP/DLL import with zero manual config editing.");
+            Add("modal.extngx.title", "第三方超分插件 · OptiScaler / 外部 NGX", "External Upscaler Plugin · OptiScaler / NGX");
+            Add("modal.extngx.subtitle", "专为 AMD / Intel / NVIDIA 显卡准备的零命令插件管理：点一下导入压缩包或 DLL 即可开箱使用，绝不附带第三方文件，默认关闭零开销。", "Zero-CLI plugin manager for AMD / Intel / NVIDIA GPUs: import an OptiScaler ZIP or nvngx.dll in one click. Off by default with zero overhead and zero bundled third-party binaries.");
+            Add("modal.extngx.card1_desc", "允许加载您自行导入的外部 nvngx.dll（如 OptiScaler），并兼容摄影类 NGX 扩展；始终保持真实物理显卡型号，绝不伪造 N 卡，AMD Wave64 着色器零影响。", "Allows Snap to load your own imported nvngx.dll (such as OptiScaler) and NGX photography extensions while keeping your true physical GPU vendor ID intact (zero AMD Wave64 shader corruption).");
+            Add("modal.extngx.card2_desc", "启动游戏后自动切换至外部 NGX 超分；进游戏后仍可在「设置 → 画质 → 超分辨率」随时实时切回 AMD FSR 4 / Intel XeSS 3 / 原生 TAA2，无需重启。", "Automatically activates External NGX on launch; you can still switch live back to AMD FSR 4 / Intel XeSS 3 / Native TAA2 anytime inside Settings -> Graphics -> Upscaling without restarting.");
+            Add("modal.extngx.btn_import", "一键导入插件 (ZIP / DLL)…", "Import Plugin (ZIP / DLL)...");
         }
     }
 }

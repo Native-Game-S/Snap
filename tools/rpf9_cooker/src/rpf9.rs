@@ -2,8 +2,9 @@
 //! cooker, and unencrypted PC-native RPF9 writer.
 
 use crate::cook_geom::{
-    AsyncSidecarWriter, CookGeomSummary, CookedGeomBlob, GeomAuditStats, cook_rsc_geometries,
-    extract_rpf_buffer_geoms, is_pure_sys_non_geom_rsc, scan_sys_seg_candidates,
+    AsyncSidecarWriter, CookGeomSummary, CookedGeomBlob, GeomAuditStats, GeomCodec,
+    cook_rsc_geometries, extract_rpf_buffer_geoms, is_pure_sys_non_geom_rsc,
+    scan_sys_seg_candidates,
 };
 use crate::cook_rsc::{CookRscStats, cook_rsc_segments_detected, detect_grc_textures};
 use crate::tfit2::Tfit2Context;
@@ -351,6 +352,7 @@ pub fn compute_rpf9_rsa_covered_sha256(toc: &[u8]) -> Result<[u8; 32]> {
 thread_local! {
     static TL_INFLATE: RefCell<zlib_rs::Inflate> = RefCell::new(zlib_rs::Inflate::new(true, 15));
     static TL_DEFLATE: RefCell<Option<(i32, zlib_rs::Deflate)>> = const { RefCell::new(None) };
+    static TL_LIBDEFLATE: RefCell<Option<(i32, libdeflater::Compressor)>> = const { RefCell::new(None) };
     static TL_DEFLATE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -419,9 +421,35 @@ pub fn zlib_decompress_exact(src: &[u8], expected_len: usize) -> Result<Vec<u8>>
     Ok(out)
 }
 
-/// Compresses `src` directly into `dst`'s uninitialized spare capacity, reusing the
-/// thread-local `zlib_rs::Deflate` state (exact same `DeflateConfig` as `compress_slice`).
+/// Compresses `src` directly into `dst`'s uninitialized spare capacity as a standard RFC 1950
+/// zlib stream. Levels `1..=9` use thread-local `zlib_rs::Deflate`; levels `10..=12` (Phase 3b
+/// High-Deflate RPF9) use thread-local `libdeflater::Compressor` for optimal Huffman/LZ77 coding
+/// while remaining 100% standard RFC 1950 zlib compatible with RAGE and `zlib-rs` decoders.
 pub fn zlib_compress_append(src: &[u8], level: i32, dst: &mut Vec<u8>) -> Result<usize> {
+    if level >= 10 {
+        let clamped = level.clamp(10, 12);
+        return TL_LIBDEFLATE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let need_init = match slot.as_ref() {
+                Some((lvl, _)) => *lvl != clamped,
+                None => true,
+            };
+            if need_init {
+                let comp_lvl = libdeflater::CompressionLvl::new(clamped)
+                    .map_err(|e| anyhow::anyhow!("invalid libdeflater level {clamped}: {e:?}"))?;
+                *slot = Some((clamped, libdeflater::Compressor::new(comp_lvl)));
+            }
+            let (_, comp) = slot.as_mut().unwrap();
+            let bound = comp.zlib_compress_bound(src.len()).max(64);
+            let old_len = dst.len();
+            dst.resize(old_len + bound, 0);
+            let got = comp
+                .zlib_compress(src, &mut dst[old_len..])
+                .map_err(|e| anyhow::anyhow!("libdeflater zlib_compress failed: {e:?}"))?;
+            dst.truncate(old_len + got);
+            Ok(got)
+        });
+    }
     let bound = zlib_rs::compress_bound(src.len()).max(64);
     let old_len = dst.len();
     dst.reserve(bound);
@@ -608,7 +636,7 @@ fn sys_seg_pc_cooked_texture_info(sys_seg: &[u8], gfx_hi: usize) -> (bool, bool)
 
 #[derive(Debug, Clone, Copy)]
 pub struct FusedGeomConfig {
-    pub zlib_level: i32,
+    pub codec: GeomCodec,
     pub include_swapped_ib: bool,
 }
 
@@ -851,6 +879,7 @@ fn cook_nested_rpf_buffer_fused(
                         orig_off,
                         orig_len,
                         zlib_level,
+                        true,
                         true,
                         true,
                     )?
@@ -1121,7 +1150,7 @@ fn cook_nested_rpf_buffer_fused(
                             &geom_cands,
                             orig_sys,
                             orig_gfx,
-                            gcfg.zlib_level,
+                            gcfg.codec,
                             gcfg.include_swapped_ib,
                             true,
                             &mut local_gst,
@@ -1546,7 +1575,7 @@ pub fn cook_top_level_rpf_fused(
                 cooked_toc.as_ref(),
                 &top_key,
                 tfit,
-                gt.config.zlib_level,
+                gt.config.codec,
                 gt.config.include_swapped_ib,
                 true,
                 None,
@@ -1997,8 +2026,64 @@ fn rechunk_cver3_payload(
     Ok((payload, new_chunks, cooked.len() as u64, grew))
 }
 
-/// Checks whether a chunked `TBL_FILES` entry (`cver == 3`) is an uncooked `input_icons.gfx`
-/// and/or one of our target PC Settings UI `RBF0` prefabs, cooking and re-chunking it if so.
+/// Offline PC path cooker for `dlclist.xml` (`<SMandatoryPacksData>`):
+/// rewrites legacy Xbox drive-rooted `<Path>G:/...</Path>` or `<Path>G:\...</Path>`
+/// entries into portable native PC `%ROOT%...` paths (resolved natively by RAGE's
+/// `0x0555cb80` macro expander using `g_RootPath` registered via `0x05ba5810`).
+/// Returns `Some(rewritten_utf8_bytes)` iff at least one `<Path>` tag was rewritten.
+pub fn cook_dlclist_xbox_paths(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 32
+        || !raw
+            .windows(b"SMandatoryPacksData".len())
+            .any(|w| w == b"SMandatoryPacksData")
+    {
+        return None;
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut cursor = 0usize;
+    let mut changed = false;
+
+    while let Some(rel_open) = text[cursor..].find("<Path>") {
+        let open_end = cursor + rel_open + "<Path>".len();
+        out.push_str(&text[cursor..open_end]);
+        let Some(rel_close) = text[open_end..].find("</Path>") else {
+            out.push_str(&text[open_end..]);
+            cursor = text.len();
+            break;
+        };
+        let close_start = open_end + rel_close;
+        let inner = &text[open_end..close_start];
+        let trimmed = inner.trim();
+        let bytes = trimmed.as_bytes();
+        let is_xbox_g_root = bytes.len() >= 3
+            && (bytes[0] == b'G' || bytes[0] == b'g')
+            && bytes[1] == b':'
+            && (bytes[2] == b'/' || bytes[2] == b'\\');
+        if is_xbox_g_root {
+            let rest = trimmed[2..]
+                .trim_start_matches(['/', '\\'])
+                .replace('\\', "/");
+            out.push_str("%ROOT%");
+            out.push_str(&rest);
+            changed = true;
+        } else {
+            out.push_str(inner);
+        }
+        out.push_str("</Path>");
+        cursor = close_start + "</Path>".len();
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out.into_bytes())
+}
+
+/// Checks whether a chunked `TBL_FILES` entry (`cver == 3`) is an uncooked `input_icons.gfx`,
+/// one of our target PC Settings UI `RBF0` prefabs, or a `dlclist.xml` with Xbox `G:/` paths,
+/// cooking and re-chunking it if so.
 #[allow(clippy::too_many_arguments)]
 fn try_cook_chunked_file_pc_assets(
     toc: &Rpf9Toc,
@@ -2010,6 +2095,7 @@ fn try_cook_chunked_file_pc_assets(
     zlib_level: i32,
     cook_icons: bool,
     cook_ui_prefabs: bool,
+    cook_dlclist_paths: bool,
 ) -> Result<Option<(Vec<u8>, Vec<u64>, u64, bool)>> {
     let co = toc.sec5 + ct.offset as usize + ci * ct.stride as usize;
     if co + 8 > toc.bytes.len() {
@@ -2073,6 +2159,17 @@ fn try_cook_chunked_file_pc_assets(
         return Ok(Some(rechunk_cver3_payload(&cooked, n_ch, zlib_level)?));
     }
 
+    if cook_dlclist_paths
+        && let Some(cooked) = cook_dlclist_xbox_paths(&raw)
+    {
+        println!(
+            "  [dlclist] cooked Xbox G:/ paths -> %ROOT% ({}B -> {}B)",
+            raw.len(),
+            cooked.len()
+        );
+        return Ok(Some(rechunk_cver3_payload(&cooked, n_ch, zlib_level)?));
+    }
+
     Ok(None)
 }
 
@@ -2082,6 +2179,7 @@ fn cook_pc_assets_in_rpf_buffer(
     zlib_level: i32,
     cook_icons: bool,
     cook_ui_prefabs: bool,
+    cook_dlclist_paths: bool,
 ) -> Result<(Option<Vec<u8>>, usize)> {
     if src.len() < 0x40 || &src[0..4] != RPF9_MAGIC {
         return Ok((None, 0));
@@ -2175,6 +2273,7 @@ fn cook_pc_assets_in_rpf_buffer(
                     zlib_level,
                     cook_icons,
                     cook_ui_prefabs,
+                    cook_dlclist_paths,
                 )?;
                 if let Some(sub_buf) = sub_opt {
                     any_mod = true;
@@ -2197,6 +2296,7 @@ fn cook_pc_assets_in_rpf_buffer(
                         zlib_level,
                         cook_icons,
                         cook_ui_prefabs,
+                        cook_dlclist_paths,
                     )?
                 {
                     any_mod = true;
@@ -2205,6 +2305,28 @@ fn cook_pc_assets_in_rpf_buffer(
                     replacement = Some(rep_payload);
                     new_chunks = rep_chunks;
                     new_uncomp_q2 = Some(rep_uncomp_len);
+                }
+            } else if cook_dlclist_paths
+                && !file_is_enc[fi]
+                && flags == 0
+                && file_ci.is_none()
+                && orig_len > 0
+                && orig_len < 512 * 1024
+            {
+                let raw_end = (q2 as usize).min(orig_len);
+                if let Some(mut cooked) =
+                    cook_dlclist_xbox_paths(&src[orig_off..orig_off + raw_end])
+                {
+                    let uncomp_len = cooked.len() as u64;
+                    let aligned_len = (cooked.len() + 15) & !15;
+                    cooked.resize(aligned_len, 0);
+                    println!(
+                        "  [dlclist] cooked raw Xbox G:/ paths -> %ROOT% ({raw_end}B -> {uncomp_len}B)"
+                    );
+                    any_mod = true;
+                    cooked_cnt += 1;
+                    replacement = Some(cooked);
+                    new_uncomp_q2 = Some(uncomp_len);
                 }
             }
             items.push(FastItem::File {
@@ -2423,7 +2545,7 @@ pub fn cook_input_icons_in_rpf(src_path: &Path, dst_path: &Path, zlib_level: i32
     }
     let src = std::fs::read(src_path)
         .with_context(|| format!("reading {}", src_path.display()))?;
-    let (cooked_opt, cnt) = cook_pc_assets_in_rpf_buffer(&src, None, zlib_level, true, false)?;
+    let (cooked_opt, cnt) = cook_pc_assets_in_rpf_buffer(&src, None, zlib_level, true, false, false)?;
     let Some(cooked) = cooked_opt else {
         bail!(
             "no uncooked input_icons.gfx found in {} (already cooked or wrong archive)",
@@ -2460,7 +2582,7 @@ pub fn cook_pc_ui_prefabs_in_rpf(
     let src = std::fs::read(src_path)
         .with_context(|| format!("reading {}", src_path.display()))?;
     let (cooked_opt, cnt) =
-        cook_pc_assets_in_rpf_buffer(&src, Some(&tfit), zlib_level, false, true)?;
+        cook_pc_assets_in_rpf_buffer(&src, Some(&tfit), zlib_level, false, true, false)?;
     let Some(cooked) = cooked_opt else {
         bail!(
             "no uncooked PC Settings UI prefabs found in {} (already cooked or wrong archive)",
@@ -2480,6 +2602,30 @@ pub fn cook_pc_ui_prefabs_in_rpf(
     if verified < 4 {
         bail!("expected 4 verified PC Settings UI prefabs, found {verified}");
     }
+    Ok(cnt)
+}
+
+/// Offline cooker pass: rewrites any Xbox `G:/` or `G:\` `<Path>` entries inside
+/// `SMandatoryPacksData` (`dlclist.xml`) within an already-cooked PC RPF9 archive into
+/// portable native `%ROOT%...` paths. Returns the number of rewritten XML entries (`0` if none).
+pub fn cook_dlclist_paths_in_rpf_in_place(
+    rpf_path: &Path,
+    tfit: Option<&Tfit2Context>,
+    zlib_level: i32,
+) -> Result<usize> {
+    let src = std::fs::read(rpf_path)
+        .with_context(|| format!("reading {}", rpf_path.display()))?;
+    let (cooked_opt, cnt) =
+        cook_pc_assets_in_rpf_buffer(&src, tfit, zlib_level, false, false, true)?;
+    let Some(cooked) = cooked_opt else {
+        return Ok(0);
+    };
+    let tmp = rpf_path.with_extension("rpf.dlclist_tmp");
+    std::fs::write(&tmp, &cooked).with_context(|| format!("writing {}", tmp.display()))?;
+    if rpf_path.exists() {
+        std::fs::remove_file(rpf_path)?;
+    }
+    std::fs::rename(&tmp, rpf_path)?;
     Ok(cnt)
 }
 
@@ -2746,5 +2892,39 @@ mod cver3_tests {
         assert_eq!(dec64.comp_exact, 0x8001);
         assert_eq!(dec64.comp_aligned, al64);
         assert_eq!(al64 % 16, 0);
+    }
+
+    #[test]
+    fn cook_dlclist_xbox_paths_rewrites_g_drive_to_portable_root_macro() {
+        let xbox_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+
+<SMandatoryPacksData>
+	<Packs>
+		<Item>
+			<Path>G:/pack/wardrobe000</Path>
+			<Type>PT_FOLDER</Type>
+		</Item>
+		<Item>
+			<Path>g:\pack\custom_cars</Path>
+			<Type>PT_FOLDER</Type>
+		</Item>
+		<Item>
+			<Path>%ROOT%pack/already_native</Path>
+			<Type>PT_FOLDER</Type>
+		</Item>
+	</Packs>
+</SMandatoryPacksData>
+"#;
+        let cooked = cook_dlclist_xbox_paths(xbox_xml).expect("should rewrite G:/ and g:\\");
+        let cooked_str = std::str::from_utf8(&cooked).unwrap();
+        assert!(cooked_str.contains("<Path>%ROOT%pack/wardrobe000</Path>"));
+        assert!(cooked_str.contains("<Path>%ROOT%pack/custom_cars</Path>"));
+        assert!(cooked_str.contains("<Path>%ROOT%pack/already_native</Path>"));
+        assert!(!cooked_str.contains("G:/"));
+        assert!(!cooked_str.contains("g:\\"));
+        // Idempotent: re-running returns None.
+        assert!(cook_dlclist_xbox_paths(&cooked).is_none());
+        // Non-dlclist XML is untouched.
+        assert!(cook_dlclist_xbox_paths(b"<Other><Path>G:/foo</Path></Other>").is_none());
     }
 }

@@ -132,6 +132,15 @@ pub(crate) enum PatchAction {
         symbol: &'static str,
         prefix: &'static [u8],
     },
+    /// Wrap a function entry whose RIP-free prologue (`expected.len() >= 5`) is copied into a
+    /// `.gta6pc` `orig_tramp` (`expected + E9 rel32(rva + expected.len())`), and tail-jump from
+    /// `rva` into a `.gta6pc` stub that loads `orig_tramp` into `r8` (`orig_arg_reg=2`) or `r9`
+    /// (`orig_arg_reg=3`) before `FF 25 [rip + IAT[symbol]]`.
+    WrapFunctionPrologue {
+        dll: TargetDll,
+        symbol: &'static str,
+        orig_arg_reg: u8,
+    },
     /// In-place `prefix + rel32(tramp)` RIP-relative LEA of an export trampoline (e.g. `48 8d 35 disp32` = `lea rsi, [tramp]`).
     LeaRegExport {
         dll: TargetDll,
@@ -213,7 +222,7 @@ pub(crate) enum PatchAction {
     PcR203DrawTriFanIndexed,
     /// R2-03: redirect 5-byte `call 0x04f54050` at `QUADLIST` producer sites to shared `.gta6pc`
     /// static-IB `DrawIndexedInstanced` (`0x0248ce00`) helper using `g_QuadListStaticIB` (`0x075e77c8`).
-    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub), PcGi3FullResSr(gi3_fullres_sr_patches::Gi3FullResSrStub), PcTaa2EntityMask(taa2_entitymask_patches::Taa2EntityMaskStub), PcTreeHandoff(tree_handoff_patches::TreeHandoffStub), PcDlssNative(dlss_native_patches::DlssNativeStub), PcSmhPathBDtSync,
+    PcR203DrawQuadListIndexed, PcF15Cloth(f15_cloth_patches::F15ClothStub), PcF02WeatheringCbDecay, PcF03WindNew(f03_windnew_patches::F03WindNewStub), PcR65ExeCleanup(r65_exe_cleanup_patches::R65ExeCleanupStub), PcR68P2Tail(r68_p2_tail_patches::R68P2TailStub), PcVeh2LyrPool(veh_2lyr_pool_patches::Veh2LyrPoolStub), PcGi3FullResSr(gi3_fullres_sr_patches::Gi3FullResSrStub), PcTaa2EntityMask(taa2_entitymask_patches::Taa2EntityMaskStub), PcTreeHandoff(tree_handoff_patches::TreeHandoffStub), PcDlssNative(dlss_native_patches::DlssNativeStub), PcRrDenoiser(rr_denoiser_patches::RrDenoiserStub), PcSmhPathBDtSync,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4259,51 +4268,37 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             symbol: "gta6_native_rage_hang_thread_create",
         },
     },
-    // Native PC Display Resolution (`frame_settings_mgr_apply` `0x01d70c40` 4 callers)
+    // Native PC Display Resolution & CSettings pre-apply (`frame_settings_mgr_apply` `0x01d70c40`):
+    // Hooked once right after the untouched 19-byte prologue (`push r15..rbx; sub rsp, 0x718`, keeping
+    // `.pdata` unwind `0x67a55e8` bit-exact and RSP 16-byte aligned) at `0x01d70c53` (`mov eax, [rcx+0x850]`,
+    // 6B non-RIP-relative, 0 internal branch targets in `0x01d70c40..0x01d70c58`, 1634B before VIrage's
+    // `settings:apply-current` check `0x01d712a2..0x01d7139c`). Replaces all 4 caller patches (`0x01eb9b23`,
+    // `0x022429ee`, `0x05b56b3b`, `0x02246734`) so `settings:apply-pending` (`0x02246720..0x02246739`)
+    // remains 100% vanilla Xbox bytes for VIrage's settings reader.
     FnPatchSpec {
-        label: "apply_settings_0x1eb9b23",
+        label: "apply_settings_pre_0x1d70c53",
         phase: "P3.2",
-        rva: 0x01eb_9b23,
-        expected: &[0xe8, 0x18, 0x71, 0xeb, 0xff],
-        action: PatchAction::CallExport {
+        rva: 0x01d7_0c53,
+        expected: &[0x8b, 0x81, 0x50, 0x08, 0x00, 0x00],
+        action: PatchAction::CallExportJmpBack {
             dll: TargetDll::Gta6Native,
             symbol: "gta6_native_apply_settings",
-            prefix: &[],
-            suffix: &[],
-        },
-    },
-    FnPatchSpec {
-        label: "apply_settings_0x22429ee",
-        phase: "P3.2",
-        rva: 0x0224_29ee,
-        expected: &[0xe8, 0x4d, 0xe2, 0xb2, 0xff],
-        action: PatchAction::CallExport {
-            dll: TargetDll::Gta6Native,
-            symbol: "gta6_native_apply_settings",
-            prefix: &[],
-            suffix: &[],
-        },
-    },
-    FnPatchSpec {
-        label: "apply_settings_0x5b56b3b",
-        phase: "P3.2",
-        rva: 0x05b5_6b3b,
-        expected: &[0xe8, 0x00, 0xa1, 0x21, 0xfc],
-        action: PatchAction::CallExport {
-            dll: TargetDll::Gta6Native,
-            symbol: "gta6_native_apply_settings",
-            prefix: &[],
-            suffix: &[],
-        },
-    },
-    FnPatchSpec {
-        label: "apply_settings_tail_0x2246734",
-        phase: "P3.2",
-        rva: 0x0224_6734,
-        expected: &[0xe9, 0x07, 0xa5, 0xb2, 0xff],
-        action: PatchAction::JumpToExport {
-            dll: TargetDll::Gta6Native,
-            symbol: "gta6_native_apply_settings",
+            // sub rsp, 0x40; mov [rsp+0x20], rcx; mov [rsp+0x28], rdx; mov [rsp+0x30], r8
+            prefix: &[
+                0x48, 0x83, 0xec, 0x40,
+                0x48, 0x89, 0x4c, 0x24, 0x20,
+                0x48, 0x89, 0x54, 0x24, 0x28,
+                0x4c, 0x89, 0x44, 0x24, 0x30,
+            ],
+            // mov rcx/rdx/r8, [rsp+...]; add rsp, 0x40; mov eax, dword ptr [rcx + 0x850]
+            suffix: &[
+                0x48, 0x8b, 0x4c, 0x24, 0x20,
+                0x48, 0x8b, 0x54, 0x24, 0x28,
+                0x4c, 0x8b, 0x44, 0x24, 0x30,
+                0x48, 0x83, 0xc4, 0x40,
+                0x8b, 0x81, 0x50, 0x08, 0x00, 0x00,
+            ],
+            resume_rva: 0x01d7_0c59,
         },
     },
     // Native PC Display Mode Enumeration (`0x05a38910`): replaces Xbox's hardcoded 5-entry 16:9
@@ -9597,6 +9592,45 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
         expected: &[0x0f, 0x85, 0x5d, 0x03, 0x00, 0x00],
         action: PatchAction::RawBytes(&[0xe9, 0x5e, 0x03, 0x00, 0x00, 0x90]),
     },
+    // Native PC Generic Add-on Pack Boot Order (`0x02756D90`, `CContentPackMgr::RunGroup`) &
+    // ItemDB Catalog Priority (`0x058A5DF0`, `ItemDB::SetCatalogActive`).
+    // Driven by `assets/pc_addon_packs.tsv`; 0-addon sessions take a single relaxed atomic load
+    // fast path (~1 ns) straight to `orig_tramp` with zero behavior change.
+    FnPatchSpec {
+        label: "addon_pack_run_group_0x2756d90",
+        phase: "Plat",
+        rva: 0x0275_6d90,
+        expected: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20],
+        action: PatchAction::WrapFunctionPrologue {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_addon_run_group",
+            orig_arg_reg: 3, // r9 = orig_tramp (3-arg fn: rcx=mgr, edx=pack_hash, r8=group_ptr)
+        },
+    },
+    FnPatchSpec {
+        label: "addon_pack_itemdb_set_catalog_0x58a5df0",
+        phase: "Plat",
+        rva: 0x058a_5df0,
+        expected: &[
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20,
+        ],
+        action: PatchAction::WrapFunctionPrologue {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_addon_itemdb_set_catalog",
+            orig_arg_reg: 2, // r8 = orig_tramp (2-arg fn: rcx=slot, rdx=load)
+        },
+    },
+    FnPatchSpec {
+        label: "pc_path_macro_root_0x5ba57d0",
+        phase: "Plat",
+        rva: 0x05ba_57d0,
+        expected: &[0x56, 0x48, 0x83, 0xec, 0x30],
+        action: PatchAction::WrapFunctionPrologue {
+            dll: TargetDll::Gta6Platform,
+            symbol: "gta6_pc_register_path_macros",
+            orig_arg_reg: 2, // r8 = orig_tramp (0-arg void fn)
+        },
+    },
 ];
 
 mod agility_exports;
@@ -9613,6 +9647,7 @@ mod rt_local_shadows_patches;
 mod taa2_entitymask_patches;
 mod tree_handoff_patches;
 mod dlss_native_patches;
+mod rr_denoiser_patches;
 
 #[derive(Debug, Clone, Copy)]
 struct Section {
@@ -9677,6 +9712,7 @@ fn all_patches(
     out.extend(taa2_entitymask_patches::TAA2_ENTITYMASK_PATCHES.iter());
     out.extend(tree_handoff_patches::TREE_HANDOFF_PATCHES.iter());
     out.extend(dlss_native_patches::DLSS_NATIVE_PATCHES.iter());
+    out.extend(rr_denoiser_patches::RR_DENOISER_PATCHES.iter());
     if test_harness {
         out.extend(test_harness_patches::TEST_HARNESS_PATCHES.iter());
     }
@@ -9700,6 +9736,7 @@ fn patch_count(profile: ResolvedCpuProfile, test_harness: bool, pc_ttpf_v2: bool
         + taa2_entitymask_patches::TAA2_ENTITYMASK_PATCHES.len()
         + tree_handoff_patches::TREE_HANDOFF_PATCHES.len()
         + dlss_native_patches::DLSS_NATIVE_PATCHES.len()
+        + rr_denoiser_patches::RR_DENOISER_PATCHES.len()
         + if test_harness {
             test_harness_patches::TEST_HARNESS_PATCHES.len()
         } else {
@@ -9727,6 +9764,7 @@ fn validate_patch_table() -> Result<()> {
             PatchAction::CallExport { prefix, suffix, .. } => prefix.len() + 5 + suffix.len(),
             PatchAction::CallExportTrampPrefix { .. } => 5,
             PatchAction::TailJumpExport { prefix, .. } => prefix.len() + 5,
+            PatchAction::WrapFunctionPrologue { .. } => 5,
             PatchAction::LeaRegExport { prefix, .. } => prefix.len() + 4,
             PatchAction::InlineRet => 1,
             PatchAction::ReturnConstU32(_) => 6,
@@ -9778,6 +9816,7 @@ fn validate_patch_table() -> Result<()> {
             | PatchAction::PcTaa2EntityMask(_)
             | PatchAction::PcTreeHandoff(_)
             | PatchAction::PcDlssNative(_)
+            | PatchAction::PcRrDenoiser(_)
             | PatchAction::PcSmhPathBDtSync => 5,
             PatchAction::PcR210EmbeddedSh { .. } => 13,
             PatchAction::LeaTempPathW { prefix } => prefix.len() + 4,
@@ -9934,6 +9973,7 @@ fn main() -> Result<()> {
         | PatchAction::CallExportTrampPrefix { dll, symbol, .. }
         | PatchAction::CallExportJmpBack { dll, symbol, .. }
         | PatchAction::TailJumpExport { dll, symbol, .. }
+        | PatchAction::WrapFunctionPrologue { dll, symbol, .. }
         | PatchAction::LeaRegExport { dll, symbol, .. } = p.action
         {
             let list = dll_syms.entry(dll).or_default();
@@ -9984,6 +10024,12 @@ fn main() -> Result<()> {
                 list.push("gta6_native_depth_bounds_supported");
             }
         } else if let PatchAction::PcDlssNative(kind) = p.action {
+            let sym = kind.symbol();
+            let list = dll_syms.entry(TargetDll::Gta6Native).or_default();
+            if !list.contains(&sym) {
+                list.push(sym);
+            }
+        } else if let PatchAction::PcRrDenoiser(kind) = p.action {
             let sym = kind.symbol();
             let list = dll_syms.entry(TargetDll::Gta6Native).or_default();
             if !list.contains(&sym) {
@@ -10478,6 +10524,13 @@ fn main() -> Result<()> {
                 })?;
                 stub_rvas.insert(p.rva, stub_rva);
             }
+            PatchAction::PcRrDenoiser(kind) => {
+                let iat = iat_slot_rvas[&(TargetDll::Gta6Native, kind.symbol())];
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    rr_denoiser_patches::emit_rr_denoiser_stub(rva, kind, iat)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
             PatchAction::CallSyncAfterHelper => {
                 if sync_after_helper_rva.is_none() {
                     let helper_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
@@ -10555,6 +10608,46 @@ fn main() -> Result<()> {
                     let disp = (slot_rva as i64 - (jmp_rva as i64 + 6)) as i32;
                     b.extend_from_slice(&[0xFF, 0x25]);
                     b.extend_from_slice(&disp.to_le_bytes());
+                    Ok(b)
+                })?;
+                stub_rvas.insert(p.rva, stub_rva);
+            }
+            PatchAction::WrapFunctionPrologue {
+                dll,
+                symbol,
+                orig_arg_reg,
+            } => {
+                let slot_rva = iat_slot_rvas[&(dll, symbol)];
+                let expected = p.expected;
+                let resume_rva = p.rva + expected.len() as u32;
+                let modrm: u8 = match orig_arg_reg {
+                    2 => 0x05, // lea r8, [rip + disp32]
+                    3 => 0x0D, // lea r9, [rip + disp32]
+                    other => anyhow::bail!(
+                        "patch '{}' WrapFunctionPrologue unsupported orig_arg_reg={other} (expected 2 or 3)",
+                        p.label
+                    ),
+                };
+                let orig_tramp_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    let mut b = Vec::with_capacity(expected.len() + 5);
+                    b.extend_from_slice(expected);
+                    let jmp_next = rva + b.len() as u32 + 5;
+                    let rel = i32::try_from(i64::from(resume_rva) - i64::from(jmp_next))?;
+                    b.push(0xE9);
+                    b.extend_from_slice(&rel.to_le_bytes());
+                    Ok(b)
+                })?;
+                let stub_rva = rx_arena.alloc_code_fn(&mut pe, 16, |rva| {
+                    let mut b = Vec::with_capacity(13);
+                    let lea_next = rva + 7;
+                    let disp_orig =
+                        i32::try_from(i64::from(orig_tramp_rva) - i64::from(lea_next))?;
+                    b.extend_from_slice(&[0x4C, 0x8D, modrm]);
+                    b.extend_from_slice(&disp_orig.to_le_bytes());
+                    let jmp_next = rva + 7 + 6;
+                    let disp_iat = i32::try_from(i64::from(slot_rva) - i64::from(jmp_next))?;
+                    b.extend_from_slice(&[0xFF, 0x25]);
+                    b.extend_from_slice(&disp_iat.to_le_bytes());
                     Ok(b)
                 })?;
                 stub_rvas.insert(p.rva, stub_rva);
@@ -10746,28 +10839,15 @@ fn main() -> Result<()> {
             retplne_raw_size - retplne_tail_start,
         ));
     }
-    // Reclaim verified all-zero trailing file-alignment padding inside `.rdata` (same 4 KiB RO page,
-    // zero section/RVA/SizeOfImage changes; updates `.rdata` `VirtualSize` in-place to `raw_size`).
-    if let Some(rdata_sec) = sections.get_mut(1) {
-        let tail_start = align_up(rdata_sec.vsize, 4);
-        if rdata_sec.raw_size > tail_start && rdata_sec.raw_size - tail_start >= 16 {
-            let tail_len = rdata_sec.raw_size - tail_start;
-            let tail_off = (rdata_sec.raw_ptr + tail_start) as usize;
-            if pe[tail_off..tail_off + tail_len as usize]
-                .iter()
-                .all(|&b| b == 0)
-            {
-                rdata_sec.vsize = rdata_sec.raw_size;
-                write_u32(&mut pe, sec_tbl_off + 40 + 8, rdata_sec.raw_size);
-                ro_caves.push(in_image_arena::Cave::disk(
-                    "rdata_zero_tail",
-                    rdata_sec.vaddr + tail_start,
-                    tail_off,
-                    tail_len,
-                ));
-            }
-        }
-    }
+    // Keep `.rdata` (`sections[1]`) VirtualAddress and VirtualSize verbatim (`0x05f41000` / `0x008a0c0c`):
+    // do NOT reclaim `.rdata` trailing file-alignment padding (`rdata_zero_tail`), because community
+    // `.asi` / VISE / ViceHook plugins verify the original 1.0.2.1 first-three-section layout
+    // (`.text`, `.rdata`, `.data` VA + VirtualSize) alongside RSDS GUID+Age, TimeDateStamp, and SizeOfImage.
+    let orig_first3_layout: [(u32, u32); 3] = [
+        (sections[0].vaddr, sections[0].vsize),
+        (sections[1].vaddr, sections[1].vsize),
+        (sections[2].vaddr, sections[2].vsize),
+    ];
     ro_caves.extend(rw_init_arena.drain_remaining_tails(&mut pe, 4, 16));
     ro_caves.extend(rdata_drop_caves);
     ro_caves.extend(rx_arena.drain_remaining_tails(&mut pe, 4, 16));
@@ -11240,6 +11320,38 @@ fn main() -> Result<()> {
                     n - used
                 );
             }
+            PatchAction::WrapFunctionPrologue {
+                dll,
+                symbol,
+                orig_arg_reg,
+            } => {
+                anyhow::ensure!(
+                    n >= 5,
+                    "patch '{}' WrapFunctionPrologue needs >=5B prologue, got {n}B",
+                    p.label
+                );
+                let target_rva = stub_rvas[&p.rva];
+                let rel = (target_rva as i64) - ((p.rva as i64) + 5);
+                anyhow::ensure!(
+                    rel >= i32::MIN as i64 && rel <= i32::MAX as i64,
+                    "patch '{}' wrap-prologue jmp rel32 out of range: {rel:#x}",
+                    p.label
+                );
+                pe[off] = 0xE9;
+                write_u32(&mut pe, off + 1, (rel as i32) as u32);
+                pe[off + 5..off + n].fill(0xCC);
+                println!(
+                    "  [{}] {:#010x} {:<28} -> wrap-prologue {}!{} (stub {:#x}, orig_reg=r{}, {}B cc)",
+                    p.phase,
+                    p.rva,
+                    p.label,
+                    dll.display(),
+                    symbol,
+                    target_rva,
+                    if orig_arg_reg == 2 { 8 } else { 9 },
+                    n - 5
+                );
+            }
             PatchAction::LeaRegExport {
                 dll,
                 symbol,
@@ -11319,6 +11431,7 @@ fn main() -> Result<()> {
             | PatchAction::PcGi3FullResSr(_)
             | PatchAction::PcTaa2EntityMask(_)
             | PatchAction::PcDlssNative(_)
+            | PatchAction::PcRrDenoiser(_)
             | PatchAction::PcSmhPathBDtSync => {
                 let target_rva = stub_rvas[&p.rva];
                 let rel = (target_rva as i64) - ((p.rva as i64) + 5);
@@ -11563,6 +11676,15 @@ fn main() -> Result<()> {
         std::str::from_utf8(&PC_RSDS_PDB_PATH[..PC_RSDS_PDB_PATH.len() - 1]).unwrap_or("snap.pdb")
     );
     verify_pc_section_table_clean(&pe, sec_tbl_off, num_sec)?;
+    for (idx, (exp_va, exp_vsz)) in orig_first3_layout.iter().enumerate() {
+        let so = sec_tbl_off + idx * 40;
+        let act_vsz = read_u32(&pe, so + 8);
+        let act_va = read_u32(&pe, so + 12);
+        anyhow::ensure!(
+            act_va == *exp_va && act_vsz == *exp_vsz,
+            "first-3-section layout invariant violated on sec[{idx}]: expected VA={exp_va:#x} VSz={exp_vsz:#x}, got VA={act_va:#x} VSz={act_vsz:#x}"
+        );
+    }
 
     write_u32(&mut pe, opt_off + 16, new_entry_rva);
     write_u32(&mut pe, opt_off + 56, orig_size_of_image);
@@ -11617,6 +11739,7 @@ const WIN32_FILE_IMPORT_DLLS: &[&str] = &[
     "api-ms-win-core-file-l1-1-0.dll",
     "api-ms-win-core-file-l1-2-0.dll",
     "api-ms-win-core-file-l2-1-0.dll",
+    "api-ms-win-core-handle-l1-1-0.dll",
     "kernel32.dll",
     "kernelbase.dll",
 ];
@@ -11629,6 +11752,11 @@ const FI_DEVICE_RO_FILE_REWIRE: &[(&str, &str)] = &[
     ("GetFileAttributesExW", "gta6_pc_ro_get_file_attrs_ex_w"),
     ("FindFirstFileW", "gta6_pc_ro_find_first_file_w"),
     ("FindFirstFileExW", "gta6_pc_ro_find_first_file_ex_w"),
+    ("ReadFile", "gta6_pc_ro_read_file"),
+    ("SetFilePointerEx", "gta6_pc_ro_set_file_pointer_ex"),
+    ("GetFileSizeEx", "gta6_pc_ro_get_file_size_ex"),
+    ("GetFileTime", "gta6_pc_ro_get_file_time"),
+    ("CloseHandle", "gta6_pc_ro_close_handle"),
 ];
 
 /// Walks original PE32+ import descriptors for `api-ms-win-core-file-*` / `kernel32.dll` /
@@ -12145,6 +12273,62 @@ mod pe_metadata_tests {
         assert_eq!(
             resolved_ff(&pe, 0x1100),
             new_iat_rvas[&(TargetDll::Gta6Platform, "gta6_pc_ro_create_file_w")]
+        );
+    }
+
+    #[test]
+    fn patches_never_overlap_virage_settings_reader_or_patched_ranges() {
+        // VIrage 1.1.2 byte-verified `settings:*` sites (any 1-byte mismatch disables the
+        // entire settings reader and forces every benchmark run to SETTINGS UNKNOWN / NON-COMPLIANT)
+        // plus VIrage's official `sdk/virage-patched-ranges.txt` (build 1.0.2.1).
+        const VIRAGE_PROTECTED_RANGES: &[(&str, u32, u32)] = &[
+            ("settings:holder-thunk", 0x00ca_b240, 0x00ca_b252),
+            ("settings:manager-ctor", 0x0581_2900, 0x0581_2948),
+            ("settings:current-getter", 0x0507_3a10, 0x0507_3a18),
+            ("settings:update", 0x00ca_b44d, 0x00ca_b474),
+            ("settings:apply-pending", 0x0224_6720, 0x0224_6739),
+            ("settings:set", 0x0224_4c28, 0x0224_4c4e),
+            ("settings:base-profile", 0x05b5_6bc0, 0x05b5_6bf8),
+            ("settings:output-writer", 0x0247_8130, 0x0247_813d),
+            ("settings:scaling-writer", 0x05eb_77a0, 0x05eb_77a7),
+            ("settings:render-size", 0x01de_40c1, 0x01de_4105),
+            ("settings:apply-current", 0x01d7_12a2, 0x01d7_139c),
+            ("settings:apply-system", 0x0224_34a0, 0x0224_359a),
+            // virage-patched-ranges.txt (14 ranges)
+            ("virage:CommitRenderedFrame", 0x00f5_1cb0, 0x00f5_1cb9),
+            ("virage:HUD_render", 0x00fd_ad31, 0x00fd_ad36),
+            ("virage:phase3_wait", 0x021b_7097, 0x021b_709b),
+            ("virage:phase13_wait", 0x021b_75bd, 0x021b_75c1),
+            ("virage:frontend_graph", 0x021b_8e70, 0x021b_8e75),
+            ("virage:save_catalogue", 0x028d_12fb, 0x028d_1300),
+            ("virage:xbox_worker", 0x028d_1f49, 0x028d_1f59),
+            ("virage:file_worker", 0x028d_2219, 0x028d_2238),
+            ("virage:start_script_writer", 0x029d_ef1c, 0x029d_ef23),
+            ("virage:script_fade_out", 0x03ce_15f0, 0x03ce_15f7),
+            ("virage:scrThread::UpdateAll", 0x03de_c110, 0x03de_c11e),
+            ("virage:file_helper", 0x055f_f285, 0x055f_f2bf),
+            ("virage:xbox_helper", 0x055f_fd08, 0x055f_fd3e),
+            ("virage:entry_gate", 0x056a_1ec8, 0x056a_1ecd),
+        ];
+
+        let patches = all_patches(ResolvedCpuProfile::Compat, true, true);
+        let mut conflicts = Vec::new();
+        for p in patches {
+            let p_lo = p.rva;
+            let p_hi = p.rva + p.expected.len() as u32;
+            for &(vname, v_lo, v_hi) in VIRAGE_PROTECTED_RANGES {
+                if p_lo < v_hi && p_hi > v_lo {
+                    conflicts.push(format!(
+                        "patch '{}' [{p_lo:#010x}..{p_hi:#010x}) overlaps VIrage '{}' [{v_lo:#010x}..{v_hi:#010x})",
+                        p.label, vname
+                    ));
+                }
+            }
+        }
+        assert!(
+            conflicts.is_empty(),
+            "EXE patches overlap VIrage protected ranges:\n{}",
+            conflicts.join("\n")
         );
     }
 }

@@ -467,7 +467,7 @@ const CJK_FONT_CHAIN: &[&str] = &[
 ];
 
 const LATIN_GLYPH_PROBE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/+-";
-const CJK_GLYPH_PROBE: &str = "步行操作移动瞄准开火切换武器滚轮隐藏提示";
+const CJK_GLYPH_PROBE: &str = "步行操作移动瞄准开火切换武器滚轮隐藏提示性能监控档";
 
 /// Attempts once to privately register an optional redistributable SIL OFL font (`FR_PRIVATE`,
 /// zero OS modification, zero registry writes, auto-unloaded on process exit).
@@ -864,7 +864,7 @@ fn compute_canvas_layout(screen_w: u32, screen_h: u32) -> (f32, u32, u32, i32, i
     let sh = (screen_h as f32 / 1440.0).clamp(0.68, 1.80);
     let s = sh * 1.34;
     let tex_w = ((316.0 * s).round() as u32).max(260);
-    let tex_h = ((500.0 * s).round() as u32).max(420);
+    let tex_h = ((532.0 * s).round() as u32).max(450);
     let margin_r = (24.0 * sh).round() as i32;
     let panel_x = (screen_w as i32 - tex_w as i32 - margin_r).max(0);
     // Right middle-lower region (above bottom-right prompts, well below top-right wanted/cash)
@@ -1232,7 +1232,7 @@ fn rasterize_keybind_hud(
     let badge_h = (24.0 * s).round();
     let row_step = (31.0 * s).round();
     let footer_extra_gap = (6.0 * s).round();
-    let total_h = (row_cnt as f32) * row_step + footer_extra_gap + row_step;
+    let total_h = (row_cnt as f32) * row_step + footer_extra_gap + 2.0 * row_step;
 
     // Anchor rows left-aligned along a clean vertical edge, vertically centered in the transparent canvas.
     // ZERO outer card box, ZERO background fill, ZERO border, ZERO header bar!
@@ -1291,8 +1291,47 @@ fn rasterize_keybind_hud(
         }
     }
 
-    // Subtle muted bottom toggle hint row (`[F1] Hide Hints` / `[F1] 隐藏提示`) — zero header chrome!
-    let fy0 = start_y + (row_cnt as f32) * row_step + footer_extra_gap;
+    // Subtle muted bottom utility hint rows: `[F10] 性能监控 (Shift+F10切档)` + `[F1] 隐藏提示`
+    let snap_is_cjk = !cstr_utf8(&snap.header_utf8).is_ascii()
+        || (0..row_cnt).any(|i| !cstr_utf8(&snap.rows[i].label_utf8).is_ascii());
+
+    let f10_y0 = start_y + (row_cnt as f32) * row_step + footer_extra_gap;
+    let f10_cy = f10_y0 + badge_h * 0.5;
+    let f10_w = draw_pubg_badge(
+        &mut canvas,
+        gdi.as_ref(),
+        KEY_KIND_KEY,
+        "F10",
+        left_x,
+        f10_y0,
+        badge_h,
+        s,
+        0.72,
+    );
+    if let Some(ref g) = gdi {
+        let osd_hint = if snap_is_cjk && g.cjk_font_verified {
+            "性能监控 (Shift+F10切档)"
+        } else {
+            "Perf OSD (Shift+F10)"
+        };
+        let hfont = g.font_for_hint(osd_hint);
+        let (_, hh) = g.measure(hfont, osd_hint);
+        let tx = (left_x + f10_w + text_gap).round() as i32;
+        let ty = (f10_cy - hh as f32 * 0.5 - 0.5 * s).round() as i32;
+        let max_w = (tex_w as i32 - tx - 4).max(20);
+        g.draw_text_halo(
+            &mut canvas,
+            hfont,
+            osd_hint,
+            tx,
+            ty,
+            max_w,
+            label_col.with_alpha(0.72),
+            0.78,
+        );
+    }
+
+    let fy0 = f10_y0 + row_step;
     let fcy = fy0 + badge_h * 0.5;
     let fw = draw_pubg_badge(
         &mut canvas,
@@ -1306,8 +1345,6 @@ fn rasterize_keybind_hud(
         0.72,
     );
     if let Some(ref g) = gdi {
-        let snap_is_cjk = !cstr_utf8(&snap.header_utf8).is_ascii()
-            || (0..row_cnt).any(|i| !cstr_utf8(&snap.rows[i].label_utf8).is_ascii());
         let hint = if snap_is_cjk && g.cjk_font_verified {
             "隐藏提示"
         } else {

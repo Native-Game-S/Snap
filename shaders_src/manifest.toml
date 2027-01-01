@@ -1853,6 +1853,283 @@ pc_semantic_contract = "none"
 wave_policy = "no_wave_define"
 verify_gate = "nv_lighting_offline"
 
+# --- Priority 1D: 12 Deferred Lighting PS (TERRAIN_GLINTS + WETNESS + TRANSLUCENCY, W64+W32) ---
+[[shaders]]
+
+key = "4ac5b01ebb7533b95f678a7d37e26bad"
+name = "TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_42ad1e50_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_PBR_MATERIAL_TERRAIN_GLINTS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1", "TL_MAT_TERRAIN_GLINTS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "ee15312d2e5a68c8ca2c32e68c3c1385"
+name = "TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_42ad1e50_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0", "TL_MAT_TERRAIN_GLINTS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "7c6ec1476fb5b4871b806a4c99421a65"
+name = "TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_42ad1e50_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1", "TL_MAT_TERRAIN_GLINTS=1", "TL_MAT_TRANSLUCENCY=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "1ecd6e672c67107b451b03f06f7f37dd"
+name = "TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_42ad1e50_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0", "TL_MAT_TERRAIN_GLINTS=1", "TL_MAT_TRANSLUCENCY=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "64006a17eef2928c1a422180e761d180"
+name = "TL_PS_PBR_MATERIAL_STANDARD_WETNESS_eeda3dd7_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_PBR_MATERIAL_STANDARD_WETNESS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1", "TL_HAS_WETNESS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "a196ed809b343b123bb1ad08c632ae2e"
+name = "TL_PS_NoDir_PBR_MATERIAL_STANDARD_WETNESS_eeda3dd7_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_STANDARD_WETNESS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0", "TL_HAS_WETNESS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "f6d575eebf30a3d5ae89bbb552bf8f65"
+name = "TL_PS_PBR_MATERIAL_TRANSLUCENCY_WETNESS_eeda3dd7_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_PBR_MATERIAL_TRANSLUCENCY_WETNESS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1", "TL_MAT_TRANSLUCENCY=1", "TL_HAS_WETNESS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "9bbcd98fbe8cb0f2313765ff037e3b36"
+name = "TL_PS_NoDir_PBR_MATERIAL_TRANSLUCENCY_WETNESS_eeda3dd7_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_TRANSLUCENCY_WETNESS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0", "TL_MAT_TRANSLUCENCY=1", "TL_HAS_WETNESS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "29a0d70a1b35a7505403878ec9d5d293"
+name = "TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_WETNESS_eeda3dd7_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_WETNESS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1", "TL_MAT_TERRAIN_GLINTS=1", "TL_HAS_WETNESS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "a610b494fdad092ffeadda2e14f5b722"
+name = "TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_WETNESS_eeda3dd7_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_WETNESS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0", "TL_MAT_TERRAIN_GLINTS=1", "TL_HAS_WETNESS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "fc48732ed33b1e17d2ac3a78f4c585dc"
+name = "TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_WETNESS_eeda3dd7_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_WETNESS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=1", "TL_MAT_TERRAIN_GLINTS=1", "TL_MAT_TRANSLUCENCY=1", "TL_HAS_WETNESS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
+[[shaders]]
+
+key = "6d2e2262179c52620f946a86092e924d"
+name = "TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_WETNESS_eeda3dd7_Wrapped"
+family = "nv_lighting"
+opt_status = "ceiling_sealed"
+enabled = true
+source = "nv_lighting/tl_ps_standard.hlsl"
+entry = "TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_WETNESS"
+stage = "PS"
+profile = "ps_6_6"
+defines = ["TL_HAS_DIR_LIGHT=0", "TL_MAT_TERRAIN_GLINTS=1", "TL_MAT_TRANSLUCENCY=1", "TL_HAS_WETNESS=1"]
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "nv_lighting_offline"
+
 [[shaders]]
 
 key = "fe1a36873ca3a48ff78ede1b11f102fc"

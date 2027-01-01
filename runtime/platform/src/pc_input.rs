@@ -4,6 +4,7 @@
 //! `tools/pe_relinker` (`gameinput.dll` dropped completely from `gta6pc.exe` PE imports;
 //! zero `IGameInput` / `IGameInputDevice` / `IGameInputReading` COM objects).
 
+use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -54,6 +55,81 @@ pub struct PcRumbleParams {
     pub high_frequency: f32,
     pub left_trigger: f32,
     pub right_trigger: f32,
+}
+
+pub type XInputFilterFn = unsafe extern "C" fn(*mut c_void, u32, *mut c_void);
+
+#[derive(Clone, Copy)]
+struct XInputFilterEntry {
+    handle: u64,
+    func: XInputFilterFn,
+    user_data: usize,
+}
+
+static XINPUT_FILTERS: Mutex<Vec<XInputFilterEntry>> = Mutex::new(Vec::new());
+static XINPUT_FILTER_COUNT: AtomicU32 = AtomicU32::new(0);
+static XINPUT_FILTER_NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+pub fn register_xinput_filter(
+    func: Option<XInputFilterFn>,
+    user_data: *mut c_void,
+    out_handle: *mut u64,
+) -> i32 {
+    let (Some(cb), false) = (func, out_handle.is_null()) else {
+        return -1;
+    };
+    let h = XINPUT_FILTER_NEXT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
+    let mut list = XINPUT_FILTERS.lock();
+    list.push(XInputFilterEntry {
+        handle: h,
+        func: cb,
+        user_data: user_data as usize,
+    });
+    XINPUT_FILTER_COUNT.store(list.len() as u32, Ordering::Release);
+    drop(list);
+    unsafe {
+        *out_handle = h;
+    }
+    0
+}
+
+pub fn unregister_xinput_filter(handle: u64) -> i32 {
+    if handle == 0 {
+        return -1;
+    }
+    let mut list = XINPUT_FILTERS.lock();
+    let before = list.len();
+    list.retain(|e| e.handle != handle);
+    let after = list.len();
+    XINPUT_FILTER_COUNT.store(after as u32, Ordering::Release);
+    if after < before { 0 } else { -1 }
+}
+
+#[inline]
+fn apply_xinput_filters(slot: u32, xs: &mut XINPUT_STATE) {
+    if XINPUT_FILTER_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let snapshot: Vec<XInputFilterEntry> = XINPUT_FILTERS.lock().clone();
+    for entry in snapshot {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            (entry.func)(entry.user_data as *mut c_void, slot, (xs as *mut XINPUT_STATE).cast());
+        }));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_pc_register_xinput_filter_cb(
+    cb: Option<XInputFilterFn>,
+    user_data: *mut c_void,
+    out_handle: *mut u64,
+) -> i32 {
+    register_xinput_filter(cb, user_data, out_handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_pc_unregister_xinput_filter_cb(handle: u64) -> i32 {
+    unregister_xinput_filter(handle)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -430,6 +506,7 @@ fn poll_xinput_pad() -> (PcGamepadState, bool) {
     let mut xs: XINPUT_STATE = unsafe { std::mem::zeroed() };
     for slot in 0..4u32 {
         if unsafe { XInputGetState(slot, &mut xs) } == 0 {
+            apply_xinput_filters(slot, &mut xs);
             ACTIVE_XINPUT_SLOT.store(slot, Ordering::Relaxed);
             static XINPUT_LOGGED: AtomicU32 = AtomicU32::new(0);
             if XINPUT_LOGGED.swap(1, Ordering::Relaxed) == 0 {
@@ -849,4 +926,37 @@ pub(crate) fn toggle_native_osd() -> bool {
             .map(|p| std::mem::transmute::<_, FnTog>(p))
     });
     f_opt.is_some_and(|f| f() != 0)
+}
+
+#[cfg(test)]
+mod xinput_filter_tests {
+    use super::*;
+
+    unsafe extern "C" fn mask_y_and_dpad(_user: *mut c_void, _slot: u32, state: *mut c_void) {
+        if !state.is_null() {
+            let xs = unsafe { &mut *(state as *mut XINPUT_STATE) };
+            // Clear Y (0x8000) and D-pad (0x000F)
+            xs.Gamepad.wButtons &= !(0x8000 | 0x000F);
+        }
+    }
+
+    #[test]
+    fn xinput_filter_register_apply_and_unregister() {
+        let mut h: u64 = 0;
+        assert_eq!(register_xinput_filter(None, std::ptr::null_mut(), &mut h), -1);
+        assert_eq!(register_xinput_filter(Some(mask_y_and_dpad), std::ptr::null_mut(), &mut h), 0);
+        assert_ne!(h, 0);
+
+        let mut xs: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        xs.Gamepad.wButtons = 0x8000 | 0x1000 | 0x0001; // Y + A + DPadUp
+        apply_xinput_filters(0, &mut xs);
+        assert_eq!(xs.Gamepad.wButtons, 0x1000); // Only A survives
+
+        assert_eq!(unregister_xinput_filter(h), 0);
+        assert_eq!(unregister_xinput_filter(h), -1);
+
+        xs.Gamepad.wButtons = 0x8000 | 0x0001;
+        apply_xinput_filters(0, &mut xs);
+        assert_eq!(xs.Gamepad.wButtons, 0x8000 | 0x0001); // Restored after unregister
+    }
 }

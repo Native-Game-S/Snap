@@ -129,11 +129,11 @@ Copy-Item -LiteralPath 'redist/d3d12/LICENSE.txt' -Destination "$stage/d3d12/LIC
 foreach ($name in 'snap_native','snap_platform') {
     Copy-Item -LiteralPath "build/portable-target/release/$name.dll" -Destination "$stage/assets"
 }
-foreach ($ffxDll in 'amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','amd_fidelityfx_framegeneration_dx12.dll') {
+foreach ($ffxDll in 'amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','amd_fidelityfx_framegeneration_dx12.dll','amd_fidelityfx_denoiser_dx12.dll') {
     Copy-Item -LiteralPath "redist/ffx/$ffxDll" -Destination "$stage/assets/$ffxDll"
 }
 [IO.Directory]::CreateDirectory((Join-Path $stage 'assets/streamline')) | Out-Null
-foreach ($slFile in 'sl.interposer.dll','sl.common.dll','sl.dlss.dll','sl.dlss_g.dll','sl.pcl.dll','sl.reflex.dll','nvngx_dlss.dll','nvngx_dlssg.dll','LICENSE_MIT.txt','nvngx_dlss.license.txt','reflex.license.txt','3rd-party-licenses.txt') {
+foreach ($slFile in 'sl.interposer.dll','sl.common.dll','sl.dlss.dll','sl.dlss_d.dll','sl.dlss_g.dll','sl.pcl.dll','sl.reflex.dll','nvngx_dlss.dll','nvngx_dlssg.dll','LICENSE_MIT.txt','nvngx_dlss.license.txt','reflex.license.txt','3rd-party-licenses.txt') {
     Copy-Item -LiteralPath "redist/streamline/$slFile" -Destination "$stage/assets/streamline/$slFile"
 }
 [IO.Directory]::CreateDirectory((Join-Path $stage 'assets/xess')) | Out-Null

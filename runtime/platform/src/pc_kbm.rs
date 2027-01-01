@@ -48,8 +48,191 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn GetAsyncKeyState(vKey: i32) -> i16;
     fn GetKeyState(nVirtKey: i32) -> i16;
     fn ScreenToClient(hwnd: HWND, lp_point: *mut POINT) -> i32;
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(HWND, isize) -> i32,
+        lparam: isize,
+    ) -> i32;
+    fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: HWND) -> i32;
+    fn IsIconic(hwnd: HWND) -> i32;
+    fn GetWindowLongW(hwnd: HWND, n_index: i32) -> i32;
+    fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
+}
+
+const GWL_EXSTYLE_IDX: i32 = -20;
+const WS_EX_LAYERED_FLAG: u32 = 0x0008_0000;
+
+/// Enabled by `pc_mods` ONLY while >= 1 community mod is loaded/active.
+/// Zero cost (~1 ns relaxed atomic load) when 0 mods are active.
+static COMMUNITY_MOD_OVERLAY_GUARD: AtomicBool = AtomicBool::new(false);
+static LAYERED_OVERLAY_ACTIVE_CACHE: AtomicBool = AtomicBool::new(false);
+static LAYERED_OVERLAY_LAST_PROBE_QPC: AtomicI64 = AtomicI64::new(0);
+
+pub fn set_community_mod_overlay_guard(active: bool) {
+    COMMUNITY_MOD_OVERLAY_GUARD.store(active, Ordering::Release);
+    if !active {
+        LAYERED_OVERLAY_ACTIVE_CACHE.store(false, Ordering::Release);
+    }
+}
+
+/// Pure predicate determining whether a top-level Win32 window positioned above the game
+/// window in Z-order is an active in-process layered community mod overlay (e.g. Direct2D
+/// `UpdateLayeredWindow` menus such as `UiKit.dll` / `ViceHook`).
+#[inline]
+pub fn is_layered_overlay_candidate(
+    same_pid: bool,
+    is_game_hwnd: bool,
+    visible: bool,
+    iconic: bool,
+    ex_style: u32,
+    width: i32,
+    height: i32,
+) -> bool {
+    same_pid
+        && !is_game_hwnd
+        && visible
+        && !iconic
+        && (ex_style & WS_EX_LAYERED_FLAG) != 0
+        && width >= 64
+        && height >= 64
+}
+
+/// Pure predicate for pausing Raw Input mouse look / button-down edges while an in-process
+/// layered community overlay is active (never blocks synthetic test-driver packets or releases).
+#[inline]
+pub fn should_pause_mouse_for_mod_overlay(
+    guard_active: bool,
+    layered_overlay_visible: bool,
+    is_test_dev: bool,
+) -> bool {
+    guard_active && layered_overlay_visible && !is_test_dev
+}
+
+struct LayeredOverlayProbeCtx {
+    pid: u32,
+    game_hwnd: usize,
+    found: bool,
+}
+
+unsafe extern "system" fn enum_layered_overlay_cb(hwnd: HWND, lparam: isize) -> i32 {
+    let ctx = unsafe { &mut *(lparam as *mut LayeredOverlayProbeCtx) };
+    if hwnd as usize == ctx.game_hwnd {
+        // Reached game window in top-to-bottom Z-order; windows below it cannot overlay it.
+        return 0;
+    }
+    let mut wpid: u32 = 0;
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, &mut wpid) };
+    if wpid != ctx.pid {
+        return 1;
+    }
+    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+    if !visible {
+        return 1;
+    }
+    let iconic = unsafe { IsIconic(hwnd) } != 0;
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE_IDX) } as u32;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let rect_ok = unsafe { GetWindowRect(hwnd, &mut rect) } != 0;
+    let (w, h) = if rect_ok {
+        (rect.right - rect.left, rect.bottom - rect.top)
+    } else {
+        (0, 0)
+    };
+    if is_layered_overlay_candidate(true, false, visible, iconic, ex_style, w, h) {
+        ctx.found = true;
+        return 0;
+    }
+    1
+}
+
+/// Returns `true` when >= 1 community mod is loaded AND a visible in-process `WS_EX_LAYERED`
+/// overlay window currently sits above the game window in Z-order.
+/// Zero cost (~1 ns relaxed atomic load) when 0 mods are active; throttled to <= 20 Hz otherwise.
+#[inline]
+fn is_community_mod_overlay_mouse_active() -> bool {
+    if !COMMUNITY_MOD_OVERLAY_GUARD.load(Ordering::Relaxed) {
+        return false;
+    }
+    let game_hwnd = REGISTERED_HWND.load(Ordering::Acquire);
+    if game_hwnd == 0 {
+        return false;
+    }
+    let now = query_qpc();
+    let prev = LAYERED_OVERLAY_LAST_PROBE_QPC.load(Ordering::Relaxed);
+    let min_interval = (qpc_freq_hz() * 0.05) as i64; // 50 ms
+    if prev > 0 && now.saturating_sub(prev) < min_interval.max(1) {
+        return LAYERED_OVERLAY_ACTIVE_CACHE.load(Ordering::Relaxed);
+    }
+    LAYERED_OVERLAY_LAST_PROBE_QPC.store(now, Ordering::Relaxed);
+    let mut ctx = LayeredOverlayProbeCtx {
+        pid: std::process::id(),
+        game_hwnd,
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            enum_layered_overlay_cb,
+            (&mut ctx as *mut LayeredOverlayProbeCtx) as isize,
+        );
+    }
+    LAYERED_OVERLAY_ACTIVE_CACHE.store(ctx.found, Ordering::Release);
+    ctx.found
+}
+
+/// Detects standard x64 inline detour prologues (`E9`, `EB`, `FF 25`, `48 B8 .. FF E0`)
+/// installed on `user32!GetAsyncKeyState` by in-process community mod overlays (e.g. VISE/ImGui).
+#[inline]
+pub fn is_hook_jmp_prologue(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes[0] == 0xE9 || bytes[0] == 0xEB {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x25 {
+        return true;
+    }
+    if bytes.len() >= 12
+        && bytes[0] == 0x48
+        && bytes[1] == 0xB8
+        && bytes[10] == 0xFF
+        && bytes[11] == 0xE0
+    {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn is_get_async_key_state_hooked() -> bool {
+    let fn_ptr = GetAsyncKeyState as *const u8;
+    if fn_ptr.is_null() {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(fn_ptr, 12) };
+    is_hook_jmp_prologue(bytes)
+}
+
+/// Pure decision rule for suppressing `WM_KEYDOWN`/`WM_SYSKEYDOWN` bleed into RAGE when an
+/// in-process community mod overlay hooks `GetAsyncKeyState` and returns `0` for keys it owns.
+/// NEVER suppresses `WM_KEYUP`/`WM_SYSKEYUP` so keys can never get stuck held.
+#[inline]
+pub fn should_swallow_overlay_key_down(
+    guard_active: bool,
+    is_up: bool,
+    api_hooked: bool,
+    key_state: i16,
+    async_state: i16,
+) -> bool {
+    guard_active && !is_up && api_hooked && ((key_state as u16) & 0x8000) != 0 && async_state == 0
 }
 
 const GIDC_REMOVAL: u32 = 2;
@@ -827,6 +1010,13 @@ impl KbmCollector {
             crate::diag_f9_repro::note_filtered_input();
         }
 
+        let is_test_dev = device == TEST_DRIVER_DEVICE_ID;
+        let mod_overlay_pause = should_pause_mouse_for_mod_overlay(
+            COMMUNITY_MOD_OVERLAY_GUARD.load(Ordering::Relaxed),
+            is_community_mod_overlay_mouse_active(),
+            is_test_dev,
+        );
+
         let mut frame_dx = 0i64;
         let mut frame_dy = 0i64;
         if (us_flags & MOUSE_MOVE_ABSOLUTE as u16) != 0 {
@@ -835,17 +1025,19 @@ impl KbmCollector {
             let px = ((last_x as f64) * w / 65535.0).round() as i32;
             let py = ((last_y as f64) * h / 65535.0).round() as i32;
             if let Some((prev_x, prev_y)) = self.mouse_abs_prev {
-                frame_dx = (px - prev_x) as i64;
-                frame_dy = (py - prev_y) as i64;
-                self.mouse_rel_dx = self.mouse_rel_dx.saturating_add(frame_dx);
-                self.mouse_rel_dy = self.mouse_rel_dy.saturating_add(frame_dy);
-                self.mouse_action_dx = self.mouse_action_dx.saturating_add(frame_dx);
-                self.mouse_action_dy = self.mouse_action_dy.saturating_add(frame_dy);
+                if !mod_overlay_pause {
+                    frame_dx = (px - prev_x) as i64;
+                    frame_dy = (py - prev_y) as i64;
+                    self.mouse_rel_dx = self.mouse_rel_dx.saturating_add(frame_dx);
+                    self.mouse_rel_dy = self.mouse_rel_dy.saturating_add(frame_dy);
+                    self.mouse_action_dx = self.mouse_action_dx.saturating_add(frame_dx);
+                    self.mouse_action_dy = self.mouse_action_dy.saturating_add(frame_dy);
+                }
             }
             self.mouse_abs_prev = Some((px, py));
         } else {
             self.mouse_abs_prev = None;
-            if last_x != 0 || last_y != 0 {
+            if !mod_overlay_pause && (last_x != 0 || last_y != 0) {
                 frame_dx = last_x as i64;
                 frame_dy = last_y as i64;
                 self.mouse_rel_dx = self.mouse_rel_dx.saturating_add(frame_dx);
@@ -857,8 +1049,7 @@ impl KbmCollector {
         if frame_dx.abs() + frame_dy.abs() >= 3 {
             note_kbm_activity("mouse_move");
         }
-        let is_test_dev = device == TEST_DRIVER_DEVICE_ID;
-        let map_live = is_map_canvas_live_fast();
+        let map_live = !mod_overlay_pause && is_map_canvas_live_fast();
         if (self.mouse_buttons_held & (MOUSE_BTN_LEFT | MOUSE_BTN_MIDDLE)) != 0
             && (frame_dx != 0 || frame_dy != 0)
         {
@@ -937,7 +1128,7 @@ impl KbmCollector {
             (4, MOUSE_BTN_X2, RI_MOUSE_BUTTON_5_DOWN as u16, RI_MOUSE_BUTTON_5_UP as u16),
         ];
         for (slot, bit, down_mask, up_mask) in btn_specs {
-            let down = (button_flags & down_mask) != 0;
+            let down = !mod_overlay_pause && (button_flags & down_mask) != 0;
             let up = (button_flags & up_mask) != 0;
             if down {
                 if self.mouse_btn_edge[slot].on_down() {
@@ -991,7 +1182,7 @@ impl KbmCollector {
             self.map_drag_dy = 0;
         }
 
-        if (button_flags & RI_MOUSE_WHEEL as u16) != 0 {
+        if !mod_overlay_pause && (button_flags & RI_MOUSE_WHEEL as u16) != 0 {
             let delta = (button_data as i16) as i32;
             self.mouse_wheel = self.mouse_wheel.saturating_add(delta);
             self.mouse_wheel_delta_pending = self.mouse_wheel_delta_pending.saturating_add(delta);
@@ -1855,6 +2046,17 @@ pub unsafe extern "system" fn gta6_pc_kbm_on_wnd_msg(
     }
     match msg {
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+            if !is_up && COMMUNITY_MOD_OVERLAY_GUARD.load(Ordering::Relaxed) {
+                let vk = (wparam & 0xFFFF) as i32;
+                if vk > 0 && vk < 256 && is_get_async_key_state_hooked() {
+                    let ks = unsafe { GetKeyState(vk) };
+                    let aks = unsafe { GetAsyncKeyState(vk) };
+                    if should_swallow_overlay_key_down(true, false, true, ks, aks) {
+                        return 0;
+                    }
+                }
+            }
             let qpc = query_qpc();
             let swallow_vk = if native_user_mark_enabled() {
                 Some(native_user_mark_hotkey_vk() as u16)
@@ -7432,9 +7634,14 @@ pub unsafe extern "system" fn gta6_pc_kbm_eval_and_commit() {
             || sys_ui,
     );
     let pause_open = eval_pause_open(raw_pause_open, settings_open, in_game_pause_open);
-    // Keep front-end / landing-page cursor & menu navigation active whenever no local 3D ped exists.
-    let cursor_ui_active =
-        pause_open || settings_open || ped_ptr == 0 || unsafe { is_cursor_ui_active(base) };
+    // Keep front-end / landing-page cursor & menu navigation active whenever no local 3D ped exists
+    // or an in-process layered community mod overlay (e.g. Direct2D UpdateLayeredWindow UI) is visible.
+    let mod_overlay_active = is_community_mod_overlay_mouse_active();
+    let cursor_ui_active = pause_open
+        || settings_open
+        || mod_overlay_active
+        || ped_ptr == 0
+        || unsafe { is_cursor_ui_active(base) };
     let wheel_active_for_mouse =
         wheel_open && !pause_open && !map_open && !sys_ui && !settings_open && !cursor_ui_active;
     let single_lockpick_ring_active = is_single_lockpick_kbm_active()
@@ -9639,6 +9846,7 @@ pub unsafe extern "system" fn gta6_pc_kbm_camera_look_update(
     let look_blocked = locked_or_zero != 0
         || scale_locked
         || is_settings_open()
+        || is_community_mod_overlay_mouse_active()
         || unsafe { is_system_ui_showing(base) }
         || unsafe { is_pause_menu_open(base) }
         || unsafe { is_map_menu_active(base) }
@@ -15158,5 +15366,90 @@ mod tests {
             ),
             Some(key_f)
         );
+    }
+
+    #[test]
+    fn test_community_mod_overlay_key_bleed_guard() {
+        // Detour prologue detection
+        assert!(is_hook_jmp_prologue(&[0xE9, 0x12, 0x34, 0x56, 0x78]));
+        assert!(is_hook_jmp_prologue(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]));
+        assert!(is_hook_jmp_prologue(&[
+            0x48, 0xB8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0xFF, 0xE0
+        ]));
+        assert!(!is_hook_jmp_prologue(&[0x48, 0x83, 0xEC, 0x28, 0x33, 0xC0]));
+
+        // Overlay actively suppressing key: physical down (GetKeyState < 0) + hooked GetAsyncKeyState == 0 -> swallow KEYDOWN
+        assert!(should_swallow_overlay_key_down(true, false, true, -32768, 0));
+        // Never swallow KEYUP (prevents stuck keys!)
+        assert!(!should_swallow_overlay_key_down(true, true, true, -32768, 0));
+        // Overlay closed (GetAsyncKeyState forwards physical down) -> pass through
+        assert!(!should_swallow_overlay_key_down(true, false, true, -32768, -32767));
+        // Guard inactive (0 mods loaded) or API not hooked -> pass through
+        assert!(!should_swallow_overlay_key_down(false, false, true, -32768, 0));
+        assert!(!should_swallow_overlay_key_down(true, false, false, -32768, 0));
+
+        // Layered Direct2D / UpdateLayeredWindow community mod overlay mouse guard
+        assert!(is_layered_overlay_candidate(
+            true,
+            false,
+            true,
+            false,
+            WS_EX_LAYERED_FLAG,
+            800,
+            600
+        ));
+        // Ignore game window itself, other PIDs, hidden/minimized/non-layered/tiny helper windows
+        assert!(!is_layered_overlay_candidate(
+            true,
+            true,
+            true,
+            false,
+            WS_EX_LAYERED_FLAG,
+            1920,
+            1080
+        ));
+        assert!(!is_layered_overlay_candidate(
+            false,
+            false,
+            true,
+            false,
+            WS_EX_LAYERED_FLAG,
+            800,
+            600
+        ));
+        assert!(!is_layered_overlay_candidate(
+            true,
+            false,
+            false,
+            false,
+            WS_EX_LAYERED_FLAG,
+            800,
+            600
+        ));
+        assert!(!is_layered_overlay_candidate(
+            true,
+            false,
+            true,
+            true,
+            WS_EX_LAYERED_FLAG,
+            800,
+            600
+        ));
+        assert!(!is_layered_overlay_candidate(
+            true, false, true, false, 0, 800, 600
+        ));
+        assert!(!is_layered_overlay_candidate(
+            true,
+            false,
+            true,
+            false,
+            WS_EX_LAYERED_FLAG,
+            16,
+            16
+        ));
+        assert!(should_pause_mouse_for_mod_overlay(true, true, false));
+        assert!(!should_pause_mouse_for_mod_overlay(false, true, false));
+        assert!(!should_pause_mouse_for_mod_overlay(true, false, false));
+        assert!(!should_pause_mouse_for_mod_overlay(true, true, true));
     }
 }

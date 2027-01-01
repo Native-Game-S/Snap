@@ -138,6 +138,7 @@ pub fn flush_platform_input_on_exit(reason_code: u32) {
     crate::cmdlist::log_t2_upscale_summary();
     crate::cmdlist::log_t1_material_depth_summary();
     crate::fsr::log_summary();
+    crate::ngx::log_summary();
     crate::framegen::shutdown_and_log_summary("exit");
     type FnFlush = extern "system" fn(u32);
     static FN: OnceLock<Option<FnFlush>> = OnceLock::new();
@@ -2571,6 +2572,19 @@ pub(crate) fn should_swallow_syskeyup(wparam: usize, osd_hotkey_vk: u32) -> bool
     wparam == VK_MENU || wparam == VK_F10 || wparam == osd_hotkey_vk as usize
 }
 
+/// Returns true if Shift or Control is currently held (used for `Shift+F10` / `Ctrl+F10`
+/// live 3-tier OSD cycling while bare `F10` toggles On/Off).
+#[inline]
+fn osd_cycle_modifier_down() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetKeyState(n_virt_key: i32) -> i16;
+    }
+    const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    unsafe { (GetKeyState(VK_SHIFT) < 0) || (GetKeyState(VK_CONTROL) < 0) }
+}
+
 /// Returns true for `WM_SYSCOMMAND` requests that activate the Win32 menu bar / system menu
 /// modal loop (`SC_KEYMENU = 0xF100`, `SC_MOUSEMENU = 0xF090`), masking the low 4 system-internal
 /// bits (`wparam & 0xFFF0`) per Win32 specification.
@@ -2986,7 +3000,11 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
         WM_KEYDOWN => {
             if wparam == crate::osd::hotkey_vk() as usize {
                 if (lparam & (1 << 30)) == 0 {
-                    let _ = crate::osd::toggle_visible("wm_keydown");
+                    if osd_cycle_modifier_down() {
+                        let _ = crate::osd::cycle_mode("wm_keydown_cycle");
+                    } else {
+                        let _ = crate::osd::toggle_visible("wm_keydown");
+                    }
                 }
                 return 0;
             }
@@ -3022,7 +3040,11 @@ pub unsafe extern "system" fn gta6_native_wnd_proc(
         WM_SYSKEYDOWN => {
             if wparam == crate::osd::hotkey_vk() as usize {
                 if (lparam & (1 << 30)) == 0 {
-                    let _ = crate::osd::toggle_visible("wm_syskeydown");
+                    if osd_cycle_modifier_down() {
+                        let _ = crate::osd::cycle_mode("wm_syskeydown_cycle");
+                    } else {
+                        let _ = crate::osd::toggle_visible("wm_syskeydown");
+                    }
                 }
                 return 0;
             }
@@ -3327,7 +3349,9 @@ fn resize_swap_chain_buffers(g: &device::NativeGpu, sc: &mut SwapChainState) {
         return;
     }
     crate::framegen::on_resize_or_mode_change("resize_buffers", sc.width, sc.height);
+    crate::afrr::on_device_reset();
     crate::streamline::stop_generation(true);
+    crate::streamline::on_display_resized();
     release_back_buffers(sc);
     let sc_flags = swap_chain_flags(sc.allow_tearing, sc.use_waitable);
     let hr = unsafe {

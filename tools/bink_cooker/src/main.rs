@@ -79,6 +79,30 @@ const EAVENC_RC_UNCONSTRAINED_VBR: u32 = 2;
 const EAVENC_RC_QUALITY: u32 = 3;
 
 const EAVENC_H264_PROFILE_HIGH: u32 = 100;
+const EAVENC_H265_PROFILE_MAIN_420_8: u32 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VideoCodec {
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("hevc") || s.eq_ignore_ascii_case("h265") {
+            Self::Hevc
+        } else {
+            Self::H264
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -167,12 +191,21 @@ enum Cmd {
         limit: usize,
         #[arg(long, default_value_t = 4)]
         workers: usize,
-        /// Rate control mode: "vbr" (bitrate derived from original KB2, default) or "quality"
+        /// Video codec: "h264" (universal Windows 10/11 default) or "hevc" (optional H.265 when WMF HEVC decoder is available)
+        #[arg(long, default_value = "h264")]
+        codec: String,
+        /// Rate control mode: "vbr" (bitrate derived from original KB2), "quality" (WMF quality-based VBR), or "cqp" (D3D12 HW constant QP)
         #[arg(long, default_value = "vbr")]
         rc_mode: String,
         /// Quality level (1..100) used when --rc-mode quality or as MFT quality hint
         #[arg(long, default_value_t = 82)]
         quality: u32,
+        /// I-frame QP for D3D12 HW CQP mode (10..42, default 22)
+        #[arg(long, default_value_t = 22)]
+        cqp_i: u32,
+        /// P-frame QP for D3D12 HW CQP mode (10..42, default 24)
+        #[arg(long, default_value_t = 24)]
+        cqp_p: u32,
         /// Quality-vs-speed trade-off (0..100, default 65)
         #[arg(long, default_value_t = 65)]
         quality_vs_speed: u32,
@@ -261,15 +294,15 @@ enum Cmd {
         #[arg(long, default_value_t = 15)]
         frame: u32,
     },
-    /// Compare decoded IYUV frames of two MP4s (e.g. Media Foundation vs libx264) against original KB2 ground truth
+    /// Compare decoded IYUV frames of two MP4s (e.g. baseline vs candidate) against original KB2 ground truth (PSNR + Y-SSIM + decode latency)
     CompareQuality {
         /// 0-based movie indices (comma-separated)
         #[arg(long)]
         indices: String,
-        /// Directory with reference MP4s (e.g. existing libx264 assets/movies_pc)
+        /// Directory with reference MP4s (e.g. existing assets/movies_pc)
         #[arg(long)]
         ref_dir: PathBuf,
-        /// Directory with candidate MP4s (Media Foundation)
+        /// Directory with candidate MP4s
         #[arg(long)]
         cand_dir: PathBuf,
         #[arg(long, default_value = r"build\tools_tmp")]
@@ -277,6 +310,9 @@ enum Cmd {
         /// Sample every N frames to keep runtime fast
         #[arg(long, default_value_t = 15)]
         sample_step: u32,
+        /// Optional directory to dump middle sampled frame PNGs (orig / ref / cand) for visual inspection
+        #[arg(long)]
+        dump_png_dir: Option<PathBuf>,
     },
 }
 
@@ -353,8 +389,12 @@ impl HwEncoderMode {
 
 #[derive(Clone, Copy)]
 struct EncodeOpts {
+    codec: VideoCodec,
     use_quality_mode: bool,
+    use_cqp_mode: bool,
     quality: u32,
+    cqp_i: u32,
+    cqp_p: u32,
     quality_vs_speed: u32,
     bitrate_scale: f64,
     mft_threads: u32,
@@ -546,17 +586,25 @@ impl MfH264Writer {
             let writer = MFCreateSinkWriterFromURL(&wide, None, &attrs)
                 .map_err(|e| anyhow::anyhow!("MFCreateSinkWriterFromURL({}): {e:?}", path.display()))?;
 
-            // Output H.264 stream type
+            // Output H.264 or HEVC stream type
             let out_mt = MFCreateMediaType()
                 .map_err(|e| anyhow::anyhow!("MFCreateMediaType(out): {e:?}"))?;
             out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            match opts.codec {
+                VideoCodec::H264 => {
+                    out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                    out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, EAVENC_H264_PROFILE_HIGH)?;
+                }
+                VideoCodec::Hevc => {
+                    out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC)?;
+                    out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, EAVENC_H265_PROFILE_MAIN_420_8)?;
+                }
+            }
             out_mt.SetUINT32(&MF_MT_AVG_BITRATE, avg_bps)?;
             out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(enc_w, enc_h))?;
             out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps_n, fps_d))?;
             out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-            out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, EAVENC_H264_PROFILE_HIGH)?;
             if !is_alpha {
                 out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
                 out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
@@ -1132,6 +1180,9 @@ impl OfflineBinkDecoder {
                 self.transcode_movie_mf(kb2_bytes, out_mp4, opts, false, &mut on_frame_tick)
             }
             HwEncoderMode::D3d12 => {
+                if opts.codec == VideoCodec::Hevc {
+                    bail!("D3D12 hardware encoder currently supports H.264 only; use --hw-encoder mf-hw or auto for HEVC");
+                }
                 let dev = d3d12_dev
                     .context("--hw-encoder d3d12 requested, but D3D12VideoEncoder device is unavailable")?;
                 self.transcode_movie_d3d12(kb2_bytes, out_mp4, opts, dev, &mut on_frame_tick)
@@ -1140,7 +1191,9 @@ impl OfflineBinkDecoder {
                 self.transcode_movie_mf(kb2_bytes, out_mp4, opts, true, &mut on_frame_tick)
             }
             HwEncoderMode::Force => {
-                if let Some(dev) = d3d12_dev {
+                if opts.codec == VideoCodec::H264
+                    && let Some(dev) = d3d12_dev
+                {
                     match self.transcode_movie_d3d12(kb2_bytes, out_mp4, opts, dev, &mut on_frame_tick) {
                         Ok(v) => return Ok(v),
                         Err(e) => {
@@ -1151,7 +1204,9 @@ impl OfflineBinkDecoder {
                 self.transcode_movie_mf(kb2_bytes, out_mp4, opts, true, &mut on_frame_tick)
             }
             HwEncoderMode::Auto => {
-                if let Some(dev) = d3d12_dev {
+                if opts.codec == VideoCodec::H264
+                    && let Some(dev) = d3d12_dev
+                {
                     match self.transcode_movie_d3d12(kb2_bytes, out_mp4, opts, dev, &mut on_frame_tick) {
                         Ok(v) => return Ok(v),
                         Err(e) => {
@@ -1265,6 +1320,11 @@ impl OfflineBinkDecoder {
             .max(1);
         let mut emitted_work = 0u64;
 
+        let cqp_override = if opts.use_cqp_mode {
+            Some((opts.cqp_i.clamp(10, 42), opts.cqp_p.clamp(10, 42)))
+        } else {
+            None
+        };
         let encode_res: Result<()> = (|| {
             let mut main_enc = d3d12_enc::D3d12Nv12ClipEncoder::create(
                 d3d12_dev,
@@ -1277,6 +1337,7 @@ impl OfflineBinkDecoder {
                 peak_bps,
                 false,
                 total_frames as usize,
+                cqp_override,
             )?;
             let mut alpha_enc = if has_alpha {
                 let (a_avg, a_peak) = derive_target_bitrate(
@@ -1289,6 +1350,7 @@ impl OfflineBinkDecoder {
                     opts.bitrate_scale,
                     true,
                 );
+                let alpha_cqp = cqp_override.map(|(qi, qp)| ((qi + 4).min(42), (qp + 4).min(42)));
                 Some(d3d12_enc::D3d12Nv12ClipEncoder::create(
                     d3d12_dev,
                     &tmp_alpha,
@@ -1300,6 +1362,7 @@ impl OfflineBinkDecoder {
                     a_peak,
                     true,
                     total_frames as usize,
+                    alpha_cqp,
                 )?)
             } else {
                 None
@@ -2114,6 +2177,54 @@ fn compute_psnr_y_uv(w: u32, h: u32, orig: &[u8], test: &[u8]) -> (f64, f64) {
     (psnr(y_sse, y_len), psnr(uv_sse, uv_len))
 }
 
+/// Standard 8x8 block luminance SSIM (Wang et al. 2004, C1=(0.01*255)^2, C2=(0.03*255)^2).
+fn compute_ssim_y(w: u32, h: u32, orig: &[u8], test: &[u8]) -> f64 {
+    let wu = w as usize;
+    let hu = h as usize;
+    let bx = wu / 8;
+    let by = hu / 8;
+    if bx == 0 || by == 0 {
+        return 1.0;
+    }
+    const C1: f64 = 6.5025;
+    const C2: f64 = 58.5225;
+    let mut ssim_sum = 0.0f64;
+    let mut blocks = 0usize;
+    for gy in 0..by {
+        let y0 = gy * 8;
+        for gx in 0..bx {
+            let x0 = gx * 8;
+            let mut sx = 0.0f64;
+            let mut sy = 0.0f64;
+            let mut sx2 = 0.0f64;
+            let mut sy2 = 0.0f64;
+            let mut sxy = 0.0f64;
+            for dy in 0..8 {
+                let row = (y0 + dy) * wu + x0;
+                for dx in 0..8 {
+                    let a = orig[row + dx] as f64;
+                    let b = test[row + dx] as f64;
+                    sx += a;
+                    sy += b;
+                    sx2 += a * a;
+                    sy2 += b * b;
+                    sxy += a * b;
+                }
+            }
+            let mu_x = sx / 64.0;
+            let mu_y = sy / 64.0;
+            let var_x = (sx2 / 64.0 - mu_x * mu_x).max(0.0);
+            let var_y = (sy2 / 64.0 - mu_y * mu_y).max(0.0);
+            let cov_xy = sxy / 64.0 - mu_x * mu_y;
+            let num = (2.0 * mu_x * mu_y + C1) * (2.0 * cov_xy + C2);
+            let den = (mu_x * mu_x + mu_y * mu_y + C1) * (var_x + var_y + C2);
+            ssim_sum += num / den;
+            blocks += 1;
+        }
+    }
+    ssim_sum / (blocks.max(1) as f64)
+}
+
 /// Writes binary `index.bin` (`G6MV` magic) mapping sorted 16-byte BLAKE3 fingerprints -> metadata.
 fn write_index(out_dir: &Path, entries: &[MovieEntry]) -> Result<()> {
     // Magic "G6MV", version=1u32, count=u32, reserved=u32
@@ -2268,7 +2379,7 @@ fn main() -> Result<()> {
                 Ok(dev) => {
                     let probe_path = std::env::temp_dir().join("bink_probe_hw_test.mp4");
                     let enc_res = d3d12_enc::D3d12Nv12ClipEncoder::create(
-                        &dev, &probe_path, 1920, 1080, 30, 1, 5_000_000, 7_500_000, false, 1,
+                        &dev, &probe_path, 1920, 1080, 30, 1, 5_000_000, 7_500_000, false, 1, None,
                     );
                     let _ = std::fs::remove_file(&probe_path);
                     let (n_msgs, n_errs) = dev.drain_debug_messages();
@@ -2348,8 +2459,11 @@ fn main() -> Result<()> {
             start,
             limit,
             workers,
+            codec,
             rc_mode,
             quality,
+            cqp_i,
+            cqp_p,
             quality_vs_speed,
             bitrate_scale,
             force,
@@ -2535,6 +2649,7 @@ fn main() -> Result<()> {
                 let out_dir_ref = &out_dir;
                 let tmp_dir_ref = &tmp_dir;
                 let rc_mode_ref = &rc_mode;
+                let codec_ref = &codec;
                 let hw_enc_ref = &hw_encoder;
                 let sw_flag_ref = eff_sw_flag;
 
@@ -2606,10 +2721,16 @@ fn main() -> Result<()> {
                                 tmp_dir_ref.to_str().unwrap(),
                                 "--manifest-file",
                                 manifest_ref.to_str().unwrap(),
+                                "--codec",
+                                codec_ref.as_str(),
                                 "--rc-mode",
                                 rc_mode_ref.as_str(),
                                 "--quality",
                                 &quality.to_string(),
+                                "--cqp-i",
+                                &cqp_i.to_string(),
+                                "--cqp-p",
+                                &cqp_p.to_string(),
                                 "--quality-vs-speed",
                                 &worker_qvs.to_string(),
                                 "--bitrate-scale",
@@ -2766,10 +2887,15 @@ fn main() -> Result<()> {
             } else {
                 4
             };
+            let parsed_codec = VideoCodec::parse(&codec);
             let hw_mode = HwEncoderMode::parse(&hw_encoder);
             let opts = EncodeOpts {
+                codec: parsed_codec,
                 use_quality_mode: rc_mode.eq_ignore_ascii_case("quality"),
+                use_cqp_mode: rc_mode.eq_ignore_ascii_case("cqp"),
                 quality,
+                cqp_i,
+                cqp_p,
                 quality_vs_speed,
                 bitrate_scale,
                 mft_threads: eff_mft_threads,
@@ -2970,6 +3096,7 @@ fn main() -> Result<()> {
             cand_dir,
             tmp_dir,
             sample_step,
+            dump_png_dir,
         } => {
             mf_startup()?;
             let cooker_dll = prepare_offline_bink_dll(&cli.bink_dll, &tmp_dir)?;
@@ -2977,6 +3104,9 @@ fn main() -> Result<()> {
             let (entries, _stats, _src_desc) =
                 scan_movie_sources(&cli.exe, &cli.movies_rpf, cli.scan_dir.as_deref())?;
             let mut rpf_cache: FxHashMap<PathBuf, File> = FxHashMap::default();
+            if let Some(ref d) = dump_png_dir {
+                std::fs::create_dir_all(d)?;
+            }
 
             let selected: Vec<usize> = indices
                 .split(',')
@@ -2984,7 +3114,17 @@ fn main() -> Result<()> {
                 .map(|s| s.trim().parse::<usize>().context("parsing --indices"))
                 .collect::<Result<Vec<_>>>()?;
 
-            println!("Idx | Res        | Frames | KB2(MB) | x264(MB) | MF(MB)  | x264_Y/UV_PSNR | MF_Y/UV_PSNR   | FP16");
+            println!(
+                "Idx | Res        | Frames | KB2(MB) | Ref(MB)  | Cand(MB) | Ref Y/UV PSNR (SSIM)     | Cand Y/UV PSNR (SSIM)    | DecMs(R/C)  | FP16"
+            );
+            let mut tot_kb2 = 0u64;
+            let mut tot_ref = 0u64;
+            let mut tot_cand = 0u64;
+            let mut sum_ry = 0.0;
+            let mut sum_rs = 0.0;
+            let mut sum_cy = 0.0;
+            let mut sum_cs = 0.0;
+            let mut n_cmp = 0usize;
             for idx in selected {
                 let e = entries.get(idx).with_context(|| format!("bad idx {idx}"))?;
                 let rpf_file = match rpf_cache.entry(e.rpf_path.clone()) {
@@ -3005,8 +3145,10 @@ fn main() -> Result<()> {
                 let ref_sz = std::fs::metadata(&ref_mp4).map(|m| m.len()).unwrap_or(0);
                 let cand_sz = std::fs::metadata(&cand_mp4)?.len();
 
+                let tc0 = Instant::now();
                 let (_, _, cand_dec) =
                     decode_mp4_iyuv_frames(&cand_mp4, &wanted, e.fps_num, e.fps_den)?;
+                let cand_dec_ms = tc0.elapsed().as_secs_f64() * 1000.0 / (e.frames.max(1) as f64);
                 anyhow::ensure!(
                     cand_dec.len() == orig_frames.len(),
                     "cand MP4 decoded {} frames != expected {}",
@@ -3015,32 +3157,69 @@ fn main() -> Result<()> {
                 );
                 let mut mf_y = 0.0;
                 let mut mf_uv = 0.0;
+                let mut mf_ssim = 0.0;
                 for ((_, o), (_, c)) in orig_frames.iter().zip(cand_dec.iter()) {
                     let (py, puv) = compute_psnr_y_uv(w, h, o, c);
                     mf_y += py;
                     mf_uv += puv;
+                    mf_ssim += compute_ssim_y(w, h, o, c);
                 }
-                mf_y /= orig_frames.len().max(1) as f64;
-                mf_uv /= orig_frames.len().max(1) as f64;
+                let nf = orig_frames.len().max(1) as f64;
+                mf_y /= nf;
+                mf_uv /= nf;
+                mf_ssim /= nf;
 
-                let (ref_y, ref_uv) = if ref_sz > 0 {
+                let mut ref_mid_frame: Option<&[u8]> = None;
+                let mut ref_dec_holder = Vec::new();
+                let (ref_y, ref_uv, ref_ssim, ref_dec_ms) = if ref_sz > 0 {
+                    let tr0 = Instant::now();
                     let (_, _, ref_dec) =
                         decode_mp4_iyuv_frames(&ref_mp4, &wanted, e.fps_num, e.fps_den)?;
+                    let r_ms = tr0.elapsed().as_secs_f64() * 1000.0 / (e.frames.max(1) as f64);
+                    ref_dec_holder = ref_dec;
                     let mut ry = 0.0;
                     let mut ruv = 0.0;
-                    let n = orig_frames.len().min(ref_dec.len()).max(1);
-                    for ((_, o), (_, r)) in orig_frames.iter().zip(ref_dec.iter()) {
+                    let mut rssim = 0.0;
+                    let n = orig_frames.len().min(ref_dec_holder.len()).max(1);
+                    for ((_, o), (_, r)) in orig_frames.iter().zip(ref_dec_holder.iter()) {
                         let (py, puv) = compute_psnr_y_uv(w, h, o, r);
                         ry += py;
                         ruv += puv;
+                        rssim += compute_ssim_y(w, h, o, r);
                     }
-                    (ry / n as f64, ruv / n as f64)
+                    if !ref_dec_holder.is_empty() {
+                        ref_mid_frame = Some(ref_dec_holder[ref_dec_holder.len() / 2].1.as_slice());
+                    }
+                    (ry / n as f64, ruv / n as f64, rssim / n as f64, r_ms)
                 } else {
-                    (0.0, 0.0)
+                    (0.0, 0.0, 0.0, 0.0)
                 };
 
+                if let Some(ref d) = dump_png_dir
+                    && !orig_frames.is_empty()
+                {
+                    let mid = orig_frames.len() / 2;
+                    let rgb_o = iyuv_to_rgb_bt709(w, h, &orig_frames[mid].1);
+                    write_rgb_png(&d.join(format!("idx{idx:03}_orig.png")), w, h, &rgb_o)?;
+                    let rgb_c = iyuv_to_rgb_bt709(w, h, &cand_dec[mid].1);
+                    write_rgb_png(&d.join(format!("idx{idx:03}_cand.png")), w, h, &rgb_c)?;
+                    if let Some(rf) = ref_mid_frame {
+                        let rgb_r = iyuv_to_rgb_bt709(w, h, rf);
+                        write_rgb_png(&d.join(format!("idx{idx:03}_ref.png")), w, h, &rgb_r)?;
+                    }
+                }
+
+                tot_kb2 += e.len;
+                tot_ref += ref_sz;
+                tot_cand += cand_sz;
+                sum_ry += ref_y;
+                sum_rs += ref_ssim;
+                sum_cy += mf_y;
+                sum_cs += mf_ssim;
+                n_cmp += 1;
+
                 println!(
-                    "{:3} | {:4}x{:<5} | {:6} | {:7.2} | {:8.2} | {:7.2} | {:6.2}/{:6.2} dB | {:6.2}/{:6.2} dB | {}",
+                    "{:3} | {:4}x{:<5} | {:6} | {:7.2} | {:8.2} | {:8.2} | {:5.2}/{:5.2} dB ({:.4}) | {:5.2}/{:5.2} dB ({:.4}) | {:4.2}/{:4.2}ms | {}",
                     idx,
                     e.width,
                     e.height,
@@ -3050,9 +3229,31 @@ fn main() -> Result<()> {
                     cand_sz as f64 / (1024.0 * 1024.0),
                     ref_y,
                     ref_uv,
+                    ref_ssim,
                     mf_y,
                     mf_uv,
+                    mf_ssim,
+                    ref_dec_ms,
+                    cand_dec_ms,
                     &e.fp_hex()[..12]
+                );
+            }
+            if n_cmp > 0 {
+                let ratio_vs_ref = if tot_ref > 0 {
+                    (tot_cand as f64 / tot_ref as f64) * 100.0
+                } else {
+                    0.0
+                };
+                println!(
+                    "SUMMARY ({n_cmp} clips): KB2={:.2}MB Ref={:.2}MB Cand={:.2}MB ({:.1}% of Ref) | avg Y-PSNR Ref={:.2}dB Cand={:.2}dB | avg Y-SSIM Ref={:.4} Cand={:.4}",
+                    tot_kb2 as f64 / 1048576.0,
+                    tot_ref as f64 / 1048576.0,
+                    tot_cand as f64 / 1048576.0,
+                    ratio_vs_ref,
+                    sum_ry / n_cmp as f64,
+                    sum_cy / n_cmp as f64,
+                    sum_rs / n_cmp as f64,
+                    sum_cs / n_cmp as f64,
                 );
             }
         }
@@ -3128,8 +3329,12 @@ mod r48_bink_tests {
     #[test]
     fn test_short_clip_and_auto_sw_fallback_raise_qvs_to_65() {
         let base = EncodeOpts {
+            codec: VideoCodec::H264,
             use_quality_mode: false,
+            use_cqp_mode: false,
             quality: 82,
+            cqp_i: 22,
+            cqp_p: 24,
             quality_vs_speed: 50,
             bitrate_scale: 0.90,
             mft_threads: 2,
