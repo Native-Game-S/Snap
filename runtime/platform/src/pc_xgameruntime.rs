@@ -870,7 +870,7 @@ pub extern "system" fn gta6_pc_pls_space(out: *mut [u64; 4]) -> HRESULT {
 }
 
 // =============================================================================
-// 4. Local PC Disk Save Storage (`build\saves\xgamesave\`)
+// 4. Local PC Disk Save Storage (Unified 7952987A Versioned Container Format)
 // =============================================================================
 
 const E_GS_PROVIDED_BUFFER_TOO_SMALL: HRESULT = 0x8083_0007_u32 as i32;
@@ -881,13 +881,14 @@ pub struct GsProvider {
 }
 
 pub struct GsContainer {
-    dir: std::path::PathBuf,
+    root: std::path::PathBuf,
     name: String,
     in_memory_f9: bool,
 }
 
 pub struct GsUpdate {
-    dir: std::path::PathBuf,
+    root: std::path::PathBuf,
+    container_name: String,
     display_name: Option<String>,
     writes: Vec<(String, Vec<u8>)>,
     deletes: Vec<String>,
@@ -998,87 +999,16 @@ unsafe fn cstr_opt(p: *const c_char) -> Option<String> {
     Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
-fn gs_root_dir() -> std::path::PathBuf {
-    if let Some(staged) = crate::diag_f9_replay::staged_save_dir() {
-        let _ = std::fs::create_dir_all(staged);
-        return staged.clone();
-    }
-    let p = std::env::var("GTA6_SAVE_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::pc_platform::build_dir().join("saves").join("xgamesave"));
-    let _ = std::fs::create_dir_all(&p);
-    p
+pub(crate) fn gs_root_dir() -> std::path::PathBuf {
+    gs_root_dir_7952()
 }
 
-fn gs_container_stats(dir: &std::path::Path) -> (String, u32, u64, i64) {
-    let display = std::fs::read_to_string(dir.join(".display_name"))
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            dir.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
-    let mut count = 0u32;
-    let mut total = 0u64;
-    let mut latest = 0i64;
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let fname = ent.file_name().to_string_lossy().into_owned();
-            if fname.starts_with('.') {
-                continue;
-            }
-            if let Ok(meta) = ent.metadata() {
-                if meta.is_file() {
-                    count += 1;
-                    total += meta.len();
-                    if let Ok(mod_t) = meta.modified() {
-                        if let Ok(d) = mod_t.duration_since(std::time::UNIX_EPOCH) {
-                            latest = latest.max(d.as_secs() as i64);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (display, count, total, latest)
-}
-
-fn gs_read_blobs_from_disk(
-    dir: &std::path::Path,
+fn gs_read_blobs_for_container(
+    cont: &GsContainer,
     blob_names: *const *const c_char,
     count_in: u32,
 ) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
-    let mut out = Vec::new();
-    if !blob_names.is_null() && count_in > 0 {
-        for i in 0..(count_in as usize) {
-            let p = unsafe { *blob_names.add(i) };
-            let Some(name) = (unsafe { cstr_opt(p) }) else {
-                continue;
-            };
-            let path = dir.join(gs_sanitize(&name));
-            match std::fs::read(&path) {
-                Ok(bytes) => out.push((name, bytes)),
-                Err(_) => return Err(E_GS_BLOB_NOT_FOUND),
-            }
-        }
-    } else if let Ok(rd) = std::fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let fname = ent.file_name().to_string_lossy().into_owned();
-            if fname.starts_with('.') {
-                continue;
-            }
-            if let Ok(bytes) = std::fs::read(ent.path()) {
-                out.push((fname, bytes));
-            }
-        }
-    }
-    if out.is_empty() {
-        return Err(E_GS_BLOB_NOT_FOUND);
-    }
-    Ok(out)
+    gs_read_blobs_7952(&cont.root, &cont.name, blob_names, count_in)
 }
 
 fn gs_packed_size(blobs: &[(String, Vec<u8>)]) -> usize {
@@ -1130,47 +1060,7 @@ fn gs_pack_into_buffer(
 }
 
 fn gs_commit_update(u: &mut GsUpdate) -> HRESULT {
-    if u.in_memory_f9 {
-        let mut st = f9_ram_capture_state().lock();
-        if st.armed {
-            for (name, bytes) in u.writes.drain(..) {
-                if name == "Save Game Data" {
-                    st.save_data = Some(bytes);
-                } else if name == "Save Game Header" {
-                    st.save_hdr = Some(bytes);
-                }
-            }
-        } else {
-            u.writes.clear();
-        }
-        u.deletes.clear();
-        return S_OK;
-    }
-    if let Err(e) = std::fs::create_dir_all(&u.dir) {
-        pc_log!("PC Save commit mkdir failed ({}): {e}", u.dir.display());
-        return E_INVALIDARG;
-    }
-    if let Some(ref dn) = u.display_name {
-        let _ = std::fs::write(u.dir.join(".display_name"), dn.as_bytes());
-    }
-    for del in u.deletes.drain(..) {
-        let _ = std::fs::remove_file(u.dir.join(gs_sanitize(&del)));
-    }
-    for (name, bytes) in u.writes.drain(..) {
-        let path = u.dir.join(gs_sanitize(&name));
-        let tmp = u.dir.join(format!(".tmp_{}", gs_sanitize(&name)));
-        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &path)) {
-            pc_log!("PC Save write failed ({}): {e}", path.display());
-            return E_INVALIDARG;
-        }
-        pc_log!(
-            "PC Save wrote {}/{} ({} bytes)",
-            u.dir.file_name().unwrap_or_default().to_string_lossy(),
-            name,
-            bytes.len()
-        );
-    }
-    S_OK
+    gs_commit_update_7952(u)
 }
 
 #[unsafe(no_mangle)]
@@ -1262,21 +1152,7 @@ pub extern "system" fn gta6_pc_gs_del_container_async(
     if n == "SARC0000" && f9_is_ram_capture_armed() {
         return finish_async_block(block, S_OK, Vec::new());
     }
-    let dir = unsafe { &(*prov).root }.join(gs_sanitize(&n));
-    let hr = if dir.exists() {
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {
-                pc_log!("PC Save delete container({n})");
-                S_OK
-            }
-            Err(e) => {
-                pc_log!("PC Save delete container({n}) failed: {e}");
-                E_INVALIDARG
-            }
-        }
-    } else {
-        S_OK
-    };
+    let hr = gs_delete_container_7952(unsafe { &(*prov).root }, &n);
     finish_async_block(block, hr, Vec::new())
 }
 
@@ -1307,27 +1183,8 @@ fn gs_enum_containers_impl(
         return E_INVALIDARG;
     };
     let root = unsafe { &(*prov).root };
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return S_OK;
-    };
-    for ent in rd.flatten() {
-        let Ok(ft) = ent.file_type() else { continue };
-        if !ft.is_dir() {
-            continue;
-        }
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        if let Some(ref pfx) = prefix {
-            if !pfx.is_empty() && !name.starts_with(pfx.as_str()) {
-                continue;
-            }
-        }
-        let (display, blob_count, total_size, last_mod) = gs_container_stats(&ent.path());
-        if blob_count == 0 {
-            continue;
-        }
+    let entries = gs_collect_containers_7952(root, prefix.as_deref());
+    for (name, display, blob_count, total_size, last_mod) in entries {
         let Ok(c_name) = std::ffi::CString::new(name) else {
             continue;
         };
@@ -1382,12 +1239,12 @@ pub extern "system" fn gta6_pc_gs_create_container(
     let Some(n) = (unsafe { cstr_opt(name) }) else {
         return E_INVALIDARG;
     };
-    let dir = unsafe { &(*prov).root }.join(gs_sanitize(&n));
+    let root = unsafe { &(*prov).root }.clone();
     let in_memory_f9 = n == "SARC0000" && f9_is_ram_capture_armed();
     put(
         out,
         Box::into_raw(Box::new(GsContainer {
-            dir,
+            root,
             name: n,
             in_memory_f9,
         })),
@@ -1415,30 +1272,14 @@ pub extern "system" fn gta6_pc_gs_enum_blobs_by_name(
         return E_INVALIDARG;
     };
     let pfx_opt = unsafe { cstr_opt(prefix) };
-    let dir = unsafe { &(*cont).dir };
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return S_OK;
-    };
-    for ent in rd.flatten() {
-        let fname = ent.file_name().to_string_lossy().into_owned();
-        if fname.starts_with('.') {
-            continue;
-        }
-        if let Some(ref pfx) = pfx_opt {
-            if !pfx.is_empty() && !fname.starts_with(pfx.as_str()) {
-                continue;
-            }
-        }
-        let Ok(meta) = ent.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let Ok(c_name) = std::ffi::CString::new(fname) else {
+    let c = unsafe { &*cont };
+    for (bname, bsize) in gs_list_blobs_7952(&c.root, &c.name, pfx_opt.as_deref()) {
+        let Ok(c_name) = std::ffi::CString::new(bname) else {
             continue;
         };
         let info = XGameSaveBlobInfo {
             name: c_name.as_ptr(),
-            size: meta.len() as u32,
+            size: bsize,
             _pad: 0,
         };
         if !cb_fn(&info, ctx) {
@@ -1460,8 +1301,8 @@ pub extern "system" fn gta6_pc_gs_read_blob_sync(
         return E_INVALIDARG;
     }
     let count_in = unsafe { *count_of_blobs };
-    let dir = unsafe { &(*cont).dir };
-    match gs_read_blobs_from_disk(dir, blob_names, count_in) {
+    let c = unsafe { &*cont };
+    match gs_read_blobs_for_container(c, blob_names, count_in) {
         Ok(blobs) => gs_pack_into_buffer(&blobs, blobs_size, blob_data, count_of_blobs),
         Err(hr) => {
             unsafe { *count_of_blobs = 0 };
@@ -1480,8 +1321,8 @@ pub extern "system" fn gta6_pc_gs_read_blob_async(
     if cont.is_null() || block.is_null() {
         return E_INVALIDARG;
     }
-    let dir = unsafe { &(*cont).dir };
-    match gs_read_blobs_from_disk(dir, blob_names, count_of_blobs) {
+    let c = unsafe { &*cont };
+    match gs_read_blobs_for_container(c, blob_names, count_of_blobs) {
         Ok(blobs) => {
             let sz = gs_packed_size(&blobs);
             gs_read_cache().lock().insert(block as usize, blobs);
@@ -1522,7 +1363,8 @@ pub extern "system" fn gta6_pc_gs_create_update(
     let c = unsafe { &*cont };
     let dn = unsafe { cstr_opt(display_name) }.or_else(|| Some(c.name.clone()));
     let u = Box::new(GsUpdate {
-        dir: c.dir.clone(),
+        root: c.root.clone(),
+        container_name: c.name.clone(),
         display_name: dn,
         writes: Vec::new(),
         deletes: Vec::new(),
@@ -1580,5 +1422,824 @@ pub extern "system" fn gta6_pc_gs_submit_update_result(block: *mut AsyncBlock) -
     match async_results().lock().remove(&(block as usize)) {
         Some((hr, _)) => hr,
         None => E_INVALIDARG,
+    }
+}
+
+// =============================================================================
+// 5. Unified 7952987A Atomic Versioned Save Storage Engine (Clean-Room Native)
+// =============================================================================
+
+const GS_7952_TITLE_ID: &str = "7952987A";
+const GS_7952_USER_SUB: &str = "0009000000000001";
+const GS_7952_SCID_SUB: &str = "00000000-0000-0000-0000-00007952987a";
+
+static GS_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+fn gs_io_lock() -> &'static Mutex<()> {
+    GS_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[inline]
+pub(crate) fn gs_fnv1a_64(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn gs_7952_container_folder_name(name: &str) -> String {
+    let mut safe = String::with_capacity(name.len());
+    for &b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            safe.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut safe, "%{b:02X}");
+        }
+    }
+    if safe.len() > 100 {
+        safe.truncate(100);
+    }
+    format!("{safe}~{:016x}", gs_fnv1a_64(name))
+}
+
+fn gs_7952_encode_manifest(name: &str, display: &str, blobs: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let eff_disp = if display.is_empty() { name } else { display };
+    for s in [name, eff_disp]
+        .into_iter()
+        .chain(blobs.iter().map(String::as_str))
+    {
+        let bs = s.as_bytes();
+        out.extend_from_slice(&(bs.len() as u32).to_le_bytes());
+        out.extend_from_slice(bs);
+    }
+    out
+}
+
+fn gs_7952_parse_manifest(bytes: &[u8]) -> Option<(String, String, Vec<String>)> {
+    let mut off = 0usize;
+    let mut items = Vec::new();
+    while off < bytes.len() {
+        if off + 4 > bytes.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?) as usize;
+        off += 4;
+        if len > 4096 || off + len > bytes.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&bytes[off..off + len]).ok()?.to_owned();
+        off += len;
+        items.push(s);
+        if items.len() > 512 {
+            return None;
+        }
+    }
+    if items.len() < 2 || items[0].is_empty() {
+        return None;
+    }
+    let name = items.remove(0);
+    let mut display = items.remove(0);
+    if display.is_empty() {
+        display = name.clone();
+    }
+    Some((name, display, items))
+}
+
+fn gs_parse_version_dir_num(name: &str) -> Option<u64> {
+    let rest = name
+        .strip_prefix('v')
+        .or_else(|| name.strip_prefix('V'))?;
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok().filter(|&v| v >= 1)
+}
+
+fn gs_is_tilde_hashed_dir_name(name: &str) -> bool {
+    let Some((_, hex)) = name.rsplit_once('~') else {
+        return false;
+    };
+    hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+struct GsVersion7952 {
+    dir: std::path::PathBuf,
+    name: String,
+    display: String,
+    blobs: Vec<String>,
+}
+
+fn gs_find_latest_version_7952(cdir: &std::path::Path) -> Option<GsVersion7952> {
+    let rd = std::fs::read_dir(cdir).ok()?;
+    let mut committed = Vec::new();
+    for ent in rd.flatten() {
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        let Ok(ft) = ent.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        if let Some(vnum) = gs_parse_version_dir_num(&fname) {
+            committed.push((vnum, ent.path()));
+        } else if fname.ends_with(".new") {
+            let _ = std::fs::remove_dir_all(ent.path());
+        }
+    }
+    committed.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (_vnum, vdir) in committed {
+        let Ok(man_bytes) = std::fs::read(vdir.join("manifest")) else {
+            continue;
+        };
+        let Some((name, display, blobs)) = gs_7952_parse_manifest(&man_bytes) else {
+            continue;
+        };
+        let complete = (0..blobs.len()).all(|i| vdir.join(i.to_string()).is_file());
+        if !complete {
+            continue;
+        }
+        return Some(GsVersion7952 {
+            dir: vdir,
+            name,
+            display,
+            blobs,
+        });
+    }
+    None
+}
+
+fn gs_prune_older_versions_7952(cdir: &std::path::Path, keep_ver: u64) {
+    let Ok(rd) = std::fs::read_dir(cdir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if let Some(vnum) = gs_parse_version_dir_num(&fname) {
+            if vnum < keep_ver {
+                let _ = std::fs::remove_dir_all(ent.path());
+            }
+        }
+    }
+}
+
+fn gs_dir_contains_tilde_containers(dir: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        if ent.file_type().is_ok_and(|t| t.is_dir()) {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if gs_is_tilde_hashed_dir_name(&name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn gs_dir_contains_legacy_plain_containers(dir: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        if !ent.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let sub = ent.path();
+        if sub.join("Save Game Data").is_file() || sub.join("Save Game Header").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn gs_append_7952_container_tail(base: &std::path::Path) -> std::path::PathBuf {
+    base.join(GS_7952_TITLE_ID)
+        .join("saves")
+        .join(GS_7952_USER_SUB)
+        .join(GS_7952_SCID_SUB)
+}
+
+/// Resolves any user-provided save directory (other launcher root, `data\7952987A`,
+/// `7952987A`, `saves`, `0009000000000001`, `00000000-0000-0000-0000-00007952987a`,
+/// direct container folder, or legacy plain `xgamesave` folder) into the active
+/// container root directory.
+pub(crate) fn gs_resolve_save_root_7952(raw: &std::path::Path) -> std::path::PathBuf {
+    let leaf = raw
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if leaf == GS_7952_SCID_SUB {
+        return raw.to_path_buf();
+    }
+    if leaf == GS_7952_USER_SUB {
+        return raw.join(GS_7952_SCID_SUB);
+    }
+    let direct_scid = raw.join(GS_7952_SCID_SUB);
+    if direct_scid.is_dir() {
+        return direct_scid;
+    }
+    let direct_user_scid = raw.join(GS_7952_USER_SUB).join(GS_7952_SCID_SUB);
+    if direct_user_scid.is_dir() {
+        return direct_user_scid;
+    }
+    if leaf == "7952987a" {
+        return raw
+            .join("saves")
+            .join(GS_7952_USER_SUB)
+            .join(GS_7952_SCID_SUB);
+    }
+    let saves_user = raw.join("saves").join(GS_7952_USER_SUB);
+    if saves_user.is_dir() {
+        return saves_user.join(GS_7952_SCID_SUB);
+    }
+    for sub in [
+        raw.join(GS_7952_TITLE_ID),
+        raw.join("data").join(GS_7952_TITLE_ID),
+        raw.join("saves").join(GS_7952_TITLE_ID),
+        raw.join("app").join("saves").join(GS_7952_TITLE_ID),
+        raw.join("build").join("saves").join(GS_7952_TITLE_ID),
+    ] {
+        if sub.is_dir() {
+            return sub
+                .join("saves")
+                .join(GS_7952_USER_SUB)
+                .join(GS_7952_SCID_SUB);
+        }
+    }
+    if gs_dir_contains_tilde_containers(raw) || gs_dir_contains_legacy_plain_containers(raw) {
+        return raw.to_path_buf();
+    }
+    if leaf == "xgamesave" {
+        return raw.to_path_buf();
+    }
+    // Brand-new or empty shared directory: initialize standard 7952987A hierarchy
+    gs_append_7952_container_tail(raw)
+}
+
+fn gs_migrate_legacy_xgamesave_if_needed(target_root: &std::path::Path, legacy_xgs: &std::path::Path) {
+    if !legacy_xgs.is_dir() {
+        return;
+    }
+    if gs_dir_contains_tilde_containers(target_root) {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(legacy_xgs) else {
+        return;
+    };
+    let mut migrated = 0usize;
+    for ent in rd.flatten() {
+        if !ent.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let cname = ent.file_name().to_string_lossy().into_owned();
+        if cname.starts_with('.') {
+            continue;
+        }
+        let cpath = ent.path();
+        let display = std::fs::read_to_string(cpath.join(".display_name"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cname.clone());
+        let mut blobs = Vec::new();
+        if let Ok(brd) = std::fs::read_dir(&cpath) {
+            for bent in brd.flatten() {
+                if !bent.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let bname = bent.file_name().to_string_lossy().into_owned();
+                if bname.starts_with('.') {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(bent.path()) {
+                    blobs.push((bname, bytes));
+                }
+            }
+        }
+        if blobs.is_empty() {
+            continue;
+        }
+        blobs.sort_by(|a, b| a.0.cmp(&b.0));
+        if gs_write_new_version_7952(target_root, &cname, &display, &blobs).is_ok() {
+            migrated += 1;
+        }
+    }
+    if migrated > 0 {
+        pc_log!(
+            "PC Save auto-migrated {} legacy xgamesave container(s) -> {}",
+            migrated,
+            target_root.display()
+        );
+    }
+}
+
+fn gs_root_dir_7952() -> std::path::PathBuf {
+    if let Some(staged) = crate::diag_f9_replay::staged_save_dir() {
+        let _ = std::fs::create_dir_all(staged);
+        return staged.clone();
+    }
+    if let Ok(raw) = std::env::var("GTA6_SAVE_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let resolved = gs_resolve_save_root_7952(std::path::Path::new(trimmed));
+            let _ = std::fs::create_dir_all(&resolved);
+            return resolved;
+        }
+    }
+    let saves_base = crate::pc_platform::build_dir().join("saves");
+    let default_root = gs_append_7952_container_tail(&saves_base);
+    let _ = std::fs::create_dir_all(&default_root);
+    let _g = gs_io_lock().lock();
+    gs_migrate_legacy_xgamesave_if_needed(&default_root, &saves_base.join("xgamesave"));
+    default_root
+}
+
+fn gs_write_new_version_7952(
+    root: &std::path::Path,
+    container_name: &str,
+    display_name: &str,
+    blobs: &[(String, Vec<u8>)],
+) -> std::io::Result<u64> {
+    let cdir = root.join(gs_7952_container_folder_name(container_name));
+    std::fs::create_dir_all(&cdir)?;
+    let mut prev_highest = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&cdir) {
+        for ent in rd.flatten() {
+            if let Some(vnum) = gs_parse_version_dir_num(&ent.file_name().to_string_lossy()) {
+                prev_highest = prev_highest.max(vnum);
+            }
+        }
+    }
+    let next_ver = prev_highest + 1;
+    let stage = cdir.join(format!("v{next_ver}.new"));
+    let final_dir = cdir.join(format!("v{next_ver}"));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage)?;
+
+    let blob_names: Vec<String> = blobs.iter().map(|(n, _)| n.clone()).collect();
+    let man_bytes = gs_7952_encode_manifest(container_name, display_name, &blob_names);
+    std::fs::write(stage.join("manifest"), &man_bytes)?;
+    for (i, (_, bytes)) in blobs.iter().enumerate() {
+        std::fs::write(stage.join(i.to_string()), bytes)?;
+    }
+    std::fs::rename(&stage, &final_dir)?;
+    gs_prune_older_versions_7952(&cdir, next_ver);
+    Ok(next_ver)
+}
+
+fn gs_read_legacy_plain_container_blobs(
+    legacy_dir: &std::path::Path,
+) -> Option<(String, Vec<(String, Vec<u8>)>)> {
+    if !legacy_dir.is_dir() {
+        return None;
+    }
+    let display = std::fs::read_to_string(legacy_dir.join(".display_name"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            legacy_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+    let mut blobs = Vec::new();
+    let rd = std::fs::read_dir(legacy_dir).ok()?;
+    for ent in rd.flatten() {
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') {
+            continue;
+        }
+        if ent.file_type().is_ok_and(|t| t.is_file()) {
+            if let Ok(bytes) = std::fs::read(ent.path()) {
+                blobs.push((fname, bytes));
+            }
+        }
+    }
+    if blobs.is_empty() {
+        return None;
+    }
+    Some((display, blobs))
+}
+
+fn gs_collect_containers_7952(
+    root: &std::path::Path,
+    prefix: Option<&str>,
+) -> Vec<(String, String, u32, u64, i64)> {
+    let _g = gs_io_lock().lock();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen_lower = std::collections::HashSet::<String>::new();
+    let mut legacy_dirs = Vec::new();
+
+    for ent in rd.flatten() {
+        if !ent.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') {
+            continue;
+        }
+        let path = ent.path();
+        if let Some(ver) = gs_find_latest_version_7952(&path) {
+            if ver.blobs.is_empty() {
+                continue;
+            }
+            if let Some(pfx) = prefix {
+                if !pfx.is_empty() && !ver.name.starts_with(pfx) {
+                    continue;
+                }
+            }
+            let mut total = 0u64;
+            let mut latest = 0i64;
+            for i in 0..ver.blobs.len() {
+                if let Ok(meta) = std::fs::metadata(ver.dir.join(i.to_string())) {
+                    total += meta.len();
+                    if let Ok(mt) = meta.modified() {
+                        if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
+                            latest = latest.max(d.as_secs() as i64);
+                        }
+                    }
+                }
+            }
+            seen_lower.insert(ver.name.to_ascii_lowercase());
+            out.push((ver.name, ver.display, ver.blobs.len() as u32, total, latest));
+        } else if !gs_is_tilde_hashed_dir_name(&fname) {
+            legacy_dirs.push((fname, path));
+        }
+    }
+
+    // Fallback: also enumerate any legacy plain containers not yet in 7952987A (e.g. F9 replay / bench)
+    for (fname, path) in legacy_dirs {
+        if seen_lower.contains(&fname.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(pfx) = prefix {
+            if !pfx.is_empty() && !fname.starts_with(pfx) {
+                continue;
+            }
+        }
+        let display = std::fs::read_to_string(path.join(".display_name"))
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fname.clone());
+        let mut count = 0u32;
+        let mut total = 0u64;
+        let mut latest = 0i64;
+        if let Ok(brd) = std::fs::read_dir(&path) {
+            for bent in brd.flatten() {
+                let bn = bent.file_name().to_string_lossy().into_owned();
+                if bn.starts_with('.') {
+                    continue;
+                }
+                if let Ok(meta) = bent.metadata() {
+                    if meta.is_file() {
+                        count += 1;
+                        total += meta.len();
+                        if let Ok(mt) = meta.modified() {
+                            if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
+                                latest = latest.max(d.as_secs() as i64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if count > 0 {
+            out.push((fname, display, count, total, latest));
+        }
+    }
+    out
+}
+
+fn gs_list_blobs_7952(
+    root: &std::path::Path,
+    container_name: &str,
+    prefix: Option<&str>,
+) -> Vec<(String, u32)> {
+    let _g = gs_io_lock().lock();
+    let cdir = root.join(gs_7952_container_folder_name(container_name));
+    if let Some(ver) = gs_find_latest_version_7952(&cdir) {
+        let mut out = Vec::new();
+        for (i, bname) in ver.blobs.iter().enumerate() {
+            if let Some(pfx) = prefix {
+                if !pfx.is_empty() && !bname.starts_with(pfx) {
+                    continue;
+                }
+            }
+            if let Ok(meta) = std::fs::metadata(ver.dir.join(i.to_string())) {
+                out.push((bname.clone(), meta.len() as u32));
+            }
+        }
+        return out;
+    }
+    // Fallback for legacy plain container (e.g. F9 replay staged dir)
+    let legacy = root.join(gs_sanitize(container_name));
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&legacy) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') {
+                continue;
+            }
+            if let Some(pfx) = prefix {
+                if !pfx.is_empty() && !fname.starts_with(pfx) {
+                    continue;
+                }
+            }
+            if let Ok(meta) = ent.metadata() {
+                if meta.is_file() {
+                    out.push((fname, meta.len() as u32));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn gs_read_blobs_7952(
+    root: &std::path::Path,
+    container_name: &str,
+    blob_names: *const *const c_char,
+    count_in: u32,
+) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    let _g = gs_io_lock().lock();
+    let cdir = root.join(gs_7952_container_folder_name(container_name));
+    let mut requested = Vec::new();
+    if !blob_names.is_null() && count_in > 0 {
+        for i in 0..(count_in as usize) {
+            let p = unsafe { *blob_names.add(i) };
+            if let Some(name) = unsafe { cstr_opt(p) } {
+                requested.push(name);
+            }
+        }
+    }
+
+    if let Some(ver) = gs_find_latest_version_7952(&cdir) {
+        let mut out = Vec::new();
+        if !requested.is_empty() {
+            for req in requested {
+                let idx = ver
+                    .blobs
+                    .iter()
+                    .position(|b| b == &req || b.eq_ignore_ascii_case(&req));
+                let Some(i) = idx else {
+                    return Err(E_GS_BLOB_NOT_FOUND);
+                };
+                match std::fs::read(ver.dir.join(i.to_string())) {
+                    Ok(bytes) => out.push((req, bytes)),
+                    Err(_) => return Err(E_GS_BLOB_NOT_FOUND),
+                }
+            }
+        } else {
+            for (i, bname) in ver.blobs.iter().enumerate() {
+                if let Ok(bytes) = std::fs::read(ver.dir.join(i.to_string())) {
+                    out.push((bname.clone(), bytes));
+                }
+            }
+        }
+        return if out.is_empty() {
+            Err(E_GS_BLOB_NOT_FOUND)
+        } else {
+            Ok(out)
+        };
+    }
+
+    // Legacy plain container fallback (F9 replay / bench temp dir)
+    let legacy = root.join(gs_sanitize(container_name));
+    let mut out = Vec::new();
+    if !requested.is_empty() {
+        for req in requested {
+            let path = legacy.join(gs_sanitize(&req));
+            match std::fs::read(&path) {
+                Ok(bytes) => out.push((req, bytes)),
+                Err(_) => return Err(E_GS_BLOB_NOT_FOUND),
+            }
+        }
+    } else if let Ok(rd) = std::fs::read_dir(&legacy) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.') {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(ent.path()) {
+                out.push((fname, bytes));
+            }
+        }
+    }
+    if out.is_empty() {
+        Err(E_GS_BLOB_NOT_FOUND)
+    } else {
+        Ok(out)
+    }
+}
+
+fn gs_commit_update_7952(u: &mut GsUpdate) -> HRESULT {
+    if u.in_memory_f9 {
+        let mut st = f9_ram_capture_state().lock();
+        if st.armed {
+            for (name, bytes) in u.writes.drain(..) {
+                if name == "Save Game Data" {
+                    st.save_data = Some(bytes);
+                } else if name == "Save Game Header" {
+                    st.save_hdr = Some(bytes);
+                }
+            }
+        } else {
+            u.writes.clear();
+        }
+        u.deletes.clear();
+        return S_OK;
+    }
+
+    let _g = gs_io_lock().lock();
+    let cdir = u.root.join(gs_7952_container_folder_name(&u.container_name));
+    let mut blob_map = std::collections::BTreeMap::<String, Vec<u8>>::new();
+    let mut prev_display = u.container_name.clone();
+
+    if let Some(ver) = gs_find_latest_version_7952(&cdir) {
+        prev_display = ver.display;
+        for (i, bname) in ver.blobs.iter().enumerate() {
+            if let Ok(bytes) = std::fs::read(ver.dir.join(i.to_string())) {
+                blob_map.insert(bname.clone(), bytes);
+            }
+        }
+    } else if let Some((ldisp, lblobs)) =
+        gs_read_legacy_plain_container_blobs(&u.root.join(gs_sanitize(&u.container_name)))
+    {
+        prev_display = ldisp;
+        for (bn, bytes) in lblobs {
+            blob_map.insert(bn, bytes);
+        }
+    }
+
+    for del in u.deletes.drain(..) {
+        blob_map.remove(&del);
+    }
+    for (name, bytes) in u.writes.drain(..) {
+        blob_map.insert(name, bytes);
+    }
+
+    let display = u
+        .display_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&prev_display)
+        .to_owned();
+    let blobs_vec: Vec<(String, Vec<u8>)> = blob_map.into_iter().collect();
+    let total_bytes: usize = blobs_vec.iter().map(|(_, b)| b.len()).sum();
+
+    match gs_write_new_version_7952(&u.root, &u.container_name, &display, &blobs_vec) {
+        Ok(ver_num) => {
+            pc_log!(
+                "PC Save wrote 7952987A {}/v{} ({} blobs, {} bytes)",
+                u.container_name,
+                ver_num,
+                blobs_vec.len(),
+                total_bytes
+            );
+            S_OK
+        }
+        Err(e) => {
+            pc_log!(
+                "PC Save 7952987A commit failed ({}): {e}",
+                u.container_name
+            );
+            E_INVALIDARG
+        }
+    }
+}
+
+fn gs_delete_container_7952(root: &std::path::Path, name: &str) -> HRESULT {
+    let _g = gs_io_lock().lock();
+    let mut hr = S_OK;
+    for dir in [
+        root.join(gs_7952_container_folder_name(name)),
+        root.join(gs_sanitize(name)),
+    ] {
+        if dir.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                pc_log!("PC Save delete container({name}) failed ({}): {e}", dir.display());
+                hr = E_INVALIDARG;
+            } else {
+                pc_log!("PC Save delete container({name}) -> {}", dir.display());
+            }
+        }
+    }
+    hr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gs_7952_fnv1a_container_hashes_match_ecosystem_standard() {
+        assert_eq!(
+            gs_7952_container_folder_name("SARC0000"),
+            "SARC0000~f3a9b4e1a0576c96"
+        );
+        assert_eq!(
+            gs_7952_container_folder_name("Player"),
+            "Player~333dc56ddffd8ea0"
+        );
+        assert_eq!(
+            gs_7952_container_folder_name("SettingsProfileSettings"),
+            "SettingsProfileSettings~0b4e25fca06268d0"
+        );
+    }
+
+    #[test]
+    fn gs_7952_manifest_roundtrip_and_atomic_v1_v2_commit_read_delete() {
+        let root = std::env::temp_dir().join(format!(
+            "snap_gs7952_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let dat1 = vec![0x11u8; 2048];
+        let hdr1 = vec![0x22u8; 296];
+        let dat2 = vec![0x33u8; 4096];
+
+        // Commit v1
+        let mut u1 = GsUpdate {
+            root: root.clone(),
+            container_name: "SARC0000".to_owned(),
+            display_name: Some("Slot 0".to_owned()),
+            writes: vec![
+                ("Save Game Data".to_owned(), dat1.clone()),
+                ("Save Game Header".to_owned(), hdr1.clone()),
+            ],
+            deletes: Vec::new(),
+            in_memory_f9: false,
+        };
+        assert_eq!(gs_commit_update_7952(&mut u1), S_OK);
+        let cdir = root.join("SARC0000~f3a9b4e1a0576c96");
+        assert!(cdir.join("v1").join("manifest").is_file());
+        assert!(cdir.join("v1").join("0").is_file());
+        assert!(cdir.join("v1").join("1").is_file());
+
+        // Commit v2 updating only Save Game Data (Save Game Header preserved, v1 pruned)
+        let mut u2 = GsUpdate {
+            root: root.clone(),
+            container_name: "SARC0000".to_owned(),
+            display_name: None,
+            writes: vec![("Save Game Data".to_owned(), dat2.clone())],
+            deletes: Vec::new(),
+            in_memory_f9: false,
+        };
+        assert_eq!(gs_commit_update_7952(&mut u2), S_OK);
+        assert!(cdir.join("v2").join("manifest").is_file());
+        assert!(!cdir.join("v1").exists());
+
+        let conts = gs_collect_containers_7952(&root, Some("SARC"));
+        assert_eq!(conts.len(), 1);
+        assert_eq!(conts[0].0, "SARC0000");
+        assert_eq!(conts[0].1, "Slot 0");
+        assert_eq!(conts[0].2, 2);
+
+        let blobs = gs_read_blobs_7952(&root, "SARC0000", std::ptr::null(), 0).unwrap();
+        assert_eq!(blobs.len(), 2);
+        assert_eq!(blobs[0], ("Save Game Data".to_owned(), dat2));
+        assert_eq!(blobs[1], ("Save Game Header".to_owned(), hdr1));
+
+        assert_eq!(gs_delete_container_7952(&root, "SARC0000"), S_OK);
+        assert!(!cdir.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gs_7952_auto_migrates_legacy_xgamesave_and_resolves_any_launcher_root() {
+        let base = std::env::temp_dir().join(format!(
+            "snap_gs7952_mig_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy_xgs = base.join("xgamesave");
+        std::fs::create_dir_all(legacy_xgs.join("SARC0015")).unwrap();
+        std::fs::write(legacy_xgs.join("SARC0015").join("Save Game Data"), b"LEGACY_SAVE").unwrap();
+        std::fs::write(legacy_xgs.join("SARC0015").join("Save Game Header"), vec![0xAAu8; 296]).unwrap();
+
+        let target_7952 = gs_append_7952_container_tail(&base);
+        std::fs::create_dir_all(&target_7952).unwrap();
+        gs_migrate_legacy_xgamesave_if_needed(&target_7952, &legacy_xgs);
+
+        // Migrated into 7952987A AND original legacy xgamesave left intact
+        assert!(legacy_xgs.join("SARC0015").join("Save Game Data").is_file());
+        let blobs = gs_read_blobs_7952(&target_7952, "SARC0015", std::ptr::null(), 0).unwrap();
+        assert_eq!(blobs[0].1, b"LEGACY_SAVE");
+
+        // Resolve from any ancestor depth (base -> 7952987A -> saves -> 0009... -> 0000...7952987a)
+        assert_eq!(gs_resolve_save_root_7952(&base), target_7952);
+        assert_eq!(gs_resolve_save_root_7952(&base.join("7952987A")), target_7952);
+        assert_eq!(gs_resolve_save_root_7952(&target_7952), target_7952);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

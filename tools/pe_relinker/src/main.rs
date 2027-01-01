@@ -9579,6 +9579,24 @@ const FN_PATCH_TABLE: &[FnPatchSpec] = &[
             symbol: "gta6_pc_movie_audio_lookup",
         },
     },
+    // Native PC fix in `CViewport::PropagateCamFrame` (`0x00874e80`):
+    // Skip the console-era rotation-only `prevCamMtx` slerp clamp (`0x00874f7d..0x008752d4` +
+    // `0x00875600..0x00875965`, tunable `0x2f93c366` = `330.0 deg/s` at `[0x092c7668]`).
+    // That block clamped ONLY the 3x3 rotation of `prevCamMtx` (`[rsi+0x830..0x850]`) while leaving
+    // `prevCamMtx.pos` (`[rsi+0x860]`) unclamped, breaking orbit rotation/translation cancellation on
+    // fast PC mouse turns (>330 deg/s) and feeding `-470..-509 px` bogus motion vectors on the
+    // stationary player character into GBuffer RT4 -> Motion Blur, FSR 4, DLSS, XeSS, TAA2, FSR FG,
+    // XeFG, DLSS-G, RTGI, and RT Shadows. Replacing `jne 0x008752da` (`0f 85 5d 03 00 00`) with
+    // `jmp 0x008752da; nop` (`e9 5e 03 00 00 90`) preserves first-frame init (`0x00874f55`),
+    // camera-cut reset (`0x00874f5d`), and Xbox's `CMotionBlur::Update` (`0x00ca4873`) behavior
+    // while keeping `prevViewProj` 100% geometrically true.
+    FnPatchSpec {
+        label: "cam_prev_mtx_no_rot_clamp_0x874f77",
+        phase: "Native",
+        rva: 0x0087_4f77,
+        expected: &[0x0f, 0x85, 0x5d, 0x03, 0x00, 0x00],
+        action: PatchAction::RawBytes(&[0xe9, 0x5e, 0x03, 0x00, 0x00, 0x90]),
+    },
 ];
 
 mod agility_exports;

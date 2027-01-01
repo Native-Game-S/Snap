@@ -35,6 +35,8 @@ struct TerrainLodVertexOut
     float4 prevClipMV           : TEXCOORD8;
 };
 
+groupshared uint4 gs_terr_simple;
+
 [NumThreads(128, 1, 1)]
 [OutputTopology("triangle")]
 void MS_VS_TerrainLod_TransformD(
@@ -48,34 +50,25 @@ void MS_VS_TerrainLod_TransformD(
 
     // Single meshletBuf descriptor handle; immediate meshlet decode & MSG_GS_ALLOC_REQ (0 CBV loads beforehand!)
     ByteAddressBuffer meshletBuf = ms_raw_srv(table1Bytes, 64u);
-    uint meshletIdx;
-    if ((drawFlags & 0x10000000u) != 0u)
+    if (gtid == 0u)
     {
-        uint rawSlot = drawFlags & 1023u;
-        Buffer<float4> indBuf = ms_bindless_typed_f4(rawSlot);
-        uint elemIdx = ((drawFlags >> 6) & 0x1FFFF0u) + gid.x;
-        meshletIdx = WaveReadLaneFirst(asuint(indBuf.Load(elemIdx).x)) & 0xFFFFu;
+        uint dummyInst = 0u;
+        gs_terr_simple = ms_decode_meshlet_simple_lane0(meshletBuf, gid.x, drawFlags, false, dummyInst);
     }
-    else
-    {
-        uint numMeshlets = meshletBuf.Load(0u) & 0x1FFFFu;
-        meshletIdx = (gid.x < numMeshlets) ? gid.x : 0u;
-    }
+    GroupMemoryBarrierWithGroupSync();
 
-    uint2 ml01 = meshletBuf.Load2((meshletIdx << 4) | 12u);
-    uint vertCount = (ml01.x & 127u) + 1u;
-    uint primCount = ((ml01.x >> 7) & 127u) + 1u;
+    uint4 bcast = gs_terr_simple;
+    uint vertByteBase  = bcast.x;
+    uint primStart     = bcast.y;
+    uint primTableBase = bcast.z;
+    uint vertCount     = bcast.w & 0xFFFFu;
+    uint primCount     = bcast.w >> 16;
 
     SetMeshOutputCounts(vertCount, primCount);
-
-    uint2 hdr01 = meshletBuf.Load2(0u);
-    uint primTableBase = ((hdr01.x << 4) & 0x1FFFF0u) | 12u;
 
     // Vertex block BEFORE primitive block (avoids s_wait_expcnt stall before vertex fetches!)
     if (gtid < vertCount)
     {
-        uint vertStart = (ml01.y & 0xFFFFu) | ((ml01.x << 2) & 0x10000u);
-        uint vertByteBase = primTableBase + (hdr01.y << 2) + (vertStart << 1);
         uint vIdx = ms_load_vertex_index(meshletBuf, vertByteBase, gtid);
 
         uint posDesc    = g_geom.Load(0u);
@@ -163,7 +156,6 @@ void MS_VS_TerrainLod_TransformD(
     // Primitive block LAST (export prim + s_wait_expcnt hides behind final barrier!)
     if (gtid < primCount)
     {
-        uint primStart = (ml01.y >> 16) | ((ml01.x << 1) & 0x10000u);
         outTris[gtid] = ms_load_tri_indices(meshletBuf, primTableBase, primStart, gtid, 0u, vertCount);
     }
 }

@@ -324,7 +324,7 @@ inline float3 nv_grass_eval_terrain_normal(
 
     if (needHi)
     {
-        Texture2D<float4> hiTex = nv_fol_bindless_tex2d(hiSlot);
+        Texture2D<float4> hiTex = nv_fol_bindless_tex2d_nu(hiSlot);
         float2 sHi = hiTex.SampleLevel(samp65, foundUV, 0.0f).xy;
         float hx = sHi.x * 2.0f - 1.0f;
         float hy = -2.0f * sHi.y + 1.0f; // hiRes inverted Y sign (exact match to oracle)
@@ -333,7 +333,7 @@ inline float3 nv_grass_eval_terrain_normal(
     }
     if (needLo)
     {
-        Texture2D<float4> loTex = nv_fol_bindless_tex2d(loSlot);
+        Texture2D<float4> loTex = nv_fol_bindless_tex2d_nu(loSlot);
         float2 sLo = loTex.SampleLevel(samp65, foundUV, 0.0f).xy;
         float lx = sLo.x * 2.0f - 1.0f;
         float ly = sLo.y * 2.0f - 1.0f; // loRes positive Y sign (exact match to oracle)

@@ -2666,16 +2666,53 @@ unsafe fn client_screen_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Opti
 /// Tracks whether `SetCursor(NULL)` has already been applied while captured in `HTCLIENT`,
 /// avoiding redundant Win32 `SetCursor(NULL)` transitions on every high-rate `WM_SETCURSOR`.
 static CURSOR_NULL_APPLIED: AtomicBool = AtomicBool::new(false);
+static NON_INTERACTIVE_DESKTOP_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Applies or releases Win32 mouse capture (`ClipCursor` + paired `ShowCursor` + `SetCursor`)
-/// strictly on the window thread (`ENGINE_WND_TID`). Emits `[KBM] capture=... cursor=...` ONLY
-/// on state changes (zero per-frame log spam).
+/// strictly on the window thread (`ENGINE_WND_TID`). Skips all cursor manipulation when the
+/// thread is running on a non-interactive/hidden desktop (e.g. `WinSta0\gta6-bench`) because
+/// Win32 `ClipCursor` is shared across `WinSta0` and would lock the user's `Default` desktop cursor.
+/// Emits `[KBM] capture=... cursor=...` ONLY on state changes (zero per-frame log spam).
 unsafe fn apply_mouse_capture_on_wnd_thread(
     hwnd: windows_sys::Win32::Foundation::HWND,
     want_capture: bool,
     reason_code: u8,
     force_reclip: bool,
 ) {
+    if !is_thread_on_input_desktop() {
+        let was_captured = MOUSE_CAPTURE_ACTIVE.swap(false, Ordering::AcqRel);
+        CURSOR_NULL_APPLIED.store(false, Ordering::Relaxed);
+        // Only release our own prior clip (e.g. UAC/Win+L while actively captured on Default).
+        // On a hidden desktop (was_captured == false), never call ClipCursor(NULL) either so we
+        // do not interfere with the active foreground application on Default desktop.
+        if was_captured {
+            unsafe { ClipCursor(std::ptr::null()) };
+        }
+        let depth = CURSOR_HIDE_DEPTH.swap(0, Ordering::AcqRel);
+        for _ in 0..depth {
+            unsafe { ShowCursor(1) };
+        }
+        if depth > 0 {
+            let arrow = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) };
+            if !arrow.is_null() {
+                unsafe { SetCursor(arrow) };
+            }
+        }
+        if (want_capture || was_captured)
+            && !NON_INTERACTIVE_DESKTOP_LOGGED.swap(true, Ordering::AcqRel)
+        {
+            LAST_LOGGED_CAPTURE.store(0, Ordering::Release);
+            let (thread_desk, input_desk) = thread_and_input_desktop_names();
+            safety::log_line(&format!(
+                "[KBM] capture=0 cursor=untouched reason=non_interactive_desktop thread='{}' input='{}'",
+                thread_desk.as_deref().unwrap_or("<unknown>"),
+                input_desk.as_deref().unwrap_or("<none>"),
+            ));
+        }
+        return;
+    }
+    NON_INTERACTIVE_DESKTOP_LOGGED.store(false, Ordering::Relaxed);
+
     let client_rc = if want_capture {
         unsafe { client_screen_rect(hwnd) }
     } else {
@@ -2786,12 +2823,14 @@ unsafe fn apply_mouse_capture_on_wnd_thread(
     }
 }
 
-/// Safe exit cleanup callable from any thread (always releases `ClipCursor(NULL)`, and pairs
-/// `ShowCursor(1)` when invoked on `ENGINE_WND_TID`).
+/// Safe exit cleanup callable from any thread (releases `ClipCursor(NULL)` when we had active
+/// capture or are on the interactive input desktop, and pairs `ShowCursor(1)` on `ENGINE_WND_TID`).
 fn release_mouse_capture_on_exit() {
     let was_captured = MOUSE_CAPTURE_ACTIVE.swap(false, Ordering::AcqRel);
     CURSOR_NULL_APPLIED.store(false, Ordering::Relaxed);
-    unsafe { ClipCursor(std::ptr::null()) };
+    if was_captured || is_thread_on_input_desktop() {
+        unsafe { ClipCursor(std::ptr::null()) };
+    }
     let on_wnd_tid = unsafe { GetCurrentThreadId() } == ENGINE_WND_TID.load(Ordering::Acquire);
     let mut restored = 0i32;
     if on_wnd_tid {
@@ -6750,6 +6789,86 @@ fn notify_platform_mods_shutdown() {
     }
 }
 
+/// Returns true iff `thread_desk` and `input_desk` are both non-empty and match ASCII
+/// case-insensitively (meaning the calling thread's desktop is the active interactive desktop).
+#[inline]
+fn desktop_names_match_interactive(thread_desk: Option<&str>, input_desk: Option<&str>) -> bool {
+    match (thread_desk, input_desk) {
+        (Some(t), Some(i)) if !t.is_empty() && !i.is_empty() => t.eq_ignore_ascii_case(i),
+        _ => false,
+    }
+}
+
+/// Queries `UOI_NAME` for an `HDESK` without closing the handle.
+unsafe fn desktop_name_from_handle(hdesk: *mut c_void) -> Option<String> {
+    const UOI_NAME: i32 = 2;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetUserObjectInformationW(
+            hObj: *mut c_void,
+            nIndex: i32,
+            pvInfo: *mut c_void,
+            nLength: u32,
+            lpnLengthNeeded: *mut u32,
+        ) -> i32;
+    }
+    if hdesk.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    let mut needed: u32 = 0;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            hdesk,
+            UOI_NAME,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * std::mem::size_of::<u16>()) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Returns `(thread_desktop_name, active_input_desktop_name)` for the calling thread.
+/// Never closes the handle returned by `GetThreadDesktop`; always closes `OpenInputDesktop`.
+fn thread_and_input_desktop_names() -> (Option<String>, Option<String>) {
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetThreadDesktop(dwThreadId: u32) -> *mut c_void;
+        fn OpenInputDesktop(dwFlags: u32, fInherit: i32, dwDesiredAccess: u32) -> *mut c_void;
+        fn CloseDesktop(hDesktop: *mut c_void) -> i32;
+    }
+    let thread_name = unsafe {
+        let h_thread = GetThreadDesktop(GetCurrentThreadId());
+        desktop_name_from_handle(h_thread)
+    };
+    let input_name = unsafe {
+        let h_input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if h_input.is_null() {
+            None
+        } else {
+            let name = desktop_name_from_handle(h_input);
+            let _ = CloseDesktop(h_input);
+            name
+        }
+    };
+    (thread_name, input_name)
+}
+
+/// Returns true iff the calling thread's desktop is currently the active interactive input desktop
+/// (`GetThreadDesktop` name == `OpenInputDesktop` name). Processes launched on an isolated
+/// off-screen desktop such as `WinSta0\gta6-bench` return false so Win32 `ClipCursor`
+/// (shared per Window Station `WinSta0`) never locks the user's `Default` desktop cursor.
+fn is_thread_on_input_desktop() -> bool {
+    let (thread_desk, input_desk) = thread_and_input_desktop_names();
+    desktop_names_match_interactive(thread_desk.as_deref(), input_desk.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6858,5 +6977,25 @@ mod tests {
         // Profile enabled + PROF_AUTO_EXIT=0 -> defer ONLY until report_written, then allow SETTLE/ANCHOR exit!
         assert!(should_defer_auto_exit_to_profile(true, false, false, false));
         assert!(!should_defer_auto_exit_to_profile(true, false, false, true));
+    }
+
+    #[test]
+    fn desktop_names_match_interactive_gates_non_interactive_desktops() {
+        assert!(desktop_names_match_interactive(Some("Default"), Some("Default")));
+        assert!(desktop_names_match_interactive(Some("default"), Some("DEFAULT")));
+        assert!(desktop_names_match_interactive(Some("Desktop2"), Some("Desktop2")));
+        assert!(!desktop_names_match_interactive(Some("gta6-bench"), Some("Default")));
+        assert!(!desktop_names_match_interactive(Some("GTA6-BENCH"), Some("default")));
+        assert!(!desktop_names_match_interactive(Some("Default"), None));
+        assert!(!desktop_names_match_interactive(None, Some("Default")));
+        assert!(!desktop_names_match_interactive(Some(""), Some("Default")));
+        assert!(!desktop_names_match_interactive(Some("Default"), Some("")));
+    }
+
+    #[test]
+    fn thread_desktop_query_returns_non_empty_name() {
+        let (thread_desk, _input_desk) = thread_and_input_desktop_names();
+        let name = thread_desk.expect("GetThreadDesktop + UOI_NAME must return a desktop name");
+        assert!(!name.is_empty(), "thread desktop name must be non-empty");
     }
 }

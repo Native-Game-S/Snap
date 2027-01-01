@@ -49,6 +49,9 @@ inline float nv_grass_q16(float x)
     return f16tof32(f32tof16(x));
 }
 
+groupshared uint4 gs_grassHdr;
+groupshared uint4 gs_grassSub[128];
+
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void MS_VS_GrassBatch(
@@ -62,29 +65,74 @@ void MS_VS_GrassBatch(
     uint table2Bytes = g_rage_table_base_bytes.z;
     uint drawFlags   = g_rage_inline_4.z;
 
-    // 1. Meshlet dispatch decode (no-cull indirection path, meshlet table at t1 + 96)
-    NvFolMeshletDispatch disp = nv_fol_decode_meshlet_dispatch_nocull(
-        gtid, gid.x, table0Bytes, table1Bytes, drawFlags, NV_GRASS_T1_MESHLET);
-
-    uint emitV = disp.validCounts ? disp.groupVertCount : 0u;
-    uint emitP = disp.validCounts ? disp.groupPrimCount : 0u;
-    SetMeshOutputCounts(emitV, emitP);
-
-    if (!disp.validCounts)
-        return;
-
-    // 2. Primitive emission first so prim temporaries die before vertex work
+    // 1. Meshlet dispatch decode (top-level packShift == 0u split + 16B LDS broadcast)
     ByteAddressBuffer meshletBuf = nv_fol_raw_srv_byteoff(table1Bytes, NV_GRASS_T1_MESHLET);
-    if (gtid < emitP)
+    uint2 hdr01 = meshletBuf.Load2(0u);
+    uint hdr0 = hdr01.x;
+    uint hdr1 = hdr01.y;
+    uint numMeshlets = hdr0 & 0x1FFFFu;
+    uint primTableBase = ((hdr0 << 4) & 0x1FFFF0u) | 12u;
+    uint vertIndexTableBase = primTableBase + (hdr1 << 2);
+
+    uint packShift = drawFlags >> 29;
+    if (packShift == 0u)
     {
-        tris[gtid] = nv_fol_load_triangle_indices(
-            meshletBuf, disp.primTableBase, disp.primStart,
-            disp.localPrimIdx, disp.primVertOffset, emitV);
+        if (gtid == 0u)
+        {
+            uint4 d0 = nv_fol_decode_meshlet_uniform_nocull_lane0(
+                meshletBuf, gid.x, numMeshlets, vertIndexTableBase);
+            gs_grassSub[0] = d0;
+            gs_grassHdr = uint4(d0.w & 0xFFFFu, d0.w >> 16, 0u, 0u);
+        }
+    }
+    else
+    {
+        uint packed0 = meshletBuf.Load(12u);
+        uint v0 = (packed0 & 127u) + 1u;
+        uint p0 = ((packed0 >> 7) & 127u) + 1u;
+        if (gtid * v0 < 128u)
+        {
+            uint baseInstMeshletIdx = gid.x << packShift;
+            uint totalBatchedCount = 0u;
+            uint4 subDisp = nv_fol_decode_meshlet_packed_nocull_sub(
+                meshletBuf, baseInstMeshletIdx + gtid, table0Bytes, drawFlags,
+                numMeshlets, vertIndexTableBase, 2752u, totalBatchedCount);
+            gs_grassSub[gtid] = subDisp;
+            if (gtid == 0u)
+            {
+                uint endBatch = baseInstMeshletIdx + (1u << packShift);
+                uint activeBatch = ((endBatch < totalBatchedCount) ? endBatch : totalBatchedCount) - baseInstMeshletIdx;
+                gs_grassHdr = uint4(activeBatch * (subDisp.w & 0xFFFFu), activeBatch * (subDisp.w >> 16), v0, p0);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint4 bcastHdr = gs_grassHdr;
+    bool validCounts = (bcastHdr.x != 0u) && (bcastHdr.y != 0u) &&
+                       (bcastHdr.x <= 128u) && (bcastHdr.y <= 128u);
+    uint emitV = validCounts ? bcastHdr.x : 0u;
+    uint emitP = validCounts ? bcastHdr.y : 0u;
+
+    NvFolMeshletDispatch disp = (NvFolMeshletDispatch)0;
+    if (validCounts)
+    {
+        if (packShift == 0u)
+        {
+            disp = nv_fol_unpack_uniform_disp(gs_grassSub[0], gtid, primTableBase);
+        }
+        else
+        {
+            uint localSubIdxV = gtid / bcastHdr.z;
+            uint localSubIdxP = gtid / bcastHdr.w;
+            disp = nv_fol_unpack_packed_sub(
+                gs_grassSub[localSubIdxV], gs_grassSub[localSubIdxP], gtid, emitV, emitP, localSubIdxV, localSubIdxP, primTableBase);
+        }
     }
 
-    if (gtid >= emitV)
-        return;
-
+    GrassVertexOut vOut = (GrassVertexOut)0;
+    if (gtid < emitV)
+    {
     // 3. Batch & Chunk Metadata
     ByteAddressBuffer drawBatchBuf   = nv_fol_raw_srv_byteoff(table1Bytes, NV_GRASS_T1_BATCH);
     ByteAddressBuffer chunkMetaBuf   = nv_fol_raw_srv_byteoff(table0Bytes, 2848u);
@@ -97,11 +145,9 @@ void MS_VS_GrassBatch(
     uint batchTileIdx = chunkMetaBuf.Load(batchIdx * 48u + 24u) >> 16;
     uint tileBaseByte = batchTileIdx * 912u;
 
-    // 4. Vertex Fetch & Immediate UV0 Emission
+    // 4. Vertex Fetch (tex0/tex1/tex2/tex5 assembled AFTER wind loop -> 0 vertex-LDS spill!)
     uint vertIdx = nv_fol_load_vertex_index(meshletBuf, disp.vertByteBase, disp.localVertIdx);
     NvFolGeomHeader geomHdr = nv_fol_load_geom_header();
-
-    verts[gtid].tex5 = nv_fol_decode_uv0(geomHdr, vertIdx);
 
     float3 localPos = nv_fol_decode_quantized_pos(geomHdr, vertIdx);
 
@@ -214,76 +260,15 @@ void MS_VS_GrassBatch(
     }
 #endif
 
-    // 7. Terrain Normal & Immediate Emission of tex0, tex1.xyz, tex2 (frees ~25 VGPRs BEFORE wind!)
-    {
-        ByteAddressBuffer chunkMatBuf = nv_fol_raw_srv_byteoff(table1Bytes, NV_GRASS_T1_CHUNKMAT);
-        RageCBV           camCbv      = nv_fol_cbv_byteoff(table1Bytes, NV_GRASS_T1_CAMCBV);
-
-        float3 camPosRel = chunkMatBuf.Load<float3>(0u)  * baseClumpPos.x
-                         + chunkMatBuf.Load<float3>(16u) * baseClumpPos.y
-                         + chunkMatBuf.Load<float3>(32u) * baseClumpPos.z
-                         + chunkMatBuf.Load<float3>(48u);
-        float3 viewPos   = camCbv.Load<float3>(0u)  * camPosRel.x
-                         + camCbv.Load<float3>(16u) * camPosRel.y
-                         + camCbv.Load<float3>(32u) * camPosRel.z
-                         + camCbv.Load<float3>(48u);
-        float  viewDist  = sqrt(dot(viewPos, viewPos));
-
-        float3 terrainN = nv_grass_eval_terrain_normal(
-            clumpPos, viewDist, tileBaseByte, numTerrainTiles, terrainTileTbl, grassGlobalCbv);
-
-#if NV_GRASS_WIND_MODE == 0
-        float2 mat104 = matCbv.Load<float2>(104u);
-        float  terrainNRemapScale = mat104.x;
-        float  terrainNormalBlend = mat104.y;
-#elif NV_GRASS_WIND_MODE == 1
-        float  terrainNRemapScale = matCbv.Load<float>(188u);
-        float  terrainNormalBlend = matCbv.Load<float>(192u);
-#elif NV_GRASS_WIND_MODE == 2
-        float2 mat104 = matCbv.Load<float2>(104u);
-        float  terrainNRemapScale = mat104.x;
-        float  terrainNormalBlend = mat104.y;
-#else
-        float2 mat164 = matCbv.Load<float2>(164u);
-        float  terrainNRemapScale = mat164.x;
-        float  terrainNormalBlend = mat164.y;
-#endif
-
-        float3 upBlend = nv_grass_safe_normalize3(
-            float3(M2.x + terrainN.x * terrainNormalBlend, M2.y + terrainN.y * terrainNormalBlend, M2.z));
-        float3 frameY = cross(upBlend, M0);
-        float3 frameX = cross(frameY, upBlend);
-
-        float3 worldN = nv_grass_safe_normalize3(localN.x * frameX + localN.y * frameY + localN.z * upBlend);
-        float3 worldT = nv_grass_safe_normalize3(localT.x * frameX + localT.y * frameY + localT.z * upBlend);
-
-        float3 tintFinal  = lerp(float3(1.0f, 1.0f, 1.0f), tintRgb * tintRgb, col2R);
-        float3 blendInstN = nv_grass_safe_normalize3(
-            float3(instN.x + terrainN.x * terrainNormalBlend, instN.y + terrainN.y * terrainNormalBlend, instN.z));
-        float2 octN = nv_grass_oct_encode_unorm(blendInstN);
-
-        verts[gtid].tex0 = uint4(
-            f32tof16(tintFinal.r) | (f32tof16(tintFinal.g) << 16),
-            f32tof16(tintFinal.b) | (f32tof16(instFade) << 16),
-            f32tof16(octN.y)      | (f32tof16(octN.x) << 16),
-            f32tof16(bitanSign) << 16);
-        verts[gtid].tex1.xyz = float3(nv_grass_q16(worldN.x), nv_grass_q16(worldN.y), nv_grass_q16(worldN.z));
-        verts[gtid].tex2 = float4(
-            nv_grass_q16(worldT.x),
-            nv_grass_q16(worldT.y),
-            nv_grass_q16(worldT.z),
-            nv_grass_q16((terrainN.z - 0.5f) * terrainNRemapScale));
-    }
-
-    // 8. Flatten / Cut / Burn Mask Lookup
+    // 7. Flatten / Cut / Burn Mask Lookup (terrain normal & tex0/1/2/5 deferred until AFTER wind loop!)
     NvGrassFlattenResult flatRes = nv_grass_eval_flatten_mask(
         clumpPos, instPos, scaledBladeH, table1Bytes, grassGlobalCbv);
 
+    float windSheenOut = 0.0f;
 #if NV_GRASS_WIND_MODE == 0
     (void)bladeMinH;
     (void)col2G;
     (void)col2B;
-    verts[gtid].tex1.w = 0.0f;
 
     float3 currPos = vertWorld0;
     if (flatRes.isCulled)
@@ -317,19 +302,15 @@ void MS_VS_GrassBatch(
     float  prevClipY = vpP0.y * prevCamRel.x + vpP1.y * prevCamRel.y + vpP2.y * prevCamRel.z + vpP3.y;
     float  prevClipW = vpP0.w * prevCamRel.x + vpP1.w * prevCamRel.y + vpP2.w * prevCamRel.z + vpP3.w;
 
-    verts[gtid].clipDist = (currPos.z < -5000.0f) ? -1.0f : 0.0f;
-    verts[gtid].clipPos  = clipPos;
-    verts[gtid].tex4     = float2((prevClipX * 0.5f) * mvScale.x, (-0.5f * prevClipY) * mvScale.y);
-    verts[gtid].tex6     = currPos;
-    verts[gtid].tex7     = prevClipW;
+    vOut.clipDist = (currPos.z < -5000.0f) ? -1.0f : 0.0f;
+    vOut.clipPos  = clipPos;
+    vOut.tex4     = float2((prevClipX * 0.5f) * mvScale.x, (-0.5f * prevClipY) * mvScale.y);
+    vOut.tex6     = currPos;
+    vOut.tex7     = prevClipW;
 
 #else // NV_GRASS_WIND_MODE == 1, 2, or 3
-#if NV_GRASS_WIND_MODE == 2
-    verts[gtid].tex1.w = 0.0f;
-#endif
-
-    // 9. Strictly Sequential 2-Frame [loop] (frame 0 = curr, frame 1 = prev):
-    //    Single copy of 5-layer wind + flutter + gust bend + trample + flatten!
+    // 8. Strictly Sequential 2-Frame [loop] (only currPosOut + prevTex4/tex7 + windSheenOut live!)
+    float3 currPosOut = float3(0.0f, 0.0f, 0.0f);
     [loop]
     for (uint frame = 0u; frame < 2u; ++frame)
     {
@@ -481,7 +462,7 @@ void MS_VS_GrassBatch(
 #endif
             }
             float windSheen = (windSheenScale * sheenMul) * shT * viewFac;
-            verts[gtid].tex1.w = nv_grass_q16(windSheen);
+            windSheenOut = nv_grass_q16(windSheen);
         }
 #endif // WIND_MODE == 2 vs 1/3
 
@@ -544,17 +525,7 @@ void MS_VS_GrassBatch(
 
         if (!isPrev)
         {
-            precise float3 currCamRel = chunkMatBuf.Load<float3>(0u)  * pos.x
-                                      + chunkMatBuf.Load<float3>(16u) * pos.y
-                                      + chunkMatBuf.Load<float3>(32u) * pos.z
-                                      + chunkMatBuf.Load<float3>(48u);
-            precise float4 clipPos    = camCbv.Load<float4>(352u) * currCamRel.x
-                                      + camCbv.Load<float4>(368u) * currCamRel.y
-                                      + camCbv.Load<float4>(384u) * currCamRel.z
-                                      + camCbv.Load<float4>(400u);
-            verts[gtid].clipDist = (pos.z < -5000.0f) ? -1.0f : 0.0f;
-            verts[gtid].clipPos  = clipPos;
-            verts[gtid].tex6     = pos;
+            currPosOut = pos;
         }
         else
         {
@@ -572,9 +543,107 @@ void MS_VS_GrassBatch(
 
             ByteAddressBuffer mvCbv = nv_fol_raw_srv_byteoff(table1Bytes, NV_GRASS_T1_MV);
             float2 mvScale = mvCbv.Load<float2>(68u);
-            verts[gtid].tex4 = float2((prevClipX * 0.5f) * mvScale.x, (-0.5f * prevClipY) * mvScale.y);
-            verts[gtid].tex7 = prevClipW;
+            vOut.tex4 = float2((prevClipX * 0.5f) * mvScale.x, (-0.5f * prevClipY) * mvScale.y);
+            vOut.tex7 = prevClipW;
         }
     }
+
+    // Project curr frame AFTER loop
+    {
+        ByteAddressBuffer chunkMatBuf = nv_fol_raw_srv_byteoff(table1Bytes, NV_GRASS_T1_CHUNKMAT);
+        RageCBV           camCbv      = nv_fol_cbv_byteoff(table1Bytes, NV_GRASS_T1_CAMCBV);
+        precise float3 currCamRel = chunkMatBuf.Load<float3>(0u)  * currPosOut.x
+                                  + chunkMatBuf.Load<float3>(16u) * currPosOut.y
+                                  + chunkMatBuf.Load<float3>(32u) * currPosOut.z
+                                  + chunkMatBuf.Load<float3>(48u);
+        precise float4 clipPos    = camCbv.Load<float4>(352u) * currCamRel.x
+                                  + camCbv.Load<float4>(368u) * currCamRel.y
+                                  + camCbv.Load<float4>(384u) * currCamRel.z
+                                  + camCbv.Load<float4>(400u);
+        vOut.clipDist = (currPosOut.z < -5000.0f) ? -1.0f : 0.0f;
+        vOut.clipPos  = clipPos;
+        vOut.tex6     = currPosOut;
+    }
 #endif // WIND_MODE != 0
+
+    // 9. Terrain Normal & Final Vertex Output Assembly AFTER wind loop (0 vertex-LDS spill, 1 tight emit BB!)
+    {
+        ByteAddressBuffer chunkMatBuf = nv_fol_raw_srv_byteoff(table1Bytes, NV_GRASS_T1_CHUNKMAT);
+        RageCBV           camCbv      = nv_fol_cbv_byteoff(table1Bytes, NV_GRASS_T1_CAMCBV);
+
+        float3 camPosRel = chunkMatBuf.Load<float3>(0u)  * baseClumpPos.x
+                         + chunkMatBuf.Load<float3>(16u) * baseClumpPos.y
+                         + chunkMatBuf.Load<float3>(32u) * baseClumpPos.z
+                         + chunkMatBuf.Load<float3>(48u);
+        float3 viewPos   = camCbv.Load<float3>(0u)  * camPosRel.x
+                         + camCbv.Load<float3>(16u) * camPosRel.y
+                         + camCbv.Load<float3>(32u) * camPosRel.z
+                         + camCbv.Load<float3>(48u);
+        float  viewDist  = sqrt(dot(viewPos, viewPos));
+
+        float3 terrainN = nv_grass_eval_terrain_normal(
+            clumpPos, viewDist, tileBaseByte, numTerrainTiles, terrainTileTbl, grassGlobalCbv);
+
+#if NV_GRASS_WIND_MODE == 0
+        float2 mat104 = matCbv.Load<float2>(104u);
+        float  terrainNRemapScale = mat104.x;
+        float  terrainNormalBlend = mat104.y;
+#elif NV_GRASS_WIND_MODE == 1
+        float  terrainNRemapScale = matCbv.Load<float>(188u);
+        float  terrainNormalBlend = matCbv.Load<float>(192u);
+#elif NV_GRASS_WIND_MODE == 2
+        float2 mat104 = matCbv.Load<float2>(104u);
+        float  terrainNRemapScale = mat104.x;
+        float  terrainNormalBlend = mat104.y;
+#else
+        float2 mat164 = matCbv.Load<float2>(164u);
+        float  terrainNRemapScale = mat164.x;
+        float  terrainNormalBlend = mat164.y;
+#endif
+
+        float3 upBlend = nv_grass_safe_normalize3(
+            float3(M2.x + terrainN.x * terrainNormalBlend, M2.y + terrainN.y * terrainNormalBlend, M2.z));
+        float3 frameY = cross(upBlend, M0);
+        float3 frameX = cross(frameY, upBlend);
+
+        float3 worldN = nv_grass_safe_normalize3(localN.x * frameX + localN.y * frameY + localN.z * upBlend);
+        float3 worldT = nv_grass_safe_normalize3(localT.x * frameX + localT.y * frameY + localT.z * upBlend);
+
+        float3 tintFinal  = lerp(float3(1.0f, 1.0f, 1.0f), tintRgb * tintRgb, col2R);
+        float3 blendInstN = nv_grass_safe_normalize3(
+            float3(instN.x + terrainN.x * terrainNormalBlend, instN.y + terrainN.y * terrainNormalBlend, instN.z));
+        float2 octN = nv_grass_oct_encode_unorm(blendInstN);
+
+        vOut.tex0 = uint4(
+            f32tof16(tintFinal.r) | (f32tof16(tintFinal.g) << 16),
+            f32tof16(tintFinal.b) | (f32tof16(instFade) << 16),
+            f32tof16(octN.y)      | (f32tof16(octN.x) << 16),
+            f32tof16(bitanSign) << 16);
+        vOut.tex1 = float4(nv_grass_q16(worldN.x), nv_grass_q16(worldN.y), nv_grass_q16(worldN.z), windSheenOut);
+        vOut.tex2 = float4(
+            nv_grass_q16(worldT.x),
+            nv_grass_q16(worldT.y),
+            nv_grass_q16(worldT.z),
+            nv_grass_q16((terrainN.z - 0.5f) * terrainNRemapScale));
+        vOut.tex5 = nv_fol_decode_uv0(geomHdr, vertIdx);
+    }
+    } // gtid < emitV
+
+    uint3 triOut = uint3(0u, 0u, 0u);
+    if (gtid < emitP)
+    {
+        triOut = nv_fol_load_triangle_indices(
+            meshletBuf, disp.primTableBase, disp.primStart,
+            disp.localPrimIdx, disp.primVertOffset, emitV);
+    }
+
+    SetMeshOutputCounts(emitV, emitP);
+    if (gtid < emitP)
+    {
+        tris[gtid] = triOut;
+    }
+    if (gtid < emitV)
+    {
+        verts[gtid] = vOut;
+    }
 }

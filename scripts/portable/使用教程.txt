@@ -1,6 +1,6 @@
 ====================================================================
   Snap — 测试版使用教程（AMD / NVIDIA 通用）
-  English Guide / README: https://github.com/Native-Game-S/Snap/blob/main/README.en.md
+  English Guide / README: https://github.com/Native-Game-S/Snap/blob/main/README.md
 ====================================================================
 
 一、配置要求（当前主线实测口径）
@@ -112,11 +112,12 @@
                     但保留顶栏与配置页的[检查更新]和[重启更新]按钮；需要升级时手动点击[检查更新]，
                     发现新版后自动校验 SHA-256 并确认后原地替换启动器文件（自动保留最新 1 份回滚备份），
                     绝不触碰 290 GB 游戏转译目录、存档（build\saves\）与偏好设置。
-   - [存档保险箱]  ：自 0.1.5a 起在「配置与硬件」页右栏提供独立存档保险箱（存放于 Windows
-                    「保存的游戏\Snap\SaveVault」，与 build\、assets\ 和启动器目录完全隔离）：
-                    * [备份存档]：打包校验当前 build\saves\ 为带 SHA-256 清单的 ZIP 快照（手动备份永久保留）；
-                    * [恢复存档]：打开快照弹窗选择历史快照，或导入旧版本目录 / 备份 ZIP 一键恢复
-                      （恢复前自动先备份当前存档留底，全程校验后原子切换）；
+   - [存档保险箱与通用存档]：自 0.1.8a 起原生存档格式已统一为全社区通用 7952987A 标准（零转换、零运行时桥，
+                    与 VIctory / larp / WingVIn / Suspect / mandy / Vodka / Clancy / Darner / Beddie 等其它启动器 100% 互通；
+                    老用户旧版 xgamesave\ 存档首次启动时自动无损迁移至标准格式）。在「配置与硬件」页右栏提供：
+                    * [选择文件夹…] / 一键直连共享目录：可直接指向任意其它启动器的 7952987A 存档目录共用同一套存档（无需来回复制）；
+                    * [备份存档] / [恢复存档]：独立存档保险箱存放于 Windows「保存的游戏\Snap\SaveVault」，支持带 SHA-256 清单的
+                      通用 7952987A ZIP 一键导出/导入（恢复前自动先备份当前存档留底，全程校验后原子切换）；
                     * [退出游戏后自动备份存档]：默认开启，每次退出游戏且存档有变化时自动增量归档（滚动保留 10 份）。
    - [转译]      ：开始本地 8 步自适应并行转换并显示真实进度、已用时间和预计剩余时间。
                     中途关闭窗口或断电后重开会显示为[继续转译]，自动从断点续做。
@@ -193,14 +194,66 @@
 五、当前版本亮点与已知问题
 --------------------------------------------------------------------
 【相对早期发布版的主要更新】
-- 启动器新增游戏分辨率选择（默认跟随桌面，内置 720p/900p/1080p/1440p/4K 与自定义偶数分辨率，
-  持久化保存并自动生效）及自动更新（HTTPS 更新源、SHA-256 校验、两阶段自替换与自动回滚、
-  绝不触碰 290 GB 转译目录、离线静默不阻断）。
+- 启动器新增游戏分辨率选择（默认原生 4K 3840x2160，内置 720p/900p/1080p/1440p/4K 等 6 档显式预设与
+  自定义偶数分辨率，首页与配置页均带高光检查提示，持久化保存并自动生效）及手动检查更新（HTTPS 更新源、
+  SHA-256 校验、两阶段自替换与自动回滚、绝不触碰 290 GB 转译目录、离线静默不阻断）。
 - 新增原生 Windows Raw Input 键鼠采集与线性鼠标视角（免手柄步行/菜单闭环，无主机断连弹窗）。
 - 落地 Tier 1 内存与显存优化（1440p 市区实测本地显存降低约 2 GiB，物理内存降低约 4 GiB，
   提交内存降低约 5.8 GiB，按需原生 PSO 驻留上限 4,096）。
 - 新增跨厂商原生 D3D12 硬件视频编码（ID3D12VideoEncoder + Agility SDK 1.621.0，支持 NVIDIA NVENC /
   AMD VCN / Intel QSV 并自动回退 MF HW/SW）、全盘 RPF 扫描提速 ~11x 与按像素帧加权实时进度条。
+- 0.1.8a 小版本更新（通用 7952987A 存档统一与跨启动器共享 + NVIDIA Ada 网格着色器爆炸根治 + 快转视角人物闪烁/XeLL 帧号抢占根治 + 5 支 P1B/P1C 洁净室 HLSL 提速 [累计 341 支] + 隐藏桌面防抢鼠标；0.1.8 老用户自动跳过约 280 GB 第 1–5 步与全部视频/音频）：
+  * 通用 7952987A 存档统一与启动器跨端共享（零新桥接、零格式转换）：
+    - 原生平台层（snap_platform.dll）磁盘存档格式统一为全社区通用标准 7952987A，与 VIctory / larp / WingVIn / Suspect / mandy / Vodka / Clancy / Darner / Beddie 等其它启动器 100% 原生互通；旧版 build\saves\xgamesave\ 存档在首次启动时自动无损迁移；
+    - 启动器新增通用存档管理与直接文件夹共享（支持直接指向其它启动器存档目录共用同一套存档、通用 7952987A ZIP 导出/导入与 SaveVault 自动备份），并修复 .NET 4.8 超 260 字符深层存档路径（longPathAware）；
+  * NVIDIA Ada（RTX 40 系）网格着色器几何爆炸根治 + 通用 DXIL 契约守卫：
+    - 离线着色器源码编译器全量修复全部 207/207 支洁净室 Mesh Shaders 的 A–F 六类 PC/Ada 语义隐患，并新增编译期通用 DXIL 契约门禁（pc_contracts.rs，15/15 单测全绿）；RTX 4060 Ti 实测 20/20 趟零几何爆炸且较 Oracle 提速 +6.4%；
+  * 视角快转人物模糊/帧生成闪烁根治 + Intel XeLL 帧号抢占修复：
+    - 构建期静态改写主程序跳过主机 330°/s 纯旋转 prevCamMtx 强制钳位，根治鼠标高速甩镜头时人物运动矢量失真与帧生成鬼影/闪烁；
+    - 修复 Intel XeLL / XeFG 在 XeFramePairing 期间休眠线程误抢帧 ID 导致的标记冲突（Marker already submitted 归零、>33.3 ms 慢帧归零）；
+  * 新增 5 支 P1B + P1C 洁净室 SM 6.6 HLSL 源码着色器（累计 341 支活跃洁净室着色器，336 -> 341）：
+    - 新增 PS_TiledWeathering（地表风化）、CS_BatchCullMeshlets_ParaboloidShadows（含 Prev 2 键）、CS_GatherRaymarchedLocalLightsClassified16 与 CS_GeneratePrecisionVolume，双波（W64/W32）编译与签名全部更新；
+  * 隔离桌面鼠标守卫：
+    - 修复后台隔离桌面运行自动化工具时跨桌面调用 ClipCursor / ShowCursor / SetCursor 锁定主桌面鼠标的问题，仅在当前交互输入桌面启用键鼠捕获（玩家正常游玩零影响）；
+  * 增量升级说明：rpf9_cooker.exe、bink_cooker.exe 与 shader_compiler.exe 均与 0.1.8 逐字节一致；已完成 0.1.8 转译的老用户点击[检查更新]升级后自动跳过约 280 GB 第 1–5 步（含全部大文件、纹理、光追几何、789 条视频与 AAC 音轨），仅自动刷新第 6 步着色器、第 7 步主程序重链接、第 8 步 PSO 预热与新版运行库即可畅玩。
+- 0.1.8 大版本更新（室内门窗死机根治 + 树冠悬空绿边根治 + 远景黑山坡修复 + 210 支热点 Mesh/PS/CS 源码化提速 [累计 336 支] + 纯原生视频音轨 + 第三方代理防劫持 + GPU 卡死诊断精度根治；老用户自动跳过约 280 GB 第 1–4 步与全部视频重编）：
+  * P0 室内 GPU TDR 死机根治 + 构建期 CFG 死循环门禁 + 第三方代理防劫持：
+    - 借助 0.1.7a-rc1 单 op MARKER_OUT 精确定位并根治室内门窗视锥触发 CS_ShadowRenderTiledCascadesCBPPPC（W64/W32 全 4 变体）被 DXC 编译成 2 块无条件死循环导致的 0x887A0006 显卡挂死；在 shader_src_compiler 新增构建期 CFG 死循环门禁（全量 336 支 W64+W32 扫描 0 死循环），原 100% 室内复现点 apt201_r2 实测 15.36 ms/f（65.12 fps，max_1f=28.81 ms，0 挂死）；
+    - 移除 snap_native.dll 对 winmm.dll / version.dll 的静态导入，统一改由 System32 隔离加载防 OptiScaler 等第三方代理 DLL 劫持；新增零 hook 只读 GPU 伪造/代理检测与真实硬件厂商路由，启动器开机前自动扫描 assets 目录并双语提示异常代理文件；
+  * 离线着色器编译器 & 洁净室 HLSL 大幅升级（累计 336 支活跃洁净室源码着色器）：
+    - 离线编译器 gfx10_dxil 根治像素着色器 WQM demote-to-helper 误编为提前返回的问题（覆盖全库 4,863 个 PS / 9,102 处），消除远/中景树冠外缘 1px 悬空绿框与直角边线，全量双波 25,906/25,906 着色器 100% 零错编译验证；
+    - 新增干净室 SM 6.6 HLSL Mesh Shaders Batch 1（14 簇 / 183 键）与 Priority 1A 27 支热点 PS/CS（植被 3RTV PSx18 + 地形/建筑 LOD 6RTV PSx8 + CS_Gather_Classified_3），活跃洁净室源码着色器由 126 支跃升至 336 支，植被与高架场景实测提速（peacock_day 18.81 -> 18.20~18.37 ms/f）；
+  * 远景黑山坡修复 + 纯原生视频音轨（Step 5 升级为「05 视频+声音」）：
+    - 修复 284 张无 packed tail（mips=3, canon_packed=0）稀疏地形纹理在 R6 释放偏移 0 后无法升阶 Mip 导致远景山坡/峭壁变黑的问题，同时保留 R6 229.6 MiB 显存节省；
+    - 新增纯原生视频音轨：离线经 Windows Media Foundation 提取轻量 AAC-LC 音轨（替代 4.6 GB 无压缩 WAV），运行时直写 RAGE 原生 audRingBuffer，零 BINKSND 桥接模拟；老用户若已删除原件目录不会被锁死，保留原件目录则仅用约几秒增量提取 AAC（零视频重编）；
+  * 完整集成 GPU 卡死诊断精度根治（65,536 槽懒分配 op 环、单 op MARKER_OUT、DRED 512 节点分级、rtas_bad_va=0，默认关闭零开销）与 Benchmark v2 全原生 RAGE9 真实物理行驶/寻路；
+  * 实机验证（AMD RX 9070，2560x1440 1:1 Series X 默认最高画质，无升采样/无帧生成）：
+    - 全仓 Rust 单测（gta6_native 235/235、gta6_platform 172/172、gfx10_dxil 295/295、shader_src_compiler 8/8）与启动器回归测试 524/524 全绿，bridge_guard 桥特征标记=0、R2 剩余=0；Wave32 WARP 75s Debug+GBV 0 错误；
+    - 干净 Step 8 全量预热（96,581/96,581 PSO 用时 1.7s，failed=0，PASS_FAST）后干净首局 30s+ 稳态：newgame 15.12 ms/f（66.13 fps，max_1f=32.50 ms）、peacock_day 18.37 ms/f（54.45 fps，max_1f=27.29 ms）、downtown_night_ave 20.13 ms/f（49.68 fps，GPU_Busy=18.46 ms），全员 fg_fresh_pso=0 / cold_compile=0 / load_miss=0 / fg_disk_hit=0 / d3d12_errors=0；
+  * 增量升级说明：已完成 0.1.1~0.1.7a-rc1 转译的老用户点击[检查更新]升级后自动跳过约 280 GB 第 1–4 步大文件/纹理/光追几何与全部 789 条视频重编（若保留原件目录则第 5 步仅几秒增量提取 AAC 音轨；已删原件目录则自动跳过第 5 步不锁死），自动完成第 6 步着色器、第 7 步主程序重链接与第 8 步 PSO 预热即可畅玩。
+- 0.1.7a 紧急热修（根治退出游戏时 GPU 并发拆卸导致的 WDDM TDR / 整机卡死，0.1.7 老用户免重译/免预热快速升级）：
+  * 根治游戏退出（关闭窗口 / 自动退出 / 限时看门狗退出）时偶发触发显卡驱动超时（LiveKernelEvent 0x141 / 0x193）甚至系统卡死的问题：
+    - 退出信号统一改为单次认领并延后至 Present 帧边界执行，不再在帧中异步冻结提交拆断跨队列 Wait/Signal 同步对；
+    - 提交冻结后 RAGE 渲染/提交线程统一安全驻留，杜绝 fence_wait_rage 提前唤醒覆写在飞 GPU 缓冲；
+    - 清理 PSO 缓存与 COM 对象前先关闭 OSD 硬件轮询，并对全部 8 条原生 D3D12 队列执行有界 Signal+Wait 排空，仅在确认 GPU 空闲后才释放 PSO / PipelineLibrary / RootSignature；
+    - 同步修复性能分析模式下的自动退出门控判定；
+  * 实机验证（AMD RX 9070，2560x1440 1:1 开启 Detailed OSD）：退出全量排空 8/8 队列（2.2–24.9 ms）、d3d12_errors = 0、WER TDR 增量 = 0；WARP 75s Debug+GBV 0 错误，gta6_native 单元测试 228/228 全通过，bridge_guard 桥特征标记 = 0；
+  * 增量升级说明：已完成 0.1.7 转译的老用户点击[检查更新]升级后自动跳过约 290 GB 第 1–5 步、第 6 步着色器与第 8 步 PSO 预热，仅更新运行库即可开玩；0.1.1~0.1.6a 老用户同样自动跳过约 290 GB 第 1–5 步，仅更新第 6–8 步。
+- 0.1.7 大版本更新（NVIDIA Blackwell 4,646 处 waterfall 根除 + 8 支云/散射原生 HLSL 根治挂死 + Intel XeSS-FG 跨队列同步根治 + 全仓原生无上限 GPU Fence 同步 + Strix Halo 高内存页文件误杀修复 + F9 复现包默认开启 + 默认原生 4K 显式选择；0.1.1~0.1.6a 老用户自动跳过约 290 GB 第 1–5 步）：
+  * 离线着色器编译器与 8 支大气散射/体积云原生 HLSL 根治 Wave32 挂死（活跃洁净室源码着色器增至 126 支）：
+    - 离线编译器 gfx10_dxil 彻底消除全量 25,906 支着色器中残留的 4,646 处 WaveReadLaneFirst waterfall 自旋环（消除 NVIDIA Blackwell SM 12.0 ITS Wave32 发散死锁与重入 TDR 风险，1,335 支着色器受惠，DXIL 体积缩减 609 KB W64 / 819 KB W32）；
+    - 新增/重构 8 支体积云与大气散射计算着色器原生 HLSL（CS_SkyRadianceCache、CS_SkyRadianceCache_Camera_Gather、CS_DensityShadowBlur H/V、CS_DensityShadowMap x4），根治 RTX 5070 Laptop Bucket 0x47 等 Wave32 无限循环/停滞，其中 Camera_Gather 提速 W64 -15.8% / W32 -21.0%，SkyRadianceCache 提速 W64 -17.2% / W32 -14.6%；
+  * 全仓 D3D12 GPU 同步诚实化与跨队列稳定性根治：
+    - 全仓所有 GPU Fence 等待（fence_wait_rage、wait_queue_slot、wait_queue_fence_inner、DMA 上传、纹理拷贝、DXR、Streamline DLSS-G 与回读路径）统一收口至原生无上限 wait_fence_until_complete，绝不在活设备上因固定超时提前返回或重置在飞命令分配器；
+    - 根治 Intel XeSS-FG 跨队列同步、Enhanced/Legacy Barrier 混用与线程安全竞态，消除开启 XeFG 时的画面撕裂/闪断与跨队列挂死隐患；
+    - 修复高物理内存机型（如 64 GiB Strix Halo APU 空闲物理内存 8–9.8 GiB 但 Windows 自动页面文件停留在 288–505 MiB 稳态）触发 host_ram_breaker (0xDEAD0001) 误杀的问题，并补齐页面文件扩容识别与逐级自救回收；
+  * 默认原生 4K 与启动器/复现体验升级：
+    - 首次运行默认输出固定为 Series X 原生 4K（3840x2160 @ 100%，无自动缩放与主机 2/3 妥协），移除 auto 项改为 6 档显式预设 + 自定义分辨率，并在启动器首页与配置页新增高光闪烁提醒与一键切换（中低端显卡请先检查并改选 1080p / 1440p）；
+    - F9 复现包现默认开启录制（含 input_trace.bin、replay.json 及内存静默存档快照，绝不触碰玩家存档目录，可在配置页随时关闭），修复启动器导出日志跨场次混装与最新崩溃现场丢失问题；
+  * 实机验证与基准（AMD RX 9070，2560x1440 1:1 原生最高画质，无升采样/无帧生成）：
+    - 6 大 Rust crate 789 项单元测试 + 启动器回归测试全绿，WARP 75s Debug+GBV 0 错误，bridge_guard 桥特征标记=0；
+    - 三场景 30 秒稳态实测全员 >33.3 ms = 0、fg_fresh_pso = 0、d3d12_errors = 0：商业夜街 downtown_night_ave 20.03 ms / 49.93 fps（1% low 25.93 ms）、夜间暴雨 downtown_night_rain 20.26 ms / 49.36 fps（1% low 25.61 ms）、白昼高速 peacock_highway_rush 17.95 ms / 55.70 fps（1% low 24.57 ms）；
+  * 增量升级说明：已完成 0.1.1 ~ 0.1.6a 转译的老用户点击[检查更新]升级后自动跳过约 290 GB 第 1–5 步大文件/纹理/视频，仅自动执行第 6 步着色器（约 1–2 分钟获取 4,646 处 waterfall 与 8 支散射 CS 修复）、第 7 步主程序与第 8 步增量 PSO 预热即可游玩。
 - 0.1.6a 热更新（启动器新增「GPU 崩溃诊断模式」开关，一键开启 0xDEAD6900 / 显卡挂死取证，0.1.6 老用户免重译/免预热快速升级）：
   * 在启动器「配置与硬件」页新增「GPU 崩溃诊断模式（闪退排障）」开关（默认关闭，零性能开销；配置持久化至 launcher_prefs.txt，同时支持 --crash-diag 启动参数）：
     - 开启后仅在正式启动游戏时自动启用 GPU 指令面包屑、跨队列围栏记录环、DRED 与 12 秒 TDR 等待，严格保持第 8 步 PSO 预热与自检隔离不受影响；

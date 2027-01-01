@@ -193,6 +193,16 @@ enabled = true
 tier = "L1"
 owner_subsystem = "gbuffer_lod_ps"
 
+[families.l1_ps_tiled_weathering]
+enabled = true
+tier = "L1"
+owner_subsystem = "tiled_weathering_ps"
+
+[families.l1_cs_paraboloid_culling]
+enabled = true
+tier = "L1"
+owner_subsystem = "meshlet_culling_cs"
+
 [[shaders]]
 key = "aeafbb31c67774f6624689cd4d4fc337"
 name = "BilateralGrid:CS_ComputeLuminanceBilateralGrid_fd055897_Wrapped"
@@ -7337,3 +7347,112 @@ flags_override = { fold_1d_x4 = false }
 pc_semantic_contract = "none"
 wave_policy = "no_wave_define"
 verify_gate = "p1a_ps_rga_rx9070"
+
+# --- Priority 1B: Q_DIR Critical-Path Weathering PS + Paraboloid Shadow Meshlet Culling CS ---
+
+[[shaders]]
+key = "6ace235f6d9d38ac0fab204d5326f131"
+name = "tiled_weathering:PS_TiledWeathering_SpecialFeaturesEnabled_WEATHERING_TILETYPE_ID_DEFAULT_25664721_Wrapped"
+family = "l1_ps_tiled_weathering"
+enabled = true
+source = "l1_gfx/weathering/ps_tiled_weathering.hlsl"
+entry = "PS_TiledWeathering_Default"
+stage = "PS"
+profile = "ps_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "p1b_qdir_rga_rx9070"
+
+[[shaders]]
+key = "ef64f7cec8c32f42068118e45d63b1f0"
+name = "meshlet_culling:CS_BatchCullMeshlets_ParaboloidShadows_445ed429_Wrapped"
+family = "l1_cs_paraboloid_culling"
+enabled = true
+source = "l1_cs/meshlet_culling/cs_batch_cull_paraboloid_shadows.hlsl"
+entry = "CS_BatchCullMeshlets_ParaboloidShadows"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 8
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "p1b_qdir_rga_rx9070"
+
+[[shaders]]
+key = "ca2dfbd3c420fdc9b2c50bf3e95ec223"
+name = "meshlet_culling:CS_BatchCullMeshlets_ParaboloidShadows_Prev_445ed429_Wrapped"
+family = "l1_cs_paraboloid_culling"
+enabled = true
+source = "l1_cs/meshlet_culling/cs_batch_cull_paraboloid_shadows.hlsl"
+entry = "CS_BatchCullMeshlets_ParaboloidShadows"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 8
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "wave64_explicit_w32_agnostic"
+verify_gate = "p1b_qdir_rga_rx9070"
+
+# --- Priority 1C: Q_DIR Critical-Path Scattering PrecisionVolume & RaymarchedLocalLights16 CS ---
+
+[[shaders]]
+key = "9c4131ec6bcfdb53357c68585a6b4429"
+name = "scattering_transmittance_system:CS_GeneratePrecisionVolume_d875b50a_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_generate_precision_volume.hlsl"
+entry = "CS_GeneratePrecisionVolume"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "none"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"
+
+[[shaders]]
+key = "73f121bd3f805079e502123674914687"
+name = "scattering_transmittance_system:CS_GatherRaymarchedLocalLightsClassified16_0f05597d_Wrapped"
+family = "scattering_deferred"
+enabled = true
+source = "l1_cs/scattering/cs_gather_raymarched_local_lights_16.hlsl"
+entry = "CS_GatherRaymarchedLocalLightsClassified16"
+stage = "CS"
+profile = "cs_6_6"
+defines = []
+extra_flags = []
+user_data_dwords = 4
+root_cbvs = []
+root_srvs = []
+root_uavs = []
+static_samplers = "inherit_oracle"
+flags_override = { fold_1d_x4 = false }
+pc_semantic_contract = "scattering_9bit_tiley_consumer"
+wave_policy = "no_wave_define"
+verify_gate = "scattering"

@@ -348,6 +348,10 @@ namespace GTA6Launcher {
             Add("home.btn.converting_pct", "正在转译 · {0}", "Converting · {0}");
             Add("home.btn.play", "开始游戏", "Launch Game");
             Add("home.btn.play_ready", "▶ 开始游戏", "▶ Launch Game");
+            Add("home.btn.saves", "存档管理", "Saves");
+            Add("home.btn.saves_tip",
+                "打开通用存档管理器：随时切换备份、一键导入其它启动器存档（VIctory / WingVIn / Suspect / mandy / Vodka 等），或导出全启动器通用存档。",
+                "Open Universal Save Manager: switch snapshots, import saves from any other launcher (VIctory, WingVIn, Suspect, mandy, Vodka, etc.), or export a universal save ZIP.");
             Add("home.btn.export_logs", "导出日志", "Export Logs");
             Add("home.btn.export_logs_tip",
                 "导出反馈日志包（含最新会话日志、遥测、最近 2 张截屏及最近 F9 复现数据，剔除多日旧崩溃与大体积视频；如需视频请点“导出复现包”）",
@@ -1165,33 +1169,43 @@ namespace GTA6Launcher {
                 "Output directory overlaps source folder! Choose a separate folder; GPU is also missing D3D12 Enhanced Barriers (update driver & ensure Win 10 2004+).");
 
             // =========================================================================
-            // Save Vault (Backup, Restore, Auto Post-Exit Protection & Legacy Import)
+            // Save Vault (Universal Cross-Port Import / Switch / Export & Protection)
             // =========================================================================
-            Add("cfg.kicker.vault", "04 // 存档保险箱 (独立安全区)", "04 // SAVE VAULT (ISOLATED SAFE ZONE)");
+            Add("cfg.kicker.vault", "04 // 通用存档 (统一 7952987A 格式)", "04 // UNIVERSAL SAVES (NATIVE 7952987A)");
             Add("cfg.vault.badge_count", "{0} 个快照", "{0} SNAPSHOTS");
             Add("cfg.vault.badge_empty", "暂无备份", "EMPTY");
             Add("cfg.vault.status_fmt", "当前存档：{0} 个文件 ({1}) · 保险箱：{2} 份 · 最近：{3}", "Live: {0} files ({1}) · Vault: {2} · Last: {3}");
+            Add("cfg.vault.status_shared_fmt", "共用目录：{0}（{1} 文件，{2}）· 保险箱：{3} 份", "Shared: {0} ({1} files, {2}) · Vault: {3}");
             Add("cfg.vault.status_no_live", "当前目录尚无存档 · 保险箱已有 {0} 份快照可随时一键恢复", "No live saves here · {0} Vault snapshot(s) ready to restore");
-            Add("cfg.vault.status_empty_both", "当前目录尚无存档 · 进入游戏保存后可手动或退出自动备份", "No live saves yet · Back up manually or auto-backup on exit");
+            Add("cfg.vault.status_empty_both", "当前目录尚无存档 · 可直接选其它启动器目录共用，或进游戏保存", "No live saves yet · Pick any launcher's save folder to share directly");
             Add("cfg.vault.status_no_out", "请先在左侧选择游戏转译目录（保险箱路径已独立就绪）", "Select an output folder on the left (Save Vault is ready)");
             Add("cfg.vault.btn_backup", "备份存档", "Backup");
-            Add("cfg.vault.btn_restore", "恢复存档", "Restore");
+            Add("cfg.vault.btn_restore", "选择存档", "Select Saves");
+            Add("cfg.vault.btn_export", "导出通用 ZIP", "Export ZIP");
             Add("cfg.vault.btn_open", "打开目录", "Open Folder");
-            Add("cfg.vault.btn_backup_tip", "将当前 build\\saves 打包并做 SHA-256 校验，永久保存到 Windows「保存的游戏\\Snap\\SaveVault」独立安全目录。", "Zip & SHA-256 verify build\\saves into Windows Saved Games\\Snap\\SaveVault (never pruned).");
-            Add("cfg.vault.btn_restore_tip", "浏览保险箱快照或导入旧版本存档/备份 ZIP；恢复前强制先自动备份当前存档，全程校验后原子切换。", "Browse Vault snapshots or import legacy saves/ZIP; always creates a safety backup before atomic swap.");
-            Add("cfg.vault.btn_open_tip", "在文件资源管理器中打开独立存档保险箱目录（可复制到 U 盘或网盘）。", "Open the isolated Save Vault directory in Explorer (safe to copy to USB/cloud).");
+            Add("cfg.vault.btn_backup_tip", "将当前生效存档打包并做 SHA-256 校验，永久保存到独立安全保险箱。", "Zip & SHA-256 verify active saves into Windows Saved Games\\Snap\\SaveVault.");
+            Add("cfg.vault.btn_restore_tip", "直接选择任意启动器的存档目录共用（零转换、进度实时互通），或恢复历史快照 / 导入存档 ZIP。", "Pick any launcher's save folder to share directly (zero conversion), or restore snapshots / import ZIP.");
+            Add("cfg.vault.btn_export_tip", "导出标准单一 7952987A 通用存档 ZIP，Snap 与所有其它启动器（VIctory / WingVIn / Suspect / mandy / Vodka 等）直接通用。", "Export a single standard 7952987A ZIP — directly usable in Snap and all other launchers.");
+            Add("cfg.vault.btn_open_tip", "在文件资源管理器中打开当前生效的存档目录。", "Open the active save directory in Explorer.");
             Add("cfg.vault.auto_exit", "退出游戏后自动备份存档", "Auto-backup saves after game exit");
             Add("cfg.vault.auto_exit_tip", "默认开启。每次关闭游戏后自动检测存档是否有变化；若有变化则原子归档到独立保险箱（自动快照滚动保留最近 10 份，手动备份永久保留）。", "Enabled by default. Automatically archives changed saves after exiting the game (keeps 10 rolling auto-exit snapshots; manual backups are never pruned).");
 
             Add("home.vault.hint_fmt", "当前目录暂无存档，但安全保险箱中检测到 {0} 份历史存档快照（最近：{1}）", "No live saves here, but {0} snapshot(s) found in Save Vault (latest: {1})");
             Add("home.vault.restore_btn", "一键恢复存档", "Restore Saves");
 
-            Add("modal.vault.title", "存档保险箱 · 快照与恢复", "Save Vault · Snapshots & Restore");
-            Add("modal.vault.subtitle", "安全存放于独立系统目录，卸载、重装或重建 build\\ 均不受影响；恢复前必先自动备份当前存档。", "Stored in an isolated Windows folder unaffected by reinstalls or build\\ rebuilds; live saves are auto-backed up before restore.");
-            Add("modal.vault.path_fmt", "安全目录：{0}", "Vault: {0}");
-            Add("modal.vault.empty", "保险箱暂无快照。你可以点击左下角「导入旧存档目录」或「导入备份 ZIP」找回旧版本存档。", "No snapshots in Vault yet. Use Import Legacy Folder or Import ZIP below to recover saves from an older install.");
-            Add("modal.vault.btn_import_folder", "导入旧存档目录…", "Import Folder…");
-            Add("modal.vault.btn_import_zip", "导入备份 ZIP…", "Import ZIP…");
+            Add("modal.vault.title", "通用存档管理 · 统一 7952987A 格式", "Universal Save Manager · Native 7952987A");
+            Add("modal.vault.subtitle", "Snap 已与 VIctory / WingVIn / Suspect / mandy / Vodka 统一为同一种 7952987A 存档格式：可直接选任意启动器目录共用（零转换、进度互通），也支持一键备份与导出。", "Snap natively shares the exact same 7952987A save format as VIctory, WingVIn, Suspect, mandy & Vodka: pick any launcher's save folder to share live with zero conversion.");
+            Add("modal.vault.path_fmt", "当前存档目录：{0}", "Active Saves: {0}");
+            Add("modal.vault.path_shared_fmt", "共用存档目录：{0}", "Shared Saves: {0}");
+            Add("modal.vault.btn_choose_dir", "选择目录…", "Choose Folder…");
+            Add("modal.vault.btn_reset_dir", "默认", "Default");
+            Add("modal.vault.empty", "保险箱暂无快照。可点上方「选择目录…」直接共用其它启动器存档，或点下方导入/导出。", "No snapshots yet. Click Choose Folder… above to share any launcher's save folder directly, or import a ZIP below.");
+            Add("modal.vault.detected_hdr", "发现本机其它启动器存档（可直接共用）：", "Other launcher saves found (share directly):");
+            Add("modal.vault.detected_item_fmt", "{0} · {1} 项 ({2}) — {3}", "{0} · {1} item(s) ({2}) — {3}");
+            Add("modal.vault.btn_import_detected", "直接共用", "Use Directly");
+            Add("modal.vault.btn_import_folder", "复制导入…", "Copy From…");
+            Add("modal.vault.btn_import_zip", "导入 ZIP…", "Import ZIP…");
+            Add("modal.vault.btn_export", "导出 ZIP…", "Export ZIP…");
             Add("modal.vault.btn_open", "打开保险箱", "Open Vault");
             Add("modal.vault.btn_restore", "恢复所选快照", "Restore Selected");
             Add("modal.vault.kind.manual", "手动备份", "MANUAL");
@@ -1200,6 +1214,14 @@ namespace GTA6Launcher {
             Add("modal.vault.kind.auto_prerestore", "恢复前保护", "PRE-RESTORE");
             Add("modal.vault.item_meta_fmt", "{0} · {1} 个文件 · {2}", "{0} · {1} files · {2}");
             Add("modal.vault.item_ver_fmt", "版本 {0}", "v{0}");
+
+            Add("vault.fmt.snap_zip", "Snap 保险箱备份 ZIP", "Snap Vault Backup ZIP");
+            Add("vault.fmt.snap_native", "Snap 原生存档", "Snap Native Saves");
+            Add("vault.fmt.universal_dual", "Snap 通用双格式存档包", "Universal Dual-Format Save Package");
+            Add("vault.fmt.other_7952", "7952987A 通用格式（VIctory / WingVIn / Suspect / mandy / Vodka）", "7952987A Format (VIctory / WingVIn / Suspect / mandy / Vodka)");
+            Add("vault.fmt.plain_xgs", "标准 XGameSave 存档目录", "Plain XGameSave Container Folder");
+            Add("vault.fmt.loose_raw", "裸存档文件（Save Game Data / Header）", "Raw Save Files (Save Game Data / Header)");
+            Add("vault.fmt.unknown", "自动识别存档", "Auto-Detected Saves");
 
             Add("vault.err.no_vault_dir", "无法确定存档保险箱安全目录。", "Unable to resolve Save Vault directory.");
             Add("vault.err.no_saves", "当前转译目录 build\\saves 中尚未找到任何存档文件。", "No save files were found in build\\saves.");
@@ -1214,24 +1236,39 @@ namespace GTA6Launcher {
             Add("vault.err.hash_mismatch", "SHA-256 校验失败（文件可能已损坏）：{0}", "SHA-256 mismatch (file may be corrupted): {0}");
             Add("vault.err.count_mismatch", "归档文件数量不匹配（清单 {0} 个，实际 {1} 个）。", "Archive file count mismatch (manifest {0}, actual {1}).");
             Add("vault.err.prerestore_failed", "恢复前自动备份当前存档失败，已中止恢复以确保安全：{0}", "Pre-restore safety backup failed; restore aborted to protect live saves: {0}");
-            Add("vault.err.import_folder_empty", "所选目录（含 build\\saves 与 xgamesave）中未找到任何存档文件。", "No save files found inside the selected folder (checked build\\saves and xgamesave).");
+            Add("vault.err.import_folder_empty", "所选目录中未找到可识别的存档（已检查 Snap build\\saves、xgamesave、7952987A/vN 及 Save Game Data）。", "No recognized saves found in the selected folder (checked Snap build\\saves, xgamesave, 7952987A/vN, and Save Game Data).");
+            Add("vault.err.zip_too_many_files", "压缩包内文件过多（上限 2,000 个），已拦截以确保安全。", "Archive contains too many entries (limit: 2,000); blocked for safety.");
+            Add("vault.err.zip_too_large", "压缩包解压体积超过 256 MB 安全上限，已拦截。", "Archive exceeds the 256 MB uncompressed safety limit; blocked.");
+            Add("vault.err.zip_no_saves", "该 ZIP 压缩包中未检测到任何 Snap、7952987A 或 Save Game Data 存档文件。", "No Snap, 7952987A, or Save Game Data save files were found inside this ZIP.");
+            Add("vault.err.export_bad_path", "导出路径无效，请选择有效的目标文件路径。", "Invalid export path; please select a valid destination file.");
             Add("vault.err.preclean_failed", "清理旧目录前自动备份旧存档失败，已中止清理以防丢失存档：{0}", "Failed to back up old saves before cleanup; cleanup aborted to prevent save loss: {0}");
             Add("vault.err.preclean_migrate_failed", "旧存档已备份至保险箱，但自动迁移到新目录失败，已中止清理：{0}", "Old saves were backed up to Vault, but migrating them to the new folder failed; cleanup aborted: {0}");
 
-            Add("msg.vault.title", "存档保险箱", "Save Vault");
+            Add("msg.vault.title", "通用存档管理", "Universal Save Manager");
             Add("msg.vault.backup_ok", "存档已校验并安全备份！\n\n文件数：{0} 个（{1}）\n快照文件：{2}\n存放目录：{3}", "Saves verified and backed up safely!\n\nFiles: {0} ({1})\nSnapshot: {2}\nVault: {3}");
             Add("msg.vault.backup_empty_found_old", "当前转译目录 build\\saves 暂无存档，但在旧目录中检测到 {0} 个存档文件：\n{1}\n\n是否立即将该旧目录存档导入安全保险箱并恢复到当前目录？", "No saves exist in the current build\\saves, but {0} save file(s) were found in an older folder:\n{1}\n\nImport those saves into the Save Vault and restore them to your current folder now?");
-            Add("msg.vault.backup_empty", "当前转译目录 build\\saves 暂无存档文件。\n如果旧版本存档仍在其它文件夹，请点击「恢复存档」→「导入旧存档目录…」。", "No save files exist in build\\saves yet.\nIf your older saves are in another folder, click Restore -> Import Folder…");
+            Add("msg.vault.backup_empty", "当前生效存档目录暂无存档文件。\n可点击「选择存档」直接共用其它启动器存档目录，或导入存档 ZIP。", "No save files exist in the active save folder yet.\nClick Select Saves to share another launcher's folder directly or import a save ZIP.");
             Add("msg.vault.backup_fail", "备份存档失败：{0}", "Save backup failed: {0}");
-            Add("msg.vault.restore_confirm", "确定要将以下快照恢复到当前转译目录吗？\n\n快照：{0}\n时间：{1}（{2} 个文件，{3}）\n目标：{4}\n\n• 恢复前会自动把当前目录已有存档再备份一份到保险箱（防误覆盖）\n• 全程 SHA-256 校验通过后才会原子切换", "Restore this snapshot into your active output folder?\n\nSnapshot: {0}\nTime: {1} ({2} files, {3})\nTarget: {4}\n\n• Existing live saves will be automatically backed up to the Vault first\n• Files are verified via SHA-256 before atomic swap");
+            Add("msg.vault.restore_confirm", "确定要切换到以下存档快照吗？\n\n快照：{0}\n时间：{1}（{2} 个文件，{3}）\n目标：{4}\n\n• 切换前会自动把当前目录已有存档再备份一份到保险箱（防误覆盖）\n• 全程 SHA-256 校验通过后才会原子切换", "Switch active saves to this snapshot?\n\nSnapshot: {0}\nTime: {1} ({2} files, {3})\nTarget: {4}\n\n• Existing live saves will be automatically backed up to the Vault first\n• Files are verified via SHA-256 before atomic swap");
             Add("msg.vault.restore_ok", "存档已校验并成功恢复！\n\n已恢复：{0} 个文件（{1}）\n目标目录：{2}{3}", "Saves verified and restored!\n\nRestored: {0} files ({1})\nTarget: {2}{3}");
-            Add("msg.vault.restore_ok_prebak", "\n恢复前旧存档已自动另存为：{0}", "\nPrevious live saves were auto-backed up as: {0}");
-            Add("msg.vault.restore_fail", "恢复存档未完成（原有存档已保持完好）：\n{0}", "Restore did not complete (existing live saves remain intact):\n{0}");
-            Add("msg.vault.import_folder_dlg", "选择旧版本目录（支持选择旧转译根目录、build、saves 或 xgamesave 任意一层）", "Select legacy save folder (root output dir, build, saves, or xgamesave)");
-            Add("msg.vault.import_zip_filter", "Snap 存档备份 (*.zip)|*.zip", "Snap Save Backups (*.zip)|*.zip");
-            Add("msg.vault.import_zip_title", "选择要恢复的存档备份 ZIP", "Select Save Backup ZIP to Restore");
+            Add("msg.vault.import_universal_ok", "存档已自动识别转换并安全导入！\n\n识别格式：{0}\n导入存档项：{1} 个容器 · {2} 个文件（{3}）\n生效目录：{4}{5}", "Saves auto-converted and imported safely!\n\nDetected Format: {0}\nImported: {1} container(s) · {2} files ({3})\nActive Folder: {4}{5}");
+            Add("msg.vault.restore_ok_prebak", "\n切换前旧存档已自动另存为：{0}", "\nPrevious live saves were auto-backed up as: {0}");
+            Add("msg.vault.restore_fail", "存档操作未完成（原有存档已保持完好）：\n{0}", "Save operation did not complete (existing live saves remain intact):\n{0}");
+            Add("msg.vault.import_folder_dlg", "选择任意存档目录（兼容 Snap、VIctory、WingVIn、Suspect、mandy、Vodka、7952987A、SARC0000 或裸存档文件所在目录）", "Select any save folder (Snap, VIctory, WingVIn, Suspect, mandy, Vodka, 7952987A, SARC0000, or raw Save Game Data folder)");
+            Add("msg.vault.import_zip_filter", "所有存档压缩包 (*.zip)|*.zip", "All Save Archives (*.zip)|*.zip");
+            Add("msg.vault.import_zip_title", "选择要导入的存档 ZIP（兼容 Snap、通用包及所有其它启动器存档）", "Select Save ZIP to Import (Snap, Universal, or Any Other Launcher)");
+            Add("msg.vault.import_ext_zip_confirm", "检测到外部存档压缩包：\n{0}\n\n启动器将自动提取并写入 Snap 统一 7952987A 存档目录：\n{1}\n\n• 切换前会自动把当前已有存档备份到安全保险箱\n• 是否立即导入并使用该存档？", "External save ZIP detected:\n{0}\n\nSnap will extract it cleanly into the unified 7952987A save folder:\n{1}\n\n• Existing live saves will be auto-backed up to the Save Vault first\n• Import and use this save now?");
+            Add("msg.vault.choose_dir_dlg", "选择任意存档目录（可选 WingVIn / Suspect / mandy / Vodka / VIctory 的存档目录或自定义目录；Snap 将直接读写该目录，无需转换）", "Select any save folder (WingVIn, Suspect, mandy, Vodka, VIctory, or any custom folder; Snap reads & writes it directly with zero conversion)");
+            Add("msg.vault.choose_dir_ok", "已直接关联存档目录！\n\n当前生效目录：{0}\n\n• 无需导入或转换，下次启动游戏将直接读写此目录（7952987A 通用格式）\n• 与其它启动器指向同一目录时，游戏进度实时互通\n• 随时可点「默认」切回 Snap 自带目录", "Active save folder linked!\n\nActive Folder: {0}\n\n• Zero conversion or copying — Snap will read & write this 7952987A folder directly\n• Pointing Snap and other launchers to the same folder keeps progress live-synced\n• Click Default anytime to return to Snap's built-in save folder");
+            Add("msg.vault.use_detected_confirm", "确定直接共用以下启动器的存档目录吗？\n\n来源：{0}\n目录：{1}\n内容：{2} 个存档容器（{3}）\n\n• 无需复制或转换，Snap 与该启动器将直接读写同一份 7952987A 存档，进度实时互通\n• 每次退出游戏后 Snap 仍会自动为你备份一份到安全保险箱", "Share this launcher's save folder directly?\n\nSource: {0}\nFolder: {1}\nContents: {2} container(s) ({3})\n\n• Zero copying or conversion — Snap and this launcher share the exact same 7952987A saves live\n• Snap still auto-backs up your saves to Save Vault on exit");
+            Add("msg.vault.export_zip_title", "导出标准 7952987A 通用存档 ZIP（全启动器直接通用）", "Export Standard 7952987A Universal Save ZIP (Works in All Launchers)");
+            Add("msg.vault.export_zip_filter",
+                "标准 7952987A 通用存档包 — Snap + 所有其它启动器通用 (*.zip)|*.zip|Snap 校验备份快照 (*.zip)|*.zip",
+                "Standard 7952987A Universal Save — Snap + All Other Launchers (*.zip)|*.zip|Snap Verified Vault Snapshot (*.zip)|*.zip");
+            Add("msg.vault.export_ok", "标准通用存档已成功导出！\n\n导出格式：{0}\n包含内容：{1} 个存档容器 · {2} 个文件（{3}）\n保存位置：{4}\n\n• 单一标准 7952987A 格式：导回 Snap 或给 VIctory / WingVIn / Suspect / mandy / Vodka 都能直接用\n\n是否在资源管理器中打开导出位置？", "Universal save exported!\n\nFormat: {0}\nIncluded: {1} container(s) · {2} files ({3})\nSaved to: {4}\n\n• Single standard 7952987A format: works directly in Snap, VIctory, WingVIn, Suspect, mandy & Vodka\n\nOpen the exported file location in Explorer?");
+            Add("msg.vault.export_fail", "导出存档失败：{0}", "Save export failed: {0}");
             Add("msg.vault.select_first", "请先在列表中选择一份快照。", "Please select a snapshot from the list first.");
-            Add("msg.vault.busy", "转译或游戏运行期间禁止备份/恢复存档，请先等待完成或关闭游戏。", "Cannot back up or restore saves while converting or while the game is running.");
+            Add("msg.vault.busy", "转译或游戏运行期间禁止操作存档，请先等待完成或关闭游戏。", "Cannot modify saves while converting or while the game is running.");
             Add("log.vault.auto_exit_ok", "[SAVE_VAULT] 游戏退出后已自动备份存档：{0}（{1} 个文件，{2}）", "[SAVE_VAULT] Auto-backed up saves after game exit: {0} ({1} files, {2})");
             Add("log.vault.auto_exit_skip", "[SAVE_VAULT] 游戏退出检测：存档内容无变化，跳过重复自动备份", "[SAVE_VAULT] Game exit check: saves unchanged, skipped duplicate auto-backup");
             Add("log.vault.auto_exit_warn", "[SAVE_VAULT] 警告：游戏退出自动备份失败（不影响现有存档）：{0}", "[SAVE_VAULT] WARN: Post-exit auto-backup failed (live saves unaffected): {0}");

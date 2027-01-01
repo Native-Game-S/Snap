@@ -2338,6 +2338,12 @@ pub fn stage_isolated_save_dir(
 
     if let Some(src_root) = source_profile_root {
         for keep in ["SettingsProfileSettings", "Player"] {
+            let hashed = crate::pc_xgameruntime::gs_7952_container_folder_name(keep);
+            let p_hashed = src_root.join(&hashed);
+            if p_hashed.is_dir() {
+                let _ = copy_dir_recursive(&p_hashed, &dir.join(&hashed));
+                continue;
+            }
             let p = src_root.join(keep);
             if p.is_dir() {
                 let _ = copy_dir_recursive(&p, &dir.join(keep));
@@ -2517,11 +2523,7 @@ pub fn early_init() {
     }
 
     // Stage isolated save dir (NEVER touches player saves SARC0000..SARC0015)
-    let normal_save_root = std::env::var("GTA6_SAVE_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::pc_platform::build_dir().join("saves").join("xgamesave"));
+    let normal_save_root = crate::pc_xgameruntime::gs_root_dir();
     let temp_root = crate::pc_platform::build_dir().join("temp");
     match stage_isolated_save_dir(
         &temp_root,

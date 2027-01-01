@@ -507,7 +507,7 @@ inline float3 nv_fol_eval_dynamic_wind_field_ex(
                         -(worldPos.y - fOrig.y) * fInvSize.y + 1.0f);
                     float fLOD = (worldPos.z - fOrig.z) * lodScale;
 
-                    Texture2D<float4> fTex = nv_fol_bindless_tex2d(texSlot);
+                    Texture2D<float4> fTex = nv_fol_bindless_tex2d_nu(texSlot);
                     float3 s = fTex.SampleLevel(samp64, fUV, fLOD).xyz;
 
                     // Stage 1: remap sample before loading height-attenuation params (cuts peak live VGPRs)

@@ -172,12 +172,9 @@ struct PropFoliageVertexOut
     float4 prevClipMV   : TEXCOORD6;
 };
 
-// Compact threadgroup-uniform instance cache when packShift == 0
-#if NV_FOLIAGE_HAS_SKINNING
-groupshared NvFolSkinInstanceContext gs_instCtx;
-#else
-groupshared NvFolInstanceContext gs_instCtx;
-#endif
+// Compact threadgroup-uniform dispatch broadcast (16B hdr + 2KB sub-meshlet table; ZERO pre-barrier ctx/tex!)
+groupshared uint4 gs_propHdr;
+groupshared uint4 gs_propSub[128];
 
 [NumThreads(128, 1, 1)]
 [OutputTopology("triangle")]
@@ -192,61 +189,106 @@ void MS_VS_PropFoliageDeferred(
     uint table2Bytes = g_rage_table_base_bytes.z;
     uint drawFlags   = g_rage_inline_4.z;
 
-#if NV_FOLIAGE_HAS_SKINNING
-    NvFolMeshletDispatch disp = nv_fol_decode_meshlet_dispatch_nocull(
-        gtid, gid.x, table0Bytes, table1Bytes, drawFlags, NV_PROP_T1_MESHLET);
-#else
-    NvFolMeshletDispatch disp = nv_fol_decode_meshlet_dispatch(
-        gtid, gid.x, table0Bytes, table1Bytes, drawFlags);
-#endif
+    ByteAddressBuffer meshletBuf = nv_fol_raw_srv_byteoff(table1Bytes, NV_PROP_T1_MESHLET);
+    uint2 hdr01 = meshletBuf.Load2(0u);
+    uint hdr0 = hdr01.x;
+    uint hdr1 = hdr01.y;
+    uint numMeshlets = hdr0 & 0x1FFFFu;
+    uint primTableBase = ((hdr0 << 4) & 0x1FFFF0u) | 12u;
+    uint vertIndexTableBase = primTableBase + (hdr1 << 2);
 
-    uint emitV = disp.validCounts ? disp.groupVertCount : 0u;
-    uint emitP = disp.validCounts ? disp.groupPrimCount : 0u;
-    SetMeshOutputCounts(emitV, emitP);
-
-    if (!disp.validCounts)
+    uint packShift = drawFlags >> 29;
+    if (packShift == 0u)
     {
-        return;
-    }
-
-    bool singleInstanceGroup = ((drawFlags >> 29) == 0u);
-#if NV_FOLIAGE_HAS_SKINNING
-    NvFolSkinInstanceContext ctx;
-#else
-    NvFolInstanceContext ctx;
-#endif
-    bool needEval = singleInstanceGroup ? (gtid == 0u) : (gtid < disp.groupVertCount);
-    if (needEval)
-    {
-#if NV_FOLIAGE_HAS_SKINNING
-        ctx = nv_fol_eval_skin_instance_context(disp.instIdx, table0Bytes, table1Bytes, g_s0);
-#else
-        ctx = nv_fol_eval_instance_context(disp.instIdx, table0Bytes, table1Bytes, g_s0);
-#endif
-        if (singleInstanceGroup)
+        if (gtid == 0u)
         {
-            gs_instCtx = ctx;
+#if NV_FOLIAGE_HAS_SKINNING
+            uint4 d0 = nv_fol_decode_meshlet_uniform_nocull_lane0(
+                meshletBuf, gid.x, numMeshlets, vertIndexTableBase);
+#else
+            uint4 d0 = nv_fol_decode_meshlet_uniform_lane0(
+                meshletBuf, gid.x, table0Bytes, drawFlags, numMeshlets, vertIndexTableBase);
+#endif
+            gs_propSub[0] = d0;
+            gs_propHdr = uint4(d0.w & 0xFFFFu, d0.w >> 16, 0u, 0u);
         }
     }
-    if (singleInstanceGroup)
+    else
     {
-        GroupMemoryBarrierWithGroupSync();
-        ctx = gs_instCtx;
+        uint packed0 = meshletBuf.Load(12u);
+        uint v0 = (packed0 & 127u) + 1u;
+        uint p0 = ((packed0 >> 7) & 127u) + 1u;
+        if (gtid * v0 < 128u)
+        {
+            uint baseInstMeshletIdx = gid.x << packShift;
+            uint totalBatchedCount = 0u;
+#if NV_FOLIAGE_HAS_SKINNING
+            uint4 subDisp = nv_fol_decode_meshlet_packed_nocull_sub(
+                meshletBuf, baseInstMeshletIdx + gtid, table0Bytes, drawFlags,
+                numMeshlets, vertIndexTableBase, 2752u, totalBatchedCount);
+#else
+            uint4 subDisp = nv_fol_decode_meshlet_packed_sub(
+                meshletBuf, baseInstMeshletIdx + gtid, table0Bytes, drawFlags,
+                numMeshlets, vertIndexTableBase, totalBatchedCount);
+#endif
+            gs_propSub[gtid] = subDisp;
+            if (gtid == 0u)
+            {
+                uint endBatch = baseInstMeshletIdx + (1u << packShift);
+                uint activeBatch = ((endBatch < totalBatchedCount) ? endBatch : totalBatchedCount) - baseInstMeshletIdx;
+                gs_propHdr = uint4(activeBatch * (subDisp.w & 0xFFFFu), activeBatch * (subDisp.w >> 16), v0, p0);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint4 bcastHdr = gs_propHdr;
+    bool groupActive = (bcastHdr.x != 0u) && (bcastHdr.y != 0u) &&
+                       (bcastHdr.x <= 128u) && (bcastHdr.y <= 128u);
+    uint emitV = groupActive ? bcastHdr.x : 0u;
+    uint emitP = groupActive ? bcastHdr.y : 0u;
+
+    NvFolMeshletDispatch disp = (NvFolMeshletDispatch)0;
+    if (groupActive)
+    {
+        if (packShift == 0u)
+        {
+            disp = nv_fol_unpack_uniform_disp(gs_propSub[0], gtid, primTableBase);
+        }
+        else
+        {
+            uint localSubIdxV = gtid / bcastHdr.z;
+            uint localSubIdxP = gtid / bcastHdr.w;
+            disp = nv_fol_unpack_packed_sub(
+                gs_propSub[localSubIdxV], gs_propSub[localSubIdxP], gtid, emitV, emitP, localSubIdxV, localSubIdxP, primTableBase);
+        }
     }
 
-    ByteAddressBuffer meshletBuf = nv_fol_raw_srv_byteoff(table1Bytes, NV_PROP_T1_MESHLET);
-
-    // Emit triangle indices
-    if (gtid < disp.groupPrimCount)
+    // Unified vertex path (0 pre-barrier ctx/tex, early cull skip, 0 early return, 1 tight emit BB)
+    PropFoliageVertexOut v = (PropFoliageVertexOut)0;
+    if (gtid < emitV)
     {
-        outTris[gtid] = nv_fol_load_triangle_indices(
-            meshletBuf, disp.primTableBase, disp.primStart,
-            disp.localPrimIdx, disp.primVertOffset, disp.groupVertCount);
-    }
-
-    // Emit vertices
-    if (gtid < disp.groupVertCount)
-    {
+#if NV_FOLIAGE_HAS_SKINNING
+        ByteAddressBuffer instIdxBuf  = nv_fol_raw_srv_byteoff(table1Bytes, NV_PROP_T1_INST_IDX);
+        ByteAddressBuffer cullMaskBuf = nv_fol_raw_srv_byteoff(table1Bytes, NV_PROP_T1_CULL_MASK);
+#else
+        ByteAddressBuffer instIdxBuf  = nv_fol_raw_srv_byteoff(table1Bytes, 192u);
+        ByteAddressBuffer cullMaskBuf = nv_fol_raw_srv_byteoff(table1Bytes, 224u);
+#endif
+        uint rawInst  = instIdxBuf.Load(disp.instIdx << 2);
+        uint matIdx   = rawInst & 0xFFFFu;
+        uint cullWord = cullMaskBuf.Load((matIdx >> 5) << 2);
+        if ((cullWord & (1u << (rawInst & 31u))) != 0u)
+        {
+            v.clipPos = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        else
+        {
+#if NV_FOLIAGE_HAS_SKINNING
+        NvFolSkinInstanceContext ctx = nv_fol_eval_skin_instance_context(disp.instIdx, table0Bytes, table1Bytes, g_s0);
+#else
+        NvFolInstanceContext ctx = nv_fol_eval_instance_context(disp.instIdx, table0Bytes, table1Bytes, g_s0);
+#endif
         NvFolGeomHeader   geomHdr = nv_fol_load_geom_header();
         NvFolDrawMaterial mat     = nv_fol_load_draw_material(table0Bytes, table2Bytes);
         uint vIdx = nv_fol_load_vertex_index(meshletBuf, disp.vertByteBase, disp.localVertIdx);
@@ -346,7 +388,6 @@ void MS_VS_PropFoliageDeferred(
                       + outLocalN.y * ctx.currRow1
                       + outLocalN.z * ctx.currRow2;
 
-        PropFoliageVertexOut v;
         v.clipPos     = clipPos;
         v.uv0         = float4(uv0.x, uv0.y, 1.0f, 1.0f);
         v.worldNormal = worldN;
@@ -369,7 +410,24 @@ void MS_VS_PropFoliageDeferred(
             prevClip.y * -0.5f * mvScale.y,
             prevClip.z,
             prevClip.w);
+        } // not culled
+    }
 
+    uint3 triOut = uint3(0u, 0u, 0u);
+    if (gtid < emitP)
+    {
+        triOut = nv_fol_load_triangle_indices(
+            meshletBuf, disp.primTableBase, disp.primStart,
+            disp.localPrimIdx, disp.primVertOffset, emitV);
+    }
+
+    SetMeshOutputCounts(emitV, emitP);
+    if (gtid < emitP)
+    {
+        outTris[gtid] = triOut;
+    }
+    if (gtid < emitV)
+    {
         outVerts[gtid] = v;
     }
 }

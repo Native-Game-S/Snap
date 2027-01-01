@@ -73,6 +73,12 @@ inline Texture2D<float4> nv_fol_bindless_tex2d(uint raw_slot_masked)
     return ResourceDescriptorHeap[rage_bindless_view_slot(raw_slot_masked, RAGE_NULL_SRV_TEX2D)];
 }
 
+inline Texture2D<float4> nv_fol_bindless_tex2d_nu(uint raw_slot_masked)
+{
+    uint idx = rage_bindless_view_slot(raw_slot_masked, RAGE_NULL_SRV_TEX2D);
+    return ResourceDescriptorHeap[NonUniformResourceIndex(idx)];
+}
+
 inline Buffer<float4> nv_fol_bindless_typed_f4(uint raw_slot_masked)
 {
     return ResourceDescriptorHeap[rage_bindless_view_slot(raw_slot_masked, RAGE_NULL_SRV_TYPED_BUF)];
@@ -109,231 +115,247 @@ struct NvFolMeshletDispatch
     bool validCounts;
 };
 
-inline NvFolMeshletDispatch nv_fol_decode_meshlet_dispatch_ex(
-    uint gtid,
+inline uint4 nv_fol_decode_meshlet_uniform_lane0(
+    ByteAddressBuffer meshletBuf,
     uint groupIdX,
     uint table0Bytes,
-    uint table1Bytes,
     uint drawFlags,
-    uint meshletTableByteOff)
+    uint numMeshlets,
+    uint vertIndexTableBase)
 {
-    NvFolMeshletDispatch d;
-    ByteAddressBuffer meshletBuf = nv_fol_raw_srv_byteoff(table1Bytes, meshletTableByteOff);
-
-    uint2 hdr01 = meshletBuf.Load2(0u);
-    uint hdr0 = hdr01.x;
-    uint hdr1 = hdr01.y;
-    uint numMeshlets = hdr0 & 0x1FFFFu;
-
-    uint packShift = drawFlags >> 29;
-    uint baseInstMeshletIdx = groupIdX;
-    uint instMeshletIdx = groupIdX;
-    uint localSubIdxV = 0u;
-    uint localSubIdxP = 0u;
-
-    if (packShift != 0u)
-    {
-        uint packed0 = meshletBuf.Load(12u);
-        uint v0 = (packed0 & 127u) + 1u;
-        uint p0 = ((packed0 >> 7) & 127u) + 1u;
-        baseInstMeshletIdx = groupIdX << packShift;
-        localSubIdxV = gtid / v0;
-        localSubIdxP = gtid / p0;
-        instMeshletIdx = baseInstMeshletIdx + localSubIdxV;
-    }
-
-    uint totalBatchedCount = 0u;
     uint packedMeshInst = 0xFFFFFFFFu;
-
     if ((drawFlags & 0x10000000u) != 0u)
     {
+        uint rawSlot = 0u;
+        uint elemIdx = 0u;
+        bool doIndLoad = true;
         if ((drawFlags & 0x08000000u) != 0u)
         {
             ByteAddressBuffer batchBuf = nv_fol_raw_srv_byteoff(table0Bytes, 2752u);
             uint batchInfo = batchBuf.Load((drawFlags << 2) & 0x1FFFFFFCu);
-            uint clampedIdx = instMeshletIdx;
-            if (packShift != 0u)
-            {
-                totalBatchedCount = batchInfo >> 15;
-                uint maxIdx = totalBatchedCount - 1u;
-                clampedIdx = (maxIdx < instMeshletIdx) ? maxIdx : instMeshletIdx;
-            }
             uint pageIdx = batchInfo & 0x7FFFu;
             if (pageIdx != 0x7FFFu)
             {
                 ByteAddressBuffer indTableBuf = nv_fol_raw_srv_byteoff(table0Bytes, 1600u);
-                uint rawSlot = indTableBuf.Load(2040u) & 0x07FFFFFFu;
-                Buffer<float4> indBuf = nv_fol_bindless_typed_f4(rawSlot);
-                packedMeshInst = asuint(indBuf.Load((pageIdx << 4) + clampedIdx).x);
+                rawSlot = indTableBuf.Load(2040u) & 0x07FFFFFFu;
+                elemIdx = (pageIdx << 4) + groupIdX;
+            }
+            else
+            {
+                doIndLoad = false;
             }
         }
         else
         {
-            uint rawSlot = drawFlags & 0x3FFu;
-            uint elemIdx = ((drawFlags >> 6) & 0x1FFFF0u) + instMeshletIdx;
+            rawSlot = drawFlags & 0x3FFu;
+            elemIdx = ((drawFlags >> 6) & 0x1FFFF0u) + groupIdX;
+        }
+        if (doIndLoad)
+        {
             Buffer<float4> indBuf = nv_fol_bindless_typed_f4(rawSlot);
             packedMeshInst = asuint(indBuf.Load(elemIdx).x);
         }
     }
 
+    uint meshletIdx;
+    uint instIdx;
     if ((int)packedMeshInst >= 0)
     {
-        d.meshletIdx = packedMeshInst & 0xFFFFu;
-        d.instIdx = packedMeshInst >> 16;
+        meshletIdx = packedMeshInst & 0xFFFFu;
+        instIdx = packedMeshInst >> 16;
     }
     else
     {
-        d.instIdx = instMeshletIdx / numMeshlets;
-        d.meshletIdx = instMeshletIdx - d.instIdx * numMeshlets;
+        instIdx = groupIdX / numMeshlets;
+        meshletIdx = groupIdX - instIdx * numMeshlets;
     }
 
-    uint2 ml01 = meshletBuf.Load2(12u + (d.meshletIdx << 4));
+    uint2 ml01 = meshletBuf.Load2((meshletIdx << 4) | 12u);
     uint ml0 = ml01.x;
     uint ml1 = ml01.y;
-
-    d.primTableBase = ((hdr0 << 4) & 0x1FFFF0u) | 12u;
-    uint vertIndexTableBase = d.primTableBase + (hdr1 << 2);
-
     uint vertCount = (ml0 & 127u) + 1u;
     uint primCount = ((ml0 >> 7) & 127u) + 1u;
     uint vertStart = (ml1 & 0xFFFFu) | ((ml0 << 2) & 0x10000u);
-    d.primStart = (ml1 >> 16) | ((ml0 << 1) & 0x10000u);
-    d.vertByteBase = vertIndexTableBase + (vertStart << 1);
-
-    if (packShift != 0u)
-    {
-        uint endBatch = baseInstMeshletIdx + (1u << packShift);
-        uint activeBatch = ((endBatch < totalBatchedCount) ? endBatch : totalBatchedCount) - baseInstMeshletIdx;
-        d.outVertCount = activeBatch * vertCount;
-        d.outPrimCount = activeBatch * primCount;
-        d.localVertIdx = gtid - localSubIdxV * vertCount;
-        d.localPrimIdx = gtid - localSubIdxP * primCount;
-        d.primVertOffset = localSubIdxP * vertCount;
-    }
-    else
-    {
-        d.outVertCount = vertCount;
-        d.outPrimCount = primCount;
-        d.localVertIdx = gtid;
-        d.localPrimIdx = gtid;
-        d.primVertOffset = 0u;
-    }
-
-    d.groupVertCount = WaveReadLaneFirst(d.outVertCount);
-    d.groupPrimCount = WaveReadLaneFirst(d.outPrimCount);
-    bool invalid = (d.groupVertCount == 0u) || (d.groupPrimCount == 0u) ||
-                   (d.groupVertCount > 128u) || (d.groupPrimCount > 128u);
-    d.validCounts = (WaveReadLaneFirst(invalid ? 1u : 0u) == 0u);
-    return d;
+    uint primStart = (ml1 >> 16) | ((ml0 << 1) & 0x10000u);
+    uint vertByteBase = vertIndexTableBase + (vertStart << 1);
+    return uint4(instIdx, vertByteBase, primStart, vertCount | (primCount << 16));
 }
 
-inline NvFolMeshletDispatch nv_fol_decode_meshlet_dispatch(
-    uint gtid,
+inline uint4 nv_fol_decode_meshlet_uniform_nocull_lane0(
+    ByteAddressBuffer meshletBuf,
     uint groupIdX,
-    uint table0Bytes,
-    uint table1Bytes,
-    uint drawFlags)
+    uint numMeshlets,
+    uint vertIndexTableBase)
 {
-    return nv_fol_decode_meshlet_dispatch_ex(gtid, groupIdX, table0Bytes, table1Bytes, drawFlags, 128u);
+    uint instIdx = groupIdX / numMeshlets;
+    uint meshletIdx = groupIdX - instIdx * numMeshlets;
+
+    uint2 ml01 = meshletBuf.Load2((meshletIdx << 4) | 12u);
+    uint ml0 = ml01.x;
+    uint ml1 = ml01.y;
+    uint vertCount = (ml0 & 127u) + 1u;
+    uint primCount = ((ml0 >> 7) & 127u) + 1u;
+    uint vertStart = (ml1 & 0xFFFFu) | ((ml0 << 2) & 0x10000u);
+    uint primStart = (ml1 >> 16) | ((ml0 << 1) & 0x10000u);
+    uint vertByteBase = vertIndexTableBase + (vertStart << 1);
+    return uint4(instIdx, vertByteBase, primStart, vertCount | (primCount << 16));
 }
 
-// No-Cull (MSNC) RAGE meshlet dispatch: skips culled indirection buffer completely,
-// directly computes instIdx/meshletIdx via native udiv/umod, and reads batched count
-// only when packShift != 0 && (drawFlags & 0x08000000u) != 0.
-inline NvFolMeshletDispatch nv_fol_decode_meshlet_dispatch_nocull_ex(
+inline NvFolMeshletDispatch nv_fol_unpack_uniform_disp(
+    uint4 bcast,
     uint gtid,
-    uint groupIdX,
-    uint table0Bytes,
-    uint table1Bytes,
-    uint drawFlags,
-    uint meshletTableByteOff,
-    uint batchBufByteOff)
+    uint primTableBase)
 {
     NvFolMeshletDispatch d;
-    ByteAddressBuffer meshletBuf = nv_fol_raw_srv_byteoff(table1Bytes, meshletTableByteOff);
-
-    uint2 hdr01 = meshletBuf.Load2(0u);
-    uint hdr0 = hdr01.x;
-    uint hdr1 = hdr01.y;
-    uint numMeshlets = hdr0 & 0x1FFFFu;
-
-    uint packShift = drawFlags >> 29;
-    uint baseInstMeshletIdx = groupIdX;
-    uint instMeshletIdx = groupIdX;
-    uint localSubIdxV = 0u;
-    uint localSubIdxP = 0u;
-
-    if (packShift != 0u)
-    {
-        uint packed0 = meshletBuf.Load(12u);
-        uint v0 = (packed0 & 127u) + 1u;
-        uint p0 = ((packed0 >> 7) & 127u) + 1u;
-        baseInstMeshletIdx = groupIdX << packShift;
-        localSubIdxV = gtid / v0;
-        localSubIdxP = gtid / p0;
-        instMeshletIdx = baseInstMeshletIdx + localSubIdxV;
-    }
-
-    d.instIdx = instMeshletIdx / numMeshlets;
-    d.meshletIdx = instMeshletIdx - d.instIdx * numMeshlets;
-
-    uint totalBatchedCount = 0u;
-    if ((packShift != 0u) && ((drawFlags & 0x08000000u) != 0u))
-    {
-        ByteAddressBuffer batchBuf = nv_fol_raw_srv_byteoff(table0Bytes, batchBufByteOff);
-        totalBatchedCount = batchBuf.Load((drawFlags << 2) & 0x1FFFFFFCu) >> 15;
-    }
-
-    uint2 ml01 = meshletBuf.Load2(12u + (d.meshletIdx << 4));
-    uint ml0 = ml01.x;
-    uint ml1 = ml01.y;
-
-    d.primTableBase = ((hdr0 << 4) & 0x1FFFF0u) | 12u;
-    uint vertIndexTableBase = d.primTableBase + (hdr1 << 2);
-
-    uint vertCount = (ml0 & 127u) + 1u;
-    uint primCount = ((ml0 >> 7) & 127u) + 1u;
-    uint vertStart = (ml1 & 0xFFFFu) | ((ml0 << 2) & 0x10000u);
-    d.primStart = (ml1 >> 16) | ((ml0 << 1) & 0x10000u);
-    d.vertByteBase = vertIndexTableBase + (vertStart << 1);
-
-    if (packShift != 0u)
-    {
-        uint endBatch = baseInstMeshletIdx + (1u << packShift);
-        uint activeBatch = ((endBatch < totalBatchedCount) ? endBatch : totalBatchedCount) - baseInstMeshletIdx;
-        d.outVertCount = activeBatch * vertCount;
-        d.outPrimCount = activeBatch * primCount;
-        d.localVertIdx = gtid - localSubIdxV * vertCount;
-        d.localPrimIdx = gtid - localSubIdxP * primCount;
-        d.primVertOffset = localSubIdxP * vertCount;
-    }
-    else
-    {
-        d.outVertCount = vertCount;
-        d.outPrimCount = primCount;
-        d.localVertIdx = gtid;
-        d.localPrimIdx = gtid;
-        d.primVertOffset = 0u;
-    }
-
-    d.groupVertCount = WaveReadLaneFirst(d.outVertCount);
-    d.groupPrimCount = WaveReadLaneFirst(d.outPrimCount);
+    d.meshletIdx = 0u;
+    d.instIdx = bcast.x;
+    d.vertByteBase = bcast.y;
+    d.primStart = bcast.z;
+    d.groupVertCount = bcast.w & 0xFFFFu;
+    d.groupPrimCount = bcast.w >> 16;
+    d.outVertCount = d.groupVertCount;
+    d.outPrimCount = d.groupPrimCount;
+    d.localVertIdx = gtid;
+    d.localPrimIdx = gtid;
+    d.primVertOffset = 0u;
+    d.primTableBase = primTableBase;
     bool invalid = (d.groupVertCount == 0u) || (d.groupPrimCount == 0u) ||
                    (d.groupVertCount > 128u) || (d.groupPrimCount > 128u);
-    d.validCounts = (WaveReadLaneFirst(invalid ? 1u : 0u) == 0u);
+    d.validCounts = !invalid;
     return d;
 }
 
-inline NvFolMeshletDispatch nv_fol_decode_meshlet_dispatch_nocull(
-    uint gtid,
-    uint groupIdX,
+inline uint4 nv_fol_decode_meshlet_packed_sub(
+    ByteAddressBuffer meshletBuf,
+    uint instMeshletIdx,
     uint table0Bytes,
-    uint table1Bytes,
     uint drawFlags,
-    uint meshletTableByteOff)
+    uint numMeshlets,
+    uint vertIndexTableBase,
+    out uint outTotalBatchedCount)
 {
-    return nv_fol_decode_meshlet_dispatch_nocull_ex(
-        gtid, groupIdX, table0Bytes, table1Bytes, drawFlags, meshletTableByteOff, 2752u);
+    outTotalBatchedCount = 0u;
+    uint packedMeshInst = 0xFFFFFFFFu;
+    if ((drawFlags & 0x10000000u) != 0u)
+    {
+        uint rawSlot = 0u;
+        uint elemIdx = 0u;
+        bool doIndLoad = true;
+        if ((drawFlags & 0x08000000u) != 0u)
+        {
+            ByteAddressBuffer batchBuf = nv_fol_raw_srv_byteoff(table0Bytes, 2752u);
+            uint batchInfo = batchBuf.Load((drawFlags << 2) & 0x1FFFFFFCu);
+            uint totalBatchedCount = batchInfo >> 15;
+            outTotalBatchedCount = totalBatchedCount;
+            uint maxIdx = totalBatchedCount - 1u;
+            uint clampedIdx = (maxIdx < instMeshletIdx) ? maxIdx : instMeshletIdx;
+            uint pageIdx = batchInfo & 0x7FFFu;
+            if (pageIdx != 0x7FFFu)
+            {
+                ByteAddressBuffer indTableBuf = nv_fol_raw_srv_byteoff(table0Bytes, 1600u);
+                rawSlot = indTableBuf.Load(2040u) & 0x07FFFFFFu;
+                elemIdx = (pageIdx << 4) + clampedIdx;
+            }
+            else
+            {
+                doIndLoad = false;
+            }
+        }
+        else
+        {
+            rawSlot = drawFlags & 0x3FFu;
+            elemIdx = ((drawFlags >> 6) & 0x1FFFF0u) + instMeshletIdx;
+        }
+        if (doIndLoad)
+        {
+            Buffer<float4> indBuf = nv_fol_bindless_typed_f4(rawSlot);
+            packedMeshInst = asuint(indBuf.Load(elemIdx).x);
+        }
+    }
+
+    uint meshletIdx;
+    uint instIdx;
+    if ((int)packedMeshInst >= 0)
+    {
+        meshletIdx = packedMeshInst & 0xFFFFu;
+        instIdx = packedMeshInst >> 16;
+    }
+    else
+    {
+        instIdx = instMeshletIdx / numMeshlets;
+        meshletIdx = instMeshletIdx - instIdx * numMeshlets;
+    }
+
+    uint2 ml01 = meshletBuf.Load2((meshletIdx << 4) | 12u);
+    uint ml0 = ml01.x;
+    uint ml1 = ml01.y;
+    uint vertCount = (ml0 & 127u) + 1u;
+    uint primCount = ((ml0 >> 7) & 127u) + 1u;
+    uint vertStart = (ml1 & 0xFFFFu) | ((ml0 << 2) & 0x10000u);
+    uint primStart = (ml1 >> 16) | ((ml0 << 1) & 0x10000u);
+    uint vertByteBase = vertIndexTableBase + (vertStart << 1);
+    return uint4(instIdx, vertByteBase, primStart, vertCount | (primCount << 16));
+}
+
+inline uint4 nv_fol_decode_meshlet_packed_nocull_sub(
+    ByteAddressBuffer meshletBuf,
+    uint instMeshletIdx,
+    uint table0Bytes,
+    uint drawFlags,
+    uint numMeshlets,
+    uint vertIndexTableBase,
+    uint batchBufByteOff,
+    out uint outTotalBatchedCount)
+{
+    uint instIdx = instMeshletIdx / numMeshlets;
+    uint meshletIdx = instMeshletIdx - instIdx * numMeshlets;
+
+    outTotalBatchedCount = 0u;
+    if ((drawFlags & 0x08000000u) != 0u)
+    {
+        ByteAddressBuffer batchBuf = nv_fol_raw_srv_byteoff(table0Bytes, batchBufByteOff);
+        outTotalBatchedCount = batchBuf.Load((drawFlags << 2) & 0x1FFFFFFCu) >> 15;
+    }
+
+    uint2 ml01 = meshletBuf.Load2((meshletIdx << 4) | 12u);
+    uint ml0 = ml01.x;
+    uint ml1 = ml01.y;
+    uint vertCount = (ml0 & 127u) + 1u;
+    uint primCount = ((ml0 >> 7) & 127u) + 1u;
+    uint vertStart = (ml1 & 0xFFFFu) | ((ml0 << 2) & 0x10000u);
+    uint primStart = (ml1 >> 16) | ((ml0 << 1) & 0x10000u);
+    uint vertByteBase = vertIndexTableBase + (vertStart << 1);
+    return uint4(instIdx, vertByteBase, primStart, vertCount | (primCount << 16));
+}
+
+inline NvFolMeshletDispatch nv_fol_unpack_packed_sub(
+    uint4 bcastSubV,
+    uint4 bcastSubP,
+    uint gtid,
+    uint groupVertCount,
+    uint groupPrimCount,
+    uint localSubIdxV,
+    uint localSubIdxP,
+    uint primTableBase)
+{
+    NvFolMeshletDispatch d;
+    d.meshletIdx     = 0u;
+    d.instIdx        = bcastSubV.x;
+    d.vertByteBase   = bcastSubV.y;
+    d.primStart      = bcastSubP.z;
+    uint subVCV      = bcastSubV.w & 0xFFFFu;
+    uint subVCP      = bcastSubP.w & 0xFFFFu;
+    uint subPCP      = bcastSubP.w >> 16;
+    d.groupVertCount = groupVertCount;
+    d.groupPrimCount = groupPrimCount;
+    d.outVertCount   = groupVertCount;
+    d.outPrimCount   = groupPrimCount;
+    d.localVertIdx   = gtid - localSubIdxV * subVCV;
+    d.localPrimIdx   = gtid - localSubIdxP * subPCP;
+    d.primVertOffset = localSubIdxP * subVCP;
+    d.primTableBase  = primTableBase;
+    d.validCounts    = true;
+    return d;
 }
 
 inline uint nv_fol_load_vertex_index(ByteAddressBuffer meshletBuf, uint vertByteBase, uint localVertIdx)
@@ -684,7 +706,7 @@ inline void nv_fol_eval_terrain_wind_field(
                 -(worldPos.y - fOrig.y) * fInvSize.y + 1.0f);
             float fLOD = (worldPos.z - fOrig.z) * lodScale;
 
-            Texture2D<float4> fTex = nv_fol_bindless_tex2d(texSlot);
+            Texture2D<float4> fTex = nv_fol_bindless_tex2d_nu(texSlot);
             float3 s = fTex.SampleLevel(samp64, fUV, fLOD).xyz;
 
             float3 p64  = ffBuf.Load<float3>(base + 64u);

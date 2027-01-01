@@ -50,6 +50,8 @@ struct CsmDrawVertexOut
     precise float4 clipPos : SV_Position;
 };
 
+groupshared uint4 gs_csm_simple;
+
 [NumThreads(128, 1, 1)]
 [OutputTopology("triangle")]
 void MS_VS_CascadeShadows_draw(
@@ -65,40 +67,49 @@ void MS_VS_CascadeShadows_draw(
     uint drawFlags = g_rage_inline_3.x;
 #endif
 
-    // Single meshletBuf descriptor handle shared across direct/indirect paths
+    // Single meshletBuf descriptor handle; lane-0 indirect/header decode + 16B LDS broadcast
     ByteAddressBuffer meshletBuf = csm_raw_srv(table1Bytes, CSM_T1_BASE_OFF + 0u);
-
-    // Resolve meshletIdx first: indirect path skips meshletBuf hdr01 before indBuf!
-    uint meshletIdx;
-    if ((drawFlags & 0x10000000u) != 0u)
+    if (gtid == 0u)
     {
-        uint rawSlot = drawFlags & 1023u;
-        Buffer<float4> indBuf = ResourceDescriptorHeap[(rawSlot == 0u) ? RAGE_NULL_SRV_TYPED_BUF : rawSlot];
-        uint elemIdx = ((drawFlags >> 6) & 0x1FFFF0u) + gid.x;
-        meshletIdx = WaveReadLaneFirst(asuint(indBuf.Load(elemIdx).x)) & 0xFFFFu;
+        uint2 hdr01 = meshletBuf.Load2(0u);
+        uint meshletIdx;
+        if ((drawFlags & 0x10000000u) != 0u)
+        {
+            uint rawSlot = drawFlags & 1023u;
+            Buffer<float4> indBuf = ResourceDescriptorHeap[(rawSlot == 0u) ? RAGE_NULL_SRV_TYPED_BUF : rawSlot];
+            uint elemIdx = ((drawFlags >> 6) & 0x1FFFF0u) + gid.x;
+            meshletIdx = asuint(indBuf.Load(elemIdx).x) & 0xFFFFu;
+        }
+        else
+        {
+            uint numMeshlets = hdr01.x & 0x1FFFFu;
+            meshletIdx = (gid.x < numMeshlets) ? gid.x : 0u;
+        }
+        uint2 ml01 = meshletBuf.Load2((meshletIdx << 4) | 12u);
+        uint vc = (ml01.x & 127u) + 1u;
+        uint pc = ((ml01.x >> 7) & 127u) + 1u;
+        uint ptb = ((hdr01.x << 4) & 0x1FFFF0u) | 12u;
+        uint vs = (ml01.y & 0xFFFFu) | ((ml01.x << 2) & 0x10000u);
+        uint ps = (ml01.y >> 16) | ((ml01.x << 1) & 0x10000u);
+        uint vbb = ptb + (hdr01.y << 2) + (vs << 1);
+        gs_csm_simple = uint4(vbb, ps, ptb, vc | (pc << 16));
     }
-    else
-    {
-        uint numMeshlets = meshletBuf.Load(0u) & 0x1FFFFu;
-        meshletIdx = (gid.x < numMeshlets) ? gid.x : 0u;
-    }
+    GroupMemoryBarrierWithGroupSync();
 
-    uint2 ml01 = meshletBuf.Load2((meshletIdx << 4) | 12u);
-    uint vertCount = (ml01.x & 127u) + 1u;
-    uint primCount = ((ml01.x >> 7) & 127u) + 1u;
+    uint4 bcast = gs_csm_simple;
+    uint vertByteBase  = bcast.x;
+    uint primStart     = bcast.y;
+    uint primTableBase = bcast.z;
+    uint vertCount     = bcast.w & 0xFFFFu;
+    uint primCount     = bcast.w >> 16;
 
-    // Emit MSG_GS_ALLOC_REQ immediately before reading hdr01 / vertices / primitives
+    // Emit MSG_GS_ALLOC_REQ immediately with 100% uniform counts (0 pre-SMOC WaveReadLaneFirst!)
     SetMeshOutputCounts(vertCount, primCount);
-
-    // Load hdr01 after SetMeshOutputCounts (hides in barrier #2 latency!)
-    uint2 hdr01 = meshletBuf.Load2(0u);
-    uint primTableBase = ((hdr01.x << 4) & 0x1FFFF0u) | 12u;
 
     // Vertex block BEFORE primitive block (avoids s_wait_expcnt stall before vertex fetches!)
     if (gtid < vertCount)
     {
-        uint vertStart = (ml01.y & 0xFFFFu) | ((ml01.x << 2) & 0x10000u);
-        uint vertByteAddr = primTableBase + (hdr01.y << 2) + ((vertStart + gtid) << 1);
+        uint vertByteAddr = vertByteBase + (gtid << 1);
         uint idxWord = meshletBuf.Load(vertByteAddr & 0x7FFFFFFCu);
         uint vIdx = ((vertByteAddr & 2u) != 0u) ? (idxWord >> 16) : (idxWord & 0xFFFFu);
 
@@ -152,7 +163,6 @@ void MS_VS_CascadeShadows_draw(
     // Primitive block LAST (export prim + s_wait_expcnt hides behind final barrier!)
     if (gtid < primCount)
     {
-        uint primStart = (ml01.y >> 16) | ((ml01.x << 1) & 0x10000u);
         uint packed = meshletBuf.Load(primTableBase + ((primStart + gtid) << 2));
         uint i0 = packed & 127u;
         uint i1 = (packed >> 7) & 127u;

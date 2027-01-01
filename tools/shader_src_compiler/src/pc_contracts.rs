@@ -577,6 +577,14 @@ pub fn enforce_abi_and_contract_guard(
         bail!("ABI GUARD FAIL [{}]: {}", entry.key_hex, msg);
     }
 
+    // 10. Static DXIL CFG guard enforcing NVIDIA Ada (nvwgf2umx.dll) Mesh Shader invariants across
+    //     all packShift (drawFlags >> 29) and indirect bufferLoad Mesh Shaders (207/207 MS keys).
+    if entry.stage == 3 {
+        if let Err(msg) = verify_no_interleaved_packshift_ms_cfg(disasm) {
+            bail!("ABI GUARD FAIL [{}]: {}", entry.key_hex, msg);
+        }
+    }
+
     Ok(())
 }
 
@@ -908,6 +916,388 @@ pub fn verify_no_dxc_phi_trap_loops(disasm: &str) -> std::result::Result<(), Str
     Ok(())
 }
 
+/// Verifies that EVERY Mesh Shader using `packShift = drawFlags >> 29` (`lshr i32 ..., 29`)
+/// OR indirect meshlet dispatch (`@dx.op.bufferLoad.*`) before `SetMeshOutputCounts` satisfies
+/// all NVIDIA Ada (`nvwgf2umx.dll`, drivers 560.94 & 621.47) correctness invariants (zero
+/// exemptions across all 207/207 clean-room MS keys in both W64 and W32):
+///
+/// Proven by controlled RTX 4060 Ti runs (R1–R17, F1–F17):
+///   - Factor A: Without pre-SMOC `groupshared` (`addrspace(3)`) + `dx.op.barrier`
+///     (`GroupMemoryBarrierWithGroupSync()`) broadcast, `nvwgf2umx.dll` diverges dispatch state
+///     across the 4 Wave32 warps of the 128-thread workgroup (v0.1.8/F2/F5A/F7A/F7B/F8/F9/F10:
+///     ~430 stretched-triangle explosions/run).
+///   - Factor B: Even with `groupshared` + barrier, an interleaved multi-diamond `packShift` CFG
+///     before the lane-0 store corrupts `gtid == 0` itself (F11: 18 intact prop teleportations/run).
+///   - Factor C: Leaving `packShift != 0u` barrier-free with a conditional barrier inside
+///     `if (packShift == 0u)` and pre-SMOC `WaveReadLaneFirst` leaves a residual ~1-in-3-run
+///     explosion (F12C: 4 frames, F13C: 6 frames; F15 unconditional barrier + packed LDS + 0
+///     pre-SMOC `WaveReadLaneFirst` achieved 0/5 across 3,973 frames).
+///   - Factor D: Non-`packShift` indirect MS shaders (`TD_MODE == 0` standard, `TD_MODE == 2`
+///     SLOD, `terrain_lod`, `CSM`) using barrier-free per-lane `WaveReadLaneFirst(indBuf.Load)`
+///     still hit residual 1-frame explosions (F16_b f0431 vs Pure Oracle 0/10 across 9,116 frames);
+///     lane-0 decode + 16–20B `groupshared` + unconditional barrier + 0 pre-SMOC `WaveReadLaneFirst`
+///     unifies all 207/207 MS keys while cutting indirect loads 4x–128x and lowering SGPR on RDNA 4.
+///
+///   - Factor E (F18): `packShift`-capable MS shaders emit vertices & indices from a single
+///     tight post-SMOC block each (`svo_bbs <= 1`, `ei_bbs <= 1`, `ret_count <= 1`) after a late
+///     `SetMeshOutputCounts` at shader end (eliminates scattered-export divergence AND AMD RDNA 4
+///     16–20 KB LDS vertex-output spill).
+///   - Factor F (F19): Even with Factors A–E satisfied, populating large per-instance `groupshared`
+///     context structs (`gs_treeCtx`/`gs_trunkCtx`/`gs_instCtx`, 40–60 LDS globals / 59–89 stores)
+///     with lane-0 texture fetches (`SampleLevel`/`GatherRed`/`GetDimensions`) and
+///     `NonUniformResourceIndex` waterfall loops BEFORE the pre-SMOC `GroupMemoryBarrierWithGroupSync()`
+///     caused ~16% single-frame explosions on RTX 4060 Ti (F18 2/15, `f18_nvf_ctx` 1/1 on run 0).
+///     Removing pre-barrier `gs_*Ctx` so only compact dispatch decode (`bufferLoad`, `<= 16` LDS
+///     stores, 0 texture ops, 0 `NonUniformResourceIndex`) runs before the barrier achieved `0/20`
+///     (15,197 frames) on RTX 4060 Ti while cutting RDNA 4 ISA by 22%–38% and VGPRs by 37–65.
+///
+/// Enforced static DXIL properties for any MS with `packShift` branch or indirect `bufferLoad`
+/// before `SetMeshOutputCounts`:
+///   1. `pre_smoc_gs_stores >= 1` and `pre_smoc_barriers >= 1` (Factor A).
+///   2. If `pre_smoc_ps_brs > 0`: `pre_barrier_ps_brs <= 1` (Factor B).
+///   3. CFG reachability proof: ZERO barrier-free paths from entry to `SetMeshOutputCounts`
+///      (unconditional pre-SMOC `dx.op.barrier` post-dominates all dispatch paths, Factors C+D).
+///   4. `pre_smoc_wave_read_first == 0` (uniform counts broadcast via LDS, zero Wave32 cross-warp
+///      `WaveReadLaneFirst` divergence before `SetMeshOutputCounts`, Factors C+D).
+///   5. If `pre_smoc_ps_brs > 0`: `svo_bbs <= 1`, `ei_bbs <= 1`, `ret_count <= 1` (Factor E).
+///   6. Pre-barrier work must stay compact dispatch-only: `pre_barrier_tex_ops == 0`,
+///      `pre_barrier_nu_handles == 0`, and `pre_barrier_gs_stores <= 24` (Factor F).
+pub fn verify_no_interleaved_packshift_ms_cfg(disasm: &str) -> std::result::Result<(), String> {
+    if !disasm.contains("dx.op.setMeshOutputCounts") {
+        return Ok(());
+    }
+
+    #[derive(Default)]
+    struct MsBlock {
+        succs: Vec<String>,
+        has_barrier: bool,
+        has_smoc_before_barrier: bool,
+    }
+
+    let mut in_fn = false;
+    let mut fn_name = String::new();
+    let mut entry_label = String::new();
+    let mut cur_label = String::new();
+    let mut blocks: FxHashMap<String, MsBlock> = FxHashMap::default();
+    let mut shift29_vars: FxHashSet<String> = FxHashSet::default();
+    let mut pred_vars: FxHashSet<String> = FxHashSet::default();
+    let mut seen_smoc = false;
+    let mut seen_barrier = false;
+    let mut pre_smoc_ps_brs: usize = 0;
+    let mut pre_barrier_ps_brs: usize = 0;
+    let mut pre_smoc_ind_loads: usize = 0;
+    let mut pre_smoc_barriers: usize = 0;
+    let mut pre_smoc_gs_stores: usize = 0;
+    let mut pre_barrier_gs_stores: usize = 0;
+    let mut pre_barrier_tex_ops: usize = 0;
+    let mut pre_barrier_nu_handles: usize = 0;
+    let mut pre_smoc_wave_read_first: usize = 0;
+    let mut svo_bbs: FxHashSet<String> = FxHashSet::default();
+    let mut ei_bbs: FxHashSet<String> = FxHashSet::default();
+    let mut ret_count: usize = 0;
+
+    let finish_fn = |fn_name: &str,
+                     entry_label: &str,
+                     blocks: &FxHashMap<String, MsBlock>,
+                     pre_smoc_ps_brs: usize,
+                     pre_barrier_ps_brs: usize,
+                     pre_smoc_ind_loads: usize,
+                     pre_smoc_barriers: usize,
+                     pre_smoc_gs_stores: usize,
+                     pre_barrier_gs_stores: usize,
+                     pre_barrier_tex_ops: usize,
+                     pre_barrier_nu_handles: usize,
+                     pre_smoc_wave_read_first: usize,
+                     svo_bb_count: usize,
+                     ei_bb_count: usize,
+                     ret_count: usize|
+     -> std::result::Result<(), String> {
+        if pre_smoc_ps_brs == 0 && pre_smoc_ind_loads == 0 {
+            return Ok(());
+        }
+        let reason = if pre_smoc_ps_brs > 0 {
+            "branches on packShift (lshr i32 ..., 29)"
+        } else {
+            "performs indirect dx.op.bufferLoad"
+        };
+        // 1. Factor A: pre-SMOC groupshared + barrier broadcast required.
+        if pre_smoc_barriers == 0 || pre_smoc_gs_stores == 0 {
+            return Err(format!(
+                "NVIDIA MS CFG guard: {} {} before SetMeshOutputCounts without pre-SMOC \
+                 groupshared+barrier broadcast (pre_smoc_barriers={}, pre_smoc_gs_stores={}); \
+                 decode meshlet dispatch on lane 0 / sub-lanes and broadcast via groupshared + \
+                 unconditional GroupMemoryBarrierWithGroupSync() before SetMeshOutputCounts",
+                fn_name, reason, pre_smoc_barriers, pre_smoc_gs_stores
+            ));
+        }
+        // 2. Factor B: single top-level packShift branch before the pre-SMOC dispatch barrier.
+        //    (Post-barrier packShift branches for unpacking gs_*Sub / reading gs_*Ctx before a
+        //    late SetMeshOutputCounts at shader end are safe because dispatch is barrier-isolated.)
+        if pre_barrier_ps_brs > 1 {
+            return Err(format!(
+                "NVIDIA MS CFG guard: {} has interleaved packShift branches before \
+                 pre-SMOC barrier (pre_barrier_ps_brs={}, pre_smoc_ps_brs={}); \
+                 isolate packShift == 0u under a single top-level draw-uniform branch",
+                fn_name, pre_barrier_ps_brs, pre_smoc_ps_brs
+            ));
+        }
+        // 3. Factors C+D (a): CFG reachability proof — ZERO barrier-free paths from entry to SMOC.
+        let mut visited: FxHashSet<&str> = FxHashSet::default();
+        let mut stack: Vec<&str> = vec![entry_label];
+        while let Some(lbl) = stack.pop() {
+            if !visited.insert(lbl) {
+                continue;
+            }
+            if let Some(blk) = blocks.get(lbl) {
+                if blk.has_smoc_before_barrier {
+                    return Err(format!(
+                        "NVIDIA MS CFG guard: {} has a barrier-free CFG path from entry %{} to \
+                         SetMeshOutputCounts (block %{}); place GroupMemoryBarrierWithGroupSync() \
+                         UNCONDITIONALLY before SetMeshOutputCounts across all dispatch paths",
+                        fn_name, entry_label, lbl
+                    ));
+                }
+                if !blk.has_barrier {
+                    for s in &blk.succs {
+                        stack.push(s.as_str());
+                    }
+                }
+            }
+        }
+        // 4. Factors C+D (b): zero WaveReadLaneFirst before SetMeshOutputCounts (use LDS broadcast).
+        if pre_smoc_wave_read_first > 0 {
+            return Err(format!(
+                "NVIDIA MS CFG guard: {} calls WaveReadLaneFirst {} time(s) before \
+                 SetMeshOutputCounts; broadcast uniform dispatch/counts via groupshared + \
+                 unconditional GroupMemoryBarrierWithGroupSync() instead",
+                fn_name, pre_smoc_wave_read_first
+            ));
+        }
+        // 5. Factor E (F18): packShift-capable MS shaders must emit vertices and indices from a
+        //    single tight post-SMOC block each (svoBB <= 1, eiBB <= 1, single ret void), matching
+        //    Oracle's end-of-shader SetMeshOutputCounts structure. Prevents both NVIDIA nvwgf2umx
+        //    scattered-export / partial-warp early-return divergence AND AMD RDNA 4 16-20 KB LDS
+        //    vertex-output spill.
+        if pre_smoc_ps_brs > 0 && (svo_bb_count > 1 || ei_bb_count > 1 || ret_count > 1) {
+            return Err(format!(
+                "NVIDIA MS CFG guard: {} scatters mesh output emits or early returns across \
+                 multiple blocks (svo_bbs={}, ei_bbs={}, ret_count={}); stage vertex/primitive \
+                 outputs in locals and emit from a single post-SMOC block after a late \
+                 SetMeshOutputCounts at shader end",
+                fn_name, svo_bb_count, ei_bb_count, ret_count
+            ));
+        }
+        // 6. Factor F (F19): keep pre-barrier work strictly to compact indirect dispatch decode
+        //    (bufferLoad + <=24 LDS stores). Ban lane-0 pre-barrier texture fetches,
+        //    NonUniformResourceIndex waterfall loops, and large gs_*Ctx LDS structs before the
+        //    workgroup dispatch barrier (which triggered ~16% 1-frame explosions on NVIDIA Ada).
+        if pre_barrier_tex_ops > 0 || pre_barrier_nu_handles > 0 || pre_barrier_gs_stores > 24 {
+            return Err(format!(
+                "NVIDIA MS CFG guard: {} performs heavy pre-barrier context work \
+                 (pre_barrier_tex_ops={}, pre_barrier_nu_handles={}, pre_barrier_gs_stores={}); \
+                 keep pre-barrier LDS broadcast to compact dispatch metadata only (0 texture ops, \
+                 0 NonUniformResourceIndex, <= 24 LDS stores) and evaluate instance/wind context \
+                 after GroupMemoryBarrierWithGroupSync()",
+                fn_name, pre_barrier_tex_ops, pre_barrier_nu_handles, pre_barrier_gs_stores
+            ));
+        }
+        Ok(())
+    };
+
+    for line in disasm.lines() {
+        let trimmed = line.trim();
+        if !in_fn {
+            if trimmed.starts_with("define ") && trimmed.ends_with('{') {
+                in_fn = true;
+                fn_name = trimmed
+                    .split('@')
+                    .nth(1)
+                    .and_then(|s| s.split('(').next())
+                    .map(|s| format!("@{s}"))
+                    .unwrap_or_else(|| "@unknown".to_string());
+                entry_label = "0".to_string();
+                cur_label = "0".to_string();
+                blocks.clear();
+                blocks.insert("0".to_string(), MsBlock::default());
+                shift29_vars.clear();
+                pred_vars.clear();
+                seen_smoc = false;
+                seen_barrier = false;
+                pre_smoc_ps_brs = 0;
+                pre_barrier_ps_brs = 0;
+                pre_smoc_ind_loads = 0;
+                pre_smoc_barriers = 0;
+                pre_smoc_gs_stores = 0;
+                pre_barrier_gs_stores = 0;
+                pre_barrier_tex_ops = 0;
+                pre_barrier_nu_handles = 0;
+                pre_smoc_wave_read_first = 0;
+                svo_bbs.clear();
+                ei_bbs.clear();
+                ret_count = 0;
+            }
+            continue;
+        }
+
+        if trimmed == "}" {
+            finish_fn(
+                &fn_name,
+                &entry_label,
+                &blocks,
+                pre_smoc_ps_brs,
+                pre_barrier_ps_brs,
+                pre_smoc_ind_loads,
+                pre_smoc_barriers,
+                pre_smoc_gs_stores,
+                pre_barrier_gs_stores,
+                pre_barrier_tex_ops,
+                pre_barrier_nu_handles,
+                pre_smoc_wave_read_first,
+                svo_bbs.len(),
+                ei_bbs.len(),
+                ret_count,
+            )?;
+            in_fn = false;
+            blocks.clear();
+            continue;
+        }
+
+        if let Some(lbl) = parse_block_header_label(line) {
+            if blocks.len() == 1
+                && cur_label == "0"
+                && blocks.get("0").is_some_and(|b| {
+                    b.succs.is_empty() && !b.has_barrier && !b.has_smoc_before_barrier
+                })
+            {
+                blocks.remove("0");
+                entry_label = lbl.clone();
+            }
+            cur_label = lbl.clone();
+            blocks.entry(lbl).or_default();
+            continue;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        let code = trimmed.split(';').next().unwrap_or("").trim();
+
+        if let Some(term) = parse_branch_term(code) {
+            let blk = blocks.entry(cur_label.clone()).or_default();
+            match term {
+                CfgTerm::Uncond(dst) => blk.succs.push(dst),
+                CfgTerm::Cond { t_lbl, f_lbl, .. } => {
+                    blk.succs.push(t_lbl);
+                    blk.succs.push(f_lbl);
+                }
+                CfgTerm::Other => {}
+            }
+        }
+
+        if code.contains("@dx.op.setMeshOutputCounts") {
+            let blk = blocks.entry(cur_label.clone()).or_default();
+            if !blk.has_barrier {
+                blk.has_smoc_before_barrier = true;
+            }
+            seen_smoc = true;
+            continue;
+        }
+        if code.contains("@dx.op.barrier(") {
+            let blk = blocks.entry(cur_label.clone()).or_default();
+            blk.has_barrier = true;
+            seen_barrier = true;
+            if !seen_smoc {
+                pre_smoc_barriers += 1;
+            }
+            continue;
+        }
+        if !seen_smoc && code.contains("@dx.op.bufferLoad.") {
+            pre_smoc_ind_loads += 1;
+        }
+        if !seen_smoc && code.contains("@dx.op.waveReadLaneFirst") {
+            pre_smoc_wave_read_first += 1;
+        }
+        if !seen_smoc && code.starts_with("store ") && code.contains("addrspace(3)") {
+            pre_smoc_gs_stores += 1;
+        }
+        if !seen_barrier {
+            if code.starts_with("store ") && code.contains("addrspace(3)") {
+                pre_barrier_gs_stores += 1;
+            }
+            if code.contains("@dx.op.sample")
+                || code.contains("@dx.op.textureGather")
+                || code.contains("@dx.op.getDimensions")
+                || code.contains("@dx.op.textureLoad")
+            {
+                pre_barrier_tex_ops += 1;
+            }
+            if code.contains("@dx.op.createHandleFromHeap") && code.contains(", i1 true)") {
+                pre_barrier_nu_handles += 1;
+            }
+        }
+        if code.contains("@dx.op.storeVertexOutput") {
+            svo_bbs.insert(cur_label.clone());
+        }
+        if code.contains("@dx.op.emitIndices") {
+            ei_bbs.insert(cur_label.clone());
+        }
+        if code == "ret void" {
+            ret_count += 1;
+        }
+
+        // Match `%23 = lshr i32 %11, 29`
+        if let Some((lhs, rhs)) = code.split_once(" = lshr i32 ") {
+            let lhs = lhs.trim();
+            if lhs.starts_with('%') {
+                if let Some((_, shamt)) = rhs.split_once(',') {
+                    if shamt.trim() == "29" {
+                        shift29_vars.insert(lhs.to_string());
+                    }
+                }
+            }
+        }
+
+        // Match `%24 = icmp eq i32 %23, 0` or `%24 = icmp ne i32 %23, 0`
+        if let Some((lhs, rhs)) = code.split_once(" = icmp ") {
+            let lhs = lhs.trim();
+            if lhs.starts_with('%') {
+                let mut parts = rhs.split_whitespace();
+                let pred_kind = parts.next().unwrap_or("");
+                let ty = parts.next().unwrap_or("");
+                if matches!(pred_kind, "eq" | "ne") && ty == "i32" {
+                    let rest: String = parts.collect::<Vec<_>>().join(" ");
+                    if let Some((a, b)) = rest.split_once(',') {
+                        let a = a.trim();
+                        let b = b.trim();
+                        if (shift29_vars.contains(a) && b == "0")
+                            || (shift29_vars.contains(b) && a == "0")
+                        {
+                            pred_vars.insert(lhs.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Match `br i1 %24, label %..., label %...`
+        if let Some(rest) = code.strip_prefix("br i1 ") {
+            if let Some((cond, _)) = rest.split_once(',') {
+                let cond = cond.trim();
+                if pred_vars.contains(cond) {
+                    if !seen_smoc {
+                        pre_smoc_ps_brs += 1;
+                    }
+                    if !seen_barrier {
+                        pre_barrier_ps_brs += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,5 +1388,403 @@ define void @main() {
 "#;
         verify_no_dxc_phi_trap_loops(clean_ir)
             .expect("valid straight-line + runtime-bounded loop must pass");
+    }
+
+    #[test]
+    fn rejects_packshift_ms_without_pre_smoc_groupshared_and_barrier() {
+        // Rejects v0.1.8, F5A, F6, F7A/F7B, F8, F9 (no barrier/groupshared), F10 (barrier without
+        // groupshared), AND legacy post-SMOC-only ms_prop_foliage_deferred.
+        let no_barrier_ir = r#"
+define void @MS_VS_TransformD() {
+  %28 = lshr i32 %11, 29
+  %29 = icmp eq i32 %28, 0
+  br i1 %29, label %32, label %113
+; <label>:32
+  %73 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %72, i32 %65, i32 undef)
+  br label %200
+; <label>:113
+  %160 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %159, i32 %152, i32 undef)
+  br label %200
+; <label>:200
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %201, i32 %202)
+  ret void
+}
+"#;
+        let err = verify_no_interleaved_packshift_ms_cfg(no_barrier_ir)
+            .expect_err("must reject packShift MS without pre-SMOC groupshared+barrier");
+        assert!(err.contains("pre-SMOC groupshared+barrier"), "unexpected diagnostic: {err}");
+
+        let barrier_only_f10_ir = r#"
+define void @MS_VS_TransformD() {
+  %28 = lshr i32 %11, 29
+  %29 = icmp eq i32 %28, 0
+  br i1 %29, label %32, label %113
+; <label>:32
+  %73 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %72, i32 %65, i32 undef)
+  br label %200
+; <label>:113
+  br label %200
+; <label>:200
+  call void @dx.op.barrier(i32 80, i32 9)
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %201, i32 %202)
+  ret void
+}
+"#;
+        let err_f10 = verify_no_interleaved_packshift_ms_cfg(barrier_only_f10_ir)
+            .expect_err("must reject F10 barrier without groupshared store");
+        assert!(err_f10.contains("pre_smoc_gs_stores=0"), "unexpected diagnostic: {err_f10}");
+
+        let post_smoc_foliage_ir = r#"
+@gs_instCtx = addrspace(3) global i32 undef, align 4
+define void @MS_VS_PropFoliageDeferred() {
+  %23 = lshr i32 %11, 29
+  %24 = icmp eq i32 %23, 0
+  br i1 %24, label %37, label %25
+; <label>:25
+  br label %37
+; <label>:37
+  %94 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %93, i32 %88, i32 undef)
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %158, i32 %159)
+  store i32 %160, i32 addrspace(3)* @gs_instCtx, align 4
+  call void @dx.op.barrier(i32 80, i32 9)
+  ret void
+}
+"#;
+        let err_fol = verify_no_interleaved_packshift_ms_cfg(post_smoc_foliage_ir)
+            .expect_err("must reject legacy post-SMOC-only barrier in ms_prop_foliage_deferred");
+        assert!(err_fol.contains("pre_smoc_barriers=0"), "unexpected diagnostic: {err_fol}");
+    }
+
+    #[test]
+    fn rejects_interleaved_packshift_even_with_pre_smoc_groupshared_barrier() {
+        // Rejects BOTH F11 (4-store dispatch broadcast) AND legacy nv_foliage tree_wind/trunk_wind
+        // (65-store gs_treeCtx with interleaved packShift CFG before lane-0 store).
+        let f11_ir = r#"
+@gs_disp_u = addrspace(3) global i32 undef, align 4
+define void @MS_VS_TransformD() {
+  %23 = lshr i32 %11, 29
+  %24 = icmp eq i32 %23, 0
+  br i1 %24, label %37, label %25
+; <label>:25
+  br label %37
+; <label>:37
+  %94 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %93, i32 %88, i32 undef)
+  br i1 %24, label %152, label %139
+; <label>:139
+  br label %152
+; <label>:152
+  store i32 %95, i32 addrspace(3)* @gs_disp_u, align 4
+  call void @dx.op.barrier(i32 80, i32 9)
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %158, i32 %159)
+  ret void
+}
+"#;
+        let err = verify_no_interleaved_packshift_ms_cfg(f11_ir)
+            .expect_err("must reject interleaved packShift before pre-SMOC groupshared barrier");
+        assert!(err.contains("interleaved packShift branches"), "unexpected diagnostic: {err}");
+    }
+
+    #[test]
+    fn rejects_conditional_barrier_and_pre_smoc_wave_read_first() {
+        // Exact F12/F13 pattern: barrier only inside packShift == 0u branch, packShift != 0u
+        // reaches SetMeshOutputCounts without crossing dx.op.barrier -> MUST BE REJECTED!
+        let f12_conditional_barrier_ir = r#"
+@gs_td_disp_u.0 = addrspace(3) global i32 undef, align 4
+define void @MS_VS_TransformD() {
+  %28 = lshr i32 %11, 29
+  %29 = icmp eq i32 %28, 0
+  br i1 %29, label %30, label %117
+; <label>:30
+  %73 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %72, i32 %65, i32 undef)
+  store i32 %88, i32 addrspace(3)* @gs_td_disp_u.0, align 4
+  call void @dx.op.barrier(i32 80, i32 9)
+  %111 = load i32, i32 addrspace(3)* @gs_td_disp_u.0, align 4
+  br label %200
+; <label>:117
+  %160 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %159, i32 %152, i32 undef)
+  br label %200
+; <label>:200
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %201, i32 %202)
+  ret void
+}
+"#;
+        let err = verify_no_interleaved_packshift_ms_cfg(f12_conditional_barrier_ir)
+            .expect_err("must reject F12/F13 conditional barrier with barrier-free packShift != 0u path");
+        assert!(err.contains("barrier-free CFG path"), "unexpected diagnostic: {err}");
+
+        // Rejects pre-SMOC WaveReadLaneFirst even when barrier is unconditional.
+        let pre_smoc_wrlf_ir = r#"
+@gs_td_hdr.0 = addrspace(3) global i32 undef, align 4
+define void @MS_VS_TransformD() {
+  %28 = lshr i32 %11, 29
+  %29 = icmp eq i32 %28, 0
+  br i1 %29, label %30, label %117
+; <label>:30
+  store i32 %88, i32 addrspace(3)* @gs_td_hdr.0, align 4
+  br label %200
+; <label>:117
+  store i32 %160, i32 addrspace(3)* @gs_td_hdr.0, align 4
+  br label %200
+; <label>:200
+  call void @dx.op.barrier(i32 80, i32 9)
+  %205 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 %201)
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %205, i32 %202)
+  ret void
+}
+"#;
+        let err_wrlf = verify_no_interleaved_packshift_ms_cfg(pre_smoc_wrlf_ir)
+            .expect_err("must reject pre-SMOC WaveReadLaneFirst in packShift MS");
+        assert!(err_wrlf.contains("WaveReadLaneFirst"), "unexpected diagnostic: {err_wrlf}");
+    }
+
+    #[test]
+    fn rejects_non_packshift_indirect_ms_without_lds_barrier_or_with_wrlf() {
+        // Rejects legacy v0.1.8/F16 Mode 0 (standard), Mode 2 (SLOD), terrain_lod, and CSM MS
+        // that performed indirect indBuf.Load + WaveReadLaneFirst without lane-0 LDS + barrier.
+        let legacy_mode0_ir = r#"
+define void @MS_VS_TransformD() {
+  %12 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %11, i32 %10, i32 undef)
+  %13 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 %14)
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %15, i32 %16)
+  ret void
+}
+"#;
+        let err = verify_no_interleaved_packshift_ms_cfg(legacy_mode0_ir)
+            .expect_err("must reject non-packShift indirect MS without pre-SMOC LDS+barrier");
+        assert!(err.contains("indirect dx.op.bufferLoad"), "unexpected diagnostic: {err}");
+
+        // Rejects non-packShift indirect MS that has LDS+barrier but still calls pre-SMOC WaveReadLaneFirst.
+        let ind_wrlf_ir = r#"
+@gs_td_simple.0 = addrspace(3) global i32 undef, align 4
+define void @MS_VS_TransformD() {
+  %12 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %11, i32 %10, i32 undef)
+  store i32 %14, i32 addrspace(3)* @gs_td_simple.0, align 4
+  call void @dx.op.barrier(i32 80, i32 9)
+  %15 = call i32 @dx.op.waveReadLaneFirst.i32(i32 118, i32 %14)
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %15, i32 %16)
+  ret void
+}
+"#;
+        let err_wrlf = verify_no_interleaved_packshift_ms_cfg(ind_wrlf_ir)
+            .expect_err("must reject pre-SMOC WaveReadLaneFirst in non-packShift indirect MS");
+        assert!(err_wrlf.contains("WaveReadLaneFirst"), "unexpected diagnostic: {err_wrlf}");
+    }
+
+    #[test]
+    fn accepts_unconditional_pre_smoc_barrier_for_packshift_and_indirect_ms() {
+        // Matches F15/F16/F17 packShift MS: single top-level packShift == 0u branch, both
+        // packShift == 0u and packShift != 0u write groupshared before ONE unconditional
+        // GroupMemoryBarrierWithGroupSync(), zero pre-SMOC WaveReadLaneFirst.
+        let f15_ir = r#"
+@gs_td_hdr.0 = addrspace(3) global i32 undef, align 4
+define void @MS_VS_TransformD() {
+  %28 = lshr i32 %11, 29
+  %29 = icmp eq i32 %28, 0
+  br i1 %29, label %30, label %117
+; <label>:30
+  %73 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %72, i32 %65, i32 undef)
+  store i32 %88, i32 addrspace(3)* @gs_td_hdr.0, align 4
+  br label %200
+; <label>:117
+  %160 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %159, i32 %152, i32 undef)
+  store i32 %161, i32 addrspace(3)* @gs_td_hdr.0, align 4
+  br label %200
+; <label>:200
+  call void @dx.op.barrier(i32 80, i32 9)
+  %201 = load i32, i32 addrspace(3)* @gs_td_hdr.0, align 4
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %201, i32 %202)
+  ret void
+}
+"#;
+        verify_no_interleaved_packshift_ms_cfg(f15_ir)
+            .expect("F15/F16/F17 packShift MS with unconditional pre-SMOC barrier must pass");
+
+        // Matches F17 non-packShift indirect MS (Mode 0, Mode 2, terrain_lod, CSM).
+        let f17_simple_ir = r#"
+@gs_csm_simple.0 = addrspace(3) global i32 undef, align 4
+define void @MS_VS_CascadeShadows_draw() {
+  %5 = icmp eq i32 %4, 0
+  br i1 %5, label %6, label %20
+; <label>:6
+  %12 = call %dx.types.ResRet.f32 @dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %11, i32 %10, i32 undef)
+  store i32 %14, i32 addrspace(3)* @gs_csm_simple.0, align 4
+  br label %20
+; <label>:20
+  call void @dx.op.barrier(i32 80, i32 9)
+  %21 = load i32, i32 addrspace(3)* @gs_csm_simple.0, align 4
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %21, i32 %22)
+  ret void
+}
+"#;
+        verify_no_interleaved_packshift_ms_cfg(f17_simple_ir)
+            .expect("F17 non-packShift indirect MS with lane-0 LDS + unconditional barrier must pass");
+
+        // Trivial direct MS with neither packShift nor indirect bufferLoad.
+        let trivial_direct_ir = r#"
+define void @MS_VS_SimpleDirect() {
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %10, i32 %11)
+  ret void
+}
+"#;
+        verify_no_interleaved_packshift_ms_cfg(trivial_direct_ir)
+            .expect("trivial MS without packShift or indirect bufferLoad must pass");
+    }
+
+    #[test]
+    fn rejects_scattered_post_smoc_emits_and_accepts_f18_late_smoc() {
+        // Exact F17 nv_foliage failure pattern: early SMOC + scattered storeVertexOutput across
+        // multiple BBs (caused 1/9 single-frame explosions on RTX 4060 Ti + 19.5 KB LDS spill on RDNA 4).
+        let f17_scattered_ir = r#"
+@gs_treeHdr.0 = addrspace(3) global i32 undef, align 4
+define void @MS_VS_TreeWindDeferred() {
+  %28 = lshr i32 %11, 29
+  %29 = icmp eq i32 %28, 0
+  br i1 %29, label %30, label %40
+; <label>:30
+  store i32 %31, i32 addrspace(3)* @gs_treeHdr.0, align 4
+  br label %50
+; <label>:40
+  store i32 %41, i32 addrspace(3)* @gs_treeHdr.0, align 4
+  br label %50
+; <label>:50
+  call void @dx.op.barrier(i32 80, i32 9)
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %51, i32 %52)
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float %53, i32 %1)
+  br i1 %54, label %60, label %70
+; <label>:60
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 1, i32 0, i8 0, float %61, i32 %1)
+  br label %70
+; <label>:70
+  ret void
+}
+"#;
+        let err = verify_no_interleaved_packshift_ms_cfg(f17_scattered_ir)
+            .expect_err("must reject packShift MS scattering storeVertexOutput across multiple BBs");
+        assert!(err.contains("svo_bbs=2"), "unexpected diagnostic: {err}");
+
+        // F18 late-SMOC pattern: post-barrier packShift unpack before late SMOC + 1 svoBB + 1 eiBB + 1 ret.
+        let f18_late_smoc_ir = r#"
+@gs_treeHdr.0 = addrspace(3) global i32 undef, align 4
+define void @MS_VS_TreeWindDeferred() {
+  %28 = lshr i32 %11, 29
+  %29 = icmp eq i32 %28, 0
+  br i1 %29, label %30, label %40
+; <label>:30
+  store i32 %31, i32 addrspace(3)* @gs_treeHdr.0, align 4
+  br label %50
+; <label>:40
+  store i32 %41, i32 addrspace(3)* @gs_treeHdr.0, align 4
+  br label %50
+; <label>:50
+  call void @dx.op.barrier(i32 80, i32 9)
+  br i1 %29, label %55, label %56
+; <label>:55
+  br label %60
+; <label>:56
+  br label %60
+; <label>:60
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %61, i32 %62)
+  br i1 %63, label %64, label %65
+; <label>:64
+  call void @dx.op.emitIndices(i32 169, i32 %1, i32 0, i32 1, i32 2)
+  br label %65
+; <label>:65
+  br i1 %66, label %67, label %68
+; <label>:67
+  call void @dx.op.storeVertexOutput.f32(i32 171, i32 0, i32 0, i8 0, float %69, i32 %1)
+  br label %68
+; <label>:68
+  ret void
+}
+"#;
+        verify_no_interleaved_packshift_ms_cfg(f18_late_smoc_ir)
+            .expect("F18 late-SMOC single-svoBB single-eiBB packShift MS must pass");
+    }
+
+    #[test]
+    fn rejects_pre_barrier_texture_nonuniform_or_heavy_ctx_lds_f19() {
+        // Exact F18 nv_foliage failure pattern (gs_treeCtx/gs_trunkCtx/gs_instCtx):
+        // lane-0 texture SampleLevel/GatherRed or NonUniformResourceIndex before the pre-SMOC
+        // barrier triggered 2/15 in F18 full and 1/1 on run 0 in f18_nvf_ctx on RTX 4060 Ti.
+        let pre_bar_tex_ir = r#"
+@gs_treeHdr.0 = addrspace(3) global i32 undef, align 4
+define void @MS_VS_TreeWindDeferred() {
+  %28 = lshr i32 %11, 29
+  %29 = icmp eq i32 %28, 0
+  br i1 %29, label %30, label %40
+; <label>:30
+  %31 = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, %dx.types.Handle %1, %dx.types.Handle %2, float 0.0, float 0.0, float undef, float undef, i32 0, i32 0, i32 undef, float 0.0)
+  store i32 %32, i32 addrspace(3)* @gs_treeHdr.0, align 4
+  br label %50
+; <label>:40
+  store i32 %41, i32 addrspace(3)* @gs_treeHdr.0, align 4
+  br label %50
+; <label>:50
+  call void @dx.op.barrier(i32 80, i32 9)
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %51, i32 %52)
+  ret void
+}
+"#;
+        let err_tex = verify_no_interleaved_packshift_ms_cfg(pre_bar_tex_ir)
+            .expect_err("must reject pre-barrier texture SampleLevel in MS");
+        assert!(
+            err_tex.contains("pre_barrier_tex_ops=1"),
+            "unexpected diagnostic: {err_tex}"
+        );
+
+        let pre_bar_nu_ir = r#"
+@gs_treeHdr.0 = addrspace(3) global i32 undef, align 4
+define void @MS_VS_TreeWindDeferred() {
+  %28 = lshr i32 %11, 29
+  %29 = icmp eq i32 %28, 0
+  br i1 %29, label %30, label %40
+; <label>:30
+  %31 = call %dx.types.Handle @dx.op.createHandleFromHeap(i32 218, i32 %10, i1 false, i1 true)
+  store i32 %32, i32 addrspace(3)* @gs_treeHdr.0, align 4
+  br label %50
+; <label>:40
+  store i32 %41, i32 addrspace(3)* @gs_treeHdr.0, align 4
+  br label %50
+; <label>:50
+  call void @dx.op.barrier(i32 80, i32 9)
+  call void @dx.op.setMeshOutputCounts(i32 168, i32 %51, i32 %52)
+  ret void
+}
+"#;
+        let err_nu = verify_no_interleaved_packshift_ms_cfg(pre_bar_nu_ir)
+            .expect_err("must reject pre-barrier NonUniformResourceIndex in MS");
+        assert!(
+            err_nu.contains("pre_barrier_nu_handles=1"),
+            "unexpected diagnostic: {err_nu}"
+        );
+
+        let mut heavy_lds_ir = String::from(
+            "@gs_treeCtx = addrspace(3) global i32 undef, align 4\n\
+             define void @MS_VS_TreeWindDeferred() {\n\
+             \x20 %28 = lshr i32 %11, 29\n\
+             \x20 %29 = icmp eq i32 %28, 0\n\
+             \x20 br i1 %29, label %30, label %40\n\
+             ; <label>:30\n",
+        );
+        for _ in 0..25 {
+            heavy_lds_ir.push_str("  store i32 %32, i32 addrspace(3)* @gs_treeCtx, align 4\n");
+        }
+        heavy_lds_ir.push_str(
+            "  br label %50\n\
+             ; <label>:40\n\
+             \x20 store i32 %41, i32 addrspace(3)* @gs_treeCtx, align 4\n\
+             \x20 br label %50\n\
+             ; <label>:50\n\
+             \x20 call void @dx.op.barrier(i32 80, i32 9)\n\
+             \x20 call void @dx.op.setMeshOutputCounts(i32 168, i32 %51, i32 %52)\n\
+             \x20 ret void\n\
+             }\n",
+        );
+        let err_lds = verify_no_interleaved_packshift_ms_cfg(&heavy_lds_ir)
+            .expect_err("must reject >24 pre-barrier groupshared stores in MS");
+        assert!(
+            err_lds.contains("pre_barrier_gs_stores=26"),
+            "unexpected diagnostic: {err_lds}"
+        );
     }
 }

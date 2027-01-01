@@ -118,6 +118,16 @@ struct TransformDVertexOut
 #endif
 };
 
+#if TD_MODE == 1
+groupshared uint4 gs_td_hdr;       // (groupVertCount, groupPrimCount, v0, p0)
+groupshared uint4 gs_td_sub[128];  // [s] = (instIdx, vertByteBase, primStart, vertCount | (primCount << 16))
+#elif TD_MODE == 2
+groupshared uint4 gs_td_simple;    // (vertByteBase, primStart, primTableBase, vertCount | (primCount << 16))
+groupshared uint  gs_td_inst;
+#else
+groupshared uint4 gs_td_simple;    // (vertByteBase, primStart, primTableBase, vertCount | (primCount << 16))
+#endif
+
 [NumThreads(128, 1, 1)]
 [OutputTopology("triangle")]
 void MS_VS_TransformD(
@@ -137,23 +147,99 @@ void MS_VS_TransformD(
     // Mode 1: Instanced + Packed PropBatch / PropBatchLOD
     // ------------------------------------------------------------------------
     ByteAddressBuffer meshletBuf = ms_raw_srv(table1Bytes, 128u);
-    MsInstancedMeshlet disp = ms_decode_meshlet_instanced(meshletBuf, gtid, gid.x, table0Bytes, drawFlags);
+    uint2 hdr01 = meshletBuf.Load2(0u);
+    uint hdr0 = hdr01.x;
+    uint hdr1 = hdr01.y;
+    uint numMeshlets = hdr0 & 0x1FFFFu;
+    uint primTableBase = ((hdr0 << 4) & 0x1FFFF0u) | 12u;
+    uint vertIndexTableBase = primTableBase + (hdr1 << 2);
 
-    SetMeshOutputCounts(disp.validCounts ? disp.groupVertCount : 0u, disp.validCounts ? disp.groupPrimCount : 0u);
-    if (!disp.validCounts)
+    uint packShift = drawFlags >> 29;
+    if (packShift == 0u)
     {
-        return;
+        if (gtid == 0u)
+        {
+            uint4 d0 = ms_decode_meshlet_instanced_uniform_lane0(
+                meshletBuf, gid.x, table0Bytes, drawFlags, numMeshlets, vertIndexTableBase);
+            gs_td_sub[0] = d0;
+            gs_td_hdr = uint4(d0.w & 0xFFFFu, d0.w >> 16, 0u, 0u);
+        }
+    }
+    else
+    {
+        uint packed0 = meshletBuf.Load(12u);
+        uint v0 = (packed0 & 127u) + 1u;
+        uint p0 = ((packed0 >> 7) & 127u) + 1u;
+        // Lanes satisfying gtid * v0 < 128u cover every reachable sub-meshlet slot [0 .. 127/v0].
+        // All indirect/meshlet loads finish strictly before the unconditional barrier below.
+        if (gtid * v0 < 128u)
+        {
+            uint baseInstMeshletIdx = gid.x << packShift;
+            uint totalBatchedCount = 0u;
+            uint4 subDisp = ms_decode_meshlet_instanced_packed_sub(
+                meshletBuf, baseInstMeshletIdx + gtid, table0Bytes, drawFlags,
+                numMeshlets, vertIndexTableBase, totalBatchedCount);
+            gs_td_sub[gtid] = subDisp;
+            if (gtid == 0u)
+            {
+                uint endBatch = baseInstMeshletIdx + (1u << packShift);
+                uint activeBatch = ((endBatch < totalBatchedCount) ? endBatch : totalBatchedCount) - baseInstMeshletIdx;
+                uint vc0 = subDisp.w & 0xFFFFu;
+                uint pc0 = subDisp.w >> 16;
+                gs_td_hdr = uint4(activeBatch * vc0, activeBatch * pc0, v0, p0);
+            }
+        }
     }
 
-    // Vertex block BEFORE primitive block; zero WaveReadLaneFirst on camCbv/uvIdxF so
-    // amdxc64 dead-code-eliminates unused outputs when paired with real GBuffer PS!
-    // Coalesce full 64B instance cache line (cR0..cR2 + tail48) + early vertex streams
-    // so all loads overlap in parallel and palette image_load finishes before barrier #3.
-    if (gtid < disp.groupVertCount)
-    {
-        uint vIdx = ms_load_vertex_index(meshletBuf, disp.vertByteBase, disp.localVertIdx);
+    // Unconditional workgroup barrier across BOTH packShift == 0 and packShift != 0:
+    // guarantees 100% uniform visibility of gs_td_hdr and gs_td_sub before SetMeshOutputCounts
+    // with ZERO WaveReadLaneFirst anywhere in TD_MODE == 1.
+    GroupMemoryBarrierWithGroupSync();
 
-        uint rawInst  = ms_raw_srv(table1Bytes, 192u).Load(disp.instIdx << 2);
+    uint4 bcastHdr = gs_td_hdr;
+    uint groupVertCount = bcastHdr.x;
+    uint groupPrimCount = bcastHdr.y;
+    bool validCounts = (groupVertCount != 0u) && (groupPrimCount != 0u) &&
+                       (groupVertCount <= 128u) && (groupPrimCount <= 128u);
+
+    uint emitV = validCounts ? groupVertCount : 0u;
+    uint emitP = validCounts ? groupPrimCount : 0u;
+
+    uint4 bcastSubV = uint4(0u, 0u, 0u, 0u);
+    uint4 bcastSubP = uint4(0u, 0u, 0u, 0u);
+    uint localVertIdx = gtid;
+    uint localPrimIdx = gtid;
+    uint primVertOffset = 0u;
+    if (validCounts)
+    {
+        if (packShift == 0u)
+        {
+            bcastSubV = gs_td_sub[0];
+            bcastSubP = bcastSubV;
+        }
+        else
+        {
+            uint localSubIdxV = gtid / bcastHdr.z;
+            uint localSubIdxP = gtid / bcastHdr.w;
+            bcastSubV      = gs_td_sub[localSubIdxV];
+            bcastSubP      = gs_td_sub[localSubIdxP];
+            uint subVCV    = bcastSubV.w & 0xFFFFu;
+            uint subVCP    = bcastSubP.w & 0xFFFFu;
+            uint subPCP    = bcastSubP.w >> 16;
+            localVertIdx   = gtid - localSubIdxV * subVCV;
+            localPrimIdx   = gtid - localSubIdxP * subPCP;
+            primVertOffset = localSubIdxP * subVCP;
+        }
+    }
+
+    // Compute vertex outputs and triangle indices locally BEFORE SetMeshOutputCounts
+    // (0 early returns, 1 tight emitIndices BB, 1 tight storeVertexOutput BB — exact Oracle end-SMOC structure).
+    TransformDVertexOut vOut = (TransformDVertexOut)0;
+    if (gtid < emitV)
+    {
+        uint vIdx = ms_load_vertex_index(meshletBuf, bcastSubV.y, localVertIdx);
+
+        uint rawInst  = ms_raw_srv(table1Bytes, 192u).Load(bcastSubV.x << 2);
         uint matIdx   = rawInst & 0xFFFFu;
         uint cullWord = ms_raw_srv(table1Bytes, 224u).Load((matIdx >> 5) << 2);
         bool isCulled = ((cullWord & (1u << (rawInst & 31u))) != 0u);
@@ -177,7 +263,7 @@ void MS_VS_TransformD(
         uint extra60    = tail48.w;
 
 #if TD_HAS_DET_SCALE
-        outVerts[gtid].detScale = sqrt(dot(cR0.xyz, cR0.xyz));
+        vOut.detScale = sqrt(dot(cR0.xyz, cR0.xyz));
 #endif
 
         // Fire palette load early (before tangent/prevClip) so image_load hides behind ALU!
@@ -185,11 +271,11 @@ void MS_VS_TransformD(
         bool hasAlphaFlag = ((rawRowByte & 0x80u) != 0u);
         uint palRowIdx = hasAlphaFlag ? 0u : rawRowByte;
         uint palSlot = ms_raw_srv(table0Bytes, 2752u).Load(palUd23 + TD_PAL_UD23_OFF) & 0x07FFFFFFu;
-        outVerts[gtid].color1 = ms_sample_palette(palSlot, palRowIdx, colB);
+        vOut.color1 = ms_sample_palette(palSlot, palRowIdx, colB);
 
 #if TD_HAS_COLOR2
         float instAlpha = hasAlphaFlag ? ((float)(rawRowByte & 127u) * MS_INV_127) : 1.0f;
-        outVerts[gtid].color2 = float4(
+        vOut.color2 = float4(
             (float)(tintPacked & 255u) * MS_INV_255,
             (float)((tintPacked >> 8) & 255u) * MS_INV_255,
             (float)((tintPacked >> 16) & 255u) * MS_INV_255,
@@ -197,7 +283,7 @@ void MS_VS_TransformD(
 #endif
 
         float instFade = (float)((rawInst >> 16) & 255u) * MS_INV_255;
-        outVerts[gtid].instData = float4(
+        vOut.instData = float4(
             instFade,
             (float)matIdx,
             (float)((extra60 >> 16) & 255u) * MS_INV_255,
@@ -219,20 +305,20 @@ void MS_VS_TransformD(
         wp = mad(cR1.xyz, localPos.y, wp);
         wp = mad(cR2.xyz, localPos.z, wp);
         wp = instCamRel + wp;
-        outVerts[gtid].worldPos = wp;
+        vOut.worldPos = wp;
 
         precise float4 clip = vp0 * wp.x;
         clip = mad(vp1, wp.y, clip);
         clip = mad(vp2, wp.z, clip);
         clip = clip + vp3;
-        outVerts[gtid].clipPos = isCulled ? float4(0.0f, 0.0f, 0.0f, 1.0f) : clip;
+        vOut.clipPos = isCulled ? float4(0.0f, 0.0f, 0.0f, 1.0f) : clip;
 
         uint drawBatch = ms_raw_srv(table1Bytes, 64u).Load(20u);
         uint uvSpeciesIdx = ms_raw_srv(table0Bytes, 2848u).Load(drawBatch * 48u + 4u) >> 16;
         float uvIdxF = ms_cbv(table2Bytes, 0u).Load<float>(TD_UV_XFORM_CBV_OFF);
         float3 uvRow0, uvRow1;
         ms_load_uv_xform(table0Bytes, uvSpeciesIdx, uvIdxF, uvRow0, uvRow1);
-        outVerts[gtid].uv0 = ms_apply_uv_xform(uv0, uvRow0, uvRow1);
+        vOut.uv0 = ms_apply_uv_xform(uv0, uvRow0, uvRow1);
 
         float3 localN, localT;
         float bitanSign;
@@ -241,10 +327,10 @@ void MS_VS_TransformD(
 
         float3 wN = cR0.xyz * n0.x + cR1.xyz * n0.y + cR2.xyz * n0.z;
         wN = wN * rsqrt(dot(wN, wN));
-        outVerts[gtid].worldNormal = ms_quantize_f16_3(wN);
+        vOut.worldNormal = ms_quantize_f16_3(wN);
 
         float3 wT = cR0.xyz * localT.x + cR1.xyz * localT.y + cR2.xyz * localT.z;
-        outVerts[gtid].worldTangent = float4(ms_quantize_f16_3(wT), bitanSign);
+        vOut.worldTangent = float4(ms_quantize_f16_3(wT), bitanSign);
 
         ByteAddressBuffer prevMatBuf = ms_raw_srv(table1Bytes, 32u);
         float4 pR0 = prevMatBuf.Load<float4>(matOff + 0u);
@@ -260,18 +346,29 @@ void MS_VS_TransformD(
 
         float4 prevClip = mad(pvp2, prevWp.z, mad(pvp1, prevWp.y, pvp0 * prevWp.x)) + pvp3;
         float2 mvScale = ms_raw_srv(table1Bytes, 160u).Load<float2>(68u);
-        outVerts[gtid].prevClipMV = float4(
+        vOut.prevClipMV = float4(
             mvScale.x * (prevClip.x * 0.5f),
             mvScale.y * (prevClip.y * -0.5f),
             prevClip.z,
             prevClip.w);
     }
 
-    if (gtid < disp.groupPrimCount)
+    uint3 triOut = uint3(0u, 0u, 0u);
+    if (gtid < emitP)
     {
-        outTris[gtid] = ms_load_tri_indices(
-            meshletBuf, disp.primTableBase, disp.primStart,
-            disp.localPrimIdx, disp.primVertOffset, disp.groupVertCount);
+        triOut = ms_load_tri_indices(
+            meshletBuf, primTableBase, bcastSubP.z,
+            localPrimIdx, primVertOffset, emitV);
+    }
+
+    SetMeshOutputCounts(emitV, emitP);
+    if (gtid < emitP)
+    {
+        outTris[gtid] = triOut;
+    }
+    if (gtid < emitV)
+    {
+        outVerts[gtid] = vOut;
     }
 
 #elif TD_MODE == 2
@@ -279,37 +376,26 @@ void MS_VS_TransformD(
     // Mode 2: SLOD Instanced PropBatchSLOD (172366edcc52, 3 keys)
     // ------------------------------------------------------------------------
     ByteAddressBuffer meshletBuf = ms_raw_srv(table1Bytes, 64u);
-    uint meshletIdx;
-    uint instIdx;
-    if ((drawFlags & 0x10000000u) != 0u)
+    if (gtid == 0u)
     {
-        uint rawSlot = drawFlags & 1023u;
-        Buffer<float4> indBuf = ms_bindless_typed_f4(rawSlot);
-        uint elemIdx = ((drawFlags >> 6) & 0x1FFFF0u) + gid.x;
-        uint packed = WaveReadLaneFirst(asuint(indBuf.Load(elemIdx).x));
-        meshletIdx = packed & 0xFFFFu;
-        instIdx = packed >> 16;
+        uint inst0 = 0u;
+        gs_td_simple = ms_decode_meshlet_simple_lane0(meshletBuf, gid.x, drawFlags, true, inst0);
+        gs_td_inst = inst0;
     }
-    else
-    {
-        uint numMeshlets = meshletBuf.Load(0u) & 0x1FFFFu;
-        instIdx = gid.x / numMeshlets;
-        meshletIdx = gid.x - instIdx * numMeshlets;
-    }
+    GroupMemoryBarrierWithGroupSync();
 
-    uint2 ml01 = meshletBuf.Load2((meshletIdx << 4) | 12u);
-    uint vertCount = (ml01.x & 127u) + 1u;
-    uint primCount = ((ml01.x >> 7) & 127u) + 1u;
+    uint4 bcast = gs_td_simple;
+    uint instIdx = gs_td_inst;
+    uint vertByteBase  = bcast.x;
+    uint primStart     = bcast.y;
+    uint primTableBase = bcast.z;
+    uint vertCount     = bcast.w & 0xFFFFu;
+    uint primCount     = bcast.w >> 16;
 
     SetMeshOutputCounts(vertCount, primCount);
 
-    uint2 hdr01 = meshletBuf.Load2(0u);
-    uint primTableBase = ((hdr01.x << 4) & 0x1FFFF0u) | 12u;
-
     if (gtid < vertCount)
     {
-        uint vertStart = (ml01.y & 0xFFFFu) | ((ml01.x << 2) & 0x10000u);
-        uint vertByteBase = primTableBase + (hdr01.y << 2) + (vertStart << 1);
         uint vIdx = ms_load_vertex_index(meshletBuf, vertByteBase, gtid);
 
         uint4 streamDescs = g_geom.Load4(0u);
@@ -396,7 +482,6 @@ void MS_VS_TransformD(
 
     if (gtid < primCount)
     {
-        uint primStart = (ml01.y >> 16) | ((ml01.x << 1) & 0x10000u);
         outTris[gtid] = ms_load_tri_indices(meshletBuf, primTableBase, primStart, gtid, 0u, vertCount);
     }
 
@@ -405,34 +490,25 @@ void MS_VS_TransformD(
     // Mode 0: Non-Instanced Standard / Decal / Dirt / DirtPxm / EmissiveLayer
     // ------------------------------------------------------------------------
     ByteAddressBuffer meshletBuf = ms_raw_srv(table1Bytes, 64u);
-    uint meshletIdx;
-    if ((drawFlags & 0x10000000u) != 0u)
+    if (gtid == 0u)
     {
-        uint rawSlot = drawFlags & 1023u;
-        Buffer<float4> indBuf = ms_bindless_typed_f4(rawSlot);
-        uint elemIdx = ((drawFlags >> 6) & 0x1FFFF0u) + gid.x;
-        meshletIdx = WaveReadLaneFirst(asuint(indBuf.Load(elemIdx).x)) & 0xFFFFu;
+        uint dummyInst = 0u;
+        gs_td_simple = ms_decode_meshlet_simple_lane0(meshletBuf, gid.x, drawFlags, false, dummyInst);
     }
-    else
-    {
-        uint numMeshlets = meshletBuf.Load(0u) & 0x1FFFFu;
-        meshletIdx = (gid.x < numMeshlets) ? gid.x : 0u;
-    }
+    GroupMemoryBarrierWithGroupSync();
 
-    uint2 ml01 = meshletBuf.Load2((meshletIdx << 4) | 12u);
-    uint vertCount = (ml01.x & 127u) + 1u;
-    uint primCount = ((ml01.x >> 7) & 127u) + 1u;
+    uint4 bcast = gs_td_simple;
+    uint vertByteBase  = bcast.x;
+    uint primStart     = bcast.y;
+    uint primTableBase = bcast.z;
+    uint vertCount     = bcast.w & 0xFFFFu;
+    uint primCount     = bcast.w >> 16;
 
     SetMeshOutputCounts(vertCount, primCount);
-
-    uint2 hdr01 = meshletBuf.Load2(0u);
-    uint primTableBase = ((hdr01.x << 4) & 0x1FFFF0u) | 12u;
 
     // Vertex block BEFORE primitive block (zero s_wait_expcnt stall; zero pre-SetMeshOutputCounts CBV!)
     if (gtid < vertCount)
     {
-        uint vertStart = (ml01.y & 0xFFFFu) | ((ml01.x << 2) & 0x10000u);
-        uint vertByteBase = primTableBase + (hdr01.y << 2) + (vertStart << 1);
         uint vIdx = ms_load_vertex_index(meshletBuf, vertByteBase, gtid);
 
         uint4 streamDescs = g_geom.Load4(0u);
@@ -565,7 +641,6 @@ void MS_VS_TransformD(
 
     if (gtid < primCount)
     {
-        uint primStart = (ml01.y >> 16) | ((ml01.x << 1) & 0x10000u);
         outTris[gtid] = ms_load_tri_indices(meshletBuf, primTableBase, primStart, gtid, 0u, vertCount);
     }
 #endif

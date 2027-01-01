@@ -4833,6 +4833,215 @@ namespace GTA6Launcher
             sta.Start();
             sta.Join(20000);
             Assert(staErr == null, "sv_ui_sta_completed_cleanly", staErr != null ? staErr.ToString() : "");
+
+            // 8. Universal Cross-Port Save Compatibility (7952987A / VIctory / WingVIn / Suspect / mandy / Vodka / Loose / Export Round-Trip)
+            Assert(SaveVault.Compute7952ContainerFolderNameStatic("SARC0000") == "SARC0000~f3a9b4e1a0576c96",
+                "sv_univ_fnv1a_sarc0000_exact_match");
+            Assert(SaveVault.Compute7952ContainerFolderNameStatic("Player") == "Player~333dc56ddffd8ea0",
+                "sv_univ_fnv1a_player_exact_match");
+            Assert(SaveVault.Compute7952ContainerFolderNameStatic("SettingsProfileSettings") == "SettingsProfileSettings~0b4e25fca06268d0",
+                "sv_univ_fnv1a_settings_exact_match");
+
+            byte[] sampleHdr = new byte[296];
+            for (int hi = 0; hi < sampleHdr.Length; hi++) sampleHdr[hi] = (byte)((hi * 13 + 7) & 0xFF);
+            byte[] sampleDatV1 = new byte[4096];
+            for (int di = 0; di < sampleDatV1.Length; di++) sampleDatV1[di] = (byte)((di * 3 + 1) & 0xFF);
+            byte[] sampleDatV2 = new byte[4096];
+            for (int di = 0; di < sampleDatV2.Length; di++) sampleDatV2[di] = (byte)((di * 7 + 5) & 0xFF);
+            byte[] samplePlayerDat = new byte[1024];
+            for (int pi = 0; pi < samplePlayerDat.Length; pi++) samplePlayerDat[pi] = (byte)((pi + 99) & 0xFF);
+
+            // Build realistic multi-version 7952987A save tree (v1 old, v2 latest valid, v3.new incomplete, v4 missing blob 1)
+            string port7952Root = Path.Combine(svRoot, "other_port_wingvin");
+            string contRoot7952 = Path.Combine(port7952Root, "7952987A", "saves", "0009000000000001", "00000000-0000-0000-0000-00007952987a");
+            string sarcDir7952 = Path.Combine(contRoot7952, "SARC0000~f3a9b4e1a0576c96");
+            Directory.CreateDirectory(Path.Combine(sarcDir7952, "v1"));
+            Directory.CreateDirectory(Path.Combine(sarcDir7952, "v2"));
+            Directory.CreateDirectory(Path.Combine(sarcDir7952, "v3.new"));
+            Directory.CreateDirectory(Path.Combine(sarcDir7952, "v4"));
+            var sarcBlobs = new List<string>(new string[] { "Save Game Data", "Save Game Header" });
+            byte[] sarcMan = SaveVault.Encode7952ManifestStatic("SARC0000", "SARC0000", sarcBlobs);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v1", "manifest"), sarcMan);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v1", "0"), sampleDatV1);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v1", "1"), sampleHdr);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v2", "manifest"), sarcMan);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v2", "0"), sampleDatV2);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v2", "1"), sampleHdr);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v3.new", "manifest"), sarcMan);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v3.new", "0"), sampleDatV1);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v4", "manifest"), sarcMan);
+            File.WriteAllBytes(Path.Combine(sarcDir7952, "v4", "0"), sampleDatV1); // intentionally missing blob "1"
+
+            string playerDir7952 = Path.Combine(contRoot7952, "Player~333dc56ddffd8ea0", "v1");
+            Directory.CreateDirectory(playerDir7952);
+            File.WriteAllBytes(Path.Combine(playerDir7952, "manifest"), SaveVault.Encode7952ManifestStatic("Player", "Player", sarcBlobs));
+            File.WriteAllBytes(Path.Combine(playerDir7952, "0"), samplePlayerDat);
+            File.WriteAllBytes(Path.Combine(playerDir7952, "1"), sampleHdr);
+
+            // Import from top-level port root -> stores natively in unified 7952987A format, picking v2 for SARC0000 and v1 for Player
+            string univTargetBuild = Path.Combine(svRoot, "univ_import_target", "build");
+            Directory.CreateDirectory(univTargetBuild);
+            SaveSnapshotInfo univImpSnap;
+            SaveFormatKind univFmt;
+            int univConts;
+            SaveRestoreResult r7952 = SaveVault.ImportAndRestoreAnyFolderStatic(
+                port7952Root, univTargetBuild, vaultDir, "0.1.8", Path.Combine(svRoot, "univ_import_target"), null,
+                out univImpSnap, out univFmt, out univConts);
+            string univ7952Out = Path.Combine(univTargetBuild, "saves", SaveVault.XGameSave7952SubPath.Replace('/', Path.DirectorySeparatorChar));
+            string univSarc0 = SaveVault.ToLongPathStatic(Path.Combine(univ7952Out, "SARC0000~f3a9b4e1a0576c96", "v1", "0"));
+            string univSarc1 = SaveVault.ToLongPathStatic(Path.Combine(univ7952Out, "SARC0000~f3a9b4e1a0576c96", "v1", "1"));
+            byte[] gotDatV2 = File.Exists(univSarc0) ? File.ReadAllBytes(univSarc0) : new byte[0];
+            byte[] gotHdr = File.Exists(univSarc1) ? File.ReadAllBytes(univSarc1) : new byte[0];
+            Assert(r7952.Success && univFmt == SaveFormatKind.XGameSave7952987A && univConts == 2
+                && File.Exists(SaveVault.ToLongPathStatic(Path.Combine(univ7952Out, "SARC0000~f3a9b4e1a0576c96", "v1", "manifest")))
+                && ByteArraysEqual(gotDatV2, sampleDatV2) && ByteArraysEqual(gotHdr, sampleHdr)
+                && File.Exists(SaveVault.ToLongPathStatic(Path.Combine(univ7952Out, "Player~333dc56ddffd8ea0", "v1", "manifest"))),
+                "sv_univ_import_7952_selects_highest_valid_version_v2_and_exact_bytes", r7952.Error);
+
+            // Stripped v1 without manifest (0=296B header, 1=4096B data) -> normalized into unified 7952987A
+            string strippedV1 = Path.Combine(svRoot, "stripped_v1", "SARC0015~f3ad35e1a05a7da0", "v1");
+            Directory.CreateDirectory(strippedV1);
+            File.WriteAllBytes(Path.Combine(strippedV1, "0"), sampleHdr);
+            File.WriteAllBytes(Path.Combine(strippedV1, "1"), sampleDatV2);
+            string stripTarget = Path.Combine(svRoot, "strip_target", "build");
+            Directory.CreateDirectory(stripTarget);
+            SaveRestoreResult rStrip = SaveVault.ImportAndRestoreAnyFolderStatic(
+                strippedV1, stripTarget, vaultDir, "0.1.8", Path.Combine(svRoot, "strip_target"), null,
+                out univImpSnap, out univFmt, out univConts);
+            string strip7952Out = Path.Combine(stripTarget, "saves", SaveVault.XGameSave7952SubPath.Replace('/', Path.DirectorySeparatorChar));
+            Assert(rStrip.Success && univConts == 1
+                && File.Exists(SaveVault.ToLongPathStatic(Path.Combine(strip7952Out, "SARC0015~f3ad35e1a05a7da0", "v1", "manifest")))
+                && ByteArraysEqual(File.ReadAllBytes(SaveVault.ToLongPathStatic(Path.Combine(strip7952Out, "SARC0015~f3ad35e1a05a7da0", "v1", "0"))), sampleDatV2)
+                && ByteArraysEqual(File.ReadAllBytes(SaveVault.ToLongPathStatic(Path.Combine(strip7952Out, "SARC0015~f3ad35e1a05a7da0", "v1", "1"))), sampleHdr),
+                "sv_univ_import_stripped_v1_without_manifest_infers_header_and_data", rStrip.Error);
+
+            // Legacy percent-encoded blob filenames + loose raw files at root -> normalized into unified 7952987A
+            string looseDir = Path.Combine(svRoot, "my_downloaded_save");
+            Directory.CreateDirectory(looseDir);
+            File.WriteAllBytes(Path.Combine(looseDir, "Save%20Game%20Data"), sampleDatV1);
+            File.WriteAllBytes(Path.Combine(looseDir, "Save%20Game%20Header"), sampleHdr);
+            string looseTarget = Path.Combine(svRoot, "loose_target", "build");
+            Directory.CreateDirectory(looseTarget);
+            SaveRestoreResult rLoose = SaveVault.ImportAndRestoreAnyFolderStatic(
+                looseDir, looseTarget, vaultDir, "0.1.8", Path.Combine(svRoot, "loose_target"), null,
+                out univImpSnap, out univFmt, out univConts);
+            string loose7952Out = Path.Combine(looseTarget, "saves", SaveVault.XGameSave7952SubPath.Replace('/', Path.DirectorySeparatorChar));
+            Assert(rLoose.Success && univFmt == SaveFormatKind.LooseRawBlobs && univConts == 1
+                && ByteArraysEqual(File.ReadAllBytes(SaveVault.ToLongPathStatic(Path.Combine(loose7952Out, "SARC0000~f3a9b4e1a0576c96", "v1", "0"))), sampleDatV1),
+                "sv_univ_import_percent_encoded_loose_blobs_maps_to_sarc0000", rLoose.Error);
+
+            // Universal Export (Dual-Format ZIP & Pure 7952987A ZIP) + Lossless Round-Trip Re-Import via ImportAndRestoreAnyZipStatic
+            string dualZip = Path.Combine(svRoot, "exported_universal_dual.zip");
+            SaveExportResult expDual = SaveVault.ExportSavesToZipStatic(
+                Path.Combine(univTargetBuild, "saves"), false, dualZip, UniversalExportFormat.UniversalDualZip, "0.1.8", svRoot, null);
+            Assert(expDual.Success && expDual.ExportedContainers == 2 && File.Exists(dualZip),
+                "sv_univ_export_dual_zip_succeeds", expDual.Error);
+
+            string only7952Zip = Path.Combine(svRoot, "exported_7952_only.zip");
+            SaveExportResult exp7952 = SaveVault.ExportSavesToZipStatic(
+                Path.Combine(univTargetBuild, "saves"), false, only7952Zip, UniversalExportFormat.OtherPorts7952987AZip, "0.1.8", svRoot, null);
+            Assert(exp7952.Success && exp7952.ExportedContainers == 2 && File.Exists(only7952Zip),
+                "sv_univ_export_7952_zip_succeeds", exp7952.Error);
+
+            // Re-import Universal Dual ZIP & Pure 7952 ZIP cleanly into fresh Snap targets (unified 7952987A on disk)
+            string rtDualBuild = Path.Combine(svRoot, "rt_dual", "build");
+            Directory.CreateDirectory(rtDualBuild);
+            SaveRestoreResult rRtDual = SaveVault.ImportAndRestoreAnyZipStatic(
+                dualZip, rtDualBuild, vaultDir, "0.1.8", Path.Combine(svRoot, "rt_dual"), null,
+                out univImpSnap, out univFmt, out univConts);
+            string rtDual7952 = Path.Combine(rtDualBuild, "saves", SaveVault.XGameSave7952SubPath.Replace('/', Path.DirectorySeparatorChar));
+            Assert(rRtDual.Success && univFmt == SaveFormatKind.UniversalDualZip && univConts == 2
+                && ByteArraysEqual(File.ReadAllBytes(SaveVault.ToLongPathStatic(Path.Combine(rtDual7952, "SARC0000~f3a9b4e1a0576c96", "v1", "0"))), sampleDatV2),
+                "sv_univ_roundtrip_dual_zip_exact_bytes", rRtDual.Error);
+
+            string rt7952Build = Path.Combine(svRoot, "rt_7952", "build");
+            Directory.CreateDirectory(rt7952Build);
+            SaveRestoreResult rRt7952 = SaveVault.ImportAndRestoreAnyZipStatic(
+                only7952Zip, rt7952Build, vaultDir, "0.1.8", Path.Combine(svRoot, "rt_7952"), null,
+                out univImpSnap, out univFmt, out univConts);
+            string rtOnly7952 = Path.Combine(rt7952Build, "saves", SaveVault.XGameSave7952SubPath.Replace('/', Path.DirectorySeparatorChar));
+            Assert(rRt7952.Success && univFmt == SaveFormatKind.XGameSave7952987A && univConts == 2
+                && ByteArraysEqual(File.ReadAllBytes(SaveVault.ToLongPathStatic(Path.Combine(rtOnly7952, "Player~333dc56ddffd8ea0", "v1", "0"))), samplePlayerDat),
+                "sv_univ_roundtrip_7952_zip_exact_bytes", rRt7952.Error);
+
+            // Direct Export to 7952987A folder atomically increments v1 -> v2
+            string expDir7952 = Path.Combine(svRoot, "direct_export_7952");
+            SaveExportResult dExp1 = SaveVault.ExportSavesTo7952FolderStatic(Path.Combine(univTargetBuild, "saves"), false, expDir7952, null);
+            SaveExportResult dExp2 = SaveVault.ExportSavesTo7952FolderStatic(Path.Combine(univTargetBuild, "saves"), false, expDir7952, null);
+            Assert(dExp1.Success && dExp2.Success
+                && Directory.Exists(SaveVault.ToLongPathStatic(Path.Combine(dExp2.OutputPath, "SARC0000~f3a9b4e1a0576c96", "v1")))
+                && Directory.Exists(SaveVault.ToLongPathStatic(Path.Combine(dExp2.OutputPath, "SARC0000~f3a9b4e1a0576c96", "v2"))),
+                "sv_univ_direct_7952_folder_export_increments_v1_to_v2", dExp2.Error);
+
+            // Security: third-party ZIP without manifest.json containing Zip-Slip MUST be blocked
+            string extSlipZip = Path.Combine(svRoot, "ext_zipslip.zip");
+            using (var za = ZipFile.Open(extSlipZip, ZipArchiveMode.Create)) {
+                var ze = za.CreateEntry("../escape.txt");
+                using (var sw = new StreamWriter(ze.Open(), new UTF8Encoding(false))) sw.Write("BAD");
+            }
+            SaveRestoreResult rExtSlip = SaveVault.ImportAndRestoreAnyZipStatic(
+                extSlipZip, rt7952Build, vaultDir, "0.1.8", Path.Combine(svRoot, "rt_7952"), null,
+                out univImpSnap, out univFmt, out univConts);
+            Assert(!rExtSlip.Success, "sv_univ_ext_zip_blocks_zip_slip", rExtSlip.Error);
+
+            // Auto-Scan finds external 7952987A port save folder and excludes active output dir
+            List<DetectedExternalSaveSource> scanned = SaveVault.ScanOtherPortsSavesStatic(
+                Path.Combine(svRoot, "univ_import_target"),
+                new string[] { port7952Root, Path.Combine(svRoot, "univ_import_target") });
+            Assert(scanned.Count == 1 && scanned[0].Format == SaveFormatKind.XGameSave7952987A && scanned[0].ContainerCount == 2 && scanned[0].SlotCount == 1,
+                "sv_univ_autoscan_finds_7952_port_and_excludes_active_output");
+
+            // Custom shared save dir prefs roundtrip + GTA6_SAVE_DIR launch env propagation
+            var prefIn = new LauncherForm.LauncherPrefsData { CustomSaveDir = port7952Root };
+            string prefTxt = LauncherForm.FormatLauncherPrefsStatic(prefIn);
+            var prefOut = LauncherForm.ParseLauncherPrefsStatic(prefTxt);
+            Assert(prefOut.CustomSaveDir == port7952Root, "sv_univ_custom_save_dir_prefs_roundtrip", prefOut.CustomSaveDir);
+            var envCheck = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(
+                delegate(string k, string v) { envCheck[k] = v; },
+                @"E:\Snap\assets", @"E:\Snap\build", false, "2560x1440", 0.07, false, @"E:\Snap\build\playtests\s1",
+                null, false, true, true, port7952Root);
+            Assert(envCheck.ContainsKey("GTA6_SAVE_DIR") && envCheck["GTA6_SAVE_DIR"] == port7952Root,
+                "sv_univ_custom_save_dir_propagates_gta6_save_dir_env");
+            var prewarmEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            LauncherForm.ApplyGameDiagEnvStatic(
+                delegate(string k, string v) { prewarmEnv[k] = v; },
+                @"E:\Snap\assets", @"E:\Snap\build", true, "2560x1440", 0.07, false, "",
+                null, false, true, true, port7952Root);
+            Assert(prewarmEnv.ContainsKey("GTA6_SAVE_DIR") && prewarmEnv["GTA6_SAVE_DIR"] == "",
+                "sv_univ_prewarm_leaves_gta6_save_dir_empty");
+
+            // Custom shared launcher root narrowing: never sweeps executables/logs sitting beside 7952987A\
+            File.WriteAllText(Path.Combine(port7952Root, "WingVIn.exe"), "FAKE_EXE_MUST_NOT_BE_BACKED_UP");
+            string narrowedDir, narrowedPfx;
+            SaveVault.ResolveCustomSaveBackupSourceStatic(port7952Root, out narrowedDir, out narrowedPfx);
+            int narrowedCnt; long narrowedBytes;
+            SaveVault.CountLiveSavesFastStatic(narrowedDir, out narrowedCnt, out narrowedBytes);
+            Assert(narrowedPfx == "7952987A/" && narrowedDir.EndsWith("7952987A", StringComparison.OrdinalIgnoreCase) && narrowedCnt > 0,
+                "sv_univ_custom_dir_backup_narrows_to_7952_excluding_launcher_exe",
+                "dir=" + narrowedDir + " pfx=" + narrowedPfx + " cnt=" + narrowedCnt);
+
+            // Long-path (>275 char) 7952987A restore & readback works cleanly on .NET 4.8 without PathTooLongException
+            string deepBuild = Path.Combine(svRoot, "deep_dir_alpha_0123456789", "nested_beta_0123456789", "gamma_0123456789", "delta_0123456789_0123456789", "build");
+            Directory.CreateDirectory(SaveVault.ToLongPathStatic(deepBuild));
+            SaveRestoreResult rDeep = SaveVault.ImportAndRestoreAnyZipStatic(
+                only7952Zip, deepBuild, vaultDir, "0.1.8", Path.GetDirectoryName(deepBuild), null,
+                out univImpSnap, out univFmt, out univConts);
+            string deepManifestPath = Path.Combine(deepBuild, "saves", SaveVault.XGameSave7952SubPath.Replace('/', Path.DirectorySeparatorChar), "SettingsProfileSettings~0b4e25fca06268d0", "v1", "manifest");
+            string deepSarc0Path = Path.Combine(deepBuild, "saves", SaveVault.XGameSave7952SubPath.Replace('/', Path.DirectorySeparatorChar), "SARC0000~f3a9b4e1a0576c96", "v1", "0");
+            Assert(rDeep.Success && deepSarc0Path.Length > 260
+                && File.Exists(SaveVault.ToLongPathStatic(deepSarc0Path))
+                && ByteArraysEqual(File.ReadAllBytes(SaveVault.ToLongPathStatic(deepSarc0Path)), sampleDatV2),
+                "sv_univ_long_path_gt260_7952_roundtrip_succeeds",
+                "len=" + deepSarc0Path.Length + " err=" + rDeep.Error + " manLen=" + deepManifestPath.Length);
+        }
+
+        private static bool ByteArraysEqual(byte[] a, byte[] b) {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) {
+                if (a[i] != b[i]) return false;
+            }
+            return true;
         }
 
         private static void TestWorkerThreadBudgetPlanAnd014CanonicalSha(string workDir) {
@@ -5839,6 +6048,7 @@ namespace GTA6Launcher
         }
 
         public static int Main(string[] args) {
+            SaveVault.EnableLongPathSwitchesStatic();
             Console.OutputEncoding = Encoding.UTF8;
             if (args != null && args.Length > 0 && args[0] == "--step5-worker-double") {
                 return RunStep5WorkerDouble(args);

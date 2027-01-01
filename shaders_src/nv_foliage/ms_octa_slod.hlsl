@@ -57,111 +57,8 @@ struct NvOctaVertexOut
     nointerpolation float4 tc9  : TEXCOORD9;
 };
 
-// ----------------------------------------------------------------------------
-// OctaSLOD Meshlet Dispatch (table1+96 meshlet buf, table1+32 batch -> chunk)
-// ----------------------------------------------------------------------------
-struct NvOctaDispatch
-{
-    uint instIdx;
-    uint chunkIdx;
-    uint localVertIdx;
-    uint localPrimIdx;
-    uint primVertOffset;
-    uint primTableBase;
-    uint vertByteBase;
-    uint primStart;
-    uint groupVertCount;
-    uint groupPrimCount;
-    bool validCounts;
-};
-
-inline NvOctaDispatch nv_octa_decode_dispatch(
-    uint gtid,
-    uint groupIdX,
-    uint table0Bytes,
-    uint table1Bytes,
-    uint drawFlags,
-    ByteAddressBuffer meshletBuf,
-    ByteAddressBuffer drawBatchBuf)
-{
-    NvOctaDispatch d;
-    ByteAddressBuffer chunkMetaBuf = nv_fol_raw_srv_byteoff(table0Bytes, 2848u);
-
-    uint2 hdr01       = meshletBuf.Load2(0u);
-    uint  hdr0        = hdr01.x;
-    uint  hdr1        = hdr01.y;
-    uint  numMeshlets = hdr0 & 0x1FFFFu;
-
-    uint batchIdx = drawBatchBuf.Load(20u);
-    d.chunkIdx    = chunkMetaBuf.Load((batchIdx * 48u) | 8u) >> 16;
-
-    uint packShift          = drawFlags >> 29;
-    uint baseInstMeshletIdx = groupIdX;
-    uint instMeshletIdx     = groupIdX;
-    uint localSubIdxV       = 0u;
-    uint localSubIdxP       = 0u;
-
-    if (packShift != 0u)
-    {
-        uint packed0 = meshletBuf.Load(12u);
-        uint v0      = (packed0 & 127u) + 1u;
-        uint p0      = ((packed0 >> 7) & 127u) + 1u;
-        baseInstMeshletIdx = groupIdX << packShift;
-        localSubIdxV       = gtid / v0;
-        localSubIdxP       = gtid / p0;
-        instMeshletIdx     = baseInstMeshletIdx + localSubIdxV;
-    }
-
-    d.instIdx       = instMeshletIdx / numMeshlets;
-    uint meshletIdx = instMeshletIdx - d.instIdx * numMeshlets;
-
-    uint totalBatchedCount = 0u;
-    if (packShift != 0u && ((drawFlags & 0x08000000u) != 0u))
-    {
-        ByteAddressBuffer batchBuf = nv_fol_raw_srv_byteoff(table0Bytes, 2752u);
-        totalBatchedCount = batchBuf.Load((drawFlags << 2) & 0x1FFFFFFCu) >> 15;
-    }
-
-    uint2 ml01 = meshletBuf.Load2(12u + (meshletIdx << 4));
-    uint  ml0  = ml01.x;
-    uint  ml1  = ml01.y;
-
-    d.primTableBase         = ((hdr0 << 4) & 0x1FFFF0u) | 12u;
-    uint vertIndexTableBase = d.primTableBase + (hdr1 << 2);
-
-    uint vertCount = (ml0 & 127u) + 1u;
-    uint primCount = ((ml0 >> 7) & 127u) + 1u;
-    uint vertStart = (ml1 & 0xFFFFu) | ((ml0 << 2) & 0x10000u);
-    d.primStart    = (ml1 >> 16) | ((ml0 << 1) & 0x10000u);
-    d.vertByteBase = vertIndexTableBase + (vertStart << 1);
-
-    uint outVertCount, outPrimCount;
-    if (packShift != 0u)
-    {
-        uint endBatch    = baseInstMeshletIdx + (1u << packShift);
-        uint activeBatch = ((endBatch < totalBatchedCount) ? endBatch : totalBatchedCount) - baseInstMeshletIdx;
-        outVertCount     = activeBatch * vertCount;
-        outPrimCount     = activeBatch * primCount;
-        d.localVertIdx   = gtid - localSubIdxV * vertCount;
-        d.localPrimIdx   = gtid - localSubIdxP * primCount;
-        d.primVertOffset = localSubIdxP * vertCount;
-    }
-    else
-    {
-        outVertCount     = vertCount;
-        outPrimCount     = primCount;
-        d.localVertIdx   = gtid;
-        d.localPrimIdx   = gtid;
-        d.primVertOffset = 0u;
-    }
-
-    d.groupVertCount = WaveReadLaneFirst(outVertCount);
-    d.groupPrimCount = WaveReadLaneFirst(outPrimCount);
-    bool invalid = (d.groupVertCount == 0u) || (d.groupPrimCount == 0u) ||
-                   (d.groupVertCount > 128u) || (d.groupPrimCount > 128u);
-    d.validCounts = (WaveReadLaneFirst(invalid ? 1u : 0u) == 0u);
-    return d;
-}
+groupshared uint4 gs_octaHdr;
+groupshared uint4 gs_octaSub[128];
 
 // ----------------------------------------------------------------------------
 // Octahedral View Direction & 3-Corner Imposter Helpers
@@ -286,62 +183,29 @@ inline float nv_octa_eval_fire_volume(
     float logD      = log2(max(depthClamp.x, viewDepth)) * logScale - depthClamp.y;
     int   gz        = (int)clamp(logD, 0.0f, depthClamp.z);
 
-    uint cellKey = ((uint)gx & 1023u) | (((uint)gy & 1023u) << 10) | (((uint)gz & 1023u) << 20);
-    uint firstKey = WaveReadLaneFirst(cellKey);
-    bool uniformCell = WaveActiveAllTrue(cellKey == firstKey);
-
     float maxFire = 0.0f;
-    if (uniformCell)
+    uint packed = asuint(fireGridTex.Load(int4((uint)gx & 1023u, (uint)gy & 1023u, (uint)gz & 1023u, 0)).x);
+    uint startIdx = packed & 0xFFFFFu;
+    uint count    = packed >> 20;
+    for (uint i = 0u; i < count; ++i)
     {
-        uint packed = WaveReadLaneFirst(asuint(fireGridTex.Load(int4(firstKey & 1023u, (firstKey >> 10) & 1023u, (firstKey >> 20) & 1023u, 0)).x));
-        uint startIdx = packed & 0xFFFFFu;
-        uint count    = packed >> 20;
-        for (uint i = 0u; i < count; ++i)
-        {
-            uint volIdx = fireIndexBuf.Load((startIdx + i) << 2);
-            uint base   = volIdx * 48u;
-            uint4 d03   = fireVolBuf.Load4(base + 0u);
-            uint3 d46   = fireVolBuf.Load3(base + 16u);
+        uint volIdx = fireIndexBuf.Load((startIdx + i) << 2);
+        uint base   = volIdx * 48u;
+        uint4 d03   = fireVolBuf.Load4(base + 0u);
+        uint3 d46   = fireVolBuf.Load3(base + 16u);
 
-            float3 c = float3(f16tof32(d03.x & 0xFFFFu), f16tof32(d03.x >> 16), f16tof32(d03.y & 0xFFFFu));
-            float3 d = fireTestPos - c;
-            float3 s = float3(
-                (d.x < 0.0f) ? f16tof32(d03.w >> 16) : f16tof32(d03.w & 0xFFFFu),
-                (d.y < 0.0f) ? f16tof32(d46.x >> 16) : f16tof32(d46.x & 0xFFFFu),
-                (d.z < 0.0f) ? f16tof32(d46.y >> 16) : f16tof32(d46.y & 0xFFFFu));
-            float invRadScale = f16tof32(d03.z & 0xFFFFu) * 100.0f;
-            float radBias     = f16tof32(d46.z & 0xFFFFu);
+        float3 c = float3(f16tof32(d03.x & 0xFFFFu), f16tof32(d03.x >> 16), f16tof32(d03.y & 0xFFFFu));
+        float3 d = fireTestPos - c;
+        float3 s = float3(
+            (d.x < 0.0f) ? f16tof32(d03.w >> 16) : f16tof32(d03.w & 0xFFFFu),
+            (d.y < 0.0f) ? f16tof32(d46.x >> 16) : f16tof32(d46.x & 0xFFFFu),
+            (d.z < 0.0f) ? f16tof32(d46.y >> 16) : f16tof32(d46.y & 0xFFFFu));
+        float invRadScale = f16tof32(d03.z & 0xFFFFu) * 100.0f;
+        float radBias     = f16tof32(d46.z & 0xFFFFu);
 
-            float val = invRadScale * ((length(d * s) + fireBiasHalf) - radBias);
-            maxFire = max(maxFire, val);
-            if (maxFire >= 1.0f) break;
-        }
-    }
-    else
-    {
-        uint packed = asuint(fireGridTex.Load(int4((uint)gx & 1023u, (uint)gy & 1023u, (uint)gz & 1023u, 0)).x);
-        uint startIdx = packed & 0xFFFFFu;
-        uint count    = packed >> 20;
-        for (uint i = 0u; i < count; ++i)
-        {
-            uint volIdx = fireIndexBuf.Load((startIdx + i) << 2);
-            uint base   = volIdx * 48u;
-            uint4 d03   = fireVolBuf.Load4(base + 0u);
-            uint3 d46   = fireVolBuf.Load3(base + 16u);
-
-            float3 c = float3(f16tof32(d03.x & 0xFFFFu), f16tof32(d03.x >> 16), f16tof32(d03.y & 0xFFFFu));
-            float3 d = fireTestPos - c;
-            float3 s = float3(
-                (d.x < 0.0f) ? f16tof32(d03.w >> 16) : f16tof32(d03.w & 0xFFFFu),
-                (d.y < 0.0f) ? f16tof32(d46.x >> 16) : f16tof32(d46.x & 0xFFFFu),
-                (d.z < 0.0f) ? f16tof32(d46.y >> 16) : f16tof32(d46.y & 0xFFFFu));
-            float invRadScale = f16tof32(d03.z & 0xFFFFu) * 100.0f;
-            float radBias     = f16tof32(d46.z & 0xFFFFu);
-
-            float val = invRadScale * ((length(d * s) + fireBiasHalf) - radBias);
-            maxFire = max(maxFire, val);
-            if (maxFire >= 1.0f) break;
-        }
+        float val = invRadScale * ((length(d * s) + fireBiasHalf) - radBias);
+        maxFire = max(maxFire, val);
+        if (maxFire >= 1.0f) break;
     }
     return saturate(maxFire);
 }
@@ -361,27 +225,77 @@ void MS_VS_OctaSLOD(
 
     ByteAddressBuffer meshletBuf   = nv_fol_raw_srv_byteoff(table1Bytes, 96u);
     ByteAddressBuffer drawBatchBuf = nv_fol_raw_srv_byteoff(table1Bytes, 32u);
+    ByteAddressBuffer chunkMetaBuf = nv_fol_raw_srv_byteoff(table0Bytes, 2848u);
 
-    NvOctaDispatch disp = nv_octa_decode_dispatch(
-        gtid, groupId.x, table0Bytes, table1Bytes, drawFlags, meshletBuf, drawBatchBuf);
+    uint2 hdr01       = meshletBuf.Load2(0u);
+    uint  hdr0        = hdr01.x;
+    uint  hdr1        = hdr01.y;
+    uint  numMeshlets = hdr0 & 0x1FFFFu;
+    uint  primTableBase      = ((hdr0 << 4) & 0x1FFFF0u) | 12u;
+    uint  vertIndexTableBase = primTableBase + (hdr1 << 2);
 
-    uint emitV = disp.validCounts ? disp.groupVertCount : 0u;
-    uint emitP = disp.validCounts ? disp.groupPrimCount : 0u;
-    SetMeshOutputCounts(emitV, emitP);
+    uint batchIdx = drawBatchBuf.Load(20u);
+    uint chunkIdx = chunkMetaBuf.Load((batchIdx * 48u) | 8u) >> 16;
 
-    if (!disp.validCounts)
-        return;
-
-    if (gtid < disp.groupPrimCount)
+    uint packShift = drawFlags >> 29;
+    if (packShift == 0u)
     {
-        outTris[gtid] = nv_fol_load_triangle_indices(
-            meshletBuf, disp.primTableBase, disp.primStart,
-            disp.localPrimIdx, disp.primVertOffset, disp.groupVertCount);
+        if (gtid == 0u)
+        {
+            uint4 d0 = nv_fol_decode_meshlet_uniform_nocull_lane0(
+                meshletBuf, groupId.x, numMeshlets, vertIndexTableBase);
+            gs_octaSub[0] = d0;
+            gs_octaHdr = uint4(d0.w & 0xFFFFu, d0.w >> 16, 0u, 0u);
+        }
+    }
+    else
+    {
+        uint packed0 = meshletBuf.Load(12u);
+        uint v0 = (packed0 & 127u) + 1u;
+        uint p0 = ((packed0 >> 7) & 127u) + 1u;
+        if (gtid * v0 < 128u)
+        {
+            uint baseInstMeshletIdx = groupId.x << packShift;
+            uint totalBatchedCount = 0u;
+            uint4 subDisp = nv_fol_decode_meshlet_packed_nocull_sub(
+                meshletBuf, baseInstMeshletIdx + gtid, table0Bytes, drawFlags,
+                numMeshlets, vertIndexTableBase, 2752u, totalBatchedCount);
+            gs_octaSub[gtid] = subDisp;
+            if (gtid == 0u)
+            {
+                uint endBatch = baseInstMeshletIdx + (1u << packShift);
+                uint activeBatch = ((endBatch < totalBatchedCount) ? endBatch : totalBatchedCount) - baseInstMeshletIdx;
+                gs_octaHdr = uint4(activeBatch * (subDisp.w & 0xFFFFu), activeBatch * (subDisp.w >> 16), v0, p0);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint4 bcastHdr = gs_octaHdr;
+    bool validCounts = (bcastHdr.x != 0u) && (bcastHdr.y != 0u) &&
+                       (bcastHdr.x <= 128u) && (bcastHdr.y <= 128u);
+    uint emitV = validCounts ? bcastHdr.x : 0u;
+    uint emitP = validCounts ? bcastHdr.y : 0u;
+
+    NvFolMeshletDispatch disp = (NvFolMeshletDispatch)0;
+    if (validCounts)
+    {
+        if (packShift == 0u)
+        {
+            disp = nv_fol_unpack_uniform_disp(gs_octaSub[0], gtid, primTableBase);
+        }
+        else
+        {
+            uint localSubIdxV = gtid / bcastHdr.z;
+            uint localSubIdxP = gtid / bcastHdr.w;
+            disp = nv_fol_unpack_packed_sub(
+                gs_octaSub[localSubIdxV], gs_octaSub[localSubIdxP], gtid, emitV, emitP, localSubIdxV, localSubIdxP, primTableBase);
+        }
     }
 
-    if (gtid >= disp.groupVertCount)
-        return;
-
+    NvOctaVertexOut o = (NvOctaVertexOut)0;
+    if (gtid < emitV)
+    {
     // 1. Load quad corner & visibility slot
     uint vIdx    = nv_fol_load_vertex_index(meshletBuf, disp.vertByteBase, disp.localVertIdx);
     uint posDesc = rage_load_t3<uint>(0u);
@@ -409,7 +323,7 @@ void MS_VS_OctaSLOD(
     ByteAddressBuffer yawDirBuf   = nv_fol_raw_srv_byteoff(table0Bytes, 256u);
     RageCBV camCbv      = nv_fol_cbv_byteoff(table1Bytes, 224u);
 
-    uint chunkOff = disp.chunkIdx << 6;
+    uint chunkOff = chunkIdx << 6;
     float3 chunkMin    = chunkBuf.Load<float3>(chunkOff + 0u);
     float3 chunkScale  = chunkBuf.Load<float3>(chunkOff + 12u);
     float2 scaleMinMax = chunkBuf.Load<float2>(chunkOff + 28u);
@@ -431,14 +345,10 @@ void MS_VS_OctaSLOD(
         (float)((w2 >> 16) & 255u) * 0.00392156886f,
         instFade);
 
-    NvOctaVertexOut o = (NvOctaVertexOut)0;
     o.col1 = col1;
 
-    if (!isVisible)
+    if (isVisible)
     {
-        outVerts[gtid] = o;
-        return;
-    }
 
     float scaleRange = scaleMinMax.y - scaleMinMax.x;
     float scaleZ     = ((float)(w3 & 255u) * 0.00392156886f) * scaleRange + scaleMinMax.x;
@@ -730,6 +640,24 @@ void MS_VS_OctaSLOD(
     o.tc11  = nv_wind_fire_rand(instSeed);
 #endif
     o.tc9   = float4((float)speciesIdx, 0.0f, 0.0f, 0.0f);
+    } // isVisible
+    } // gtid < emitV
 
-    outVerts[gtid] = o;
+    uint3 triOut = uint3(0u, 0u, 0u);
+    if (gtid < emitP)
+    {
+        triOut = nv_fol_load_triangle_indices(
+            meshletBuf, disp.primTableBase, disp.primStart,
+            disp.localPrimIdx, disp.primVertOffset, emitV);
+    }
+
+    SetMeshOutputCounts(emitV, emitP);
+    if (gtid < emitP)
+    {
+        outTris[gtid] = triOut;
+    }
+    if (gtid < emitV)
+    {
+        outVerts[gtid] = o;
+    }
 }

@@ -1561,6 +1561,7 @@ namespace GTA6Launcher {
     internal static class Program {
         [STAThread]
         public static int Main(string[] args) {
+            SaveVault.EnableLongPathSwitchesStatic();
             // Self-elevated helper mode: ONLY invoked when NVIDIA DRS write requires admin rights
             if (args != null && args.Length >= 2 && string.Equals(args[0], "--apply-nv-profile", StringComparison.OrdinalIgnoreCase)) {
                 return RunApplyNvProfileHelper(args[1]);
@@ -1988,6 +1989,7 @@ namespace GTA6Launcher {
         private SpaceBudgetPlan _lastBudgetPlan;
         private bool _autoUpdateEnabled = false;
         private bool _autoBackupSaves = true;
+        private string _customSaveDir = "";
         private string _customUpdateFeed = "";
         private volatile bool _updateInProgress;
         private volatile bool _updateCancelRequested;
@@ -3977,6 +3979,7 @@ namespace GTA6Launcher {
             public bool SpaceSavingInstall = false;
             public bool RoReuseInstall = false;
             public bool AutoBackupSaves = true;
+            public string CustomSaveDir = "";
             public bool CrashDiagMode = false;
             public bool F9ReproRecord = true;
             public bool F9ReproIncludeSave = true;
@@ -4046,6 +4049,8 @@ namespace GTA6Launcher {
                         string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
                         p.AutoBackupSaves = false;
                     }
+                } else if (k == "custom_save_dir") {
+                    p.CustomSaveDir = (v ?? "").Trim();
                 } else if (k == "crash_diag_mode") {
                     if (string.Equals(v, "1", StringComparison.Ordinal) ||
                         string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) ||
@@ -4101,6 +4106,9 @@ namespace GTA6Launcher {
             sb.AppendFormat(CultureInfo.InvariantCulture, "space_saving_install={0}\n", prefs.SpaceSavingInstall ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "ro_reuse_install={0}\n", prefs.RoReuseInstall ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "auto_backup_saves={0}\n", prefs.AutoBackupSaves ? 1 : 0);
+            if (!string.IsNullOrWhiteSpace(prefs.CustomSaveDir)) {
+                sb.AppendFormat(CultureInfo.InvariantCulture, "custom_save_dir={0}\n", prefs.CustomSaveDir.Trim());
+            }
             sb.AppendFormat(CultureInfo.InvariantCulture, "crash_diag_mode={0}\n", prefs.CrashDiagMode ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "f9_repro_record={0}\n", prefs.F9ReproRecord ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "f9_repro_include_save={0}\n", (prefs.F9ReproRecord && prefs.F9ReproIncludeSave) ? 1 : 0);
@@ -4196,6 +4204,7 @@ namespace GTA6Launcher {
             _spaceSavingInstall = _cliSpaceSaving || p.SpaceSavingInstall;
             _roReuseInstall = _cliRoReuse || p.RoReuseInstall;
             _autoBackupSaves = p.AutoBackupSaves;
+            _customSaveDir = (p.CustomSaveDir ?? "").Trim();
             _crashDiagMode = _cliCrashDiag || p.CrashDiagMode;
             _f9ReproRecord = p.F9ReproRecord;
             _f9ReproIncludeSave = p.F9ReproRecord && p.F9ReproIncludeSave;
@@ -4285,6 +4294,7 @@ namespace GTA6Launcher {
                 SpaceSavingInstall = _spaceSavingInstall,
                 RoReuseInstall = _roReuseInstall,
                 AutoBackupSaves = _autoBackupSaves,
+                CustomSaveDir = _customSaveDir,
                 CrashDiagMode = _crashDiagMode,
                 F9ReproRecord = _f9ReproRecord,
                 F9ReproIncludeSave = _f9ReproRecord && _f9ReproIncludeSave
@@ -4312,6 +4322,13 @@ namespace GTA6Launcher {
 
         internal bool SpaceSavingValue { get { return _spaceSavingInstall; } }
         internal bool AutoBackupSavesValue { get { return _autoBackupSaves; } }
+        internal string CustomSaveDirValue { get { return _customSaveDir; } }
+
+        internal void SetCustomSaveDirForTest(string dir) {
+            _customSaveDir = (dir ?? "").Trim();
+            SaveLauncherPrefs();
+            RefreshSaveVaultUi();
+        }
         internal bool CrashDiagModeValue { get { return _crashDiagMode; } }
 
         private void OnCrashDiagModeUiChanged(object sender, EventArgs e) {
@@ -7924,8 +7941,10 @@ namespace GTA6Launcher {
             if (_chkRoReuse != null) _chkRoReuse.IsEnabled = !_busy;
             if (_chkCrashDiagMode != null) _chkCrashDiagMode.IsEnabled = !_busy;
             if (_chkAutoBackupSaves != null) _chkAutoBackupSaves.IsEnabled = !_busy;
+            if (_btnHomeSaves != null) _btnHomeSaves.IsEnabled = !_busy;
             if (_btnBackupSaves != null) _btnBackupSaves.IsEnabled = !_busy && _outputValid;
             if (_btnRestoreSaves != null) _btnRestoreSaves.IsEnabled = !_busy;
+            if (_btnExportSaves != null) _btnExportSaves.IsEnabled = !_busy && _outputValid;
             if (_btnOpenVault != null) _btnOpenVault.IsEnabled = true;
             if (_btnHomeRestoreSaves != null) _btnHomeRestoreSaves.IsEnabled = !_busy && _outputValid;
             if (_chkF9Repro != null) _chkF9Repro.IsEnabled = !_busy;
@@ -10542,11 +10561,17 @@ namespace GTA6Launcher {
             string sourceRoDir = null,
             bool crashDiagMode = false,
             bool f9ReproRecord = true,
-            bool f9IncludeSave = true)
+            bool f9IncludeSave = true,
+            string customSaveDir = null)
         {
             if (setEnv == null) return;
             setEnv("GTA6_ASSETS_DIR", assetsDir ?? "");
             setEnv("GTA6_BUILD_DIR", buildDir ?? "");
+            if (!forPrewarm && !string.IsNullOrWhiteSpace(customSaveDir)) {
+                setEnv("GTA6_SAVE_DIR", customSaveDir.Trim());
+            } else {
+                setEnv("GTA6_SAVE_DIR", "");
+            }
             if (!string.IsNullOrWhiteSpace(sourceRoDir)) {
                 setEnv("GTA6_SOURCE_RO_DIR", sourceRoDir.Trim());
             } else {
@@ -10904,7 +10929,7 @@ namespace GTA6Launcher {
                 if (!string.IsNullOrEmpty(roAdvisory)) AppendLog(roAdvisory);
             }
             Directory.CreateDirectory(Path.Combine(_buildDir, "temp"));
-            Directory.CreateDirectory(Path.Combine(_buildDir, "saves", "xgamesave"));
+            Directory.CreateDirectory(Path.Combine(_buildDir, "saves", "7952987A", "saves", "0009000000000001", "00000000-0000-0000-0000-00007952987a"));
             Directory.CreateDirectory(Path.Combine(_buildDir, "captures"));
             string playtestsDir = Path.Combine(_buildDir, "playtests");
             Directory.CreateDirectory(playtestsDir);
@@ -10955,7 +10980,8 @@ namespace GTA6Launcher {
                 resolvedSourceRoDir,
                 _crashDiagMode,
                 _f9ReproRecord,
-                _f9ReproRecord && _f9ReproIncludeSave);
+                _f9ReproRecord && _f9ReproIncludeSave,
+                _customSaveDir);
 
             DateTime launchUtc = DateTime.UtcNow.AddSeconds(-2);
             int exitCode = 0;
@@ -11006,16 +11032,19 @@ namespace GTA6Launcher {
             AppendLog(LauncherStrings.F("log.game.exit", hexCode, exitCode, GetCpuProfile(), newDumps));
             if (_autoBackupSaves && !string.IsNullOrEmpty(_buildDir)) {
                 try {
-                    string liveSavesDir = Path.Combine(_buildDir, "saves");
+                    string backupSrcDir;
+                    string backupRelPfx;
+                    GetActiveBackupSourceDir(out backupSrcDir, out backupRelPfx);
                     string vaultDir = SaveVault.ResolveVaultDirStatic();
                     SaveBackupResult autoRes = SaveVault.CreateBackupStatic(
-                        liveSavesDir,
+                        backupSrcDir,
                         vaultDir,
                         SaveSnapshotKind.AutoExit,
                         _version,
                         _outputDir,
                         true,
-                        AppendLog);
+                        AppendLog,
+                        backupRelPfx);
                     if (autoRes.Success) {
                         if (autoRes.SkippedUnchanged) {
                             AppendLog(LauncherStrings.T("log.vault.auto_exit_skip"));
@@ -11042,7 +11071,55 @@ namespace GTA6Launcher {
         // Save Vault Interactive Handlers (Backup / Restore / Import / Open)
         // =========================================================================
         private string GetActiveLiveSavesDir() {
+            if (!string.IsNullOrWhiteSpace(_customSaveDir)) return _customSaveDir.Trim();
             return string.IsNullOrEmpty(_buildDir) ? "" : Path.Combine(_buildDir, "saves");
+        }
+
+        private void GetActiveBackupSourceDir(out string effectiveDir, out string relPrefix) {
+            if (!string.IsNullOrWhiteSpace(_customSaveDir)) {
+                SaveVault.ResolveCustomSaveBackupSourceStatic(_customSaveDir.Trim(), out effectiveDir, out relPrefix);
+                return;
+            }
+            effectiveDir = string.IsNullOrEmpty(_buildDir) ? "" : Path.Combine(_buildDir, "saves");
+            relPrefix = "";
+        }
+
+        private void OnChooseCustomSaveDirClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            using (var dlg = new WinForms.FolderBrowserDialog()) {
+                dlg.Description = LauncherStrings.T("msg.vault.choose_dir_dlg");
+                dlg.ShowNewFolderButton = true;
+                if (!string.IsNullOrWhiteSpace(_customSaveDir) && Directory.Exists(_customSaveDir)) {
+                    dlg.SelectedPath = _customSaveDir;
+                }
+                if (dlg.ShowDialog(new WpfOwnerWindow(this)) != WinForms.DialogResult.OK) return;
+                _customSaveDir = (dlg.SelectedPath ?? "").Trim();
+                SaveLauncherPrefs();
+                RefreshSaveVaultUi();
+                PopulateSaveVaultModalList();
+                AppendLog("[SAVE_VAULT] Active save folder set directly -> " + _customSaveDir);
+                MessageBox.Show(
+                    this,
+                    LauncherStrings.F("msg.vault.choose_dir_ok", _customSaveDir),
+                    LauncherStrings.T("msg.vault.title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+        }
+
+        private void OnResetCustomSaveDirClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            _customSaveDir = "";
+            SaveLauncherPrefs();
+            RefreshSaveVaultUi();
+            PopulateSaveVaultModalList();
+            AppendLog("[SAVE_VAULT] Active save folder reset to Snap default");
         }
 
         private string TryFindOtherCookedDirWithSaves(out int saveCount) {
@@ -11071,8 +11148,11 @@ namespace GTA6Launcher {
                 return;
             }
             string liveSaves = GetActiveLiveSavesDir();
+            string backupSrcDir;
+            string backupRelPfx;
+            GetActiveBackupSourceDir(out backupSrcDir, out backupRelPfx);
             string vaultDir = SaveVault.ResolveVaultDirStatic();
-            SaveBackupResult res = SaveVault.CreateBackupStatic(liveSaves, vaultDir, SaveSnapshotKind.Manual, _version, _outputDir, false, AppendLog);
+            SaveBackupResult res = SaveVault.CreateBackupStatic(backupSrcDir, vaultDir, SaveSnapshotKind.Manual, _version, _outputDir, false, AppendLog, backupRelPfx);
             if (res.Success && res.Snapshot != null) {
                 RefreshSaveVaultUi();
                 MessageBox.Show(
@@ -11130,6 +11210,26 @@ namespace GTA6Launcher {
             SetSaveVaultModalVisible(true, true);
         }
 
+        private void OnOpenActiveSavesFolderClicked(object sender, EventArgs e) {
+            try {
+                string target = GetActiveLiveSavesDir();
+                if (string.IsNullOrWhiteSpace(target)) {
+                    target = SaveVault.ResolveVaultDirStatic();
+                } else if (string.IsNullOrWhiteSpace(_customSaveDir)) {
+                    string sub7952 = Path.Combine(target, "7952987A");
+                    if (Directory.Exists(SaveVault.ToLongPathStatic(sub7952))) target = sub7952;
+                }
+                Directory.CreateDirectory(SaveVault.ToLongPathStatic(target));
+                Process.Start(new ProcessStartInfo {
+                    FileName = "explorer.exe",
+                    Arguments = "\"" + target + "\"",
+                    UseShellExecute = true
+                });
+            } catch (Exception ex) {
+                MessageBox.Show(this, ex.Message, LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
         private void OnOpenSaveVaultFolderClicked(object sender, EventArgs e) {
             try {
                 string vaultDir = SaveVault.ResolveVaultDirStatic();
@@ -11158,7 +11258,7 @@ namespace GTA6Launcher {
                 MessageBox.Show(this, LauncherStrings.T("msg.vault.select_first"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-            string liveSaves = GetActiveLiveSavesDir();
+            string targetSaves = Path.Combine(_buildDir, "saves");
             var confirm = MessageBox.Show(
                 this,
                 LauncherStrings.F("msg.vault.restore_confirm",
@@ -11166,7 +11266,7 @@ namespace GTA6Launcher {
                     snap.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
                     snap.FileCount,
                     SaveVault.FormatBytesHumanStatic(snap.TotalBytes),
-                    liveSaves),
+                    targetSaves),
                 LauncherStrings.T("msg.vault.title"),
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question,
@@ -11174,13 +11274,18 @@ namespace GTA6Launcher {
             if (confirm != MessageBoxResult.Yes) return;
 
             SaveRestoreResult rr = SaveVault.RestoreFromZipStatic(snap.ZipPath, _buildDir, SaveVault.ResolveVaultDirStatic(), _version, _outputDir, AppendLog);
+            if (rr.Success && !string.IsNullOrWhiteSpace(_customSaveDir)) {
+                _customSaveDir = "";
+                SaveLauncherPrefs();
+                AppendLog("[SAVE_VAULT] Switched active save folder back to Snap default after restore.");
+            }
             RefreshSaveVaultUi();
             PopulateSaveVaultModalList();
             if (rr.Success) {
                 string preNote = rr.PreRestoreBackup != null ? LauncherStrings.F("msg.vault.restore_ok_prebak", rr.PreRestoreBackup.FileName) : "";
                 MessageBox.Show(
                     this,
-                    LauncherStrings.F("msg.vault.restore_ok", rr.RestoredFiles, SaveVault.FormatBytesHumanStatic(rr.RestoredBytes), liveSaves, preNote),
+                    LauncherStrings.F("msg.vault.restore_ok", rr.RestoredFiles, SaveVault.FormatBytesHumanStatic(rr.RestoredBytes), targetSaves, preNote),
                     LauncherStrings.T("msg.vault.title"),
                     MessageBoxButton.OK,
                     MessageBoxImage.Information);
@@ -11204,29 +11309,85 @@ namespace GTA6Launcher {
                 dlg.ShowNewFolderButton = false;
                 if (dlg.ShowDialog(new WpfOwnerWindow(this)) != WinForms.DialogResult.OK) return;
                 SaveSnapshotInfo imported;
-                SaveRestoreResult rr = SaveVault.ImportAndRestoreFolderStatic(
+                SaveFormatKind detectedFmt;
+                int importedConts;
+                SaveRestoreResult rr = SaveVault.ImportAndRestoreAnyFolderStatic(
                     dlg.SelectedPath,
                     _buildDir,
                     SaveVault.ResolveVaultDirStatic(),
                     _version,
                     _outputDir,
                     AppendLog,
-                    out imported);
+                    out imported,
+                    out detectedFmt,
+                    out importedConts);
+                if (rr.Success && !string.IsNullOrWhiteSpace(_customSaveDir)) {
+                    _customSaveDir = "";
+                    SaveLauncherPrefs();
+                    AppendLog("[SAVE_VAULT] Switched active save folder back to Snap default after folder import.");
+                }
                 RefreshSaveVaultUi();
                 PopulateSaveVaultModalList();
                 if (rr.Success) {
+                    string targetSaves = Path.Combine(_buildDir, "saves");
                     string preNote = rr.PreRestoreBackup != null ? LauncherStrings.F("msg.vault.restore_ok_prebak", rr.PreRestoreBackup.FileName) : "";
-                    MessageBox.Show(
-                        this,
-                        LauncherStrings.F("msg.vault.restore_ok", rr.RestoredFiles, SaveVault.FormatBytesHumanStatic(rr.RestoredBytes), GetActiveLiveSavesDir(), preNote),
-                        LauncherStrings.T("msg.vault.title"),
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Information);
+                    string body = importedConts > 0
+                        ? LauncherStrings.F("msg.vault.import_universal_ok",
+                            SaveVault.FormatKindDisplayLabelStatic(detectedFmt),
+                            importedConts,
+                            rr.RestoredFiles,
+                            SaveVault.FormatBytesHumanStatic(rr.RestoredBytes),
+                            targetSaves,
+                            preNote)
+                        : LauncherStrings.F("msg.vault.restore_ok",
+                            rr.RestoredFiles,
+                            SaveVault.FormatBytesHumanStatic(rr.RestoredBytes),
+                            targetSaves,
+                            preNote);
+                    MessageBox.Show(this, body, LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
                     SetSaveVaultModalVisible(false, true);
                 } else {
                     MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", rr.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
                 }
             }
+        }
+
+        private void OnImportDetectedPortSaveClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (_cmbVaultDetectedOther == null) return;
+            int idx = _cmbVaultDetectedOther.SelectedIndex;
+            if (idx < 0 || idx >= _modalDetectedOtherPorts.Count) return;
+            DetectedExternalSaveSource src = _modalDetectedOtherPorts[idx];
+
+            var confirm = MessageBox.Show(
+                this,
+                LauncherStrings.F("msg.vault.use_detected_confirm",
+                    src.PortLabel,
+                    src.SourcePath,
+                    src.ContainerCount,
+                    SaveVault.FormatBytesHumanStatic(src.TotalBytes)),
+                LauncherStrings.T("msg.vault.title"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.Yes);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            // Zero conversion, zero copy: link Snap directly to that launcher's native 7952987A folder!
+            _customSaveDir = src.SourcePath;
+            SaveLauncherPrefs();
+            RefreshSaveVaultUi();
+            PopulateSaveVaultModalList();
+            AppendLog("[SAVE_VAULT] Direct-linked external launcher save folder (" + src.PortLabel + ") -> " + _customSaveDir);
+            MessageBox.Show(
+                this,
+                LauncherStrings.F("msg.vault.choose_dir_ok", _customSaveDir),
+                LauncherStrings.T("msg.vault.title"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            SetSaveVaultModalVisible(false, true);
         }
 
         private void OnImportExternalZipClicked(object sender, EventArgs e) {
@@ -11248,41 +11409,184 @@ namespace GTA6Launcher {
             if (Directory.Exists(vaultDir)) ofd.InitialDirectory = vaultDir;
             if (ofd.ShowDialog(this) != true) return;
 
-            SaveSnapshotInfo verInfo;
-            string verErr;
-            if (!SaveVault.VerifyBackupZipStatic(ofd.FileName, out verInfo, out verErr) || verInfo == null) {
-                MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", LauncherStrings.F("vault.err.verify_failed", verErr)), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+            string targetSaves = Path.Combine(_buildDir, "saves");
+            if (SaveVault.IsSnapVaultZipStatic(ofd.FileName)) {
+                SaveSnapshotInfo verInfo;
+                string verErr;
+                if (!SaveVault.VerifyBackupZipStatic(ofd.FileName, out verInfo, out verErr) || verInfo == null) {
+                    MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", LauncherStrings.F("vault.err.verify_failed", verErr)), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+                    return;
+                }
+                var confirm = MessageBox.Show(
+                    this,
+                    LauncherStrings.F("msg.vault.restore_confirm",
+                        verInfo.FileName,
+                        verInfo.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+                        verInfo.FileCount,
+                        SaveVault.FormatBytesHumanStatic(verInfo.TotalBytes),
+                        targetSaves),
+                    LauncherStrings.T("msg.vault.title"),
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question,
+                    MessageBoxResult.No);
+                if (confirm != MessageBoxResult.Yes) return;
+
+                SaveRestoreResult rr = SaveVault.RestoreFromZipStatic(ofd.FileName, _buildDir, vaultDir, _version, _outputDir, AppendLog);
+                if (rr.Success && !string.IsNullOrWhiteSpace(_customSaveDir)) {
+                    _customSaveDir = "";
+                    SaveLauncherPrefs();
+                    AppendLog("[SAVE_VAULT] Switched active save folder back to Snap default after ZIP restore.");
+                }
+                RefreshSaveVaultUi();
+                PopulateSaveVaultModalList();
+                if (rr.Success) {
+                    string preNote = rr.PreRestoreBackup != null ? LauncherStrings.F("msg.vault.restore_ok_prebak", rr.PreRestoreBackup.FileName) : "";
+                    MessageBox.Show(
+                        this,
+                        LauncherStrings.F("msg.vault.restore_ok", rr.RestoredFiles, SaveVault.FormatBytesHumanStatic(rr.RestoredBytes), targetSaves, preNote),
+                        LauncherStrings.T("msg.vault.title"),
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Information);
+                    SetSaveVaultModalVisible(false, true);
+                } else {
+                    MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", rr.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+                }
                 return;
             }
-            string liveSaves = GetActiveLiveSavesDir();
-            var confirm = MessageBox.Show(
+
+            // External / Universal / Third-party Save ZIP
+            var extConfirm = MessageBox.Show(
                 this,
-                LauncherStrings.F("msg.vault.restore_confirm",
-                    verInfo.FileName,
-                    verInfo.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
-                    verInfo.FileCount,
-                    SaveVault.FormatBytesHumanStatic(verInfo.TotalBytes),
-                    liveSaves),
+                LauncherStrings.F("msg.vault.import_ext_zip_confirm", ofd.FileName, targetSaves),
                 LauncherStrings.T("msg.vault.title"),
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question,
-                MessageBoxResult.No);
-            if (confirm != MessageBoxResult.Yes) return;
+                MessageBoxResult.Yes);
+            if (extConfirm != MessageBoxResult.Yes) return;
 
-            SaveRestoreResult rr = SaveVault.RestoreFromZipStatic(ofd.FileName, _buildDir, vaultDir, _version, _outputDir, AppendLog);
+            SaveSnapshotInfo extImported;
+            SaveFormatKind extFmt;
+            int extConts;
+            SaveRestoreResult extRr = SaveVault.ImportAndRestoreAnyZipStatic(
+                ofd.FileName,
+                _buildDir,
+                vaultDir,
+                _version,
+                _outputDir,
+                AppendLog,
+                out extImported,
+                out extFmt,
+                out extConts);
+            if (extRr.Success && !string.IsNullOrWhiteSpace(_customSaveDir)) {
+                _customSaveDir = "";
+                SaveLauncherPrefs();
+                AppendLog("[SAVE_VAULT] Switched active save folder back to Snap default after ZIP import.");
+            }
             RefreshSaveVaultUi();
             PopulateSaveVaultModalList();
-            if (rr.Success) {
-                string preNote = rr.PreRestoreBackup != null ? LauncherStrings.F("msg.vault.restore_ok_prebak", rr.PreRestoreBackup.FileName) : "";
+            if (extRr.Success) {
+                string preNote = extRr.PreRestoreBackup != null ? LauncherStrings.F("msg.vault.restore_ok_prebak", extRr.PreRestoreBackup.FileName) : "";
                 MessageBox.Show(
                     this,
-                    LauncherStrings.F("msg.vault.restore_ok", rr.RestoredFiles, SaveVault.FormatBytesHumanStatic(rr.RestoredBytes), liveSaves, preNote),
+                    LauncherStrings.F("msg.vault.import_universal_ok",
+                        SaveVault.FormatKindDisplayLabelStatic(extFmt),
+                        extConts,
+                        extRr.RestoredFiles,
+                        SaveVault.FormatBytesHumanStatic(extRr.RestoredBytes),
+                        targetSaves,
+                        preNote),
                     LauncherStrings.T("msg.vault.title"),
                     MessageBoxButton.OK,
                     MessageBoxImage.Information);
                 SetSaveVaultModalVisible(false, true);
             } else {
-                MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", rr.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(this, LauncherStrings.F("msg.vault.restore_fail", extRr.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void OnExportLiveSavesClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_buildDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            RunUniversalSaveExportDialog(GetActiveLiveSavesDir(), false);
+        }
+
+        private void OnExportSelectedOrLiveSavesClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.vault.busy"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            SaveSnapshotInfo snap = GetSelectedVaultSnapshotFromModal();
+            if (snap != null && !string.IsNullOrEmpty(snap.ZipPath) && File.Exists(snap.ZipPath)) {
+                RunUniversalSaveExportDialog(snap.ZipPath, true);
+                return;
+            }
+            if (_outputValid && !string.IsNullOrEmpty(_buildDir)) {
+                RunUniversalSaveExportDialog(GetActiveLiveSavesDir(), false);
+                return;
+            }
+            MessageBox.Show(this, LauncherStrings.T("msg.vault.backup_empty"), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+
+        private void RunUniversalSaveExportDialog(string sourcePath, bool sourceIsVaultZip) {
+            var sfd = new Microsoft.Win32.SaveFileDialog {
+                Title = LauncherStrings.T("msg.vault.export_zip_title"),
+                Filter = LauncherStrings.T("msg.vault.export_zip_filter"),
+                FilterIndex = 1,
+                AddExtension = true,
+                DefaultExt = ".zip",
+                FileName = "gta6_7952987A_save_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".zip"
+            };
+            try {
+                string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                if (!string.IsNullOrEmpty(desk) && Directory.Exists(desk)) sfd.InitialDirectory = desk;
+            } catch { }
+            if (sfd.ShowDialog(this) != true) return;
+
+            UniversalExportFormat fmt = sfd.FilterIndex == 2
+                ? UniversalExportFormat.SnapNativeZip
+                : UniversalExportFormat.OtherPorts7952987AZip;
+
+            SaveExportResult er = SaveVault.ExportSavesToZipStatic(
+                sourcePath,
+                sourceIsVaultZip,
+                sfd.FileName,
+                fmt,
+                _version,
+                _outputDir,
+                AppendLog);
+            if (er.Success) {
+                string fmtLbl = fmt == UniversalExportFormat.SnapNativeZip
+                    ? LauncherStrings.T("vault.fmt.snap_zip")
+                    : LauncherStrings.T("vault.fmt.other_7952");
+                var openAns = MessageBox.Show(
+                    this,
+                    LauncherStrings.F("msg.vault.export_ok",
+                        fmtLbl,
+                        er.ExportedContainers,
+                        er.ExportedFiles,
+                        SaveVault.FormatBytesHumanStatic(er.ExportedBytes),
+                        er.OutputPath),
+                    LauncherStrings.T("msg.vault.title"),
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Information,
+                    MessageBoxResult.No);
+                if (openAns == MessageBoxResult.Yes) {
+                    try {
+                        Process.Start(new ProcessStartInfo {
+                            FileName = "explorer.exe",
+                            Arguments = "/select,\"" + er.OutputPath + "\"",
+                            UseShellExecute = true
+                        });
+                    } catch { }
+                }
+            } else {
+                MessageBox.Show(this, LauncherStrings.F("msg.vault.export_fail", er.Error), LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 

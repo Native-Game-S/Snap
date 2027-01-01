@@ -574,8 +574,13 @@ struct RenderedFrame {
 }
 
 struct XeFramePairing {
-    /// Strictly monotonic `+1` frame ID advanced ONLY by `sim_start()` (XeLL requirement).
-    sim_seq: u32,
+    /// Strictly monotonic `+1` frame ID reserved by `sim_next()` for `xellSleep`.
+    /// Invisible to Render / Submit / Present threads until `mark_sim_started(id)`
+    /// publishes it to `sim_started_seq` (after `xellSleep` returns and `XELL_SIMULATION_START`
+    /// is emitted), preventing workers from stealing a sleeping ID and dropping `PRESENT_START`.
+    sim_alloc_seq: u32,
+    /// Highest frame ID for which `XELL_SIMULATION_START` has already been submitted.
+    sim_started_seq: u32,
     render_last: u32,
     present_last: u32,
     /// Frame ID currently owned by an in-flight `XePresentFrame` (`begin_present`..`mark_present_end`/`Drop`).
@@ -587,7 +592,8 @@ struct XeFramePairing {
 impl XeFramePairing {
     const fn new() -> Self {
         Self {
-            sim_seq: 0,
+            sim_alloc_seq: 0,
+            sim_started_seq: 0,
             render_last: 0,
             present_last: 0,
             presenting_id: None,
@@ -597,29 +603,33 @@ impl XeFramePairing {
     }
 
     fn reset(&mut self) {
-        self.render_last = self.sim_seq;
-        self.present_last = self.sim_seq;
+        self.render_last = self.sim_started_seq;
+        self.present_last = self.sim_started_seq;
         self.presenting_id = None;
         self.rendered.clear();
     }
 
     /// Reserves the next strictly consecutive `+1` simulation frame ID for `xellSleep`.
-    /// Does NOT set `BIT_SIM_START` yet — call `mark_sim_started(id)` right after
-    /// `XELL_SIMULATION_START` is submitted so no worker thread can submit an earlier marker.
+    /// Does NOT publish to `sim_started_seq` or set `BIT_SIM_START` yet — call
+    /// `mark_sim_started(id)` right after `XELL_SIMULATION_START` is submitted so no
+    /// worker thread can steal a sleeping ID or submit an earlier marker.
     fn sim_next(&mut self) -> u32 {
-        self.sim_seq = self.sim_seq.wrapping_add(1).max(1);
-        let idx = (self.sim_seq as usize) & (XELL_SLOT_COUNT - 1);
+        self.sim_alloc_seq = self.sim_alloc_seq.wrapping_add(1).max(1);
+        let idx = (self.sim_alloc_seq as usize) & (XELL_SLOT_COUNT - 1);
         self.xell_slots[idx] = XellSlot {
-            id: self.sim_seq,
+            id: self.sim_alloc_seq,
             mask: 0,
         };
-        self.sim_seq
+        self.sim_alloc_seq
     }
 
     fn mark_sim_started(&mut self, id: u32) {
         let idx = (id as usize) & (XELL_SLOT_COUNT - 1);
         if self.xell_slots[idx].id == id {
             self.xell_slots[idx].mask |= BIT_SIM_START;
+            if id > self.sim_started_seq || self.sim_started_seq == u32::MAX {
+                self.sim_started_seq = id;
+            }
         }
     }
 
@@ -646,13 +656,13 @@ impl XeFramePairing {
     }
 
     fn render_begin(&mut self) -> Option<u32> {
-        if self.sim_seq == 0 {
+        if self.sim_started_seq == 0 {
             return None;
         }
-        let floor = self.sim_seq.saturating_sub(MAX_LAG).max(1);
+        let floor = self.sim_started_seq.saturating_sub(MAX_LAG).max(1);
         let next = self.render_last.max(self.present_last).saturating_add(1).max(floor);
-        if next > self.sim_seq {
-            // Render caught up to simulation: reuse latest sim_seq only if not already rendered.
+        if next > self.sim_started_seq {
+            // Render caught up to simulation: never steal an unstarted `sim_alloc_seq` sleeping in `xellSleep`.
             return None;
         }
         // Protect `libxess_fg.dll`'s 4-slot ring (`frame_id & 3`): never allow Render Thread to
@@ -676,13 +686,20 @@ impl XeFramePairing {
 
     /// Picks the in-flight sim-started frame ID ready for `SIMULATION_END` + `RENDERSUBMIT_START`.
     fn claim_submit_id(&mut self, active_render_id: Option<u32>) -> Option<u32> {
-        if self.sim_seq == 0 {
+        if self.sim_started_seq == 0 {
             return None;
         }
         let cand = active_render_id
             .or_else(|| self.rendered.iter().find(|r| r.id > self.present_last).map(|r| r.id))
-            .unwrap_or(self.sim_seq);
-        if cand <= self.present_last {
+            .unwrap_or_else(|| {
+                let floor = self.sim_started_seq.saturating_sub(MAX_LAG).max(1);
+                self.render_last
+                    .max(self.present_last)
+                    .saturating_add(1)
+                    .max(floor)
+                    .min(self.sim_started_seq)
+            });
+        if cand <= self.present_last || cand > self.sim_started_seq {
             return None;
         }
         if self.claim_marker(cand, BIT_SIM_END | BIT_SUBMIT_START) {
@@ -700,9 +717,13 @@ impl XeFramePairing {
                 return r;
             }
         }
-        if self.sim_seq > self.present_last {
-            let floor = self.sim_seq.saturating_sub(MAX_LAG).max(1);
-            let id = self.present_last.saturating_add(1).max(floor).min(self.sim_seq);
+        if self.sim_started_seq > self.present_last {
+            let floor = self.sim_started_seq.saturating_sub(MAX_LAG).max(1);
+            let id = self
+                .present_last
+                .saturating_add(1)
+                .max(floor)
+                .min(self.sim_started_seq);
             self.present_last = id;
             self.presenting_id = Some(id);
             let valid = self.has_marker(id, BIT_SIM_START);
@@ -712,7 +733,7 @@ impl XeFramePairing {
                 xell_valid: valid,
             };
         }
-        // Loading screen or extra present with no new simulation frame: never fabricate a XeLL frame ID.
+        // Loading screen or extra present with no new started simulation frame: never fabricate or steal a XeLL frame ID.
         RenderedFrame {
             id: self.present_last,
             fg_ready: false,
@@ -1978,10 +1999,12 @@ pub fn end_render_frame(inputs: Option<XeFgRenderInputs>) {
             }
         }
     }
-    FRAMES.lock().pairing.render_done(RenderedFrame {
+    let mut f = FRAMES.lock();
+    let xell_valid = f.pairing.has_marker(rf.id, BIT_SIM_START);
+    f.pairing.render_done(RenderedFrame {
         id: rf.id,
         fg_ready,
-        xell_valid: true,
+        xell_valid,
     });
 }
 
@@ -2390,6 +2413,73 @@ mod tests {
         assert!(!extra.xell_valid && !extra.fg_ready);
         let id2 = p.sim_next();
         assert_eq!(id2, 2);
+    }
+
+    #[test]
+    fn frame_pairing_never_steals_sleeping_sim_id_or_reorders_submits() {
+        let mut p = XeFramePairing::new();
+
+        // Frame 1 reserves id=1 and enters xellSleep(1) before mark_sim_started(1).
+        assert_eq!(p.sim_next(), 1);
+        assert_eq!(p.render_begin(), None, "Render must not steal sleeping id=1");
+        assert_eq!(p.claim_submit_id(None), None, "Submit must not steal sleeping id=1");
+        let early_pres = p.present_take();
+        assert_eq!(early_pres.id, 0);
+        assert!(!early_pres.xell_valid, "Present must not steal sleeping id=1");
+
+        // Main thread wakes from xellSleep(1), emits XELL_SIMULATION_START(1).
+        p.mark_sim_started(1);
+        assert_eq!(p.render_begin(), Some(1));
+        assert_eq!(p.claim_submit_id(Some(1)), Some(1));
+        p.render_done(RenderedFrame { id: 1, fg_ready: true, xell_valid: true });
+
+        // Main thread loops immediately and sleeps inside xellSleep(2) while Render/Present finish id=1.
+        assert_eq!(p.sim_next(), 2);
+        // Present takes id=1 cleanly.
+        let f1 = p.present_take();
+        assert_eq!(f1.id, 1);
+        assert!(f1.fg_ready && f1.xell_valid);
+        assert!(p.claim_marker(1, BIT_PRESENT_START));
+        assert!(p.claim_marker(1, BIT_PRESENT_END));
+        p.clear_presenting_id(1);
+
+        // While Main thread is STILL sleeping inside xellSleep(2), no worker may steal id=2!
+        assert_eq!(p.render_begin(), None, "Render must not steal sleeping id=2");
+        assert_eq!(p.claim_submit_id(None), None, "Submit must not steal sleeping id=2");
+        let dup_pres = p.present_take();
+        assert_eq!(dup_pres.id, 1);
+        assert!(!dup_pres.xell_valid, "Present must not steal sleeping id=2");
+
+        // Swapchain reset during xellSleep(2) must anchor to sim_started_seq (1), not sim_alloc_seq (2).
+        p.reset();
+        assert_eq!(p.render_begin(), None);
+
+        // Main thread wakes from xellSleep(2) -> id=2 becomes immediately available and 100% valid.
+        p.mark_sim_started(2);
+        // Also simulate Main 1 frame ahead (id=3 started) before Render begins id=2:
+        // early Direct-queue submit MUST claim id=2 (matching render_begin), never skip ahead to 3!
+        assert_eq!(p.sim_next(), 3);
+        p.mark_sim_started(3);
+        assert_eq!(p.claim_submit_id(None), Some(2));
+        assert_eq!(p.render_begin(), Some(2));
+        assert_eq!(p.claim_submit_id(Some(2)), None); // already claimed cleanly
+        p.render_done(RenderedFrame { id: 2, fg_ready: true, xell_valid: true });
+        let f2 = p.present_take();
+        assert_eq!(f2.id, 2);
+        assert!(f2.fg_ready && f2.xell_valid);
+        assert!(p.claim_marker(2, BIT_PRESENT_START));
+        assert!(p.claim_marker(2, BIT_PRESENT_END));
+        p.clear_presenting_id(2);
+
+        // Now id=3 claims & renders strictly in order.
+        assert_eq!(p.claim_submit_id(None), Some(3));
+        assert_eq!(p.render_begin(), Some(3));
+        p.render_done(RenderedFrame { id: 3, fg_ready: true, xell_valid: true });
+        let f3 = p.present_take();
+        assert_eq!(f3.id, 3);
+        assert!(f3.fg_ready && f3.xell_valid);
+        assert!(p.claim_marker(3, BIT_PRESENT_START));
+        assert!(p.claim_marker(3, BIT_PRESENT_END));
     }
 
     #[test]
