@@ -41,6 +41,7 @@ use crate::pc_storage::{canonical_path_for_file, is_streaming_3d_active};
 
 pub const MOD_SCHEMA_VERSION: u32 = 1;
 pub const MOD_ABI_VERSION: u32 = 1;
+pub const MOD_ABI_VERSION_MAX: u32 = 2;
 pub const MOD_STATE_SCHEMA_VERSION: u32 = 1;
 pub const CURRENT_GAME_BUILD: &str = "1.0.2.1";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -145,19 +146,25 @@ pub const GTA6_MOD_ERR_UNSUPPORTED: i32 = -7;
 
 pub type Gta6ModHandle = u64;
 pub type Gta6ModTickFn = unsafe extern "C" fn(*mut c_void, f64);
+pub type Gta6ModPostUpscaleFn = unsafe extern "C" fn(*mut c_void, *const c_void);
+pub type Gta6ModXInputFilterFn = crate::pc_input::XInputFilterFn;
 type Gta6ModGetInfoFn = unsafe extern "C" fn(*mut Gta6ModInfoV1) -> i32;
 type Gta6ModStartFn = unsafe extern "C" fn(*const Gta6ModHostApiV1) -> i32;
 type Gta6ModStopFn = unsafe extern "C" fn();
 type Gta6ModOnWorldReadyFn = unsafe extern "C" fn();
 type WsStartFn = unsafe extern "C" fn(*const u16) -> u8;
 type ViseBootstrapFn = unsafe extern "C" fn(*const u16);
+type SetGameImageFn = unsafe extern "C" fn(usize, usize);
 
 #[derive(Clone, Copy)]
 enum ModStartKind {
     Gta6Abi(Gta6ModStartFn),
     WsLifecycle(WsStartFn),
     ViseLifecycle(ViseBootstrapFn),
+    ViceHookHost,
 }
+
+unsafe extern "C" fn noop_mod_stop() {}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -201,6 +208,26 @@ pub struct Gta6ModHostApiV1 {
     pub get_local_ped_ptr: unsafe extern "C" fn(*mut c_void) -> usize,
     pub get_game_hwnd: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     pub is_rva_protected: unsafe extern "C" fn(*mut c_void, u32, usize) -> u32,
+}
+
+/// Extended ABI v2 Host API table (strict prefix-compatible with `Gta6ModHostApiV1`).
+#[repr(C)]
+pub struct Gta6ModHostApiV2 {
+    pub v1: Gta6ModHostApiV1,
+    pub register_post_upscale_cb: unsafe extern "C" fn(
+        *mut c_void,
+        Option<Gta6ModPostUpscaleFn>,
+        *mut c_void,
+        *mut Gta6ModHandle,
+    ) -> i32,
+    pub unregister_post_upscale_cb: unsafe extern "C" fn(*mut c_void, Gta6ModHandle) -> i32,
+    pub register_xinput_filter_cb: unsafe extern "C" fn(
+        *mut c_void,
+        Option<Gta6ModXInputFilterFn>,
+        *mut c_void,
+        *mut Gta6ModHandle,
+    ) -> i32,
+    pub unregister_xinput_filter_cb: unsafe extern "C" fn(*mut c_void, Gta6ModHandle) -> i32,
 }
 
 // ============================================================================
@@ -1139,10 +1166,12 @@ pub fn parse_and_validate_manifest(
         .ok_or_else(|| {
             ValidationError::new("ERR_MANIFEST_JSON_INVALID", "missing integer api_version")
         })?;
-    if api_version != MOD_ABI_VERSION as i64 {
+    if api_version < MOD_ABI_VERSION as i64 || api_version > MOD_ABI_VERSION_MAX as i64 {
         return Err(ValidationError::new(
             "ERR_API_VERSION_UNSUPPORTED",
-            format!("unsupported api_version {api_version} (expected {MOD_ABI_VERSION})"),
+            format!(
+                "unsupported api_version {api_version} (expected {MOD_ABI_VERSION}..={MOD_ABI_VERSION_MAX})"
+            ),
         ));
     }
 
@@ -1592,10 +1621,46 @@ pub fn pe64_file_has_exports(path: &Path, required: &[&str]) -> bool {
     found.iter().all(|&x| x)
 }
 
+fn is_known_rpf9_hijacker_dll(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("WardrobeStudioArchives.dll"))
+}
+
+/// Checks whether `<vise_root>/plugins/` contains any `.asi`/`.dll` plugin exporting
+/// `vise_plugin_start_early` (pure static PE export scan, zero `LoadLibraryExW`).
+fn vise_dir_has_early_plugins(vise_root: &Path) -> bool {
+    let plugins_dir = vise_root.join("plugins");
+    if is_reparse_point(&plugins_dir) || !plugins_dir.is_dir() {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(&plugins_dir) else {
+        return false;
+    };
+    let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    files.sort();
+    for p in files.into_iter().take(64) {
+        if is_reparse_point(&p) || !p.is_file() {
+            continue;
+        }
+        let is_bin = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("asi") || e.eq_ignore_ascii_case("dll"));
+        if is_bin && pe64_file_has_exports(&p, &["vise_plugin_start_early"]) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fail-closed static auto-discovery for standalone native lifecycle mod folders (without `mod.json`)
 /// that contain an x64 PE DLL exporting either:
-/// - `ws_start` + `ws_stop`, or
-/// - `vise_core_bootstrap` + `vise_core_shutdown` (VISE core runtime entrypoint)
+/// - `ws_start` + `ws_stop`,
+/// - `vise_core_bootstrap` + `vise_core_shutdown` (VISE core runtime entrypoint), or
+/// - `scriptRegister` + `nativeCall` + `getGameBase` (standalone ViceHook host, ONLY when no
+///   VISE core or `ws_start` host is present in the folder so sibling `.asi` plugins are never
+///   double-loaded)
 /// within depth <= 2, zero reparse points, canonical containment, and zero `LoadLibraryExW`.
 fn discover_standalone_lifecycle_mod(
     dir_name: &str,
@@ -1668,11 +1733,27 @@ fn discover_standalone_lifecycle_mod(
     // Prefer shallower DLLs first (e.g., top-level `vise_core.dll` before nested helper DLLs).
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+    let mut verified_candidates: Vec<(String, PathBuf, String)> = Vec::with_capacity(candidates.len());
     for (_, rel) in candidates {
         let Ok((canon_dll, sha256)) = verify_mod_entry_dll(mod_dir, &rel) else {
             continue;
         };
-        if pe64_file_has_exports(&canon_dll, &["ws_start", "ws_stop"]) {
+        if is_known_rpf9_hijacker_dll(&canon_dll) {
+            pc_log!(
+                "[MODS] SKIP known RPF9-hijacker '{}' in '{}' (breaks Snap PC RPF9 signature verification)",
+                rel,
+                dir_name
+            );
+            continue;
+        }
+        verified_candidates.push((rel, canon_dll, sha256));
+    }
+
+    // Pass 1: primary hosts (`ws_start/ws_stop` or `vise_core_bootstrap/vise_core_shutdown`).
+    // Checked strictly before `ViceHook.dll` so a VISE bundle containing both `ViceHook.dll`
+    // and `vise_core.dll` always selects `vise_core.dll` (ASCII 'V' < 'v').
+    for (rel, canon_dll, sha256) in &verified_candidates {
+        if pe64_file_has_exports(canon_dll, &["ws_start", "ws_stop"]) {
             let manifest = ModManifest {
                 schema_version: MOD_SCHEMA_VERSION,
                 id: dir_name.to_owned(),
@@ -1684,7 +1765,7 @@ fn discover_standalone_lifecycle_mod(
                 } else {
                     format!("Native ws_start/ws_stop module (entry: {rel}, hot-stop supported)")
                 },
-                entry: rel,
+                entry: rel.clone(),
                 api_version: MOD_ABI_VERSION,
                 game_build: CURRENT_GAME_BUILD.to_owned(),
                 load_stage: ModLoadStage::PostInit,
@@ -1699,9 +1780,16 @@ fn discover_standalone_lifecycle_mod(
                 supports_hot_stop: true,
                 supports_hot_unload: false,
             };
-            return Some((manifest, canon_dll, sha256, "ws_start/ws_stop"));
+            return Some((manifest, canon_dll.clone(), sha256.clone(), "ws_start/ws_stop"));
         }
-        if pe64_file_has_exports(&canon_dll, &["vise_core_bootstrap", "vise_core_shutdown"]) {
+        if pe64_file_has_exports(canon_dll, &["vise_core_bootstrap", "vise_core_shutdown"]) {
+            let vise_root = canon_dll.parent().unwrap_or(mod_dir);
+            let has_early = vise_dir_has_early_plugins(vise_root);
+            let load_stage = if has_early {
+                ModLoadStage::Early
+            } else {
+                ModLoadStage::PostInit
+            };
             let manifest = ModManifest {
                 schema_version: MOD_SCHEMA_VERSION,
                 id: dir_name.to_owned(),
@@ -1711,17 +1799,19 @@ fn discover_standalone_lifecycle_mod(
                     .to_owned(),
                 description: if crate::pc_i18n::active_ui_lang().is_zh() {
                     format!(
-                        "VISE 核心生命周期入口（{rel}，玩家自管 plugins/scripts，支持热停用）"
+                        "VISE 核心生命周期入口（{rel}，阶段：{}，玩家自管 plugins/scripts，支持热停用）",
+                        load_stage.as_str()
                     )
                 } else {
                     format!(
-                        "VISE core lifecycle entry ({rel}; user-managed plugins/scripts, hot-stop supported)"
+                        "VISE core lifecycle entry ({rel}; stage={}, user-managed plugins/scripts, hot-stop supported)",
+                        load_stage.as_str()
                     )
                 },
-                entry: rel,
+                entry: rel.clone(),
                 api_version: MOD_ABI_VERSION,
                 game_build: CURRENT_GAME_BUILD.to_owned(),
-                load_stage: ModLoadStage::PostInit,
+                load_stage,
                 load_order: 0,
                 dependencies: Vec::new(),
                 conflicts: Vec::new(),
@@ -1735,10 +1825,48 @@ fn discover_standalone_lifecycle_mod(
             };
             return Some((
                 manifest,
-                canon_dll,
-                sha256,
-                "vise_core_bootstrap/vise_core_shutdown",
+                canon_dll.clone(),
+                sha256.clone(),
+                if has_early {
+                    "vise_core_bootstrap/vise_core_shutdown (early)"
+                } else {
+                    "vise_core_bootstrap/vise_core_shutdown"
+                },
             ));
+        }
+    }
+
+    // Pass 2: standalone ViceHook host (`scriptRegister` + `nativeCall` + `getGameBase`).
+    for (rel, canon_dll, sha256) in &verified_candidates {
+        if pe64_file_has_exports(canon_dll, &["scriptRegister", "nativeCall", "getGameBase"]) {
+            let manifest = ModManifest {
+                schema_version: MOD_SCHEMA_VERSION,
+                id: dir_name.to_owned(),
+                name: dir_name.to_owned(),
+                version: "1.0.0".to_owned(),
+                author: crate::pc_i18n::tr("第三方 ViceHook 运行时", "Third-Party ViceHook Runtime")
+                    .to_owned(),
+                description: if crate::pc_i18n::active_ui_lang().is_zh() {
+                    format!("独立 ViceHook 宿主入口（{rel}，自动挂载同目录 .asi 插件）")
+                } else {
+                    format!("Standalone ViceHook host ({rel}; loads sibling .asi plugins)")
+                },
+                entry: rel.clone(),
+                api_version: MOD_ABI_VERSION,
+                game_build: CURRENT_GAME_BUILD.to_owned(),
+                load_stage: ModLoadStage::PostInit,
+                load_order: 0,
+                dependencies: Vec::new(),
+                conflicts: Vec::new(),
+                icon: None,
+                license: Some(
+                    crate::pc_i18n::tr("第三方许可（详见模块目录）", "Third-party (see mod folder)")
+                        .to_owned(),
+                ),
+                supports_hot_stop: false,
+                supports_hot_unload: false,
+            };
+            return Some((manifest, canon_dll.clone(), sha256.clone(), "ViceHook"));
         }
     }
     None
@@ -3212,6 +3340,27 @@ struct ModHostContext {
     mod_dir_utf8: String,
     mod_config_dir_utf8: String,
     log_file: Mutex<Option<File>>,
+    post_upscale_handles: Mutex<Vec<u64>>,
+    xinput_filter_handles: Mutex<Vec<u64>>,
+}
+
+impl ModHostContext {
+    fn unregister_all_v2_callbacks(&self) {
+        let pu: Vec<u64> = std::mem::take(&mut *self.post_upscale_handles.lock());
+        for h in pu {
+            let _ = native_unregister_post_upscale_cb(h);
+        }
+        let xi: Vec<u64> = std::mem::take(&mut *self.xinput_filter_handles.lock());
+        for h in xi {
+            let _ = crate::pc_input::unregister_xinput_filter(h);
+        }
+    }
+}
+
+impl Drop for ModHostContext {
+    fn drop(&mut self) {
+        self.unregister_all_v2_callbacks();
+    }
 }
 
 struct TickEntry {
@@ -3255,7 +3404,7 @@ struct LoadedMod {
     faulted: bool,
     // Heap-pinned host context & API table (or UTF-16 root dir for ws_start / vise_core_bootstrap mods).
     _host_ctx: Option<Box<ModHostContext>>,
-    _host_api: Option<Box<Gta6ModHostApiV1>>,
+    _host_api: Option<Box<Gta6ModHostApiV2>>,
     lifecycle_dir_w: Option<Vec<u16>>,
 }
 
@@ -3658,6 +3807,112 @@ unsafe extern "C" fn host_is_rva_protected(
     u32::from(is_rva_range_protected(rva, len))
 }
 
+fn native_register_post_upscale_cb(
+    cb: Option<Gta6ModPostUpscaleFn>,
+    user_data: *mut c_void,
+    out_handle: *mut u64,
+) -> i32 {
+    type FnReg = unsafe extern "C" fn(Option<Gta6ModPostUpscaleFn>, *mut c_void, *mut u64) -> i32;
+    let wide = to_wide_z(OsStr::new("snap_native.dll"));
+    let h = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if h.is_null() {
+        return GTA6_MOD_ERR_UNSUPPORTED;
+    }
+    let Some(p) = (unsafe { GetProcAddress(h, b"gta6_native_register_post_upscale_cb\0".as_ptr()) }) else {
+        return GTA6_MOD_ERR_UNSUPPORTED;
+    };
+    let f: FnReg = unsafe { std::mem::transmute(p) };
+    unsafe { f(cb, user_data, out_handle) }
+}
+
+fn native_unregister_post_upscale_cb(handle: u64) -> i32 {
+    type FnUnreg = unsafe extern "C" fn(u64) -> i32;
+    let wide = to_wide_z(OsStr::new("snap_native.dll"));
+    let h = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if h.is_null() {
+        return GTA6_MOD_ERR_UNSUPPORTED;
+    }
+    let Some(p) = (unsafe { GetProcAddress(h, b"gta6_native_unregister_post_upscale_cb\0".as_ptr()) }) else {
+        return GTA6_MOD_ERR_UNSUPPORTED;
+    };
+    let f: FnUnreg = unsafe { std::mem::transmute(p) };
+    unsafe { f(handle) }
+}
+
+unsafe extern "C" fn host_register_post_upscale_cb(
+    host_ctx: *mut c_void,
+    fn_opt: Option<Gta6ModPostUpscaleFn>,
+    user_data: *mut c_void,
+    out_handle: *mut Gta6ModHandle,
+) -> i32 {
+    if host_ctx.is_null() || fn_opt.is_none() || out_handle.is_null() {
+        return GTA6_MOD_ERR_INVALID_ARG;
+    }
+    let mut handle: u64 = 0;
+    let rc = native_register_post_upscale_cb(fn_opt, user_data, &mut handle);
+    if rc == GTA6_MOD_OK && handle != 0 {
+        let ctx = unsafe { &*(host_ctx as *const ModHostContext) };
+        ctx.post_upscale_handles.lock().push(handle);
+        unsafe { *out_handle = handle };
+    }
+    rc
+}
+
+unsafe extern "C" fn host_unregister_post_upscale_cb(
+    host_ctx: *mut c_void,
+    handle: Gta6ModHandle,
+) -> i32 {
+    if host_ctx.is_null() || handle == 0 {
+        return GTA6_MOD_ERR_INVALID_ARG;
+    }
+    let ctx = unsafe { &*(host_ctx as *const ModHostContext) };
+    let mut handles = ctx.post_upscale_handles.lock();
+    let before = handles.len();
+    handles.retain(|&h| h != handle);
+    drop(handles);
+    if before == 0 {
+        return GTA6_MOD_ERR_INVALID_ARG;
+    }
+    native_unregister_post_upscale_cb(handle)
+}
+
+unsafe extern "C" fn host_register_xinput_filter_cb(
+    host_ctx: *mut c_void,
+    fn_opt: Option<Gta6ModXInputFilterFn>,
+    user_data: *mut c_void,
+    out_handle: *mut Gta6ModHandle,
+) -> i32 {
+    if host_ctx.is_null() || fn_opt.is_none() || out_handle.is_null() {
+        return GTA6_MOD_ERR_INVALID_ARG;
+    }
+    let mut handle: u64 = 0;
+    let rc = crate::pc_input::register_xinput_filter(fn_opt, user_data, &mut handle);
+    if rc == GTA6_MOD_OK && handle != 0 {
+        let ctx = unsafe { &*(host_ctx as *const ModHostContext) };
+        ctx.xinput_filter_handles.lock().push(handle);
+        unsafe { *out_handle = handle };
+    }
+    rc
+}
+
+unsafe extern "C" fn host_unregister_xinput_filter_cb(
+    host_ctx: *mut c_void,
+    handle: Gta6ModHandle,
+) -> i32 {
+    if host_ctx.is_null() || handle == 0 {
+        return GTA6_MOD_ERR_INVALID_ARG;
+    }
+    let ctx = unsafe { &*(host_ctx as *const ModHostContext) };
+    let mut handles = ctx.xinput_filter_handles.lock();
+    let before = handles.len();
+    handles.retain(|&h| h != handle);
+    drop(handles);
+    if before == 0 {
+        return GTA6_MOD_ERR_INVALID_ARG;
+    }
+    crate::pc_input::unregister_xinput_filter(handle)
+}
+
 // ============================================================================
 // SEH-Guarded Invocation Helpers
 // ============================================================================
@@ -3805,12 +4060,63 @@ fn call_vise_bootstrap_seh(
     if seh.caught != 0 { Err(seh) } else { Ok(()) }
 }
 
+struct SetGameImageCallCtx {
+    func: SetGameImageFn,
+    base: usize,
+    size: usize,
+}
+
+unsafe extern "C" fn thunk_set_game_image(p: *mut c_void) {
+    let c = unsafe { &mut *(p as *mut SetGameImageCallCtx) };
+    unsafe { (c.func)(c.base, c.size) };
+}
+
+fn call_set_game_image_seh(
+    func: SetGameImageFn,
+    base: usize,
+    size: usize,
+) -> Result<(), SehResult> {
+    let mut ctx = SetGameImageCallCtx { func, base, size };
+    let mut seh = SehResult::default();
+    unsafe {
+        gta6_mod_seh_call(
+            thunk_set_game_image,
+            (&mut ctx as *mut SetGameImageCallCtx).cast(),
+            &mut seh,
+        );
+    }
+    if seh.caught != 0 { Err(seh) } else { Ok(()) }
+}
+
 fn set_vise_no_proxy_bootstrap_env() {
     let k = to_wide_z(OsStr::new("VISE_XINPUT_NO_BOOTSTRAP"));
     let v = to_wide_z(OsStr::new("1"));
     unsafe {
         let _ = SetEnvironmentVariableW(k.as_ptr(), v.as_ptr());
     }
+}
+
+fn set_env_if_unset(name: &str, value: &str) {
+    if std::env::var_os(name).is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    let k = to_wide_z(OsStr::new(name));
+    let v = to_wide_z(OsStr::new(value));
+    unsafe {
+        let _ = SetEnvironmentVariableW(k.as_ptr(), v.as_ptr());
+    }
+}
+
+fn ensure_vise_game_dir_env() {
+    let ad = assets_dir().to_string_lossy().into_owned();
+    if !ad.is_empty() {
+        set_env_if_unset("VISE_GAME_DIR", &ad);
+    }
+}
+
+fn sync_mod_compat_guards(any_active: bool) {
+    crate::pc_mod_ttpf::set_active(any_active);
+    crate::pc_kbm::set_community_mod_overlay_guard(any_active);
 }
 
 fn call_mod_void_seh(func: unsafe extern "C" fn()) -> Result<(), SehResult> {
@@ -3840,14 +4146,27 @@ fn load_single_mod(
     state_entry: &mut ModStateEntry,
 ) -> (Result<LoadedMod, ValidationError>, bool) {
     let t0 = Instant::now();
+    if is_known_rpf9_hijacker_dll(&plan.dll_path) {
+        return (
+            Err(ValidationError::new(
+                "ERR_CONFLICT_RPF9_HIJACKER",
+                "WardrobeStudioArchives.dll hijacks base-game RPF9 opens and breaks Snap PC RPF9 signature verification",
+            )),
+            false,
+        );
+    }
+    // Enable the universal Mod `.ttpf` PC Native v2 cache resolver and overlay KBM guard
+    // BEFORE any mod entrypoint runs (so early mounts during bootstrap resolve seamlessly).
+    sync_mod_compat_guards(true);
     // If loading a VISE core DLL directly from Mods/<id>/, disable VISE's xinput1_4 proxy
-    // bootstrap BEFORE LoadLibraryExW so an unused xinput1_4.dll left in the same directory
-    // cannot spawn a duplicate bootstrap thread if pulled in by a plugin dependency.
+    // bootstrap and publish VISE_GAME_DIR BEFORE LoadLibraryExW so an unused xinput1_4.dll
+    // cannot spawn a duplicate bootstrap thread and VISE plugins locate `data/ttdb`.
     if pe64_file_has_exports(
         &plan.dll_path,
         &["vise_core_bootstrap", "vise_core_shutdown"],
     ) {
         set_vise_no_proxy_bootstrap_env();
+        ensure_vise_game_dir_env();
         if plan
             .dll_path
             .parent()
@@ -3858,6 +4177,11 @@ fn load_single_mod(
                 plan.manifest.id
             );
         }
+    } else if pe64_file_has_exports(
+        &plan.dll_path,
+        &["scriptRegister", "nativeCall", "getGameBase"],
+    ) {
+        ensure_vise_game_dir_env();
     }
     let dll_w = to_wide_z(plan.dll_path.as_os_str());
     let hmod = unsafe {
@@ -3995,6 +4319,26 @@ fn load_single_mod(
                 );
             }
             let root_dir_w = to_wide_z(OsStr::new(&root_dir));
+            let (game_base, game_image_size) = primary_image_base_and_size();
+            if game_base != 0 && game_image_size != 0 {
+                if let Some(set_img_raw) =
+                    unsafe { GetProcAddress(hmod, b"vise_core_set_game_image\0".as_ptr()) }
+                {
+                    let set_img_fn: SetGameImageFn = unsafe { std::mem::transmute(set_img_raw) };
+                    match call_set_game_image_seh(set_img_fn, game_base, game_image_size) {
+                        Ok(()) => pc_log!(
+                            "[MODS] '{}' vise_core_set_game_image(base={game_base:#x}, size={game_image_size:#x}) OK",
+                            plan.manifest.id
+                        ),
+                        Err(seh) => pc_log!(
+                            "[MODS] WARN: '{}' vise_core_set_game_image SEH=0x{:08x} at 0x{:x}",
+                            plan.manifest.id,
+                            seh.exception_code,
+                            seh.exception_addr
+                        ),
+                    }
+                }
+            }
             match call_vise_bootstrap_seh(vise_boot_fn, root_dir_w.as_ptr()) {
                 Ok(()) => {
                     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -4057,6 +4401,73 @@ fn load_single_mod(
                 }
             }
         }
+
+        // 3. Standalone ViceHook host (`scriptRegister` + `nativeCall` + `getGameBase`)
+        let vh_reg = unsafe { GetProcAddress(hmod, b"scriptRegister\0".as_ptr()) };
+        let vh_call = unsafe { GetProcAddress(hmod, b"nativeCall\0".as_ptr()) };
+        let vh_base = unsafe { GetProcAddress(hmod, b"getGameBase\0".as_ptr()) };
+        if vh_reg.is_some() && vh_call.is_some() && vh_base.is_some() {
+            register_loaded_mod_range(&plan.manifest.id, &plan.dll_path, hmod);
+            register_loaded_mod_dir(&plan.manifest.id, &plan.mod_dir);
+            if let Some(parent) = plan.dll_path.parent() {
+                register_loaded_mod_dir(&plan.manifest.id, parent);
+            }
+            let (game_base, game_image_size) = primary_image_base_and_size();
+            if game_base != 0 && game_image_size != 0 {
+                if let Some(set_img_raw) =
+                    unsafe { GetProcAddress(hmod, b"gameImageSet\0".as_ptr()) }
+                {
+                    let set_img_fn: SetGameImageFn = unsafe { std::mem::transmute(set_img_raw) };
+                    match call_set_game_image_seh(set_img_fn, game_base, game_image_size) {
+                        Ok(()) => pc_log!(
+                            "[MODS] '{}' ViceHook gameImageSet(base={game_base:#x}, size={game_image_size:#x}) OK",
+                            plan.manifest.id
+                        ),
+                        Err(seh) => pc_log!(
+                            "[MODS] WARN: '{}' ViceHook gameImageSet SEH=0x{:08x} at 0x{:x}",
+                            plan.manifest.id,
+                            seh.exception_code,
+                            seh.exception_addr
+                        ),
+                    }
+                }
+            }
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            state_entry.last_status = "loaded_active".to_owned();
+            state_entry.last_error_code.clear();
+            state_entry.last_error_msg.clear();
+            state_entry.last_load_ms = elapsed_ms;
+            state_entry.last_version = plan.manifest.version.clone();
+            state_entry.last_game_build = CURRENT_GAME_BUILD.to_owned();
+            state_entry.last_entry_sha256 = plan.entry_sha256.clone();
+            state_entry.updated_utc = now_epoch_string();
+            pc_log!(
+                "[MODS] loaded '{}' via standalone ViceHook host ({} ms, sha256={}..)",
+                plan.manifest.id,
+                elapsed_ms,
+                &plan.entry_sha256[..12.min(plan.entry_sha256.len())]
+            );
+            let mut m = plan.manifest.clone();
+            m.supports_hot_stop = false;
+            return (
+                Ok(LoadedMod {
+                    id: plan.manifest.id.clone(),
+                    manifest: m,
+                    dll_path: plan.dll_path.clone(),
+                    entry_sha256: plan.entry_sha256.clone(),
+                    module: hmod,
+                    start_kind: ModStartKind::ViceHookHost,
+                    stop_fn: noop_mod_stop,
+                    on_world_ready_fn: None,
+                    active: true,
+                    faulted: false,
+                    _host_ctx: None,
+                    _host_api: None,
+                    lifecycle_dir_w: None,
+                }),
+                true,
+            );
+        }
     }
 
     let (Some(gi_p), Some(st_p), Some(sp_p)) = (get_info_raw, start_raw, stop_raw) else {
@@ -4111,13 +4522,14 @@ fn load_single_mod(
         );
     }
     if (info.struct_size as usize) < std::mem::size_of::<Gta6ModInfoV1>()
-        || info.abi_version != MOD_ABI_VERSION
+        || info.abi_version < MOD_ABI_VERSION
+        || info.abi_version > MOD_ABI_VERSION_MAX
     {
         return (
             Err(ValidationError::new(
                 "ERR_ABI_MISMATCH",
                 format!(
-                    "Gta6ModInfoV1 size={} abi={} incompatible",
+                    "Gta6ModInfoV1 size={} abi={} incompatible (supported {MOD_ABI_VERSION}..={MOD_ABI_VERSION_MAX})",
                     info.struct_size, info.abi_version
                 ),
             )),
@@ -4152,33 +4564,44 @@ fn load_single_mod(
         mod_dir_utf8: plan.mod_dir.to_string_lossy().into_owned(),
         mod_config_dir_utf8: plan.mod_dir.join("config").to_string_lossy().into_owned(),
         log_file: Mutex::new(None),
+        post_upscale_handles: Mutex::new(Vec::new()),
+        xinput_filter_handles: Mutex::new(Vec::new()),
     });
     let host_ctx_ptr: *mut c_void = (&mut *host_ctx as *mut ModHostContext).cast();
 
     let (game_base, game_image_size) = primary_image_base_and_size();
-    let host_api = Box::new(Gta6ModHostApiV1 {
-        struct_size: std::mem::size_of::<Gta6ModHostApiV1>() as u32,
-        abi_version: MOD_ABI_VERSION,
-        host_ctx: host_ctx_ptr,
-        game_base,
-        game_image_size,
-        game_build: c"1.0.2.1".as_ptr(),
-        snap_version: snap_version_cstr().as_ptr(),
-        log_utf8: host_log_utf8,
-        get_mod_dir_utf8: host_get_mod_dir_utf8,
-        get_mod_config_dir_utf8: host_get_mod_config_dir_utf8,
-        rva_read_safe: host_rva_read_safe,
-        rva_write_safe: host_rva_write_safe,
-        hook_install: host_hook_install,
-        hook_remove: host_hook_remove,
-        register_tick_cb: host_register_tick_cb,
-        unregister_tick_cb: host_unregister_tick_cb,
-        is_3d_world_active: host_is_3d_world_active,
-        get_local_ped_ptr: host_get_local_ped_ptr,
-        get_game_hwnd: host_get_game_hwnd,
-        is_rva_protected: host_is_rva_protected,
+    // Echo the mod's declared `info.abi_version` (1 or 2) so existing v1 mods checking
+    // `host->abi_version == 1` stay 100% compatible, while always populating the full V2 table
+    // (`struct_size = sizeof(Gta6ModHostApiV2)`) for both v2 mods and `GTA6_MOD_HOST_AS_V2`.
+    let host_api = Box::new(Gta6ModHostApiV2 {
+        v1: Gta6ModHostApiV1 {
+            struct_size: std::mem::size_of::<Gta6ModHostApiV2>() as u32,
+            abi_version: info.abi_version,
+            host_ctx: host_ctx_ptr,
+            game_base,
+            game_image_size,
+            game_build: c"1.0.2.1".as_ptr(),
+            snap_version: snap_version_cstr().as_ptr(),
+            log_utf8: host_log_utf8,
+            get_mod_dir_utf8: host_get_mod_dir_utf8,
+            get_mod_config_dir_utf8: host_get_mod_config_dir_utf8,
+            rva_read_safe: host_rva_read_safe,
+            rva_write_safe: host_rva_write_safe,
+            hook_install: host_hook_install,
+            hook_remove: host_hook_remove,
+            register_tick_cb: host_register_tick_cb,
+            unregister_tick_cb: host_unregister_tick_cb,
+            is_3d_world_active: host_is_3d_world_active,
+            get_local_ped_ptr: host_get_local_ped_ptr,
+            get_game_hwnd: host_get_game_hwnd,
+            is_rva_protected: host_is_rva_protected,
+        },
+        register_post_upscale_cb: host_register_post_upscale_cb,
+        unregister_post_upscale_cb: host_unregister_post_upscale_cb,
+        register_xinput_filter_cb: host_register_xinput_filter_cb,
+        unregister_xinput_filter_cb: host_unregister_xinput_filter_cb,
     });
-    let api_ptr: *const Gta6ModHostApiV1 = &*host_api;
+    let api_ptr: *const Gta6ModHostApiV1 = &host_api.v1;
 
     match call_mod_start_seh(start_fn, api_ptr) {
         Ok(rc) if rc == GTA6_MOD_OK => {
@@ -4632,6 +5055,10 @@ pub fn early_init() {
         post_init_done: false,
         world_ready_done: false,
     }));
+
+    if plan_count > 0 {
+        load_planned_for_stages(&[ModLoadStage::Early], "early_init");
+    }
 }
 
 fn load_planned_for_stages(stages: &[ModLoadStage], phase_label: &str) {
@@ -4729,6 +5156,8 @@ fn load_planned_for_stages(stages: &[ModLoadStage], phase_label: &str) {
     }
 
     let mgr = mgr_lock.lock();
+    let any_active = mgr.loaded.values().any(|m| m.active && !m.faulted);
+    sync_mod_compat_guards(any_active);
     let _ = save_state_file_atomic(&mgr.state_path, &mgr.state_file);
     pc_log!("[MODS] {phase_label} complete: loaded={ok_cnt} failed={fail_cnt}");
 }
@@ -4790,6 +5219,9 @@ fn mark_mod_faulted(mod_id: &str, code: &str, seh: SehResult) {
     if let Some(m) = mgr.loaded.get_mut(mod_id) {
         m.active = false;
         m.faulted = true;
+        if let Some(ctx) = &m._host_ctx {
+            ctx.unregister_all_v2_callbacks();
+        }
     }
     mgr.tick_cbs.retain(|e| e.mod_id != mod_id);
     TICK_CB_COUNT.store(mgr.tick_cbs.len() as u64, Ordering::Release);
@@ -4841,6 +5273,9 @@ pub fn stop_mod_in_session(mod_id: &str) -> Result<(), &'static str> {
             return Ok(());
         }
         m.active = false;
+        if let Some(ctx) = &m._host_ctx {
+            ctx.unregister_all_v2_callbacks();
+        }
         m.stop_fn
     };
     if let Err(seh) = call_mod_void_seh(stop_fn) {
@@ -5679,7 +6114,7 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                     api_ptr: loaded
                         ._host_api
                         .as_deref()
-                        .map_or(0, |p| (p as *const Gta6ModHostApiV1) as usize),
+                        .map_or(0, |p| (&p.v1 as *const Gta6ModHostApiV1) as usize),
                     lifecycle_dir_ptr: loaded
                         .lifecycle_dir_w
                         .as_ref()
@@ -5839,9 +6274,11 @@ fn enable_or_load_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActio
                         .map(|rc| if rc != 0 { GTA6_MOD_OK } else { GTA6_MOD_ERR_INTERNAL })
                 }
                 ModStartKind::ViseLifecycle(vise_boot_fn) => {
+                    sync_mod_compat_guards(true);
                     call_vise_bootstrap_seh(vise_boot_fn, lifecycle_dir_ptr as *const u16)
                         .map(|()| GTA6_MOD_OK)
                 }
+                ModStartKind::ViceHookHost => Ok(GTA6_MOD_OK),
             };
             match res {
                 Ok(GTA6_MOD_OK) => {
@@ -6111,6 +6548,9 @@ fn disable_mod_on(mgr_lock: &Mutex<ModManager>, mod_id: &str) -> ModActionReport
             if m.active {
                 if m.manifest.supports_hot_stop {
                     m.active = false;
+                    if let Some(ctx) = &m._host_ctx {
+                        ctx.unregister_all_v2_callbacks();
+                    }
                     hot_stop = Some(m.stop_fn);
                 } else {
                     restart_needed = true;
@@ -6574,6 +7014,9 @@ fn shutdown_mods_on(mgr_lock: &Mutex<ModManager>) -> usize {
             .filter(|m| m.active && !m.faulted)
             .map(|m| {
                 m.active = false;
+                if let Some(ctx) = &m._host_ctx {
+                    ctx.unregister_all_v2_callbacks();
+                }
                 (m.id.clone(), m.stop_fn)
             })
             .collect()
@@ -6608,6 +7051,7 @@ pub extern "C" fn gta6_pc_mods_on_shutdown() {
     if let Some(mgr_lock) = MOD_MGR.get() {
         let _ = shutdown_mods_on(mgr_lock);
     }
+    sync_mod_compat_guards(false);
 }
 
 /// Per-frame notification from `snap_native.dll` after `Present`.
@@ -7733,5 +8177,64 @@ mod tests {
         // Second call must be a no-op.
         assert_eq!(shutdown_mods_on(&mgr), 0);
         assert_eq!(OK_STOPS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_vise_early_plugin_promotion_and_vicehook_priority() {
+        let root = make_temp_dir("vise_early_vh");
+        let mods_dir = root.join("Mods");
+
+        // 1. VISE folder containing BOTH ViceHook.dll AND vise_core.dll AND an early plugin:
+        //    MUST select vise_core.dll (never ViceHook.dll despite ASCII 'V' < 'v') AND promote
+        //    load_stage to ModLoadStage::Early!
+        let vise_early = mods_dir.join("ViseBundle");
+        fs::create_dir_all(vise_early.join("plugins")).unwrap();
+        fs::write(
+            vise_early.join("ViceHook.dll"),
+            build_minimal_pe64_with_exports(&["scriptRegister", "nativeCall", "getGameBase", "gameImageSet"]),
+        )
+        .unwrap();
+        fs::write(
+            vise_early.join("vise_core.dll"),
+            build_minimal_pe64_with_exports(&["vise_core_bootstrap", "vise_core_shutdown"]),
+        )
+        .unwrap();
+        fs::write(
+            vise_early.join("plugins").join("early_mod.asi"),
+            build_minimal_pe64_with_exports(&["vise_plugin_init", "vise_plugin_start_early"]),
+        )
+        .unwrap();
+
+        // 2. Standalone ViceHook folder (no vise_core.dll) -> discovers ViceHook.dll!
+        let vh_only = mods_dir.join("StandaloneVH");
+        fs::create_dir_all(&vh_only).unwrap();
+        fs::write(
+            vh_only.join("ViceHook.dll"),
+            build_minimal_pe64_with_exports(&["scriptRegister", "nativeCall", "getGameBase", "gameImageSet"]),
+        )
+        .unwrap();
+
+        // 3. Known RPF9-hijacker DLL WardrobeStudioArchives.dll MUST be skipped!
+        let hijacker = mods_dir.join("BadArchives");
+        fs::create_dir_all(&hijacker).unwrap();
+        fs::write(
+            hijacker.join("WardrobeStudioArchives.dll"),
+            build_minimal_pe64_with_exports(&["ws_start", "ws_stop"]),
+        )
+        .unwrap();
+
+        let scan = scan_mods_directory_on_disk(&mods_dir);
+        let m_vise = scan.valid_manifests.get("ViseBundle").expect("ViseBundle discovered");
+        assert_eq!(m_vise.entry, "vise_core.dll");
+        assert_eq!(m_vise.load_stage, ModLoadStage::Early);
+
+        let m_vh = scan.valid_manifests.get("StandaloneVH").expect("StandaloneVH discovered");
+        assert_eq!(m_vh.entry, "ViceHook.dll");
+        assert_eq!(m_vh.load_stage, ModLoadStage::PostInit);
+        assert!(!m_vh.supports_hot_stop);
+
+        assert_eq!(scan.scan_errors["BadArchives"].code, "ERR_MANIFEST_MISSING");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

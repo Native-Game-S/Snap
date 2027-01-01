@@ -1563,15 +1563,46 @@ mod tests {
         assert_eq!(rep_ok.accepted_slots, vec![10431]);
     }
 
-    const FIXED_06_VERIFIER: &str =
-        r"<workspace-root>\target\release\shader_verify.exe";
-    const READONLY_W64_PAK: &str = r"<workspace-root>\assets\shaders.w64.dxil.pak";
+    fn resolve_shader_verify_exe() -> std::path::PathBuf {
+        if let Ok(p) = std::env::var("GTA6_SHADER_VERIFY_EXE") {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() {
+                return pb;
+            }
+        }
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        for rel in [
+            "target/release/shader_verify.exe",
+            "target/debug/shader_verify.exe",
+        ] {
+            let cand = ws.join(rel);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        ws.join("target/release/shader_verify.exe")
+    }
+
+    fn resolve_readonly_w64_pak() -> std::path::PathBuf {
+        let ws = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("shaders.w64.dxil.pak");
+        if ws.is_file() {
+            return ws;
+        }
+        ws
+    }
 
     fn run_fixed_06_verifier(args: &[&str]) -> (i32, String) {
-        let out = std::process::Command::new(FIXED_06_VERIFIER)
+        let exe = resolve_shader_verify_exe();
+        let out = std::process::Command::new(&exe)
             .args(args)
             .output()
-            .expect("invoke fixed read-only 06 shader_verify.exe");
+            .unwrap_or_else(|e| panic!("invoke shader_verify.exe at {}: {e}", exe.display()));
         let code = out.status.code().unwrap_or(-1);
         let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
         combined.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -1628,14 +1659,19 @@ mod tests {
 
     #[test]
     fn roundtrip_cascades_c143_single_slot_to_fixed_06_receiver() {
+        let verifier = resolve_shader_verify_exe();
         assert!(
-            std::path::Path::new(FIXED_06_VERIFIER).is_file(),
-            "fixed 06 receiver missing at {FIXED_06_VERIFIER}"
+            verifier.is_file(),
+            "shader_verify.exe missing at {} (build `-p shader_verify` first)",
+            verifier.display()
         );
+        let pak_path = resolve_readonly_w64_pak();
         assert!(
-            std::path::Path::new(READONLY_W64_PAK).is_file(),
-            "read-only w64 pak missing at {READONLY_W64_PAK}"
+            pak_path.is_file(),
+            "read-only w64 pak missing at {}",
+            pak_path.display()
         );
+        let pak_str = pak_path.to_str().unwrap();
 
         let root = own_run_dir("item1_cascades_c143");
         let table0_base = 328_080u32;
@@ -1694,9 +1730,9 @@ mod tests {
             "--snapshot",
             ok_dir.to_str().unwrap(),
             "--oracle-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--src-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--key",
             "c143868fdbb12d366ee2e01f76e4593d",
             "--backend",
@@ -1728,9 +1764,9 @@ mod tests {
             "--snapshot",
             trunc_dir.to_str().unwrap(),
             "--oracle-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--src-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--key",
             "c143868fdbb12d366ee2e01f76e4593d",
             "--backend",
@@ -1746,14 +1782,19 @@ mod tests {
 
     #[test]
     fn roundtrip_smask_b690_selective_pool0_to_fixed_06_receiver() {
+        let verifier = resolve_shader_verify_exe();
         assert!(
-            std::path::Path::new(FIXED_06_VERIFIER).is_file(),
-            "fixed 06 receiver missing at {FIXED_06_VERIFIER}"
+            verifier.is_file(),
+            "shader_verify.exe missing at {} (build `-p shader_verify` first)",
+            verifier.display()
         );
+        let pak_path = resolve_readonly_w64_pak();
         assert!(
-            std::path::Path::new(READONLY_W64_PAK).is_file(),
-            "read-only w64 pak missing at {READONLY_W64_PAK}"
+            pak_path.is_file(),
+            "read-only w64 pak missing at {}",
+            pak_path.display()
         );
+        let pak_str = pak_path.to_str().unwrap();
 
         let root = own_run_dir("item1_shadowmask_b690");
         let table0_base = 328_080u32;
@@ -1881,9 +1922,9 @@ mod tests {
             "--snapshot",
             ok_dir.to_str().unwrap(),
             "--oracle-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--src-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--key",
             "b690dcdb564a9e2589e317b5f33c6962",
             "--backend",
@@ -1908,9 +1949,9 @@ mod tests {
             "--snapshot",
             miss_dir.to_str().unwrap(),
             "--oracle-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--src-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--key",
             "b690dcdb564a9e2589e317b5f33c6962",
             "--backend",
@@ -1943,9 +1984,9 @@ mod tests {
             "--snapshot",
             vd_dir.to_str().unwrap(),
             "--oracle-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--src-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--key",
             "b690dcdb564a9e2589e317b5f33c6962",
             "--backend",
@@ -1975,9 +2016,9 @@ mod tests {
             "--snapshot",
             ex_dir.to_str().unwrap(),
             "--oracle-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--src-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--key",
             "b690dcdb564a9e2589e317b5f33c6962",
             "--backend",
@@ -2010,9 +2051,9 @@ mod tests {
             "--snapshot",
             uav_dir.to_str().unwrap(),
             "--oracle-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--src-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--key",
             "b690dcdb564a9e2589e317b5f33c6962",
             "--backend",
@@ -2039,9 +2080,9 @@ mod tests {
             "--snapshot",
             tr_dir.to_str().unwrap(),
             "--oracle-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--src-pak",
-            READONLY_W64_PAK,
+            pak_str,
             "--key",
             "b690dcdb564a9e2589e317b5f33c6962",
             "--backend",

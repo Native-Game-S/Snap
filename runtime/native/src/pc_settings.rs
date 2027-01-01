@@ -218,6 +218,10 @@ pub struct UpscalingSettings {
     pub quality: Option<UpscaleQuality>,
     pub render_scale_pct: Option<u32>,
     pub fsr_sharpness_pct: Option<u32>,
+    /// Strictly opt-in switch (default `None`/`false`) permitting user-provided external PC
+    /// `nvngx.dll` / `_nvngx.dll` (e.g. OptiScaler / third-party NGX interposers) to register
+    /// as an optional upscaler backend. Zero DLL probes/loads when disabled.
+    pub allow_external_ngx: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -369,6 +373,10 @@ pub struct PcSettingsV2 {
     pub low_latency_mode: Option<u32>,
     /// `nvidia.dlss_preset`: default / j / k / l / m.
     pub dlss_preset: Option<DlssPreset>,
+    /// `ray_reconstruction.mode`: `0 = off` (default), `1 = on` (AMD FSR Ray Regeneration / NVIDIA DLSS RR).
+    pub ray_regen_mode: Option<u32>,
+    /// `nvidia.dlss_rr_preset`: `0 = default`, `1 = d`, `2 = e`, `3 = f`.
+    pub dlss_rr_preset: Option<u32>,
     pub graphics: GraphicsSettings,
     pub osd: OsdSettings,
 }
@@ -383,6 +391,8 @@ impl Default for PcSettingsV2 {
             reflex: None,
             low_latency_mode: None,
             dlss_preset: None,
+            ray_regen_mode: None,
+            dlss_rr_preset: None,
             graphics: GraphicsSettings::default(),
             osd: OsdSettings::default(),
         }
@@ -732,6 +742,7 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
                 "fsr3" | "fsr" | "fsr31" | "fsr3.1" | "fsr4" => Some(UpscaleMode::Fsr),
                 "dlss" | "dlaa" => Some(UpscaleMode::Dlss),
                 "xess" | "xess2" | "xess3" | "xess_sr" | "xess-sr" => Some(UpscaleMode::Xess),
+                "ext_ngx" | "ext-ngx" | "ngx" | "optiscaler" => Some(UpscaleMode::ExtNgx),
                 _ => None,
             };
         }
@@ -752,6 +763,9 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
         if let Some(v) = up.get("fsr_sharpness_pct").or_else(|| up.get("sharpness_pct")) {
             cfg.upscaling.fsr_sharpness_pct = clamp_u32(v, 0, 100);
         }
+        if let Some(v) = up.get("allow_external_ngx") {
+            cfg.upscaling.allow_external_ngx = v.as_bool();
+        }
     }
 
     if let Some(fg) = root.get("frame_generation") {
@@ -771,6 +785,15 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
         }
         if let Some(s) = nv.get("dlss_preset").and_then(JsonVal::as_str) {
             cfg.dlss_preset = DlssPreset::parse(s);
+        }
+        if let Some(s) = nv.get("dlss_rr_preset").and_then(JsonVal::as_str) {
+            cfg.dlss_rr_preset = parse_dlss_rr_preset(s);
+        }
+    }
+
+    if let Some(rr) = root.get("ray_reconstruction") {
+        if let Some(s) = rr.get("mode").and_then(JsonVal::as_str) {
+            cfg.ray_regen_mode = parse_ray_regen_mode(s);
         }
     }
 
@@ -1091,9 +1114,8 @@ pub fn parse_settings_json(text: &str) -> Result<(PcSettingsV2, bool), &'static 
             cfg.osd.enabled = v.as_bool();
         }
         if let Some(s) = osd.get("mode").and_then(JsonVal::as_str) {
-            let low = s.trim().to_ascii_lowercase();
-            if low == "compact" || low == "detailed" {
-                cfg.osd.mode = Some(low);
+            if let Some(parsed) = crate::osd::OsdMode::parse(s) {
+                cfg.osd.mode = Some(parsed.as_str().to_string());
             }
         }
     }
@@ -1172,6 +1194,9 @@ pub fn serialize_settings_json(cfg: &PcSettingsV2) -> String {
     if let Some(v) = cfg.upscaling.fsr_sharpness_pct {
         u.push(("fsr_sharpness_pct".into(), v.to_string()));
     }
+    if cfg.upscaling.allow_external_ngx == Some(true) {
+        u.push(("allow_external_ngx".into(), "true".into()));
+    }
     s.push_str("  \"upscaling\": {\n");
     push_kv_list(&mut s, "    ", &u);
     s.push_str("  },\n");
@@ -1193,10 +1218,25 @@ pub fn serialize_settings_json(cfg: &PcSettingsV2) -> String {
     if let Some(p) = cfg.dlss_preset {
         nv.push(("dlss_preset".into(), json_str_lit(p.as_str())));
     }
+    if let Some(p) = cfg.dlss_rr_preset {
+        if p > 0 {
+            nv.push(("dlss_rr_preset".into(), json_str_lit(dlss_rr_preset_to_str(p))));
+        }
+    }
     if !nv.is_empty() {
         s.push_str("  \"nvidia\": {\n");
         push_kv_list(&mut s, "    ", &nv);
         s.push_str("  },\n");
+    }
+
+    // ray_reconstruction (omitted when default OFF -> zero disk writes)
+    if let Some(rr) = cfg.ray_regen_mode {
+        if rr != 0 {
+            let rr_kv = vec![("mode".to_string(), json_str_lit("on"))];
+            s.push_str("  \"ray_reconstruction\": {\n");
+            push_kv_list(&mut s, "    ", &rr_kv);
+            s.push_str("  },\n");
+        }
     }
 
     // low_latency (written for cross-vendor Anti-Lag 2 / Intel XeLL; Reflex also mirrors nvidia.reflex)
@@ -1555,6 +1595,10 @@ pub fn apply_env_gfx_overrides(cfg: &mut PcSettingsV2, raw: &str) -> usize {
             "taa_quality" => g.taa_quality = v.parse::<i32>().ok().map(|x| x.clamp(1, 2)),
             "sharpen_enabled" => g.sharpen_enabled = parse_bool(v),
             "specular_aa" | "specular_aa_enabled" => g.specular_aa_enabled = parse_bool(v),
+            "ray_regen" | "ray_regeneration" | "ray_reconstruction" => {
+                cfg.ray_regen_mode = parse_ray_regen_mode(v);
+            }
+            "dlss_rr_preset" => cfg.dlss_rr_preset = parse_dlss_rr_preset(v),
             "taa_sharpen_intensity" => {
                 g.taa_sharpen_intensity = v.parse::<f32>().ok().filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 4.0))
             }
@@ -1779,16 +1823,53 @@ static LIVE_VSYNC_ATOMIC: AtomicU32 = AtomicU32::new(u32::MAX);
 static LIVE_AF_MAX_ANISO: AtomicU32 = AtomicU32::new(u32::MAX); // 0 = GameDefault, 1..=16 = override
 static LIVE_DOF_ATOMIC: AtomicI32 = AtomicI32::new(-2); // -2 = uninit, -1 = default, 0..=2 = override
 static LIVE_OSD_EN_ATOMIC: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = off, 1 = on
-static LIVE_OSD_MODE_ATOMIC: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = compact, 1 = detailed
+static LIVE_OSD_MODE_ATOMIC: AtomicU8 = AtomicU8::new(0xFF); // 0xFF = uninit, 0 = compact, 1 = standard, 2 = detailed
 static LIVE_HEAT_HAZE_ATOMIC: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = off, 1 = on (Series X default)
 static LIVE_SPECULAR_AA_ATOMIC: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = off, 1 = on (PC default ON)
+static LIVE_RAY_REGEN_ATOMIC: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = off (default), 1 = on
+static LIVE_DLSS_RR_PRESET_ATOMIC: AtomicU8 = AtomicU8::new(0xFF); // 0xFF = uninit, 0=Default, 1=D, 2=E, 3=F
 static ROLLBACK_REVERTED_SEQ: AtomicU32 = AtomicU32::new(0);
+
+pub fn parse_ray_regen_mode(s: &str) -> Option<u32> {
+    match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "0" | "off" | "false" | "disabled" | "none" => Some(0),
+        "1" | "on" | "true" | "enabled" | "auto" | "afrr" | "fsr" | "fsr_rr" | "dlss" | "dlss_rr" => Some(1),
+        _ => None,
+    }
+}
+
+pub fn parse_dlss_rr_preset(s: &str) -> Option<u32> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "0" | "default" | "auto" => Some(0),
+        "1" | "d" => Some(1),
+        "2" | "e" => Some(2),
+        "3" | "f" => Some(3),
+        _ => None,
+    }
+}
+
+pub fn dlss_rr_preset_to_str(v: u32) -> &'static str {
+    match v {
+        1 => "d",
+        2 => "e",
+        3 => "f",
+        _ => "default",
+    }
+}
 
 fn sync_hot_atomics_from_cfg(cfg: &PcSettingsV2) {
     LIVE_VSYNC_ATOMIC.store(cfg.display.vsync.unwrap_or(0).min(2), Ordering::Release);
     LIVE_HEAT_HAZE_ATOMIC.store(u8::from(cfg.display.heat_haze.unwrap_or(true)), Ordering::Release);
     LIVE_SPECULAR_AA_ATOMIC.store(
         u8::from(cfg.graphics.specular_aa_enabled.unwrap_or(true)),
+        Ordering::Release,
+    );
+    LIVE_RAY_REGEN_ATOMIC.store(
+        u8::from(cfg.ray_regen_mode.unwrap_or(0) != 0),
+        Ordering::Release,
+    );
+    LIVE_DLSS_RR_PRESET_ATOMIC.store(
+        cfg.dlss_rr_preset.unwrap_or(0).min(3) as u8,
         Ordering::Release,
     );
     let af_u = cfg
@@ -1849,6 +1930,47 @@ fn active_settings_mutex() -> &'static Mutex<PcSettingsV2> {
         if cfg.graphics.specular_aa_enabled == Some(false) {
             safety::log_line("[PcSettings][SpecularAA] boot setting: off (Xbox 1-spp baseline)");
         }
+        if let Ok(raw) = std::env::var("GTA6_EXT_NGX")
+            .or_else(|_| std::env::var("GTA6_ALLOW_EXT_DLSS"))
+        {
+            let t = raw.trim();
+            if !t.is_empty() {
+                let low = t.to_ascii_lowercase();
+                let en = !matches!(low.as_str(), "0" | "false" | "off" | "no" | "none" | "disabled");
+                cfg.upscaling.allow_external_ngx = Some(en);
+            }
+        }
+        if let Ok(raw) = std::env::var("GTA6_UPSCALE_MODE") {
+            let t = raw.trim();
+            if !t.is_empty() {
+                if let Some(m) = crate::fsr::parse_upscale_mode_str(t) {
+                    cfg.upscaling.mode = Some(m);
+                }
+            }
+        }
+        if let Ok(raw) = std::env::var("GTA6_RAY_REGEN") {
+            let t = raw.trim();
+            if let Some(v) = parse_ray_regen_mode(t) {
+                cfg.ray_regen_mode = Some(v);
+                safety::log_line(&format!(
+                    "[PcSettings][RayRegen] env override GTA6_RAY_REGEN='{t}' -> {}",
+                    if v != 0 { "on" } else { "off" }
+                ));
+            }
+        }
+        if let Ok(raw) = std::env::var("GTA6_DLSS_RR_PRESET") {
+            let t = raw.trim();
+            if let Some(v) = parse_dlss_rr_preset(t) {
+                cfg.dlss_rr_preset = Some(v);
+                safety::log_line(&format!(
+                    "[PcSettings][RayRegen] env override GTA6_DLSS_RR_PRESET='{t}' -> {}",
+                    dlss_rr_preset_to_str(v)
+                ));
+            }
+        }
+        if cfg.ray_regen_mode == Some(1) {
+            safety::log_line("[PcSettings][RayRegen] boot setting: on (FrameReset native denoiser)");
+        }
         let _ = BOOT_SETTINGS_ORIG.set(cfg.clone());
         sync_hot_atomics_from_cfg(&cfg);
         Mutex::new(cfg)
@@ -1871,7 +1993,8 @@ pub fn osd_mode_from_settings() -> Option<crate::osd::OsdMode> {
     let v = LIVE_OSD_MODE_ATOMIC.load(Ordering::Acquire);
     match v {
         0 => Some(crate::osd::OsdMode::Compact),
-        1 => Some(crate::osd::OsdMode::Detailed),
+        1 => Some(crate::osd::OsdMode::Standard),
+        2 => Some(crate::osd::OsdMode::Detailed),
         _ => active_settings()
             .osd
             .mode
@@ -1884,6 +2007,13 @@ pub fn sync_osd_enabled_from_hotkey(enabled: bool) {
     LIVE_OSD_EN_ATOMIC.store(u8::from(enabled), Ordering::Release);
     if let Some(mtx) = ACTIVE_SETTINGS.get() {
         mtx.lock().osd.enabled = Some(enabled);
+    }
+}
+
+pub fn sync_osd_mode_from_hotkey(mode: crate::osd::OsdMode) {
+    LIVE_OSD_MODE_ATOMIC.store(mode as u8, Ordering::Release);
+    if let Some(mtx) = ACTIVE_SETTINGS.get() {
+        mtx.lock().osd.mode = Some(mode.as_str().to_string());
     }
 }
 
@@ -1925,6 +2055,26 @@ pub fn specular_aa_enabled() -> bool {
         return v != 0;
     }
     active_settings().graphics.specular_aa_enabled.unwrap_or(true)
+}
+
+/// Lock-free hot-path query for Ray Regeneration / Ray Reconstruction (default `false` = 0 overhead).
+#[inline]
+pub fn ray_regen_requested() -> bool {
+    let v = LIVE_RAY_REGEN_ATOMIC.load(Ordering::Acquire);
+    if v <= 1 {
+        return v != 0;
+    }
+    active_settings().ray_regen_mode.unwrap_or(0) != 0
+}
+
+#[inline]
+#[allow(dead_code)]
+pub fn dlss_rr_preset() -> u32 {
+    let v = LIVE_DLSS_RR_PRESET_ATOMIC.load(Ordering::Acquire);
+    if v <= 3 {
+        return u32::from(v);
+    }
+    active_settings().dlss_rr_preset.unwrap_or(0).min(3)
 }
 
 /// Packed PC AA flags forwarded via `RageRootConstants::g_rage_reserved.x` (`ud[32]`) on compute
@@ -1989,6 +2139,10 @@ pub fn fps_cap_override() -> Option<u32> {
 
 pub fn upscaling_mode_from_settings() -> Option<UpscaleMode> {
     active_settings().upscaling.mode
+}
+
+pub fn allow_external_ngx_from_settings() -> Option<bool> {
+    active_settings().upscaling.allow_external_ngx
 }
 
 pub fn render_scale_from_settings() -> Option<RenderScaleConfig> {
@@ -2479,6 +2633,22 @@ pub fn diag_tick_live_switch(exe_base: usize, wf_cur: u64, anchor_sec: f64) {
         return;
     }
 
+    if plan.field == "ray_regen" || plan.field == "ray_regeneration" {
+        if let Some(v) = parse_ray_regen_mode(val_str) {
+            let mut flat = series_x_defaults_flat();
+            if c_abi_get_flat(&mut flat, std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                flat.ray_regen_mode = v;
+                let res = c_abi_apply_flat(&flat, 0);
+                safety::log_line(&format!(
+                    "[DIAG_LIVE_SWITCH] step={}/{} ray_regen={v} c_abi_apply_flat res={res:#x}",
+                    step + 1,
+                    plan.cycles,
+                ));
+            }
+        }
+        return;
+    }
+
     // Standard CSettings field test via RAGE's native NeedsReset (0x022448c0) +
     // ApplyGraphicsSettings (0x022434a0) or ApplyPendingSettings (0x022429d0).
     let mut temp_cfg = PcSettingsV2::default();
@@ -2630,7 +2800,7 @@ unsafe fn apply_single_cfg_to_raw(settings: *mut u8, cfg: &PcSettingsV2) {
 // Phase 3: Cross-DLL C-ABI, Live Apply Queue, 15s Rollback & DXGI VRAM Budget
 // =============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 7;
+pub const PC_SETTINGS_CABI_VER: u32 = 8;
 
 pub const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 pub const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
@@ -2656,11 +2826,11 @@ pub struct PcSettingsFlatC {
     pub fps_cap: u32, // 0=uncapped, 30..=500
     pub vsync: u32,   // 0, 1, 2
     pub osd_enabled: u8,
-    pub osd_mode: u8,  // 0=Compact, 1=Detailed
+    pub osd_mode: u8,  // 0=Compact, 1=Standard, 2=Detailed
     pub heat_haze: u8, // 0=Off, 1=On (default 1 = Series X original)
-    pub _pad_disp: u8,
+    pub allow_external_ngx: u8, // 0=Off (default, zero DLL probes), 1=Opt-in user external nvngx.dll
     // Upscaling, Frame Generation & Preset (6)
-    pub upscale_mode: u32,      // `UpscaleMode`: 0=Taa2, 1=Fsr, 2=Dlss, 3=Xess
+    pub upscale_mode: u32,      // `UpscaleMode`: 0=Taa2, 1=Fsr, 2=Dlss, 3=Xess, 4=ExtNgx
     pub upscale_quality: u32,   // 0=NativeAa..5=Custom
     pub render_scale_pct: u32,  // 50..=100
     pub fsr_sharpness_pct: u32, // 0..=100
@@ -2762,6 +2932,9 @@ pub struct PcSettingsFlatC {
     // Low Latency & DLSS Preset (2; defaults Off / Default)
     pub reflex_mode: u32, // Unified Low Latency: 0=Off, 1=ReflexOn, 2=ReflexBoost, 3=AntiLag2, 4=XeLL
     pub dlss_preset: u32, // `DlssPreset`: 0=Default, 1=J, 2=K, 3=L, 4=M
+    // Native Ray Regeneration / Ray Reconstruction (C-ABI v8; default Off / Default, FrameReset)
+    pub ray_regen_mode: u32, // 0=Off (default, 0 DLL/0 VRAM), 1=On (AMD FSR RR / NVIDIA DLSS RR)
+    pub dlss_rr_preset: u32, // 0=Default, 1=D, 2=E, 3=F (NVIDIA-only)
 }
 
 #[repr(C)]
@@ -2810,9 +2983,16 @@ pub struct PcSettingsRuntimeStatusC {
     pub xell_available: u8,
     pub antilag2_available: u8,
     pub antilag2_unavail_reason: u8,
-    pub _pad_tri_vendor: [u8; 2],
+    pub ext_ngx_available: u8,
+    pub ext_ngx_unavail_reason: u8,
     pub xess_ver_str: [u8; 16],
     pub xefg_ver_str: [u8; 16],
+    // Native Ray Regeneration / Ray Reconstruction status (+20 bytes -> total 156 bytes, 4B aligned)
+    pub ray_regen_available: u8,
+    pub ray_regen_vendor: u8,        // 0=None, 1=AMD FSR RR, 2=NVIDIA DLSS RR
+    pub ray_regen_unavail_reason: u8, // 0=OK, 1=MissingDll, 2=Warp, 3=UnsupportedGpu, 4=DriverTooOld, 5=Phase2Pending
+    pub _pad_rr: u8,
+    pub ray_regen_ver_str: [u8; 16],
 }
 
 fn encode_cstr_fixed_16(s: &str) -> [u8; 16] {
@@ -2838,9 +3018,9 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         fps_cap: 0,
         vsync: 0,
         osd_enabled: 0,
-        osd_mode: 1, // Detailed
+        osd_mode: 1, // Standard
         heat_haze: 1, // On (Series X original)
-        _pad_disp: 0,
+        allow_external_ngx: 0,
         upscale_mode: 0,    // Taa2
         upscale_quality: 0, // NativeAa
         render_scale_pct: 100,
@@ -2933,6 +3113,8 @@ pub fn series_x_defaults_flat() -> PcSettingsFlatC {
         exp_max_upgrades: 5,
         reflex_mode: 0,
         dlss_preset: 0,
+        ray_regen_mode: 0,
+        dlss_rr_preset: 0,
     };
     if let Some(snap) = CSETTINGS_ORIG_SNAPSHOT.get() {
         let u8_at = |o: usize| -> u8 { u8::from(snap[o] != 0) };
@@ -3114,6 +3296,11 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
         .mode
         .unwrap_or_else(crate::fsr::requested_upscale_mode);
     f.upscale_mode = up_mode as u32;
+    f.allow_external_ngx = u8::from(
+        cfg.upscaling
+            .allow_external_ngx
+            .unwrap_or_else(crate::ngx::is_opt_in_enabled),
+    );
     if let Some(q) = cfg.upscaling.quality {
         f.upscale_quality = upscale_quality_to_u32(q);
     }
@@ -3154,6 +3341,8 @@ pub fn settings_v2_to_flat(cfg: &PcSettingsV2, defaults: &PcSettingsFlatC) -> Pc
     f.dlss_preset = cfg
         .dlss_preset
         .unwrap_or_else(crate::streamline::requested_dlss_preset) as u32;
+    f.ray_regen_mode = u32::from(cfg.ray_regen_mode.unwrap_or(0) != 0);
+    f.dlss_rr_preset = cfg.dlss_rr_preset.unwrap_or(0).min(3);
 
     let g = &cfg.graphics;
     let e = &g.expert_texture_lod;
@@ -3251,15 +3440,18 @@ pub fn clamp_flat_safety(f: &mut PcSettingsFlatC) {
     f.fps_cap = if f.fps_cap == 0 { 0 } else { f.fps_cap.clamp(30, 500) };
     f.vsync = f.vsync.min(2);
     f.osd_enabled = u8::from(f.osd_enabled != 0);
-    f.osd_mode = f.osd_mode.min(1);
+    f.osd_mode = f.osd_mode.min(2);
     f.heat_haze = u8::from(f.heat_haze != 0);
-    f.upscale_mode = f.upscale_mode.min(3);
+    f.allow_external_ngx = u8::from(f.allow_external_ngx != 0);
+    f.upscale_mode = f.upscale_mode.min(4);
     f.upscale_quality = f.upscale_quality.min(5);
     f.render_scale_pct = f.render_scale_pct.clamp(50, 100); // NO >100% SSAA
     f.fsr_sharpness_pct = f.fsr_sharpness_pct.min(100);
     f.frame_gen_mode = f.frame_gen_mode.min(9);
     f.reflex_mode = f.reflex_mode.min(4);
     f.dlss_preset = f.dlss_preset.min(4);
+    f.ray_regen_mode = u32::from(f.ray_regen_mode != 0);
+    f.dlss_rr_preset = f.dlss_rr_preset.min(3);
     f.preset_id = f.preset_id.min(4);
     f.taa_quality = f.taa_quality.clamp(1, 2);
     f.sharpen_enabled = u8::from(f.sharpen_enabled != 0);
@@ -3363,6 +3555,7 @@ pub fn flat_to_settings_v2(flat: &PcSettingsFlatC, defaults: &PcSettingsFlatC) -
     cfg.upscaling.quality = Some(u32_to_upscale_quality(flat.upscale_quality));
     cfg.upscaling.render_scale_pct = Some(flat.render_scale_pct);
     cfg.upscaling.fsr_sharpness_pct = Some(flat.fsr_sharpness_pct);
+    cfg.upscaling.allow_external_ngx = (flat.allow_external_ngx != 0).then_some(true);
     cfg.frame_generation.mode =
         Some(FrameGenMode::from_u32(flat.frame_gen_mode).as_str().to_string());
     cfg.low_latency_mode = (flat.reflex_mode != defaults.reflex_mode).then_some(flat.reflex_mode);
@@ -3373,16 +3566,13 @@ pub fn flat_to_settings_v2(flat: &PcSettingsFlatC, defaults: &PcSettingsFlatC) -
     };
     cfg.dlss_preset = (flat.dlss_preset != defaults.dlss_preset)
         .then(|| DlssPreset::from_u32(flat.dlss_preset));
+    cfg.ray_regen_mode = (flat.ray_regen_mode != defaults.ray_regen_mode)
+        .then_some(u32::from(flat.ray_regen_mode != 0));
+    cfg.dlss_rr_preset = (flat.dlss_rr_preset != defaults.dlss_rr_preset)
+        .then_some(flat.dlss_rr_preset.min(3));
 
     cfg.osd.enabled = Some(flat.osd_enabled != 0);
-    cfg.osd.mode = Some(
-        if flat.osd_mode == 0 {
-            "compact"
-        } else {
-            "detailed"
-        }
-        .to_string(),
-    );
+    cfg.osd.mode = Some(crate::osd::OsdMode::from_u8(flat.osd_mode).as_str().to_string());
 
     let g = &mut cfg.graphics;
     g.preset = Some(preset_id_to_str(flat.preset_id).to_string());
@@ -3555,7 +3745,28 @@ pub fn estimate_vram_delta_mb(draft: &PcSettingsFlatC, baseline: &PcSettingsFlat
     delta += ((wat_px(draft) - wat_px(baseline)) / (512.0 * 256.0)) * 24.0;
     delta += estimate_fg_vram_mb(draft.frame_gen_mode, draft.width, draft.height)
         - estimate_fg_vram_mb(baseline.frame_gen_mode, baseline.width, baseline.height);
+    delta += estimate_rr_vram_mb(draft) - estimate_rr_vram_mb(baseline);
     delta.round() as i32
+}
+
+/// Resolution- and GI-aware VRAM estimate for Native Ray Regeneration / Ray Reconstruction:
+/// - `gi = 1/2` (half-res SR grid, `1280x720` @ 1440p Native): ~150 MiB (FFX RR + 6 Legacy guides)
+/// - `gi = 3` (full-res SR grid, `2560x1440` @ 1440p Native): ~460 MiB (FFX RR + 6 Legacy guides)
+/// - OFF (`ray_regen_mode == 0`) or `gi == 0`: strictly `0 MiB`.
+fn estimate_rr_vram_mb(f: &PcSettingsFlatC) -> f32 {
+    if f.ray_regen_mode == 0 || f.global_illumination_quality <= 0 {
+        return 0.0;
+    }
+    let s = (f.render_scale_pct.clamp(50, 100) as f32) / 100.0;
+    let render_px = (f.width as f32) * (f.height as f32) * s * s;
+    let sr_px = if f.global_illumination_quality >= 3 {
+        render_px
+    } else {
+        render_px * 0.25
+    };
+    // Empirical AMD denoising.md RX 9070 XT table: ~462 MB @ 1440p (3.686M px), ~90 MB @ 540p
+    let base_1440p = 462.0f32;
+    (sr_px / (2560.0 * 1440.0)) * base_1440p + 36.0
 }
 
 /// Resolution-aware VRAM estimate for Frame Generation:
@@ -3666,6 +3877,17 @@ struct PendingLiveApply {
     rebuild_samplers: bool,
     update_dof: bool,
     force_frame_reset: bool,
+    deferred_upscale: Option<(UpscaleMode, RenderScaleConfig, f32)>,
+    deferred_dlss_preset: Option<DlssPreset>,
+}
+
+/// Live DLSS preset switches require a synchronized frame-boundary drain & reset when DLSS is
+/// already active so Streamline does not tear down/recreate NGX `DLSSContext` mid-flight.
+/// Switching *into* DLSS from another mode already runs a reset via `upscale_changed`, so its
+/// preset is written immediately before the first DLSS frame.
+#[inline]
+fn live_dlss_preset_change_needs_reset(prev: &PcSettingsFlatC, next: &PcSettingsFlatC) -> bool {
+    prev.upscale_mode == 2 && next.upscale_mode == 2 && next.dlss_preset != prev.dlss_preset
 }
 
 static ROLLBACK_STATE: Mutex<DisplayRollbackMachine> = Mutex::new(DisplayRollbackMachine::inactive());
@@ -3877,6 +4099,8 @@ fn execute_display_revert(prev: DisplayPrevState, reason: &str) {
         rebuild_samplers: false,
         update_dof: false,
         force_frame_reset: true,
+        deferred_upscale: None,
+        deferred_dlss_preset: None,
     });
     ROLLBACK_REVERTED_SEQ.fetch_add(1, Ordering::AcqRel);
     safety::log_line(&format!(
@@ -3926,8 +4150,9 @@ unsafe fn reset_with_render_thread_drained(exe_base: usize, raise: impl FnOnce()
     let flush: unsafe extern "C" fn(u8) =
         unsafe { std::mem::transmute(exe_base + RVA_FLUSH_RENDER_THREAD) };
     unsafe { flush(1) };
-    // Drop any live DLSS-G resource tags before `ExecuteDeviceReset` rebuilds RAGE render targets.
+    // Drop any live DLSS-G resource tags & AFRR denoiser context before `ExecuteDeviceReset` rebuilds RAGE render targets.
     crate::streamline::stop_generation(true);
+    crate::afrr::on_device_reset();
     raise();
     unsafe { flush(1) };
     if unsafe { device_reset_busy(exe_base) } {
@@ -3970,6 +4195,8 @@ fn apply_pending_live(exe_base: usize) {
     }
 
     let mgr_ptr = LAST_SETTINGS_MGR_PTR.load(Ordering::Acquire) as *mut u8;
+    let deferred_upscale = req.deferred_upscale;
+    let deferred_dlss_preset = req.deferred_dlss_preset;
     if !mgr_ptr.is_null() {
         unsafe {
             let active_cs = mgr_ptr.add(0x848);
@@ -3977,7 +4204,8 @@ fn apply_pending_live(exe_base: usize) {
             let pending_cs = mgr_ptr.add(0x1638);
             std::ptr::copy_nonoverlapping(active_cs, pending_cs, CSETTINGS_SIZE);
             write_flat_non_restart_to_csettings(pending_cs, &req.flat);
-            let sm = crate::fsr::csettings_scaling_mode();
+            let sm = deferred_upscale
+                .map_or_else(crate::fsr::csettings_scaling_mode, |(_, sc, _)| sc.scaling_mode);
             *(pending_cs.add(0x594) as *mut i32) = sm;
             *(pending_cs.add(0x654) as *mut u32) = req.flat.width;
             *(pending_cs.add(0x658) as *mut u32) = req.flat.height;
@@ -3996,6 +4224,16 @@ fn apply_pending_live(exe_base: usize) {
                 // callbacks (`cb#0` ApplyPendingSettings .. `cb#11` CSM RT rebuild .. `cb#47`) run
                 // atomically in dependency order with zero NULL RT races.
                 reset_with_render_thread_drained(exe_base, || {
+                    if let Some((mode, scale_cfg, sharp)) = deferred_upscale {
+                        if mode == UpscaleMode::Dlss {
+                            streamline::release_dlss_viewport_for_reconfigure("live_upscale_change");
+                        }
+                        crate::fsr::update_live_upscale_config(mode, scale_cfg, sharp);
+                    }
+                    if let Some(preset) = deferred_dlss_preset {
+                        streamline::release_dlss_viewport_for_reconfigure("live_dlss_preset_change");
+                        streamline::set_live_dlss_preset(preset);
+                    }
                     *mgr_ptr.add(0x248b) = 1;
                     *mgr_ptr.add(0x2489) = 1;
                     PENDING_LIVE_DEVICE_RESET.store(true, Ordering::Release);
@@ -4009,6 +4247,12 @@ fn apply_pending_live(exe_base: usize) {
                 });
                 safety::log_line("[PcSettings][Live] device reset flush returned to main thread");
             } else {
+                if let Some((mode, scale_cfg, sharp)) = deferred_upscale {
+                    crate::fsr::update_live_upscale_config(mode, scale_cfg, sharp);
+                }
+                if let Some(preset) = deferred_dlss_preset {
+                    streamline::set_live_dlss_preset(preset);
+                }
                 write_flat_non_restart_to_csettings(active_cs, &req.flat);
                 let fn_apply: unsafe extern "C" fn(*mut u8, u8) =
                     std::mem::transmute(exe_base + RVA_APPLY_GRAPHICS_SETTINGS);
@@ -4020,6 +4264,13 @@ fn apply_pending_live(exe_base: usize) {
                 );
             }
             sync_open_settings_page(exe_base, active_cs);
+        }
+    } else {
+        if let Some((mode, scale_cfg, sharp)) = deferred_upscale {
+            crate::fsr::update_live_upscale_config(mode, scale_cfg, sharp);
+        }
+        if let Some(preset) = deferred_dlss_preset {
+            streamline::set_live_dlss_preset(preset);
         }
     }
 
@@ -4074,14 +4325,27 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     }
     clamp_flat_safety(&mut flat);
 
-    // If FSR / DLSS / XeSS DLLs are unavailable, honestly fall back to native TAA2.
+    let defs = series_x_defaults_flat();
+    let prev_flat = settings_v2_to_flat(&active_settings(), &defs);
+    if flat.allow_external_ngx != prev_flat.allow_external_ngx {
+        crate::ngx::set_live_opt_in_enabled(flat.allow_external_ngx != 0);
+    }
+
+    // If FSR / DLSS / XeSS / External NGX DLLs are unavailable, honestly fall back to native TAA2.
     if flat.upscale_mode == 1 && !crate::fsr::is_available() {
         flat.upscale_mode = 0;
     }
     if flat.upscale_mode == 2 && !streamline::selectable(NvFeature::Dlss).0 {
-        flat.upscale_mode = 0;
+        if crate::ngx::selectable().0 {
+            flat.upscale_mode = 4;
+        } else {
+            flat.upscale_mode = 0;
+        }
     }
     if flat.upscale_mode == 3 && !crate::xess::selectable_sr().0 {
+        flat.upscale_mode = 0;
+    }
+    if flat.upscale_mode == 4 && !crate::ngx::selectable().0 {
         flat.upscale_mode = 0;
     }
     // If requested Frame Generation backend is unavailable, honestly force OFF with zero fake frames.
@@ -4103,9 +4367,10 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     if flat.reflex_mode == 4 && !crate::xess::selectable_xell_standalone().0 {
         flat.reflex_mode = 0;
     }
+    if flat.ray_regen_mode != 0 && !crate::afrr::selectable().0 {
+        flat.ray_regen_mode = 0;
+    }
 
-    let defs = series_x_defaults_flat();
-    let prev_flat = settings_v2_to_flat(&active_settings(), &defs);
     let boot_flat = boot_flat_snapshot();
 
     let display_geom_changed = (flags & APPLY_FLAG_DISPLAY) != 0
@@ -4115,15 +4380,19 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
             || flat.height != prev_flat.height);
 
     let upscale_changed = flat.upscale_mode != prev_flat.upscale_mode
+        || flat.allow_external_ngx != prev_flat.allow_external_ngx
         || flat.render_scale_pct != prev_flat.render_scale_pct
         || flat.upscale_quality != prev_flat.upscale_quality
         || flat.fsr_sharpness_pct != prev_flat.fsr_sharpness_pct;
+    let dlss_preset_changed = live_dlss_preset_change_needs_reset(&prev_flat, &flat);
 
     let af_or_mip_changed = flat.anisotropic_filtering != prev_flat.anisotropic_filtering
         || (flat.manual_mip_bias - prev_flat.manual_mip_bias).abs() > 1e-4;
     let dof_changed = flat.dof_quality != prev_flat.dof_quality;
     let heat_haze_changed = flat.heat_haze != prev_flat.heat_haze;
     let specular_aa_changed = flat.specular_aa_enabled != prev_flat.specular_aa_enabled;
+    let ray_regen_changed = flat.ray_regen_mode != prev_flat.ray_regen_mode
+        || flat.dlss_rr_preset != prev_flat.dlss_rr_preset;
 
     let new_v2 = flat_to_settings_v2(&flat, &defs);
     {
@@ -4142,22 +4411,26 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
             if flat.specular_aa_enabled != 0 { "on" } else { "off" }
         ));
     }
+    if ray_regen_changed {
+        crate::afrr::set_live_requested(flat.ray_regen_mode != 0);
+        safety::log_line(&format!(
+            "[PcSettings][RayRegen] live updated -> {} (dlss_rr_preset={})",
+            if flat.ray_regen_mode != 0 { "on" } else { "off" },
+            dlss_rr_preset_to_str(flat.dlss_rr_preset)
+        ));
+    }
 
     // Apply WaitableTimer FPS cap & OSD immediately
     if flat.fps_cap != prev_flat.fps_cap {
         crate::present::set_live_fps_cap(flat.fps_cap);
     }
     crate::osd::set_mode(
-        if flat.osd_mode == 0 {
-            crate::osd::OsdMode::Compact
-        } else {
-            crate::osd::OsdMode::Detailed
-        },
+        crate::osd::OsdMode::from_u8(flat.osd_mode),
         "settings_ui",
     );
     crate::osd::set_visible(flat.osd_enabled != 0, "settings_ui");
 
-    // Apply live Frame Generation, Low Latency (Reflex / Anti-Lag 2 / XeLL), and DLSS preset immediately.
+    // Apply live Frame Generation & Low Latency (Reflex / Anti-Lag 2 / XeLL) immediately.
     crate::framegen::set_live_mode(FrameGenMode::from_u32(flat.frame_gen_mode));
     streamline::set_live_reflex_mode(match flat.reflex_mode {
         1 => ReflexMode::On,
@@ -4166,18 +4439,39 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
     });
     crate::antilag2::set_live_enabled(flat.reflex_mode == 3);
     crate::xess::set_live_xell_standalone(flat.reflex_mode == 4);
-    streamline::set_live_dlss_preset(DlssPreset::from_u32(flat.dlss_preset));
 
-    // Update live FSR / DLSS / render scale config
-    if upscale_changed {
+    let has_mgr = LAST_SETTINGS_MGR_PTR.load(Ordering::Acquire) != 0;
+    let deferred_dlss_preset = if dlss_preset_changed && has_mgr {
+        // Defer past the first render-thread flush so Streamline never destroys/recreates NGX
+        // `DLSSContext` while previous frames are still in flight.
+        Some(DlssPreset::from_u32(flat.dlss_preset))
+    } else {
+        if flat.dlss_preset != prev_flat.dlss_preset {
+            streamline::set_live_dlss_preset(DlssPreset::from_u32(flat.dlss_preset));
+        }
+        None
+    };
+
+    // Update live FSR / DLSS / render scale config.
+    // When changing quality/render scale within the SAME upscaler mode (e.g. DLSS Quality ->
+    // Balanced / Performance / DLAA), defer past the first render-thread flush so in-flight
+    // frames never see mixed old RenderGraph targets and new `GetRenderRes` dimensions.
+    let deferred_upscale = if upscale_changed {
         let mode = UpscaleMode::from_u32(flat.upscale_mode);
         let scale_cfg = u32_to_upscale_quality(flat.upscale_quality)
             .to_render_scale_config()
             .or_else(|| crate::fsr::parse_render_scale_str(&format!("{}%", flat.render_scale_pct)))
             .unwrap_or(RenderScaleConfig::NATIVE_DEFAULT);
         let sharp = (flat.fsr_sharpness_pct.min(100) as f32) / 100.0;
-        crate::fsr::update_live_upscale_config(mode, scale_cfg, sharp);
-    }
+        if flat.upscale_mode == prev_flat.upscale_mode && has_mgr {
+            Some((mode, scale_cfg, sharp))
+        } else {
+            crate::fsr::update_live_upscale_config(mode, scale_cfg, sharp);
+            None
+        }
+    } else {
+        None
+    };
 
     let mut res = APPLY_RES_OK;
     if (flags & APPLY_FLAG_SAVE_DISK) != 0 {
@@ -4236,7 +4530,8 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
         ));
     }
 
-    let force_reset = display_geom_changed || upscale_changed;
+    let force_reset =
+        display_geom_changed || upscale_changed || dlss_preset_changed || ray_regen_changed;
     if force_reset {
         res |= APPLY_RES_FRAME_RESET;
     }
@@ -4249,6 +4544,8 @@ pub fn c_abi_apply_flat(cfg_ptr: *const PcSettingsFlatC, flags: u32) -> u32 {
         rebuild_samplers: af_or_mip_changed,
         update_dof: dof_changed,
         force_frame_reset: force_reset,
+        deferred_upscale,
+        deferred_dlss_preset,
     });
     res
 }
@@ -4327,8 +4624,10 @@ pub fn c_abi_query_status(
     let (xefg_ok, xefg_reason) = crate::xess::selectable_fg();
     let (xell_ok, _) = crate::xess::selectable_xell_standalone();
     let (al2_ok, al2_reason) = crate::antilag2::selectable();
+    let (ext_ngx_ok, ext_ngx_reason) = crate::ngx::selectable();
     let xess_ver_name = if xess_sr_ok { crate::xess::sr_version_str() } else { String::new() };
     let xefg_ver_name = if xefg_ok { crate::xess::fg_version_str() } else { String::new() };
+    let rr_status = crate::afrr::status_snapshot();
     let st = PcSettingsRuntimeStatusC {
         abi_version: PC_SETTINGS_CABI_VER,
         struct_size: std::mem::size_of::<PcSettingsRuntimeStatusC>() as u32,
@@ -4371,9 +4670,15 @@ pub fn c_abi_query_status(
         xell_available: u8::from(xell_ok),
         antilag2_available: u8::from(al2_ok),
         antilag2_unavail_reason: al2_reason as u8,
-        _pad_tri_vendor: [0; 2],
+        ext_ngx_available: u8::from(ext_ngx_ok),
+        ext_ngx_unavail_reason: ext_ngx_reason as u8,
         xess_ver_str: encode_cstr_fixed_16(&xess_ver_name),
         xefg_ver_str: encode_cstr_fixed_16(&xefg_ver_name),
+        ray_regen_available: u8::from(rr_status.available),
+        ray_regen_vendor: rr_status.vendor,
+        ray_regen_unavail_reason: rr_status.unavail_reason,
+        _pad_rr: 0,
+        ray_regen_ver_str: encode_cstr_fixed_16(&rr_status.ver_str),
     };
     unsafe { *out_status = st };
     1
@@ -4437,7 +4742,7 @@ mod tests {
         cfg.graphics.expert_texture_lod.tex_lod_scale_mat_high = Some(0.5);
         cfg.graphics.expert_texture_lod.max_tex_upgrades_per_frame = Some(8);
         cfg.osd.enabled = Some(true);
-        cfg.osd.mode = Some("detailed".into());
+        cfg.osd.mode = Some("standard".into());
 
         let json = serialize_settings_json(&cfg);
         let (parsed, migrated) = parse_settings_json(&json).expect("v2 roundtrip must parse");
@@ -4458,6 +4763,21 @@ mod tests {
         assert!((parsed.graphics.expert_texture_lod.tex_lod_scale_mat_high.unwrap() - 0.5).abs() < 1e-4);
         assert_eq!(parsed.graphics.expert_texture_lod.max_tex_upgrades_per_frame, Some(8));
         assert_eq!(parsed.osd, cfg.osd);
+        for (mode_u8, mode_str) in [(0u8, "compact"), (1u8, "standard"), (2u8, "detailed")] {
+            let mut f = series_x_defaults_flat();
+            f.osd_enabled = 1;
+            f.osd_mode = mode_u8;
+            clamp_flat_safety(&mut f);
+            assert_eq!(f.osd_mode, mode_u8);
+            let v2 = flat_to_settings_v2(&f, &series_x_defaults_flat());
+            assert_eq!(v2.osd.mode.as_deref(), Some(mode_str));
+            let rt = settings_v2_to_flat(&v2, &series_x_defaults_flat());
+            assert_eq!(rt.osd_mode, mode_u8);
+        }
+        let mut f_oob = series_x_defaults_flat();
+        f_oob.osd_mode = 99;
+        clamp_flat_safety(&mut f_oob);
+        assert_eq!(f_oob.osd_mode, 2);
     }
 
     #[test]
@@ -4821,6 +5141,8 @@ mod tests {
             rebuild_samplers: false,
             update_dof: false,
             force_frame_reset: false,
+            deferred_upscale: None,
+            deferred_dlss_preset: None,
         });
         for i in 0..2 {
             unsafe { ((base + RVA_DEVICE_RESET_PENDING + i) as *mut u8).write_volatile(1) };
@@ -4969,8 +5291,8 @@ mod tests {
 
     #[test]
     fn runtime_status_cabi_layout_and_fixed_cstr() {
-        assert_eq!(PC_SETTINGS_CABI_VER, 7);
-        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 136);
+        assert_eq!(PC_SETTINGS_CABI_VER, 8);
+        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 156);
         let b = encode_cstr_fixed_16("4.1.2");
         assert_eq!(&b[..6], b"4.1.2\0");
         let long = encode_cstr_fixed_16("12345678901234567890");
@@ -5157,5 +5479,103 @@ mod tests {
         assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_slod2, None);
         assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_slod3, None);
         assert_eq!(v2.graphics.expert_texture_lod.tex_lod_scale_slod4, None);
+    }
+
+    #[test]
+    fn live_dlss_preset_change_triggers_frame_reset_only_when_dlss_is_already_active() {
+        let defs = series_x_defaults_flat();
+        let mut taa = defs;
+        taa.upscale_mode = 0;
+        taa.dlss_preset = 0;
+        let mut taa_preset_k = taa;
+        taa_preset_k.dlss_preset = 2;
+        assert!(!live_dlss_preset_change_needs_reset(&taa, &taa_preset_k));
+
+        // Switching TAA2 -> DLSS with Preset K already triggers `upscale_changed`, so preset can be
+        // applied immediately before the first DLSS frame rather than deferred.
+        let mut dlss_k = taa;
+        dlss_k.upscale_mode = 2;
+        dlss_k.dlss_preset = 2;
+        assert!(!live_dlss_preset_change_needs_reset(&taa, &dlss_k));
+
+        // Switching DLSS Preset K -> L while DLSS is already active MUST drain & reset.
+        let mut dlss_l = dlss_k;
+        dlss_l.dlss_preset = 3;
+        assert!(live_dlss_preset_change_needs_reset(&dlss_k, &dlss_l));
+        assert!(!live_dlss_preset_change_needs_reset(&dlss_k, &dlss_k));
+        assert!(!live_dlss_preset_change_needs_reset(&dlss_k, &taa_preset_k));
+
+        // Changing DLSS preset must never require a process restart.
+        assert!(!compute_restart_required(&dlss_l, &dlss_k));
+    }
+
+    #[test]
+    fn ext_ngx_opt_in_json_and_flat_roundtrip() {
+        let defs = series_x_defaults_flat();
+        assert_eq!(defs.allow_external_ngx, 0);
+        // Default serialization omits `allow_external_ngx` to keep clean stock JSON unchanged.
+        let def_json = serialize_settings_json(&flat_to_settings_v2(&defs, &defs));
+        assert!(!def_json.contains("allow_external_ngx"));
+
+        let mut f = defs;
+        f.allow_external_ngx = 1;
+        f.upscale_mode = 4; // UpscaleMode::ExtNgx
+        clamp_flat_safety(&mut f);
+        assert_eq!((f.allow_external_ngx, f.upscale_mode), (1, 4));
+        let v2 = flat_to_settings_v2(&f, &defs);
+        assert_eq!(v2.upscaling.mode, Some(UpscaleMode::ExtNgx));
+        assert_eq!(v2.upscaling.allow_external_ngx, Some(true));
+        let json = serialize_settings_json(&v2);
+        assert!(json.contains("\"mode\": \"ext_ngx\""));
+        assert!(json.contains("\"allow_external_ngx\": true"));
+        let (parsed, _) = parse_settings_json(&json).expect("ext_ngx settings must parse");
+        assert_eq!(parsed.upscaling.mode, Some(UpscaleMode::ExtNgx));
+        assert_eq!(parsed.upscaling.allow_external_ngx, Some(true));
+        let back = settings_v2_to_flat(&parsed, &defs);
+        assert_eq!((back.allow_external_ngx, back.upscale_mode), (1, 4));
+        assert!(!compute_restart_required(&back, &defs));
+    }
+
+    #[test]
+    fn ray_regen_cabi_v8_roundtrip_env_and_no_restart() {
+        assert_eq!(PC_SETTINGS_CABI_VER, 8);
+        assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 156);
+        let defs = series_x_defaults_flat();
+        assert_eq!(defs.ray_regen_mode, 0);
+        assert_eq!(defs.dlss_rr_preset, 0);
+        assert_eq!(estimate_vram_delta_mb(&defs, &defs), 0);
+
+        let mut flat = defs;
+        flat.ray_regen_mode = 1;
+        flat.dlss_rr_preset = 2; // E
+        assert!(!compute_restart_required(&flat, &defs));
+        assert!(estimate_vram_delta_mb(&flat, &defs) > 0);
+
+        let v2 = flat_to_settings_v2(&flat, &defs);
+        assert_eq!(v2.ray_regen_mode, Some(1));
+        assert_eq!(v2.dlss_rr_preset, Some(2));
+        let json = serialize_settings_json(&v2);
+        assert!(json.contains("\"ray_reconstruction\""), "json={json}");
+        assert!(json.contains("\"dlss_rr_preset\": \"e\""), "json={json}");
+        let (parsed, _) = parse_settings_json(&json).unwrap();
+        assert_eq!(parsed.ray_regen_mode, Some(1));
+        assert_eq!(parsed.dlss_rr_preset, Some(2));
+        let back = settings_v2_to_flat(&parsed, &defs);
+        assert_eq!(back.ray_regen_mode, 1);
+        assert_eq!(back.dlss_rr_preset, 2);
+
+        // Default OFF persists zero ray_reconstruction / dlss_rr_preset keys.
+        let v2_def = flat_to_settings_v2(&defs, &defs);
+        let json_def = serialize_settings_json(&v2_def);
+        assert!(!json_def.contains("ray_reconstruction"), "json_def={json_def}");
+        assert!(!json_def.contains("dlss_rr_preset"), "json_def={json_def}");
+
+        let mut env_cfg = PcSettingsV2::default();
+        assert_eq!(
+            apply_env_gfx_overrides(&mut env_cfg, "ray_regen=on,dlss_rr_preset=f"),
+            2
+        );
+        assert_eq!(env_cfg.ray_regen_mode, Some(1));
+        assert_eq!(env_cfg.dlss_rr_preset, Some(3));
     }
 }

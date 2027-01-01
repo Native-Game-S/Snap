@@ -50,6 +50,17 @@ pub const ETPF_PC_NATIVE_V2_MARKER: u8 = 0x52;
 pub const G6T2_MAGIC: &[u8; 4] = b"G6T2";
 pub const G6T2_VERSION: u32 = 2;
 pub const G6T2_FLAGS_PC_V2: u32 = 1;
+/// Phase 3 (Scheme A-3): Bit 1 (`0x2`) in `G6T2.flags` indicates that `codec4=8` RDS5 texture
+/// chunks in this `.ttpf v2` archive may be Zstd-compressed (`28 B5 2F FD` magic, mathematically
+/// disjoint from RFC 1950 zlib since `(0x28 * 256 + 0xB5) % 31 == 5 != 0`). Chunk 0 (`ETPF`+`G6T2`)
+/// remains uncompressed (`codec4=0`). Legacy `flags == 1` packs strictly allow zlib only.
+pub const G6T2_FLAGS_PC_V2_ZSTD: u32 = 2;
+pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+#[inline]
+pub const fn is_valid_g6t2_flags(flags: u32) -> bool {
+    (flags & G6T2_FLAGS_PC_V2) != 0 && (flags & !(G6T2_FLAGS_PC_V2 | G6T2_FLAGS_PC_V2_ZSTD)) == 0
+}
 /// Exact byte size of the `G6T2 v2` metadata block (16B header + 32 x u32 `pc_lut32`).
 pub const G6T2_BLOCK_LEN: usize = 16 + 32 * 4;
 
@@ -110,6 +121,15 @@ pub struct Rds5Chunk {
     pub uncomp_len: usize,
 }
 
+fn zstd_decompress_exact_v2(src: &[u8], expected_len: usize) -> Result<Vec<u8>, V2RejectReason> {
+    let mut out = vec![0u8; expected_len];
+    let got = zstd_safe::decompress(&mut out, src).map_err(|_| V2RejectReason::ShortRead)?;
+    if got != expected_len {
+        return Err(V2RejectReason::ShortRead);
+    }
+    Ok(out)
+}
+
 fn zlib_decompress_exact_v2(src: &[u8], expected_len: usize) -> Result<Vec<u8>, V2RejectReason> {
     let mut out = vec![0u8; expected_len];
     let config = zlib_rs::InflateConfig { window_bits: 15 };
@@ -151,6 +171,39 @@ pub fn zlib_compress_v2_chunk(src: &[u8], level: i32) -> Result<(u8, Vec<u8>), S
         Ok((8, comp))
     } else {
         Ok((0, src.to_vec()))
+    }
+}
+
+/// Compresses one PC Native v2 RDS5 chunk with Zstd (reusing thread-local `CCtx`):
+/// returns `(8, compressed)` if strictly smaller than `src`, else `(0, src.to_vec())`.
+/// The Zstd frame header starts with `ZSTD_MAGIC` (`28 B5 2F FD`), guaranteed disjoint from RFC 1950 zlib.
+#[allow(dead_code)]
+pub fn zstd_compress_v2_chunk(src: &[u8], level: i32) -> Result<(u8, Vec<u8>), String> {
+    std::thread_local! {
+        static TL_ZSTD_CCTX: std::cell::RefCell<zstd_safe::CCtx<'static>> =
+            std::cell::RefCell::new(zstd_safe::CCtx::create());
+    }
+    let bound = zstd_safe::compress_bound(src.len());
+    let mut out = vec![0u8; bound];
+    let n = TL_ZSTD_CCTX.with(|cell| {
+        let mut cctx = cell.borrow_mut();
+        cctx.compress(&mut out, src, level)
+            .map_err(|code| format!("zstd compress failed: {}", zstd_safe::get_error_name(code)))
+    })?;
+    out.truncate(n);
+    if out.len() < src.len() {
+        Ok((8, out))
+    } else {
+        Ok((0, src.to_vec()))
+    }
+}
+
+#[allow(dead_code)]
+pub fn compress_v2_chunk(src: &[u8], use_zstd: bool, level: i32) -> Result<(u8, Vec<u8>), String> {
+    if use_zstd {
+        zstd_compress_v2_chunk(src, level)
+    } else {
+        zlib_compress_v2_chunk(src, level)
     }
 }
 
@@ -1811,6 +1864,8 @@ pub struct ParsedV2Pack {
     pub etpf_descs: Vec<(u64, u64)>,
     pub tex_uncomp_spans: Vec<(u64, u64)>,
     pub pc_lut32: [usize; 32],
+    /// True iff `G6T2.flags` sets `G6T2_FLAGS_PC_V2_ZSTD` (`flags == 3`), permitting Zstd chunks under `codec4=8`.
+    pub allows_zstd: bool,
 }
 
 /// Lightweight `.ttpf` ETPF version marker probe on an already-open file handle.
@@ -1889,7 +1944,7 @@ pub fn probe_ttpf_marker_from_handle(f: &mut File) -> Result<Option<u8>, V2Rejec
             };
             let mut raw0 = vec![0u8; c0.comp_span];
             if f.seek(SeekFrom::Start(c0.file_off)).is_ok() && f.read_exact(&mut raw0).is_ok() {
-                if let Ok(etpf_hdr) = decompress_v2_chunk_strict(&raw0, &c0) {
+                if let Ok(etpf_hdr) = decompress_v2_chunk_strict(&raw0, &c0, false) {
                     if etpf_hdr.len() >= 16 && &etpf_hdr[0..4] == ETPF_MAGIC {
                         let c0_marker = etpf_hdr[7];
                         if c0_marker == ETPF_PC_NATIVE_V2_MARKER {
@@ -2031,7 +2086,7 @@ pub fn open_and_validate_pc_v2_ttpf_handle(f: &mut File) -> Result<ParsedV2Pack,
         .map_err(|_| V2RejectReason::BadChunkBounds)?;
     f.read_exact(&mut raw0)
         .map_err(|_| V2RejectReason::BadChunkBounds)?;
-    let etpf_hdr = decompress_v2_chunk_strict(&raw0, &c0)?;
+    let etpf_hdr = decompress_v2_chunk_strict(&raw0, &c0, false)?;
     if etpf_hdr.len() < 16 || &etpf_hdr[0..4] != ETPF_MAGIC {
         return Err(V2RejectReason::BadEtpfMagic);
     }
@@ -2057,9 +2112,10 @@ pub fn open_and_validate_pc_v2_ttpf_handle(f: &mut File) -> Result<ParsedV2Pack,
     }
     let g6_tex_cnt = u32::from_le_bytes(g6[8..12].try_into().unwrap()) as usize;
     let g6_flags = u32::from_le_bytes(g6[12..16].try_into().unwrap());
-    if g6_tex_cnt != tex_count || g6_flags != 1 {
+    if g6_tex_cnt != tex_count || !is_valid_g6t2_flags(g6_flags) {
         return Err(V2RejectReason::MissingOrBadG6T2);
     }
+    let allows_zstd = (g6_flags & G6T2_FLAGS_PC_V2_ZSTD) != 0;
     let mut pc_lut32 = [0usize; 32];
     for i in 0..32 {
         pc_lut32[i] = u32::from_le_bytes(g6[16 + i * 4..20 + i * 4].try_into().unwrap()) as usize;
@@ -2172,6 +2228,7 @@ pub fn open_and_validate_pc_v2_ttpf_handle(f: &mut File) -> Result<ParsedV2Pack,
         etpf_descs,
         tex_uncomp_spans,
         pc_lut32,
+        allows_zstd,
     })
 }
 
@@ -2193,12 +2250,16 @@ pub fn validate_v2_rds5_all_chunks_handle(
             .map_err(|_| V2RejectReason::ShortRead)?;
         f.read_exact(&mut raw)
             .map_err(|_| V2RejectReason::ShortRead)?;
-        let _ = decompress_v2_chunk_strict(&raw, c)?;
+        let _ = decompress_v2_chunk_strict(&raw, c, pack.allows_zstd)?;
     }
     Ok(())
 }
 
-fn decompress_v2_chunk_strict(raw: &[u8], ch: &Rds5Chunk) -> Result<Vec<u8>, V2RejectReason> {
+fn decompress_v2_chunk_strict(
+    raw: &[u8],
+    ch: &Rds5Chunk,
+    allows_zstd: bool,
+) -> Result<Vec<u8>, V2RejectReason> {
     if raw.len() < ch.comp_exact {
         return Err(V2RejectReason::ShortRead);
     }
@@ -2210,7 +2271,13 @@ fn decompress_v2_chunk_strict(raw: &[u8], ch: &Rds5Chunk) -> Result<Vec<u8>, V2R
             }
             Ok(payload[..ch.uncomp_len].to_vec())
         }
-        8 => zlib_decompress_exact_v2(payload, ch.uncomp_len),
+        8 => {
+            if allows_zstd && payload.len() >= 4 && payload[0..4] == ZSTD_MAGIC {
+                zstd_decompress_exact_v2(payload, ch.uncomp_len)
+            } else {
+                zlib_decompress_exact_v2(payload, ch.uncomp_len)
+            }
+        }
         _ => Err(V2RejectReason::BadChunkBounds),
     }
 }
@@ -2231,11 +2298,32 @@ pub struct DiskReadTrace {
     pub data: Vec<u8>,
 }
 
+/// Strictly reads `[u_start .. u_start + u_len)` from an already-open PC v2 `.ttpf` handle,
+/// honoring `pack.allows_zstd` fail-closed (rejects Zstd magic in legacy `flags==1` packs).
+pub fn read_v2_range_from_pack_handle(
+    f: &mut File,
+    pack: &ParsedV2Pack,
+    u_start: u64,
+    u_len: usize,
+) -> Result<DiskReadTrace, V2RejectReason> {
+    read_v2_range_from_handle_ex(f, &pack.chunks, pack.allows_zstd, u_start, u_len)
+}
+
 /// Reads ONLY the requested `[u_start .. u_start + u_len)` range from an already-open PC v2 `.ttpf`
 /// file handle, decompressing only the intersecting RDS5 chunks and failing closed on short/truncated reads.
 pub fn read_v2_range_from_handle(
     f: &mut File,
     chunks: &[Rds5Chunk],
+    u_start: u64,
+    u_len: usize,
+) -> Result<DiskReadTrace, V2RejectReason> {
+    read_v2_range_from_handle_ex(f, chunks, true, u_start, u_len)
+}
+
+pub fn read_v2_range_from_handle_ex(
+    f: &mut File,
+    chunks: &[Rds5Chunk],
+    allows_zstd: bool,
     u_start: u64,
     u_len: usize,
 ) -> Result<DiskReadTrace, V2RejectReason> {
@@ -2265,7 +2353,7 @@ pub fn read_v2_range_from_handle(
             .map_err(|_| V2RejectReason::ShortRead)?;
         file_read_ranges.push((c.file_off, c.file_off + c.comp_span as u64));
         file_bytes_read += c.comp_span;
-        let dec = decompress_v2_chunk_strict(&raw, c)?;
+        let dec = decompress_v2_chunk_strict(&raw, c, allows_zstd)?;
         chunk_indices.push(ci);
         chunk_ranges.push((c.uncomp_off, c.uncomp_off + c.uncomp_len as u64));
         decompressed_chunk_bytes += dec.len();
@@ -2568,6 +2656,31 @@ pub fn write_pc_v2_ttpf_archive_with_level(
     uncomp_total: u64,
     zlib_level: i32,
 ) -> Result<(u64, usize, usize), String> {
+    write_pc_v2_ttpf_archive_with_codec(
+        out_path,
+        tex_descs,
+        pc_lut32,
+        chunk_slices,
+        hdr_uncomp_len,
+        uncomp_total,
+        false,
+        zlib_level,
+    )
+}
+
+/// Builds a valid PC Native v2 `.ttpf` archive with explicit codec (`use_zstd=false` -> `flags=1` zlib,
+/// `use_zstd=true` -> `flags=3` Zstd).
+#[allow(clippy::too_many_arguments)]
+pub fn write_pc_v2_ttpf_archive_with_codec(
+    out_path: &Path,
+    tex_descs: &[(u64, u64)],
+    pc_lut32: &[usize; 32],
+    chunk_slices: &[(u64, Vec<u8>)],
+    hdr_uncomp_len: u64,
+    uncomp_total: u64,
+    use_zstd: bool,
+    level: i32,
+) -> Result<(u64, usize, usize), String> {
     use std::io::Write;
     let tex_count = tex_descs.len();
     let g6_off = g6t2_block_offset(hdr_uncomp_len as usize, tex_count)
@@ -2581,10 +2694,15 @@ pub fn write_pc_v2_ttpf_archive_with_level(
         etpf_hdr[o..o + 8].copy_from_slice(&lo.to_le_bytes());
         etpf_hdr[o + 8..o + 16].copy_from_slice(&hi.to_le_bytes());
     }
+    let g6_flags = if use_zstd {
+        G6T2_FLAGS_PC_V2 | G6T2_FLAGS_PC_V2_ZSTD
+    } else {
+        G6T2_FLAGS_PC_V2
+    };
     etpf_hdr[g6_off..g6_off + 4].copy_from_slice(G6T2_MAGIC);
     etpf_hdr[g6_off + 4..g6_off + 8].copy_from_slice(&G6T2_VERSION.to_le_bytes());
     etpf_hdr[g6_off + 8..g6_off + 12].copy_from_slice(&(tex_count as u32).to_le_bytes());
-    etpf_hdr[g6_off + 12..g6_off + 16].copy_from_slice(&G6T2_FLAGS_PC_V2.to_le_bytes());
+    etpf_hdr[g6_off + 12..g6_off + 16].copy_from_slice(&g6_flags.to_le_bytes());
     for (i, &sz) in pc_lut32.iter().enumerate() {
         etpf_hdr[g6_off + 16 + i * 4..g6_off + 20 + i * 4]
             .copy_from_slice(&(sz as u32).to_le_bytes());
@@ -2613,12 +2731,8 @@ pub fn write_pc_v2_ttpf_archive_with_level(
     let mut cursor = c0_file_off + c0_aligned as u64;
 
     for (ci, (u_off, raw_seg)) in chunk_slices.iter().enumerate() {
-        let comp = zlib_compress_v2(raw_seg, zlib_level)?;
-        let (codec4, bytes): (u8, &[u8]) = if comp.len() < raw_seg.len() {
-            (8, &comp)
-        } else {
-            (0, raw_seg)
-        };
+        let (codec4, comp_bytes) = compress_v2_chunk(raw_seg, use_zstd, level)?;
+        let bytes = comp_bytes.as_slice();
         let aligned = (bytes.len() + 255) & !255;
         let pad = aligned - bytes.len();
         out_f.write_all(bytes).map_err(|e| e.to_string())?;
@@ -3895,5 +4009,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn phase3_ttpf_v2_zstd_flags3_roundtrip_and_flags1_fail_closed() {
+        // Verify Zstd magic is mathematically disjoint from RFC 1950 zlib FCHECK (`% 31 == 0`)
+        assert_ne!(((ZSTD_MAGIC[0] as u16) * 256 + (ZSTD_MAGIC[1] as u16)) % 31, 0);
+        assert!(is_valid_g6t2_flags(G6T2_FLAGS_PC_V2));
+        assert!(is_valid_g6t2_flags(G6T2_FLAGS_PC_V2 | G6T2_FLAGS_PC_V2_ZSTD));
+        assert!(!is_valid_g6t2_flags(0));
+        assert!(!is_valid_g6t2_flags(G6T2_FLAGS_PC_V2_ZSTD));
+        assert!(!is_valid_g6t2_flags(4));
+        assert!(!is_valid_g6t2_flags(7));
+
+        let desc = make_desc(Dimension::Tex2d, 128, 128, 1, 1, 71); // BC1 8192B
+        let lay = compute_pc_v2_4kb_coarsest_layout(&desc).unwrap();
+        let lo = make_etpf_lo(Dimension::Tex2d, 128, 128, 1, 1, 0, 71, false, false);
+        let hdr_u = 4096u64;
+        let u_off = hdr_u;
+        let hi = (u_off / 4096) & 0x001F_FFFF;
+        let mut raw = vec![0u8; lay.total_bytes];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((i / 17).wrapping_mul(29) ^ (i % 7)) as u8;
+        }
+        let uncomp_total = hdr_u + lay.total_bytes as u64;
+        let dir = std::env::temp_dir().join(format!("gta6_p3_zstd_v2_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p_zstd = dir.join("test_zstd.ttpf");
+
+        let (c0_off, _cnt, g6_off) = write_pc_v2_ttpf_archive_with_codec(
+            &p_zstd,
+            &[(lo, hi)],
+            &PC_V2_GLOBAL_LUT32,
+            &[(u_off, raw.clone())],
+            hdr_u,
+            uncomp_total,
+            true,
+            15,
+        )
+        .unwrap();
+
+        let parsed = open_and_validate_pc_v2_ttpf(&p_zstd).expect("zstd flags=3 must validate");
+        assert!(parsed.allows_zstd);
+        let mut f = File::open(&p_zstd).unwrap();
+        validate_v2_rds5_all_chunks_handle(&mut f, &parsed).expect("all zstd chunks valid");
+        let tr = read_v2_range_from_pack_handle(&mut f, &parsed, u_off, raw.len()).unwrap();
+        assert_eq!(tr.data, raw);
+
+        // Downgrading G6T2.flags from 3 -> 1 on disk while leaving Zstd chunk MUST fail closed!
+        let mut tampered = std::fs::read(&p_zstd).unwrap();
+        let flags_pos = c0_off as usize + g6_off + 12;
+        tampered[flags_pos..flags_pos + 4].copy_from_slice(&G6T2_FLAGS_PC_V2.to_le_bytes());
+        let p_bad = dir.join("test_flags1_with_zstd.ttpf");
+        std::fs::write(&p_bad, &tampered).unwrap();
+        let parsed_bad = open_and_validate_pc_v2_ttpf(&p_bad).unwrap();
+        assert!(!parsed_bad.allows_zstd);
+        let mut fb = File::open(&p_bad).unwrap();
+        assert!(
+            validate_v2_rds5_all_chunks_handle(&mut fb, &parsed_bad).is_err(),
+            "flags=1 pack containing Zstd chunk MUST fail closed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

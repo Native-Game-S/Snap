@@ -279,7 +279,7 @@ XBOX_EXPORT_HINTS = ("Xbox", "XMem", "XGame", "XApu", "XUser", "XTask", "XAsync"
 
 CALL_EXPORT_ACTIONS = {
     "CallExport", "JumpToExport", "LeaRegExport", "TailJumpExport",
-    "CallExportTrampPrefix", "CallExportJmpBack",
+    "CallExportTrampPrefix", "CallExportJmpBack", "WrapFunctionPrologue",
 }
 RETURN_CONST_ACTIONS = {"ReturnConstU32", "InlineRet"}
 

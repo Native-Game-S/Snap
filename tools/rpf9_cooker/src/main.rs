@@ -5,13 +5,17 @@ mod bcpack;
 mod cityhash;
 mod cook_geom;
 mod cook_input_icons;
+mod cook_mod;
 mod cook_pc_ui_prefabs;
 mod cook_rsc;
 mod cook_shaders;
 mod cook_ttpf;
 mod cook_ttpf_v2;
 mod pc_input_icons_def;
+mod pc_ovl_builder;
+mod pc_ovl_format;
 mod pc_v2_layout;
+mod repack_deflate;
 mod rpf9;
 mod sha256;
 mod sidecar;
@@ -55,6 +59,7 @@ struct Cli {
     /// Path to original untouched game_scarlett_master.exe.bak (read-only, for TFIT2 tables)
     #[arg(
         long,
+        global = true,
         default_value = r"game_scarlett_master.exe.bak"
     )]
     exe: PathBuf,
@@ -80,10 +85,14 @@ enum Cmd {
         /// Canonical top-level archive key (required when --geom-dst is set, e.g. `levels.rpf`)
         #[arg(long)]
         top_key: Option<String>,
-        /// Zlib compression level for fused `.g6rg` geometry blobs (default 1, matches cook-geom-sidecar)
-        #[arg(long, default_value_t = 1)]
+        /// Compression codec for fused `.g6rg` geometry blobs (`zstd` [v2 default] or `zlib` [v1])
+        #[arg(long, default_value = "zstd")]
+        geom_codec: String,
+        /// Compression level for fused `.g6rg` geometry blobs (default 19 for zstd; 1..9 for zlib)
+        #[arg(long, default_value_t = 19)]
         geom_level: i32,
-        #[arg(long, default_value_t = true)]
+        /// Emit legacy on-disk `IB_SWAPPED_R16` (default false = v2 derives swapped R16 at runtime)
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         include_swapped_ib: bool,
     },
     /// Cook one TTPF (RDS5+ETPF) tiled texture pack into PC-linear Zlib TTPF (decodes BCPack & detiles offline)
@@ -100,8 +109,12 @@ enum Cmd {
     CookTtpfV2 {
         src: PathBuf,
         dst: PathBuf,
-        #[arg(long, default_value_t = 1)]
-        level: i32,
+        /// Compression codec for RDS5 texture chunks: `zstd` (default, `G6T2.flags=3`) or `zlib` (`flags=1`)
+        #[arg(long, default_value = "zstd")]
+        codec: String,
+        /// Compression level (defaults to 15 for `zstd`, 1 for `zlib`)
+        #[arg(long)]
+        level: Option<i32>,
         #[arg(long, default_value_t = 6)]
         threads: usize,
         /// Optional isolated v2 checkpoint file written ONLY after verified atomic publish
@@ -142,8 +155,12 @@ enum Cmd {
     CookAllTtpfV2 {
         src_root: PathBuf,
         dst_root: PathBuf,
-        #[arg(long, default_value_t = 1)]
-        level: i32,
+        /// Compression codec for RDS5 texture chunks: `zstd` (default, `G6T2.flags=3`) or `zlib` (`flags=1`)
+        #[arg(long, default_value = "zstd")]
+        codec: String,
+        /// Compression level (defaults to 15 for `zstd`, 1 for `zlib`)
+        #[arg(long)]
+        level: Option<i32>,
         #[arg(long, default_value_t = 6)]
         threads: usize,
         /// Optional checkpoint directory for per-file `ttpf_<safe_key>.done` resume markers
@@ -211,9 +228,13 @@ enum Cmd {
     },
     /// Generate offline static SHA-256 verification manifest (`archive_rel_path -> sha256`) covering
     /// the exact RSA-2048 signed TOC spans (`0x01fb2380`) for all repacked PC RPF9 archives
+    /// (supports both standalone `.rpf` and Phase 2/3 `.rpf.pc_ovl` when `--orig-root` is given)
     BuildSignatureManifest {
         assets_root: PathBuf,
         out_tsv: PathBuf,
+        /// Optional read-only original Xbox root so `.rpf.pc_ovl` overlays are hashed via their virtual RPF9 view
+        #[arg(long)]
+        orig_root: Option<PathBuf>,
     },
     /// Offline self-check across all 64KB `.ttpf` textures (`orig_root` vs `cooked_root`):
     /// verifies every slice & mip of all multi-slice and single-slice 64KB textures, and checks
@@ -265,12 +286,44 @@ enum Cmd {
         /// Optional limit on number of sub-RPFs to sample (`先抽样`)
         #[arg(long)]
         max_sub_rpfs: Option<usize>,
-        #[arg(long, default_value_t = 1)]
+        /// Compression codec (`zstd` [v2 default] or `zlib` [v1] or `raw`)
+        #[arg(long, default_value = "zstd")]
+        codec: String,
+        #[arg(long, default_value_t = 19)]
         level: i32,
         #[arg(long, default_value_t = 8)]
         threads: usize,
-        #[arg(long, default_value_t = true)]
+        /// Emit legacy on-disk `IB_SWAPPED_R16` (default false = v2 derives swapped R16 at runtime)
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         include_swapped_ib: bool,
+    },
+    /// Losslessly recompress an existing `.g6rg` (v1 or v2) to `.g6rg` v2 (strips redundant IB_SWAP + Zstd)
+    RecompressG6rg {
+        src: PathBuf,
+        dst: PathBuf,
+        /// Target codec (`zstd` default, `zlib`, or `raw`)
+        #[arg(long, default_value = "zstd")]
+        codec: String,
+        /// Compression level (default 19 for zstd)
+        #[arg(long, default_value_t = 19)]
+        level: i32,
+        /// Strip redundant on-disk `IB_SWAPPED_R16` and enable runtime pure-PC R16 winding swap
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        strip_swapped_ib: bool,
+        #[arg(long, default_value_t = 12)]
+        threads: usize,
+        /// Number of uniformly sampled records to independently decode & byte-verify after SHA-256 block check
+        #[arg(long, default_value_t = 500)]
+        verify_samples: usize,
+    },
+    /// Native Rust decompression/compression microbenchmark on a real `.g6rg` sidecar file
+    BenchG6rg {
+        g6rg: PathBuf,
+        #[arg(long, default_value_t = 2000)]
+        samples: usize,
+        /// Optional comma-separated Zstd levels to benchmark (e.g. `12,15,17,19`)
+        #[arg(long, default_value = "")]
+        zstd_levels: String,
     },
     /// Generate `pc_rt_geom_signatures.tsv` SHA-256 verification manifest for all `.g6rg` sidecars
     BuildGeomSignatureManifest {
@@ -351,6 +404,163 @@ enum Cmd {
     VerifyPcUiPrefabs {
         rpf: PathBuf,
     },
+    /// Shrink an already-cooked PC RPF9 into a bit-exact `G6OV` v1 `.pc_ovl` read-only extent overlay
+    /// backed by the unmodified original Xbox 1.0.2.1 archive (preserves exact virtual offsets & HC-1 signatures)
+    ShrinkRpf9Overlay {
+        cooked_rpf: PathBuf,
+        orig_rpf: PathBuf,
+        out_ovl: PathBuf,
+        /// Canonical relative path inside assets/source (e.g. `pack/story000/story000.rpf`)
+        #[arg(long)]
+        rel_path: String,
+        /// Optional pre-verified original Xbox archive SHA-256 hex (64 chars; computed if omitted)
+        #[arg(long)]
+        base_sha256: Option<String>,
+        /// Number of virtual boundary/slice samples to byte-verify against `cooked_rpf` before publish
+        #[arg(long, default_value_t = 1000)]
+        verify_samples: usize,
+    },
+    /// Verify a `G6OV` v1 `.pc_ovl` file's metadata SHA-256, extent coverage, base size, and optional virtual byte equivalence
+    VerifyPcOvl {
+        ovl: PathBuf,
+        orig_rpf: PathBuf,
+        #[arg(long)]
+        cooked_rpf: Option<PathBuf>,
+        #[arg(long, default_value_t = 1000)]
+        verify_samples: usize,
+    },
+    /// Phase 4: Losslessly expand a `G6OV` v1 `.pc_ovl` back into a standalone full RPF9 (1-click revert to independent mode)
+    ExpandPcOvl {
+        ovl: PathBuf,
+        orig_rpf: PathBuf,
+        out_rpf: PathBuf,
+        #[arg(long, default_value_t = 500)]
+        verify_samples: usize,
+    },
+    /// Phase 4A: Empirical evaluation of Scheme B-2 (inner-RSC extent mapping across all modified sub-RPFs)
+    ProbeB2InnerRsc {
+        base_cooked_rpf: PathBuf,
+        orig_rpf: PathBuf,
+        #[arg(long)]
+        p3_ovl: Option<PathBuf>,
+    },
+    /// Phase 4A (Scheme B-2): Upgrade an existing `.pc_ovl` to map unmodified inner RSCs & zero gaps
+    /// back to read-only original Xbox archive (100% bit-exact virtual view, zero runtime/signature changes)
+    UpgradeOvlB2InnerRsc {
+        in_ovl: PathBuf,
+        orig_rpf: PathBuf,
+        out_ovl: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        min_base_bytes: u64,
+        #[arg(long, default_value_t = 2000)]
+        verify_samples: usize,
+    },
+    /// Phase 3 (Scheme A-3a): Losslessly recompress an existing PC Native v2 `.ttpf` archive to Zstd (`flags=3`) or zlib (`flags=1`)
+    RecompressTtpfV2 {
+        src: PathBuf,
+        dst: PathBuf,
+        #[arg(long, default_value = "zstd")]
+        codec: String,
+        #[arg(long, default_value_t = 15)]
+        level: i32,
+        #[arg(long, default_value_t = 12)]
+        threads: usize,
+    },
+    /// Phase 3 (Scheme A-3a): Losslessly recompress all PC Native v2 `.ttpf` archives under `src_root` into `dst_root`
+    RecompressAllTtpfV2 {
+        src_root: PathBuf,
+        dst_root: PathBuf,
+        #[arg(long, default_value = "zstd")]
+        codec: String,
+        #[arg(long, default_value_t = 15)]
+        level: i32,
+        #[arg(long, default_value_t = 12)]
+        threads: usize,
+    },
+    /// Phase 3 (Scheme A-3b): Probe or losslessly recompress modified RPF9 `codec=3` zlib chunks with `libdeflater L12`
+    RecompressRpf9Deflate {
+        cooked_rpf: PathBuf,
+        out_rpf: PathBuf,
+        /// Optional original Xbox RPF9 so unmodified entries are copied verbatim (preserving RSA-2048 & `.pc_ovl` eligibility)
+        #[arg(long)]
+        orig_rpf: Option<PathBuf>,
+        #[arg(long, default_value_t = 12)]
+        level: i32,
+        #[arg(long, default_value_t = 12)]
+        threads: usize,
+        /// Keep every top-level entry at its exact original byte offset (zero-padding freed gaps so `.g6rg` keys stay 100% valid)
+        #[arg(long, default_value_t = true)]
+        preserve_top_offsets: bool,
+        /// If set (>0), run non-destructive sample probe on up to N modified sub-RPFs without writing `out_rpf`
+        #[arg(long, default_value_t = 0)]
+        sample_only: usize,
+    },
+    /// Phase 3: Realign an offset-shifted `.pc_ovl` back to `base_cooked_rpf`'s exact top-level virtual offsets
+    /// (100% preserving `.g6rg` archive keys while keeping full L12 savings via zero-cost `EXTENT_SRC_ZERO` tail gaps)
+    RealignOvlVirtOffsets {
+        base_cooked_rpf: PathBuf,
+        orig_rpf: PathBuf,
+        shifted_ovl: PathBuf,
+        out_ovl: PathBuf,
+        #[arg(long)]
+        rel_path: String,
+        #[arg(long)]
+        base_sha256: Option<String>,
+    },
+    /// Phase 3 Audit: Apples-to-apples 1T CPU decode benchmark (`zlib-rs` vs `zstd_safe::DCtx`) on real `.ttpf v2` chunks
+    BenchTtpfDecode {
+        zlib_ttpf: PathBuf,
+        zstd_ttpf: PathBuf,
+        #[arg(long, default_value_t = 10000)]
+        max_chunks: usize,
+    },
+    /// Offline cook a community mod directory's raw Xbox `.ttpf` packs into a non-mutating
+    /// SHA-256 PC Native v2 cache (`<cache-dir>/<sha256>.ttpf`), optionally detile embedded
+    /// Xbox textures inside standalone uncompressed `RSC8` (`.zdd`/`.zft`/`.zdr`/`.ztd`) files,
+    /// and (when `--assets-dir` is given and Add-on `pack/<name>/` or modified root RPF9s are
+    /// present) offline-cook Add-on Packs + root RPF9 overrides (`data.rpf` + `data.g6rg` +
+    /// `input_icons` + `pc_ui_prefabs`, `common.rpf`, `script.rpf`), rebuild signatures, and
+    /// write `assets/pc_addon_packs.tsv` with automatic `_vanilla_backup/` protection.
+    CookModAssets {
+        /// Root directory of the community mod (e.g. `Mods/<mod_id>`)
+        #[arg(long)]
+        mod_dir: Option<PathBuf>,
+        /// Destination cache directory for PC Native v2 `.ttpf` packs (e.g. `assets/_mod_ttpf_v2_cache`)
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Target Snap `assets/` directory (enables Add-on Pack & root RPF9 override cooking + signing)
+        #[arg(long)]
+        assets_dir: Option<PathBuf>,
+        /// Optional explicit Add-on Pack directory(s) to cook into `<assets-dir>/pack/<dirname>/`
+        #[arg(long = "mod-pack-dir")]
+        mod_pack_dirs: Vec<PathBuf>,
+        /// Optional explicit directory containing modified root RPF9 archives (`data.rpf`, `common.rpf`, `script.rpf`)
+        #[arg(long)]
+        mod_rpf_dir: Option<PathBuf>,
+        /// Optional explicit pack name(s) to mark `pre_story000_catalog=1` in `pc_addon_packs.tsv`
+        #[arg(long = "addon-pre-story000")]
+        addon_pre_story000: Vec<String>,
+        /// Optional vanilla backup directory (defaults to `<assets-dir>/_vanilla_backup`)
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+        /// If set, detile embedded Xbox textures inside standalone uncompressed `RSC8` files in place
+        #[arg(long, default_value_t = false)]
+        in_place_rsc: bool,
+        #[arg(long, default_value_t = 1)]
+        level: i32,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+    },
+    /// Restore vanilla PC-cooked `assets/` files from `_vanilla_backup/` and remove imported
+    /// Add-on Packs recorded in `assets/pc_addon_packs.tsv`
+    RestoreVanillaAssets {
+        /// Target Snap `assets/` directory
+        #[arg(long)]
+        assets_dir: PathBuf,
+        /// Optional vanilla backup directory (defaults to `<assets-dir>/_vanilla_backup`)
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+    },
 }
 
 fn collect_rpfs(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -358,6 +568,13 @@ fn collect_rpfs(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if name.eq_ignore_ascii_case("_vanilla_backup")
+                    || name.eq_ignore_ascii_case("_mod_ttpf_v2_cache")
+                {
+                    continue;
+                }
+            }
             collect_rpfs(&path, out)?;
         } else if path
             .extension()
@@ -368,6 +585,296 @@ fn collect_rpfs(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn collect_ovls(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if name.eq_ignore_ascii_case("_vanilla_backup")
+                    || name.eq_ignore_ascii_case("_mod_ttpf_v2_cache")
+                {
+                    continue;
+                }
+            }
+            collect_ovls(&path, out)?;
+        } else if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".rpf.pc_ovl"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn infer_orig_root_from_ro_manifest(assets_root: &std::path::Path) -> Option<PathBuf> {
+    let manifest = assets_root.join("ro_reuse_manifest.tsv");
+    let text = std::fs::read_to_string(&manifest).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("source_root=") {
+            let p = PathBuf::from(rest.trim());
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn build_signature_manifest_for_assets(
+    assets_root: &std::path::Path,
+    out_tsv: &std::path::Path,
+    tfit: &tfit2::Tfit2Context,
+) -> Result<(usize, usize, usize, usize, usize)> {
+    let inferred_orig = infer_orig_root_from_ro_manifest(assets_root);
+    build_signature_manifest_for_assets_with_orig(
+        assets_root,
+        out_tsv,
+        tfit,
+        inferred_orig.as_deref(),
+    )
+}
+
+pub(crate) fn build_signature_manifest_for_assets_with_orig(
+    assets_root: &std::path::Path,
+    out_tsv: &std::path::Path,
+    tfit: &tfit2::Tfit2Context,
+    orig_root: Option<&std::path::Path>,
+) -> Result<(usize, usize, usize, usize, usize)> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    sha256::verify_self_test();
+    let mut rpfs = Vec::new();
+    collect_rpfs(assets_root, &mut rpfs)?;
+    rpfs.sort();
+
+    let mut ovls = Vec::new();
+    collect_ovls(assets_root, &mut ovls)?;
+    ovls.sort();
+
+    let mut entries_out: Vec<(String, String)> = Vec::new();
+    let mut top_pc = 0usize;
+    let mut top_orig_rsa = 0usize;
+    let mut nested_pc = 0usize;
+    let mut nested_orig_rsa = 0usize;
+
+    enum SigReader {
+        Plain(std::fs::File),
+        Ovl {
+            ovl: pc_ovl_format::ParsedPcOvl,
+            base: std::fs::File,
+            delta: std::fs::File,
+        },
+    }
+    impl SigReader {
+        fn read_exact_at(&mut self, off: u64, dst: &mut [u8]) -> Result<()> {
+            match self {
+                SigReader::Plain(f) => {
+                    f.seek(SeekFrom::Start(off))?;
+                    f.read_exact(dst)?;
+                    Ok(())
+                }
+                SigReader::Ovl { ovl, base, delta } => {
+                    pc_ovl_builder::read_virtual_range_from_ovl(ovl, base, delta, off, dst)
+                }
+            }
+        }
+    }
+
+    fn collect_rpf_sigs(
+        r: &mut SigReader,
+        file_len: u64,
+        base_off: u64,
+        key: &str,
+        is_top: bool,
+        tfit: &tfit2::Tfit2Context,
+        entries_out: &mut Vec<(String, String)>,
+        top_pc: &mut usize,
+        top_orig_rsa: &mut usize,
+        nested_pc: &mut usize,
+        nested_orig_rsa: &mut usize,
+    ) -> Result<()> {
+        if base_off + 0x40 > file_len {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 0x40];
+        r.read_exact_at(base_off, &mut hdr)?;
+        if &hdr[0..4] != rpf9::RPF9_MAGIC {
+            return Ok(());
+        }
+        if hdr[0x2e] != 0 {
+            if is_top {
+                *top_orig_rsa += 1;
+            } else {
+                *nested_orig_rsa += 1;
+            }
+            return Ok(());
+        }
+        let sz1 = u32::from_le_bytes(hdr[4..8].try_into()?) as usize;
+        if base_off + sz1 as u64 > file_len {
+            anyhow::bail!("RPF9 {key} sz1={sz1:#x} exceeds file_len");
+        }
+        let mut toc_raw = vec![0u8; sz1];
+        r.read_exact_at(base_off, &mut toc_raw)?;
+        let digest = rpf9::compute_rpf9_rsa_covered_sha256(&toc_raw)?;
+        entries_out.push((key.to_string(), sha256::hex_encode_32(&digest)));
+        if is_top {
+            *top_pc += 1;
+        } else {
+            *nested_pc += 1;
+        }
+
+        let toc = rpf9::parse_and_decrypt_toc(&toc_raw, tfit)?;
+        let Some(ft) = toc.tables.get(&rpf9::TBL_FILES).copied() else {
+            return Ok(());
+        };
+        let mut file_is_enc = vec![false; ft.count as usize];
+        if let Some(et) = toc.tables.get(&rpf9::TBL_ENC).copied() {
+            for e in 0..toc.num_entries {
+                if toc.cell(e, et.col_idx).is_some()
+                    && let Some(fi) = toc.cell(e, ft.col_idx)
+                    && fi < file_is_enc.len()
+                {
+                    file_is_enc[fi] = true;
+                }
+            }
+        }
+        for fi in 0..ft.count as usize {
+            if file_is_enc[fi] {
+                continue;
+            }
+            let eo = toc.sec5 + ft.offset as usize + fi * ft.stride as usize;
+            let q0 = u64::from_le_bytes(toc.bytes[eo..eo + 8].try_into()?);
+            let q1 = u64::from_le_bytes(toc.bytes[eo + 8..eo + 16].try_into()?);
+            let flags = q0 >> 40;
+            let rel_off = (q0 & 0x00FF_FFFF_FFFF) * 16;
+            let disk_len = q1 * 16;
+            if flags == 0 && disk_len >= 0x40 {
+                let child_key = format!("{key}@{rel_off:#x}");
+                collect_rpf_sigs(
+                    r,
+                    file_len,
+                    base_off + rel_off,
+                    &child_key,
+                    false,
+                    tfit,
+                    entries_out,
+                    top_pc,
+                    top_orig_rsa,
+                    nested_pc,
+                    nested_orig_rsa,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut seen_rel = std::collections::HashSet::new();
+    for rpf in &rpfs {
+        let rel = rpf
+            .strip_prefix(assets_root)?
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        seen_rel.insert(rel.clone());
+        let f = std::fs::File::open(rpf)?;
+        let flen = f.metadata()?.len();
+        let mut reader = SigReader::Plain(f);
+        collect_rpf_sigs(
+            &mut reader,
+            flen,
+            0,
+            &rel,
+            true,
+            tfit,
+            &mut entries_out,
+            &mut top_pc,
+            &mut top_orig_rsa,
+            &mut nested_pc,
+            &mut nested_orig_rsa,
+        )?;
+    }
+    if !ovls.is_empty() {
+        let oroot = orig_root.ok_or_else(|| {
+            anyhow::anyhow!(
+                "found {} .rpf.pc_ovl files under {} — pass --orig-root <xbox_dir> to hash them",
+                ovls.len(),
+                assets_root.display()
+            )
+        })?;
+        for ovl_path in &ovls {
+            let rel_ovl = ovl_path
+                .strip_prefix(assets_root)?
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let rel = rel_ovl
+                .strip_suffix(".pc_ovl")
+                .unwrap_or(&rel_ovl)
+                .to_string();
+            if seen_rel.contains(&rel) {
+                continue;
+            }
+            let mut delta_f = std::fs::File::open(ovl_path)?;
+            let parsed = pc_ovl_format::parse_and_validate_pc_ovl_handle(&mut delta_f)
+                .map_err(|e| anyhow::anyhow!("parse {}: {e}", ovl_path.display()))?;
+            let base_path = oroot.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let base_f = std::fs::File::open(&base_path).map_err(|e| {
+                anyhow::anyhow!("open orig base for ovl {}: {e}", base_path.display())
+            })?;
+            let vlen = parsed.virtual_size;
+            let mut reader = SigReader::Ovl {
+                ovl: parsed,
+                base: base_f,
+                delta: delta_f,
+            };
+            collect_rpf_sigs(
+                &mut reader,
+                vlen,
+                0,
+                &rel,
+                true,
+                tfit,
+                &mut entries_out,
+                &mut top_pc,
+                &mut top_orig_rsa,
+                &mut nested_pc,
+                &mut nested_orig_rsa,
+            )?;
+        }
+    }
+
+    entries_out.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(parent) = out_tsv.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_tsv = out_tsv.with_extension("tsv.tmp");
+    {
+        let mut out_f = std::fs::File::create(&tmp_tsv)?;
+        writeln!(
+            out_f,
+            "# snap PC Repacked RPF9 TOC SHA-256 Verification Manifest"
+        )?;
+        for (k, h) in &entries_out {
+            writeln!(out_f, "{k}\t{h}")?;
+        }
+        out_f.sync_all()?;
+    }
+    if out_tsv.exists() {
+        let _ = std::fs::remove_file(out_tsv);
+    }
+    std::fs::rename(&tmp_tsv, out_tsv)?;
+    Ok((
+        entries_out.len(),
+        top_pc,
+        nested_pc,
+        top_orig_rsa,
+        nested_orig_rsa,
+    ))
 }
 
 fn collect_ttpfs(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -421,6 +928,7 @@ fn main() -> Result<()> {
             threads,
             geom_dst,
             top_key,
+            geom_codec,
             geom_level,
             include_swapped_ib,
         } => {
@@ -440,20 +948,22 @@ fn main() -> Result<()> {
                             .unwrap_or("archive.rpf")
                             .to_ascii_lowercase()
                     });
+                    let parsed_gcodec = cook_geom::GeomCodec::parse(&geom_codec, geom_level)?;
                     println!(
-                        "Cooking (FUSED RPF9+G6RG) {} -> {} + {} (rpf_level={}, geom_level={}, threads={})...",
+                        "Cooking (FUSED RPF9+G6RG) {} -> {} + {} (rpf_level={}, geom={:?}, swap_disk={}, threads={})...",
                         src.display(),
                         dst.display(),
                         gp.display(),
                         level,
-                        geom_level,
+                        parsed_gcodec,
+                        include_swapped_ib,
                         threads
                     );
                     Some(rpf9::FusedGeomTarget {
                         dst_g6rg: gp,
                         top_key: tk,
                         config: rpf9::FusedGeomConfig {
-                            zlib_level: geom_level,
+                            codec: parsed_gcodec,
                             include_swapped_ib,
                         },
                     })
@@ -568,19 +1078,26 @@ fn main() -> Result<()> {
         Cmd::CookTtpfV2 {
             src,
             dst,
+            codec,
             level,
             threads,
             checkpoint_file,
             checkpoint_token,
         } => {
+            let use_zstd = match codec.to_ascii_lowercase().as_str() {
+                "zstd" => true,
+                "zlib" => false,
+                other => anyhow::bail!("unsupported --codec '{other}' (expected zstd|zlib)"),
+            };
+            let eff_level = level.unwrap_or(if use_zstd { 15 } else { 1 });
             let tables = bcpack::Tables::builtin()
                 .map_err(|e| anyhow::anyhow!("loading bcpack tables: {e}"))?;
             let start = Instant::now();
             let cp_arg = checkpoint_file
                 .as_deref()
                 .map(|p| (p, checkpoint_token.as_str()));
-            let s = cook_ttpf_v2::cook_ttpf_v2_file_with_checkpoint(
-                &src, &dst, cp_arg, &tables, level, threads,
+            let s = cook_ttpf_v2::cook_ttpf_v2_file_with_codec(
+                &src, &dst, cp_arg, &tables, use_zstd, eff_level, threads, true,
             )?;
             let dt = start.elapsed().as_secs_f64();
             println!(
@@ -721,12 +1238,19 @@ fn main() -> Result<()> {
         Cmd::CookAllTtpfV2 {
             src_root,
             dst_root,
+            codec,
             level,
             threads,
             checkpoint_dir,
             checkpoint_token,
         } => {
             use std::io::Write;
+            let use_zstd = match codec.to_ascii_lowercase().as_str() {
+                "zstd" => true,
+                "zlib" => false,
+                other => anyhow::bail!("unsupported --codec '{other}' (expected zstd|zlib)"),
+            };
+            let eff_level = level.unwrap_or(if use_zstd { 15 } else { 1 });
             let tables = bcpack::Tables::builtin()
                 .map_err(|e| anyhow::anyhow!("loading bcpack tables: {e}"))?;
             let mut files = Vec::new();
@@ -757,9 +1281,10 @@ fn main() -> Result<()> {
             let mut skipped = 0usize;
             let mut done_bytes = 0u64;
             println!(
-                "Cooking {} PC Native v2 TTPF archives (marker=0x52, G6T2 v2, zlib level={}, threads={})...",
+                "Cooking {} PC Native v2 TTPF archives (marker=0x52, G6T2 v2, codec={}, level={}, threads={})...",
                 files.len(),
-                level,
+                if use_zstd { "zstd(flags=3)" } else { "zlib(flags=1)" },
+                eff_level,
                 threads
             );
             println!("@@PROGRESS step=ttpf done=0 total={total_bytes}");
@@ -792,8 +1317,8 @@ fn main() -> Result<()> {
                 let cp_arg = marker_opt
                     .as_deref()
                     .map(|p| (p, checkpoint_token.as_str()));
-                let s = cook_ttpf_v2::cook_ttpf_v2_file_with_checkpoint_fast(
-                    src, &dst, cp_arg, &tables, level, threads,
+                let s = cook_ttpf_v2::cook_ttpf_v2_file_with_codec(
+                    src, &dst, cp_arg, &tables, use_zstd, eff_level, threads, false,
                 )?;
                 tot_tex += s.textures_total;
                 tot_sparse_s += s.textures_sparse_single;
@@ -1619,149 +2144,25 @@ fn main() -> Result<()> {
         Cmd::BuildSignatureManifest {
             assets_root,
             out_tsv,
+            orig_root,
         } => {
-            use std::io::{Read, Seek, SeekFrom, Write};
-            sha256::verify_self_test();
             let tfit = tfit2::Tfit2Context::load_from_exe(&cli.exe)?;
-            let mut rpfs = Vec::new();
-            collect_rpfs(&assets_root, &mut rpfs)?;
-            rpfs.sort();
-
-            let mut entries_out: Vec<(String, String)> = Vec::new();
-            let mut top_pc = 0usize;
-            let mut top_orig_rsa = 0usize;
-            let mut nested_pc = 0usize;
-            let mut nested_orig_rsa = 0usize;
-
-            fn collect_rpf_sigs(
-                f: &mut std::fs::File,
-                file_len: u64,
-                base_off: u64,
-                key: &str,
-                is_top: bool,
-                tfit: &tfit2::Tfit2Context,
-                entries_out: &mut Vec<(String, String)>,
-                top_pc: &mut usize,
-                top_orig_rsa: &mut usize,
-                nested_pc: &mut usize,
-                nested_orig_rsa: &mut usize,
-            ) -> Result<()> {
-                if base_off + 0x40 > file_len {
-                    return Ok(());
-                }
-                f.seek(SeekFrom::Start(base_off))?;
-                let mut hdr = [0u8; 0x40];
-                f.read_exact(&mut hdr)?;
-                if &hdr[0..4] != rpf9::RPF9_MAGIC {
-                    return Ok(());
-                }
-                if hdr[0x2e] != 0 {
-                    if is_top {
-                        *top_orig_rsa += 1;
-                    } else {
-                        *nested_orig_rsa += 1;
-                    }
-                    return Ok(());
-                }
-                let sz1 = u32::from_le_bytes(hdr[4..8].try_into()?) as usize;
-                if base_off + sz1 as u64 > file_len {
-                    anyhow::bail!("RPF9 {key} sz1={sz1:#x} exceeds file_len");
-                }
-                f.seek(SeekFrom::Start(base_off))?;
-                let mut toc_raw = vec![0u8; sz1];
-                f.read_exact(&mut toc_raw)?;
-                let digest = rpf9::compute_rpf9_rsa_covered_sha256(&toc_raw)?;
-                entries_out.push((key.to_string(), sha256::hex_encode_32(&digest)));
-                if is_top {
-                    *top_pc += 1;
-                } else {
-                    *nested_pc += 1;
-                }
-
-                let toc = rpf9::parse_and_decrypt_toc(&toc_raw, tfit)?;
-                let Some(ft) = toc.tables.get(&rpf9::TBL_FILES).copied() else {
-                    return Ok(());
-                };
-                let mut file_is_enc = vec![false; ft.count as usize];
-                if let Some(et) = toc.tables.get(&rpf9::TBL_ENC).copied() {
-                    for e in 0..toc.num_entries {
-                        if toc.cell(e, et.col_idx).is_some()
-                            && let Some(fi) = toc.cell(e, ft.col_idx)
-                            && fi < file_is_enc.len()
-                        {
-                            file_is_enc[fi] = true;
-                        }
-                    }
-                }
-                for fi in 0..ft.count as usize {
-                    if file_is_enc[fi] {
-                        continue;
-                    }
-                    let eo = toc.sec5 + ft.offset as usize + fi * ft.stride as usize;
-                    let q0 = u64::from_le_bytes(toc.bytes[eo..eo + 8].try_into()?);
-                    let q1 = u64::from_le_bytes(toc.bytes[eo + 8..eo + 16].try_into()?);
-                    let flags = q0 >> 40;
-                    let rel_off = (q0 & 0x00FF_FFFF_FFFF) * 16;
-                    let disk_len = q1 * 16;
-                    if flags == 0 && disk_len >= 0x40 {
-                        let child_key = format!("{key}@{rel_off:#x}");
-                        collect_rpf_sigs(
-                            f,
-                            file_len,
-                            base_off + rel_off,
-                            &child_key,
-                            false,
-                            tfit,
-                            entries_out,
-                            top_pc,
-                            top_orig_rsa,
-                            nested_pc,
-                            nested_orig_rsa,
-                        )?;
-                    }
-                }
-                Ok(())
-            }
-
-            for rpf in &rpfs {
-                let rel = rpf
-                    .strip_prefix(&assets_root)?
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .to_ascii_lowercase();
-                let mut f = std::fs::File::open(rpf)?;
-                let flen = f.metadata()?.len();
-                collect_rpf_sigs(
-                    &mut f,
-                    flen,
-                    0,
-                    &rel,
-                    true,
+            let fallback_orig = if orig_root.is_none() {
+                infer_orig_root_from_ro_manifest(&assets_root)
+            } else {
+                None
+            };
+            let eff_orig = orig_root.as_deref().or(fallback_orig.as_deref());
+            let (total, top_pc, nested_pc, top_orig_rsa, nested_orig_rsa) =
+                build_signature_manifest_for_assets_with_orig(
+                    &assets_root,
+                    &out_tsv,
                     &tfit,
-                    &mut entries_out,
-                    &mut top_pc,
-                    &mut top_orig_rsa,
-                    &mut nested_pc,
-                    &mut nested_orig_rsa,
+                    eff_orig,
                 )?;
-            }
-
-            entries_out.sort_by(|a, b| a.0.cmp(&b.0));
-            if let Some(parent) = out_tsv.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut out_f = std::fs::File::create(&out_tsv)?;
-            writeln!(
-                out_f,
-                "# snap PC Repacked RPF9 TOC SHA-256 Verification Manifest"
-            )?;
-            for (k, h) in &entries_out {
-                writeln!(out_f, "{k}\t{h}")?;
-            }
-            out_f.flush()?;
             println!(
                 "Wrote {} RPF9 SHA-256 signature entries to {} (top_pc={}, nested_pc={}; untouched_orig_rsa: top={}, nested={})",
-                entries_out.len(),
+                total,
                 out_tsv.display(),
                 top_pc,
                 nested_pc,
@@ -1990,10 +2391,12 @@ fn main() -> Result<()> {
             dst,
             only_keys,
             max_sub_rpfs,
+            codec,
             level,
             threads,
             include_swapped_ib,
         } => {
+            let parsed_codec = cook_geom::GeomCodec::parse(&codec, level)?;
             let tfit = tfit2::Tfit2Context::load_from_exe(&cli.exe)?;
             let filter_set = if let Some(kp) = only_keys {
                 let text = std::fs::read_to_string(&kp)?;
@@ -2014,7 +2417,7 @@ fn main() -> Result<()> {
                 &top_key,
                 dst.as_deref(),
                 &tfit,
-                level,
+                parsed_codec,
                 threads,
                 include_swapped_ib,
                 filter_set.as_ref(),
@@ -2064,6 +2467,61 @@ fn main() -> Result<()> {
                 vers,
                 pfmts,
             );
+        }
+        Cmd::RecompressG6rg {
+            src,
+            dst,
+            codec,
+            level,
+            strip_swapped_ib,
+            threads,
+            verify_samples,
+        } => {
+            let parsed_codec = cook_geom::GeomCodec::parse(&codec, level)?;
+            let t0 = Instant::now();
+            let s = cook_geom::recompress_g6rg_file(
+                &src,
+                &dst,
+                parsed_codec,
+                strip_swapped_ib,
+                threads,
+                verify_samples,
+            )?;
+            let dt = t0.elapsed().as_secs_f64();
+            let saved_pct = if s.bytes_in > 0 {
+                (1.0 - (s.bytes_out as f64 / s.bytes_in as f64)) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "RECOMPRESS_G6RG DONE in {:.2}s: v{} -> v{} | codec={:?} strip_swap={} | {:.3} GiB -> {:.3} GiB (saved {:.3} GiB / {:.1}%) | raw {:.2} -> {:.2} GiB | geoms={} (stripped_swap={}) verified={}",
+                dt,
+                s.src_version,
+                s.dst_version,
+                parsed_codec,
+                strip_swapped_ib,
+                s.bytes_in as f64 / 1073741824.0,
+                s.bytes_out as f64 / 1073741824.0,
+                (s.bytes_in.saturating_sub(s.bytes_out)) as f64 / 1073741824.0,
+                saved_pct,
+                s.raw_bytes_in as f64 / 1073741824.0,
+                s.raw_bytes_out as f64 / 1073741824.0,
+                s.geoms,
+                s.stripped_swap_count,
+                s.verified_samples,
+            );
+        }
+        Cmd::BenchG6rg {
+            g6rg,
+            samples,
+            zstd_levels,
+        } => {
+            let levels: Vec<i32> = zstd_levels
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<i32>())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            cook_geom::bench_g6rg_file(&g6rg, samples, &levels)?;
         }
         Cmd::BuildGeomSignatureManifest {
             sidecar_dir,
@@ -2210,6 +2668,337 @@ fn main() -> Result<()> {
                 t0.elapsed().as_secs_f64(),
                 verified,
                 rpf.display()
+            );
+        }
+        Cmd::ShrinkRpf9Overlay {
+            cooked_rpf,
+            orig_rpf,
+            out_ovl,
+            rel_path,
+            base_sha256,
+            verify_samples,
+        } => {
+            let _ = pc_ovl_builder::shrink_rpf9_to_overlay(
+                &cooked_rpf,
+                &orig_rpf,
+                &out_ovl,
+                &rel_path,
+                &cli.exe,
+                base_sha256.as_deref(),
+                verify_samples,
+            )?;
+        }
+        Cmd::VerifyPcOvl {
+            ovl,
+            orig_rpf,
+            cooked_rpf,
+            verify_samples,
+        } => {
+            let t0 = Instant::now();
+            let (parsed, checked) = pc_ovl_builder::verify_pc_ovl_file(
+                &ovl,
+                &orig_rpf,
+                cooked_rpf.as_deref(),
+                verify_samples,
+            )?;
+            println!(
+                "VerifyPcOvl OK in {:.2}s: {} | virt={:.3} GiB delta={:.3} GiB extents={} checked_slices={checked}",
+                t0.elapsed().as_secs_f64(),
+                parsed.rel_path,
+                parsed.virtual_size as f64 / (1024.0 * 1024.0 * 1024.0),
+                parsed.delta_file_size as f64 / (1024.0 * 1024.0 * 1024.0),
+                parsed.extents.len(),
+            );
+        }
+        Cmd::RecompressTtpfV2 {
+            src,
+            dst,
+            codec,
+            level,
+            threads,
+        } => {
+            let use_zstd = match codec.to_ascii_lowercase().as_str() {
+                "zstd" => true,
+                "zlib" => false,
+                other => anyhow::bail!("unsupported --codec '{other}' (expected zstd|zlib)"),
+            };
+            let t0 = Instant::now();
+            let s = cook_ttpf_v2::recompress_ttpf_v2_file(&src, &dst, use_zstd, level, threads)?;
+            let dt = t0.elapsed().as_secs_f64();
+            let pct = if s.bytes_in > 0 {
+                (s.bytes_out as f64 - s.bytes_in as f64) * 100.0 / s.bytes_in as f64
+            } else {
+                0.0
+            };
+            println!(
+                "RecompressTtpfV2 OK in {:.2}s ({codec} L{level}): {} -> {} | {:.2} MiB -> {:.2} MiB ({:+.2}%) | chunks={} (comp={}, raw={})",
+                dt,
+                src.display(),
+                dst.display(),
+                s.bytes_in as f64 / (1024.0 * 1024.0),
+                s.bytes_out as f64 / (1024.0 * 1024.0),
+                pct,
+                s.chunks_total,
+                s.chunks_compressed,
+                s.chunks_raw,
+            );
+        }
+        Cmd::RecompressAllTtpfV2 {
+            src_root,
+            dst_root,
+            codec,
+            level,
+            threads,
+        } => {
+            use std::io::Write;
+            let use_zstd = match codec.to_ascii_lowercase().as_str() {
+                "zstd" => true,
+                "zlib" => false,
+                other => anyhow::bail!("unsupported --codec '{other}' (expected zstd|zlib)"),
+            };
+            let mut files = Vec::new();
+            collect_ttpfs(&src_root, &mut files)?;
+            files.sort();
+            let t_all = Instant::now();
+            let mut tot_in = 0u64;
+            let mut tot_out = 0u64;
+            let mut tot_chunks = 0usize;
+            for (idx, src) in files.iter().enumerate() {
+                let rel = src.strip_prefix(&src_root).unwrap_or(src);
+                let dst = dst_root.join(rel);
+                let t0 = Instant::now();
+                let s = cook_ttpf_v2::recompress_ttpf_v2_file(src, &dst, use_zstd, level, threads)?;
+                tot_in += s.bytes_in;
+                tot_out += s.bytes_out;
+                tot_chunks += s.chunks_total;
+                let pct = if s.bytes_in > 0 {
+                    (s.bytes_out as f64 - s.bytes_in as f64) * 100.0 / s.bytes_in as f64
+                } else {
+                    0.0
+                };
+                println!(
+                    "  [{:2}/{}] {:55} {:7.2} -> {:7.2} MiB ({:+6.2}%) chunks={:5} ({:.2}s)",
+                    idx + 1,
+                    files.len(),
+                    rel.to_string_lossy().replace('\\', "/"),
+                    s.bytes_in as f64 / (1024.0 * 1024.0),
+                    s.bytes_out as f64 / (1024.0 * 1024.0),
+                    pct,
+                    s.chunks_total,
+                    t0.elapsed().as_secs_f64(),
+                );
+                let _ = std::io::stdout().flush();
+            }
+            let dt = t_all.elapsed().as_secs_f64();
+            let saved_gib = (tot_in as f64 - tot_out as f64) / (1024.0 * 1024.0 * 1024.0);
+            println!(
+                "RECOMPRESS_ALL_TTPF_V2 DONE ({codec} L{level}) in {:.1}s: {} files, {} chunks | {:.3} GiB -> {:.3} GiB (saved {:.3} GiB / {:+.2}%)",
+                dt,
+                files.len(),
+                tot_chunks,
+                tot_in as f64 / (1024.0 * 1024.0 * 1024.0),
+                tot_out as f64 / (1024.0 * 1024.0 * 1024.0),
+                saved_gib,
+                if tot_in > 0 { (tot_out as f64 - tot_in as f64) * 100.0 / tot_in as f64 } else { 0.0 },
+            );
+        }
+        Cmd::RecompressRpf9Deflate {
+            cooked_rpf,
+            out_rpf,
+            orig_rpf,
+            level,
+            threads,
+            preserve_top_offsets,
+            sample_only,
+        } => {
+            let t0 = Instant::now();
+            if sample_only > 0 {
+                let orig = orig_rpf
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("--orig-rpf is required for --sample-only"))?;
+                let p = repack_deflate::probe_rpf9_deflate_sample(
+                    &cooked_rpf,
+                    orig,
+                    &cli.exe,
+                    sample_only,
+                )?;
+                let cur_gib = p.cur_comp_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let z9_gib = p.z9_comp_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let ld12_gib = p.ld12_comp_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let scale = if p.cur_mod_rpf_bytes_probed > 0 {
+                    p.total_mod_rpf_bytes as f64 / p.cur_mod_rpf_bytes_probed as f64
+                } else {
+                    1.0
+                };
+                let proj_z9_saved = (cur_gib - z9_gib) * scale;
+                let proj_ld12_saved = (cur_gib - ld12_gib) * scale;
+                println!(
+                    "RPF9_DEFLATE_PROBE in {:.2}s: probed {}/{} mod sub-RPFs ({} chunks, uncomp={:.3} GiB) | cur={:.3} GiB -> z9={:.3} GiB ({:+.2}%, proj -{:.2} GiB) | ld12={:.3} GiB ({:+.2}%, proj -{:.2} GiB) | inflate: cur={:.1} MB/s -> ld12={:.1} MB/s",
+                    t0.elapsed().as_secs_f64(),
+                    p.subrpfs_probed,
+                    p.subrpfs_total_modified,
+                    p.chunks_probed,
+                    p.uncomp_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    cur_gib,
+                    z9_gib,
+                    (z9_gib - cur_gib) * 100.0 / cur_gib.max(1e-9),
+                    proj_z9_saved,
+                    ld12_gib,
+                    (ld12_gib - cur_gib) * 100.0 / cur_gib.max(1e-9),
+                    proj_ld12_saved,
+                    p.cur_inflate_mbs,
+                    p.ld12_inflate_mbs,
+                );
+            } else {
+                let s = repack_deflate::recompress_rpf9_deflate(
+                    &cooked_rpf,
+                    orig_rpf.as_deref(),
+                    &out_rpf,
+                    &cli.exe,
+                    level,
+                    threads,
+                    preserve_top_offsets,
+                )?;
+                let dt = t0.elapsed().as_secs_f64();
+                println!(
+                    "RECOMPRESS_RPF9_DEFLATE DONE (L{level}, preserve_off={preserve_top_offsets}) in {:.1}s: {} -> {} | {:.3} GiB -> {:.3} GiB (saved {:.3} GiB) | subrpfs(repacked={}, verbatim={}) top_rscs={} chunks(shrunk={}, kept={})",
+                    dt,
+                    cooked_rpf.display(),
+                    out_rpf.display(),
+                    s.bytes_in as f64 / (1024.0 * 1024.0 * 1024.0),
+                    s.bytes_out as f64 / (1024.0 * 1024.0 * 1024.0),
+                    (s.bytes_in as f64 - s.bytes_out as f64) / (1024.0 * 1024.0 * 1024.0),
+                    s.subrpfs_repacked,
+                    s.subrpfs_verbatim,
+                    s.top_rscs_repacked,
+                    s.chunks_shrunk,
+                    s.chunks_kept,
+                );
+            }
+        }
+        Cmd::RealignOvlVirtOffsets {
+            base_cooked_rpf,
+            orig_rpf,
+            shifted_ovl,
+            out_ovl,
+            rel_path,
+            base_sha256,
+        } => {
+            let _ = repack_deflate::realign_ovl_preserve_top_offsets(
+                &base_cooked_rpf,
+                &orig_rpf,
+                &shifted_ovl,
+                &out_ovl,
+                &rel_path,
+                &cli.exe,
+                base_sha256.as_deref(),
+            )?;
+        }
+        Cmd::BenchTtpfDecode {
+            zlib_ttpf,
+            zstd_ttpf,
+            max_chunks,
+        } => {
+            repack_deflate::bench_ttpf_decode(&zlib_ttpf, &zstd_ttpf, max_chunks)?;
+        }
+        Cmd::ExpandPcOvl {
+            ovl,
+            orig_rpf,
+            out_rpf,
+            verify_samples,
+        } => {
+            let _ = pc_ovl_builder::expand_pc_ovl_to_rpf9(&ovl, &orig_rpf, &out_rpf, verify_samples)?;
+        }
+        Cmd::ProbeB2InnerRsc {
+            base_cooked_rpf,
+            orig_rpf,
+            p3_ovl,
+        } => {
+            repack_deflate::probe_b2_inner_rsc(
+                &base_cooked_rpf,
+                &orig_rpf,
+                p3_ovl.as_deref(),
+                &cli.exe,
+            )?;
+        }
+        Cmd::UpgradeOvlB2InnerRsc {
+            in_ovl,
+            orig_rpf,
+            out_ovl,
+            min_base_bytes,
+            verify_samples,
+        } => {
+            repack_deflate::upgrade_ovl_b2_inner_rsc(
+                &in_ovl,
+                &orig_rpf,
+                &out_ovl,
+                &cli.exe,
+                min_base_bytes,
+                verify_samples,
+            )?;
+        }
+        Cmd::CookModAssets {
+            mod_dir,
+            cache_dir,
+            assets_dir,
+            mod_pack_dirs,
+            mod_rpf_dir,
+            addon_pre_story000,
+            backup_dir,
+            in_place_rsc,
+            level,
+            threads,
+        } => {
+            let t0 = Instant::now();
+            let tables = bcpack::Tables::builtin()
+                .map_err(|e| anyhow::anyhow!("loading bcpack tables: {e}"))?;
+            let resolved_cache = cache_dir.unwrap_or_else(|| {
+                assets_dir
+                    .as_deref()
+                    .map(|a| a.join("_mod_ttpf_v2_cache"))
+                    .unwrap_or_else(|| PathBuf::from("_mod_ttpf_v2_cache"))
+            });
+            let opts = cook_mod::CookModAssetsOptions {
+                mod_dir,
+                cache_dir: resolved_cache,
+                assets_dir,
+                exe_path: Some(cli.exe.clone()),
+                mod_pack_dirs,
+                mod_rpf_dir,
+                addon_pre_story000,
+                backup_dir,
+                in_place_rsc,
+                zlib_level: level,
+                threads,
+            };
+            let summary = cook_mod::cook_mod_assets(&opts, &tables)?;
+            println!(
+                "CookModAssets finished in {:.2}s (ttpf_failed={}, rsc_failed={}, addon_packs={}, root_rpfs={})",
+                t0.elapsed().as_secs_f64(),
+                summary.ttpf_failed,
+                summary.rsc_failed,
+                summary.addon_packs_cooked,
+                summary.root_rpfs_cooked,
+            );
+            if summary.ttpf_failed > 0 || summary.rsc_failed > 0 {
+                anyhow::bail!(
+                    "CookModAssets failed: ttpf_failed={} rsc_failed={}",
+                    summary.ttpf_failed,
+                    summary.rsc_failed
+                );
+            }
+        }
+        Cmd::RestoreVanillaAssets {
+            assets_dir,
+            backup_dir,
+        } => {
+            let t0 = Instant::now();
+            let res = cook_mod::restore_vanilla_assets(&assets_dir, backup_dir.as_deref())?;
+            println!(
+                "RESTORE_VANILLA_SUMMARY restored_files={} removed_packs={} elapsed_s={:.2}",
+                res.restored_files,
+                res.removed_packs,
+                t0.elapsed().as_secs_f64()
             );
         }
     }

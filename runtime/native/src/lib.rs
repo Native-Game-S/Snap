@@ -981,6 +981,11 @@ pub extern "C" fn gta6_native_osd_toggle() -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gta6_native_osd_cycle_mode() -> u32 {
+    osd::cycle_mode("platform_inject") as u32
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gta6_native_tex_stream_is_expired(age_ms: u16, timeout_ms: u16) -> u8 {
     mem_pressure::tex_stream_is_expired(age_ms, timeout_ms)
 }
@@ -1119,7 +1124,7 @@ pub(crate) mod pc_v2_layout;
 pub(crate) mod pc_v2_tex;
 pub mod diag_hair_tick;
 mod osd;
-mod osd_font;
+mod osd_ui;
 mod pso_heavy_keys;
 mod diag_vram_fail;
 mod prewarm;
@@ -1185,6 +1190,18 @@ pub unsafe extern "C" fn gta6_native_dlss_try_gpu_mem(
 mod pc_settings;
 mod framegen;
 mod streamline;
+mod rr_guides;
+mod afrr;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_native_afrr_is_active() -> u32 {
+    afrr::is_active()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_afrr_try_dispatch(sga_ctx: *mut u8) -> u32 {
+    unsafe { afrr::try_dispatch(sga_ctx) }
+}
 
 // =============================================================================
 // Shared UI Language Query Helpers (`snap_platform.dll` single source of truth)
@@ -1350,7 +1367,23 @@ mod diag_foliage_ms_capture;
 mod diag_shader_capture;
 mod antilag2;
 mod xess;
+mod ngx;
+mod post_upscale_mod;
 mod sysdep;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gta6_native_register_post_upscale_cb(
+    cb: Option<post_upscale_mod::Gta6ModPostUpscaleFn>,
+    user_data: *mut c_void,
+    out_handle: *mut u64,
+) -> i32 {
+    post_upscale_mod::register_callback(cb, user_data, out_handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gta6_native_unregister_post_upscale_cb(handle: u64) -> i32 {
+    post_upscale_mod::unregister_callback(handle)
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gta6_native_sysdep_signal(sched: *mut u8, desired: i32) {

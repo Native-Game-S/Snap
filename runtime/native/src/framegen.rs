@@ -1593,7 +1593,7 @@ static FG_RUNTIME: Mutex<FgRuntimeState> = Mutex::new(FgRuntimeState::new());
 // =============================================================================
 
 #[inline]
-unsafe fn read_rage_tls_slot0() -> *mut u8 {
+pub(crate) unsafe fn read_rage_tls_slot0() -> *mut u8 {
     let tls_arr: *const *mut u8;
     unsafe {
         std::arch::asm!(
@@ -1608,7 +1608,7 @@ unsafe fn read_rage_tls_slot0() -> *mut u8 {
     unsafe { *tls_arr }
 }
 
-unsafe fn read_rage_jitter(base: usize, tls0: *mut u8) -> (f32, f32) {
+pub(crate) unsafe fn read_rage_jitter(base: usize, tls0: *mut u8) -> (f32, f32) {
     if base == 0 || tls0.is_null() {
         return (0.0, 0.0);
     }
@@ -1644,7 +1644,7 @@ unsafe fn read_rage_jitter(base: usize, tls0: *mut u8) -> (f32, f32) {
     }
 }
 
-unsafe fn read_rage_camera_basis(base: usize) -> Option<CameraBasis> {
+pub(crate) unsafe fn read_rage_camera_basis(base: usize) -> Option<CameraBasis> {
     if base == 0 {
         return None;
     }
@@ -1687,10 +1687,59 @@ unsafe fn read_rage_pause_and_fade(base: usize) -> (bool, bool) {
 // =============================================================================
 
 /// Build-time hook wrapping the single universal `Upscaler::Dispatch` call site (`0x017be982`).
-/// - When FG is OFF: single relaxed atomic check -> calls original `0x0290b0a0` directly (zero cost).
-/// - When FG is ON: snapshots jitter & `UpscalerDispatchParams` before `0x0290b0a0`, runs RAGE's
-///   native upscaler (TAA2 or FSR), then records `ffxConfigure(NO_SWAPCHAIN_CONTEXT_NOTIFY)` +
-///   `ffxDispatch(PREPARE_V2)` on RAGE's active Direct command list and restores RAGE CL state.
+/// - When FG is OFF and no Post-Upscale Mod callback is active: single relaxed atomic check ->
+///   calls original `0x0290b0a0` directly (zero cost).
+/// - When any Post-Upscale Mod callback is registered: runs registered D3D12 callbacks immediately
+///   after `orig(out_result, params)` completes (before HUD/UI and before Frame Generation), with
+///   `output` in `UNORDERED_ACCESS` and `depth` in `ALL_SHADER_RESOURCE` via RAGE's Enhanced Barrier
+///   tracker, then restores CL state & returns `output` to `ALL_SHADER_RESOURCE`.
+unsafe fn run_orig_and_post_upscale_mods(
+    base: usize,
+    orig: FnUpscalerDispatch,
+    out_result: *mut c_void,
+    params: *const u8,
+) {
+    if !crate::post_upscale_mod::has_callbacks() || out_result.is_null() || params.is_null() {
+        unsafe { orig(out_result, params) };
+        return;
+    }
+    let tls0 = unsafe { read_rage_tls_slot0() };
+    let jitter = unsafe { read_rage_jitter(base, tls0) };
+    let bypass = unsafe { *params.add(0x3c) } != 0;
+    let rage_reset = unsafe { *params.add(0x3d) } != 0;
+    let raw_c0 = unsafe { *(params.add(0x40) as *const f32) };
+    let raw_c1 = unsafe { *(params.add(0x44) as *const f32) };
+    let fov_rad = unsafe { *(params.add(0x48) as *const f32) };
+
+    unsafe { orig(out_result, params) };
+
+    if bypass || tls0.is_null() {
+        return;
+    }
+    let camera = unsafe { read_rage_camera_basis(base) };
+    let near_far = sorted_near_far(raw_c0, raw_c1);
+    let fov_y = clamp_fov(fov_rad);
+    let aspect = resolve_nv_camera_aspect(
+        crate::present::read_engine_aspect_ratio(),
+        crate::present::read_engine_g_sc_dims(),
+        crate::present::display_size(),
+    );
+    unsafe {
+        crate::post_upscale_mod::invoke_after_upscaler(
+            base,
+            tls0,
+            out_result.cast::<u8>(),
+            params,
+            jitter,
+            camera,
+            near_far,
+            fov_y,
+            aspect,
+            rage_reset,
+        );
+    }
+}
+
 pub unsafe fn on_upscaler_dispatch(out_result: *mut c_void, params: *const u8) {
     let base = crate::big0::exe_base();
     if base == 0 {
@@ -1776,7 +1825,7 @@ unsafe fn rage_restore_cl_state(base: usize, sga_ctx: *mut u8) {
     }
 }
 
-fn clamp_fov(fov_rad: f32) -> f32 {
+pub(crate) fn clamp_fov(fov_rad: f32) -> f32 {
     if fov_rad.is_finite() && fov_rad > 0.05 && fov_rad < 3.0 {
         fov_rad
     } else {
@@ -1784,7 +1833,7 @@ fn clamp_fov(fov_rad: f32) -> f32 {
     }
 }
 
-fn sorted_near_far(a: f32, b: f32) -> (f32, f32) {
+pub(crate) fn sorted_near_far(a: f32, b: f32) -> (f32, f32) {
     let a = if a.is_finite() && a > 0.0 { a } else { 0.15 };
     let b = if b.is_finite() && b > 0.0 { b } else { 10000.0 };
     let (n, f) = (a.min(b), a.max(b));
@@ -2129,7 +2178,7 @@ unsafe fn dispatch_with_ffx_fg(
 ) {
     // Fast path: FG disabled -> zero extra memory reads or locks.
     if requested_mode() != FrameGenMode::Fsr3Fg || params.is_null() {
-        unsafe { orig(out_result, params) };
+        unsafe { run_orig_and_post_upscale_mods(base, orig, out_result, params) };
         return;
     }
 
@@ -2144,7 +2193,7 @@ unsafe fn dispatch_with_ffx_fg(
             ));
         }
         drop(st);
-        unsafe { orig(out_result, params) };
+        unsafe { run_orig_and_post_upscale_mods(base, orig, out_result, params) };
         return;
     }
 
@@ -2168,9 +2217,9 @@ unsafe fn dispatch_with_ffx_fg(
     let depth_view = unsafe { *(params.add(0x08) as *const *const u8) };
     let mv_view = unsafe { *(params.add(0x28) as *const *const u8) };
 
-    // Call RAGE's original TAA2 or FSR upscaler first!
+    // Call RAGE's original TAA2 or FSR upscaler (plus any Post-Upscale Mod callbacks) first!
     // Leaves `depth` and `motionVectors` in SHADER_RESOURCE (0x0c) state.
-    unsafe { orig(out_result, params) };
+    unsafe { run_orig_and_post_upscale_mods(base, orig, out_result, params) };
 
     if bypass || tls0.is_null() || depth_view.is_null() || mv_view.is_null() {
         return;
@@ -2816,6 +2865,7 @@ pub fn shutdown_and_log_summary(reason: &str) {
     crate::streamline::log_summary();
     crate::xess::log_summary();
     crate::antilag2::log_summary();
+    crate::afrr::log_summary();
     let req = requested_mode();
     let gen_frames = FG_GENERATED_FRAMES.load(Ordering::Relaxed);
     let disp_ok = FG_DISPATCH_OK.load(Ordering::Relaxed);

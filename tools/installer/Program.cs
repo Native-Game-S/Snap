@@ -1980,6 +1980,8 @@ namespace GTA6Launcher {
         private bool _mouseInvertY;
         private bool _f9ReproRecord = true;
         private bool _f9ReproIncludeSave = true;
+        private bool _allowExternalNgx = false;
+        private bool _autoSelectExternalNgx = false;
         private bool _spaceSavingInstall = false;
         private readonly bool _cliSpaceSaving;
         private bool _roReuseInstall = false;
@@ -2215,6 +2217,18 @@ namespace GTA6Launcher {
                 InjectDemoUiStateForVerification("vault_modal");
                 CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "08_vault_modal.png" : "08_存档保险箱弹窗.png"), dpiScale);
                 SetSaveVaultModalVisible(false, false);
+
+                // Also capture Lossless Disk Shrink modal (idle selection + active progress)
+                InjectDemoUiStateForVerification("shrink_modal");
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "09_shrink_modal.png" : "09_无损瘦身弹窗.png"), dpiScale);
+                InjectDemoUiStateForVerification("shrink_running");
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "10_shrink_running.png" : "10_瘦身进行中.png"), dpiScale);
+                SetShrinkModalVisible(false, false);
+
+                // Also capture External PC NGX Upscaler modal overlay
+                InjectDemoUiStateForVerification("extngx_modal");
+                CaptureCurrentVisualToPng(Path.Combine(captureDir, en ? "11_extngx_modal.png" : "11_外部超分弹窗.png"), dpiScale);
+                SetExtNgxModalVisible(false, false);
 
                 AutoExitCode = 0;
             } catch (Exception ex) {
@@ -2901,7 +2915,8 @@ namespace GTA6Launcher {
                         string.Concat("dooms", "day_platform.dll"),
                         "amd_fidelityfx_loader_dx12.dll",
                         "amd_fidelityfx_upscaler_dx12.dll",
-                        "amd_fidelityfx_framegeneration_dx12.dll"
+                        "amd_fidelityfx_framegeneration_dx12.dll",
+                        "amd_fidelityfx_denoiser_dx12.dll"
                     };
                     var keepDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
                         "streamline",
@@ -3242,12 +3257,14 @@ namespace GTA6Launcher {
                 "amd_fidelityfx_loader_dx12.dll",
                 "amd_fidelityfx_upscaler_dx12.dll",
                 "amd_fidelityfx_framegeneration_dx12.dll",
+                "amd_fidelityfx_denoiser_dx12.dll",
                 "amd_fidelityfx_dx12.dll"
             };
             string[] optionalStreamlineFiles = new string[] {
                 "sl.interposer.dll",
                 "sl.common.dll",
                 "sl.dlss.dll",
+                "sl.dlss_d.dll",
                 "sl.dlss_g.dll",
                 "sl.pcl.dll",
                 "sl.reflex.dll",
@@ -3983,6 +4000,8 @@ namespace GTA6Launcher {
             public bool CrashDiagMode = false;
             public bool F9ReproRecord = true;
             public bool F9ReproIncludeSave = true;
+            public bool AllowExternalNgx = false;
+            public bool AutoSelectExternalNgx = false;
         }
 
         internal static LauncherPrefsData ParseLauncherPrefsStatic(string content) {
@@ -4081,10 +4100,33 @@ namespace GTA6Launcher {
                         string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
                         p.F9ReproIncludeSave = false;
                     }
+                } else if (k == "allow_external_ngx") {
+                    if (string.Equals(v, "1", StringComparison.Ordinal) ||
+                        string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "on", StringComparison.OrdinalIgnoreCase)) {
+                        p.AllowExternalNgx = true;
+                    } else if (string.Equals(v, "0", StringComparison.Ordinal) ||
+                        string.Equals(v, "false", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
+                        p.AllowExternalNgx = false;
+                    }
+                } else if (k == "auto_select_external_ngx") {
+                    if (string.Equals(v, "1", StringComparison.Ordinal) ||
+                        string.Equals(v, "true", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "on", StringComparison.OrdinalIgnoreCase)) {
+                        p.AutoSelectExternalNgx = true;
+                    } else if (string.Equals(v, "0", StringComparison.Ordinal) ||
+                        string.Equals(v, "false", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(v, "off", StringComparison.OrdinalIgnoreCase)) {
+                        p.AutoSelectExternalNgx = false;
+                    }
                 }
             }
             if (!p.F9ReproRecord) {
                 p.F9ReproIncludeSave = false;
+            }
+            if (!p.AllowExternalNgx) {
+                p.AutoSelectExternalNgx = false;
             }
             return p;
         }
@@ -4112,6 +4154,8 @@ namespace GTA6Launcher {
             sb.AppendFormat(CultureInfo.InvariantCulture, "crash_diag_mode={0}\n", prefs.CrashDiagMode ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "f9_repro_record={0}\n", prefs.F9ReproRecord ? 1 : 0);
             sb.AppendFormat(CultureInfo.InvariantCulture, "f9_repro_include_save={0}\n", (prefs.F9ReproRecord && prefs.F9ReproIncludeSave) ? 1 : 0);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "allow_external_ngx={0}\n", prefs.AllowExternalNgx ? 1 : 0);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "auto_select_external_ngx={0}\n", (prefs.AllowExternalNgx && prefs.AutoSelectExternalNgx) ? 1 : 0);
             if (!string.IsNullOrWhiteSpace(prefs.UpdateFeed)) {
                 sb.AppendFormat(CultureInfo.InvariantCulture, "update_feed={0}\n", prefs.UpdateFeed.Trim());
             }
@@ -4208,6 +4252,8 @@ namespace GTA6Launcher {
             _crashDiagMode = _cliCrashDiag || p.CrashDiagMode;
             _f9ReproRecord = p.F9ReproRecord;
             _f9ReproIncludeSave = p.F9ReproRecord && p.F9ReproIncludeSave;
+            _allowExternalNgx = p.AllowExternalNgx;
+            _autoSelectExternalNgx = p.AllowExternalNgx && p.AutoSelectExternalNgx;
 
             string envLang = Environment.GetEnvironmentVariable("GTA6_LAUNCHER_LANG");
             LauncherLanguagePref loadedLangPref = !string.IsNullOrWhiteSpace(envLang)
@@ -4227,6 +4273,11 @@ namespace GTA6Launcher {
                     _chkF9IncludeSave.IsChecked = _f9ReproRecord && _f9ReproIncludeSave;
                     _chkF9IncludeSave.IsEnabled = !_busy && _f9ReproRecord;
                 }
+                if (_chkExtNgxEnabled != null) _chkExtNgxEnabled.IsChecked = _allowExternalNgx;
+                if (_chkExtNgxAutoSelect != null) {
+                    _chkExtNgxAutoSelect.IsChecked = _allowExternalNgx && _autoSelectExternalNgx;
+                    _chkExtNgxAutoSelect.IsEnabled = !_busy && _allowExternalNgx;
+                }
                 if (_chkSpaceSaving != null) _chkSpaceSaving.IsChecked = _spaceSavingInstall;
                 if (_chkRoReuse != null) _chkRoReuse.IsChecked = _roReuseInstall;
                 if (_chkAutoBackupSaves != null) _chkAutoBackupSaves.IsChecked = _autoBackupSaves;
@@ -4242,6 +4293,7 @@ namespace GTA6Launcher {
                 ApplyLanguageToUi();
             } else {
                 RefreshHomeTelemetryStrip();
+                RefreshExtNgxUi();
             }
         }
 
@@ -4297,7 +4349,9 @@ namespace GTA6Launcher {
                 CustomSaveDir = _customSaveDir,
                 CrashDiagMode = _crashDiagMode,
                 F9ReproRecord = _f9ReproRecord,
-                F9ReproIncludeSave = _f9ReproRecord && _f9ReproIncludeSave
+                F9ReproIncludeSave = _f9ReproRecord && _f9ReproIncludeSave,
+                AllowExternalNgx = _allowExternalNgx,
+                AutoSelectExternalNgx = _allowExternalNgx && _autoSelectExternalNgx
             };
             string body = FormatLauncherPrefsStatic(p);
             try {
@@ -4427,6 +4481,51 @@ namespace GTA6Launcher {
             SaveLauncherPrefs();
         }
 
+        private void OnExtNgxUiChanged(object sender, EventArgs e) {
+            if (_loadingKbmPrefs) return;
+            _allowExternalNgx = (_chkExtNgxEnabled != null && _chkExtNgxEnabled.IsChecked == true);
+            if (!_allowExternalNgx) {
+                _autoSelectExternalNgx = false;
+            } else {
+                _autoSelectExternalNgx = (_chkExtNgxAutoSelect != null && _chkExtNgxAutoSelect.IsChecked == true);
+            }
+            SaveLauncherPrefs();
+            RefreshExtNgxUi();
+        }
+
+        private void OnModalExtNgxUiChanged(object sender, EventArgs e) {
+            if (_loadingKbmPrefs) return;
+            _allowExternalNgx = (_chkModalExtNgxEnabled != null && _chkModalExtNgxEnabled.IsChecked == true);
+            if (!_allowExternalNgx) {
+                _autoSelectExternalNgx = false;
+            } else {
+                _autoSelectExternalNgx = (_chkModalExtNgxAutoSelect != null && _chkModalExtNgxAutoSelect.IsChecked == true);
+            }
+            SaveLauncherPrefs();
+            RefreshExtNgxUi();
+        }
+
+        internal bool AllowExternalNgxValue { get { return _allowExternalNgx; } }
+        internal bool AutoSelectExternalNgxValue { get { return _allowExternalNgx && _autoSelectExternalNgx; } }
+
+        internal void SetExternalNgxForTest(bool allow, bool autoSelect) {
+            _allowExternalNgx = allow;
+            _autoSelectExternalNgx = allow && autoSelect;
+            bool prev = _loadingKbmPrefs;
+            _loadingKbmPrefs = true;
+            try {
+                if (_chkExtNgxEnabled != null) _chkExtNgxEnabled.IsChecked = _allowExternalNgx;
+                if (_chkExtNgxAutoSelect != null) {
+                    _chkExtNgxAutoSelect.IsChecked = _autoSelectExternalNgx;
+                    _chkExtNgxAutoSelect.IsEnabled = !_busy && _allowExternalNgx;
+                }
+            } finally {
+                _loadingKbmPrefs = prev;
+            }
+            SaveLauncherPrefs();
+            RefreshExtNgxUi();
+        }
+
         internal bool RoReuseValue { get { return _roReuseInstall; } }
 
         internal void SetRoReuseForTest(bool enabled) {
@@ -4441,7 +4540,7 @@ namespace GTA6Launcher {
         }
 
         private void OnRoRevertClicked(object sender, RoutedEventArgs e) {
-            if (_busy || string.IsNullOrEmpty(_assetsDir) || string.IsNullOrEmpty(_buildDir)) return;
+            if (_busy || _shrinkRunning || string.IsNullOrEmpty(_assetsDir) || string.IsNullOrEmpty(_buildDir)) return;
             RoReuseManifestData man;
             string manErr;
             if (!TryReadRoReuseManifestStatic(_buildDir, out man, out manErr) ||
@@ -4449,26 +4548,44 @@ namespace GTA6Launcher {
                 RefreshUiState();
                 return;
             }
-            int missingCount = 0;
+            int missingReusedCount = 0;
+            int missingOvlCount = 0;
             long missingBytes = 0;
             foreach (var ent in man.Entries) {
-                if (!string.Equals(ent.Backing, RoReuseBackingSource, StringComparison.OrdinalIgnoreCase)) continue;
                 string dst = Path.Combine(_assetsDir, ent.RelPath.Replace('/', '\\'));
-                if (!File.Exists(dst) || new FileInfo(dst).Length != ent.Bytes) {
-                    missingCount++;
-                    missingBytes += ent.Bytes;
+                if (string.Equals(ent.Backing, RoReuseBackingSource, StringComparison.OrdinalIgnoreCase)) {
+                    if (!File.Exists(dst) || new FileInfo(dst).Length != ent.Bytes) {
+                        missingReusedCount++;
+                        missingBytes += ent.Bytes;
+                    }
+                } else if (string.Equals(ent.Backing, RoReuseBackingOverlay, StringComparison.OrdinalIgnoreCase)) {
+                    string ovl = dst + ".pc_ovl";
+                    if (File.Exists(ovl) && !File.Exists(dst)) {
+                        missingOvlCount++;
+                        string ovlRel, ovlSha, ovlErr;
+                        long ovlVirt, ovlBase;
+                        if (TryReadPcOvlHeaderStatic(ovl, out ovlRel, out ovlVirt, out ovlBase, out ovlSha, out ovlErr) && ovlVirt > 0) {
+                            missingBytes += ovlVirt;
+                        } else {
+                            missingBytes += ent.Bytes + (ent.Bytes / 8);
+                        }
+                    }
                 }
             }
             long needTotal = missingBytes + DiskSpaceBudgeter.RevertRoReuseSafetyBytes;
+            string confirmBody = missingOvlCount > 0
+                ? LauncherStrings.F("msg.ro_revert.body_v2", missingReusedCount, missingOvlCount, missingBytes / (double)DiskSpaceBudgeter.GiB, needTotal / (double)DiskSpaceBudgeter.GiB)
+                : LauncherStrings.F("msg.ro_revert.body", missingReusedCount, missingBytes / (double)DiskSpaceBudgeter.GiB, needTotal / (double)DiskSpaceBudgeter.GiB);
             var ans = MessageBox.Show(
                 this,
-                LauncherStrings.F("msg.ro_revert.body", missingCount, missingBytes / (double)DiskSpaceBudgeter.GiB, needTotal / (double)DiskSpaceBudgeter.GiB),
+                confirmBody,
                 LauncherStrings.T("msg.ro_revert.title"),
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question,
                 MessageBoxResult.No);
             if (ans != MessageBoxResult.Yes) return;
 
+            string cookerExe = string.IsNullOrEmpty(_toolsDir) ? "" : Path.Combine(_toolsDir, "rpf9_cooker.exe");
             _busy = true;
             RefreshUiState();
             var th = new Thread(delegate() {
@@ -4478,7 +4595,10 @@ namespace GTA6Launcher {
                     true,
                     delegate(string p) { return GetAvailableTargetFreeBytesSafe(p); },
                     DiskSpaceBudgeter.RevertRoReuseSafetyBytes,
-                    AppendLog);
+                    AppendLog,
+                    null,
+                    cookerExe,
+                    null);
                 RunOnUi(delegate {
                     _busy = false;
                     if (res.Success) {
@@ -4489,9 +4609,12 @@ namespace GTA6Launcher {
                             try { _chkRoReuse.IsChecked = false; } finally { _loadingKbmPrefs = prev; }
                         }
                         SaveLauncherPrefs();
+                        string doneMsg = res.ExpandedOverlayFiles > 0
+                            ? LauncherStrings.F("msg.ro_revert.done_v2", res.CopiedFiles, res.ExpandedOverlayFiles, (res.CopiedBytes + res.ExpandedOverlayBytes) / (double)DiskSpaceBudgeter.GiB)
+                            : LauncherStrings.F("msg.ro_revert.done", res.CopiedFiles, res.CopiedBytes / (double)DiskSpaceBudgeter.GiB);
                         MessageBox.Show(
                             this,
-                            LauncherStrings.F("msg.ro_revert.done", res.CopiedFiles, res.CopiedBytes / (double)DiskSpaceBudgeter.GiB),
+                            doneMsg,
                             LauncherStrings.T("msg.ro_revert.title"),
                             MessageBoxButton.OK,
                             MessageBoxImage.Information);
@@ -4500,6 +4623,189 @@ namespace GTA6Launcher {
                     }
                     RefreshDiskSpace();
                     RefreshUiState();
+                    if (IsShrinkModalOpen) RefreshShrinkModalScanAndUi();
+                });
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private volatile bool _shrinkRunning;
+        private volatile bool _shrinkCancelRequested;
+        private ShrinkScanSummary _lastShrinkScan;
+
+        private void OnOpenShrinkModalClicked(object sender, RoutedEventArgs e) {
+            if (_busy && !_shrinkRunning) {
+                MessageBox.Show(this, LauncherStrings.T("modal.shrink.err_busy"), LauncherStrings.T("modal.shrink.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_assetsDir) || string.IsNullOrEmpty(_buildDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("modal.shrink.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            RefreshShrinkModalScanAndUi();
+            SetShrinkModalVisible(true, true);
+        }
+
+        private void RefreshShrinkModalScanAndUi() {
+            if (string.IsNullOrEmpty(_assetsDir) || string.IsNullOrEmpty(_buildDir)) return;
+            string hintSrc = _txtSource != null ? (_txtSource.Text ?? "").Trim() : "";
+            _lastShrinkScan = ScanExistingInstallShrinkStatic(_assetsDir, _buildDir, hintSrc);
+            ApplyShrinkScanToModalUi(_lastShrinkScan, true);
+        }
+
+        private void OnShrinkBrowseSourceClicked(object sender, RoutedEventArgs e) {
+            if (_shrinkRunning) return;
+            using (var dlg = new WinForms.FolderBrowserDialog()) {
+                dlg.Description = LauncherStrings.T("modal.shrink.browse_dlg");
+                dlg.ShowNewFolderButton = false;
+                string cur = _txtShrinkSource != null ? (_txtShrinkSource.Text ?? "").Trim() : "";
+                if (!string.IsNullOrEmpty(cur) && Directory.Exists(cur)) {
+                    dlg.SelectedPath = cur;
+                }
+                if (dlg.ShowDialog(new WpfOwnerWindow(this)) == WinForms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath)) {
+                    if (_txtShrinkSource != null) _txtShrinkSource.Text = dlg.SelectedPath;
+                    UpdateShrinkModalEstimatesOnly();
+                }
+            }
+        }
+
+        private void OnShrinkOptionToggled(object sender, RoutedEventArgs e) {
+            if (_shrinkRunning) return;
+            UpdateShrinkModalEstimatesOnly();
+        }
+
+        private void OnShrinkCancelClicked(object sender, RoutedEventArgs e) {
+            if (!_shrinkRunning) {
+                SetShrinkModalVisible(false, true);
+                return;
+            }
+            _shrinkCancelRequested = true;
+            if (_btnShrinkStop != null) _btnShrinkStop.IsEnabled = false;
+            if (_lblShrinkProgress != null) _lblShrinkProgress.Text = LauncherStrings.T("modal.shrink.status_canceling");
+        }
+
+        private void OnShrinkModalRevertClicked(object sender, RoutedEventArgs e) {
+            if (_shrinkRunning || _busy) return;
+            OnRoRevertClicked(sender, e);
+        }
+
+        private void OnShrinkStartClicked(object sender, RoutedEventArgs e) {
+            if (_shrinkRunning || _busy) return;
+            if (!_outputValid || string.IsNullOrEmpty(_assetsDir) || string.IsNullOrEmpty(_buildDir)) return;
+            if (_lastShrinkScan == null) RefreshShrinkModalScanAndUi();
+            var scan = _lastShrinkScan;
+
+            bool optRecomp = (_chkShrinkRecomp != null && _chkShrinkRecomp.IsChecked == true);
+            bool optRo = (_chkShrinkRoReuse != null && _chkShrinkRoReuse.IsChecked == true);
+            bool optL12 = optRo && (_chkShrinkL12 != null && _chkShrinkL12.IsChecked == true);
+
+            bool doG6rg = optRecomp && scan.G6rgV1Count > 0;
+            bool doTtpf = optRecomp && scan.TtpfZlibCount > 0;
+            bool doRo14 = optRo && scan.Reused14LocalCount > 0;
+            bool doOvl = optRo && scan.Overlaid6LocalCount > 0;
+            bool doL12 = optL12 && doOvl;
+
+            if (!doG6rg && !doTtpf && !doRo14 && !doOvl) {
+                MessageBox.Show(this, LauncherStrings.T("modal.shrink.err_no_option"), LauncherStrings.T("modal.shrink.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            string srcRo = _txtShrinkSource != null ? (_txtShrinkSource.Text ?? "").Trim() : "";
+            if ((doRo14 || doOvl) && (string.IsNullOrWhiteSpace(srcRo) || !Directory.Exists(srcRo))) {
+                MessageBox.Show(this, LauncherStrings.T("modal.shrink.err_need_source"), LauncherStrings.T("modal.shrink.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            long estBytes = 0;
+            var tags = new List<string>();
+            if (doG6rg || doTtpf) {
+                if (doG6rg) estBytes += scan.G6rgEstSaveBytes;
+                if (doTtpf) estBytes += scan.TtpfEstSaveBytes;
+                tags.Add(LauncherStrings.T("modal.shrink.tag_recomp"));
+            }
+            if (doRo14 || doOvl) {
+                if (doRo14) estBytes += scan.Reused14LocalBytes;
+                if (doOvl) estBytes += scan.Overlaid6EstSaveBytes;
+                tags.Add(LauncherStrings.T("modal.shrink.tag_ro"));
+            }
+            if (doL12) {
+                estBytes += scan.Overlaid6L12ExtraSaveBytes;
+                tags.Add(LauncherStrings.T("modal.shrink.tag_l12"));
+            }
+
+            var confirm = MessageBox.Show(
+                this,
+                LauncherStrings.F("modal.shrink.confirm_body", estBytes / (double)DiskSpaceBudgeter.GiB, string.Join(" + ", tags.ToArray())),
+                LauncherStrings.T("modal.shrink.confirm_title"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.Yes);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            var opt = new ShrinkOptions {
+                ShrinkG6rg = doG6rg,
+                ShrinkTtpf = doTtpf,
+                EnableRoReuse14 = doRo14,
+                ShrinkOverlaysB1 = doOvl,
+                HighDeflateL12 = doL12,
+                SourceRoDir = srcRo,
+                Rpf9CookerExe = string.IsNullOrEmpty(_toolsDir) ? "" : Path.Combine(_toolsDir, "rpf9_cooker.exe"),
+                Threads = Math.Max(4, Math.Min(12, Environment.ProcessorCount))
+            };
+
+            _busy = true;
+            _shrinkRunning = true;
+            _shrinkCancelRequested = false;
+            RefreshUiState();
+            SetShrinkModalRunningState(true, 0.0, LauncherStrings.T("modal.shrink.status_idle"));
+
+            var th = new Thread(delegate() {
+                ShrinkRunResult res = ExecuteExistingInstallShrinkStatic(
+                    _assetsDir,
+                    _buildDir,
+                    opt,
+                    delegate { return _shrinkCancelRequested; },
+                    delegate(double frac, string msg) {
+                        RunOnUi(delegate { SetShrinkModalRunningState(true, frac, msg); });
+                    },
+                    AppendLog);
+                RunOnUi(delegate {
+                    _shrinkRunning = false;
+                    _busy = false;
+                    SetShrinkModalRunningState(false, res.Success ? 1.0 : 0.0, "");
+                    RefreshShrinkModalScanAndUi();
+                    RefreshDiskSpace();
+                    RefreshUiState();
+                    if (res.Success) {
+                        MessageBox.Show(
+                            this,
+                            LauncherStrings.F("modal.shrink.done_body",
+                                res.BytesBefore / (double)DiskSpaceBudgeter.GiB,
+                                res.BytesAfter / (double)DiskSpaceBudgeter.GiB,
+                                res.NetSavedBytes / (double)DiskSpaceBudgeter.GiB,
+                                res.Reused14FreedFiles,
+                                res.G6rgConvertedFiles,
+                                res.TtpfConvertedFiles,
+                                res.OverlayConvertedFiles),
+                            LauncherStrings.T("modal.shrink.done_title"),
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                    } else if (res.Canceled) {
+                        MessageBox.Show(
+                            this,
+                            LauncherStrings.F("modal.shrink.canceled_body", res.NetSavedBytes / (double)DiskSpaceBudgeter.GiB),
+                            LauncherStrings.T("modal.shrink.title"),
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                    } else {
+                        MessageBox.Show(
+                            this,
+                            LauncherStrings.F("modal.shrink.fail_body", res.Error),
+                            LauncherStrings.T("modal.shrink.title"),
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                    }
                 });
             });
             th.IsBackground = true;
@@ -5883,15 +6189,25 @@ namespace GTA6Launcher {
         }
 
         // =========================================================================
-        // Round 4: Opt-In NTFS Read-Only Source Reuse (Default OFF, New Installs Only)
+        // Round 4 + Disk-AB v2: Opt-In NTFS Read-Only Source Reuse & Extent Overlay (Default OFF)
         // =========================================================================
         internal const string RoReuseSchemaV1 = "ro_reuse_v1";
+        internal const string RoReuseSchemaV2 = "ro_reuse_v2";
         internal const string RoReuseExpectedBuild = "1.0.2.1";
         internal const string RoReuseModeActive = "restricted_ro_reuse";
         internal const string RoReuseModeIndependent = "independent_default";
         internal const string RoReuseBackingSource = "reused_from_source";
+        internal const string RoReuseBackingOverlay = "extent_overlay";
         internal const string RoReuseBackingLocal = "local_pc_copy";
         internal const string RoReuseManifestFileName = "ro_reuse_manifest.tsv";
+
+        internal sealed class RoReuseSpecEntry {
+            public string RelPath = "";
+            public long Bytes;
+            public string Sha256 = "";
+            public double EstOverlaySaveRatio;
+            public double EstL12ExtraRatio;
+        }
 
         /// Exact 14 unmodified original RSA-2048 RPF9 archives eligible for opt-in read-only reuse
         /// (`61,739,042,064 B` = `57.499 GiB`). All cooked packs & the 7 tiny metadata files stay local.
@@ -5911,6 +6227,107 @@ namespace GTA6Launcher {
             { "appdata0.rpf", 8880L },
             { "pack/story000_bvh4/story000_bvh4.rpf", 5632L }
         };
+
+        internal static readonly RoReuseSpecEntry[] RoReuseAllowlisted14Specs = new[] {
+            new RoReuseSpecEntry { RelPath = "audio.rpf", Bytes = 28543454672L, Sha256 = "883581135f2fb0ba7ec5068da6f89363951400d4d3f9c0b99c06ac7eef24134a" },
+            new RoReuseSpecEntry { RelPath = "movies.rpf", Bytes = 8832481776L, Sha256 = "a0647c0325333dd42b25b00d85ee9b3915a55ce99127b97ef00662ef4866cba4" },
+            new RoReuseSpecEntry { RelPath = "pack/core_bvh4/core_bvh4.rpf", Bytes = 8297921520L, Sha256 = "a316887568569127e4ebb0053de11b9cefa4305ce6199fb85b5acc62bfa2ff5a" },
+            new RoReuseSpecEntry { RelPath = "navmeshes.rpf", Bytes = 6707512496L, Sha256 = "30f8d4ebc0fd1d9f786cd50627a7bd3bd537288707606a18815a6440da8e3109" },
+            new RoReuseSpecEntry { RelPath = "packs.rpf", Bytes = 4798213264L, Sha256 = "ed6c55c60112704f7e551cfbb2446f7f069bfd7caa1c257bc427595cf7434651" },
+            new RoReuseSpecEntry { RelPath = "anim.rpf", Bytes = 4407626384L, Sha256 = "7f5c53162ab66a8915dfc95ddf22aad9055635b6ddd3cffc40f431e24ea1c189" },
+            new RoReuseSpecEntry { RelPath = "pack/story000/story000_script.rpf", Bytes = 78023728L, Sha256 = "fb30232fd94ccfdb2b85bb8deae860b7c449348f2b4a8c38d9395de1ad00b8fb" },
+            new RoReuseSpecEntry { RelPath = "pack/shared_minigame000_bvh4/shared_minigame000_bvh4.rpf", Bytes = 61987040L, Sha256 = "9525a81d18b922ba5859643883d466f08442f779b7c92a7eaaefde3766292a96" },
+            new RoReuseSpecEntry { RelPath = "common.rpf", Bytes = 6642192L, Sha256 = "31dc6aa5394dd8cd3c83b90c9661f37325f22851cc6d5d7150e11041c7618ced" },
+            new RoReuseSpecEntry { RelPath = "script.rpf", Bytes = 4358960L, Sha256 = "c4d7e75f867c8527eee75135cd400e22f7c770c159c6bc2c3f80ec0f6e6a8dbb" },
+            new RoReuseSpecEntry { RelPath = "pack/core_restofworld001/core_restofworld001.rpf", Bytes = 791984L, Sha256 = "6eb47c010bb6bf69f50d69675e50415d345468f3a1193fdf7ab4e54a4d7d6c56" },
+            new RoReuseSpecEntry { RelPath = "pack/core_licenses/core_licenses_data.rpf", Bytes = 13536L, Sha256 = "6ca2574aa699b4583f110c6b3e3ae605a6a0ca8c36d65769f76e3beb58e93751" },
+            new RoReuseSpecEntry { RelPath = "appdata0.rpf", Bytes = 8880L, Sha256 = "d9d4d2ddcd23e73a8862fbb5d5b53ca259e454f90319910d88f3a5c8da212535" },
+            new RoReuseSpecEntry { RelPath = "pack/story000_bvh4/story000_bvh4.rpf", Bytes = 5632L, Sha256 = "b9f86219f835c769ca86274f933ab35423af45dad33f130d5c5e4727450ffd24" }
+        };
+
+        /// Exact 6 cooked PC RPF9 archives eligible for G6OV v1 `.pc_ovl` read-only extent overlay
+        /// (ordered smallest-first so tight-space disks gain free space immediately).
+        internal static readonly RoReuseSpecEntry[] RoReuseOverlaid6Specs = new[] {
+            new RoReuseSpecEntry { RelPath = "pack/story000_restofworld/story000_restofworld.rpf", Bytes = 198354992L, Sha256 = "f972251e4369d634419e33d2b2b6196f310e70af521dd0c9f00025d0c1c0e6ca", EstOverlaySaveRatio = 0.114, EstL12ExtraRatio = 0.14 },
+            new RoReuseSpecEntry { RelPath = "data.rpf", Bytes = 481544304L, Sha256 = "e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c", EstOverlaySaveRatio = 0.717, EstL12ExtraRatio = 0.04 },
+            new RoReuseSpecEntry { RelPath = "pack/shared_minigame000/shared_minigame000.rpf", Bytes = 810581008L, Sha256 = "badd8f4b3a4e65bc492d2933d0c82239653467317c606c483e616979a5ec5967", EstOverlaySaveRatio = 0.535, EstL12ExtraRatio = 0.07 },
+            new RoReuseSpecEntry { RelPath = "pack/core_restofworld/core_restofworld.rpf", Bytes = 1295760752L, Sha256 = "a28e53eee58e0b7541bee699ca0136d7a8402934984fe1d12d573905a24da5f0", EstOverlaySaveRatio = 0.137, EstL12ExtraRatio = 0.14 },
+            new RoReuseSpecEntry { RelPath = "pack/story000/story000.rpf", Bytes = 20022508672L, Sha256 = "4d7f87158a1be7e5e4f15ef195ddaa804be94d2ecaafaa9172150f7b6b8abf94", EstOverlaySaveRatio = 0.962, EstL12ExtraRatio = 0.006 },
+            new RoReuseSpecEntry { RelPath = "levels.rpf", Bytes = 76155065056L, Sha256 = "9d1b1bd70659a32dc6259fc890dbc3e167dd3f9253f41000a3c9aa7c17539c47", EstOverlaySaveRatio = 0.240, EstL12ExtraRatio = 0.138 }
+        };
+
+        internal static bool IsAllowlistedOverlaidRpf9Static(string relPath) {
+            string norm;
+            if (!IsSafeRoRelPathStatic(relPath, out norm)) return false;
+            for (int i = 0; i < RoReuseOverlaid6Specs.Length; i++) {
+                if (string.Equals(RoReuseOverlaid6Specs[i].RelPath, norm, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        /// Reads & validates the 128-byte G6OV v1 header + rel_path strictly read-only.
+        internal static bool TryReadPcOvlHeaderStatic(
+            string ovlPath,
+            out string relPath,
+            out long virtualSize,
+            out long baseExpectedSize,
+            out string baseSha256,
+            out string error)
+        {
+            relPath = "";
+            virtualSize = 0;
+            baseExpectedSize = 0;
+            baseSha256 = "";
+            error = "";
+            if (string.IsNullOrWhiteSpace(ovlPath) || !File.Exists(ovlPath)) {
+                error = "missing .pc_ovl file";
+                return false;
+            }
+            try {
+                using (var fs = new FileStream(ovlPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                    if (fs.Length < 128) {
+                        error = ".pc_ovl header truncated";
+                        return false;
+                    }
+                    byte[] hdr = new byte[128];
+                    if (fs.Read(hdr, 0, 128) != 128) {
+                        error = "cannot read .pc_ovl header";
+                        return false;
+                    }
+                    if (hdr[0] != 0x47 || hdr[1] != 0x36 || hdr[2] != 0x4F || hdr[3] != 0x56) {
+                        error = "invalid G6OV magic";
+                        return false;
+                    }
+                    uint ver = BitConverter.ToUInt32(hdr, 4);
+                    uint extCnt = BitConverter.ToUInt32(hdr, 8);
+                    uint relLen = BitConverter.ToUInt32(hdr, 12);
+                    if (ver != 1u || extCnt == 0u || relLen == 0u || relLen > 1024u) {
+                        error = "unsupported G6OV version or metadata length";
+                        return false;
+                    }
+                    virtualSize = (long)BitConverter.ToUInt64(hdr, 0x10);
+                    baseExpectedSize = (long)BitConverter.ToUInt64(hdr, 0x18);
+                    long deltaFileSize = (long)BitConverter.ToUInt64(hdr, 0x50);
+                    if (virtualSize <= 0 || baseExpectedSize <= 0 || deltaFileSize != fs.Length) {
+                        error = "G6OV size header mismatch";
+                        return false;
+                    }
+                    var sb = new StringBuilder(64);
+                    for (int i = 0; i < 32; i++) sb.Append(hdr[0x20 + i].ToString("x2", CultureInfo.InvariantCulture));
+                    baseSha256 = sb.ToString();
+                    byte[] relBuf = new byte[relLen];
+                    if (fs.Read(relBuf, 0, (int)relLen) != (int)relLen) {
+                        error = "truncated G6OV rel_path";
+                        return false;
+                    }
+                    relPath = Encoding.UTF8.GetString(relBuf);
+                    return true;
+                }
+            } catch (Exception ex) {
+                error = ex.Message;
+                return false;
+            }
+        }
 
         /// Audit counters proving strictly zero write/delete requests are ever issued against source_dir.
         internal static long RoReuseSourceReadOps = 0;
@@ -5936,6 +6353,8 @@ namespace GTA6Launcher {
             public bool Success;
             public int CopiedFiles;
             public long CopiedBytes;
+            public int ExpandedOverlayFiles;
+            public long ExpandedOverlayBytes;
             public string Error = "";
         }
 
@@ -6085,6 +6504,20 @@ namespace GTA6Launcher {
             out string verifiedFullPath,
             out string error)
         {
+            return VerifySourceFileStrictlyReadOnlyCoreStatic(
+                srcRoot, relPath, expectedBytes, expectedSha256, verifySha256, false, out verifiedFullPath, out error);
+        }
+
+        internal static bool VerifySourceFileStrictlyReadOnlyCoreStatic(
+            string srcRoot,
+            string relPath,
+            long expectedBytes,
+            string expectedSha256,
+            bool verifySha256,
+            bool allowOverlaidOriginal,
+            out string verifiedFullPath,
+            out string error)
+        {
             verifiedFullPath = "";
             error = "";
             string relNorm;
@@ -6092,8 +6525,9 @@ namespace GTA6Launcher {
                 error = "unsafe relative path: " + (relPath ?? "");
                 return false;
             }
-            if (!IsAllowlistedOriginalRpf9Static(relNorm)) {
-                error = "file is not in the 14-RPF9 read-only reuse allowlist: " + relNorm;
+            bool allowed = IsAllowlistedOriginalRpf9Static(relNorm) || (allowOverlaidOriginal && IsAllowlistedOverlaidRpf9Static(relNorm));
+            if (!allowed) {
+                error = "file is not in the read-only reuse allowlist: " + relNorm;
                 return false;
             }
             string srcDos, srcGuid;
@@ -6194,8 +6628,15 @@ namespace GTA6Launcher {
             sorted.Sort(delegate(RoReuseManifestEntry a, RoReuseManifestEntry b) {
                 return StringComparer.OrdinalIgnoreCase.Compare(a.RelPath ?? "", b.RelPath ?? "");
             });
+            bool hasOverlay = false;
+            for (int i = 0; i < sorted.Count; i++) {
+                if (string.Equals((sorted[i].Backing ?? "").Trim(), RoReuseBackingOverlay, StringComparison.OrdinalIgnoreCase)) {
+                    hasOverlay = true;
+                    break;
+                }
+            }
             var sb = new StringBuilder();
-            sb.AppendFormat(CultureInfo.InvariantCulture, "# schema={0}\n", RoReuseSchemaV1);
+            sb.AppendFormat(CultureInfo.InvariantCulture, "# schema={0}\n", hasOverlay ? RoReuseSchemaV2 : RoReuseSchemaV1);
             sb.AppendFormat(CultureInfo.InvariantCulture, "# game_build={0}\n", string.IsNullOrWhiteSpace(gameBuild) ? RoReuseExpectedBuild : gameBuild.Trim());
             sb.AppendFormat(CultureInfo.InvariantCulture, "# mode={0}\n", mode ?? RoReuseModeIndependent);
             sb.AppendFormat(CultureInfo.InvariantCulture, "# source_root={0}\n", sourceRoot ?? "");
@@ -6268,12 +6709,16 @@ namespace GTA6Launcher {
                     return false;
                 }
                 string backing = cols[3].Trim().ToLowerInvariant();
-                if (backing != RoReuseBackingSource && backing != RoReuseBackingLocal) {
+                if (backing != RoReuseBackingSource && backing != RoReuseBackingLocal && backing != RoReuseBackingOverlay) {
                     error = "unknown manifest backing at line " + (i + 1);
                     return false;
                 }
                 if (backing == RoReuseBackingSource && !IsAllowlistedOriginalRpf9Static(relNorm)) {
                     error = "non-allowlisted file in reused_from_source manifest: " + relNorm;
+                    return false;
+                }
+                if (backing == RoReuseBackingOverlay && !IsAllowlistedOverlaidRpf9Static(relNorm)) {
+                    error = "non-allowlisted file in extent_overlay manifest: " + relNorm;
                     return false;
                 }
                 if (!seen.Add(relNorm)) {
@@ -6287,9 +6732,18 @@ namespace GTA6Launcher {
                     Backing = backing
                 });
             }
-            if (!string.Equals(m.Schema, RoReuseSchemaV1, StringComparison.Ordinal)) {
+            if (!string.Equals(m.Schema, RoReuseSchemaV1, StringComparison.Ordinal) &&
+                !string.Equals(m.Schema, RoReuseSchemaV2, StringComparison.Ordinal)) {
                 error = "unsupported manifest schema: " + m.Schema;
                 return false;
+            }
+            if (string.Equals(m.Schema, RoReuseSchemaV1, StringComparison.Ordinal)) {
+                for (int i = 0; i < m.Entries.Count; i++) {
+                    if (string.Equals(m.Entries[i].Backing, RoReuseBackingOverlay, StringComparison.Ordinal)) {
+                        error = "backing=extent_overlay requires schema=ro_reuse_v2";
+                        return false;
+                    }
+                }
             }
             if (!string.Equals(m.GameBuild, RoReuseExpectedBuild, StringComparison.Ordinal)) {
                 error = "manifest game_build mismatch: " + m.GameBuild + " != " + RoReuseExpectedBuild;
@@ -6365,15 +6819,36 @@ namespace GTA6Launcher {
                 return false;
             }
             int reusedCount = 0;
+            int overlaidCount = 0;
             foreach (var ent in man.Entries) {
-                if (!string.Equals(ent.Backing, RoReuseBackingSource, StringComparison.Ordinal)) continue;
-                string vPath;
-                if (!VerifySourceFileStrictlyReadOnlyStatic(canonSrc, ent.RelPath, ent.Bytes, ent.Sha256, true, out vPath, out error)) {
-                    return false;
+                if (string.Equals(ent.Backing, RoReuseBackingSource, StringComparison.Ordinal)) {
+                    string vPath;
+                    if (!VerifySourceFileStrictlyReadOnlyStatic(canonSrc, ent.RelPath, ent.Bytes, ent.Sha256, true, out vPath, out error)) {
+                        return false;
+                    }
+                    reusedCount++;
+                } else if (string.Equals(ent.Backing, RoReuseBackingOverlay, StringComparison.Ordinal)) {
+                    string vPath;
+                    if (!VerifySourceFileStrictlyReadOnlyCoreStatic(canonSrc, ent.RelPath, ent.Bytes, ent.Sha256, false, true, out vPath, out error)) {
+                        return false;
+                    }
+                    string ovlPath = Path.Combine(assetsDir, ent.RelPath.Replace('/', '\\') + ".pc_ovl");
+                    string ovlRel, ovlSha, ovlErr;
+                    long ovlVirt, ovlBase;
+                    if (!TryReadPcOvlHeaderStatic(ovlPath, out ovlRel, out ovlVirt, out ovlBase, out ovlSha, out ovlErr)) {
+                        error = "overlay validation failed for " + ent.RelPath + ": " + ovlErr;
+                        return false;
+                    }
+                    if (!string.Equals(ovlRel, ent.RelPath, StringComparison.OrdinalIgnoreCase) ||
+                        ovlBase != ent.Bytes ||
+                        !string.Equals(ovlSha, ent.Sha256, StringComparison.OrdinalIgnoreCase)) {
+                        error = "overlay header metadata mismatches manifest for " + ent.RelPath;
+                        return false;
+                    }
+                    overlaidCount++;
                 }
-                reusedCount++;
             }
-            if (reusedCount == 0) {
+            if (reusedCount == 0 && overlaidCount == 0) {
                 return true;
             }
 
@@ -6410,6 +6885,21 @@ namespace GTA6Launcher {
             Action<string> logFn,
             Func<string, bool> faultHookBeforePublish = null)
         {
+            return RevertRoReuseToIndependentStatic(
+                assetsDir, buildDir, userExplicitlyConfirmed, freeBytesProvider, safetyMarginBytes, logFn, faultHookBeforePublish, null, null);
+        }
+
+        internal static RoReuseRevertResult RevertRoReuseToIndependentStatic(
+            string assetsDir,
+            string buildDir,
+            bool userExplicitlyConfirmed,
+            Func<string, long> freeBytesProvider,
+            long safetyMarginBytes,
+            Action<string> logFn,
+            Func<string, bool> faultHookBeforePublish,
+            string rpf9CookerExe,
+            string origExePath)
+        {
             var res = new RoReuseRevertResult();
             if (!userExplicitlyConfirmed) {
                 res.Error = "explicit user confirmation is required before reverting to independent mode";
@@ -6432,28 +6922,55 @@ namespace GTA6Launcher {
                 return res;
             }
 
-            // Pre-verify ALL reused source files strictly read-only AND compute exact free space needed BEFORE writing 1 byte!
+            // Pre-verify ALL reused source files AND overlaid base files strictly read-only AND compute exact free space needed BEFORE writing 1 byte!
             var toCopy = new List<RoReuseManifestEntry>();
+            var toExpandOvl = new List<RoReuseManifestEntry>();
+            var ovlVirtSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             long missingBytes = 0;
             foreach (var ent in man.Entries) {
-                if (!string.Equals(ent.Backing, RoReuseBackingSource, StringComparison.Ordinal)) continue;
-                string vPath;
-                if (!VerifySourceFileStrictlyReadOnlyStatic(canonSrc, ent.RelPath, ent.Bytes, ent.Sha256, true, out vPath, out err)) {
-                    res.Error = err;
-                    return res;
-                }
-                string dst = Path.Combine(assetsDir, ent.RelPath.Replace('/', '\\'));
-                bool alreadyLocalOk = false;
-                if (File.Exists(dst) && new FileInfo(dst).Length == ent.Bytes) {
-                    string localSha = ComputeFileSha256(dst, null);
-                    if (string.Equals(localSha, ent.Sha256, StringComparison.OrdinalIgnoreCase)) {
-                        alreadyLocalOk = true;
+                if (string.Equals(ent.Backing, RoReuseBackingSource, StringComparison.Ordinal)) {
+                    string vPath;
+                    if (!VerifySourceFileStrictlyReadOnlyStatic(canonSrc, ent.RelPath, ent.Bytes, ent.Sha256, true, out vPath, out err)) {
+                        res.Error = err;
+                        return res;
+                    }
+                    string dst = Path.Combine(assetsDir, ent.RelPath.Replace('/', '\\'));
+                    bool alreadyLocalOk = false;
+                    if (File.Exists(dst) && new FileInfo(dst).Length == ent.Bytes) {
+                        string localSha = ComputeFileSha256(dst, null);
+                        if (string.Equals(localSha, ent.Sha256, StringComparison.OrdinalIgnoreCase)) {
+                            alreadyLocalOk = true;
+                        }
+                    }
+                    if (!alreadyLocalOk) {
+                        toCopy.Add(ent);
+                        missingBytes += ent.Bytes;
+                    }
+                } else if (string.Equals(ent.Backing, RoReuseBackingOverlay, StringComparison.Ordinal)) {
+                    string vPath;
+                    if (!VerifySourceFileStrictlyReadOnlyCoreStatic(canonSrc, ent.RelPath, ent.Bytes, ent.Sha256, false, true, out vPath, out err)) {
+                        res.Error = err;
+                        return res;
+                    }
+                    string dst = Path.Combine(assetsDir, ent.RelPath.Replace('/', '\\'));
+                    string ovl = dst + ".pc_ovl";
+                    if (File.Exists(ovl) && !File.Exists(dst)) {
+                        string ovlRel, ovlSha, ovlErr;
+                        long ovlVirt, ovlBase;
+                        if (!TryReadPcOvlHeaderStatic(ovl, out ovlRel, out ovlVirt, out ovlBase, out ovlSha, out ovlErr)) {
+                            res.Error = "invalid .pc_ovl overlay " + ent.RelPath + ": " + ovlErr;
+                            return res;
+                        }
+                        toExpandOvl.Add(ent);
+                        ovlVirtSizes[ent.RelPath] = ovlVirt;
+                        missingBytes += ovlVirt;
                     }
                 }
-                if (!alreadyLocalOk) {
-                    toCopy.Add(ent);
-                    missingBytes += ent.Bytes;
-                }
+            }
+
+            if (toExpandOvl.Count > 0 && (string.IsNullOrWhiteSpace(rpf9CookerExe) || !File.Exists(rpf9CookerExe))) {
+                res.Error = "rpf9_cooker.exe is required to expand .pc_ovl overlays back to standalone files";
+                return res;
             }
 
             long needFree = missingBytes + Math.Max(0L, safetyMarginBytes);
@@ -6531,6 +7048,44 @@ namespace GTA6Launcher {
                         logFn(string.Format(CultureInfo.InvariantCulture,
                             "[RO_REUSE_REVERT] copied & verified {0} ({1:F2} MiB, links={2}, independent)",
                             ent.RelPath, copiedLen / (double)DiskSpaceBudgeter.MiB, dLinks));
+                    }
+                } catch (Exception ex) {
+                    try { if (File.Exists(tmpFull)) File.Delete(tmpFull); } catch { }
+                    res.Error = ex.Message;
+                    return res;
+                }
+            }
+
+            // Expand any `.pc_ovl` extent overlays back to full standalone cooked RPF9s via `rpf9_cooker expand-pc-ovl`.
+            string resolvedExe = ResolveOrigXboxExeStatic(canonSrc, origExePath);
+            foreach (var ent in toExpandOvl) {
+                string srcFull = Path.Combine(canonSrc, ent.RelPath.Replace('/', '\\'));
+                string dstFull = Path.Combine(assetsDir, ent.RelPath.Replace('/', '\\'));
+                string ovlFull = dstFull + ".pc_ovl";
+                string tmpFull = dstFull + ".expand_tmp";
+                Directory.CreateDirectory(Path.GetDirectoryName(dstFull));
+                if (File.Exists(tmpFull)) { try { File.Delete(tmpFull); } catch { } }
+                try {
+                    string exePrefix = !string.IsNullOrEmpty(resolvedExe) ? ("--exe " + Quote(resolvedExe) + " ") : "";
+                    string args = string.Format(CultureInfo.InvariantCulture,
+                        "{0}expand-pc-ovl {1} {2} {3} --verify-samples 500",
+                        exePrefix, Quote(ovlFull), Quote(srcFull), Quote(tmpFull));
+                    string runErr;
+                    if (!RunCookerChildSyncStatic(rpf9CookerExe, args, assetsDir, buildDir, null, logFn, out runErr)) {
+                        throw new IOException("expand-pc-ovl failed for " + ent.RelPath + ": " + runErr);
+                    }
+                    if (faultHookBeforePublish != null && faultHookBeforePublish(ent.RelPath)) {
+                        throw new IOException("simulated revert interruption before overlay publish: " + ent.RelPath);
+                    }
+                    long expandedLen = new FileInfo(tmpFull).Length;
+                    AtomicPublishWithRollbackStatic(tmpFull, dstFull);
+                    try { File.Delete(ovlFull); } catch { }
+                    res.ExpandedOverlayFiles++;
+                    res.ExpandedOverlayBytes += expandedLen;
+                    if (logFn != null) {
+                        logFn(string.Format(CultureInfo.InvariantCulture,
+                            "[RO_REUSE_REVERT] expanded & verified overlay {0} ({1:F2} GiB standalone)",
+                            ent.RelPath, expandedLen / (double)DiskSpaceBudgeter.GiB));
                     }
                 } catch (Exception ex) {
                     try { if (File.Exists(tmpFull)) File.Delete(tmpFull); } catch { }
@@ -6632,6 +7187,581 @@ namespace GTA6Launcher {
                 WriteRoReuseManifestAtomicStatic(buildDir, RoReuseModeActive, RoReuseExpectedBuild, canonSrc, assetsDir, manifestEntries);
             }
             return manifestEntries;
+        }
+
+        // =========================================================================
+        // Existing-Player Zero-Recook Lossless Disk Shrink Core (Zero CLI, Strictly RO Source)
+        // =========================================================================
+        internal sealed class ShrinkScanSummary {
+            public long CurrentAssetsBytes;
+            public long VolumeFreeBytes;
+            public int G6rgV1Count;
+            public long G6rgV1Bytes;
+            public long G6rgEstSaveBytes;
+            public int G6rgAlreadyV2Count;
+            public int TtpfZlibCount;
+            public long TtpfZlibBytes;
+            public long TtpfEstSaveBytes;
+            public int TtpfAlreadyZstdCount;
+            public int Reused14LocalCount;
+            public long Reused14LocalBytes;
+            public int Overlaid6LocalCount;
+            public long Overlaid6LocalBytes;
+            public long Overlaid6EstSaveBytes;
+            public long Overlaid6L12ExtraSaveBytes;
+            public int AlreadyOverlayCount;
+            public bool HasActiveRoReuse;
+            public string DetectedSourceRoDir = "";
+
+            public bool HasRecompWork { get { return G6rgV1Count > 0 || TtpfZlibCount > 0; } }
+            public bool HasRoWork { get { return Reused14LocalCount > 0 || Overlaid6LocalCount > 0; } }
+        }
+
+        internal sealed class ShrinkOptions {
+            public bool ShrinkG6rg;
+            public bool ShrinkTtpf;
+            public bool EnableRoReuse14;
+            public bool ShrinkOverlaysB1;
+            public bool HighDeflateL12;
+            public string SourceRoDir = "";
+            public string Rpf9CookerExe = "";
+            public string OrigExePath = "";
+            public int Threads = 0;
+            public int G6rgLevel = 19;
+            public int TtpfLevel = 15;
+        }
+
+        internal sealed class ShrinkRunResult {
+            public bool Success;
+            public bool Canceled;
+            public long BytesBefore;
+            public long BytesAfter;
+            public long NetSavedBytes;
+            public int Reused14FreedFiles;
+            public int G6rgConvertedFiles;
+            public int TtpfConvertedFiles;
+            public int OverlayConvertedFiles;
+            public string Error = "";
+        }
+
+        internal static uint GetG6rgVersionStatic(string path) {
+            try {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                    byte[] hdr = new byte[8];
+                    if (fs.Read(hdr, 0, 8) < 8) return 0u;
+                    if (hdr[0] != 0x47 || hdr[1] != 0x36 || hdr[2] != 0x52 || hdr[3] != 0x47) return 0u;
+                    return BitConverter.ToUInt32(hdr, 4);
+                }
+            } catch {
+                return 0u;
+            }
+        }
+
+        internal static uint GetTtpfG6t2FlagsStatic(string path) {
+            try {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                    int scanLen = (int)Math.Min(262144L, fs.Length);
+                    if (scanLen < 16) return 0u;
+                    byte[] buf = new byte[scanLen];
+                    int got = fs.Read(buf, 0, scanLen);
+                    for (int i = 0; i <= got - 16; i += 4) {
+                        if (buf[i] == 0x47 && buf[i + 1] == 0x36 && buf[i + 2] == 0x54 && buf[i + 3] == 0x32) {
+                            return BitConverter.ToUInt32(buf, i + 8);
+                        }
+                    }
+                    return 0u;
+                }
+            } catch {
+                return 0u;
+            }
+        }
+
+        internal static string ResolveOrigXboxExeStatic(string sourceRoDir, string explicitExePath) {
+            if (!string.IsNullOrWhiteSpace(explicitExePath) && File.Exists(explicitExePath)) {
+                return explicitExePath;
+            }
+            if (!string.IsNullOrWhiteSpace(sourceRoDir) && Directory.Exists(sourceRoDir)) {
+                string p1 = Path.Combine(sourceRoDir, "game_scarlett_master.exe.bak");
+                if (File.Exists(p1)) return p1;
+                string p2 = Path.Combine(sourceRoDir, "game_scarlett_master.exe");
+                if (File.Exists(p2)) return p2;
+            }
+            return "";
+        }
+
+        internal static long SumDirectoryFileBytesSafeStatic(string dir) {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return 0L;
+            long sum = 0L;
+            try {
+                foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)) {
+                    try { sum += new FileInfo(f).Length; } catch { }
+                }
+            } catch { }
+            return sum;
+        }
+
+        internal static bool RunCookerChildSyncStatic(
+            string cookerExe,
+            string arguments,
+            string assetsDir,
+            string buildDir,
+            Func<bool> isCanceled,
+            Action<string> logFn,
+            out string error)
+        {
+            error = "";
+            if (string.IsNullOrWhiteSpace(cookerExe) || !File.Exists(cookerExe)) {
+                error = "rpf9_cooker.exe not found: " + (cookerExe ?? "");
+                return false;
+            }
+            if (isCanceled != null && isCanceled()) {
+                error = "canceled";
+                return false;
+            }
+            var psi = CreateToolStartInfoStatic(cookerExe, arguments, Path.GetDirectoryName(cookerExe), assetsDir, buildDir, null);
+            var errLines = new List<string>();
+            var lineLock = new object();
+            using (var proc = new Process()) {
+                proc.StartInfo = psi;
+                proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev) {
+                    if (string.IsNullOrEmpty(ev.Data)) return;
+                    if (logFn != null) logFn("[SHRINK] " + ev.Data);
+                };
+                proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev) {
+                    if (string.IsNullOrEmpty(ev.Data)) return;
+                    lock (lineLock) {
+                        if (errLines.Count < 16) errLines.Add(ev.Data);
+                    }
+                    if (logFn != null) logFn("[SHRINK][ERR] " + ev.Data);
+                };
+                if (!proc.Start()) {
+                    error = "failed to launch rpf9_cooker.exe";
+                    return false;
+                }
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                while (!proc.WaitForExit(200)) {
+                    if (isCanceled != null && isCanceled()) {
+                        try { proc.Kill(); } catch { }
+                        try { proc.WaitForExit(3000); } catch { }
+                        error = "canceled";
+                        return false;
+                    }
+                }
+                proc.WaitForExit();
+                if (proc.ExitCode != 0) {
+                    string tail;
+                    lock (lineLock) { tail = string.Join(" | ", errLines.ToArray()); }
+                    error = string.Format(CultureInfo.InvariantCulture, "rpf9_cooker exited {0}: {1}", proc.ExitCode, tail);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        internal static ShrinkScanSummary ScanExistingInstallShrinkStatic(
+            string assetsDir,
+            string buildDir,
+            string hintSourceDir,
+            IList<RoReuseSpecEntry> customReused14 = null,
+            IList<RoReuseSpecEntry> customOverlaid6 = null)
+        {
+            var summary = new ShrinkScanSummary();
+            summary.CurrentAssetsBytes = SumDirectoryFileBytesSafeStatic(assetsDir);
+            summary.VolumeFreeBytes = GetAvailableTargetFreeBytesSafe(assetsDir);
+
+            RoReuseManifestData existingMan;
+            string manErr;
+            if (!string.IsNullOrWhiteSpace(buildDir) && TryReadRoReuseManifestStatic(buildDir, out existingMan, out manErr)) {
+                if (string.Equals(existingMan.Mode, RoReuseModeActive, StringComparison.OrdinalIgnoreCase)) {
+                    summary.HasActiveRoReuse = true;
+                }
+                if (!string.IsNullOrWhiteSpace(existingMan.SourceRoot) && Directory.Exists(existingMan.SourceRoot)) {
+                    summary.DetectedSourceRoDir = existingMan.SourceRoot;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(summary.DetectedSourceRoDir) && !string.IsNullOrWhiteSpace(hintSourceDir) && Directory.Exists(hintSourceDir)) {
+                summary.DetectedSourceRoDir = hintSourceDir;
+            }
+
+            if (string.IsNullOrWhiteSpace(assetsDir) || !Directory.Exists(assetsDir)) {
+                return summary;
+            }
+
+            // 1. Scan pc_rt_geom\*.g6rg (read-only 8-byte header check)
+            string geomDir = Path.Combine(assetsDir, "pc_rt_geom");
+            if (Directory.Exists(geomDir)) {
+                try {
+                    foreach (string f in Directory.EnumerateFiles(geomDir, "*.g6rg", SearchOption.TopDirectoryOnly)) {
+                        uint ver = GetG6rgVersionStatic(f);
+                        long len = new FileInfo(f).Length;
+                        if (ver == 1u) {
+                            summary.G6rgV1Count++;
+                            summary.G6rgV1Bytes += len;
+                            summary.G6rgEstSaveBytes += (long)(len * 0.534);
+                        } else if (ver >= 2u) {
+                            summary.G6rgAlreadyV2Count++;
+                        }
+                    }
+                } catch { }
+            }
+
+            // 2. Scan *.ttpf recursively (read-only G6T2 flags check)
+            try {
+                foreach (string f in Directory.EnumerateFiles(assetsDir, "*.ttpf", SearchOption.AllDirectories)) {
+                    uint flags = GetTtpfG6t2FlagsStatic(f);
+                    long len = new FileInfo(f).Length;
+                    if (flags == 3u) {
+                        summary.TtpfAlreadyZstdCount++;
+                    } else if (flags != 0u) {
+                        summary.TtpfZlibCount++;
+                        summary.TtpfZlibBytes += len;
+                        summary.TtpfEstSaveBytes += (long)(len * 0.226);
+                    }
+                }
+            } catch { }
+
+            // 3. Scan 14 allowlisted unmodified original RPF9s present locally
+            IList<RoReuseSpecEntry> reusedList = customReused14 ?? (IList<RoReuseSpecEntry>)RoReuseAllowlisted14Specs;
+            for (int i = 0; i < reusedList.Count; i++) {
+                string p = Path.Combine(assetsDir, reusedList[i].RelPath.Replace('/', '\\'));
+                if (File.Exists(p)) {
+                    try {
+                        summary.Reused14LocalCount++;
+                        summary.Reused14LocalBytes += new FileInfo(p).Length;
+                    } catch { }
+                }
+            }
+
+            // 4. Scan 6 allowlisted cooked RPF9s eligible for B-1 .pc_ovl overlay
+            IList<RoReuseSpecEntry> ovlList = customOverlaid6 ?? (IList<RoReuseSpecEntry>)RoReuseOverlaid6Specs;
+            for (int i = 0; i < ovlList.Count; i++) {
+                string rpf = Path.Combine(assetsDir, ovlList[i].RelPath.Replace('/', '\\'));
+                string ovl = rpf + ".pc_ovl";
+                if (File.Exists(ovl) && !File.Exists(rpf)) {
+                    summary.AlreadyOverlayCount++;
+                } else if (File.Exists(rpf)) {
+                    try {
+                        long len = new FileInfo(rpf).Length;
+                        double ratio = ovlList[i].EstOverlaySaveRatio > 0.0 ? ovlList[i].EstOverlaySaveRatio : 0.384;
+                        double l12Ratio = ovlList[i].EstL12ExtraRatio > 0.0 ? ovlList[i].EstL12ExtraRatio : 0.11;
+                        summary.Overlaid6LocalCount++;
+                        summary.Overlaid6LocalBytes += len;
+                        summary.Overlaid6EstSaveBytes += (long)(len * ratio);
+                        summary.Overlaid6L12ExtraSaveBytes += (long)(len * l12Ratio);
+                    } catch { }
+                }
+            }
+
+            return summary;
+        }
+
+        private static void UpsertRoManifestEntryStatic(List<RoReuseManifestEntry> entries, string relNorm, long bytes, string sha, string backing) {
+            for (int i = 0; i < entries.Count; i++) {
+                if (string.Equals(entries[i].RelPath, relNorm, StringComparison.OrdinalIgnoreCase)) {
+                    entries[i] = new RoReuseManifestEntry {
+                        RelPath = relNorm,
+                        Bytes = bytes,
+                        Sha256 = sha,
+                        Backing = backing
+                    };
+                    return;
+                }
+            }
+            entries.Add(new RoReuseManifestEntry {
+                RelPath = relNorm,
+                Bytes = bytes,
+                Sha256 = sha,
+                Backing = backing
+            });
+        }
+
+        internal static ShrinkRunResult ExecuteExistingInstallShrinkStatic(
+            string assetsDir,
+            string buildDir,
+            ShrinkOptions opt,
+            Func<bool> isCanceled,
+            Action<double, string> onProgress,
+            Action<string> logFn,
+            IList<RoReuseSpecEntry> customReused14 = null,
+            IList<RoReuseSpecEntry> customOverlaid6 = null,
+            Func<string, long> freeBytesProvider = null)
+        {
+            var res = new ShrinkRunResult();
+            res.BytesBefore = SumDirectoryFileBytesSafeStatic(assetsDir);
+            res.BytesAfter = res.BytesBefore;
+
+            if (opt == null || string.IsNullOrWhiteSpace(assetsDir) || string.IsNullOrWhiteSpace(buildDir) || !Directory.Exists(assetsDir)) {
+                res.Error = "invalid assetsDir or buildDir";
+                return res;
+            }
+            Directory.CreateDirectory(buildDir);
+            int threads = opt.Threads > 0 ? opt.Threads : Math.Max(4, Math.Min(12, Environment.ProcessorCount));
+            Func<string, long> getFree = freeBytesProvider ?? GetAvailableTargetFreeBytesSafe;
+
+            string canonSrc = "";
+            if (opt.EnableRoReuse14 || opt.ShrinkOverlaysB1) {
+                string outRoot = Path.GetDirectoryName(NormalizeDirPath(assetsDir)) ?? assetsDir;
+                string canonOut, isoErr;
+                if (!VerifySourceOutputStrictlyIsolatedStatic(opt.SourceRoDir, outRoot, out canonSrc, out canonOut, out isoErr)) {
+                    res.Error = LauncherStrings.F("err.ro_reuse.isolation", isoErr);
+                    return res;
+                }
+            }
+
+            // Load existing ro_reuse_manifest entries (if any) so incremental shrinking preserves prior state.
+            var manifestEntries = new List<RoReuseManifestEntry>();
+            RoReuseManifestData existingMan;
+            string manErr;
+            if (TryReadRoReuseManifestStatic(buildDir, out existingMan, out manErr)) {
+                manifestEntries.AddRange(existingMan.Entries);
+            }
+
+            // Build deterministic unit count for smooth overall progress (0.0 .. 1.0).
+            IList<RoReuseSpecEntry> reusedList = customReused14 ?? (IList<RoReuseSpecEntry>)RoReuseAllowlisted14Specs;
+            IList<RoReuseSpecEntry> ovlList = customOverlaid6 ?? (IList<RoReuseSpecEntry>)RoReuseOverlaid6Specs;
+
+            var todoTtpf = new List<FileInfo>();
+            if (opt.ShrinkTtpf) {
+                try {
+                    foreach (string f in Directory.EnumerateFiles(assetsDir, "*.ttpf", SearchOption.AllDirectories)) {
+                        uint fl = GetTtpfG6t2FlagsStatic(f);
+                        if (fl != 0u && fl != 3u) todoTtpf.Add(new FileInfo(f));
+                    }
+                    todoTtpf.Sort(delegate(FileInfo a, FileInfo b) { return a.Length.CompareTo(b.Length); });
+                } catch { }
+            }
+
+            var todoG6rg = new List<FileInfo>();
+            string geomDir = Path.Combine(assetsDir, "pc_rt_geom");
+            if (opt.ShrinkG6rg && Directory.Exists(geomDir)) {
+                try {
+                    foreach (string f in Directory.EnumerateFiles(geomDir, "*.g6rg", SearchOption.TopDirectoryOnly)) {
+                        if (GetG6rgVersionStatic(f) == 1u) todoG6rg.Add(new FileInfo(f));
+                    }
+                    todoG6rg.Sort(delegate(FileInfo a, FileInfo b) { return a.Length.CompareTo(b.Length); });
+                } catch { }
+            }
+
+            var todoOvl = new List<RoReuseSpecEntry>();
+            if (opt.ShrinkOverlaysB1) {
+                for (int i = 0; i < ovlList.Count; i++) {
+                    string rpf = Path.Combine(assetsDir, ovlList[i].RelPath.Replace('/', '\\'));
+                    string ovl = rpf + ".pc_ovl";
+                    if (File.Exists(rpf)) {
+                        todoOvl.Add(ovlList[i]);
+                    } else if (File.Exists(ovl)) {
+                        UpsertRoManifestEntryStatic(manifestEntries, ovlList[i].RelPath, ovlList[i].Bytes, ovlList[i].Sha256, RoReuseBackingOverlay);
+                    }
+                }
+            }
+
+            int totalUnits = (opt.EnableRoReuse14 ? reusedList.Count : 0) + todoTtpf.Count + todoG6rg.Count + todoOvl.Count;
+            if (totalUnits <= 0) totalUnits = 1;
+            int doneUnits = 0;
+
+            try {
+                // Step A (FIRST): Enable RO Reuse for 14 unmodified RPF9s — 0 B temp, frees ~57.5 GiB immediately!
+                if (opt.EnableRoReuse14) {
+                    var toDeleteLocal = new List<string>();
+                    for (int i = 0; i < reusedList.Count; i++) {
+                        if (isCanceled != null && isCanceled()) { res.Canceled = true; return FinalizeShrinkResultStatic(assetsDir, res); }
+                        var spec = reusedList[i];
+                        if (onProgress != null) {
+                            onProgress((double)doneUnits / totalUnits, LauncherStrings.F("modal.shrink.prog_ro14", i + 1, reusedList.Count, Path.GetFileName(spec.RelPath)));
+                        }
+                        string vPath, vErr;
+                        if (!VerifySourceFileStrictlyReadOnlyStatic(canonSrc, spec.RelPath, spec.Bytes, spec.Sha256, true, out vPath, out vErr)) {
+                            res.Error = vErr;
+                            return FinalizeShrinkResultStatic(assetsDir, res);
+                        }
+                        UpsertRoManifestEntryStatic(manifestEntries, spec.RelPath, spec.Bytes, spec.Sha256, RoReuseBackingSource);
+                        string localDup = Path.Combine(assetsDir, spec.RelPath.Replace('/', '\\'));
+                        if (File.Exists(localDup)) toDeleteLocal.Add(localDup);
+                        doneUnits++;
+                    }
+                    // Write manifest atomically BEFORE removing local duplicates!
+                    WriteRoReuseManifestAtomicStatic(buildDir, RoReuseModeActive, RoReuseExpectedBuild, canonSrc, assetsDir, manifestEntries);
+                    for (int i = 0; i < toDeleteLocal.Count; i++) {
+                        File.Delete(toDeleteLocal[i]);
+                        res.Reused14FreedFiles++;
+                    }
+                    if (logFn != null) {
+                        logFn(string.Format(CultureInfo.InvariantCulture, "[SHRINK] Step A RO-Reuse verified {0} source archives & freed {1} local duplicates", reusedList.Count, res.Reused14FreedFiles));
+                    }
+                }
+
+                string resolvedExe = ResolveOrigXboxExeStatic(canonSrc, opt.OrigExePath);
+                string exePrefix = !string.IsNullOrEmpty(resolvedExe) ? ("--exe " + Quote(resolvedExe) + " ") : "";
+
+                // Step B: Lossless in-place .ttpf v2 (zlib flags=1 -> Zstd flags=3), smallest first
+                for (int i = 0; i < todoTtpf.Count; i++) {
+                    if (isCanceled != null && isCanceled()) { res.Canceled = true; return FinalizeShrinkResultStatic(assetsDir, res); }
+                    FileInfo fi = todoTtpf[i];
+                    if (onProgress != null) {
+                        onProgress((double)doneUnits / totalUnits, LauncherStrings.F("modal.shrink.prog_ttpf", i + 1, todoTtpf.Count, fi.Name));
+                    }
+                    long needTmp = fi.Length + (256L * DiskSpaceBudgeter.MiB);
+                    long avail = getFree(assetsDir);
+                    if (avail >= 0 && avail < needTmp) {
+                        res.Error = LauncherStrings.F("err.disk.safe_replace_short", fi.Name, needTmp / (double)DiskSpaceBudgeter.GiB, avail / (double)DiskSpaceBudgeter.GiB);
+                        return FinalizeShrinkResultStatic(assetsDir, res);
+                    }
+                    string tmp = fi.FullName + ".zstd_tmp";
+                    if (File.Exists(tmp)) { try { File.Delete(tmp); } catch { } }
+                    string args = string.Format(CultureInfo.InvariantCulture,
+                        "{0}recompress-ttpf-v2 {1} {2} --codec zstd --level {3} --threads {4}",
+                        exePrefix, Quote(fi.FullName), Quote(tmp), opt.TtpfLevel, threads);
+                    string runErr;
+                    if (!RunCookerChildSyncStatic(opt.Rpf9CookerExe, args, assetsDir, buildDir, isCanceled, logFn, out runErr)) {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                        if (runErr == "canceled") { res.Canceled = true; return FinalizeShrinkResultStatic(assetsDir, res); }
+                        res.Error = "recompress-ttpf-v2 (" + fi.Name + "): " + runErr;
+                        return FinalizeShrinkResultStatic(assetsDir, res);
+                    }
+                    string verArgs = string.Format(CultureInfo.InvariantCulture, "{0}verify-ttpf-v2 {1}", exePrefix, Quote(tmp));
+                    if (!RunCookerChildSyncStatic(opt.Rpf9CookerExe, verArgs, assetsDir, buildDir, isCanceled, logFn, out runErr)) {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                        if (runErr == "canceled") { res.Canceled = true; return FinalizeShrinkResultStatic(assetsDir, res); }
+                        res.Error = "verify-ttpf-v2 (" + fi.Name + "): " + runErr;
+                        return FinalizeShrinkResultStatic(assetsDir, res);
+                    }
+                    AtomicPublishWithRollbackStatic(tmp, fi.FullName);
+                    res.TtpfConvertedFiles++;
+                    doneUnits++;
+                }
+
+                // Step C: Lossless in-place .g6rg v1 -> v2 (Zstd L19, strip IB_SWAP), smallest first
+                for (int i = 0; i < todoG6rg.Count; i++) {
+                    if (isCanceled != null && isCanceled()) { res.Canceled = true; return FinalizeShrinkResultStatic(assetsDir, res); }
+                    FileInfo fi = todoG6rg[i];
+                    if (onProgress != null) {
+                        onProgress((double)doneUnits / totalUnits, LauncherStrings.F("modal.shrink.prog_g6rg", i + 1, todoG6rg.Count, fi.Name));
+                    }
+                    long needTmp = (long)Math.Ceiling(fi.Length * 0.65) + (256L * DiskSpaceBudgeter.MiB);
+                    long avail = getFree(assetsDir);
+                    if (avail >= 0 && avail < needTmp) {
+                        res.Error = LauncherStrings.F("err.disk.safe_replace_short", fi.Name, needTmp / (double)DiskSpaceBudgeter.GiB, avail / (double)DiskSpaceBudgeter.GiB);
+                        return FinalizeShrinkResultStatic(assetsDir, res);
+                    }
+                    string tmp = fi.FullName + ".v2_tmp";
+                    if (File.Exists(tmp)) { try { File.Delete(tmp); } catch { } }
+                    string args = string.Format(CultureInfo.InvariantCulture,
+                        "{0}recompress-g6rg {1} {2} --codec zstd --level {3} --strip-swapped-ib true --threads {4} --verify-samples 200",
+                        exePrefix, Quote(fi.FullName), Quote(tmp), opt.G6rgLevel, threads);
+                    string runErr;
+                    if (!RunCookerChildSyncStatic(opt.Rpf9CookerExe, args, assetsDir, buildDir, isCanceled, logFn, out runErr)) {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                        if (runErr == "canceled") { res.Canceled = true; return FinalizeShrinkResultStatic(assetsDir, res); }
+                        res.Error = "recompress-g6rg (" + fi.Name + "): " + runErr;
+                        return FinalizeShrinkResultStatic(assetsDir, res);
+                    }
+                    AtomicPublishWithRollbackStatic(tmp, fi.FullName);
+                    res.G6rgConvertedFiles++;
+                    doneUnits++;
+                }
+                if (res.G6rgConvertedFiles > 0) {
+                    if (onProgress != null) onProgress((double)doneUnits / totalUnits, LauncherStrings.T("modal.shrink.prog_sigs"));
+                    string sigPath = Path.Combine(assetsDir, "pc_rt_geom_signatures.tsv");
+                    string sigArgs = string.Format(CultureInfo.InvariantCulture, "{0}build-geom-signature-manifest {1} {2}", exePrefix, Quote(geomDir), Quote(sigPath));
+                    string runErr;
+                    if (!RunCookerChildSyncStatic(opt.Rpf9CookerExe, sigArgs, assetsDir, buildDir, null, logFn, out runErr)) {
+                        res.Error = "build-geom-signature-manifest: " + runErr;
+                        return FinalizeShrinkResultStatic(assetsDir, res);
+                    }
+                }
+
+                // Step D: Lossless in-place cooked RPF9 -> G6OV v1 .pc_ovl (+ optional L12 Deflate)
+                if (todoOvl.Count > 0) {
+                    if (string.IsNullOrEmpty(resolvedExe)) {
+                        res.Error = "original game_scarlett_master.exe(.bak) not found in source folder";
+                        return FinalizeShrinkResultStatic(assetsDir, res);
+                    }
+                    for (int i = 0; i < todoOvl.Count; i++) {
+                        if (isCanceled != null && isCanceled()) { res.Canceled = true; return FinalizeShrinkResultStatic(assetsDir, res); }
+                        var spec = todoOvl[i];
+                        if (onProgress != null) {
+                            onProgress((double)doneUnits / totalUnits, LauncherStrings.F("modal.shrink.prog_ovl", i + 1, todoOvl.Count, Path.GetFileName(spec.RelPath)));
+                        }
+                        string vPath, vErr;
+                        if (!VerifySourceFileStrictlyReadOnlyCoreStatic(canonSrc, spec.RelPath, spec.Bytes, spec.Sha256, false, true, out vPath, out vErr)) {
+                            res.Error = vErr;
+                            return FinalizeShrinkResultStatic(assetsDir, res);
+                        }
+                        string relWin = spec.RelPath.Replace('/', '\\');
+                        string rpf = Path.Combine(assetsDir, relWin);
+                        string orig = Path.Combine(canonSrc, relWin);
+                        string ovl = rpf + ".pc_ovl";
+                        string ovlTmp = ovl + ".pc_tmp";
+                        string l12Tmp = rpf + ".l12_tmp";
+                        long oldLen = new FileInfo(rpf).Length;
+                        long needTmp = opt.HighDeflateL12 ? (oldLen + (2L * DiskSpaceBudgeter.GiB)) : (oldLen + (512L * DiskSpaceBudgeter.MiB));
+                        long avail = getFree(assetsDir);
+                        if (avail >= 0 && avail < needTmp) {
+                            res.Error = LauncherStrings.F("err.disk.safe_replace_short", Path.GetFileName(spec.RelPath), needTmp / (double)DiskSpaceBudgeter.GiB, avail / (double)DiskSpaceBudgeter.GiB);
+                            return FinalizeShrinkResultStatic(assetsDir, res);
+                        }
+                        string inputForShrink = rpf;
+                        if (File.Exists(ovlTmp)) { try { File.Delete(ovlTmp); } catch { } }
+                        if (File.Exists(l12Tmp)) { try { File.Delete(l12Tmp); } catch { } }
+                        string runErr;
+                        if (opt.HighDeflateL12) {
+                            string l12Args = string.Format(CultureInfo.InvariantCulture,
+                                "--exe {0} recompress-rpf9-deflate {1} {2} --orig-rpf {3} --level 12 --threads {4} --preserve-top-offsets",
+                                Quote(resolvedExe), Quote(rpf), Quote(l12Tmp), Quote(orig), threads);
+                            if (!RunCookerChildSyncStatic(opt.Rpf9CookerExe, l12Args, assetsDir, buildDir, isCanceled, logFn, out runErr)) {
+                                try { if (File.Exists(l12Tmp)) File.Delete(l12Tmp); } catch { }
+                                if (runErr == "canceled") { res.Canceled = true; return FinalizeShrinkResultStatic(assetsDir, res); }
+                                res.Error = "recompress-rpf9-deflate (" + spec.RelPath + "): " + runErr;
+                                return FinalizeShrinkResultStatic(assetsDir, res);
+                            }
+                            inputForShrink = l12Tmp;
+                        }
+                        string ovlArgs = string.Format(CultureInfo.InvariantCulture,
+                            "--exe {0} shrink-rpf9-overlay {1} {2} {3} --rel-path {4} --base-sha256 {5} --verify-samples 500",
+                            Quote(resolvedExe), Quote(inputForShrink), Quote(orig), Quote(ovlTmp), Quote(spec.RelPath), Quote(spec.Sha256));
+                        if (!RunCookerChildSyncStatic(opt.Rpf9CookerExe, ovlArgs, assetsDir, buildDir, isCanceled, logFn, out runErr)) {
+                            try { if (File.Exists(ovlTmp)) File.Delete(ovlTmp); } catch { }
+                            try { if (File.Exists(l12Tmp)) File.Delete(l12Tmp); } catch { }
+                            if (runErr == "canceled") { res.Canceled = true; return FinalizeShrinkResultStatic(assetsDir, res); }
+                            res.Error = "shrink-rpf9-overlay (" + spec.RelPath + "): " + runErr;
+                            return FinalizeShrinkResultStatic(assetsDir, res);
+                        }
+                        if (File.Exists(l12Tmp)) { try { File.Delete(l12Tmp); } catch { } }
+                        AtomicPublishWithRollbackStatic(ovlTmp, ovl);
+                        // Update ro_reuse_manifest.tsv atomically BEFORE removing full local .rpf!
+                        UpsertRoManifestEntryStatic(manifestEntries, spec.RelPath, spec.Bytes, spec.Sha256, RoReuseBackingOverlay);
+                        WriteRoReuseManifestAtomicStatic(buildDir, RoReuseModeActive, RoReuseExpectedBuild, canonSrc, assetsDir, manifestEntries);
+                        File.Delete(rpf);
+                        res.OverlayConvertedFiles++;
+                        doneUnits++;
+                    }
+                    if (opt.HighDeflateL12 && res.OverlayConvertedFiles > 0) {
+                        if (onProgress != null) onProgress(0.98, LauncherStrings.T("modal.shrink.prog_sigs"));
+                        string sigPath = Path.Combine(assetsDir, "pc_rpf9_signatures.tsv");
+                        string sigArgs = string.Format(CultureInfo.InvariantCulture,
+                            "--exe {0} build-signature-manifest {1} {2} --orig-root {3}",
+                            Quote(resolvedExe), Quote(assetsDir), Quote(sigPath), Quote(canonSrc));
+                        string runErr;
+                        if (!RunCookerChildSyncStatic(opt.Rpf9CookerExe, sigArgs, assetsDir, buildDir, null, logFn, out runErr)) {
+                            res.Error = "build-signature-manifest: " + runErr;
+                            return FinalizeShrinkResultStatic(assetsDir, res);
+                        }
+                    }
+                }
+
+                res.Success = true;
+                return FinalizeShrinkResultStatic(assetsDir, res);
+            } catch (Exception ex) {
+                res.Error = ex.Message;
+                return FinalizeShrinkResultStatic(assetsDir, res);
+            }
+        }
+
+        private static ShrinkRunResult FinalizeShrinkResultStatic(string assetsDir, ShrinkRunResult res) {
+            res.BytesAfter = SumDirectoryFileBytesSafeStatic(assetsDir);
+            res.NetSavedBytes = Math.Max(0L, res.BytesBefore - res.BytesAfter);
+            return res;
         }
 
         internal SpaceBudgetPlan BuildCurrentBudgetPlan(bool allowLiveCowProbe, string sourceDirOverride = null) {
@@ -7332,7 +8462,8 @@ namespace GTA6Launcher {
                     uint g6Ver = BitConverter.ToUInt32(g6Hdr, 4);
                     uint g6TexCnt = BitConverter.ToUInt32(g6Hdr, 8);
                     uint g6Flags = BitConverter.ToUInt32(g6Hdr, 12);
-                    if (g6Ver != 2u || (ulong)g6TexCnt != texCount || g6Flags != 1u) {
+                    // Bit 0 (1): PC Native v2; Bit 1 (2): allows Zstd-compressed RDS5 chunks (Phase 3 A-3).
+                    if (g6Ver != 2u || (ulong)g6TexCnt != texCount || (g6Flags & 1u) == 0u || (g6Flags & ~3u) != 0u) {
                         reason = LauncherStrings.T("ttpf.g6t2_invalid");
                         return false;
                     }
@@ -7562,6 +8693,10 @@ namespace GTA6Launcher {
         // outputs 100% byte-identical to 0.1.1-0.1.5a so existing users skip ~290 GB Steps 1-5 cleanly.
         internal const string Snap016Rpf9CookerSha256 =
             "F73D8C9D334E25BCD90439722F3EB4832D43EBF8592D78BFB33467F3022C8733";
+        // 0.1.9-rc1 rpf9_cooker.exe adds opt-in disk-footprint shrink (.pc_ovl / Zstd .ttpf v2 / .g6rg v2) and
+        // universal mod-asset cooking while runtime stays 100% backward-compatible with 0.1.1-0.1.8a Step 2-4 outputs.
+        internal const string Snap019Rpf9CookerSha256 =
+            "4BC55672725A0D026CEEB3CD755E9BD46FF4894C3ECE6ED757A9461FE77E12F8";
 
         // Previous bink_cooker.exe (0.0.1-0.0.5) produced compatible PC H.264 MP4 + index.bin outputs;
         // 0.0.6 upgrades only the encoder backend (cross-vendor native D3D12 Video Encoder + Agility SDK
@@ -7584,6 +8719,10 @@ namespace GTA6Launcher {
             "23D5EC7C06851439E6C4CF431DC48AD7F16CE5237DDA2A3CC3B4F9D6835B4396";
         internal const string Snap016BinkCookerSha256 =
             "0D3B5476826DFDDD23255A6C3586429EDCDFBC8FFEA0FA6C9A8582C344806E3E";
+        // 0.1.9-rc1 bink_cooker.exe adds opt-in CQP 30/32 movie shrink while remaining 100% compatible with
+        // existing 0.1.1-0.1.8a Step 5 movies_pc H.264/AAC outputs (zero forced 789-movie re-encode on upgrade).
+        internal const string Snap019BinkCookerSha256 =
+            "7C939DE8AB956CCA8BC47840837FBD0CEE3C25A68B2522239C198951FAA3F343";
 
         internal static string CanonicalizeToolShaForTokenStatic(string toolName, string actualSha) {
             if (string.Equals(toolName, "rpf9_cooker.exe", StringComparison.OrdinalIgnoreCase)) {
@@ -7595,7 +8734,8 @@ namespace GTA6Launcher {
                     string.Equals(actualSha, PcNativeV2Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(actualSha, T1MatDepth014Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(actualSha, Snap015Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(actualSha, Snap016Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
+                    string.Equals(actualSha, Snap016Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(actualSha, Snap019Rpf9CookerSha256, StringComparison.OrdinalIgnoreCase)) {
                     return Legacy0018Rpf9CookerSha256;
                 }
             }
@@ -7606,7 +8746,8 @@ namespace GTA6Launcher {
                  string.Equals(actualSha, Rebuild011BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(actualSha, Rebuild014BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(actualSha, Snap015BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(actualSha, Snap016BinkCookerSha256, StringComparison.OrdinalIgnoreCase))) {
+                 string.Equals(actualSha, Snap016BinkCookerSha256, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(actualSha, Snap019BinkCookerSha256, StringComparison.OrdinalIgnoreCase))) {
                 return LegacyByteIdenticalBinkCookerSha256;
             }
             return actualSha ?? "";
@@ -7947,12 +9088,31 @@ namespace GTA6Launcher {
             if (_btnExportSaves != null) _btnExportSaves.IsEnabled = !_busy && _outputValid;
             if (_btnOpenVault != null) _btnOpenVault.IsEnabled = true;
             if (_btnHomeRestoreSaves != null) _btnHomeRestoreSaves.IsEnabled = !_busy && _outputValid;
+            if (_btnImportModZip != null) _btnImportModZip.IsEnabled = !_busy && _outputValid;
+            if (_btnCookMods != null) _btnCookMods.IsEnabled = !_busy && _outputValid;
+            if (_btnOpenModsDir != null) _btnOpenModsDir.IsEnabled = _outputValid;
+            if (_btnRestoreVanillaAssets != null) _btnRestoreVanillaAssets.IsEnabled = !_busy && _outputValid && HasModAssetOverridesStatic(_assetsDir);
+            if (_chkExtNgxEnabled != null) _chkExtNgxEnabled.IsEnabled = !_busy;
+            if (_chkExtNgxAutoSelect != null) _chkExtNgxAutoSelect.IsEnabled = !_busy && _allowExternalNgx;
+            if (_btnImportExtNgx != null) _btnImportExtNgx.IsEnabled = !_busy && _outputValid;
+            if (_btnOpenExtNgxDir != null) _btnOpenExtNgxDir.IsEnabled = _outputValid;
+            if (_btnRemoveExtNgx != null) _btnRemoveExtNgx.IsEnabled = !_busy && _outputValid && HasImportedExternalNgxFilesStatic(_assetsDir);
+            RefreshExtNgxUi();
             if (_chkF9Repro != null) _chkF9Repro.IsEnabled = !_busy;
             if (_chkF9IncludeSave != null) _chkF9IncludeSave.IsEnabled = !_busy && _f9ReproRecord;
             if (_btnRoRevert != null) {
                 bool canRevert = !_busy && !string.IsNullOrEmpty(_buildDir) && HasActiveRoReuseManifestStatic(_buildDir);
                 _btnRoRevert.Visibility = canRevert ? Visibility.Visible : Visibility.Collapsed;
                 _btnRoRevert.IsEnabled = canRevert;
+            }
+            bool hasExistingInstall = _outputValid && !string.IsNullOrEmpty(_outputDir) && HasExistingCookedDataStatic(_outputDir);
+            if (_btnShrinkDisk != null) {
+                _btnShrinkDisk.Visibility = hasExistingInstall ? Visibility.Visible : Visibility.Collapsed;
+                _btnShrinkDisk.IsEnabled = hasExistingInstall && !_busy;
+            }
+            if (_btnHomeShrink != null) {
+                _btnHomeShrink.Visibility = hasExistingInstall ? Visibility.Visible : Visibility.Collapsed;
+                _btnHomeShrink.IsEnabled = hasExistingInstall && !_busy;
             }
             if (_btnApplyUpdate != null) {
                 bool hasStaged;
@@ -8395,6 +9555,24 @@ namespace GTA6Launcher {
             return hits;
         }
 
+        internal static List<string> FilterThirdPartyProxyHitsForLaunchStatic(List<string> hits, bool allowExternalNgx) {
+            var filtered = new List<string>();
+            if (hits == null || hits.Count == 0) return filtered;
+            for (int i = 0; i < hits.Count; i++) {
+                string item = hits[i] ?? "";
+                if (allowExternalNgx && (
+                    string.Equals(item, "nvngx.dll", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(item, "_nvngx.dll", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(item, "OptiScaler.dll", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(item, "OptiScaler.ini", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(item, "OptiScaler\\", StringComparison.OrdinalIgnoreCase))) {
+                    continue;
+                }
+                filtered.Add(item);
+            }
+            return filtered;
+        }
+
         private void OnPlayClicked(object sender, EventArgs e) {
             if (_busy) return;
             HideError();
@@ -8422,7 +9600,7 @@ namespace GTA6Launcher {
                 }
                 _resolvedExePath = sExe;
             }
-            var proxyHits = ScanThirdPartyProxyDllsStatic(_assetsDir);
+            var proxyHits = FilterThirdPartyProxyHitsForLaunchStatic(ScanThirdPartyProxyDllsStatic(_assetsDir), _allowExternalNgx);
             if (proxyHits.Count > 0) {
                 string hitList = string.Join(", ", proxyHits.ToArray());
                 AppendLog(LauncherStrings.F("log.proxy_dll.detected", hitList, _assetsDir));
@@ -10562,7 +11740,9 @@ namespace GTA6Launcher {
             bool crashDiagMode = false,
             bool f9ReproRecord = true,
             bool f9IncludeSave = true,
-            string customSaveDir = null)
+            string customSaveDir = null,
+            bool allowExternalNgx = false,
+            bool autoSelectExternalNgx = false)
         {
             if (setEnv == null) return;
             setEnv("GTA6_ASSETS_DIR", assetsDir ?? "");
@@ -10594,6 +11774,7 @@ namespace GTA6Launcher {
                 setEnv("GTA6_USER_MARK", "0");
                 setEnv("GTA6_F9_REPRO", "0");
                 setEnv("GTA6_F9_INCLUDE_SAVE", "0");
+                setEnv("GTA6_EXT_NGX", "0");
             } else {
                 ApplyDisplayLaunchEnvStatic(setEnv, displayMode);
                 ApplyKbmLaunchEnvStatic(setEnv, mouseSensDegPerCount, mouseInvertY);
@@ -10603,6 +11784,10 @@ namespace GTA6Launcher {
                 setEnv("GTA6_USER_MARK", "1");
                 setEnv("GTA6_F9_REPRO", f9ReproRecord ? "1" : "0");
                 setEnv("GTA6_F9_INCLUDE_SAVE", (f9ReproRecord && f9IncludeSave) ? "1" : "0");
+                setEnv("GTA6_EXT_NGX", allowExternalNgx ? "1" : "0");
+                if (allowExternalNgx && autoSelectExternalNgx) {
+                    setEnv("GTA6_UPSCALE_MODE", "ext_ngx");
+                }
                 if (!string.IsNullOrEmpty(sessionDir)) {
                     setEnv("GTA6_USER_MARK_DIR", sessionDir);
                 }
@@ -10909,7 +12094,7 @@ namespace GTA6Launcher {
 
         private void LaunchGameAndWait() {
             SyncRuntimeDllsToOutputAssets();
-            var launchProxyHits = ScanThirdPartyProxyDllsStatic(_assetsDir);
+            var launchProxyHits = FilterThirdPartyProxyHitsForLaunchStatic(ScanThirdPartyProxyDllsStatic(_assetsDir), _allowExternalNgx);
             if (launchProxyHits.Count > 0) {
                 AppendLog(LauncherStrings.F("log.proxy_dll.detected", string.Join(", ", launchProxyHits.ToArray()), _assetsDir));
             }
@@ -10950,6 +12135,13 @@ namespace GTA6Launcher {
             if (_crashDiagMode) {
                 AppendLog(LauncherStrings.T("log.game.crash_diag_on"));
             }
+            if (_allowExternalNgx) {
+                string extDll, extLoc;
+                bool hasExt = DetectExternalNgxPluginStatic(_assetsDir, out extDll, out extLoc);
+                AppendLog(LauncherStrings.F("log.extngx.launch_on",
+                    _autoSelectExternalNgx ? 1 : 0,
+                    hasExt ? (extLoc + "\\" + extDll) : "none"));
+            }
 
             RunOnUi(delegate {
                 if (_isClosingOrClosed) return;
@@ -10981,7 +12173,9 @@ namespace GTA6Launcher {
                 _crashDiagMode,
                 _f9ReproRecord,
                 _f9ReproRecord && _f9ReproIncludeSave,
-                _customSaveDir);
+                _customSaveDir,
+                _allowExternalNgx,
+                _allowExternalNgx && _autoSelectExternalNgx);
 
             DateTime launchUtc = DateTime.UtcNow.AddSeconds(-2);
             int exitCode = 0;
@@ -11241,6 +12435,772 @@ namespace GTA6Launcher {
                 });
             } catch (Exception ex) {
                 MessageBox.Show(this, ex.Message, LauncherStrings.T("msg.vault.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        // =========================================================================
+        // Universal Mod Asset Converter (Import ZIP + Offline Cook to PC Native v2)
+        // =========================================================================
+        internal sealed class ModCookSummaryResult {
+            public int TtpfTotal;
+            public int TtpfCookedV2;
+            public int TtpfCacheHit;
+            public int TtpfAlreadyV2;
+            public int TtpfFailed;
+            public int RscScanned;
+            public int RscWithXboxTex;
+            public int RscCooked;
+            public int RscTexCooked;
+            public int RscFailed;
+            public int AddonPacksCooked;
+            public int RootRpfsCooked;
+            public bool Parsed;
+        }
+
+        internal sealed class RestoreVanillaSummaryResult {
+            public int RestoredFiles;
+            public int RemovedPacks;
+            public bool Parsed;
+        }
+
+        internal static string SanitizeModFolderNameStatic(string rawName) {
+            string baseName = string.IsNullOrWhiteSpace(rawName) ? "mod_pack" : rawName.Trim();
+            var sb = new StringBuilder();
+            for (int i = 0; i < baseName.Length && sb.Length < 48; i++) {
+                char c = baseName[i];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                    sb.Append(c);
+                } else if (c == ' ' || c == '.') {
+                    if (sb.Length > 0 && sb[sb.Length - 1] != '_') sb.Append('_');
+                }
+            }
+            string res = sb.ToString().Trim('_', '-');
+            if (string.IsNullOrEmpty(res)) {
+                res = "mod_pack";
+            } else if (!char.IsLetterOrDigit(res[0])) {
+                res = "mod_" + res;
+            }
+            string lo = res.ToLowerInvariant();
+            if (lo == "con" || lo == "prn" || lo == "aux" || lo == "nul" || lo == "core" || lo == "snap") {
+                res = "mod_" + res;
+            }
+            return res;
+        }
+
+        internal static ModCookSummaryResult ParseModCookSummaryStatic(string line) {
+            var r = new ModCookSummaryResult();
+            if (string.IsNullOrEmpty(line)) return r;
+            string s = line.Trim();
+            if (!s.StartsWith("MOD_COOK_SUMMARY ", StringComparison.Ordinal)) return r;
+            r.Parsed = true;
+            string[] parts = s.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 1; i < parts.Length; i++) {
+                int eq = parts[i].IndexOf('=');
+                if (eq <= 0 || eq + 1 >= parts[i].Length) continue;
+                string k = parts[i].Substring(0, eq);
+                int v;
+                if (!int.TryParse(parts[i].Substring(eq + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) continue;
+                if (k == "ttpf_total") r.TtpfTotal = v;
+                else if (k == "ttpf_cooked_v2") r.TtpfCookedV2 = v;
+                else if (k == "ttpf_cache_hit") r.TtpfCacheHit = v;
+                else if (k == "ttpf_already_v2") r.TtpfAlreadyV2 = v;
+                else if (k == "ttpf_failed") r.TtpfFailed = v;
+                else if (k == "rsc_scanned") r.RscScanned = v;
+                else if (k == "rsc_with_xbox_textures") r.RscWithXboxTex = v;
+                else if (k == "rsc_cooked") r.RscCooked = v;
+                else if (k == "rsc_textures_cooked") r.RscTexCooked = v;
+                else if (k == "rsc_failed") r.RscFailed = v;
+                else if (k == "addon_packs_cooked") r.AddonPacksCooked = v;
+                else if (k == "root_rpfs_cooked") r.RootRpfsCooked = v;
+            }
+            return r;
+        }
+
+        internal static RestoreVanillaSummaryResult ParseRestoreVanillaSummaryStatic(string line) {
+            var r = new RestoreVanillaSummaryResult();
+            if (string.IsNullOrEmpty(line)) return r;
+            string s = line.Trim();
+            if (!s.StartsWith("RESTORE_VANILLA_SUMMARY ", StringComparison.Ordinal)) return r;
+            r.Parsed = true;
+            string[] parts = s.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 1; i < parts.Length; i++) {
+                int eq = parts[i].IndexOf('=');
+                if (eq <= 0 || eq + 1 >= parts[i].Length) continue;
+                string k = parts[i].Substring(0, eq);
+                int v;
+                if (!int.TryParse(parts[i].Substring(eq + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) continue;
+                if (k == "restored_files") r.RestoredFiles = v;
+                else if (k == "removed_packs") r.RemovedPacks = v;
+            }
+            return r;
+        }
+
+        internal static bool HasModAssetOverridesStatic(string assetsDir) {
+            if (string.IsNullOrEmpty(assetsDir)) return false;
+            try {
+                if (File.Exists(Path.Combine(assetsDir, "pc_addon_packs.tsv"))) return true;
+                if (File.Exists(Path.Combine(assetsDir, "_vanilla_backup", "manifest.tsv"))) return true;
+            } catch { }
+            return false;
+        }
+
+        internal static string ResolveExeForModCookStatic(string sourceDir, string assetsDir, string buildDir) {
+            if (!string.IsNullOrEmpty(sourceDir)) {
+                string p1 = Path.Combine(sourceDir, "game_scarlett_master.exe");
+                if (File.Exists(p1)) return p1;
+            }
+            if (!string.IsNullOrEmpty(assetsDir)) {
+                string p2 = Path.Combine(assetsDir, "game_scarlett_master.exe");
+                if (File.Exists(p2)) return p2;
+            }
+            if (!string.IsNullOrEmpty(buildDir)) {
+                string p3 = Path.Combine(buildDir, "snap.exe");
+                if (File.Exists(p3)) return p3;
+            }
+            return "";
+        }
+
+        internal static string BuildCookModAssetsArgsStatic(string targetModDir, string cacheDir, string assetsDir, string exePath) {
+            var sb = new StringBuilder();
+            sb.AppendFormat(
+                CultureInfo.InvariantCulture,
+                "cook-mod-assets --mod-dir \"{0}\" --cache-dir \"{1}\" --in-place-rsc --level 1 --threads 4",
+                targetModDir,
+                cacheDir);
+            if (!string.IsNullOrEmpty(assetsDir)) {
+                sb.AppendFormat(CultureInfo.InvariantCulture, " --assets-dir \"{0}\"", assetsDir);
+            }
+            if (!string.IsNullOrEmpty(exePath)) {
+                sb.AppendFormat(CultureInfo.InvariantCulture, " --exe \"{0}\"", exePath);
+            }
+            return sb.ToString();
+        }
+
+        internal static void ExtractModZipSafelyStatic(string zipPath, string destDir) {
+            string destFull = Path.GetFullPath(destDir);
+            if (!destFull.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)) {
+                destFull += Path.DirectorySeparatorChar;
+            }
+            using (ZipArchive archive = ZipFile.OpenRead(zipPath)) {
+                // Pass 0 (fail-closed BEFORE creating any directory/file): reject unsafe paths.
+                string commonRoot = null;
+                bool canStripRoot = true;
+                int fileCount = 0;
+                for (int i = 0; i < archive.Entries.Count; i++) {
+                    string full = archive.Entries[i].FullName ?? "";
+                    string raw = full.Replace('\\', '/');
+                    if (raw.StartsWith("/", StringComparison.Ordinal)) {
+                        throw new InvalidDataException("Absolute path entry forbidden: " + full);
+                    }
+                    if (string.IsNullOrEmpty(raw)) continue;
+                    string[] rawSegs = raw.Split(new char[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int s = 0; s < rawSegs.Length; s++) {
+                        if (rawSegs[s] == ".." || rawSegs[s] == "." || rawSegs[s].IndexOf(':') >= 0) {
+                            throw new InvalidDataException("Unsafe path traversal entry: " + full);
+                        }
+                    }
+                    int slash = raw.IndexOf('/');
+                    if (slash <= 0) {
+                        canStripRoot = false;
+                    } else if (canStripRoot) {
+                        string top = raw.Substring(0, slash);
+                        if (commonRoot == null) commonRoot = top;
+                        else if (!string.Equals(commonRoot, top, StringComparison.OrdinalIgnoreCase)) {
+                            canStripRoot = false;
+                        }
+                    }
+                    if (!raw.EndsWith("/", StringComparison.Ordinal)) fileCount++;
+                }
+                if (fileCount == 0) canStripRoot = false;
+
+                Directory.CreateDirectory(destDir);
+                for (int i = 0; i < archive.Entries.Count; i++) {
+                    ZipArchiveEntry entry = archive.Entries[i];
+                    string rel = (entry.FullName ?? "").Replace('\\', '/');
+                    if (string.IsNullOrEmpty(rel)) continue;
+                    if (canStripRoot && commonRoot != null &&
+                        rel.StartsWith(commonRoot + "/", StringComparison.OrdinalIgnoreCase)) {
+                        rel = rel.Substring(commonRoot.Length + 1);
+                    }
+                    if (string.IsNullOrEmpty(rel)) continue;
+                    string targetPath = Path.GetFullPath(Path.Combine(destDir, rel.Replace('/', Path.DirectorySeparatorChar)));
+                    if (!targetPath.StartsWith(destFull, StringComparison.OrdinalIgnoreCase)) {
+                        throw new InvalidDataException("Archive entry escapes destination: " + entry.FullName);
+                    }
+                    if (entry.FullName.EndsWith("/", StringComparison.Ordinal) || entry.FullName.EndsWith("\\", StringComparison.Ordinal)) {
+                        Directory.CreateDirectory(targetPath);
+                        continue;
+                    }
+                    string parent = Path.GetDirectoryName(targetPath);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    using (Stream inSt = entry.Open())
+                    using (FileStream outSt = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None)) {
+                        inSt.CopyTo(outSt);
+                    }
+                }
+            }
+        }
+
+        private string ResolveRpf9CookerForModTools() {
+            string p1 = string.IsNullOrEmpty(_toolsDir) ? "" : Path.Combine(_toolsDir, "rpf9_cooker.exe");
+            if (!string.IsNullOrEmpty(p1) && File.Exists(p1)) return p1;
+            string p2 = string.IsNullOrEmpty(_rootDir) ? "" : Path.Combine(_rootDir, "target", "release", "rpf9_cooker.exe");
+            if (!string.IsNullOrEmpty(p2) && File.Exists(p2)) return p2;
+            return "";
+        }
+
+        private void OnOpenModsFolderClicked(object sender, EventArgs e) {
+            if (!_outputValid || string.IsNullOrEmpty(_outputDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            try {
+                string modsDir = Path.Combine(_outputDir, "Mods");
+                Directory.CreateDirectory(modsDir);
+                Process.Start(new ProcessStartInfo {
+                    FileName = "explorer.exe",
+                    Arguments = "\"" + modsDir + "\"",
+                    UseShellExecute = true
+                });
+            } catch (Exception ex) {
+                MessageBox.Show(this, ex.Message, LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void OnImportModZipClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.mods.busy"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_outputDir) || string.IsNullOrEmpty(_assetsDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            string cooker = ResolveRpf9CookerForModTools();
+            if (string.IsNullOrEmpty(cooker)) {
+                MessageBox.Show(this, LauncherStrings.T("msg.mods.no_cooker"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            var dlg = new OpenFileDialog {
+                Title = LauncherStrings.T("msg.mods.zip_title"),
+                Filter = LauncherStrings.T("msg.mods.zip_filter"),
+                CheckFileExists = true,
+                Multiselect = false
+            };
+            if (dlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dlg.FileName)) return;
+
+            string zipPath = dlg.FileName;
+            string modId = SanitizeModFolderNameStatic(Path.GetFileNameWithoutExtension(zipPath));
+            string targetModDir = Path.Combine(_outputDir, "Mods", modId);
+            StartModCookWorker(cooker, zipPath, targetModDir);
+        }
+
+        private void OnCookAllModsClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.mods.busy"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_outputDir) || string.IsNullOrEmpty(_assetsDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            string cooker = ResolveRpf9CookerForModTools();
+            if (string.IsNullOrEmpty(cooker)) {
+                MessageBox.Show(this, LauncherStrings.T("msg.mods.no_cooker"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            string modsDir = Path.Combine(_outputDir, "Mods");
+            if (!Directory.Exists(modsDir) || Directory.GetDirectories(modsDir).Length == 0) {
+                MessageBox.Show(this, LauncherStrings.F("msg.mods.empty_mods", modsDir), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            StartModCookWorker(cooker, null, modsDir);
+        }
+
+        private void StartModCookWorker(string cookerExe, string importZipPath, string targetModDir) {
+            string cacheDir = Path.Combine(_assetsDir, "_mod_ttpf_v2_cache");
+            string assetsDirSnap = _assetsDir;
+            string sourceDirSnap = _txtSource != null ? (_txtSource.Text ?? "").Trim() : "";
+            string exePathSnap = ResolveExeForModCookStatic(sourceDirSnap, assetsDirSnap, _buildDir);
+            _busy = true;
+            RefreshUiState();
+            AppendLog("[MOD_COOK] " + LauncherStrings.T("msg.mods.cooking") + " target=" + targetModDir);
+
+            ThreadPool.QueueUserWorkItem(delegate {
+                ModCookSummaryResult summary = new ModCookSummaryResult();
+                var warnings = new List<string>();
+                string errText = null;
+                try {
+                    if (!string.IsNullOrEmpty(importZipPath)) {
+                        AppendLog("[MOD_COOK] Extracting ZIP -> " + targetModDir);
+                        ExtractModZipSafelyStatic(importZipPath, targetModDir);
+                    }
+                    Directory.CreateDirectory(cacheDir);
+                    string args = BuildCookModAssetsArgsStatic(targetModDir, cacheDir, assetsDirSnap, exePathSnap);
+                    var psi = new ProcessStartInfo {
+                        FileName = cookerExe,
+                        Arguments = args,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8
+                    };
+                    var errBuf = new StringBuilder();
+                    using (Process proc = Process.Start(psi)) {
+                        proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev) {
+                            if (string.IsNullOrEmpty(ev.Data)) return;
+                            string line = ev.Data;
+                            AppendLog("[MOD_COOK] " + line);
+                            if (line.StartsWith("MOD_COOK_SUMMARY ", StringComparison.Ordinal)) {
+                                summary = ParseModCookSummaryStatic(line);
+                            } else {
+                                int widx = line.IndexOf("[MOD_COOK_WARN]", StringComparison.Ordinal);
+                                if (widx >= 0) {
+                                    warnings.Add(line.Substring(widx + 15).Trim());
+                                }
+                            }
+                        };
+                        proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev) {
+                            if (string.IsNullOrEmpty(ev.Data)) return;
+                            AppendLog("[MOD_COOK_ERR] " + ev.Data);
+                            if (errBuf.Length < 1024) errBuf.AppendLine(ev.Data);
+                        };
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+                        proc.WaitForExit();
+                        if (proc.ExitCode != 0) {
+                            errText = errBuf.Length > 0
+                                ? errBuf.ToString().Trim()
+                                : ("exit code " + proc.ExitCode.ToString(CultureInfo.InvariantCulture));
+                        }
+                    }
+                } catch (InvalidDataException dex) {
+                    errText = LauncherStrings.F("msg.mods.import_bad_zip", dex.Message);
+                } catch (Exception ex) {
+                    errText = ex.Message;
+                }
+
+                RunOnUi(delegate {
+                    _busy = false;
+                    RefreshUiState();
+                    RefreshModCompatUi();
+                    if (!string.IsNullOrEmpty(errText)) {
+                        MessageBox.Show(
+                            this,
+                            LauncherStrings.F("msg.mods.cook_fail", errText),
+                            LauncherStrings.T("msg.mods.title"),
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                    } else {
+                        var extraSb = new StringBuilder();
+                        if (summary.AddonPacksCooked > 0 || summary.RootRpfsCooked > 0) {
+                            extraSb.Append(LauncherStrings.F(
+                                "msg.mods.cook_addon_line",
+                                summary.AddonPacksCooked,
+                                summary.RootRpfsCooked));
+                        }
+                        if (warnings.Count > 0) {
+                            extraSb.Append(LauncherStrings.T("msg.mods.cook_warn_hdr"));
+                            for (int i = 0; i < warnings.Count && i < 6; i++) {
+                                extraSb.Append("• ").AppendLine(warnings[i]);
+                            }
+                        }
+                        MessageBox.Show(
+                            this,
+                            LauncherStrings.F(
+                                "msg.mods.cook_ok",
+                                targetModDir,
+                                summary.TtpfTotal,
+                                summary.TtpfCookedV2,
+                                summary.TtpfCacheHit,
+                                summary.TtpfAlreadyV2,
+                                summary.RscScanned,
+                                summary.RscTexCooked,
+                                extraSb.ToString()),
+                            LauncherStrings.T("msg.mods.title"),
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                    }
+                });
+            });
+        }
+
+        private void OnRestoreVanillaAssetsClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.mods.busy"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_assetsDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (!HasModAssetOverridesStatic(_assetsDir)) {
+                MessageBox.Show(this, LauncherStrings.T("msg.mods.restore_none"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            string cooker = ResolveRpf9CookerForModTools();
+            if (string.IsNullOrEmpty(cooker)) {
+                MessageBox.Show(this, LauncherStrings.T("msg.mods.no_cooker"), LauncherStrings.T("msg.mods.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            var confirm = MessageBox.Show(
+                this,
+                LauncherStrings.F("msg.mods.restore_confirm", _assetsDir),
+                LauncherStrings.T("msg.mods.title"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            string assetsDirSnap = _assetsDir;
+            _busy = true;
+            RefreshUiState();
+            AppendLog("[MOD_RESTORE] " + LauncherStrings.T("msg.mods.restoring") + " assets=" + assetsDirSnap);
+
+            ThreadPool.QueueUserWorkItem(delegate {
+                var summary = new RestoreVanillaSummaryResult();
+                string errText = null;
+                try {
+                    string args = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "restore-vanilla-assets --assets-dir \"{0}\"",
+                        assetsDirSnap);
+                    var psi = new ProcessStartInfo {
+                        FileName = cooker,
+                        Arguments = args,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8
+                    };
+                    var errBuf = new StringBuilder();
+                    using (Process proc = Process.Start(psi)) {
+                        proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs ev) {
+                            if (string.IsNullOrEmpty(ev.Data)) return;
+                            AppendLog("[MOD_RESTORE] " + ev.Data);
+                            if (ev.Data.StartsWith("RESTORE_VANILLA_SUMMARY ", StringComparison.Ordinal)) {
+                                summary = ParseRestoreVanillaSummaryStatic(ev.Data);
+                            }
+                        };
+                        proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs ev) {
+                            if (string.IsNullOrEmpty(ev.Data)) return;
+                            AppendLog("[MOD_RESTORE_ERR] " + ev.Data);
+                            if (errBuf.Length < 1024) errBuf.AppendLine(ev.Data);
+                        };
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+                        proc.WaitForExit();
+                        if (proc.ExitCode != 0) {
+                            errText = errBuf.Length > 0
+                                ? errBuf.ToString().Trim()
+                                : ("exit code " + proc.ExitCode.ToString(CultureInfo.InvariantCulture));
+                        }
+                    }
+                } catch (Exception ex) {
+                    errText = ex.Message;
+                }
+
+                RunOnUi(delegate {
+                    _busy = false;
+                    RefreshUiState();
+                    RefreshModCompatUi();
+                    if (!string.IsNullOrEmpty(errText)) {
+                        MessageBox.Show(
+                            this,
+                            LauncherStrings.F("msg.mods.restore_fail", errText),
+                            LauncherStrings.T("msg.mods.title"),
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                    } else {
+                        MessageBox.Show(
+                            this,
+                            LauncherStrings.F("msg.mods.restore_ok", summary.RestoredFiles, summary.RemovedPacks),
+                            LauncherStrings.T("msg.mods.title"),
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
+                    }
+                });
+            });
+        }
+
+        // =========================================================================
+        // Opt-in External PC NGX Upscaler Manager (Point-and-Click ZIP/DLL Import)
+        // =========================================================================
+        internal static bool HasImportedExternalNgxFilesStatic(string assetsDir) {
+            if (string.IsNullOrWhiteSpace(assetsDir)) return false;
+            try {
+                string ngxDir = Path.Combine(assetsDir, "ngx");
+                if (!Directory.Exists(ngxDir)) return false;
+                return Directory.GetFiles(ngxDir, "*", SearchOption.TopDirectoryOnly).Length > 0
+                    || Directory.GetDirectories(ngxDir).Length > 0;
+            } catch {
+                return false;
+            }
+        }
+
+        internal static bool DetectExternalNgxPluginStatic(string assetsDir, out string dllName, out string locationLabel) {
+            dllName = "";
+            locationLabel = "";
+            if (string.IsNullOrWhiteSpace(assetsDir)) return false;
+            string[] candidates = new string[] { "nvngx.dll", "_nvngx.dll" };
+            string ngxDir = Path.Combine(assetsDir, "ngx");
+            for (int i = 0; i < candidates.Length; i++) {
+                try {
+                    if (File.Exists(Path.Combine(ngxDir, candidates[i]))) {
+                        dllName = candidates[i];
+                        locationLabel = "assets\\ngx";
+                        return true;
+                    }
+                } catch { }
+            }
+            for (int i = 0; i < candidates.Length; i++) {
+                try {
+                    if (File.Exists(Path.Combine(assetsDir, candidates[i]))) {
+                        dllName = candidates[i];
+                        locationLabel = "assets";
+                        return true;
+                    }
+                } catch { }
+            }
+            return false;
+        }
+
+        private static void CopyDirectoryRecursiveStatic(string srcDir, string dstDir) {
+            Directory.CreateDirectory(dstDir);
+            string[] files = Directory.GetFiles(srcDir, "*", SearchOption.TopDirectoryOnly);
+            for (int i = 0; i < files.Length; i++) {
+                string name = Path.GetFileName(files[i]);
+                File.Copy(files[i], Path.Combine(dstDir, name), true);
+            }
+            string[] subDirs = Directory.GetDirectories(srcDir, "*", SearchOption.TopDirectoryOnly);
+            for (int i = 0; i < subDirs.Length; i++) {
+                string name = Path.GetFileName(subDirs[i]);
+                CopyDirectoryRecursiveStatic(subDirs[i], Path.Combine(dstDir, name));
+            }
+        }
+
+        private static string FindPluginDirInExtractedTreeStatic(string rootDir, out string foundFileName) {
+            foundFileName = null;
+            string[] priority = new string[] { "nvngx.dll", "_nvngx.dll", "OptiScaler.dll" };
+            for (int p = 0; p < priority.Length; p++) {
+                string top = Path.Combine(rootDir, priority[p]);
+                if (File.Exists(top)) {
+                    foundFileName = priority[p];
+                    return rootDir;
+                }
+            }
+            string[] allDlls = Directory.GetFiles(rootDir, "*.dll", SearchOption.AllDirectories);
+            for (int p = 0; p < priority.Length; p++) {
+                for (int i = 0; i < allDlls.Length; i++) {
+                    if (string.Equals(Path.GetFileName(allDlls[i]), priority[p], StringComparison.OrdinalIgnoreCase)) {
+                        foundFileName = Path.GetFileName(allDlls[i]);
+                        return Path.GetDirectoryName(allDlls[i]);
+                    }
+                }
+            }
+            return null;
+        }
+
+        internal static void ImportExternalNgxPluginStatic(
+            string srcPath,
+            string assetsDir,
+            out string installedDllName,
+            out bool renamedFromOptiScaler)
+        {
+            installedDllName = "nvngx.dll";
+            renamedFromOptiScaler = false;
+            if (string.IsNullOrWhiteSpace(srcPath) || !File.Exists(srcPath)) {
+                throw new FileNotFoundException("Plugin file not found.", srcPath ?? "");
+            }
+            if (string.IsNullOrWhiteSpace(assetsDir)) {
+                throw new InvalidOperationException("Assets directory is not configured.");
+            }
+            string ext = (Path.GetExtension(srcPath) ?? "").ToLowerInvariant();
+            string ngxDir = Path.Combine(assetsDir, "ngx");
+            Directory.CreateDirectory(ngxDir);
+
+            if (ext == ".dll") {
+                string origName = Path.GetFileName(srcPath) ?? "nvngx.dll";
+                if (string.Equals(origName, "_nvngx.dll", StringComparison.OrdinalIgnoreCase)) {
+                    installedDllName = "_nvngx.dll";
+                } else {
+                    installedDllName = "nvngx.dll";
+                    if (!string.Equals(origName, "nvngx.dll", StringComparison.OrdinalIgnoreCase)) {
+                        renamedFromOptiScaler = true;
+                    }
+                }
+                File.Copy(srcPath, Path.Combine(ngxDir, installedDllName), true);
+                string srcParent = Path.GetDirectoryName(srcPath);
+                if (!string.IsNullOrEmpty(srcParent)) {
+                    string sibIni = Path.Combine(srcParent, "OptiScaler.ini");
+                    if (File.Exists(sibIni)) {
+                        File.Copy(sibIni, Path.Combine(ngxDir, "OptiScaler.ini"), true);
+                    }
+                }
+                return;
+            }
+            if (ext != ".zip") {
+                throw new InvalidDataException(LauncherStrings.T("msg.extngx.err_bad_ext"));
+            }
+
+            string tmpStage = Path.Combine(assetsDir, "_tmp_ngx_import_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            try {
+                ExtractModZipSafelyStatic(srcPath, tmpStage);
+                string foundFile;
+                string payloadRoot = FindPluginDirInExtractedTreeStatic(tmpStage, out foundFile);
+                if (string.IsNullOrEmpty(payloadRoot) || string.IsNullOrEmpty(foundFile)) {
+                    throw new InvalidDataException(LauncherStrings.T("msg.extngx.err_no_dll_in_zip"));
+                }
+                CopyDirectoryRecursiveStatic(payloadRoot, ngxDir);
+                if (string.Equals(foundFile, "_nvngx.dll", StringComparison.OrdinalIgnoreCase)) {
+                    installedDllName = "_nvngx.dll";
+                } else if (string.Equals(foundFile, "nvngx.dll", StringComparison.OrdinalIgnoreCase)) {
+                    installedDllName = "nvngx.dll";
+                } else {
+                    // OptiScaler archive without pre-renamed nvngx.dll -> create nvngx.dll automatically
+                    File.Copy(Path.Combine(ngxDir, foundFile), Path.Combine(ngxDir, "nvngx.dll"), true);
+                    installedDllName = "nvngx.dll";
+                    renamedFromOptiScaler = true;
+                }
+            } finally {
+                try {
+                    if (Directory.Exists(tmpStage)) Directory.Delete(tmpStage, true);
+                } catch { }
+            }
+        }
+
+        internal static bool RemoveExternalNgxPluginStatic(string assetsDir) {
+            if (string.IsNullOrWhiteSpace(assetsDir)) return false;
+            string ngxDir = Path.Combine(assetsDir, "ngx");
+            if (!Directory.Exists(ngxDir)) return false;
+            Directory.Delete(ngxDir, true);
+            return true;
+        }
+
+        private void OnImportExtNgxClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.extngx.busy"), LauncherStrings.T("msg.extngx.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_assetsDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.extngx.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            var dlg = new OpenFileDialog {
+                Title = LauncherStrings.T("msg.extngx.pick_title"),
+                Filter = LauncherStrings.T("msg.extngx.pick_filter"),
+                CheckFileExists = true,
+                Multiselect = false
+            };
+            if (dlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dlg.FileName)) return;
+
+            try {
+                string installedDll;
+                bool renamed;
+                ImportExternalNgxPluginStatic(dlg.FileName, _assetsDir, out installedDll, out renamed);
+                _allowExternalNgx = true;
+                _autoSelectExternalNgx = true;
+                bool prev = _loadingKbmPrefs;
+                _loadingKbmPrefs = true;
+                try {
+                    if (_chkExtNgxEnabled != null) _chkExtNgxEnabled.IsChecked = true;
+                    if (_chkExtNgxAutoSelect != null) {
+                        _chkExtNgxAutoSelect.IsChecked = true;
+                        _chkExtNgxAutoSelect.IsEnabled = !_busy;
+                    }
+                } finally {
+                    _loadingKbmPrefs = prev;
+                }
+                SaveLauncherPrefs();
+                RefreshUiState();
+                string ngxDir = Path.Combine(_assetsDir, "ngx");
+                AppendLog(LauncherStrings.F("log.extngx.imported", Path.GetFileName(dlg.FileName), Path.Combine(ngxDir, installedDll)));
+                string renamedNote = renamed ? LauncherStrings.T("msg.extngx.import_renamed_note") : "";
+                MessageBox.Show(
+                    this,
+                    LauncherStrings.F("msg.extngx.import_ok", installedDll, ngxDir, renamedNote),
+                    LauncherStrings.T("msg.extngx.title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            } catch (Exception ex) {
+                MessageBox.Show(
+                    this,
+                    LauncherStrings.F("msg.extngx.import_fail", ex.Message),
+                    LauncherStrings.T("msg.extngx.title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+        }
+
+        private void OnOpenExtNgxDirClicked(object sender, EventArgs e) {
+            if (!_outputValid || string.IsNullOrEmpty(_assetsDir)) {
+                MessageBox.Show(this, LauncherStrings.T("err.select_valid_output"), LauncherStrings.T("msg.extngx.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            try {
+                string ngxDir = Path.Combine(_assetsDir, "ngx");
+                Directory.CreateDirectory(ngxDir);
+                Process.Start(new ProcessStartInfo {
+                    FileName = "explorer.exe",
+                    Arguments = "\"" + ngxDir + "\"",
+                    UseShellExecute = true
+                });
+            } catch (Exception ex) {
+                MessageBox.Show(this, ex.Message, LauncherStrings.T("msg.extngx.title"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void OnRemoveExtNgxClicked(object sender, EventArgs e) {
+            if (_busy) {
+                MessageBox.Show(this, LauncherStrings.T("msg.extngx.busy"), LauncherStrings.T("msg.extngx.title"), MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_outputValid || string.IsNullOrEmpty(_assetsDir)) return;
+            string ngxDir = Path.Combine(_assetsDir, "ngx");
+            var confirm = MessageBox.Show(
+                this,
+                LauncherStrings.F("msg.extngx.remove_confirm", ngxDir),
+                LauncherStrings.T("msg.extngx.title"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            try {
+                RemoveExternalNgxPluginStatic(_assetsDir);
+                _allowExternalNgx = false;
+                _autoSelectExternalNgx = false;
+                bool prev = _loadingKbmPrefs;
+                _loadingKbmPrefs = true;
+                try {
+                    if (_chkExtNgxEnabled != null) _chkExtNgxEnabled.IsChecked = false;
+                    if (_chkExtNgxAutoSelect != null) {
+                        _chkExtNgxAutoSelect.IsChecked = false;
+                        _chkExtNgxAutoSelect.IsEnabled = false;
+                    }
+                } finally {
+                    _loadingKbmPrefs = prev;
+                }
+                SaveLauncherPrefs();
+                RefreshUiState();
+                AppendLog(LauncherStrings.F("log.extngx.removed", ngxDir));
+                MessageBox.Show(
+                    this,
+                    LauncherStrings.T("msg.extngx.remove_ok"),
+                    LauncherStrings.T("msg.extngx.title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            } catch (Exception ex) {
+                MessageBox.Show(
+                    this,
+                    LauncherStrings.F("msg.extngx.remove_fail", ex.Message),
+                    LauncherStrings.T("msg.extngx.title"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
             }
         }
 

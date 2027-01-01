@@ -168,7 +168,7 @@ fn gfx_conv_id(field: GfxField, phase: u8) -> u32 {
 // Cross-DLL C-ABI Mirror (exact match with runtime/native/src/pc_settings.rs)
 // ============================================================================
 
-pub const PC_SETTINGS_CABI_VER: u32 = 7;
+pub const PC_SETTINGS_CABI_VER: u32 = 8;
 const APPLY_FLAG_SAVE_DISK: u32 = 1 << 0;
 const APPLY_FLAG_DISPLAY: u32 = 1 << 1;
 const APPLY_FLAG_GRAPHICS: u32 = 1 << 2;
@@ -192,7 +192,7 @@ pub struct PcSettingsFlatC {
     pub osd_enabled: u8,
     pub osd_mode: u8,
     pub heat_haze: u8,
-    pub _pad_disp: u8,
+    pub allow_external_ngx: u8,
     pub upscale_mode: u32,
     pub upscale_quality: u32,
     pub render_scale_pct: u32,
@@ -285,6 +285,8 @@ pub struct PcSettingsFlatC {
     pub exp_max_upgrades: i32,
     pub reflex_mode: u32,
     pub dlss_preset: u32,
+    pub ray_regen_mode: u32,
+    pub dlss_rr_preset: u32,
 }
 
 impl PcSettingsFlatC {
@@ -301,7 +303,7 @@ impl PcSettingsFlatC {
             osd_enabled: 0,
             osd_mode: 1,
             heat_haze: 1,
-            _pad_disp: 0,
+            allow_external_ngx: 0,
             upscale_mode: 0,
             upscale_quality: 0,
             render_scale_pct: 100,
@@ -394,6 +396,8 @@ impl PcSettingsFlatC {
             exp_max_upgrades: 5,
             reflex_mode: 0,
             dlss_preset: 0,
+            ray_regen_mode: 0,
+            dlss_rr_preset: 0,
         }
     }
 }
@@ -442,9 +446,15 @@ pub struct PcSettingsRuntimeStatusC {
     pub xell_available: u8,
     pub antilag2_available: u8,
     pub antilag2_unavail_reason: u8,
-    pub _pad_tri_vendor: [u8; 2],
+    pub ext_ngx_available: u8,
+    pub ext_ngx_unavail_reason: u8,
     pub xess_ver_str: [u8; 16],
     pub xefg_ver_str: [u8; 16],
+    pub ray_regen_available: u8,
+    pub ray_regen_vendor: u8,
+    pub ray_regen_unavail_reason: u8,
+    pub _pad_rr: u8,
+    pub ray_regen_ver_str: [u8; 16],
 }
 
 fn decode_cstr_fixed(buf: &[u8]) -> &str {
@@ -1014,11 +1024,15 @@ pub enum GfxField {
     FgMultiplier = 107,
     // PC native Deferred Specular AA + gentle TAA2 thin-line stabilization (default ON, Immediate)
     SpecularAaEnabled = 108,
+    // Native Ray Regeneration / Ray Reconstruction (default OFF, FrameReset)
+    RayRegenMode = 109,
     // Action rows (110..=113)
     ActionApply = 110,
     ActionResetPage = 111,
     ActionConfirmDisplay = 112,
     ActionRevertDisplay = 113,
+    // NVIDIA-only DLSS Ray Reconstruction Model Preset (Default / D / E / F, FrameReset)
+    DlssRrPreset = 114,
 }
 
 const ALL_FIELDS: &[GfxField] = &[
@@ -1037,6 +1051,8 @@ const ALL_FIELDS: &[GfxField] = &[
     GfxField::QuickPreset,
     GfxField::UpscaleMode,
     GfxField::DlssPreset,
+    GfxField::RayRegenMode,
+    GfxField::DlssRrPreset,
     GfxField::UpscaleQuality,
     GfxField::RenderScalePct,
     GfxField::FsrSharpnessPct,
@@ -1170,6 +1186,8 @@ impl GfxField {
             Self::FgMultiplier => "FG Multiplier",
             Self::ReflexMode => "Low Latency Mode",
             Self::DlssPreset => "DLSS Preset",
+            Self::RayRegenMode => "Ray Regeneration / Reconstruction",
+            Self::DlssRrPreset => "DLSS-RR Model Preset",
             Self::TaaQuality => "Anti-Aliasing Quality",
             Self::SpecularAaEnabled => "Specular & Thin-Line AA",
             Self::SharpenEnabled => "Image Sharpening",
@@ -1280,6 +1298,8 @@ impl GfxField {
             Self::FgMultiplier => "帧生成倍数",
             Self::ReflexMode => "低延迟模式",
             Self::DlssPreset => "DLSS 预设",
+            Self::RayRegenMode => "光线再生 / 光线重建",
+            Self::DlssRrPreset => "DLSS 光线重建模型预设",
             Self::TaaQuality => "抗锯齿质量",
             Self::SpecularAaEnabled => "高光与细线抗闪烁",
             Self::SharpenEnabled => "画面锐化",
@@ -1404,6 +1424,8 @@ impl GfxField {
             | Self::UpscaleQuality
             | Self::RenderScalePct
             | Self::FsrSharpnessPct
+            | Self::RayRegenMode
+            | Self::DlssRrPreset
             | Self::GlobalIllumination
             | Self::CsmQuality
             | Self::SoftShad
@@ -1433,8 +1455,8 @@ impl GfxField {
             Self::Vsync => "Control vertical sync interval: Off (lowest latency, allows tearing), On (matches refresh rate), or Half (1/2 refresh rate).",
             Self::HdrStatus => "The PC swapchain currently runs in SDR (RGBA8_UNORM); 10-bit/FP16 HDR output is not enabled yet and remains read-only.",
             Self::HeatHaze => "Toggle atmospheric heat haze shimmer over hot surfaces (Immediate). Enabled by default, matching Xbox Series X.",
-            Self::OsdEnabled => "Toggle the top-right native D3D12 performance overlay (synced live with F10). Off by default with zero overhead.",
-            Self::OsdMode => "Choose overlay detail: Compact shows FPS, frame time, and 1% low; Detailed adds GPU/VRAM/CPU usage, upscaler, and resolution.",
+            Self::OsdEnabled => "Toggle the top-right native D3D12 performance overlay (synced live with F10; Shift+F10 cycles tiers). Off by default with zero overhead.",
+            Self::OsdMode => "Choose narrow Aero overlay detail: Compact (FPS, frame time, 1% low), Standard (adds live sparkline + GPU/VRAM/CPU/RAM bars), or Detailed (adds 0.1% low, dual-track GPU busy graph, clocks/power, upscaler, resolution, FG, low-latency, and PSO counter).",
             Self::QuickPreset => "Quickly fills all graphics settings below. Editing any individual setting switches back to Custom. Ultra stays within verified safe limits.",
             Self::UpscaleMode => "Select native temporal anti-aliasing (TAA2), official PC AMD FidelityFX FSR (auto-detects FSR 4.1 or FSR 3.1.6), Intel XeSS 3 AI Super Resolution (works on AMD, NVIDIA, and Intel GPUs), or NVIDIA DLSS (DLAA at 100% on GeForce RTX GPUs).",
             Self::UpscaleQuality => "Select a render scale preset (100% Native AA / 75% Ultra Quality / 67% Quality / 59% Balanced / 50% Performance) or adjust Render Scale manually.",
@@ -1442,6 +1464,8 @@ impl GfxField {
             Self::FsrSharpnessPct => "Adjust AMD FSR RCAS sharpening strength (0% Off to 100% Max). Active only when Upscaling is set to AMD FSR.",
             Self::FrameGenMode => "Select Frame Generation: Off (default, zero overhead), AMD FidelityFX FSR Frame Generation (x2, all GPUs), Intel XeSS Frame Generation (x2 on AMD/NVIDIA, up to x4 on Intel Arc; auto-enables Intel XeLL), or NVIDIA DLSS Frame Generation (RTX 40/50, requires Reflex and HAGS). Generated frames never count toward native FPS.",
             Self::DlssPreset => "AI model used by NVIDIA DLSS and DLAA. Default lets NVIDIA choose for each quality mode. K is the recommended transformer model; J has slightly less ghosting with more flicker; L and M are sharper and more stable (L has higher GPU cost). Active when Upscaling is NVIDIA DLSS.",
+            Self::RayRegenMode => "Replace RAGE's native opaque ray-traced reflection denoiser with hardware-accelerated AI denoising (AMD FSR Ray Regeneration on Radeon RX 9000 RDNA 4, or NVIDIA DLSS Ray Reconstruction on GeForce RTX). Off by default with zero DLL load and zero VRAM cost.",
+            Self::DlssRrPreset => "AI model preset used by NVIDIA DLSS Ray Reconstruction (Default lets NVIDIA choose; D/E/F select specific transformer RR models). Active on NVIDIA GPUs when Ray Reconstruction and DLSS are enabled.",
             Self::FgMultiplier => "Frames displayed per rendered frame with NVIDIA DLSS Frame Generation (x2..x6) or Intel XeSS Frame Generation on Intel Arc (x2..x4), bounded by driver/GPU limits. AMD FSR Frame Generation is always x2.",
             Self::ReflexMode => "Reduce CPU-to-GPU input latency using your GPU's native SDK: NVIDIA Reflex (GeForce), AMD Radeon Anti-Lag 2 (Radeon RX 5000+), or Intel XeLL (Intel Arc, and automatically active on all GPUs whenever Intel XeSS Frame Generation is enabled). Off by default with zero overhead.",
             Self::TaaQuality => "Adjust native TAA sampling quality. Minimum is Normal (1) to preserve temporal GI and reflection stability.",
@@ -1543,8 +1567,8 @@ impl GfxField {
             Self::Vsync => "控制垂直同步间隔：关闭（允许撕裂以获得最低延迟）、开启（对齐刷新率）或半速刷新（1/2 刷新率）。",
             Self::HdrStatus => "当前 PC 交换链为纯 SDR (RGBA8_UNORM)，尚未启用 10-bit/FP16 HDR 输出，因此诚实保持只读禁用。",
             Self::HeatHaze => "开启或关闭高温地面上方的空气热浪扭曲效果（即时生效）。默认开启，与 Xbox Series X 原厂一致。",
-            Self::OsdEnabled => "开启或关闭右上角原生 D3D12 性能监视器，与键盘 F10 快捷键实时双向同步；默认关闭且零性能开销。",
-            Self::OsdMode => "切换性能监视器视图：精简模式仅显示 FPS、帧时间与 1% low；详细模式额外显示 GPU/VRAM/CPU 与当前超分及分辨率信息。",
+            Self::OsdEnabled => "开启或关闭右上角原生 D3D12 性能监视器（F10 开关、Shift+F10 循环切档，实时双向同步）；默认关闭且零性能开销。",
+            Self::OsdMode => "切换窄排版灵动悬浮监视器档位：精简（FPS/帧时间/1% Low）、标准（增加帧时间波形与 GPU/VRAM/CPU/RAM 进度条）、详细（增加 0.1% Low、双轨 GPU 忙碌曲线、频率/功耗、超分、分辨率、帧生成、低延迟与 PSO 计数）。",
             Self::QuickPreset => "一键填充下方全部独立画质项的快捷入口；修改任意单项后将自动切回“自定义”。极高*档位仅在明确验证安全的范围内提升，绝不启用不安全档位。",
             Self::UpscaleMode => "选择原生时间抗锯齿 (TAA2)、官方 PC 版 AMD FidelityFX FSR（自动识别 FSR 4.1 或 FSR 3.1.6）、Intel XeSS 3 AI 超分辨率（支持 AMD/NVIDIA/Intel 全系显卡）或 NVIDIA DLSS（GeForce RTX 显卡在 100% 下为 DLAA）。缺少官方 DLL 时诚实回退原生 TAA2。",
             Self::UpscaleQuality => "选择常用超分渲染比例档位（100% 原生抗锯齿 / 75% 超高质量 / 67% 质量 / 59% 平衡 / 50% 性能），或拖动下方滑块自定义。",
@@ -1552,6 +1576,8 @@ impl GfxField {
             Self::FsrSharpnessPct => "调整 AMD FSR 内置 RCAS 锐化强度（0% 关闭至 100% 最强），仅在超分辨率方式设为 AMD FSR 时生效。",
             Self::FrameGenMode => "选择帧生成方式：关闭（默认，零开销）、AMD FidelityFX 帧生成（全系显卡固定 x2）、Intel XeSS 帧生成（AMD/NVIDIA 显卡 x2，Intel Arc 最高 x4；自动启用 Intel XeLL 低延迟），或在支持的 RTX 显卡上启用 NVIDIA DLSS 帧生成（需开启 Reflex 与 Windows HAGS）。生成帧绝不计入原生帧率统计。",
             Self::DlssPreset => "NVIDIA DLSS 与 DLAA 使用的 AI 模型。默认由 NVIDIA 按质量档位自动选择；K 为推荐的 Transformer 模型；J 重影略少但闪烁稍多；L 与 M 更锐利稳定（其中 L 开销更高）。仅在超分辨率设为 NVIDIA DLSS 时生效。",
+            Self::RayRegenMode => "使用硬件 AI 光线降噪替代 RAGE 原生不透明光追反射降噪器（AMD Radeon RX 9000 RDNA 4 支持 FSR 光线再生，NVIDIA RTX 后续支持 DLSS 光线重建）；保留玻璃、水面与全局光照原生管线以防伪影。默认关闭且零 DLL 加载、零显存开销。",
+            Self::DlssRrPreset => "NVIDIA DLSS 光线重建使用的 AI 模型预设（默认由 NVIDIA 自动选择，也可指定 D / E / F 模型）。仅在 NVIDIA 显卡且开启光线重建与 DLSS 时生效。",
             Self::FgMultiplier => "使用 NVIDIA DLSS 帧生成 (x2-x6) 或 Intel Arc 显卡 XeSS 帧生成 (x2-x4) 时每个渲染帧对应的显示帧数，上限以驱动/显卡实际能力为准。AMD FSR 帧生成固定为 x2。",
             Self::ReflexMode => "通过显卡原生低延迟 SDK 同步 CPU 与 GPU 管线以降低操作延迟：N 卡支持 NVIDIA Reflex，A 卡支持 AMD Radeon Anti-Lag 2（并协同 FSR 帧生成），Intel 显卡支持 Intel XeLL（启用 Intel XeSS 帧生成时全系显卡均自动切换为 XeLL）。默认关闭且零性能开销。",
             Self::TaaQuality => "调整原生 TAA 抗锯齿采样质量。为保护时间全局光照与反射稳定性，最低限定为标准 (1)，禁止完全关闭。",
@@ -1744,15 +1770,17 @@ fn stepper_value(options: &[u32], idx: u32) -> u32 {
 
 /// Fields shown in the Graphics -> Upscaling group (`H_SUBHDR_BASE + 5`):
 /// Adapts cleanly to the active GPU vendor without cluttering non-applicable rows:
-/// - NVIDIA: 8 rows (incl. DLSS Preset, FG Multiplier, Reflex Low Latency)
-/// - Intel Arc: 7 rows (incl. FG Multiplier for XeFG 2x-4x, Intel XeLL Low Latency)
-/// - AMD: 6 rows (incl. AMD Anti-Lag 2 Low Latency)
-/// - Generic / WARP: 5 rows
+/// - NVIDIA: 10 rows (incl. DLSS Preset, Ray Reconstruction + DLSS-RR Preset, FG Multiplier, Reflex)
+/// - Intel Arc: 8 rows (incl. Ray Regen status row, FG Multiplier for XeFG 2x-4x, Intel XeLL)
+/// - AMD: 7 rows (incl. AMD FSR Ray Regeneration, AMD Anti-Lag 2)
+/// - Generic / WARP: 6 rows (incl. Ray Regen status row)
 fn upscaling_group_fields(is_nvidia_gpu: bool, is_amd_gpu: bool, is_intel_gpu: bool) -> &'static [GfxField] {
     if is_nvidia_gpu {
         &[
             GfxField::UpscaleMode,
             GfxField::DlssPreset,
+            GfxField::RayRegenMode,
+            GfxField::DlssRrPreset,
             GfxField::UpscaleQuality,
             GfxField::RenderScalePct,
             GfxField::FsrSharpnessPct,
@@ -1763,6 +1791,7 @@ fn upscaling_group_fields(is_nvidia_gpu: bool, is_amd_gpu: bool, is_intel_gpu: b
     } else if is_intel_gpu {
         &[
             GfxField::UpscaleMode,
+            GfxField::RayRegenMode,
             GfxField::UpscaleQuality,
             GfxField::RenderScalePct,
             GfxField::FsrSharpnessPct,
@@ -1773,6 +1802,7 @@ fn upscaling_group_fields(is_nvidia_gpu: bool, is_amd_gpu: bool, is_intel_gpu: b
     } else if is_amd_gpu {
         &[
             GfxField::UpscaleMode,
+            GfxField::RayRegenMode,
             GfxField::UpscaleQuality,
             GfxField::RenderScalePct,
             GfxField::FsrSharpnessPct,
@@ -1782,6 +1812,7 @@ fn upscaling_group_fields(is_nvidia_gpu: bool, is_amd_gpu: bool, is_intel_gpu: b
     } else {
         &[
             GfxField::UpscaleMode,
+            GfxField::RayRegenMode,
             GfxField::UpscaleQuality,
             GfxField::RenderScalePct,
             GfxField::FsrSharpnessPct,
@@ -1803,6 +1834,7 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     let saved_hh = dst.heat_haze;
     let saved_osd_en = dst.osd_enabled;
     let saved_osd_m = dst.osd_mode;
+    let saved_ext_ngx = dst.allow_external_ngx;
     let saved_up_m = dst.upscale_mode;
     let saved_up_q = dst.upscale_quality;
     let saved_rs = dst.render_scale_pct;
@@ -1810,6 +1842,8 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     let saved_fg = dst.frame_gen_mode;
     let saved_rx = dst.reflex_mode;
     let saved_dp = dst.dlss_preset;
+    let saved_rr = dst.ray_regen_mode;
+    let saved_rrp = dst.dlss_rr_preset;
     let saved_spec_aa = dst.specular_aa_enabled;
 
     *dst = *defs;
@@ -1822,6 +1856,7 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     dst.heat_haze = saved_hh;
     dst.osd_enabled = saved_osd_en;
     dst.osd_mode = saved_osd_m;
+    dst.allow_external_ngx = saved_ext_ngx;
     dst.upscale_mode = saved_up_m;
     dst.upscale_quality = saved_up_q;
     dst.render_scale_pct = saved_rs;
@@ -1829,6 +1864,8 @@ pub fn apply_quick_preset(dst: &mut PcSettingsFlatC, defs: &PcSettingsFlatC, pre
     dst.frame_gen_mode = saved_fg;
     dst.reflex_mode = saved_rx;
     dst.dlss_preset = saved_dp;
+    dst.ray_regen_mode = saved_rr;
+    dst.dlss_rr_preset = saved_rrp;
     dst.specular_aa_enabled = saved_spec_aa;
 
     match preset_id {
@@ -2167,6 +2204,9 @@ impl GfxSettingsUiState {
         if self.rt_status.dlss_available != 0 {
             v.push(2);
         }
+        if self.rt_status.ext_ngx_available != 0 {
+            v.push(4);
+        }
         v
     }
 
@@ -2479,6 +2519,13 @@ impl GfxSettingsUiState {
             }
             GfxField::ReflexMode => !self.is_xefg_staged() && self.reflex_options().len() > 1,
             GfxField::DlssPreset => self.staged.upscale_mode == 2,
+            GfxField::RayRegenMode => self.rt_status.ray_regen_available != 0,
+            GfxField::DlssRrPreset => {
+                self.rt_status.ray_regen_available != 0
+                    && self.rt_status.ray_regen_vendor == 2
+                    && self.staged.ray_regen_mode != 0
+                    && self.staged.upscale_mode == 2
+            }
             GfxField::TaaSharpenIntensity => self.staged.sharpen_enabled != 0,
             GfxField::MotionBlurScale | GfxField::MotionBlurLimit => self.staged.motion_blur != 0,
             _ => true,
@@ -2518,6 +2565,8 @@ impl GfxSettingsUiState {
                 }
             }
             GfxField::DlssPreset => s.dlss_preset != d.dlss_preset,
+            GfxField::RayRegenMode => s.ray_regen_mode != d.ray_regen_mode,
+            GfxField::DlssRrPreset => s.dlss_rr_preset != d.dlss_rr_preset,
             GfxField::TaaQuality => s.taa_quality != d.taa_quality,
             GfxField::SpecularAaEnabled => s.specular_aa_enabled != d.specular_aa_enabled,
             GfxField::SharpenEnabled => s.sharpen_enabled != d.sharpen_enabled,
@@ -2619,7 +2668,7 @@ impl GfxSettingsUiState {
             GfxField::RefreshRate | GfxField::HdrStatus | GfxField::WaterWaveSimLocked => (0, 0),
             GfxField::FpsCap => (nearest_idx_u32(FPS_CAPS, s.fps_cap), (FPS_CAPS.len() - 1) as u32),
             GfxField::Vsync => (s.vsync.min(2), 2),
-            GfxField::OsdMode => (u32::from(s.osd_mode != 0), 1),
+            GfxField::OsdMode => (s.osd_mode.min(2) as u32, 2),
             GfxField::QuickPreset => (s.preset_id.min(4), 4),
             GfxField::UpscaleMode => stepper_pos(&self.upscale_options(), s.upscale_mode),
             GfxField::UpscaleQuality => (s.upscale_quality.min(5), 5),
@@ -2641,6 +2690,14 @@ impl GfxSettingsUiState {
                 }
             }
             GfxField::DlssPreset => (s.dlss_preset.min(4), 4),
+            GfxField::RayRegenMode => {
+                if self.rt_status.ray_regen_available != 0 {
+                    (u32::from(s.ray_regen_mode != 0), 1)
+                } else {
+                    (0, 0)
+                }
+            }
+            GfxField::DlssRrPreset => (s.dlss_rr_preset.min(3), 3),
             GfxField::TaaQuality => ((s.taa_quality.clamp(1, 2) - 1) as u32, 1),
             GfxField::GlobalIllumination => (s.global_illumination_quality.clamp(0, 3) as u32, 3),
             GfxField::AmbientLighting => (s.ambient_lighting_quality.clamp(0, 3) as u32, 3),
@@ -2804,13 +2861,11 @@ impl GfxSettingsUiState {
                 _ => tr_lang(lang, "半速", "Half").into(),
             },
             GfxField::HdrStatus => tr_lang(lang, "关闭 (SDR)", "Off (SDR)").into(),
-            GfxField::OsdMode => {
-                if idx == 0 {
-                    tr_lang(lang, "精简", "Compact").into()
-                } else {
-                    tr_lang(lang, "详细", "Detailed").into()
-                }
-            }
+            GfxField::OsdMode => match idx {
+                0 => tr_lang(lang, "精简", "Compact").into(),
+                1 => tr_lang(lang, "标准", "Standard").into(),
+                _ => tr_lang(lang, "详细", "Detailed").into(),
+            },
             GfxField::QuickPreset => match idx {
                 1 => tr_lang(lang, "低", "Low").into(),
                 2 => tr_lang(lang, "中", "Medium").into(),
@@ -2825,6 +2880,10 @@ impl GfxSettingsUiState {
                     Some(2) if self.staged.render_scale_pct >= 100 => "NVIDIA DLAA".into(),
                     Some(2) => "NVIDIA DLSS".into(),
                     Some(3) => self.format_xess_label(),
+                    Some(4) if self.staged.render_scale_pct >= 100 => {
+                        tr_lang(lang, "外部 NGX (DLAA)", "External NGX (DLAA)").into()
+                    }
+                    Some(4) => tr_lang(lang, "外部 NGX (DLSS)", "External NGX (DLSS)").into(),
                     _ if opts.len() == 1 => {
                         tr_lang(lang, "原生 TAA2 (无超分)", "Native TAA2 (No Upscaler)").into()
                     }
@@ -2868,6 +2927,26 @@ impl GfxSettingsUiState {
                 2 => "K".into(),
                 3 => "L".into(),
                 4 => "M".into(),
+                _ => tr_lang(lang, "默认 (NVIDIA)", "Default (NVIDIA)").into(),
+            },
+            GfxField::RayRegenMode => {
+                if self.rt_status.ray_regen_available == 0 {
+                    tr_lang(lang, "不可用", "Unavailable").into()
+                } else if idx == 0 {
+                    tr_lang(lang, "关闭", "Off").into()
+                } else {
+                    let ver = decode_cstr_fixed(&self.rt_status.ray_regen_ver_str);
+                    if ver.is_empty() {
+                        tr_lang(lang, "开启", "On").into()
+                    } else {
+                        format!("{} ({ver})", tr_lang(lang, "开启", "On"))
+                    }
+                }
+            }
+            GfxField::DlssRrPreset => match idx {
+                1 => "D".into(),
+                2 => "E".into(),
+                3 => "F".into(),
                 _ => tr_lang(lang, "默认 (NVIDIA)", "Default (NVIDIA)").into(),
             },
             GfxField::ReflexMode => {
@@ -3051,7 +3130,7 @@ impl GfxSettingsUiState {
                 }
             }
             GfxField::Vsync => self.staged.vsync = idx.min(2),
-            GfxField::OsdMode => self.staged.osd_mode = u8::from(idx != 0),
+            GfxField::OsdMode => self.staged.osd_mode = idx.min(2) as u8,
             GfxField::QuickPreset => {
                 let pid = idx.min(4);
                 if pid == 0 {
@@ -3106,6 +3185,12 @@ impl GfxSettingsUiState {
                 }
             }
             GfxField::DlssPreset => self.staged.dlss_preset = idx.min(4),
+            GfxField::RayRegenMode => {
+                if self.rt_status.ray_regen_available != 0 {
+                    self.staged.ray_regen_mode = u32::from(idx != 0);
+                }
+            }
+            GfxField::DlssRrPreset => self.staged.dlss_rr_preset = idx.min(3),
             GfxField::ReflexMode => {
                 if !self.is_xefg_staged() {
                     self.staged.reflex_mode = stepper_value(self.reflex_options(), idx);
@@ -3370,6 +3455,8 @@ impl GfxSettingsUiState {
                 self.staged.reflex_mode = d.reflex_mode.max(self.reflex_options()[0]);
             }
             GfxField::DlssPreset => self.staged.dlss_preset = d.dlss_preset,
+            GfxField::RayRegenMode => self.staged.ray_regen_mode = d.ray_regen_mode,
+            GfxField::DlssRrPreset => self.staged.dlss_rr_preset = d.dlss_rr_preset,
             GfxField::TaaQuality => self.staged.taa_quality = d.taa_quality,
             GfxField::SpecularAaEnabled => self.staged.specular_aa_enabled = d.specular_aa_enabled,
             GfxField::SharpenEnabled => self.staged.sharpen_enabled = d.sharpen_enabled,
@@ -3482,6 +3569,8 @@ impl GfxSettingsUiState {
             self.staged.frame_gen_mode = d.frame_gen_mode;
             self.staged.reflex_mode = d.reflex_mode;
             self.staged.dlss_preset = d.dlss_preset;
+            self.staged.ray_regen_mode = d.ray_regen_mode;
+            self.staged.dlss_rr_preset = d.dlss_rr_preset;
             self.staged.specular_aa_enabled = d.specular_aa_enabled;
             self.reflex_before_dlssg = d.reflex_mode;
             self.last_dlssg_mode = 2;
@@ -3558,7 +3647,22 @@ impl GfxSettingsUiState {
         }
         if (H_NAME_BASE..H_NAME_BASE + 256).contains(&hash) {
             let fid = hash - H_NAME_BASE;
-            return GfxField::from_u32(fid).map(|f| f.name_for_lang(lang).to_string());
+            return GfxField::from_u32(fid).map(|f| {
+                if f == GfxField::RayRegenMode {
+                    if self.rt_status.ray_regen_vendor == 1 || self.rt_status.is_amd_gpu != 0 {
+                        tr_lang(lang, "AMD FSR 光线再生", "AMD FSR Ray Regeneration").to_string()
+                    } else if self.rt_status.ray_regen_vendor == 2
+                        || self.rt_status.is_nvidia_gpu != 0
+                    {
+                        tr_lang(lang, "NVIDIA DLSS 光线重建", "NVIDIA DLSS Ray Reconstruction")
+                            .to_string()
+                    } else {
+                        f.name_for_lang(lang).to_string()
+                    }
+                } else {
+                    f.name_for_lang(lang).to_string()
+                }
+            });
         }
         if (H_ACT_NAME_P0..H_ACT_NAME_P0 + 256).contains(&hash)
             || (H_ACT_NAME_P1..H_ACT_NAME_P1 + 256).contains(&hash)
@@ -3664,6 +3768,32 @@ impl GfxSettingsUiState {
                 out.push_str(tr_lang(lang, "\nIntel XeSS 不可用原因：", "\nIntel XeSS unavailable: "));
                 out.push_str(Self::xess_unavail_text_for(self.rt_status.xess_sr_unavail_reason, lang));
             }
+            if f == GfxField::UpscaleMode && self.rt_status.ext_ngx_available != 0 {
+                out.push_str(tr_lang(
+                    lang,
+                    "\n外部 NGX 通道已启用：已检测到用户提供的 nvngx.dll（OptiScaler / 第三方 NGX）。",
+                    "\nExternal NGX channel enabled: detected user-provided nvngx.dll (OptiScaler / third-party NGX).",
+                ));
+            } else if f == GfxField::UpscaleMode
+                && self.staged.allow_external_ngx != 0
+                && self.rt_status.ext_ngx_unavail_reason >= 2
+            {
+                let why = match self.rt_status.ext_ngx_unavail_reason {
+                    2 => tr_lang(
+                        lang,
+                        "未在游戏目录或 ngx 文件夹中找到用户提供的 nvngx.dll / _nvngx.dll。",
+                        "User-provided nvngx.dll / _nvngx.dll not found in the game or ngx folder.",
+                    ),
+                    3 => tr_lang(lang, "当前运行在 WARP 软件渲染器上。", "Running on the WARP software renderer."),
+                    _ => tr_lang(
+                        lang,
+                        "外部 NGX 初始化失败，详见日志。",
+                        "External NGX initialization failed. See the log.",
+                    ),
+                };
+                out.push_str(tr_lang(lang, "\n外部 NGX 不可用原因：", "\nExternal NGX unavailable: "));
+                out.push_str(why);
+            }
             if f == GfxField::FrameGenMode && self.rt_status.fg_available != 0 {
                 if zh {
                     out.push_str(&format!("\n当前显卡已识别：{}", self.format_fg_label(lang)));
@@ -3731,6 +3861,66 @@ impl GfxSettingsUiState {
                     out.push_str(&format!("\nReason: {why}"));
                 }
             }
+            if f == GfxField::RayRegenMode {
+                if self.rt_status.ray_regen_available != 0 {
+                    let ver = decode_cstr_fixed(&self.rt_status.ray_regen_ver_str);
+                    let label = if self.rt_status.ray_regen_vendor == 1 {
+                        if ver.is_empty() {
+                            tr_lang(lang, "AMD FSR 光线再生", "AMD FSR Ray Regeneration").to_string()
+                        } else {
+                            format!(
+                                "{} ({ver})",
+                                tr_lang(lang, "AMD FSR 光线再生", "AMD FSR Ray Regeneration")
+                            )
+                        }
+                    } else if ver.is_empty() {
+                        tr_lang(lang, "NVIDIA DLSS 光线重建", "NVIDIA DLSS Ray Reconstruction")
+                            .to_string()
+                    } else {
+                        format!(
+                            "{} ({ver})",
+                            tr_lang(lang, "NVIDIA DLSS 光线重建", "NVIDIA DLSS Ray Reconstruction")
+                        )
+                    };
+                    if zh {
+                        out.push_str(&format!("\n当前显卡已识别：{label}"));
+                    } else {
+                        out.push_str(&format!("\nDetected on GPU: {label}"));
+                    }
+                    if self.staged.global_illumination_quality <= 0 {
+                        out.push_str(tr_lang(
+                            lang,
+                            "\n提示：全局光照设为“低”时未启用光追反射，需将全局光照设为“中/高/极高”生效。",
+                            "\nNote: Ray-traced reflections are disabled at Low GI; set Global Illumination to Medium/High/Ultra.",
+                        ));
+                    }
+                } else {
+                    let why = if zh {
+                        match self.rt_status.ray_regen_unavail_reason {
+                            1 => "未在 assets 目录下检测到官方 amd_fidelityfx_denoiser_dx12.dll 或 amd_fidelityfx_loader_dx12.dll。",
+                            2 => "当前运行在 WARP 软件渲染器上，已诚实禁用光线再生。",
+                            3 => "需要 AMD Radeon RX 9000 系列 (RDNA 4) 或 NVIDIA GeForce RTX 显卡。",
+                            4 => "当前显卡驱动未提供 FSR 光线再生运行时支持（需要 AMD Adrenalin 25.12.1 及以上驱动）。",
+                            5 => "NVIDIA DLSS 光线重建将在 Phase 2 接入，且需通过启动器按需安装官方可选组件 nvngx_dlssd.dll。",
+                            _ => "当前硬件或驱动环境暂不支持。",
+                        }
+                    } else {
+                        match self.rt_status.ray_regen_unavail_reason {
+                            1 => "Official amd_fidelityfx_denoiser_dx12.dll or amd_fidelityfx_loader_dx12.dll not found in assets.",
+                            2 => "Running on WARP software renderer; Ray Regeneration is disabled.",
+                            3 => "Requires AMD Radeon RX 9000 Series (RDNA 4) or NVIDIA GeForce RTX GPU.",
+                            4 => "Current GPU driver does not expose FSR Ray Regeneration (requires AMD Adrenalin 25.12.1+).",
+                            5 => "NVIDIA DLSS Ray Reconstruction lands in Phase 2 and uses optional launcher-installed nvngx_dlssd.dll.",
+                            _ => "Not supported on the current hardware or driver.",
+                        }
+                    };
+                    if zh {
+                        out.push_str(&format!("\n不可用原因：{why}"));
+                    } else {
+                        out.push_str(&format!("\nReason: {why}"));
+                    }
+                }
+            }
             if f.is_graphics_item()
                 || matches!(
                     f,
@@ -3740,6 +3930,8 @@ impl GfxSettingsUiState {
                         | GfxField::WindowMode
                         | GfxField::Resolution
                         | GfxField::FrameGenMode
+                        | GfxField::RayRegenMode
+                        | GfxField::DlssRrPreset
                         | GfxField::QuickPreset
                         | GfxField::ActionApply
                         | GfxField::ActionResetPage
@@ -3972,6 +4164,8 @@ fn is_dynamic_label_stepper(field: GfxField) -> bool {
             | GfxField::FgMultiplier
             | GfxField::ReflexMode
             | GfxField::DlssPreset
+            | GfxField::RayRegenMode
+            | GfxField::DlssRrPreset
             | GfxField::HdrStatus
     )
 }
@@ -5151,6 +5345,7 @@ pub unsafe fn poll_periodic_refresh(base: usize) {
             let prev_rb = st.rt_status.rollback_active;
             let prev_rem = st.rt_status.rollback_remaining_sec;
             let prev_osd = st.rt_status.osd_visible_live;
+            let prev_osd_mode = st.rt_status.osd_mode_live;
             st.refresh_rt_status_from_native();
 
             let mut repop = false;
@@ -5177,6 +5372,14 @@ pub unsafe fn poll_periodic_refresh(base: usize) {
                 if st.staged.osd_enabled == st.snapshot.osd_enabled {
                     st.staged.osd_enabled = st.rt_status.osd_visible_live;
                     st.snapshot.osd_enabled = st.rt_status.osd_visible_live;
+                    st.text_phase ^= 1;
+                    refr = true;
+                }
+            }
+            if prev_osd_mode != st.rt_status.osd_mode_live {
+                if st.staged.osd_mode == st.snapshot.osd_mode {
+                    st.staged.osd_mode = st.rt_status.osd_mode_live.min(2);
+                    st.snapshot.osd_mode = st.rt_status.osd_mode_live.min(2);
                     st.text_phase ^= 1;
                     refr = true;
                 }
@@ -5560,8 +5763,8 @@ mod tests {
     #[test]
     fn test_auto_detected_fsr4_and_fsr3_labels_and_cabi_size() {
         crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
-            assert_eq!(PC_SETTINGS_CABI_VER, 7);
-            assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 136);
+            assert_eq!(PC_SETTINGS_CABI_VER, 8);
+            assert_eq!(std::mem::size_of::<PcSettingsRuntimeStatusC>(), 156);
 
             let mut st = GfxSettingsUiState::new();
             st.session_open = true;
@@ -5597,27 +5800,35 @@ mod tests {
 
     #[test]
     fn test_nvidia_same_page_ui_hiding_hags_vsync_and_reopen_reflex_preservation() {
-        // Generic/WARP keeps 5 rows; AMD gets 6 (incl. Anti-Lag 2); Intel gets 7 (incl. XeFG mult + XeLL);
-        // NVIDIA gets 8 rows in the same section.
+        // Generic/WARP keeps 6 rows; AMD gets 7 (incl. RayRegen + Anti-Lag 2); Intel gets 8;
+        // NVIDIA gets 10 rows (incl. DLSS Preset, Ray Reconstruction, DLSS-RR Preset, FG Multiplier, Reflex).
         let warp_rows = upscaling_group_fields(false, false, false);
-        assert_eq!(warp_rows.len(), 5);
+        assert_eq!(warp_rows.len(), 6);
+        assert!(warp_rows.contains(&GfxField::RayRegenMode));
         assert!(!warp_rows.contains(&GfxField::DlssPreset));
+        assert!(!warp_rows.contains(&GfxField::DlssRrPreset));
         assert!(!warp_rows.contains(&GfxField::FgMultiplier));
         assert!(!warp_rows.contains(&GfxField::ReflexMode));
         let amd_rows = upscaling_group_fields(false, true, false);
-        assert_eq!(amd_rows.len(), 6);
+        assert_eq!(amd_rows.len(), 7);
+        assert!(amd_rows.contains(&GfxField::RayRegenMode));
         assert!(!amd_rows.contains(&GfxField::DlssPreset));
+        assert!(!amd_rows.contains(&GfxField::DlssRrPreset));
         assert!(!amd_rows.contains(&GfxField::FgMultiplier));
         assert!(amd_rows.contains(&GfxField::ReflexMode));
         let intel_rows = upscaling_group_fields(false, false, true);
-        assert_eq!(intel_rows.len(), 7);
+        assert_eq!(intel_rows.len(), 8);
+        assert!(intel_rows.contains(&GfxField::RayRegenMode));
         assert!(!intel_rows.contains(&GfxField::DlssPreset));
+        assert!(!intel_rows.contains(&GfxField::DlssRrPreset));
         assert!(intel_rows.contains(&GfxField::FgMultiplier));
         assert!(intel_rows.contains(&GfxField::ReflexMode));
         let nv_rows = upscaling_group_fields(true, false, false);
-        assert_eq!(nv_rows.len(), 8);
+        assert_eq!(nv_rows.len(), 10);
         assert!(nv_rows.contains(&GfxField::UpscaleMode));
         assert!(nv_rows.contains(&GfxField::DlssPreset));
+        assert!(nv_rows.contains(&GfxField::RayRegenMode));
+        assert!(nv_rows.contains(&GfxField::DlssRrPreset));
         assert!(nv_rows.contains(&GfxField::FrameGenMode));
         assert!(nv_rows.contains(&GfxField::FgMultiplier));
         assert!(nv_rows.contains(&GfxField::ReflexMode));
@@ -5838,5 +6049,112 @@ mod tests {
         assert_eq!(st.staged.exp_slod4, 48.0);
         assert!(st.reset_single_field(GfxField::ExpSlod4));
         assert_eq!(st.staged.exp_slod4, 32.0);
+    }
+
+    #[test]
+    fn test_ext_ngx_upscale_option_visibility_formatting_and_preset_preservation() {
+        assert_eq!(
+            std::mem::size_of::<PcSettingsRuntimeStatusC>(),
+            156,
+            "PcSettingsRuntimeStatusC C-ABI v8 size must be 156 bytes"
+        );
+        // Default: ext_ngx_available == 0 -> option 4 hidden, zero extra clutter.
+        let mut st = GfxSettingsUiState::new();
+        st.rt_status.fsr_available = 1;
+        assert_eq!(st.upscale_options(), vec![0, 1]);
+
+        // Opt-in enabled + nvngx.dll discovered -> option 4 appears cleanly on any GPU vendor.
+        st.staged.allow_external_ngx = 1;
+        st.rt_status.ext_ngx_available = 1;
+        assert_eq!(st.upscale_options(), vec![0, 1, 4]);
+        st.set_stepper_index(GfxField::UpscaleMode, 2);
+        assert_eq!(st.staged.upscale_mode, 4);
+        assert!(st.is_field_enabled(GfxField::UpscaleQuality));
+        assert!(!st.is_field_enabled(GfxField::FsrSharpnessPct));
+        assert!(!st.is_field_enabled(GfxField::DlssPreset));
+
+        crate::pc_i18n::with_test_lang(UiLang::En, || {
+            st.staged.render_scale_pct = 100;
+            assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "External NGX (DLAA)");
+            st.staged.render_scale_pct = 67;
+            assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "External NGX (DLSS)");
+            let desc = st.format_text_for_hash(st.desc_hash(GfxField::UpscaleMode)).unwrap();
+            assert!(desc.is_ascii(), "EN description must stay pure ASCII: {desc}");
+            assert!(desc.contains("External NGX channel enabled"));
+        });
+        crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            st.staged.render_scale_pct = 100;
+            assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "外部 NGX (DLAA)");
+            st.staged.render_scale_pct = 67;
+            assert_eq!(st.format_stepper_value(GfxField::UpscaleMode), "外部 NGX (DLSS)");
+            let desc = st.format_text_for_hash(st.desc_hash(GfxField::UpscaleMode)).unwrap();
+            assert!(desc.contains("外部 NGX 通道已启用"));
+            assert!(!desc.contains('「') && !desc.contains('」'));
+        });
+
+        // Quick preset must preserve both upscale_mode=4 and allow_external_ngx=1.
+        let defs = st.defaults;
+        apply_quick_preset(&mut st.staged, &defs, 2);
+        assert_eq!((st.staged.upscale_mode, st.staged.allow_external_ngx), (4, 1));
+    }
+
+    #[test]
+    fn test_ray_regen_ui_rdna4_vs_unsupported_and_preset_preservation() {
+        assert_eq!(GfxField::RayRegenMode.apply_class(), ApplyClass::FrameReset);
+        assert_eq!(GfxField::DlssRrPreset.apply_class(), ApplyClass::FrameReset);
+
+        crate::pc_i18n::with_test_lang(UiLang::ZhHans, || {
+            // 1. AMD RDNA 4 (RX 9070): available, vendor=1, version 1.2.1
+            let mut st = GfxSettingsUiState::new();
+            st.session_open = true;
+            st.rt_status.is_amd_gpu = 1;
+            st.rt_status.ray_regen_available = 1;
+            st.rt_status.ray_regen_vendor = 1;
+            st.rt_status.ray_regen_ver_str[..5].copy_from_slice(b"1.2.1");
+
+            assert!(st.is_field_enabled(GfxField::RayRegenMode));
+            assert_eq!(st.stepper_spec(GfxField::RayRegenMode), (0, 1));
+            assert_eq!(
+                st.format_text_for_hash(H_NAME_BASE + GfxField::RayRegenMode as u32).unwrap(),
+                "AMD FSR 光线再生"
+            );
+            assert!(st.set_stepper_index(GfxField::RayRegenMode, 1));
+            assert_eq!(st.staged.ray_regen_mode, 1);
+            assert_eq!(st.format_stepper_value(GfxField::RayRegenMode), "开启 (1.2.1)");
+            let desc = st.format_text_for_hash(st.desc_hash(GfxField::RayRegenMode)).unwrap();
+            assert!(desc.contains("AMD FSR 光线再生 (1.2.1)") && !desc.contains('「'), "desc={desc}");
+
+            // QuickPreset must preserve RayRegenMode without silently turning it off or on.
+            for pid in 1..=4 {
+                st.set_stepper_index(GfxField::QuickPreset, pid);
+                assert_eq!(st.staged.ray_regen_mode, 1, "preset {pid} must preserve RayRegenMode");
+            }
+            st.selected_subpage = 1;
+            st.reset_current_subpage();
+            assert_eq!(st.staged.ray_regen_mode, 0);
+
+            // 2. Non-RDNA4 AMD GPU: honestly greyed out with RDNA 4 reason.
+            st.rt_status.ray_regen_available = 0;
+            st.rt_status.ray_regen_unavail_reason = 3;
+            assert!(!st.is_field_enabled(GfxField::RayRegenMode));
+            assert_eq!(st.stepper_spec(GfxField::RayRegenMode), (0, 0));
+            assert_eq!(st.format_stepper_value(GfxField::RayRegenMode), "不可用");
+            let desc_un = st.format_text_for_hash(st.desc_hash(GfxField::RayRegenMode)).unwrap();
+            assert!(desc_un.contains("RDNA 4"), "desc_un={desc_un}");
+
+            // 3. NVIDIA Phase 1: vendor=2 label + honest Phase 2 reason + DlssRrPreset greyed out.
+            st.rt_status.is_amd_gpu = 0;
+            st.rt_status.is_nvidia_gpu = 1;
+            st.rt_status.ray_regen_vendor = 2;
+            st.rt_status.ray_regen_unavail_reason = 5;
+            assert_eq!(
+                st.format_text_for_hash(H_NAME_BASE + GfxField::RayRegenMode as u32).unwrap(),
+                "NVIDIA DLSS 光线重建"
+            );
+            assert!(!st.is_field_enabled(GfxField::RayRegenMode));
+            assert!(!st.is_field_enabled(GfxField::DlssRrPreset));
+            let desc_nv = st.format_text_for_hash(st.desc_hash(GfxField::RayRegenMode)).unwrap();
+            assert!(desc_nv.contains("nvngx_dlssd.dll"), "desc_nv={desc_nv}");
+        });
     }
 }

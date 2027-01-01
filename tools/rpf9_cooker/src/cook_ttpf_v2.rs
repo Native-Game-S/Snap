@@ -753,7 +753,7 @@ pub fn is_valid_cooked_ttpf_v2_header(path: &Path) -> bool {
     let g6_flags = u32::from_le_bytes(g6_hdr[12..16].try_into().unwrap());
     g6_ver == pc_v2_layout::G6T2_VERSION
         && g6_tex_cnt == tex_count
-        && g6_flags == pc_v2_layout::G6T2_FLAGS_PC_V2
+        && pc_v2_layout::is_valid_g6t2_flags(g6_flags)
 }
 
 /// Fast batch variant of `cook_ttpf_v2_file_with_checkpoint`: streams with bounded 512 MiB RAM,
@@ -773,12 +773,441 @@ pub fn cook_ttpf_v2_file_with_checkpoint_fast(
         dst_path,
         checkpoint,
         bc_tables,
+        false,
         zlib_level,
         threads,
         false,
         None,
         None,
     )
+}
+
+/// Phase 3 (Scheme A-3): cooks one raw Xbox `.ttpf` directly into PC Native v2 `.ttpf` with
+/// selectable chunk codec (`use_zstd = true` writes `G6T2.flags = 3` Zstd chunks; `false` writes
+/// legacy `flags = 1` zlib chunks).
+#[allow(clippy::too_many_arguments)]
+pub fn cook_ttpf_v2_file_with_codec(
+    src_path: &Path,
+    dst_path: &Path,
+    checkpoint: Option<(&Path, &str)>,
+    bc_tables: &bcpack::Tables,
+    use_zstd: bool,
+    level: i32,
+    threads: usize,
+    deep_orig_verify: bool,
+) -> Result<CookTtpfV2Summary> {
+    cook_ttpf_v2_file_core(
+        src_path,
+        dst_path,
+        checkpoint,
+        bc_tables,
+        use_zstd,
+        level,
+        threads,
+        deep_orig_verify,
+        None,
+        None,
+    )
+}
+
+/// Summary of lossless PC Native v2 `.ttpf` chunk recompression (`zlib -> Zstd L15` or vice versa).
+#[derive(Debug, Clone)]
+pub struct RecompressTtpfV2Summary {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub chunks_total: usize,
+    pub chunks_compressed: usize,
+    pub chunks_raw: usize,
+    pub uncomp_total: u64,
+}
+
+/// Losslessly recompresses an already-cooked PC Native v2 `.ttpf` archive (no Xbox originals needed!)
+/// into `G6T2.flags = 3` (Zstd) or `flags = 1` (zlib) with bounded memory, parallel workers,
+/// 100% per-chunk in-memory roundtrip verification, post-write `open_and_validate_pc_v2_ttpf`, and
+/// atomic staging/publish (safe for in-place `src_path == dst_path`).
+pub fn recompress_ttpf_v2_file(
+    src_path: &Path,
+    dst_path: &Path,
+    use_zstd: bool,
+    level: i32,
+    threads: usize,
+) -> Result<RecompressTtpfV2Summary> {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let parsed = pc_v2_layout::open_and_validate_pc_v2_ttpf(src_path)
+        .map_err(|e| anyhow::anyhow!("source {} failed PC v2 validation: {e}", src_path.display()))?;
+    let bytes_in = parsed.file_len;
+    let cnt = parsed.chunks.len() + 1; // chunk 0 + data chunks + sentinel
+    let c0 = parsed.chunks[0];
+    anyhow::ensure!(c0.codec4 == 0, "chunk 0 must be uncompressed (codec4=0)");
+
+    // Read chunk 0 verbatim and ONLY update `G6T2.flags` (bit 1 = Zstd capability).
+    let mut src_f = File::open(src_path)?;
+    let mut etpf_hdr = vec![0u8; c0.uncomp_len];
+    src_f.seek(SeekFrom::Start(c0.file_off))?;
+    src_f.read_exact(&mut etpf_hdr)?;
+    let tex_count = u32::from_le_bytes(etpf_hdr[8..12].try_into().unwrap()) as usize;
+    let g6_off = pc_v2_layout::g6t2_block_offset(etpf_hdr.len(), tex_count)
+        .context("missing G6T2 offset in chunk 0")?;
+    let new_flags = if use_zstd {
+        pc_v2_layout::G6T2_FLAGS_PC_V2 | pc_v2_layout::G6T2_FLAGS_PC_V2_ZSTD
+    } else {
+        pc_v2_layout::G6T2_FLAGS_PC_V2
+    };
+    etpf_hdr[g6_off + 12..g6_off + 16].copy_from_slice(&new_flags.to_le_bytes());
+
+    if let Some(parent) = dst_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = staging_tmp_path(dst_path);
+    if tmp_path.exists() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    let idx_area_end = 16 + cnt * 8 + 16;
+    let c0_file_off = ((idx_area_end + 255) & !255) as u64;
+    let mut new_idx = vec![0u64; cnt];
+    let zeros_256 = [0u8; 256];
+
+    let data_chunks = &parsed.chunks[1..];
+    let src_allows_zstd = parsed.allows_zstd;
+    let mut chunks_compressed = 0usize;
+    let mut chunks_raw = 0usize;
+    let final_len: u64;
+
+    {
+        let out_file = File::create(&tmp_path)
+            .with_context(|| format!("create {}", tmp_path.display()))?;
+        let mut out_w = std::io::BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+        out_w.write_all(&vec![0u8; c0_file_off as usize])?;
+
+        let c0_aligned = (etpf_hdr.len() + 255) & !255;
+        let c0_pad = c0_aligned - etpf_hdr.len();
+        out_w.write_all(&etpf_hdr)?;
+        if c0_pad > 0 {
+            out_w.write_all(&zeros_256[..c0_pad])?;
+        }
+        new_idx[0] = ((c0_file_off / 256) & 0x03FF_FFFF) | (((c0_pad as u64) & 0xFFF) << 52);
+        let mut cursor = c0_file_off + c0_aligned as u64;
+
+        // Batch data chunks into ~8 MiB uncompressed work units for bounded RAM & high parallelism.
+        let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut b_start = 0usize;
+        let mut b_bytes = 0usize;
+        for (i, ch) in data_chunks.iter().enumerate() {
+            if b_bytes >= 8 * 1024 * 1024 && i > b_start {
+                batches.push(b_start..i);
+                b_start = i;
+                b_bytes = 0;
+            }
+            b_bytes += ch.uncomp_len;
+        }
+        if b_start < data_chunks.len() {
+            batches.push(b_start..data_chunks.len());
+        }
+
+        let n_workers = threads.max(1).min(batches.len().max(1));
+        let max_inflight = n_workers * 3;
+
+        let work_q: Arc<(Mutex<(usize, bool)>, Condvar)> =
+            Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+        let reorder: Arc<(
+            Mutex<(BTreeMap<usize, Result<Vec<(usize, u8, u64, Vec<u8>)>>>, bool)>,
+            Condvar,
+        )> = Arc::new((Mutex::new((BTreeMap::new(), false)), Condvar::new()));
+        let budget: Arc<(Mutex<usize>, Condvar)> = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let write_result: Result<u64> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let wq = Arc::clone(&work_q);
+                let ro = Arc::clone(&reorder);
+                let bg = Arc::clone(&budget);
+                let batches_ref = &batches;
+                handles.push(scope.spawn(move || {
+                    let mut rf = match File::open(src_path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let (lk, cv) = &*ro;
+                            let mut g = lk.lock().unwrap();
+                            g.0.insert(usize::MAX, Err(e.into()));
+                            g.1 = true;
+                            cv.notify_all();
+                            return;
+                        }
+                    };
+                    let mut raw_buf = Vec::new();
+                    let mut dec_buf = Vec::new();
+                    let mut chk_buf = Vec::new();
+                    let mut zstd_dctx = zstd_safe::DCtx::create();
+                    let mut zstd_cctx = zstd_safe::CCtx::create();
+                    let mut comp_tmp = Vec::new();
+                    let mut z_inf = zlib_rs::Inflate::new(true, 15);
+
+                    loop {
+                        // Backpressure on in-flight batches
+                        {
+                            let (blk, bcv) = &*bg;
+                            let mut infl = blk.lock().unwrap();
+                            while *infl >= max_inflight {
+                                if ro.0.lock().unwrap().1 {
+                                    return;
+                                }
+                                infl = bcv.wait(infl).unwrap();
+                            }
+                            *infl += 1;
+                        }
+                        let seq = {
+                            let (lk, _) = &*wq;
+                            let mut g = lk.lock().unwrap();
+                            if g.1 || g.0 >= batches_ref.len() {
+                                let (blk, bcv) = &*bg;
+                                let mut infl = blk.lock().unwrap();
+                                *infl = infl.saturating_sub(1);
+                                bcv.notify_all();
+                                break;
+                            }
+                            let s = g.0;
+                            g.0 += 1;
+                            s
+                        };
+                        let range = batches_ref[seq].clone();
+                        let res: Result<Vec<(usize, u8, u64, Vec<u8>)>> = (|| {
+                            let mut out_items = Vec::with_capacity(range.len());
+                            for ci in range {
+                                let ch = data_chunks[ci];
+                                raw_buf.resize(ch.comp_exact, 0);
+                                rf.seek(SeekFrom::Start(ch.file_off))?;
+                                rf.read_exact(&mut raw_buf)?;
+
+                                dec_buf.resize(ch.uncomp_len, 0);
+                                match ch.codec4 {
+                                    0 => {
+                                        anyhow::ensure!(raw_buf.len() >= ch.uncomp_len);
+                                        dec_buf.copy_from_slice(&raw_buf[..ch.uncomp_len]);
+                                    }
+                                    8 => {
+                                        if src_allows_zstd
+                                            && raw_buf.len() >= 4
+                                            && raw_buf[0..4] == pc_v2_layout::ZSTD_MAGIC
+                                        {
+                                            let got = zstd_dctx
+                                                .decompress(&mut dec_buf, &raw_buf)
+                                                .map_err(|c| {
+                                                    anyhow::anyhow!(
+                                                        "src chunk {} zstd decode failed: {}",
+                                                        ci + 1,
+                                                        zstd_safe::get_error_name(c)
+                                                    )
+                                                })?;
+                                            anyhow::ensure!(got == ch.uncomp_len);
+                                        } else {
+                                            z_inf.reset(true);
+                                            let mut in_p = 0usize;
+                                            let mut out_p = 0usize;
+                                            loop {
+                                                match z_inf.decompress(
+                                                    &raw_buf[in_p..],
+                                                    &mut dec_buf[out_p..],
+                                                    zlib_rs::InflateFlush::NoFlush,
+                                                ) {
+                                                    Ok(zlib_rs::Status::StreamEnd) => break,
+                                                    Ok(zlib_rs::Status::Ok) => {
+                                                        let ni = z_inf.total_in() as usize;
+                                                        let no = z_inf.total_out() as usize;
+                                                        anyhow::ensure!(ni > in_p || no > out_p);
+                                                        in_p = ni;
+                                                        out_p = no;
+                                                    }
+                                                    other => {
+                                                        anyhow::bail!(
+                                                            "src chunk {} zlib decode failed: {other:?}",
+                                                            ci + 1
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            anyhow::ensure!(z_inf.total_out() as usize == ch.uncomp_len);
+                                        }
+                                    }
+                                    other => anyhow::bail!("unsupported chunk codec4={other}"),
+                                }
+
+                                let (codec4, bytes) = if use_zstd {
+                                    let bound = zstd_safe::compress_bound(dec_buf.len());
+                                    if comp_tmp.len() < bound {
+                                        comp_tmp.resize(bound, 0);
+                                    }
+                                    let n = zstd_cctx
+                                        .compress(&mut comp_tmp[..bound], &dec_buf, level)
+                                        .map_err(|c| {
+                                            anyhow::anyhow!(
+                                                "zstd compress failed: {}",
+                                                zstd_safe::get_error_name(c)
+                                            )
+                                        })?;
+                                    if n < dec_buf.len() {
+                                        // 100% bit-exact in-memory roundtrip check on EVERY chunk!
+                                        chk_buf.resize(dec_buf.len(), 0);
+                                        let v = zstd_dctx
+                                            .decompress(&mut chk_buf, &comp_tmp[..n])
+                                            .map_err(|c| {
+                                                anyhow::anyhow!(
+                                                    "zstd roundtrip check failed: {}",
+                                                    zstd_safe::get_error_name(c)
+                                                )
+                                            })?;
+                                        anyhow::ensure!(
+                                            v == dec_buf.len() && chk_buf == dec_buf,
+                                            "zstd roundtrip mismatch at chunk {}",
+                                            ci + 1
+                                        );
+                                        (8u8, comp_tmp[..n].to_vec())
+                                    } else {
+                                        (0u8, dec_buf.clone())
+                                    }
+                                } else {
+                                    pc_v2_layout::zlib_compress_v2_chunk(&dec_buf, level)
+                                        .map_err(|e| anyhow::anyhow!(e))?
+                                };
+                                out_items.push((ci, codec4, ch.uncomp_off, bytes));
+                            }
+                            Ok(out_items)
+                        })();
+
+                        let is_err = res.is_err();
+                        let (lk, cv) = &*ro;
+                        let mut g = lk.lock().unwrap();
+                        g.0.insert(seq, res);
+                        if is_err {
+                            g.1 = true;
+                        }
+                        cv.notify_all();
+                        if is_err {
+                            break;
+                        }
+                    }
+                }));
+            }
+
+            let mut next_seq = 0usize;
+            while next_seq < batches.len() {
+                let ready = {
+                    let (lk, cv) = &*reorder;
+                    let mut g = lk.lock().unwrap();
+                    loop {
+                        if let Some(err) = g.0.remove(&usize::MAX) {
+                            break err;
+                        }
+                        if let Some(item) = g.0.remove(&next_seq) {
+                            break item;
+                        }
+                        if g.1 {
+                            let fk = g.0.keys().copied().find(|k| g.0[k].is_err());
+                            if let Some(k) = fk {
+                                break g.0.remove(&k).unwrap();
+                            }
+                        }
+                        g = cv.wait(g).unwrap();
+                    }
+                };
+                {
+                    let (blk, bcv) = &*budget;
+                    let mut infl = blk.lock().unwrap();
+                    *infl = infl.saturating_sub(1);
+                    bcv.notify_all();
+                }
+                let items = ready?;
+                for (ci, codec4, u_off, bytes) in items {
+                    if codec4 == 8 {
+                        chunks_compressed += 1;
+                    } else {
+                        chunks_raw += 1;
+                    }
+                    let aligned = (bytes.len() + 255) & !255;
+                    let pad = aligned - bytes.len();
+                    out_w.write_all(&bytes)?;
+                    if pad > 0 {
+                        out_w.write_all(&zeros_256[..pad])?;
+                    }
+                    new_idx[1 + ci] = ((cursor / 256) & 0x03FF_FFFF)
+                        | (((codec4 as u64) & 0xF) << 26)
+                        | (((u_off / 4096) & 0x3F_FFFF) << 30)
+                        | (((pad as u64) & 0xFFF) << 52);
+                    cursor += aligned as u64;
+                }
+                next_seq += 1;
+            }
+
+            for h in handles {
+                let _ = h.join();
+            }
+            Ok(cursor)
+        });
+
+        final_len = match write_result {
+            Ok(c) => c,
+            Err(e) => {
+                drop(out_w);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+
+        new_idx[cnt - 1] =
+            ((final_len / 256) & 0x03FF_FFFF) | (((parsed.uncomp_total / 4096) & 0x3F_FFFF) << 30);
+
+        out_w.flush()?;
+        let mut out_f = out_w.into_inner().map_err(|e| e.into_error())?;
+        let mut rds5_hdr = [0u8; 16];
+        rds5_hdr[0..4].copy_from_slice(RDS5_MAGIC);
+        rds5_hdr[4..8].copy_from_slice(&(cnt as u32).to_le_bytes());
+        rds5_hdr[8..16].copy_from_slice(&parsed.uncomp_total.to_le_bytes());
+        out_f.seek(SeekFrom::Start(0))?;
+        out_f.write_all(&rds5_hdr)?;
+        for &e in &new_idx {
+            out_f.write_all(&e.to_le_bytes())?;
+        }
+        out_f.write_all(&etpf_hdr[0..16])?;
+        out_f.flush()?;
+        out_f.sync_all()?;
+    }
+
+    // Strict post-write structural validation on the staged `.tmp` file before atomic publish!
+    let post = pc_v2_layout::open_and_validate_pc_v2_ttpf(&tmp_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        anyhow::anyhow!("post-write PC v2 validation failed for {}: {e}", tmp_path.display())
+    })?;
+    anyhow::ensure!(
+        post.allows_zstd == use_zstd && post.file_len == final_len && post.uncomp_total == parsed.uncomp_total,
+        "post-write metadata mismatch"
+    );
+
+    // Atomic replacement (works cleanly even when src_path == dst_path!)
+    drop(src_f);
+    if dst_path.exists() {
+        let bak_path = dst_path.with_extension("ttpf.p3_bak");
+        let _ = std::fs::remove_file(&bak_path);
+        std::fs::rename(dst_path, &bak_path)?;
+        if let Err(e) = std::fs::rename(&tmp_path, dst_path) {
+            let _ = std::fs::rename(&bak_path, dst_path);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        let _ = std::fs::remove_file(&bak_path);
+    } else {
+        std::fs::rename(&tmp_path, dst_path)?;
+    }
+
+    Ok(RecompressTtpfV2Summary {
+        bytes_in,
+        bytes_out: final_len,
+        chunks_total: data_chunks.len(),
+        chunks_compressed,
+        chunks_raw,
+        uncomp_total: parsed.uncomp_total,
+    })
 }
 
 /// Internal variant allowing failure-injection tests to verify fail-closed staging/no-publish
@@ -799,6 +1228,7 @@ pub(crate) fn cook_ttpf_v2_file_with_hooks(
         dst_path,
         checkpoint,
         bc_tables,
+        false,
         zlib_level,
         threads,
         true,
@@ -823,6 +1253,7 @@ fn cook_ttpf_v2_file_core(
     dst_path: &Path,
     checkpoint: Option<(&Path, &str)>,
     bc_tables: &bcpack::Tables,
+    use_zstd: bool,
     zlib_level: i32,
     threads: usize,
     deep_orig_verify: bool,
@@ -1065,8 +1496,12 @@ fn cook_ttpf_v2_file_core(
     etpf_hdr[g6_off..g6_off + 4].copy_from_slice(pc_v2_layout::G6T2_MAGIC);
     etpf_hdr[g6_off + 4..g6_off + 8].copy_from_slice(&pc_v2_layout::G6T2_VERSION.to_le_bytes());
     etpf_hdr[g6_off + 8..g6_off + 12].copy_from_slice(&(tex_count as u32).to_le_bytes());
-    etpf_hdr[g6_off + 12..g6_off + 16]
-        .copy_from_slice(&pc_v2_layout::G6T2_FLAGS_PC_V2.to_le_bytes());
+    let g6_flags = if use_zstd {
+        pc_v2_layout::G6T2_FLAGS_PC_V2 | pc_v2_layout::G6T2_FLAGS_PC_V2_ZSTD
+    } else {
+        pc_v2_layout::G6T2_FLAGS_PC_V2
+    };
+    etpf_hdr[g6_off + 12..g6_off + 16].copy_from_slice(&g6_flags.to_le_bytes());
     for (i, &sz) in pc_lut32.iter().enumerate() {
         etpf_hdr[g6_off + 16 + i * 4..g6_off + 20 + i * 4]
             .copy_from_slice(&(sz as u32).to_le_bytes());
@@ -1315,8 +1750,8 @@ fn cook_ttpf_v2_file_core(
                                                     let seg = &cooked.payload
                                                         [rel_off + pos..rel_off + pos + take];
                                                     let (codec4, bytes) =
-                                                        pc_v2_layout::zlib_compress_v2_chunk(
-                                                            seg, zlib_level,
+                                                        pc_v2_layout::compress_v2_chunk(
+                                                            seg, use_zstd, zlib_level,
                                                         )
                                                         .map_err(|e| anyhow::anyhow!(e))?;
                                                     out_chunks.push((

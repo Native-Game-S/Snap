@@ -2759,6 +2759,22 @@ pub fn global_offset(gpu: u64) -> u32 {
     slot as u32 * 32
 }
 
+/// Safely converts a GPU descriptor handle stored in `sga_ctx + 0x32160` (`ud0`..`ud3`) into
+/// its base persistent `VIEW_HEAP` slot index (`None` if null or out of range).
+pub(crate) fn global_gpu_slot(gpu: u64) -> Option<u32> {
+    let h = unsafe { VIEW_HEAP.load(Ordering::Acquire).as_ref() }?;
+    if gpu < h.native_gpu_start || h.native_inc == 0 {
+        return None;
+    }
+    let delta = gpu - h.native_gpu_start;
+    let inc = u64::from(h.native_inc);
+    if delta % inc != 0 {
+        return None;
+    }
+    let slot = delta / inc;
+    (slot < u64::from(HEAP0_PERSISTENT_SLOTS)).then_some(slot as u32)
+}
+
 // Pure-native PC descriptor root binder (Stage 4):
 // - 1-slot (`g2` / single-slot `g1`) bindings resolve directly to `POOL0` or compact `P380`
 //   `BIG0_STATIC_GPU` (`HEAP0[360,448..425,984]`, zero `reserve`, zero `CopyDescriptors`).
@@ -3954,6 +3970,119 @@ pub(crate) fn ensure_specular_aa_scratch_uav_slot(
                 .CreateUnorderedAccessView(res, None, Some(&uav_desc), sv_cpu_h);
         }
         SPECULAR_AA_UAV_RES_RAW[idx].store(raw, Ordering::Release);
+    }
+    Some(slot)
+}
+
+/// Reserved `VIEW_HEAP` descriptor slots for native Ray Regeneration / Ray Reconstruction
+/// shared guide textures (`SYS_RAW_SRV_SLOTS - 24 .. SYS_RAW_SRV_SLOTS - 8`:
+/// 6 persistent UAV slots `0..6` + 4 persistent SRV slots `6..10`, zero per-frame descriptors,
+/// zero allocations when Ray Regeneration is OFF).
+static RR_DESC_RES_RAW: [AtomicUsize; 14] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+
+pub(crate) fn clear_rr_slot_cache() {
+    for a in &RR_DESC_RES_RAW {
+        a.store(0, Ordering::Release);
+    }
+}
+
+pub(crate) fn ensure_rr_uav_slot(
+    g: &device::NativeGpu,
+    idx: usize,
+    fmt: DXGI_FORMAT,
+    res: &ID3D12Resource,
+) -> Option<u32> {
+    if idx >= 6 {
+        return None;
+    }
+    let h = unsafe { VIEW_HEAP.load(Ordering::Acquire).as_ref() }?;
+    let slot = h
+        .desc
+        .count
+        .checked_add(TYPED_NULL_SLOTS + SYS_RAW_SRV_SLOTS - 24 + (idx as u32))?;
+    if slot >= h.native_count {
+        return None;
+    }
+    let raw = res.as_raw() as usize;
+    if RR_DESC_RES_RAW[idx].load(Ordering::Acquire) != raw {
+        let sv_cpu_h = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: h.native_cpu_start + (slot as usize) * (h.native_inc as usize),
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV {
+                    MipSlice: 0,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        unsafe {
+            g.device
+                .CreateUnorderedAccessView(res, None, Some(&uav_desc), sv_cpu_h);
+        }
+        RR_DESC_RES_RAW[idx].store(raw, Ordering::Release);
+    }
+    Some(slot)
+}
+
+pub(crate) fn ensure_rr_srv_slot(
+    g: &device::NativeGpu,
+    idx: usize,
+    fmt: DXGI_FORMAT,
+    res: &ID3D12Resource,
+) -> Option<u32> {
+    if idx >= 8 {
+        return None;
+    }
+    let cache_idx = 6 + idx;
+    let h = unsafe { VIEW_HEAP.load(Ordering::Acquire).as_ref() }?;
+    let slot = h
+        .desc
+        .count
+        .checked_add(TYPED_NULL_SLOTS + SYS_RAW_SRV_SLOTS - 24 + (cache_idx as u32))?;
+    if slot >= h.native_count {
+        return None;
+    }
+    let raw = res.as_raw() as usize;
+    if RR_DESC_RES_RAW[cache_idx].load(Ordering::Acquire) != raw {
+        let sv_cpu_h = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: h.native_cpu_start + (slot as usize) * (h.native_inc as usize),
+        };
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        unsafe {
+            g.device
+                .CreateShaderResourceView(res, Some(&srv_desc), sv_cpu_h);
+        }
+        RR_DESC_RES_RAW[cache_idx].store(raw, Ordering::Release);
     }
     Some(slot)
 }

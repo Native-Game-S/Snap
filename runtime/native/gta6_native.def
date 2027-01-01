@@ -257,3 +257,5 @@ EXPORTS
     gta6_native_sysdep_wait
     gta6_native_sysdep_shutdown_wake
     gta6_native_job1_drain_bucket
+    gta6_native_register_post_upscale_cb
+    gta6_native_unregister_post_upscale_cb

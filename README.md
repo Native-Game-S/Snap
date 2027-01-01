@@ -11,17 +11,18 @@ Snap is an in-progress **native Windows D3D12 port** of the Xbox Series edition 
 
 ---
 
-## Latest Release — [`v0.1.8a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.8a)
+## Latest Pre-Release — [`v0.1.9-rc1`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.9-rc1) (Stable: [`v0.1.8a`](https://github.com/Native-Game-S/Snap/releases/tag/v0.1.8a))
 
 Full release notes and older changelogs are published on the [Releases page](https://github.com/Native-Game-S/Snap/releases).
 
-- **Unified Standard `7952987A` Saves & Cross-Launcher Sharing**: Unified `snap_platform.dll` native disk saves directly onto the community-standard `7952987A` format (zero runtime bridge, zero conversion, 100% interoperable with VIctory, larp, WingVIn, Suspect, mandy, Vodka, Clancy, Darner, and Beddie; legacy `xgamesave\` saves auto-migrate non-destructively on first launch). Added direct shared-folder selection (`Choose Folder…` / 1-click `Use Directly`), standard `7952987A` ZIP export/import, Save Vault auto-backups, and `.NET 4.8` `longPathAware` (`>260`-char) support in `SnapLauncher.exe`.
-- **NVIDIA Ada Mesh Shader Geometry Explosion Root Fix & Universal DXIL Guard**: Fixed all 6 PC/Ada semantic hazard classes (Factors A–F) across all `207/207` clean-room Mesh Shaders and added compile-time DXIL contract validation in `shader_src_compiler` (`pc_contracts.rs`, `15/15` unit tests passing); verified `0/20` geometry explosions and `+6.4%` faster than Oracle on RTX 4060 Ti.
-- **Fast-Turn Character Blur / FG Flicker & Intel XeLL Frame-ID Fix**: Build-time PE patch skips the console `330°/s` rotation-only `prevCamMtx` clamp to eliminate motion-vector blur and frame-generation flicker during fast mouse turns; fixed Intel XeLL/XeFG sleeping-thread frame-ID steal in `XeFramePairing` (`Marker already submitted` reduced to `0`, `>33.3 ms` frames reduced to `0`).
-- **341 Clean-Room SM 6.6 HLSL Shaders (`336 → 341`)**: Added 5 Priority 1B/1C hot clean-room shaders (`PS_TiledWeathering`, `CS_BatchCullMeshlets_ParaboloidShadows` current & Prev, `CS_GatherRaymarchedLocalLightsClassified16`, and `CS_GeneratePrecisionVolume`), compiled and verified across Wave64 & Wave32.
-- **Non-Interactive Desktop Cursor Guard**: Guarded `ClipCursor` / `ShowCursor` / `SetCursor` in `present.rs` so background isolated-desktop automation never captures the user's active interactive desktop cursor.
-- **Zero-Recook Incremental Upgrade**: `rpf9_cooker.exe`, `bink_cooker.exe`, and `shader_compiler.exe` are byte-identical to `v0.1.8` — existing `v0.1.8` installs automatically skip Steps 1–5 (~280 GB large files, textures, RT geometry, and all 789 videos/AAC tracks) and only refresh Steps 6–8 and runtime DLLs.
-- **Verification**: `bridge_guard.py` = `0` bridge markers (`0` R2 remaining); `gta6_platform` `175/175` unit tests, `shader_src_compiler` `15/15` unit tests, and `SnapLauncher` `542/542` regression tests passing.
+- **Phase 1 Native Ray Regeneration (AMD RDNA 4 FSR Ray Regeneration 1.2.1 MVP)**: Added shared native guide packing (`rr_guides.rs`, C-ABI v8 UI, MIT `amd_fidelityfx_denoiser_dx12.dll` v1.2.1 & `sl.dlss_d.dll` v2.14.16; proprietary `nvngx_dlssd.dll` is never bundled). Default **OFF** with zero overhead (zero DLL loads, zero VRAM allocation); when enabled on AMD RDNA 4 (`RX 9070`, 1440p Series X + FSR 4.1.2 Quality), replaces RAGE's Opaque SR denoiser natively (`16.59 ms / 60.3 fps`, `1% low = 21.30 ms`, `>33.3 ms = 0`, `7.97 GiB` VRAM, `2898/2898` dispatches with `0` errors).
+- **Post-Upscale Mod ABI v2 & Opt-In External PC NGX Channel**: Opened vendor-agnostic Post-Upscale D3D12 & XInput mod callbacks (`mods_sdk/snap_mod_api.h`, ABI v2, single-atomic skip when unused) and a strictly opt-in External PC NGX (`nvngx.dll` / OptiScaler) channel with a guided **Upscaler Plugins** launcher dialog and 1-click ZIP/DLL import (default OFF, zero DLL probes when disabled).
+- **Disk Footprint Reduction (`-53.3%`, `291.7 → 136.2 GiB`) & 1-Click Lossless Shrink/Revert**: Added `.g6rg` v2 Zstd geometry sidecars, D3D12 CQP 30/32 movie cooking, extent-backed read-only `.pc_ovl` RPF9 overlays, native PC Zstd `.ttpf` v2, and a 1-click lossless shrink/revert workflow in `SnapLauncher.exe` (`scripts/shrink_existing_install.ps1`) with zero performance regression and 100% backward compatibility for existing `0.1.1–0.1.8a` installs.
+- **Universal Mod Compatibility**: Added offline `.ttpf` / RSC8 / Add-on Pack / `dlclist.xml` `%ROOT%` cooking, native `%ROOT%` macro registration, VISE/ViceHook & RawStreamer support, and retail `.rdata` PE identity preservation.
+- **3-Tier Top-Left Aero OSD & Live Graphics Fixes**: Redesigned the `F10` / `Shift+F10` performance OSD into 3 compact top-left glass tiers with bilingual hotkey hints; fixed live DLSS preset switching (`K ↔ L`, `#13`) and VIrage 12/12 graphics settings reading (`0x01d70c53`).
+- **353 Clean-Room SM 6.6 HLSL Shaders (`341 → 353`)**: Added 12 P1D clean-room `nv_lighting` deferred pixel shaders (`TERRAIN_GLINTS` × 4 + `WETNESS` × 8), verified on both AMD RX 9070 and NVIDIA RTX 4060 Ti (`0` spills, `312/312` quad DXIL equivalence).
+- **Zero-Recook Step 1–5 Upgrade**: `rpf9_cooker.exe` and `bink_cooker.exe` SHAs are canonicalized for `0.1.1–0.1.8a` installs — existing players skip all ~280 GB Steps 1–5 and only refresh Steps 6–8 (~12 new shaders + ~1 s relink + ~2 s PSO prewarm).
+- **Verification**: `bridge_guard.py` = `0` bridge markers (`0` R2 remaining, `4B=456`, `5B=1539`); `587/587` Rust tests across touched crates + `590/590` `SnapLauncher` regression tests passing; Wave32 WARP 75 s Debug+GBV `0` errors; RX 9070 1440p Series X clean first-run `01_newgame` `14.20 ms (70.44 fps)`, `downtown_night_ave` `19.61 ms (51.0 fps)`, `fg_fresh_pso = 0`, `cold_compile = 0`, `load_miss = 0`, `fg_disk_hit = 0`, all runtime transfers `0`.
 
 ---
 
@@ -29,10 +30,10 @@ Full release notes and older changelogs are published on the [Releases page](htt
 
 | Component | Path | License | Role |
 |---|---|---|---|
-| **Native Runtime** | [`runtime/native/`](runtime/native/), [`runtime/platform/`](runtime/platform/) | GNU GPL v3.0 | Native D3D12 graphics/memory/sync/DXR backend (`snap_native.dll`) and Windows platform services (`snap_platform.dll`: Raw Input KBM, audio/XMA2/Opus/AAC, DirectStorage, standard `7952987A` saves, video) |
-| **Offline Toolchain** | [`tools/`](tools/) | GNU GPL v3.0 | Build-time PE relinker (`pe_relinker`), asset/texture/signature cooker (`rpf9_cooker`), D3D12 hardware video + AAC cooker (`bink_cooker`), GFX10.3 → SM 6.6 DXIL compiler (`shader_compiler`), clean-room HLSL compiler (`shader_src_compiler`), PSO prewarmer (`pso_prewarm`), architecture guard (`arch_guard`) |
-| **Clean-Room HLSL** | [`shaders_src/`](shaders_src/) | GNU GPL v3.0 | 341 active clean-room SM 6.6 HLSL source shaders compiled offline via DXC for Wave64 & Wave32 |
-| **Launcher UI Shell** | [`tools/installer/`](tools/installer/) | MIT | Single-EXE .NET 4.8 WPF installer & launcher (`SnapLauncher.exe`), hardware checks, Universal Save Manager & Save Vault, updater, and regression tests |
+| **Native Runtime** | [`runtime/native/`](runtime/native/), [`runtime/platform/`](runtime/platform/) | GNU GPL v3.0 | Native D3D12 graphics/memory/sync/DXR/Ray-Regen backend (`snap_native.dll`) and Windows platform services (`snap_platform.dll`: Raw Input KBM, audio/XMA2/Opus/AAC, DirectStorage, standard `7952987A` saves, universal mods, video) |
+| **Offline Toolchain** | [`tools/`](tools/) | GNU GPL v3.0 | Build-time PE relinker (`pe_relinker`), asset/texture/overlay/mod/signature cooker (`rpf9_cooker`), D3D12 hardware video + AAC cooker (`bink_cooker`), GFX10.3 → SM 6.6 DXIL compiler (`shader_compiler`), clean-room HLSL compiler (`shader_src_compiler`), PSO prewarmer (`pso_prewarm`), architecture guard (`arch_guard`) |
+| **Clean-Room HLSL** | [`shaders_src/`](shaders_src/) | GNU GPL v3.0 | 353 active clean-room SM 6.6 HLSL source shaders compiled offline via DXC for Wave64 & Wave32 |
+| **Launcher UI Shell** | [`tools/installer/`](tools/installer/) | MIT | Single-EXE .NET 4.8 WPF installer & launcher (`SnapLauncher.exe`), hardware checks, 1-click Lossless Shrink, Upscaler Plugins GUI, Universal Save Manager & Save Vault, updater, and regression tests |
 
 ---
 
@@ -42,10 +43,10 @@ Full release notes and older changelogs are published on the [Releases page](htt
 |---|---|---|
 | **OS** | 64-bit Windows 10 2004 (19041)+ with D3D12 Enhanced Barriers driver support | 64-bit Windows 11 22H2 / 24H2+ |
 | **CPU** | x86-64 with AVX2, FMA, F16C, BMI1/2, ADX, LZCNT, AES-NI, PCLMULQDQ, MOVBE, POPCNT, SSE4.2 (Intel 6th Gen+ / AMD Ryzen 1000+) | Modern 6-core / 12-thread CPU or higher (AMD Zen 2+ enables native path) |
-| **GPU** | AMD RX 6000+ / NVIDIA RTX 20+ with DXR 1.1, Mesh Shaders, Enhanced Barriers, SM 6.6, 1M View Heap | AMD RX 7000/9000 / NVIDIA RTX 40+ (end-to-end verified on RX 9070 16 GB & RTX 4060 Ti 16 GB) |
+| **GPU** | AMD RX 6000+ / NVIDIA RTX 20+ with DXR 1.1, Mesh Shaders, Enhanced Barriers, SM 6.6, 1M View Heap | AMD RX 7000/9000 / NVIDIA RTX 40+ (end-to-end verified on RX 9070 16 GB & RTX 4060 Ti 16 GB; FSR Ray Regeneration requires AMD RDNA 4) |
 | **VRAM** | **12 GB** | **16 GB+** |
 | **System RAM** | **16 GB** (requires ≥ 16 GB system-managed Windows pagefile) | **32 GB+** |
-| **Storage** | ≥ 320 GB free on SSD (~290 GB independent output, or ~234 GB with opt-in NTFS RO Source Reuse) | Non-system NVMe SSD with ≥ 320 GB free |
+| **Storage** | ≥ 320 GB free on SSD (~290 GB independent output, or ~136 GB with opt-in Lossless Shrink / RO Overlay) | Non-system NVMe SSD with ≥ 320 GB free |
 | **Input** | Native keyboard & mouse (no controller required) or XInput controller | Native KBM + Xbox controller seamlessly coexisting |
 
 - **8 GB VRAM GPUs** are below the minimum specification: 1440p default max quality uses ~7.1–8.7 GiB local VRAM and may spill or trigger memory-protection exit (`0xDEAD0001`). Lowering resolution to 1080p or adjusting graphics settings is recommended on 8 GB cards.
@@ -56,13 +57,13 @@ Full release notes and older changelogs are published on the [Releases page](htt
 
 ## Quick Start
 
-1. Download the latest archive (`snap-0.1.8a.zip` + `.sha256`) from [GitHub Releases](https://github.com/Native-Game-S/Snap/releases) (or split parts from [GTA HUB](https://git.gtahub.st/doomsday-native/Snap/releases)), verify the SHA-256 checksum, and extract into a standalone folder (**never** inside your original game directory).
+1. Download the latest archive (`snap-0.1.9-rc1.zip` + `.sha256`, or stable `snap-0.1.8a.zip`) from [GitHub Releases](https://github.com/Native-Game-S/Snap/releases) (or split parts from [GTA HUB](https://git.gtahub.st/doomsday-native/Snap/releases)), verify the SHA-256 checksum, and extract into a standalone folder (**never** inside your original game directory).
 2. Run `SnapLauncher.exe` and select:
    - **Original Game Location**: your legally owned Xbox Series `1.0.2.1` folder (strictly read-only).
-   - **Output Directory**: a writable SSD directory with ≥ 320 GB free (e.g., `E:\Snap`).
-3. Click the center **SNAP** button to run the 8-step local cooking pipeline and PSO prewarm. Existing `0.1.8` installs automatically skip ~280 GB Steps 1–5 (large files, textures, RT geometry, and all 789 videos/AAC tracks) when upgrading.
-4. *(Optional)* In **Config & HW → Universal Saves**, point Snap directly to any existing `7952987A` save folder from another port (`Choose Folder…` or `Use Directly`) to share saves with zero copying.
-5. Choose your display resolution and click **Play**. Press `F1` to toggle the keybind HUD, `F10` for the performance OSD, and `F9` to capture diagnostic clips/telemetry.
+   - **Output Directory**: a writable SSD directory (e.g., `E:\Snap`).
+3. Click the center **SNAP** button to run the 8-step local cooking pipeline and PSO prewarm. Existing `0.1.1–0.1.8a` installs automatically skip ~280 GB Steps 1–5 (large files, textures, RT geometry, and all 789 videos/AAC tracks) and only refresh Steps 6–8.
+4. *(Optional)* In **Config & HW**, use **Universal Saves** to share any existing `7952987A` save folder directly, **Storage Shrink** to reclaim up to ~155 GiB losslessly, or **Upscaler Plugins** to import opt-in third-party NGX plugins.
+5. Choose your display resolution and click **Play**. Press `F1` to toggle the keybind HUD, `F10` / `Shift+F10` for the 3-tier top-left performance OSD, and `F9` to capture diagnostic clips/telemetry.
 
 > **Update Channel**: Public builds check `https://github.com/Native-Game-S/Snap/releases/latest/download/latest.json` manually via **Check Updates** (overridable via `--update-feed <url>` or `GTA6_UPDATE_FEED`). Updates never modify your cooked assets, live saves, or `SaveVault`.
 
@@ -133,7 +134,7 @@ $wpf = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\WPF'
     tools\installer\LauncherStrings.cs `
     scripts\portable\NvProfile.cs
 
-# Run standalone launcher regression suite (542 tests)
+# Run standalone launcher regression suite (590 tests)
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\installer\tests\run_launcher_tests.ps1
 ```
 
@@ -144,19 +145,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\installer\tests\run_la
 ```text
 .
 ├── Cargo.toml / Cargo.lock      # Rust workspace & locked dependencies
-├── VERSION                      # Current semantic version (0.1.8a)
+├── VERSION                      # Current semantic version (0.1.9-rc1)
 ├── COPYING / LICENSE            # GNU GPL v3.0 full text & component license boundaries
 ├── THIRD_PARTY_NOTICES.txt      # Third-party permissive & vendor redistributable notices
 ├── AGENTS.md                    # Zero-bridge architecture rules & acceptance gates
 ├── README.md                    # Project overview, requirements & build guide
 ├── runtime/                     # GNU GPL v3.0 — native runtime libraries
 │   ├── minidump.rs              # BlackBox crash minidump helper
-│   ├── native/                  # snap_native.dll (D3D12 graphics/memory/sync/DXR/OSD)
-│   └── platform/                # snap_platform.dll (KBM, audio/XMA2/Opus/AAC, storage, 7952987A saves, video)
-├── shaders_src/                 # GNU GPL v3.0 — 341 active clean-room SM 6.6 HLSL shaders + manifest
+│   ├── native/                  # snap_native.dll (D3D12 graphics/memory/sync/DXR/AFRR/OSD/NGX)
+│   └── platform/                # snap_platform.dll (KBM, audio/XMA2/Opus/AAC, storage, 7952987A saves, mods, video)
+├── shaders_src/                 # GNU GPL v3.0 — 353 active clean-room SM 6.6 HLSL shaders + manifest
 ├── tools/                       # Offline toolchain & launcher
 │   ├── pe_relinker/             # GNU GPL v3.0 — build-time PE relinker & patch definitions
-│   ├── rpf9_cooker/             # GNU GPL v3.0 — offline RPF9/TTPF/G6RG/signature cooker
+│   ├── rpf9_cooker/             # GNU GPL v3.0 — offline RPF9/TTPF/G6RG/overlay/mod/signature cooker
 │   ├── bink_cooker/             # GNU GPL v3.0 — D3D12 hardware video + MF AAC audio cooker
 │   ├── shader_compiler/         # GNU GPL v3.0 — GFX10.3 → SM 6.6 DXIL offline compiler (gfx10_dxil)
 │   ├── shader_src_compiler/     # GNU GPL v3.0 — clean-room HLSL → G6DX compiler, CFG & DXIL contract guards
@@ -167,9 +168,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\installer\tests\run_la
 │   ├── r209_audit/              # GNU GPL v3.0 — offline texture layout auditor
 │   ├── installer/               # MIT License  — SnapLauncher.exe WPF shell & regression suite
 │   └── bench/ / creator/ / frame_census/ / routes/ / user_mark/
-├── mods_sdk/ / examples/        # GNU GPL v3.0 — native pure-C Mod ABI header & samples
+├── mods_sdk/ / examples/        # GNU GPL v3.0 — native pure-C Mod ABI v2 header & samples
 ├── docs/                        # GNU GPL v3.0 — ABI boundary, bridge inventory & design reports
-├── scripts/                     # GNU GPL v3.0 — build, packaging & portable helper scripts
+├── scripts/                     # GNU GPL v3.0 — build, packaging, shrink & portable helper scripts
 └── config/                      # Default runtime settings template
 ```
 
@@ -180,12 +181,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\installer\tests\run_la
 - **Core Native Runtime, Offline Toolchain, Shaders & Docs** (`runtime/`, `tools/*`, `shaders_src/`, `mods_sdk/`, `docs/`, `scripts/`): **GNU GPL v3.0** ([`COPYING`](COPYING), [`LICENSE`](LICENSE)).
 - **Offline Shader Compiler** (`tools/shader_compiler/`): **GNU GPL v3.0** ([`tools/shader_compiler/LICENSE`](tools/shader_compiler/LICENSE), [`tools/shader_compiler/NOTICE`](tools/shader_compiler/NOTICE)), derived from upstream VIctory / larp `crates/victory-shader`. In binary distributions, `tools/shader_compiler.exe` runs strictly as an independent CLI subprocess.
 - **Launcher UI Shell** (`tools/installer/`): **MIT License** ([`LICENSE`](LICENSE) §1).
-- **Third-Party Redistributables**: Official signed Microsoft D3D12 Agility SDK `1.621.0`, Windows SDK `dxil.dll`/`dxcompiler.dll`, AMD FidelityFX SDK v2.4.0, NVIDIA Streamline v2.14.16, and Intel XeSS 3 SDK v3.0.2 are shipped in binary releases only (never committed to this source repository); see [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
+- **Third-Party Redistributables**: Official signed Microsoft D3D12 Agility SDK `1.621.0`, Windows SDK `dxil.dll`/`dxcompiler.dll`, AMD FidelityFX SDK v2.4.0 (incl. MIT `amd_fidelityfx_denoiser_dx12.dll`), NVIDIA Streamline v2.14.16 (incl. MIT `sl.dlss_d.dll`; proprietary `nvngx_dlssd.dll` is NOT bundled), and Intel XeSS 3 SDK v3.0.2 are shipped in binary releases only (never committed to this source repository); see [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
 
 ### Corresponding Source Tag Mapping (`tools/shader_compiler.exe`, GPL-3.0 §6)
 
 | Release | `tools/shader_compiler.exe` SHA-256 | Source Tag | Summary |
 |---|---|---|---|
+| **`v0.1.9-rc1`** (`seq=1372`) | `D37772D5DC84BD94450C712340D3BCC79EA0CF07C587DE7B1FD6391A207FFF23` | [`shader-compiler-261e2dc`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-261e2dc) | Workspace `Cargo.lock` rebuild (`tools/shader_compiler/` source unchanged from `dadfd32`) |
 | **`v0.1.8`–`v0.1.8a`** (`seq=1325–1336`) | `3A6BAF017130D529E28B917F6294F4268C1690EB81A026B788FC8D1FA5767C42` | [`shader-compiler-dadfd32`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-dadfd32) | PS WQM `demote-to-helper` native `dx.op.discard` lowering across 4,863 pixel shaders (eliminates tree canopy green border artifacts) |
 | `v0.1.7`–`v0.1.7a-rc1` (`seq=1303–1311`) | `1C1C4AFF8AFC9615C428A3986C0D78A3F016D3F726FE5BBE4377E36BA3F556BB` | [`shader-compiler-b6cd6df`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-b6cd6df) | Eliminated all 4,646 residual `WaveReadLaneFirst` waterfall loops across 25,906 shaders (Blackwell Wave32 hang fix) |
 | `v0.1.6`–`v0.1.6a` (`seq=1283–1285`) | `C69DF0C380B8529AF6E128549BD2D6C6B9C5A9EAEA9AD5870CD00DA5C9BA519B` | [`shader-compiler-e2f2973`](https://github.com/Native-Game-S/Snap/tree/shader-compiler-e2f2973) | Wave32 PS `v_mbcnt_lo(-1,b)` full host lane index (146-shader stripe flicker fix), BoolOp DAG, Mesh output hoist, diamond fold, FTZ `-0.0`, `lane_pairs` batching |

@@ -169,8 +169,8 @@ PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
    THE SOFTWARE.
 
-6. AMD FidelityFX FSR SDK v2.4.0 (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) — MIT License
-   Used by: `assets/snap_native.dll` (`fsr`, `framegen`, optional dynamically loaded runtime components)
+6. AMD FidelityFX FSR SDK v2.4.0 (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`, `amd_fidelityfx_denoiser_dx12.dll`) — MIT License
+   Used by: `assets/snap_native.dll` (`fsr`, `framegen`, `afrr`, optional dynamically loaded runtime components)
    Source: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (v2.4.0, 2026-10-28)
    Verified Official Signed Binaries (Authenticode: Advanced Micro Devices, Inc.):
    - `amd_fidelityfx_loader_dx12.dll` (FileVersion 2.3.0.4555, 39,184 B,
@@ -179,6 +179,8 @@ PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)
      SHA-256 `AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE`)
    - `amd_fidelityfx_framegeneration_dx12.dll` (FileVersion 4.0.2.4555, 29,679,376 B,
      SHA-256 `E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6`)
+   - `amd_fidelityfx_denoiser_dx12.dll` (FileVersion 1.2.1.4555, 8,993,552 B,
+     SHA-256 `4CA5182D5C8A855441E0C82673716E4776F9AFCFADFDB4225D2FC6113B0F853C`)
 
    Copyright (c) 2024-2026 Advanced Micro Devices, Inc. All rights reserved.
 
@@ -203,8 +205,10 @@ PART C — PERMISSIVELY LICENSED COMPONENTS (MIT / APACHE-2.0 / UNLICENSE)
 7. NVIDIA Streamline SDK v2.14.16 (ABI Header Definitions & MIT Framework Plugins) — MIT License
    Used in: `assets/snap_native.dll` (`streamline`) and optional dynamically
    loaded framework plugins under `assets/streamline/` (`sl.interposer.dll`,
-   `sl.common.dll`, `sl.dlss.dll`, `sl.pcl.dll`, `sl.reflex.dll`; note that
-   `sl.reflex.dll` additionally incorporates the NVIDIA Reflex SDK, see Part D).
+   `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_d.dll`, `sl.pcl.dll`, `sl.reflex.dll`;
+   note that `sl.reflex.dll` additionally incorporates the NVIDIA Reflex SDK,
+   see Part D; proprietary `nvngx_dlssd.dll` is NOT bundled in the open-source
+   repository and is delivered separately as an optional launcher download).
    Source: https://github.com/NVIDIAGameWorks/Streamline (v2.14.16)
    Full upstream notices included verbatim alongside the binaries:
    - `assets/streamline/LICENSE_MIT.txt` (upstream `license.txt`)
@@ -270,13 +274,15 @@ Authenticode signed by NVIDIA Corporation), bundled under `assets/streamline/`
 and loaded strictly on demand on NVIDIA GPUs (`PCI vendor 0x10DE`) only after
 runtime `WinVerifyTrust` Authenticode verification:
 
-Verified Official Signed Binaries (8 files):
+Verified Official Signed Binaries (9 files; optional `nvngx_dlssd.dll` is NOT bundled in this repository):
 - `assets/streamline/sl.interposer.dll` (FileVersion 2.14.16.0, 652,928 B,
   SHA-256 `B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF`)
 - `assets/streamline/sl.common.dll` (FileVersion 2.14.16.0, 843,904 B,
   SHA-256 `38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75`)
 - `assets/streamline/sl.dlss.dll` (FileVersion 2.14.16.0, 422,016 B,
   SHA-256 `18871EEA87C90345DA97D8109FAA81EA7D5840E8D99B51B55B0E46CFA177F84E`)
+- `assets/streamline/sl.dlss_d.dll` (FileVersion 2.14.16.0, 437,376 B,
+  SHA-256 `8DFF36FD063094EB1F659E8D4DCD52C7423859A9C4A3DF3796084C48412D60AC`)
 - `assets/streamline/sl.dlss_g.dll` (FileVersion 2.14.16.0, 637,056 B,
   SHA-256 `3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F`)
 - `assets/streamline/sl.pcl.dll` (FileVersion 2.14.16.0, 360,064 B,
@@ -290,7 +296,7 @@ Verified Official Signed Binaries (8 files):
 
 Governing Licenses (verbatim copies included under `assets/streamline/`):
 1. Streamline Framework & MIT Plugins (`sl.interposer.dll`, `sl.common.dll`,
-   `sl.dlss.dll`, `sl.pcl.dll`, `sl.reflex.dll`):
+   `sl.dlss.dll`, `sl.dlss_d.dll`, `sl.pcl.dll`, `sl.reflex.dll`):
    - `assets/streamline/LICENSE_MIT.txt` (MIT License)
    - `assets/streamline/3rd-party-licenses.txt` (third-party library notices)
    (`sl.nvperf.dll` is NOT included in this distribution.)

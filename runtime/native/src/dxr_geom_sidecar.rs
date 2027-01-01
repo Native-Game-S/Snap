@@ -105,6 +105,7 @@ use crate::safety;
 
 const G6RG_MAGIC: &[u8; 4] = b"G6RG";
 const G6RG_VERSION: u32 = 1;
+const G6RG_VERSION_V2: u32 = 2;
 const G6RG_HEADER_LEN: u64 = 64;
 const G6RG_RECORD_LEN: usize = 40;
 
@@ -112,11 +113,16 @@ const GEOM_FLAG_HAS_VB_FLOAT3: u16 = 0x0001;
 const GEOM_FLAG_HAS_IB_R16: u16 = 0x0002;
 const GEOM_FLAG_HAS_IB_SWAPPED_R16: u16 = 0x0004;
 const GEOM_FLAG_PAYLOAD_ZLIB: u16 = 0x0008;
+const GEOM_FLAG_PAYLOAD_ZSTD: u16 = 0x0010;
+const GEOM_FLAG_DERIVE_SWAPPED_IB: u16 = 0x0020;
 
 // RAGE streaming / geometry RVAs (`game_scarlett_master.exe` v1.0.2.1)
 const RVA_STR_INDEX_TO_PACKFILE_HANDLE: usize = 0x04e7_01f0;
 const RVA_PACKFILE_MGR_PTR: usize = 0x098d_4b30;
-const RVA_HANDLE_TO_FIPACKFILE: usize = 0x04ef_c9f0;
+/// `strPackfileManager::GetCollection(mgr, handle)` — returns `fiCollection*` (`fiPackfileHdr*`
+/// with `[col + 0x00] == base + RVA_FIPACKFILE_HDR_TABLE` for RPF9 archives, or a non-packfile
+/// collection such as `strRawStreamer`'s subobject `0x0631_d1e0` for loose mod assets).
+const RVA_HANDLE_TO_COLLECTION: usize = 0x04ef_ca30;
 const RVA_GRM_GEOMETRY_PLACE: usize = 0x04ec_52e0;
 const RVA_GRM_GEOMETRY_DTOR: usize = 0x04fa_fbf0;
 
@@ -381,7 +387,9 @@ impl PredecodeKey {
 struct PackedGeomLayout {
     vb_len: usize,
     ib_len: usize,
+    disk_swap_len: usize,
     swap_len: usize,
+    derive_swap: bool,
     vb_off: usize,
     ib_off: usize,
     swap_off: usize,
@@ -392,7 +400,9 @@ struct PackedGeomLayout {
 fn compute_packed_layout(rec: &DiskGeomRecord) -> Option<PackedGeomLayout> {
     let has_vb = (rec.flags & GEOM_FLAG_HAS_VB_FLOAT3) != 0;
     let has_ib = (rec.flags & GEOM_FLAG_HAS_IB_R16) != 0;
-    let has_swap = (rec.flags & GEOM_FLAG_HAS_IB_SWAPPED_R16) != 0;
+    let has_disk_swap = (rec.flags & GEOM_FLAG_HAS_IB_SWAPPED_R16) != 0;
+    let derive_swap =
+        has_ib && !has_disk_swap && (rec.flags & GEOM_FLAG_DERIVE_SWAPPED_IB) != 0;
     let vb_len = if has_vb {
         (rec.vertex_count as usize).saturating_mul(12)
     } else {
@@ -403,15 +413,23 @@ fn compute_packed_layout(rec: &DiskGeomRecord) -> Option<PackedGeomLayout> {
     } else {
         0
     };
-    let swap_len = if has_swap {
+    let disk_swap_len = if has_disk_swap {
         (rec.index_count as usize).saturating_mul(2)
     } else {
         0
     };
-    let expected_raw = vb_len.saturating_add(ib_len).saturating_add(swap_len);
+    if derive_swap && (ib_len % 6 != 0) {
+        return None;
+    }
+    let expected_raw = vb_len.saturating_add(ib_len).saturating_add(disk_swap_len);
     if expected_raw == 0 || expected_raw != rec.uncomp_len as usize {
         return None;
     }
+    let swap_len = if has_disk_swap || derive_swap {
+        (rec.index_count as usize).saturating_mul(2)
+    } else {
+        0
+    };
     let align16 = |x: usize| (x + 15) & !15;
     let vb_off = 0usize;
     let ib_off = align16(vb_off + vb_len);
@@ -420,7 +438,9 @@ fn compute_packed_layout(rec: &DiskGeomRecord) -> Option<PackedGeomLayout> {
     Some(PackedGeomLayout {
         vb_len,
         ib_len,
+        disk_swap_len,
         swap_len,
+        derive_swap,
         vb_off,
         ib_off,
         swap_off,
@@ -429,7 +449,7 @@ fn compute_packed_layout(rec: &DiskGeomRecord) -> Option<PackedGeomLayout> {
 }
 
 fn pack_decoded_into(layout: &PackedGeomLayout, raw: &[u8], dst: &mut Vec<u8>) -> bool {
-    if raw.len() != layout.vb_len + layout.ib_len + layout.swap_len || raw.is_empty() {
+    if raw.len() != layout.vb_len + layout.ib_len + layout.disk_swap_len || raw.is_empty() {
         return false;
     }
     dst.clear();
@@ -440,14 +460,27 @@ fn pack_decoded_into(layout: &PackedGeomLayout, raw: &[u8], dst: &mut Vec<u8>) -
             .copy_from_slice(&raw[src_cur..src_cur + layout.vb_len]);
         src_cur += layout.vb_len;
     }
+    let ib_start = src_cur;
     if layout.ib_len > 0 {
         dst[layout.ib_off..layout.ib_off + layout.ib_len]
             .copy_from_slice(&raw[src_cur..src_cur + layout.ib_len]);
         src_cur += layout.ib_len;
     }
-    if layout.swap_len > 0 {
-        dst[layout.swap_off..layout.swap_off + layout.swap_len]
-            .copy_from_slice(&raw[src_cur..src_cur + layout.swap_len]);
+    if layout.disk_swap_len > 0 {
+        dst[layout.swap_off..layout.swap_off + layout.disk_swap_len]
+            .copy_from_slice(&raw[src_cur..src_cur + layout.disk_swap_len]);
+    } else if layout.derive_swap && layout.swap_len > 0 {
+        // Pure PC R16_UINT winding reversal `(i0, i1, i2) -> (i2, i1, i0)` from decoded PC IB_NORM.
+        let ib_src = &raw[ib_start..ib_start + layout.ib_len];
+        let sw_dst = &mut dst[layout.swap_off..layout.swap_off + layout.swap_len];
+        for (s6, d6) in ib_src.chunks_exact(6).zip(sw_dst.chunks_exact_mut(6)) {
+            d6[0] = s6[4];
+            d6[1] = s6[5];
+            d6[2] = s6[2];
+            d6[3] = s6[3];
+            d6[4] = s6[0];
+            d6[5] = s6[1];
+        }
     }
     true
 }
@@ -1256,7 +1289,7 @@ fn open_g6rg(
         return Err("invalid G6RG magic".into());
     }
     let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-    if ver != G6RG_VERSION {
+    if ver != G6RG_VERSION && ver != G6RG_VERSION_V2 {
         return Err(format!("unsupported G6RG version {ver}"));
     }
     let num_archives = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
@@ -1402,6 +1435,7 @@ struct SidecarDecodeScratch {
     raw_buf: Vec<u8>,
     packed_buf: Vec<u8>,
     inflater: Option<zlib_rs::Inflate>,
+    zstd_dctx: Option<zstd_safe::DCtx<'static>>,
     io_event: HANDLE,
 }
 
@@ -1412,6 +1446,7 @@ impl SidecarDecodeScratch {
             raw_buf: Vec::new(),
             packed_buf: Vec::new(),
             inflater: None,
+            zstd_dctx: None,
             io_event: std::ptr::null_mut(),
         }
     }
@@ -1562,7 +1597,28 @@ fn read_and_decode_into_scratch<'a>(
     if !read_exact_at_overlapped(&fh.file, rec.data_offset, &mut scratch.comp_buf[..clen], io_ev) {
         return None;
     }
-    if (rec.flags & GEOM_FLAG_PAYLOAD_ZLIB) != 0 {
+    let is_zlib = (rec.flags & GEOM_FLAG_PAYLOAD_ZLIB) != 0;
+    let is_zstd = (rec.flags & GEOM_FLAG_PAYLOAD_ZSTD) != 0;
+    if is_zlib && is_zstd {
+        return None;
+    }
+    if is_zstd {
+        if scratch.raw_buf.len() < ulen {
+            scratch.raw_buf.resize(ulen, 0);
+        }
+        let dctx = scratch
+            .zstd_dctx
+            .get_or_insert_with(zstd_safe::DCtx::create);
+        match dctx.decompress(&mut scratch.raw_buf[..ulen], &scratch.comp_buf[..clen]) {
+            Ok(got) if got == ulen => Some(&scratch.raw_buf[..ulen]),
+            other => {
+                safety::log_line(&format!(
+                    "WARN: NativeDXR GeomSidecar zstd decompress failed ({other:?}, exp={ulen})"
+                ));
+                None
+            }
+        }
+    } else if is_zlib {
         if scratch.raw_buf.len() < ulen {
             scratch.raw_buf.resize(ulen, 0);
         }
@@ -1626,7 +1682,32 @@ fn decode_pack_and_upload_scratch(
             s.trim_oversized();
             return None;
         }
-        let packed_ok = if (rec.flags & GEOM_FLAG_PAYLOAD_ZLIB) != 0 {
+        let is_zlib = (rec.flags & GEOM_FLAG_PAYLOAD_ZLIB) != 0;
+        let is_zstd = (rec.flags & GEOM_FLAG_PAYLOAD_ZSTD) != 0;
+        let packed_ok = if is_zlib && is_zstd {
+            false
+        } else if is_zstd {
+            if s.raw_buf.len() < ulen {
+                s.raw_buf.resize(ulen, 0);
+            }
+            let SidecarDecodeScratch {
+                comp_buf,
+                raw_buf,
+                packed_buf,
+                zstd_dctx,
+                ..
+            } = &mut *s;
+            let dctx = zstd_dctx.get_or_insert_with(zstd_safe::DCtx::create);
+            match dctx.decompress(&mut raw_buf[..ulen], &comp_buf[..clen]) {
+                Ok(got) if got == ulen => pack_decoded_into(layout, &raw_buf[..ulen], packed_buf),
+                other => {
+                    safety::log_line(&format!(
+                        "WARN: NativeDXR GeomSidecar zstd decompress failed ({other:?}, exp={ulen})"
+                    ));
+                    false
+                }
+            }
+        } else if is_zlib {
             if s.raw_buf.len() < ulen {
                 s.raw_buf.resize(ulen, 0);
             }
@@ -1727,7 +1808,7 @@ unsafe fn resolve_str_index_to_ctx(str_index: u32) -> PlaceRscCtx {
         };
     }
     type StrIdxToHandleFn = unsafe extern "C" fn(*mut u32, u32);
-    type HandleToPackfileFn = unsafe extern "C" fn(usize, u32) -> *const u8;
+    type HandleToCollectionFn = unsafe extern "C" fn(usize, u32) -> *const u8;
 
     let mut handle: u32 = 0xFFFF_FFFF;
     let get_handle: StrIdxToHandleFn =
@@ -1747,9 +1828,25 @@ unsafe fn resolve_str_index_to_ctx(str_index: u32) -> PlaceRscCtx {
             entry_idx,
         };
     }
-    let get_pf: HandleToPackfileFn =
-        unsafe { std::mem::transmute(base + RVA_HANDLE_TO_FIPACKFILE) };
-    let pf = unsafe { get_pf(mgr, handle) };
+    let get_col: HandleToCollectionFn =
+        unsafe { std::mem::transmute(base + RVA_HANDLE_TO_COLLECTION) };
+    let col = unsafe { get_col(mgr, handle) };
+    if col.is_null() {
+        return PlaceRscCtx {
+            archive_id: None,
+            entry_idx,
+        };
+    }
+    // Only RPF9 `fiPackfileHdr` collections carry offline `.g6rg` geometry sidecars; loose
+    // streamers (`RawStreamer`, custom mod collections) return cleanly with `archive_id: None`.
+    let col_tbl = unsafe { *(col as *const usize) };
+    if col_tbl != base.wrapping_add(crate::rpf9_verify::RVA_FIPACKFILE_HDR_TABLE) {
+        return PlaceRscCtx {
+            archive_id: None,
+            entry_idx,
+        };
+    }
+    let pf = unsafe { *(col.add(0x58) as *const *const u8) };
     let Some(key) = (unsafe { resolve_canonical_archive_key(pf) }) else {
         return PlaceRscCtx {
             archive_id: None,
@@ -2331,6 +2428,160 @@ mod tests {
         }
         for th in threads {
             th.join().expect("concurrent overlapped sidecar worker panicked");
+        }
+        drop(reg);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn g6rg_v2_zstd_and_derived_swapped_ib_bit_exact_with_v1() {
+        use std::sync::Arc;
+
+        // Build a G6RG v2 file (Zstd compressed, NO on-disk IB_SWAP, GEOM_FLAG_DERIVE_SWAPPED_IB set)
+        // and verify packed GPU output is bit-for-bit identical to a v1 record containing on-disk IB_SWAP.
+        const N_GEOMS: usize = 12;
+        let mut payload_blob: Vec<u8> = Vec::new();
+        let mut expected_v1_packed: Vec<Vec<u8>> = Vec::with_capacity(N_GEOMS);
+        let mut recs: Vec<[u8; G6RG_RECORD_LEN]> = Vec::with_capacity(N_GEOMS);
+        let mut cctx = zstd_safe::CCtx::create();
+
+        for g in 0..N_GEOMS {
+            let vtx = (11 + g * 13) as u32;
+            let tris = (7 + g * 9) as u32;
+            let idx = tris * 3;
+            let vb_len = (vtx as usize) * 12;
+            let ib_len = (idx as usize) * 2;
+
+            let mut vb = vec![0u8; vb_len];
+            for (k, b) in vb.iter_mut().enumerate() {
+                *b = ((g * 37 + k * 7) & 0xFF) as u8;
+            }
+            let mut ib_norm = vec![0u8; ib_len];
+            let mut ib_swap = vec![0u8; ib_len];
+            for t in 0..tris as usize {
+                let i0 = ((t * 3) as u16).to_le_bytes();
+                let i1 = ((t * 3 + 1) as u16).to_le_bytes();
+                let i2 = ((t * 3 + 2) as u16).to_le_bytes();
+                ib_norm[t * 6..t * 6 + 2].copy_from_slice(&i0);
+                ib_norm[t * 6 + 2..t * 6 + 4].copy_from_slice(&i1);
+                ib_norm[t * 6 + 4..t * 6 + 6].copy_from_slice(&i2);
+                ib_swap[t * 6..t * 6 + 2].copy_from_slice(&i2);
+                ib_swap[t * 6 + 2..t * 6 + 4].copy_from_slice(&i1);
+                ib_swap[t * 6 + 4..t * 6 + 6].copy_from_slice(&i0);
+            }
+
+            // Reference v1 packed output (VB + IB_NORM + on-disk IB_SWAP)
+            let mut v1_raw = Vec::with_capacity(vb_len + ib_len * 2);
+            v1_raw.extend_from_slice(&vb);
+            v1_raw.extend_from_slice(&ib_norm);
+            v1_raw.extend_from_slice(&ib_swap);
+            let v1_rec = DiskGeomRecord {
+                file_idx: 0,
+                flags: GEOM_FLAG_HAS_VB_FLOAT3 | GEOM_FLAG_HAS_IB_R16 | GEOM_FLAG_HAS_IB_SWAPPED_R16,
+                vertex_count: vtx,
+                index_count: idx,
+                data_offset: G6RG_HEADER_LEN,
+                comp_len: v1_raw.len() as u32,
+                uncomp_len: v1_raw.len() as u32,
+            };
+            let v1_layout = compute_packed_layout(&v1_rec).unwrap();
+            let mut v1_packed = Vec::new();
+            assert!(pack_decoded_into(&v1_layout, &v1_raw, &mut v1_packed));
+            expected_v1_packed.push(v1_packed);
+
+            // v2 payload (VB + IB_NORM only, Zstd compressed)
+            let mut v2_raw = Vec::with_capacity(vb_len + ib_len);
+            v2_raw.extend_from_slice(&vb);
+            v2_raw.extend_from_slice(&ib_norm);
+            let mut comp = vec![0u8; zstd_safe::compress_bound(v2_raw.len())];
+            let clen = cctx.compress(&mut comp, &v2_raw, 12).expect("zstd compress");
+            let data_off = G6RG_HEADER_LEN + payload_blob.len() as u64;
+            payload_blob.extend_from_slice(&comp[..clen]);
+
+            let v2_flags = GEOM_FLAG_HAS_VB_FLOAT3
+                | GEOM_FLAG_HAS_IB_R16
+                | GEOM_FLAG_DERIVE_SWAPPED_IB
+                | GEOM_FLAG_PAYLOAD_ZSTD;
+            recs.push(build_record_bytes(
+                0,
+                g as u32,
+                (g as u32) * 0x100,
+                v2_flags,
+                vtx,
+                idx,
+                data_off,
+                clen as u32,
+                v2_raw.len() as u32,
+            ));
+        }
+
+        let payload_len = payload_blob.len() as u64;
+        let arch_off = G6RG_HEADER_LEN + payload_len;
+        let mut arch_tbl = Vec::new();
+        let name = "levels_v2.rpf";
+        arch_tbl.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        arch_tbl.extend_from_slice(name.as_bytes());
+        let geom_index_off = arch_off + arch_tbl.len() as u64;
+        let block_hashes_off = geom_index_off + (recs.len() * G6RG_RECORD_LEN) as u64;
+        let total_len = block_hashes_off;
+
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(G6RG_MAGIC);
+        hdr[4..8].copy_from_slice(&G6RG_VERSION_V2.to_le_bytes());
+        hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(recs.len() as u32).to_le_bytes());
+        hdr[16..24].copy_from_slice(&payload_len.to_le_bytes());
+        hdr[24..32].copy_from_slice(&arch_off.to_le_bytes());
+        hdr[32..40].copy_from_slice(&geom_index_off.to_le_bytes());
+        hdr[40..48].copy_from_slice(&block_hashes_off.to_le_bytes());
+        hdr[56..64].copy_from_slice(&total_len.to_le_bytes());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gta6_test_sidecar_v2_{}.g6rg",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&tmp).unwrap();
+            f.write_all(&hdr).unwrap();
+            f.write_all(&payload_blob).unwrap();
+            f.write_all(&arch_tbl).unwrap();
+            for r in &recs {
+                f.write_all(r).unwrap();
+            }
+        }
+
+        let mut key_to_id = FxHashMap::default();
+        let mut gid_to_locs = Vec::new();
+        let (fh, n) = open_g6rg(&tmp, 0, &mut key_to_id, &mut gid_to_locs).unwrap();
+        assert_eq!(n, N_GEOMS);
+        let reg = Arc::new(SidecarRegistry {
+            files: vec![fh],
+            archive_key_to_id: key_to_id,
+            gid_to_locs,
+        });
+        let exp = Arc::new(expected_v1_packed);
+        let aid = reg.archive_key_to_id[name];
+
+        let mut threads = Vec::new();
+        for tid in 0..8usize {
+            let reg_c = Arc::clone(&reg);
+            let exp_c = Arc::clone(&exp);
+            threads.push(std::thread::spawn(move || {
+                let mut packed = Vec::new();
+                for iter in 0..36usize {
+                    let g = (tid * 3 + iter * 5) % N_GEOMS;
+                    let rec = reg_c.lookup_record(aid, g as u32, (g as u32) * 0x100).unwrap();
+                    let layout = compute_packed_layout(&rec).unwrap();
+                    assert!(layout.derive_swap);
+                    assert_eq!(layout.disk_swap_len, 0);
+                    assert_eq!(layout.swap_len, layout.ib_len);
+                    assert!(decode_and_pack_record(&reg_c, &rec, &layout, &mut packed));
+                    assert_eq!(packed, exp_c[g], "v2 vs v1 mismatch tid={tid} g={g}");
+                }
+            }));
+        }
+        for th in threads {
+            th.join().expect("v2 concurrent worker panicked");
         }
         drop(reg);
         let _ = std::fs::remove_file(&tmp);

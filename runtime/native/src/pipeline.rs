@@ -1192,6 +1192,12 @@ pub fn cpu_ram_breakdown() -> (u64, u64, u64, u64) {
     )
 }
 
+pub fn fg_fresh_pso_total() -> u64 {
+    FG_FRESH_GFX_CALLS.load(Ordering::Relaxed)
+        + FG_FRESH_MESH_CALLS.load(Ordering::Relaxed)
+        + FG_FRESH_COMP_CALLS.load(Ordering::Relaxed)
+}
+
 pub fn fg_fresh_pso_summary() -> String {
     let gc = FG_FRESH_GFX_CALLS.load(Ordering::Relaxed);
     let gms = FG_FRESH_GFX_US.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -2648,6 +2654,7 @@ pub fn start_bg_prewarm_if_enabled() {
                     crate::cmdlist::prebuild_common_depth_upscale_psos();
                     crate::cmdlist::prebuild_common_t1_material_depth_psos();
                     crate::specular_aa::prebuild_psos();
+                    crate::rr_guides::prebuild_psos();
                 });
         });
         return;

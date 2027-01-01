@@ -186,6 +186,7 @@ namespace GTA6Launcher {
         private Button _btnConvert;
         private Button _btnPlay;
         private Button _btnHomeSaves;
+        private Button _btnHomeShrink;
         private Button _btnExportLogs;
         private Button _btnExportRepro;
         private Button _btnToggleLog;
@@ -253,6 +254,7 @@ namespace GTA6Launcher {
         private TextBlock _lblSpaceSavingTitle;
         private CheckBox _chkRoReuse;
         private TextBlock _lblRoReuseTitle;
+        private Button _btnShrinkDisk;
         private Button _btnRoRevert;
         private CheckBox _chkCrashDiagMode;
         private TextBlock _lblCrashDiagTitle;
@@ -271,6 +273,50 @@ namespace GTA6Launcher {
         private Button _btnOpenVault;
         private CheckBox _chkAutoBackupSaves;
         private TextBlock _lblAutoBackupSavesTitle;
+
+        // Mod Asset Converter card controls (Config right column, below Save Vault)
+        private Border _pnlModCompat;
+        private TextBlock _lblKickerMods;
+        private TextBlock _lblModCountBadge;
+        private TextBlock _lblModCompatStatus;
+        private Button _btnImportModZip;
+        private Button _btnCookMods;
+        private Button _btnOpenModsDir;
+        private Button _btnRestoreVanillaAssets;
+
+        // Opt-in External PC NGX Upscaler card controls (Config right column, below Mod Converter)
+        private Border _pnlExtNgx;
+        private TextBlock _lblKickerExtNgx;
+        private TextBlock _lblExtNgxBadge;
+        private TextBlock _lblExtNgxStatus;
+        private CheckBox _chkExtNgxEnabled;
+        private TextBlock _lblExtNgxEnabledTitle;
+        private CheckBox _chkExtNgxAutoSelect;
+        private TextBlock _lblExtNgxAutoSelectTitle;
+        private Button _btnImportExtNgx;
+        private Button _btnOpenExtNgxDir;
+        private Button _btnRemoveExtNgx;
+        private Button _btnConfigExtNgx;
+        // Layer 3.7: Frosted External Upscaler (OptiScaler / NGX) Modal
+        private Grid _extNgxModalOverlay;
+        private Border _extNgxModalCard;
+        private ScaleTransform _extNgxModalScale;
+        private Button _btnExtNgxModalClose;
+        private TextBlock _lblExtNgxModalTitle;
+        private TextBlock _lblExtNgxModalSubtitle;
+        private Border _pnlExtNgxModalBanner;
+        private TextBlock _lblExtNgxModalBanner;
+        private CheckBox _chkModalExtNgxEnabled;
+        private TextBlock _lblModalExtNgxCard1Title;
+        private TextBlock _lblModalExtNgxCard1Desc;
+        private CheckBox _chkModalExtNgxAutoSelect;
+        private TextBlock _lblModalExtNgxCard2Title;
+        private TextBlock _lblModalExtNgxCard2Desc;
+        private Button _btnModalExtNgxImport;
+        private Button _btnModalExtNgxOpen;
+        private Button _btnModalExtNgxRemove;
+
+        internal bool IsExtNgxModalOpen { get { return _extNgxModalOverlay != null && _extNgxModalOverlay.Visibility == Visibility.Visible; } }
         private Border _pnlHomeSaveHint;
         private TextBlock _lblHomeSaveHint;
         private Button _btnHomeRestoreSaves;
@@ -294,6 +340,35 @@ namespace GTA6Launcher {
         private Button _btnVaultImportZip;
         private Button _btnVaultExportUniversal;
         private Button _btnVaultModalOpen;
+        // Layer 3.6: Frosted Lossless Disk Shrink Modal (Zero CLI)
+        private Grid _shrinkModalOverlay;
+        private Border _shrinkModalCard;
+        private ScaleTransform _shrinkModalScale;
+        private Button _btnShrinkModalClose;
+        private TextBlock _lblShrinkModalTitle;
+        private TextBlock _lblShrinkModalSubtitle;
+        private TextBlock _lblShrinkSafetyBanner;
+        private TextBlock _lblShrinkSummary;
+        private CheckBox _chkShrinkRecomp;
+        private TextBlock _lblShrinkOpt1Title;
+        private TextBlock _lblShrinkOpt1Desc;
+        private CheckBox _chkShrinkRoReuse;
+        private TextBlock _lblShrinkOpt2Title;
+        private TextBlock _lblShrinkOpt2Desc;
+        private TextBlock _lblShrinkSrcLbl;
+        private TextBox _txtShrinkSource;
+        private Button _btnShrinkBrowseSrc;
+        private TextBlock _lblShrinkHddWarn;
+        private CheckBox _chkShrinkL12;
+        private TextBlock _lblShrinkOpt3Title;
+        private TextBlock _lblShrinkOpt3Desc;
+        private Border _pnlShrinkProgress;
+        private ColumnDefinition _shrinkProgFillCol;
+        private ColumnDefinition _shrinkProgRestCol;
+        private TextBlock _lblShrinkProgress;
+        private Button _btnShrinkRevert;
+        private Button _btnShrinkStop;
+        private Button _btnShrinkStart;
         private Button _btnVaultRestoreSelected;
         private readonly List<SaveSnapshotInfo> _modalSnapshots = new List<SaveSnapshotInfo>();
         private readonly List<DetectedExternalSaveSource> _modalDetectedOtherPorts = new List<DetectedExternalSaveSource>();
@@ -354,6 +429,7 @@ namespace GTA6Launcher {
         internal LauncherTab CurrentTab { get { return _currentTab; } }
         internal bool IsHelpModalOpen { get { return _helpModalOverlay != null && _helpModalOverlay.Visibility == Visibility.Visible; } }
         internal bool IsSaveVaultModalOpen { get { return _saveVaultModalOverlay != null && _saveVaultModalOverlay.Visibility == Visibility.Visible; } }
+        internal bool IsShrinkModalOpen { get { return _shrinkModalOverlay != null && _shrinkModalOverlay.Visibility == Visibility.Visible; } }
         internal string VaultStatusText { get { return _lblVaultStatus != null ? _lblVaultStatus.Text : ""; } }
         internal bool IsHomeSaveHintVisible { get { return _pnlHomeSaveHint != null && _pnlHomeSaveHint.Visibility == Visibility.Visible; } }
         internal int VaultModalItemCount { get { return _lstVaultSnapshots != null ? _lstVaultSnapshots.Items.Count : 0; } }
@@ -519,6 +595,14 @@ namespace GTA6Launcher {
             _saveVaultModalOverlay = BuildSaveVaultModalOverlay();
             _rootGrid.Children.Add(_saveVaultModalOverlay);
 
+            // Layer 3.6: Frosted Lossless Disk Shrink Modal
+            _shrinkModalOverlay = BuildShrinkModalOverlay();
+            _rootGrid.Children.Add(_shrinkModalOverlay);
+
+            // Layer 3.7: Frosted External Upscaler (OptiScaler / NGX) Modal
+            _extNgxModalOverlay = BuildExtNgxModalOverlay();
+            _rootGrid.Children.Add(_extNgxModalOverlay);
+
             // Subtle 1px outer obsidian-gold platinum frame
             var outerFrame = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(46, 245, 212, 148)),
@@ -532,7 +616,13 @@ namespace GTA6Launcher {
             // Keyboard shortcut: Esc closes active modal or returns to Home
             this.PreviewKeyDown += delegate(object s, KeyEventArgs ke) {
                 if (ke.Key == Key.Escape) {
-                    if (IsSaveVaultModalOpen) {
+                    if (IsExtNgxModalOpen) {
+                        SetExtNgxModalVisible(false, true);
+                        ke.Handled = true;
+                    } else if (IsShrinkModalOpen) {
+                        if (!_shrinkRunning) SetShrinkModalVisible(false, true);
+                        ke.Handled = true;
+                    } else if (IsSaveVaultModalOpen) {
                         SetSaveVaultModalVisible(false, true);
                         ke.Handled = true;
                     } else if (IsHelpModalOpen) {
@@ -1377,25 +1467,34 @@ namespace GTA6Launcher {
             _btnHomeSaves = CreateGhostPillButton(LauncherStrings.T("home.btn.saves"), 32, 11.5);
             _btnHomeSaves.BorderBrush = FreezeBrush(Color.FromArgb(145, 245, 196, 81));
             _btnHomeSaves.Foreground = FreezeBrush(ColGoldPale);
-            _btnHomeSaves.Margin = new Thickness(0, 0, 8, 0);
+            _btnHomeSaves.Margin = new Thickness(0, 0, 6, 0);
             _btnHomeSaves.ToolTip = LauncherStrings.T("home.btn.saves_tip");
             _btnHomeSaves.Click += OnOpenRestoreModalClicked;
 
+            _btnHomeShrink = CreateGhostPillButton(LauncherStrings.T("home.btn.shrink"), 32, 11.5);
+            _btnHomeShrink.BorderBrush = FreezeBrush(Color.FromArgb(132, 52, 211, 153));
+            _btnHomeShrink.Foreground = FreezeBrush(Color.FromRgb(167, 243, 208));
+            _btnHomeShrink.Margin = new Thickness(0, 0, 6, 0);
+            _btnHomeShrink.ToolTip = LauncherStrings.T("home.btn.shrink_tip");
+            _btnHomeShrink.Visibility = Visibility.Collapsed;
+            _btnHomeShrink.Click += OnOpenShrinkModalClicked;
+
             _btnExportLogs = CreateGhostPillButton(LauncherStrings.T("home.btn.export_logs"), 32, 11.5);
-            _btnExportLogs.Margin = new Thickness(0, 0, 8, 0);
+            _btnExportLogs.Margin = new Thickness(0, 0, 6, 0);
             _btnExportLogs.ToolTip = LauncherStrings.T("home.btn.export_logs_tip");
             _btnExportLogs.Click += OnExportLogsClicked;
 
             _btnExportRepro = CreateGhostPillButton(LauncherStrings.T("home.btn.export_repro"), 32, 11.5);
-            _btnExportRepro.Margin = new Thickness(0, 0, 8, 0);
+            _btnExportRepro.Margin = new Thickness(0, 0, 6, 0);
             _btnExportRepro.ToolTip = LauncherStrings.T("home.btn.export_repro_tip");
             _btnExportRepro.Click += OnExportF9ReproClicked;
 
             _btnToggleLog = CreateGhostPillButton(LauncherStrings.T("home.btn.expand_log"), 32, 11.5);
-            _btnToggleLog.Margin = new Thickness(0, 0, 12, 0);
+            _btnToggleLog.Margin = new Thickness(0, 0, 10, 0);
             _btnToggleLog.Click += OnToggleLogClicked;
 
             leftBtns.Children.Add(_btnHomeSaves);
+            leftBtns.Children.Add(_btnHomeShrink);
             leftBtns.Children.Add(_btnExportLogs);
             leftBtns.Children.Add(_btnExportRepro);
             leftBtns.Children.Add(_btnToggleLog);
@@ -1764,7 +1863,7 @@ namespace GTA6Launcher {
             cols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.84, GridUnitType.Star) });
 
             // LEFT COLUMN: Paths + Display & Native KBM + Auto-Update
-            var leftDock = new DockPanel { Margin = new Thickness(24, 18, 22, 16), LastChildFill = false };
+            var leftDock = new DockPanel { Margin = new Thickness(24, 14, 22, 12), LastChildFill = false };
 
             // 01 // Paths
             var secPaths = new StackPanel();
@@ -1787,7 +1886,7 @@ namespace GTA6Launcher {
             srcHdr.Children.Add(_lblSourceStatus);
             secPaths.Children.Add(srcHdr);
 
-            var srcRow = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+            var srcRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
             _btnBrowse = CreateObsidianRectButton(LauncherStrings.T("cfg.browse"), 33, 14);
             _btnBrowse.Margin = new Thickness(8, 0, 0, 0);
             _btnBrowse.Click += OnBrowseClicked;
@@ -1830,7 +1929,7 @@ namespace GTA6Launcher {
                 FontSize = 10.5,
                 Foreground = FreezeBrush(ColPlat3),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 12)
+                Margin = new Thickness(0, 0, 0, 7)
             };
             secPaths.Children.Add(_lblOutputFootHint);
 
@@ -1838,7 +1937,7 @@ namespace GTA6Launcher {
             leftDock.Children.Add(secPaths);
 
             // Hairline divider
-            var hr1 = new Border { Height = 1, Background = CreateFadeHairline(), Margin = new Thickness(0, 0, 0, 13) };
+            var hr1 = new Border { Height = 1, Background = CreateFadeHairline(), Margin = new Thickness(0, 0, 0, 8) };
             DockPanel.SetDock(hr1, Dock.Top);
             leftDock.Children.Add(hr1);
 
@@ -1958,7 +2057,7 @@ namespace GTA6Launcher {
             dispCol.Children.Add(_pnlConfigResHighlight);
 
             // Opt-in Low-Peak / CoW Space-Saving Install toggle (default OFF; never auto-migrates existing installs)
-            var spaceSaveRow = new DockPanel { Margin = new Thickness(0, 7, 0, 0) };
+            var spaceSaveRow = new DockPanel { Margin = new Thickness(0, 5, 0, 0) };
             _chkSpaceSaving = CreateIosToggleSwitch(false);
             _chkSpaceSaving.Checked += OnSpaceSavingUiChanged;
             _chkSpaceSaving.Unchecked += OnSpaceSavingUiChanged;
@@ -1976,7 +2075,7 @@ namespace GTA6Launcher {
             dispCol.Children.Add(spaceSaveRow);
 
             // Opt-in NTFS Read-Only Reuse toggle (default OFF; fresh installs only; permanent read-only source)
-            var roReuseRow = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            var roReuseRow = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
             _chkRoReuse = CreateIosToggleSwitch(false);
             _chkRoReuse.Checked += OnRoReuseUiChanged;
             _chkRoReuse.Unchecked += OnRoReuseUiChanged;
@@ -1993,13 +2092,24 @@ namespace GTA6Launcher {
             roReuseRow.Children.Add(_lblRoReuseTitle);
             dispCol.Children.Add(roReuseRow);
 
+            var diskBtnsRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 5, 0, 0) };
+            _btnShrinkDisk = CreateGhostPillButton(LauncherStrings.T("cfg.disk.shrink_btn"), 22, 10.0);
+            _btnShrinkDisk.BorderBrush = FreezeBrush(Color.FromArgb(132, 52, 211, 153));
+            _btnShrinkDisk.Foreground = FreezeBrush(Color.FromRgb(167, 243, 208));
+            _btnShrinkDisk.Margin = new Thickness(0, 0, 6, 0);
+            _btnShrinkDisk.ToolTip = LauncherStrings.T("cfg.disk.shrink_tip");
+            _btnShrinkDisk.Visibility = Visibility.Collapsed;
+            _btnShrinkDisk.Click += OnOpenShrinkModalClicked;
+
             _btnRoRevert = CreateGhostPillButton(LauncherStrings.T("cfg.disk.ro_revert_btn"), 22, 10.0);
             _btnRoRevert.HorizontalAlignment = HorizontalAlignment.Left;
-            _btnRoRevert.Margin = new Thickness(0, 5, 0, 0);
             _btnRoRevert.ToolTip = LauncherStrings.T("cfg.disk.ro_revert_tip");
             _btnRoRevert.Visibility = Visibility.Collapsed;
             _btnRoRevert.Click += OnRoRevertClicked;
-            dispCol.Children.Add(_btnRoRevert);
+
+            diskBtnsRow.Children.Add(_btnShrinkDisk);
+            diskBtnsRow.Children.Add(_btnRoRevert);
+            dispCol.Children.Add(diskBtnsRow);
 
             Grid.SetColumn(dispCol, 0);
             ctrlGrid.Children.Add(dispCol);
@@ -2170,7 +2280,7 @@ namespace GTA6Launcher {
             var updWrap = new Border {
                 BorderBrush = FreezeBrush(Color.FromArgb(26, 245, 212, 148)),
                 BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(0, 11, 0, 0)
+                Padding = new Thickness(0, 7, 0, 0)
             };
             var updRow = new DockPanel { LastChildFill = true };
 
@@ -2251,6 +2361,16 @@ namespace GTA6Launcher {
             _btnConfigBack.Click += delegate { SwitchTab(LauncherTab.Home, true); };
             DockPanel.SetDock(_btnConfigBack, Dock.Right);
             rfRow.Children.Add(_btnConfigBack);
+
+            _btnConfigExtNgx = CreateObsidianRectButton(LauncherStrings.T("cfg.foot.extngx_btn"), 33, 11.5);
+            _btnConfigExtNgx.BorderBrush = FreezeBrush(Color.FromArgb(128, 192, 132, 252));
+            _btnConfigExtNgx.Foreground = FreezeBrush(Color.FromRgb(233, 213, 255));
+            _btnConfigExtNgx.Padding = new Thickness(12, 0, 12, 0);
+            _btnConfigExtNgx.Margin = new Thickness(0, 0, 8, 0);
+            _btnConfigExtNgx.ToolTip = LauncherStrings.T("cfg.foot.extngx_tip");
+            _btnConfigExtNgx.Click += delegate { RefreshExtNgxUi(); SetExtNgxModalVisible(true, true); };
+            DockPanel.SetDock(_btnConfigExtNgx, Dock.Right);
+            rfRow.Children.Add(_btnConfigExtNgx);
 
             _lblConfigFootHint = new TextBlock {
                 Text = LauncherStrings.T("cfg.foot.saved"),
@@ -2407,6 +2527,194 @@ namespace GTA6Launcher {
 
             _pnlSaveVault.Child = vaultStack;
             hwStack.Children.Add(_pnlSaveVault);
+
+            // 05 // Mod Asset Converter Card (Universal PC Native Offline Cook)
+            _pnlModCompat = new Border {
+                BorderBrush = FreezeBrush(Color.FromArgb(30, 245, 212, 148)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Margin = new Thickness(0, 7, 0, 0),
+                Padding = new Thickness(0, 8, 0, 0)
+            };
+            var modStack = new StackPanel();
+            var modHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            _lblModCountBadge = new TextBlock {
+                Text = LauncherStrings.T("cfg.mods.badge_empty"),
+                FontFamily = FontMono,
+                FontSize = 10.0,
+                FontWeight = FontWeights.Bold,
+                Foreground = FreezeBrush(ColPlat3),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(_lblModCountBadge, Dock.Right);
+            modHdr.Children.Add(_lblModCountBadge);
+            _lblKickerMods = CreateKickerText(LauncherStrings.T("cfg.kicker.mods"), 0);
+            modHdr.Children.Add(_lblKickerMods);
+            modStack.Children.Add(modHdr);
+
+            _lblModCompatStatus = new TextBlock {
+                Text = LauncherStrings.T("cfg.mods.status_no_out"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat2),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            modStack.Children.Add(_lblModCompatStatus);
+
+            var modBtnGrid = new Grid();
+            modBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            modBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            modBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            modBtnGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            modBtnGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(5) });
+            modBtnGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            _btnImportModZip = CreateObsidianRectButton(LauncherStrings.T("cfg.mods.btn_import"), 27, 11.0);
+            _btnImportModZip.BorderBrush = FreezeBrush(Color.FromArgb(120, 245, 196, 81));
+            _btnImportModZip.Foreground = FreezeBrush(ColGoldBright);
+            _btnImportModZip.ToolTip = LauncherStrings.T("cfg.mods.btn_import_tip");
+            _btnImportModZip.Click += OnImportModZipClicked;
+            Grid.SetRow(_btnImportModZip, 0);
+            Grid.SetColumn(_btnImportModZip, 0);
+            modBtnGrid.Children.Add(_btnImportModZip);
+
+            _btnCookMods = CreateObsidianRectButton(LauncherStrings.T("cfg.mods.btn_cook"), 27, 11.0);
+            _btnCookMods.BorderBrush = FreezeBrush(Color.FromArgb(115, 52, 211, 153));
+            _btnCookMods.Foreground = FreezeBrush(Color.FromRgb(167, 243, 208));
+            _btnCookMods.ToolTip = LauncherStrings.T("cfg.mods.btn_cook_tip");
+            _btnCookMods.Click += OnCookAllModsClicked;
+            Grid.SetRow(_btnCookMods, 0);
+            Grid.SetColumn(_btnCookMods, 2);
+            modBtnGrid.Children.Add(_btnCookMods);
+
+            _btnOpenModsDir = CreateObsidianRectButton(LauncherStrings.T("cfg.mods.btn_open"), 27, 11.0);
+            _btnOpenModsDir.ToolTip = LauncherStrings.T("cfg.mods.btn_open_tip");
+            _btnOpenModsDir.Click += OnOpenModsFolderClicked;
+            Grid.SetRow(_btnOpenModsDir, 2);
+            Grid.SetColumn(_btnOpenModsDir, 0);
+            modBtnGrid.Children.Add(_btnOpenModsDir);
+
+            _btnRestoreVanillaAssets = CreateObsidianRectButton(LauncherStrings.T("cfg.mods.btn_restore"), 27, 11.0);
+            _btnRestoreVanillaAssets.BorderBrush = FreezeBrush(Color.FromArgb(110, 248, 113, 113));
+            _btnRestoreVanillaAssets.Foreground = FreezeBrush(Color.FromRgb(254, 202, 202));
+            _btnRestoreVanillaAssets.ToolTip = LauncherStrings.T("cfg.mods.btn_restore_tip");
+            _btnRestoreVanillaAssets.Click += OnRestoreVanillaAssetsClicked;
+            Grid.SetRow(_btnRestoreVanillaAssets, 2);
+            Grid.SetColumn(_btnRestoreVanillaAssets, 2);
+            modBtnGrid.Children.Add(_btnRestoreVanillaAssets);
+
+            modStack.Children.Add(modBtnGrid);
+            _pnlModCompat.Child = modStack;
+            hwStack.Children.Add(_pnlModCompat);
+
+            // 06 // Opt-in External PC NGX Upscaler Card (Point-and-Click Import & Toggle)
+            _pnlExtNgx = new Border {
+                BorderBrush = FreezeBrush(Color.FromArgb(30, 245, 212, 148)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Margin = new Thickness(0, 7, 0, 0),
+                Padding = new Thickness(0, 8, 0, 4)
+            };
+            var ngxStack = new StackPanel();
+            var ngxHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            _lblExtNgxBadge = new TextBlock {
+                Text = LauncherStrings.T("cfg.extngx.badge_off"),
+                FontFamily = FontMono,
+                FontSize = 10.0,
+                FontWeight = FontWeights.Bold,
+                Foreground = FreezeBrush(ColPlat3),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(_lblExtNgxBadge, Dock.Right);
+            ngxHdr.Children.Add(_lblExtNgxBadge);
+            _lblKickerExtNgx = CreateKickerText(LauncherStrings.T("cfg.kicker.extngx"), 0);
+            ngxHdr.Children.Add(_lblKickerExtNgx);
+            ngxStack.Children.Add(ngxHdr);
+
+            _lblExtNgxStatus = new TextBlock {
+                Text = LauncherStrings.T("cfg.extngx.status_off"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat2),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            ngxStack.Children.Add(_lblExtNgxStatus);
+
+            var ngxEnableRow = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+            _chkExtNgxEnabled = CreateIosToggleSwitch(false);
+            _chkExtNgxEnabled.ToolTip = LauncherStrings.T("cfg.extngx.toggle_enable_tip");
+            _chkExtNgxEnabled.Checked += OnExtNgxUiChanged;
+            _chkExtNgxEnabled.Unchecked += OnExtNgxUiChanged;
+            DockPanel.SetDock(_chkExtNgxEnabled, Dock.Right);
+            ngxEnableRow.Children.Add(_chkExtNgxEnabled);
+            _lblExtNgxEnabledTitle = new TextBlock {
+                Text = LauncherStrings.T("cfg.extngx.toggle_enable"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat2),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 6, 0),
+                ToolTip = LauncherStrings.T("cfg.extngx.toggle_enable_tip")
+            };
+            ngxEnableRow.Children.Add(_lblExtNgxEnabledTitle);
+            ngxStack.Children.Add(ngxEnableRow);
+
+            var ngxAutoRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            _chkExtNgxAutoSelect = CreateIosToggleSwitch(false);
+            _chkExtNgxAutoSelect.IsEnabled = false;
+            _chkExtNgxAutoSelect.ToolTip = LauncherStrings.T("cfg.extngx.toggle_autoselect_tip");
+            _chkExtNgxAutoSelect.Checked += OnExtNgxUiChanged;
+            _chkExtNgxAutoSelect.Unchecked += OnExtNgxUiChanged;
+            DockPanel.SetDock(_chkExtNgxAutoSelect, Dock.Right);
+            ngxAutoRow.Children.Add(_chkExtNgxAutoSelect);
+            _lblExtNgxAutoSelectTitle = new TextBlock {
+                Text = LauncherStrings.T("cfg.extngx.toggle_autoselect"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat3),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 6, 0),
+                ToolTip = LauncherStrings.T("cfg.extngx.toggle_autoselect_tip")
+            };
+            ngxAutoRow.Children.Add(_lblExtNgxAutoSelectTitle);
+            ngxStack.Children.Add(ngxAutoRow);
+
+            var ngxBtnGrid = new Grid();
+            ngxBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            ngxBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            ngxBtnGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            ngxBtnGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            ngxBtnGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(5) });
+            ngxBtnGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            _btnImportExtNgx = CreateObsidianRectButton(LauncherStrings.T("cfg.extngx.btn_import"), 27, 11.0);
+            _btnImportExtNgx.BorderBrush = FreezeBrush(Color.FromArgb(120, 245, 196, 81));
+            _btnImportExtNgx.Foreground = FreezeBrush(ColGoldBright);
+            _btnImportExtNgx.ToolTip = LauncherStrings.T("cfg.extngx.btn_import_tip");
+            _btnImportExtNgx.Click += OnImportExtNgxClicked;
+            Grid.SetRow(_btnImportExtNgx, 0);
+            Grid.SetColumn(_btnImportExtNgx, 0);
+            Grid.SetColumnSpan(_btnImportExtNgx, 3);
+            ngxBtnGrid.Children.Add(_btnImportExtNgx);
+
+            _btnOpenExtNgxDir = CreateObsidianRectButton(LauncherStrings.T("cfg.extngx.btn_open"), 27, 11.0);
+            _btnOpenExtNgxDir.ToolTip = LauncherStrings.T("cfg.extngx.btn_open_tip");
+            _btnOpenExtNgxDir.Click += OnOpenExtNgxDirClicked;
+            Grid.SetRow(_btnOpenExtNgxDir, 2);
+            Grid.SetColumn(_btnOpenExtNgxDir, 0);
+            ngxBtnGrid.Children.Add(_btnOpenExtNgxDir);
+
+            _btnRemoveExtNgx = CreateObsidianRectButton(LauncherStrings.T("cfg.extngx.btn_remove"), 27, 11.0);
+            _btnRemoveExtNgx.BorderBrush = FreezeBrush(Color.FromArgb(110, 248, 113, 113));
+            _btnRemoveExtNgx.Foreground = FreezeBrush(Color.FromRgb(254, 202, 202));
+            _btnRemoveExtNgx.ToolTip = LauncherStrings.T("cfg.extngx.btn_remove_tip");
+            _btnRemoveExtNgx.Click += OnRemoveExtNgxClicked;
+            Grid.SetRow(_btnRemoveExtNgx, 2);
+            Grid.SetColumn(_btnRemoveExtNgx, 2);
+            ngxBtnGrid.Children.Add(_btnRemoveExtNgx);
+
+            ngxStack.Children.Add(ngxBtnGrid);
+            _pnlExtNgx.Child = ngxStack;
+            hwStack.Children.Add(_pnlExtNgx);
+
             hwScroll.Content = hwStack;
             rightDock.Children.Add(hwScroll);
 
@@ -2892,6 +3200,7 @@ namespace GTA6Launcher {
             if (_saveVaultModalOverlay == null) return;
             if (visible) {
                 if (IsHelpModalOpen) SetHelpModalVisible(false, false);
+                if (IsShrinkModalOpen) SetShrinkModalVisible(false, false);
                 _saveVaultModalOverlay.Visibility = Visibility.Visible;
                 if (animate && _uiAnimationsAllowed) {
                     _saveVaultModalOverlay.BeginAnimation(UIElement.OpacityProperty, MakeCinemaAnim(1.0, 260));
@@ -2910,6 +3219,722 @@ namespace GTA6Launcher {
                 _saveVaultModalOverlay.Opacity = 0.0;
                 _saveVaultModalOverlay.Visibility = Visibility.Collapsed;
             }
+        }
+
+        // =========================================================================
+        // Layer 3.6: Frosted Lossless Disk Shrink Modal (Zero-CLI Existing-Player UX)
+        // =========================================================================
+        private Grid BuildShrinkModalOverlay() {
+            var backdrop = new Grid {
+                Background = FreezeBrush(Color.FromArgb(198, 4, 4, 8)),
+                Visibility = Visibility.Collapsed,
+                Opacity = 0.0
+            };
+            backdrop.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) {
+                if (e.OriginalSource == backdrop && !_shrinkRunning) {
+                    SetShrinkModalVisible(false, true);
+                }
+            };
+
+            _shrinkModalScale = new ScaleTransform(0.94, 0.94);
+            _shrinkModalCard = new Border {
+                Width = 716,
+                Height = 520,
+                CornerRadius = new CornerRadius(20),
+                Padding = new Thickness(24, 16, 24, 16),
+                Background = CreateLinearBrush(Color.FromArgb(246, 21, 19, 29), Color.FromArgb(252, 9, 9, 14), 160),
+                BorderBrush = FreezeBrush(Color.FromArgb(88, 52, 211, 153)),
+                BorderThickness = new Thickness(1),
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = _shrinkModalScale,
+                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 48, ShadowDepth = 16, Opacity = 0.74 }
+            };
+
+            var dock = new DockPanel { LastChildFill = true };
+
+            // Header
+            var head = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+            _btnShrinkModalClose = CreateGhostPillButton(LauncherStrings.T("help.close"), 28, 14);
+            _btnShrinkModalClose.Click += delegate { if (!_shrinkRunning) SetShrinkModalVisible(false, true); };
+            DockPanel.SetDock(_btnShrinkModalClose, Dock.Right);
+            head.Children.Add(_btnShrinkModalClose);
+
+            var titleStack = new StackPanel();
+            _lblShrinkModalTitle = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.title"),
+                FontSize = 15.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = FreezeBrush(ColPlat1)
+            };
+            _lblShrinkModalSubtitle = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.subtitle"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat2),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 12, 0)
+            };
+            titleStack.Children.Add(_lblShrinkModalTitle);
+            titleStack.Children.Add(_lblShrinkModalSubtitle);
+            head.Children.Add(titleStack);
+            DockPanel.SetDock(head, Dock.Top);
+            dock.Children.Add(head);
+
+            // Green Safety Guarantee Banner
+            var safeBox = new Border {
+                CornerRadius = new CornerRadius(10),
+                Background = FreezeBrush(Color.FromArgb(168, 12, 34, 28)),
+                BorderBrush = FreezeBrush(Color.FromArgb(118, 52, 211, 153)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 7, 11, 7),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            _lblShrinkSafetyBanner = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.safety_banner"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(Color.FromRgb(167, 243, 208)),
+                TextWrapping = TextWrapping.Wrap
+            };
+            safeBox.Child = _lblShrinkSafetyBanner;
+            DockPanel.SetDock(safeBox, Dock.Top);
+            dock.Children.Add(safeBox);
+
+            // Live Summary Strip
+            var sumStrip = new Border {
+                CornerRadius = new CornerRadius(9),
+                Background = FreezeBrush(Color.FromArgb(156, 8, 8, 13)),
+                BorderBrush = FreezeBrush(Color.FromArgb(46, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 6, 11, 6),
+                Margin = new Thickness(0, 0, 0, 9)
+            };
+            _lblShrinkSummary = new TextBlock {
+                Text = LauncherStrings.F("modal.shrink.summary_fmt", 0.0, 0.0, 0.0),
+                FontFamily = FontMono,
+                FontSize = 11.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = FreezeBrush(ColGoldPale),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            sumStrip.Child = _lblShrinkSummary;
+            DockPanel.SetDock(sumStrip, Dock.Top);
+            dock.Children.Add(sumStrip);
+
+            // Footer
+            var foot = new Border {
+                BorderBrush = FreezeBrush(Color.FromArgb(28, 245, 212, 148)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(0, 10, 0, 0),
+                Margin = new Thickness(0, 8, 0, 0)
+            };
+            var footRow = new DockPanel();
+            _btnShrinkStart = CreatePrimaryCtaButton(LauncherStrings.T("modal.shrink.btn_start"), false);
+            _btnShrinkStart.Height = 32;
+            _btnShrinkStart.Padding = new Thickness(16, 0, 16, 0);
+            _btnShrinkStart.FontSize = 12.0;
+            _btnShrinkStart.Click += OnShrinkStartClicked;
+            DockPanel.SetDock(_btnShrinkStart, Dock.Right);
+            footRow.Children.Add(_btnShrinkStart);
+
+            var leftFoot = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _btnShrinkStop = CreateObsidianRectButton(LauncherStrings.T("modal.shrink.btn_stop"), 30, 11.0);
+            _btnShrinkStop.BorderBrush = FreezeBrush(Color.FromArgb(148, 248, 113, 113));
+            _btnShrinkStop.Foreground = FreezeBrush(Color.FromRgb(254, 202, 202));
+            _btnShrinkStop.Margin = new Thickness(0, 0, 8, 0);
+            _btnShrinkStop.Visibility = Visibility.Collapsed;
+            _btnShrinkStop.Click += OnShrinkCancelClicked;
+
+            _btnShrinkRevert = CreateObsidianRectButton(LauncherStrings.T("modal.shrink.btn_revert"), 30, 11.0);
+            _btnShrinkRevert.Visibility = Visibility.Collapsed;
+            _btnShrinkRevert.Click += OnShrinkModalRevertClicked;
+
+            leftFoot.Children.Add(_btnShrinkStop);
+            leftFoot.Children.Add(_btnShrinkRevert);
+            footRow.Children.Add(leftFoot);
+            foot.Child = footRow;
+            DockPanel.SetDock(foot, Dock.Bottom);
+            dock.Children.Add(foot);
+
+            // Progress Bar Strip (above footer)
+            _pnlShrinkProgress = new Border {
+                CornerRadius = new CornerRadius(9),
+                Background = FreezeBrush(Color.FromArgb(156, 8, 8, 13)),
+                BorderBrush = FreezeBrush(Color.FromArgb(36, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 8, 0, 0)
+            };
+            var progStack = new StackPanel();
+            _lblShrinkProgress = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.status_idle"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat2),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 0, 5)
+            };
+            var progTrack = new Border {
+                Height = 5,
+                CornerRadius = new CornerRadius(2.5),
+                Background = FreezeBrush(Color.FromArgb(36, 245, 212, 148)),
+                ClipToBounds = true
+            };
+            var progGrid = new Grid();
+            _shrinkProgFillCol = new ColumnDefinition { Width = new GridLength(0.0, GridUnitType.Star) };
+            _shrinkProgRestCol = new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) };
+            progGrid.ColumnDefinitions.Add(_shrinkProgFillCol);
+            progGrid.ColumnDefinitions.Add(_shrinkProgRestCol);
+            var progFill = new Border {
+                CornerRadius = new CornerRadius(2.5),
+                Background = CreateLinearBrush(Color.FromRgb(52, 211, 153), ColGoldBright, 0)
+            };
+            Grid.SetColumn(progFill, 0);
+            progGrid.Children.Add(progFill);
+            progTrack.Child = progGrid;
+            progStack.Children.Add(_lblShrinkProgress);
+            progStack.Children.Add(progTrack);
+            _pnlShrinkProgress.Child = progStack;
+            DockPanel.SetDock(_pnlShrinkProgress, Dock.Bottom);
+            dock.Children.Add(_pnlShrinkProgress);
+
+            // Center Scrollable Option Cards
+            var sv = new ScrollViewer {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            ApplyDarkScrollBarResources(sv);
+            var opts = new StackPanel();
+
+            // Option 1: Lossless Geometry + Texture Recompress (no source dir required)
+            var card1 = new Border {
+                CornerRadius = new CornerRadius(11),
+                Background = FreezeBrush(Color.FromArgb(148, 17, 17, 26)),
+                BorderBrush = FreezeBrush(Color.FromArgb(42, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            var c1Dock = new DockPanel();
+            _chkShrinkRecomp = CreateIosToggleSwitch(true);
+            _chkShrinkRecomp.Checked += OnShrinkOptionToggled;
+            _chkShrinkRecomp.Unchecked += OnShrinkOptionToggled;
+            DockPanel.SetDock(_chkShrinkRecomp, Dock.Right);
+            c1Dock.Children.Add(_chkShrinkRecomp);
+            var c1Txt = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+            _lblShrinkOpt1Title = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.opt1_title"),
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = FreezeBrush(ColPlat1)
+            };
+            _lblShrinkOpt1Desc = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.opt1_done"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat2),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            c1Txt.Children.Add(_lblShrinkOpt1Title);
+            c1Txt.Children.Add(_lblShrinkOpt1Desc);
+            c1Dock.Children.Add(c1Txt);
+            card1.Child = c1Dock;
+            opts.Children.Add(card1);
+
+            // Option 2: Read-Only Reuse Original Xbox Folder (14 RPF9s + B-1 Overlays)
+            var card2 = new Border {
+                CornerRadius = new CornerRadius(11),
+                Background = FreezeBrush(Color.FromArgb(148, 17, 17, 26)),
+                BorderBrush = FreezeBrush(Color.FromArgb(42, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            var c2Stack = new StackPanel();
+            var c2Dock = new DockPanel();
+            _chkShrinkRoReuse = CreateIosToggleSwitch(false);
+            _chkShrinkRoReuse.Checked += OnShrinkOptionToggled;
+            _chkShrinkRoReuse.Unchecked += OnShrinkOptionToggled;
+            DockPanel.SetDock(_chkShrinkRoReuse, Dock.Right);
+            c2Dock.Children.Add(_chkShrinkRoReuse);
+            var c2Txt = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+            _lblShrinkOpt2Title = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.opt2_title"),
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = FreezeBrush(ColPlat1)
+            };
+            _lblShrinkOpt2Desc = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.opt2_done"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat2),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            c2Txt.Children.Add(_lblShrinkOpt2Title);
+            c2Txt.Children.Add(_lblShrinkOpt2Desc);
+            c2Dock.Children.Add(c2Txt);
+            c2Stack.Children.Add(c2Dock);
+
+            // Inline source folder picker
+            var srcPickRow = new DockPanel { Margin = new Thickness(0, 7, 0, 0) };
+            _lblShrinkSrcLbl = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.opt2_src_lbl"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat2),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
+            };
+            DockPanel.SetDock(_lblShrinkSrcLbl, Dock.Left);
+            srcPickRow.Children.Add(_lblShrinkSrcLbl);
+            _btnShrinkBrowseSrc = CreateObsidianRectButton(LauncherStrings.T("modal.shrink.opt2_src_browse"), 26, 10.5);
+            _btnShrinkBrowseSrc.Padding = new Thickness(10, 0, 10, 0);
+            _btnShrinkBrowseSrc.Margin = new Thickness(6, 0, 0, 0);
+            _btnShrinkBrowseSrc.Click += OnShrinkBrowseSourceClicked;
+            DockPanel.SetDock(_btnShrinkBrowseSrc, Dock.Right);
+            srcPickRow.Children.Add(_btnShrinkBrowseSrc);
+
+            var srcBoxWrap = new Border {
+                Height = 26,
+                CornerRadius = new CornerRadius(7),
+                Background = FreezeBrush(Color.FromArgb(172, 8, 8, 13)),
+                BorderBrush = FreezeBrush(Color.FromArgb(46, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 0, 7, 0)
+            };
+            _txtShrinkSource = new TextBox {
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = FreezeBrush(ColPlat1),
+                CaretBrush = FreezeBrush(ColGoldBright),
+                FontFamily = FontMono,
+                FontSize = 10.5,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = LauncherStrings.T("modal.shrink.opt2_src_hint")
+            };
+            _txtShrinkSource.TextChanged += delegate { if (!_shrinkRunning) UpdateShrinkModalEstimatesOnly(); };
+            srcBoxWrap.Child = _txtShrinkSource;
+            srcPickRow.Children.Add(srcBoxWrap);
+            c2Stack.Children.Add(srcPickRow);
+
+            _lblShrinkHddWarn = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.opt2_hdd_warn"),
+                FontSize = 10.0,
+                Foreground = FreezeBrush(Color.FromRgb(255, 222, 130)),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 5, 0, 0),
+                Visibility = Visibility.Collapsed
+            };
+            c2Stack.Children.Add(_lblShrinkHddWarn);
+            card2.Child = c2Stack;
+            opts.Children.Add(card2);
+
+            // Option 3: Optional Deep Deflate L12 on Overlaid RPF9s
+            var card3 = new Border {
+                CornerRadius = new CornerRadius(11),
+                Background = FreezeBrush(Color.FromArgb(132, 15, 15, 23)),
+                BorderBrush = FreezeBrush(Color.FromArgb(32, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 9, 12, 9)
+            };
+            var c3Dock = new DockPanel();
+            _chkShrinkL12 = CreateIosToggleSwitch(false);
+            _chkShrinkL12.Checked += OnShrinkOptionToggled;
+            _chkShrinkL12.Unchecked += OnShrinkOptionToggled;
+            DockPanel.SetDock(_chkShrinkL12, Dock.Right);
+            c3Dock.Children.Add(_chkShrinkL12);
+            var c3Txt = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+            _lblShrinkOpt3Title = new TextBlock {
+                Text = LauncherStrings.F("modal.shrink.opt3_title", 11.7),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = FreezeBrush(ColPlat1)
+            };
+            _lblShrinkOpt3Desc = new TextBlock {
+                Text = LauncherStrings.T("modal.shrink.opt3_desc"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat3),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            c3Txt.Children.Add(_lblShrinkOpt3Title);
+            c3Txt.Children.Add(_lblShrinkOpt3Desc);
+            c3Dock.Children.Add(c3Txt);
+            card3.Child = c3Dock;
+            opts.Children.Add(card3);
+
+            sv.Content = opts;
+            dock.Children.Add(sv);
+
+            _shrinkModalCard.Child = dock;
+            backdrop.Children.Add(_shrinkModalCard);
+            return backdrop;
+        }
+
+        internal void SetShrinkModalVisible(bool visible, bool animate) {
+            if (_shrinkModalOverlay == null) return;
+            if (visible) {
+                if (IsHelpModalOpen) SetHelpModalVisible(false, false);
+                if (IsSaveVaultModalOpen) SetSaveVaultModalVisible(false, false);
+                _shrinkModalOverlay.Visibility = Visibility.Visible;
+                if (animate && _uiAnimationsAllowed) {
+                    _shrinkModalOverlay.BeginAnimation(UIElement.OpacityProperty, MakeCinemaAnim(1.0, 260));
+                    _shrinkModalScale.BeginAnimation(ScaleTransform.ScaleXProperty, MakeCinemaAnim(1.0, 320));
+                    _shrinkModalScale.BeginAnimation(ScaleTransform.ScaleYProperty, MakeCinemaAnim(1.0, 320));
+                } else {
+                    _shrinkModalOverlay.BeginAnimation(UIElement.OpacityProperty, null);
+                    _shrinkModalScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    _shrinkModalScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    _shrinkModalOverlay.Opacity = 1.0;
+                    _shrinkModalScale.ScaleX = 1.0;
+                    _shrinkModalScale.ScaleY = 1.0;
+                }
+            } else {
+                _shrinkModalOverlay.BeginAnimation(UIElement.OpacityProperty, null);
+                _shrinkModalOverlay.Opacity = 0.0;
+                _shrinkModalOverlay.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        // =========================================================================
+        // Layer 3.7: Frosted External PC NGX Upscaler Modal (Zero-CLI Point-and-Click)
+        // =========================================================================
+        private Grid BuildExtNgxModalOverlay() {
+            var backdrop = new Grid {
+                Background = FreezeBrush(Color.FromArgb(198, 4, 4, 8)),
+                Visibility = Visibility.Collapsed,
+                Opacity = 0.0
+            };
+            backdrop.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) {
+                if (e.OriginalSource == backdrop) {
+                    SetExtNgxModalVisible(false, true);
+                }
+            };
+
+            _extNgxModalScale = new ScaleTransform(0.94, 0.94);
+            _extNgxModalCard = new Border {
+                Width = 680,
+                Height = 420,
+                CornerRadius = new CornerRadius(20),
+                Padding = new Thickness(24, 18, 24, 18),
+                Background = CreateLinearBrush(Color.FromArgb(246, 21, 19, 29), Color.FromArgb(252, 9, 9, 14), 160),
+                BorderBrush = FreezeBrush(Color.FromArgb(118, 192, 132, 252)),
+                BorderThickness = new Thickness(1),
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = _extNgxModalScale,
+                Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 48, ShadowDepth = 16, Opacity = 0.74 }
+            };
+
+            var dock = new DockPanel { LastChildFill = true };
+
+            // Header
+            var head = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            _btnExtNgxModalClose = CreateGhostPillButton(LauncherStrings.T("help.close"), 28, 14);
+            _btnExtNgxModalClose.Click += delegate { SetExtNgxModalVisible(false, true); };
+            DockPanel.SetDock(_btnExtNgxModalClose, Dock.Right);
+            head.Children.Add(_btnExtNgxModalClose);
+
+            var titleStack = new StackPanel();
+            _lblExtNgxModalTitle = new TextBlock {
+                Text = LauncherStrings.T("modal.extngx.title"),
+                FontSize = 15.5,
+                FontWeight = FontWeights.Bold,
+                Foreground = FreezeBrush(ColPlat1)
+            };
+            _lblExtNgxModalSubtitle = new TextBlock {
+                Text = LauncherStrings.T("modal.extngx.subtitle"),
+                FontSize = 11.0,
+                Foreground = FreezeBrush(ColPlat2),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 3, 12, 0)
+            };
+            titleStack.Children.Add(_lblExtNgxModalTitle);
+            titleStack.Children.Add(_lblExtNgxModalSubtitle);
+            head.Children.Add(titleStack);
+            DockPanel.SetDock(head, Dock.Top);
+            dock.Children.Add(head);
+
+            // Status Banner
+            _pnlExtNgxModalBanner = new Border {
+                CornerRadius = new CornerRadius(10),
+                Background = FreezeBrush(Color.FromArgb(156, 14, 14, 22)),
+                BorderBrush = FreezeBrush(Color.FromArgb(64, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            _lblExtNgxModalBanner = new TextBlock {
+                Text = LauncherStrings.T("cfg.extngx.status_off"),
+                FontSize = 11.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = FreezeBrush(ColPlat2),
+                TextWrapping = TextWrapping.Wrap
+            };
+            _pnlExtNgxModalBanner.Child = _lblExtNgxModalBanner;
+            DockPanel.SetDock(_pnlExtNgxModalBanner, Dock.Top);
+            dock.Children.Add(_pnlExtNgxModalBanner);
+
+            // Footer Action Bar
+            var foot = new Border {
+                BorderBrush = FreezeBrush(Color.FromArgb(28, 245, 212, 148)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(0, 12, 0, 0),
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            var footRow = new DockPanel();
+            _btnModalExtNgxImport = CreatePrimaryCtaButton(LauncherStrings.T("modal.extngx.btn_import"), false);
+            _btnModalExtNgxImport.Height = 34;
+            _btnModalExtNgxImport.Padding = new Thickness(18, 0, 18, 0);
+            _btnModalExtNgxImport.FontSize = 12.0;
+            _btnModalExtNgxImport.ToolTip = LauncherStrings.T("cfg.extngx.btn_import_tip");
+            _btnModalExtNgxImport.Click += OnImportExtNgxClicked;
+            DockPanel.SetDock(_btnModalExtNgxImport, Dock.Right);
+            footRow.Children.Add(_btnModalExtNgxImport);
+
+            var leftFoot = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _btnModalExtNgxOpen = CreateObsidianRectButton(LauncherStrings.T("cfg.extngx.btn_open"), 31, 11.5);
+            _btnModalExtNgxOpen.Padding = new Thickness(12, 0, 12, 0);
+            _btnModalExtNgxOpen.Margin = new Thickness(0, 0, 8, 0);
+            _btnModalExtNgxOpen.ToolTip = LauncherStrings.T("cfg.extngx.btn_open_tip");
+            _btnModalExtNgxOpen.Click += OnOpenExtNgxDirClicked;
+
+            _btnModalExtNgxRemove = CreateObsidianRectButton(LauncherStrings.T("cfg.extngx.btn_remove"), 31, 11.5);
+            _btnModalExtNgxRemove.BorderBrush = FreezeBrush(Color.FromArgb(128, 248, 113, 113));
+            _btnModalExtNgxRemove.Foreground = FreezeBrush(Color.FromRgb(254, 202, 202));
+            _btnModalExtNgxRemove.Padding = new Thickness(12, 0, 12, 0);
+            _btnModalExtNgxRemove.ToolTip = LauncherStrings.T("cfg.extngx.btn_remove_tip");
+            _btnModalExtNgxRemove.Click += OnRemoveExtNgxClicked;
+
+            leftFoot.Children.Add(_btnModalExtNgxOpen);
+            leftFoot.Children.Add(_btnModalExtNgxRemove);
+            footRow.Children.Add(leftFoot);
+            foot.Child = footRow;
+            DockPanel.SetDock(foot, Dock.Bottom);
+            dock.Children.Add(foot);
+
+            // Center Toggle Cards
+            var cards = new StackPanel();
+
+            var card1 = new Border {
+                CornerRadius = new CornerRadius(11),
+                Background = FreezeBrush(Color.FromArgb(148, 17, 17, 26)),
+                BorderBrush = FreezeBrush(Color.FromArgb(46, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 11, 14, 11),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            var c1Dock = new DockPanel();
+            _chkModalExtNgxEnabled = CreateIosToggleSwitch(false);
+            _chkModalExtNgxEnabled.Checked += OnModalExtNgxUiChanged;
+            _chkModalExtNgxEnabled.Unchecked += OnModalExtNgxUiChanged;
+            DockPanel.SetDock(_chkModalExtNgxEnabled, Dock.Right);
+            c1Dock.Children.Add(_chkModalExtNgxEnabled);
+            var c1Txt = new StackPanel { Margin = new Thickness(0, 0, 14, 0) };
+            _lblModalExtNgxCard1Title = new TextBlock {
+                Text = LauncherStrings.T("cfg.extngx.toggle_enable"),
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = FreezeBrush(ColPlat1)
+            };
+            _lblModalExtNgxCard1Desc = new TextBlock {
+                Text = LauncherStrings.T("modal.extngx.card1_desc"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat2),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            c1Txt.Children.Add(_lblModalExtNgxCard1Title);
+            c1Txt.Children.Add(_lblModalExtNgxCard1Desc);
+            c1Dock.Children.Add(c1Txt);
+            card1.Child = c1Dock;
+            cards.Children.Add(card1);
+
+            var card2 = new Border {
+                CornerRadius = new CornerRadius(11),
+                Background = FreezeBrush(Color.FromArgb(148, 17, 17, 26)),
+                BorderBrush = FreezeBrush(Color.FromArgb(38, 245, 212, 148)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 11, 14, 11)
+            };
+            var c2Dock = new DockPanel();
+            _chkModalExtNgxAutoSelect = CreateIosToggleSwitch(false);
+            _chkModalExtNgxAutoSelect.IsEnabled = false;
+            _chkModalExtNgxAutoSelect.Checked += OnModalExtNgxUiChanged;
+            _chkModalExtNgxAutoSelect.Unchecked += OnModalExtNgxUiChanged;
+            DockPanel.SetDock(_chkModalExtNgxAutoSelect, Dock.Right);
+            c2Dock.Children.Add(_chkModalExtNgxAutoSelect);
+            var c2Txt = new StackPanel { Margin = new Thickness(0, 0, 14, 0) };
+            _lblModalExtNgxCard2Title = new TextBlock {
+                Text = LauncherStrings.T("cfg.extngx.toggle_autoselect"),
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = FreezeBrush(ColPlat1)
+            };
+            _lblModalExtNgxCard2Desc = new TextBlock {
+                Text = LauncherStrings.T("modal.extngx.card2_desc"),
+                FontSize = 10.5,
+                Foreground = FreezeBrush(ColPlat2),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            c2Txt.Children.Add(_lblModalExtNgxCard2Title);
+            c2Txt.Children.Add(_lblModalExtNgxCard2Desc);
+            c2Dock.Children.Add(c2Txt);
+            card2.Child = c2Dock;
+            cards.Children.Add(card2);
+
+            dock.Children.Add(cards);
+            _extNgxModalCard.Child = dock;
+            backdrop.Children.Add(_extNgxModalCard);
+            return backdrop;
+        }
+
+        internal void SetExtNgxModalVisible(bool visible, bool animate) {
+            if (_extNgxModalOverlay == null) return;
+            if (visible) {
+                if (IsHelpModalOpen) SetHelpModalVisible(false, false);
+                if (IsSaveVaultModalOpen) SetSaveVaultModalVisible(false, false);
+                if (IsShrinkModalOpen && !_shrinkRunning) SetShrinkModalVisible(false, false);
+                _extNgxModalOverlay.Visibility = Visibility.Visible;
+                if (animate && _uiAnimationsAllowed) {
+                    _extNgxModalOverlay.BeginAnimation(UIElement.OpacityProperty, MakeCinemaAnim(1.0, 260));
+                    _extNgxModalScale.BeginAnimation(ScaleTransform.ScaleXProperty, MakeCinemaAnim(1.0, 320));
+                    _extNgxModalScale.BeginAnimation(ScaleTransform.ScaleYProperty, MakeCinemaAnim(1.0, 320));
+                } else {
+                    _extNgxModalOverlay.BeginAnimation(UIElement.OpacityProperty, null);
+                    _extNgxModalScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    _extNgxModalScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                    _extNgxModalOverlay.Opacity = 1.0;
+                    _extNgxModalScale.ScaleX = 1.0;
+                    _extNgxModalScale.ScaleY = 1.0;
+                }
+            } else {
+                _extNgxModalOverlay.BeginAnimation(UIElement.OpacityProperty, null);
+                _extNgxModalOverlay.Opacity = 0.0;
+                _extNgxModalOverlay.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void ApplyShrinkScanToModalUi(ShrinkScanSummary scan, bool resetChecks) {
+            if (scan == null || _shrinkModalOverlay == null) return;
+            const double gb = (double)DiskSpaceBudgeter.GiB;
+            if (resetChecks) {
+                if (_chkShrinkRecomp != null) {
+                    _chkShrinkRecomp.IsChecked = scan.HasRecompWork;
+                    _chkShrinkRecomp.IsEnabled = scan.HasRecompWork && !_shrinkRunning;
+                }
+                if (_chkShrinkRoReuse != null) {
+                    bool autoRo = scan.HasRoWork && (scan.HasActiveRoReuse || !string.IsNullOrEmpty(scan.DetectedSourceRoDir));
+                    _chkShrinkRoReuse.IsChecked = autoRo;
+                    _chkShrinkRoReuse.IsEnabled = scan.HasRoWork && !_shrinkRunning;
+                }
+                if (_chkShrinkL12 != null) {
+                    _chkShrinkL12.IsChecked = false;
+                }
+                if (_txtShrinkSource != null && string.IsNullOrWhiteSpace(_txtShrinkSource.Text) && !string.IsNullOrEmpty(scan.DetectedSourceRoDir)) {
+                    _txtShrinkSource.Text = scan.DetectedSourceRoDir;
+                }
+            }
+            if (_lblShrinkOpt1Desc != null) {
+                if (scan.HasRecompWork) {
+                    _lblShrinkOpt1Desc.Text = LauncherStrings.F("modal.shrink.opt1_desc_fmt",
+                        scan.G6rgV1Count, scan.TtpfZlibCount, (scan.G6rgEstSaveBytes + scan.TtpfEstSaveBytes) / gb);
+                } else {
+                    _lblShrinkOpt1Desc.Text = LauncherStrings.T("modal.shrink.opt1_done");
+                }
+            }
+            if (_lblShrinkOpt2Desc != null) {
+                if (scan.HasRoWork) {
+                    _lblShrinkOpt2Desc.Text = LauncherStrings.F("modal.shrink.opt2_desc_fmt",
+                        scan.Reused14LocalCount, scan.Reused14LocalBytes / gb,
+                        scan.Overlaid6LocalCount, scan.Overlaid6EstSaveBytes / gb);
+                } else {
+                    _lblShrinkOpt2Desc.Text = LauncherStrings.T("modal.shrink.opt2_done");
+                }
+            }
+            if (_lblShrinkOpt3Title != null) {
+                double l12Est = scan.Overlaid6L12ExtraSaveBytes > 0 ? (scan.Overlaid6L12ExtraSaveBytes / gb) : 11.7;
+                _lblShrinkOpt3Title.Text = LauncherStrings.F("modal.shrink.opt3_title", l12Est);
+            }
+            if (_btnShrinkRevert != null) {
+                bool showRev = !_shrinkRunning && (scan.HasActiveRoReuse || (!string.IsNullOrEmpty(_buildDir) && HasActiveRoReuseManifestStatic(_buildDir)));
+                _btnShrinkRevert.Visibility = showRev ? Visibility.Visible : Visibility.Collapsed;
+                _btnShrinkRevert.IsEnabled = showRev && !_busy;
+            }
+            UpdateShrinkModalEstimatesOnly();
+        }
+
+        private void UpdateShrinkModalEstimatesOnly() {
+            var scan = _lastShrinkScan;
+            if (scan == null) return;
+            const double gb = (double)DiskSpaceBudgeter.GiB;
+            bool optRecomp = (_chkShrinkRecomp != null && _chkShrinkRecomp.IsChecked == true && scan.HasRecompWork);
+            bool optRo = (_chkShrinkRoReuse != null && _chkShrinkRoReuse.IsChecked == true && scan.HasRoWork);
+            if (_chkShrinkL12 != null) {
+                bool canL12 = optRo && scan.Overlaid6LocalCount > 0 && !_shrinkRunning;
+                _chkShrinkL12.IsEnabled = canL12;
+                if (!canL12 && _chkShrinkL12.IsChecked == true) _chkShrinkL12.IsChecked = false;
+            }
+            bool optL12 = optRo && (_chkShrinkL12 != null && _chkShrinkL12.IsChecked == true && scan.Overlaid6LocalCount > 0);
+
+            long estSave = 0;
+            if (optRecomp) estSave += scan.G6rgEstSaveBytes + scan.TtpfEstSaveBytes;
+            if (optRo) estSave += scan.Reused14LocalBytes + scan.Overlaid6EstSaveBytes;
+            if (optL12) estSave += scan.Overlaid6L12ExtraSaveBytes;
+
+            if (_lblShrinkSummary != null) {
+                if (!scan.HasRecompWork && !scan.HasRoWork) {
+                    _lblShrinkSummary.Text = LauncherStrings.F("modal.shrink.summary_none", scan.CurrentAssetsBytes / gb, Math.Max(0L, scan.VolumeFreeBytes) / gb);
+                } else {
+                    _lblShrinkSummary.Text = LauncherStrings.F("modal.shrink.summary_fmt", scan.CurrentAssetsBytes / gb, Math.Max(0L, scan.VolumeFreeBytes) / gb, estSave / gb);
+                }
+            }
+            if (_btnShrinkStart != null) {
+                bool canStart = !_shrinkRunning && !_busy && (optRecomp || optRo);
+                _btnShrinkStart.IsEnabled = canStart;
+                _btnShrinkStart.Content = estSave > 0
+                    ? LauncherStrings.F("modal.shrink.btn_start_est", estSave / gb)
+                    : LauncherStrings.T("modal.shrink.btn_start");
+            }
+            if (_lblShrinkHddWarn != null && _txtShrinkSource != null) {
+                bool showHdd = false;
+                string p = (_txtShrinkSource.Text ?? "").Trim();
+                if (optRo && !string.IsNullOrEmpty(p) && Directory.Exists(p)) {
+                    try {
+                        string drvKind, drvDetail;
+                        bool isHdd;
+                        NativeWin32.ProbeDriveStorageKind(p, out drvKind, out isHdd, out drvDetail);
+                        string root = System.IO.Path.GetPathRoot(p) ?? "";
+                        bool isRem = false;
+                        if (!string.IsNullOrEmpty(root)) {
+                            try { isRem = (new DriveInfo(root).DriveType == DriveType.Removable); } catch { }
+                        }
+                        showHdd = isHdd || isRem;
+                    } catch { }
+                }
+                _lblShrinkHddWarn.Visibility = showHdd ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+
+        private void SetShrinkModalRunningState(bool running, double frac, string statusText) {
+            if (_shrinkModalOverlay == null) return;
+            double clamped = Math.Max(0.0, Math.Min(1.0, frac));
+            if (_shrinkProgFillCol != null && _shrinkProgRestCol != null) {
+                _shrinkProgFillCol.Width = new GridLength(clamped, GridUnitType.Star);
+                _shrinkProgRestCol.Width = new GridLength(Math.Max(0.0001, 1.0 - clamped), GridUnitType.Star);
+            }
+            if (_lblShrinkProgress != null) {
+                _lblShrinkProgress.Text = !string.IsNullOrEmpty(statusText) ? statusText : LauncherStrings.T("modal.shrink.status_idle");
+            }
+            if (_btnShrinkModalClose != null) _btnShrinkModalClose.IsEnabled = !running;
+            if (_btnShrinkStop != null) {
+                _btnShrinkStop.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+                _btnShrinkStop.IsEnabled = running && !_shrinkCancelRequested;
+            }
+            if (_btnShrinkStart != null) _btnShrinkStart.IsEnabled = !running;
+            if (_btnShrinkBrowseSrc != null) _btnShrinkBrowseSrc.IsEnabled = !running;
+            if (_txtShrinkSource != null) _txtShrinkSource.IsEnabled = !running;
+            if (_chkShrinkRecomp != null) _chkShrinkRecomp.IsEnabled = !running && (_lastShrinkScan != null && _lastShrinkScan.HasRecompWork);
+            if (_chkShrinkRoReuse != null) _chkShrinkRoReuse.IsEnabled = !running && (_lastShrinkScan != null && _lastShrinkScan.HasRoWork);
+            if (_chkShrinkL12 != null) _chkShrinkL12.IsEnabled = !running && _chkShrinkRoReuse != null && _chkShrinkRoReuse.IsChecked == true;
+            if (_btnShrinkRevert != null) _btnShrinkRevert.IsEnabled = !running;
         }
 
         private static string FormatSnapshotKindLabel(SaveSnapshotKind kind, out Color badgeColor) {
@@ -3144,6 +4169,162 @@ namespace GTA6Launcher {
                     }
                 }
             } catch { }
+            RefreshModCompatUi();
+        }
+
+        internal void RefreshModCompatUi() {
+            if (_lblModCompatStatus == null || !string.IsNullOrEmpty(_activeDemoMode)) return;
+            try {
+                if (!_outputValid || string.IsNullOrEmpty(_outputDir)) {
+                    if (_lblModCountBadge != null) {
+                        _lblModCountBadge.Text = LauncherStrings.T("cfg.mods.badge_empty");
+                        _lblModCountBadge.Foreground = FreezeBrush(ColPlat3);
+                    }
+                    _lblModCompatStatus.Text = LauncherStrings.T("cfg.mods.status_no_out");
+                    _lblModCompatStatus.Foreground = FreezeBrush(ColPlat3);
+                    return;
+                }
+                string modsDir = System.IO.Path.Combine(_outputDir, "Mods");
+                int modCnt = 0;
+                if (Directory.Exists(modsDir)) {
+                    string[] subDirs = Directory.GetDirectories(modsDir);
+                    for (int i = 0; i < subDirs.Length; i++) {
+                        string nm = System.IO.Path.GetFileName(subDirs[i]);
+                        if (!string.IsNullOrEmpty(nm) && !nm.StartsWith("_", StringComparison.Ordinal)) {
+                            modCnt++;
+                        }
+                    }
+                }
+                int cacheCnt = 0;
+                string cacheDir = string.IsNullOrEmpty(_assetsDir) ? "" : System.IO.Path.Combine(_assetsDir, "_mod_ttpf_v2_cache");
+                if (!string.IsNullOrEmpty(cacheDir) && Directory.Exists(cacheDir)) {
+                    cacheCnt = Directory.GetFiles(cacheDir, "*.ttpf").Length;
+                }
+                if (_lblModCountBadge != null) {
+                    _lblModCountBadge.Text = modCnt > 0
+                        ? LauncherStrings.F("cfg.mods.badge_count", modCnt)
+                        : LauncherStrings.T("cfg.mods.badge_empty");
+                    _lblModCountBadge.Foreground = FreezeBrush(modCnt > 0 ? ColGoldBright : ColPlat3);
+                }
+                _lblModCompatStatus.Text = LauncherStrings.F("cfg.mods.status_fmt", modCnt, cacheCnt);
+                _lblModCompatStatus.Foreground = FreezeBrush(modCnt > 0 ? ColPlat2 : ColPlat3);
+                if (_btnRestoreVanillaAssets != null) {
+                    _btnRestoreVanillaAssets.IsEnabled = !_busy && _outputValid && HasModAssetOverridesStatic(_assetsDir);
+                }
+            } catch { }
+            RefreshExtNgxUi();
+        }
+
+        internal void RefreshExtNgxUi() {
+            if (_lblExtNgxStatus == null || !string.IsNullOrEmpty(_activeDemoMode)) return;
+            try {
+                if (!_outputValid || string.IsNullOrEmpty(_assetsDir)) {
+                    if (_lblExtNgxBadge != null) {
+                        _lblExtNgxBadge.Text = LauncherStrings.T("cfg.extngx.badge_off");
+                        _lblExtNgxBadge.Foreground = FreezeBrush(ColPlat3);
+                    }
+                    _lblExtNgxStatus.Text = LauncherStrings.T("cfg.extngx.status_no_out");
+                    _lblExtNgxStatus.Foreground = FreezeBrush(ColPlat3);
+                    if (_btnRemoveExtNgx != null) _btnRemoveExtNgx.IsEnabled = false;
+                    return;
+                }
+                string foundName;
+                string foundLocation;
+                bool hasPlugin = DetectExternalNgxPluginStatic(_assetsDir, out foundName, out foundLocation);
+                bool hasNgxDirFiles = HasImportedExternalNgxFilesStatic(_assetsDir);
+
+                if (_allowExternalNgx) {
+                    if (hasPlugin) {
+                        if (_lblExtNgxBadge != null) {
+                            _lblExtNgxBadge.Text = LauncherStrings.F("cfg.extngx.badge_ready", foundName);
+                            _lblExtNgxBadge.Foreground = FreezeBrush(ColEmeraldBright);
+                        }
+                        _lblExtNgxStatus.Text = LauncherStrings.F("cfg.extngx.status_ready", foundName, foundLocation);
+                        _lblExtNgxStatus.Foreground = FreezeBrush(ColPlat2);
+                    } else {
+                        if (_lblExtNgxBadge != null) {
+                            _lblExtNgxBadge.Text = LauncherStrings.T("cfg.extngx.badge_no_dll");
+                            _lblExtNgxBadge.Foreground = FreezeBrush(ColGoldBright);
+                        }
+                        _lblExtNgxStatus.Text = LauncherStrings.T("cfg.extngx.status_on_missing");
+                        _lblExtNgxStatus.Foreground = FreezeBrush(ColGoldBright);
+                    }
+                } else {
+                    if (hasPlugin) {
+                        if (_lblExtNgxBadge != null) {
+                            _lblExtNgxBadge.Text = LauncherStrings.T("cfg.extngx.badge_found_off");
+                            _lblExtNgxBadge.Foreground = FreezeBrush(ColGoldBright);
+                        }
+                        _lblExtNgxStatus.Text = LauncherStrings.F("cfg.extngx.status_found_off", foundName);
+                        _lblExtNgxStatus.Foreground = FreezeBrush(ColPlat2);
+                    } else {
+                        if (_lblExtNgxBadge != null) {
+                            _lblExtNgxBadge.Text = LauncherStrings.T("cfg.extngx.badge_off");
+                            _lblExtNgxBadge.Foreground = FreezeBrush(ColPlat3);
+                        }
+                        _lblExtNgxStatus.Text = LauncherStrings.T("cfg.extngx.status_off");
+                        _lblExtNgxStatus.Foreground = FreezeBrush(ColPlat3);
+                    }
+                }
+                if (_lblExtNgxAutoSelectTitle != null) {
+                    _lblExtNgxAutoSelectTitle.Foreground = FreezeBrush(_allowExternalNgx ? ColPlat2 : ColPlat3);
+                }
+                if (_chkExtNgxAutoSelect != null) {
+                    _chkExtNgxAutoSelect.IsEnabled = !_busy && _allowExternalNgx;
+                }
+                if (_btnRemoveExtNgx != null) {
+                    _btnRemoveExtNgx.IsEnabled = !_busy && _outputValid && hasNgxDirFiles;
+                }
+                SyncExtNgxModalFromState(hasPlugin, hasNgxDirFiles, foundName, foundLocation);
+            } catch { }
+        }
+
+        private void SyncExtNgxModalFromState(bool hasPlugin, bool hasNgxDirFiles, string foundName, string foundLocation) {
+            bool prev = _loadingKbmPrefs;
+            _loadingKbmPrefs = true;
+            try {
+                if (_chkExtNgxEnabled != null) _chkExtNgxEnabled.IsChecked = _allowExternalNgx;
+                if (_chkExtNgxAutoSelect != null) {
+                    _chkExtNgxAutoSelect.IsChecked = _allowExternalNgx && _autoSelectExternalNgx;
+                    _chkExtNgxAutoSelect.IsEnabled = !_busy && _allowExternalNgx;
+                }
+                if (_chkModalExtNgxEnabled != null) {
+                    _chkModalExtNgxEnabled.IsChecked = _allowExternalNgx;
+                    _chkModalExtNgxEnabled.IsEnabled = !_busy;
+                }
+                if (_chkModalExtNgxAutoSelect != null) {
+                    _chkModalExtNgxAutoSelect.IsChecked = _allowExternalNgx && _autoSelectExternalNgx;
+                    _chkModalExtNgxAutoSelect.IsEnabled = !_busy && _allowExternalNgx;
+                }
+            } finally {
+                _loadingKbmPrefs = prev;
+            }
+            if (_lblExtNgxModalBanner != null && _pnlExtNgxModalBanner != null) {
+                if (_allowExternalNgx && hasPlugin) {
+                    _lblExtNgxModalBanner.Text = LauncherStrings.F("cfg.extngx.status_ready", foundName, foundLocation);
+                    _lblExtNgxModalBanner.Foreground = FreezeBrush(Color.FromRgb(167, 243, 208));
+                    _pnlExtNgxModalBanner.Background = FreezeBrush(Color.FromArgb(168, 12, 34, 28));
+                    _pnlExtNgxModalBanner.BorderBrush = FreezeBrush(Color.FromArgb(120, 52, 211, 153));
+                } else if (_allowExternalNgx) {
+                    _lblExtNgxModalBanner.Text = LauncherStrings.T("cfg.extngx.status_on_missing");
+                    _lblExtNgxModalBanner.Foreground = FreezeBrush(ColGoldBright);
+                    _pnlExtNgxModalBanner.Background = FreezeBrush(Color.FromArgb(156, 48, 28, 10));
+                    _pnlExtNgxModalBanner.BorderBrush = FreezeBrush(Color.FromArgb(120, 245, 196, 81));
+                } else if (hasPlugin) {
+                    _lblExtNgxModalBanner.Text = LauncherStrings.F("cfg.extngx.status_found_off", foundName);
+                    _lblExtNgxModalBanner.Foreground = FreezeBrush(ColGoldBright);
+                    _pnlExtNgxModalBanner.Background = FreezeBrush(Color.FromArgb(156, 48, 28, 10));
+                    _pnlExtNgxModalBanner.BorderBrush = FreezeBrush(Color.FromArgb(120, 245, 196, 81));
+                } else {
+                    _lblExtNgxModalBanner.Text = LauncherStrings.T("cfg.extngx.status_off");
+                    _lblExtNgxModalBanner.Foreground = FreezeBrush(ColPlat2);
+                    _pnlExtNgxModalBanner.Background = FreezeBrush(Color.FromArgb(156, 14, 14, 22));
+                    _pnlExtNgxModalBanner.BorderBrush = FreezeBrush(Color.FromArgb(64, 245, 212, 148));
+                }
+            }
+            if (_btnModalExtNgxImport != null) _btnModalExtNgxImport.IsEnabled = !_busy && _outputValid;
+            if (_btnModalExtNgxOpen != null) _btnModalExtNgxOpen.IsEnabled = _outputValid;
+            if (_btnModalExtNgxRemove != null) _btnModalExtNgxRemove.IsEnabled = !_busy && _outputValid && hasNgxDirFiles;
         }
 
         // =========================================================================
@@ -3404,6 +4585,8 @@ namespace GTA6Launcher {
         internal void SetHelpModalVisible(bool visible, bool animate) {
             if (_helpModalOverlay == null) return;
             if (visible) {
+                if (IsSaveVaultModalOpen) SetSaveVaultModalVisible(false, false);
+                if (IsShrinkModalOpen && !_shrinkRunning) SetShrinkModalVisible(false, false);
                 _helpModalOverlay.Visibility = Visibility.Visible;
                 if (animate && _uiAnimationsAllowed) {
                     _helpModalOverlay.BeginAnimation(UIElement.OpacityProperty, MakeCinemaAnim(1.0, 280));
@@ -3908,6 +5091,10 @@ namespace GTA6Launcher {
                     _btnHomeSaves.Content = LauncherStrings.T("home.btn.saves");
                     _btnHomeSaves.ToolTip = LauncherStrings.T("home.btn.saves_tip");
                 }
+                if (_btnHomeShrink != null) {
+                    _btnHomeShrink.Content = LauncherStrings.T("home.btn.shrink");
+                    _btnHomeShrink.ToolTip = LauncherStrings.T("home.btn.shrink_tip");
+                }
                 if (_btnExportLogs != null) {
                     _btnExportLogs.Content = LauncherStrings.T("home.btn.export_logs");
                     _btnExportLogs.ToolTip = LauncherStrings.T("home.btn.export_logs_tip");
@@ -3970,6 +5157,10 @@ namespace GTA6Launcher {
                 if (_chkRoReuse != null) {
                     _chkRoReuse.ToolTip = LauncherStrings.T("cfg.disk.ro_reuse_tip");
                 }
+                if (_btnShrinkDisk != null) {
+                    _btnShrinkDisk.Content = LauncherStrings.T("cfg.disk.shrink_btn");
+                    _btnShrinkDisk.ToolTip = LauncherStrings.T("cfg.disk.shrink_tip");
+                }
                 if (_btnRoRevert != null) {
                     _btnRoRevert.Content = LauncherStrings.T("cfg.disk.ro_revert_btn");
                     _btnRoRevert.ToolTip = LauncherStrings.T("cfg.disk.ro_revert_tip");
@@ -4024,6 +5215,79 @@ namespace GTA6Launcher {
                 if (_chkAutoBackupSaves != null) {
                     _chkAutoBackupSaves.ToolTip = LauncherStrings.T("cfg.vault.auto_exit_tip");
                 }
+                if (_lblKickerMods != null) _lblKickerMods.Text = LauncherStrings.T("cfg.kicker.mods");
+                if (_btnImportModZip != null) {
+                    _btnImportModZip.Content = LauncherStrings.T("cfg.mods.btn_import");
+                    _btnImportModZip.ToolTip = LauncherStrings.T("cfg.mods.btn_import_tip");
+                }
+                if (_btnCookMods != null) {
+                    _btnCookMods.Content = LauncherStrings.T("cfg.mods.btn_cook");
+                    _btnCookMods.ToolTip = LauncherStrings.T("cfg.mods.btn_cook_tip");
+                }
+                if (_btnOpenModsDir != null) {
+                    _btnOpenModsDir.Content = LauncherStrings.T("cfg.mods.btn_open");
+                    _btnOpenModsDir.ToolTip = LauncherStrings.T("cfg.mods.btn_open_tip");
+                }
+                if (_btnRestoreVanillaAssets != null) {
+                    _btnRestoreVanillaAssets.Content = LauncherStrings.T("cfg.mods.btn_restore");
+                    _btnRestoreVanillaAssets.ToolTip = LauncherStrings.T("cfg.mods.btn_restore_tip");
+                }
+                if (_lblKickerExtNgx != null) _lblKickerExtNgx.Text = LauncherStrings.T("cfg.kicker.extngx");
+                if (_lblExtNgxEnabledTitle != null) {
+                    _lblExtNgxEnabledTitle.Text = LauncherStrings.T("cfg.extngx.toggle_enable");
+                    _lblExtNgxEnabledTitle.ToolTip = LauncherStrings.T("cfg.extngx.toggle_enable_tip");
+                }
+                if (_chkExtNgxEnabled != null) _chkExtNgxEnabled.ToolTip = LauncherStrings.T("cfg.extngx.toggle_enable_tip");
+                if (_lblExtNgxAutoSelectTitle != null) {
+                    _lblExtNgxAutoSelectTitle.Text = LauncherStrings.T("cfg.extngx.toggle_autoselect");
+                    _lblExtNgxAutoSelectTitle.ToolTip = LauncherStrings.T("cfg.extngx.toggle_autoselect_tip");
+                }
+                if (_chkExtNgxAutoSelect != null) _chkExtNgxAutoSelect.ToolTip = LauncherStrings.T("cfg.extngx.toggle_autoselect_tip");
+                if (_btnImportExtNgx != null) {
+                    _btnImportExtNgx.Content = LauncherStrings.T("cfg.extngx.btn_import");
+                    _btnImportExtNgx.ToolTip = LauncherStrings.T("cfg.extngx.btn_import_tip");
+                }
+                if (_btnOpenExtNgxDir != null) {
+                    _btnOpenExtNgxDir.Content = LauncherStrings.T("cfg.extngx.btn_open");
+                    _btnOpenExtNgxDir.ToolTip = LauncherStrings.T("cfg.extngx.btn_open_tip");
+                }
+                if (_btnRemoveExtNgx != null) {
+                    _btnRemoveExtNgx.Content = LauncherStrings.T("cfg.extngx.btn_remove");
+                    _btnRemoveExtNgx.ToolTip = LauncherStrings.T("cfg.extngx.btn_remove_tip");
+                }
+                if (_btnConfigExtNgx != null) {
+                    _btnConfigExtNgx.Content = LauncherStrings.T("cfg.foot.extngx_btn");
+                    _btnConfigExtNgx.ToolTip = LauncherStrings.T("cfg.foot.extngx_tip");
+                }
+                if (_btnExtNgxModalClose != null) _btnExtNgxModalClose.Content = LauncherStrings.T("help.close");
+                if (_lblExtNgxModalTitle != null) _lblExtNgxModalTitle.Text = LauncherStrings.T("modal.extngx.title");
+                if (_lblExtNgxModalSubtitle != null) _lblExtNgxModalSubtitle.Text = LauncherStrings.T("modal.extngx.subtitle");
+                if (_lblExtNgxModalBanner != null && !string.IsNullOrEmpty(_activeDemoMode)) {
+                    _lblExtNgxModalBanner.Text = LauncherStrings.T("cfg.extngx.status_off");
+                }
+                if (_lblExtNgxStatus != null && !string.IsNullOrEmpty(_activeDemoMode)) {
+                    _lblExtNgxStatus.Text = LauncherStrings.T("cfg.extngx.status_off");
+                }
+                if (_lblExtNgxBadge != null && !string.IsNullOrEmpty(_activeDemoMode)) {
+                    _lblExtNgxBadge.Text = LauncherStrings.T("cfg.extngx.badge_off");
+                }
+                if (_lblModalExtNgxCard1Title != null) _lblModalExtNgxCard1Title.Text = LauncherStrings.T("cfg.extngx.toggle_enable");
+                if (_lblModalExtNgxCard1Desc != null) _lblModalExtNgxCard1Desc.Text = LauncherStrings.T("modal.extngx.card1_desc");
+                if (_lblModalExtNgxCard2Title != null) _lblModalExtNgxCard2Title.Text = LauncherStrings.T("cfg.extngx.toggle_autoselect");
+                if (_lblModalExtNgxCard2Desc != null) _lblModalExtNgxCard2Desc.Text = LauncherStrings.T("modal.extngx.card2_desc");
+                if (_btnModalExtNgxImport != null) {
+                    _btnModalExtNgxImport.Content = LauncherStrings.T("modal.extngx.btn_import");
+                    _btnModalExtNgxImport.ToolTip = LauncherStrings.T("cfg.extngx.btn_import_tip");
+                }
+                if (_btnModalExtNgxOpen != null) {
+                    _btnModalExtNgxOpen.Content = LauncherStrings.T("cfg.extngx.btn_open");
+                    _btnModalExtNgxOpen.ToolTip = LauncherStrings.T("cfg.extngx.btn_open_tip");
+                }
+                if (_btnModalExtNgxRemove != null) {
+                    _btnModalExtNgxRemove.Content = LauncherStrings.T("cfg.extngx.btn_remove");
+                    _btnModalExtNgxRemove.ToolTip = LauncherStrings.T("cfg.extngx.btn_remove_tip");
+                }
+                RefreshModCompatUi();
                 if (_btnHomeRestoreSaves != null) _btnHomeRestoreSaves.Content = LauncherStrings.T("home.vault.restore_btn");
                 if (_btnVaultModalClose != null) _btnVaultModalClose.Content = LauncherStrings.T("help.close");
                 if (_lblVaultModalTitle != null) _lblVaultModalTitle.Text = LauncherStrings.T("modal.vault.title");
@@ -4040,6 +5304,29 @@ namespace GTA6Launcher {
                 if (_btnVaultRestoreSelected != null) _btnVaultRestoreSelected.Content = LauncherStrings.T("modal.vault.btn_restore");
                 if (string.IsNullOrEmpty(_activeDemoMode) && _lblVaultModalPath != null) {
                     RefreshModalActiveSavePathHeader();
+                }
+                if (_btnShrinkModalClose != null) _btnShrinkModalClose.Content = LauncherStrings.T("help.close");
+                if (_lblShrinkModalTitle != null) _lblShrinkModalTitle.Text = LauncherStrings.T("modal.shrink.title");
+                if (_lblShrinkModalSubtitle != null) _lblShrinkModalSubtitle.Text = LauncherStrings.T("modal.shrink.subtitle");
+                if (_lblShrinkSafetyBanner != null) _lblShrinkSafetyBanner.Text = LauncherStrings.T("modal.shrink.safety_banner");
+                if (_lblShrinkOpt1Title != null) _lblShrinkOpt1Title.Text = LauncherStrings.T("modal.shrink.opt1_title");
+                if (_lblShrinkOpt2Title != null) _lblShrinkOpt2Title.Text = LauncherStrings.T("modal.shrink.opt2_title");
+                if (_lblShrinkSrcLbl != null) _lblShrinkSrcLbl.Text = LauncherStrings.T("modal.shrink.opt2_src_lbl");
+                if (_txtShrinkSource != null) _txtShrinkSource.ToolTip = LauncherStrings.T("modal.shrink.opt2_src_hint");
+                if (_btnShrinkBrowseSrc != null) _btnShrinkBrowseSrc.Content = LauncherStrings.T("modal.shrink.opt2_src_browse");
+                if (_lblShrinkHddWarn != null) _lblShrinkHddWarn.Text = LauncherStrings.T("modal.shrink.opt2_hdd_warn");
+                if (_lblShrinkOpt3Desc != null) _lblShrinkOpt3Desc.Text = LauncherStrings.T("modal.shrink.opt3_desc");
+                if (_btnShrinkStop != null) _btnShrinkStop.Content = LauncherStrings.T("modal.shrink.btn_stop");
+                if (_btnShrinkRevert != null) _btnShrinkRevert.Content = LauncherStrings.T("modal.shrink.btn_revert");
+                if (!_shrinkRunning && _lblShrinkProgress != null) _lblShrinkProgress.Text = LauncherStrings.T("modal.shrink.status_idle");
+                if (_lastShrinkScan != null) {
+                    ApplyShrinkScanToModalUi(_lastShrinkScan, false);
+                } else {
+                    if (_lblShrinkSummary != null) _lblShrinkSummary.Text = LauncherStrings.F("modal.shrink.summary_fmt", 0.0, 0.0, 0.0);
+                    if (_lblShrinkOpt1Desc != null) _lblShrinkOpt1Desc.Text = LauncherStrings.T("modal.shrink.opt1_done");
+                    if (_lblShrinkOpt2Desc != null) _lblShrinkOpt2Desc.Text = LauncherStrings.T("modal.shrink.opt2_done");
+                    if (_lblShrinkOpt3Title != null) _lblShrinkOpt3Title.Text = LauncherStrings.F("modal.shrink.opt3_title", 11.7);
+                    if (_btnShrinkStart != null) _btnShrinkStart.Content = LauncherStrings.T("modal.shrink.btn_start");
                 }
                 if (_lblConfigFootHint != null) _lblConfigFootHint.Text = LauncherStrings.T("cfg.foot.saved");
                 if (_btnConfigBack != null) _btnConfigBack.Content = LauncherStrings.T("cfg.foot.back");
@@ -4087,10 +5374,12 @@ namespace GTA6Launcher {
                     LauncherTab savedTab = _currentTab;
                     bool savedHelp = IsHelpModalOpen;
                     bool savedVault = IsSaveVaultModalOpen;
+                    bool savedShrink = IsShrinkModalOpen;
                     InjectDemoUiStateForVerification(_activeDemoMode);
                     SwitchTab(savedTab, false);
                     if (savedHelp) SetHelpModalVisible(true, false);
                     if (savedVault) SetSaveVaultModalVisible(true, false);
+                    if (savedShrink) SetShrinkModalVisible(true, false);
                 } else {
                     if (_adapter != null) UpdateGpuLabel();
                     else {
@@ -4968,6 +6257,10 @@ namespace GTA6Launcher {
                 _pnlConfigError.Visibility = Visibility.Collapsed;
                 if (_pnlHomeSaveHint != null) _pnlHomeSaveHint.Visibility = Visibility.Collapsed;
                 SetSaveVaultModalVisible(false, false);
+                SetShrinkModalVisible(false, false);
+                if (_btnHomeShrink != null) _btnHomeShrink.Visibility = Visibility.Collapsed;
+                if (_btnShrinkDisk != null) _btnShrinkDisk.Visibility = Visibility.Collapsed;
+                if (_btnRoRevert != null) _btnRoRevert.Visibility = Visibility.Collapsed;
                 if (_lblVaultCountBadge != null) {
                     _lblVaultCountBadge.Text = LauncherStrings.F("cfg.vault.badge_count", 3);
                     _lblVaultCountBadge.Foreground = FreezeBrush(ColGoldBright);
@@ -5127,10 +6420,22 @@ namespace GTA6Launcher {
                 _btnApplyUpdate.Visibility = Visibility.Visible;
                 _btnApplyUpdate.IsEnabled = true;
                 UpdateTopUpdatePillVisual(UpdateUiStateKind.ReadyToApply, UiSemanticTone.Success, true);
+                if (_btnHomeShrink != null) {
+                    _btnHomeShrink.Visibility = Visibility.Visible;
+                    _btnHomeShrink.IsEnabled = true;
+                }
                 SwitchTab(LauncherTab.Home, false);
             } else if (string.Equals(mode, "config", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("ready");
                 _activeDemoMode = "config";
+                if (_btnShrinkDisk != null) {
+                    _btnShrinkDisk.Visibility = Visibility.Visible;
+                    _btnShrinkDisk.IsEnabled = true;
+                }
+                if (_btnRoRevert != null) {
+                    _btnRoRevert.Visibility = Visibility.Visible;
+                    _btnRoRevert.IsEnabled = true;
+                }
                 SwitchTab(LauncherTab.Config, false);
             } else if (string.Equals(mode, "vault_modal", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("config");
@@ -5171,6 +6476,45 @@ namespace GTA6Launcher {
                     if (_btnVaultRestoreSelected != null) _btnVaultRestoreSelected.IsEnabled = true;
                 }
                 SetSaveVaultModalVisible(true, false);
+            } else if (string.Equals(mode, "shrink_modal", StringComparison.OrdinalIgnoreCase)) {
+                InjectDemoUiStateForVerification("config");
+                _activeDemoMode = "shrink_modal";
+                const long GiB = DiskSpaceBudgeter.GiB;
+                _lastShrinkScan = new ShrinkScanSummary {
+                    CurrentAssetsBytes = (long)(291.7 * GiB),
+                    VolumeFreeBytes = 120L * GiB,
+                    G6rgV1Count = 7,
+                    G6rgV1Bytes = (long)(44.95 * GiB),
+                    G6rgEstSaveBytes = (long)(24.0 * GiB),
+                    TtpfZlibCount = 57,
+                    TtpfZlibBytes = (long)(72.73 * GiB),
+                    TtpfEstSaveBytes = (long)(16.4 * GiB),
+                    Reused14LocalCount = 14,
+                    Reused14LocalBytes = (long)(57.5 * GiB),
+                    Overlaid6LocalCount = 6,
+                    Overlaid6LocalBytes = (long)(102.5 * GiB),
+                    Overlaid6EstSaveBytes = (long)(39.85 * GiB),
+                    Overlaid6L12ExtraSaveBytes = (long)(11.7 * GiB),
+                    HasActiveRoReuse = true,
+                    DetectedSourceRoDir = @"E:\Xbox_1.0.2.1"
+                };
+                if (_txtShrinkSource != null) _txtShrinkSource.Text = @"E:\Xbox_1.0.2.1";
+                SetShrinkModalRunningState(false, 0.0, LauncherStrings.T("modal.shrink.status_idle"));
+                ApplyShrinkScanToModalUi(_lastShrinkScan, true);
+                if (_chkShrinkRoReuse != null) _chkShrinkRoReuse.IsChecked = true;
+                UpdateShrinkModalEstimatesOnly();
+                SetShrinkModalVisible(true, false);
+            } else if (string.Equals(mode, "shrink_running", StringComparison.OrdinalIgnoreCase)) {
+                InjectDemoUiStateForVerification("shrink_modal");
+                _activeDemoMode = "shrink_running";
+                SetShrinkModalRunningState(true, 0.62, LauncherStrings.F("modal.shrink.prog_ttpf", 35, 57, "ttdb_maps_3_4.ttpf"));
+            } else if (string.Equals(mode, "extngx_modal", StringComparison.OrdinalIgnoreCase)) {
+                InjectDemoUiStateForVerification("config");
+                _activeDemoMode = "extngx_modal";
+                _allowExternalNgx = true;
+                _autoSelectExternalNgx = true;
+                SyncExtNgxModalFromState(true, true, "nvngx.dll", "assets\\ngx");
+                SetExtNgxModalVisible(true, false);
             } else if (string.Equals(mode, "log", StringComparison.OrdinalIgnoreCase)) {
                 InjectDemoUiStateForVerification("converting");
                 _activeDemoMode = "log";

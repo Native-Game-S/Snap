@@ -251,6 +251,7 @@ pub fn init_native_gpu() -> Option<&'static NativeGpu> {
             // Uses `effective_vendor_id` so third-party DXGI spoofing cannot route AMD GPUs into NV Streamline.
             crate::streamline::boot(&created.device, eff_vendor, created.caps.is_warp);
             crate::xess::boot(&created.device, eff_vendor, created.caps.is_warp);
+            crate::ngx::boot(created.caps.is_warp);
             crate::antilag2::boot(&created.device, eff_vendor, created.caps.is_warp);
             let direct_queue = make_present_queue(&created.device)?;
             let upload_queue = make_queue(&created.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;

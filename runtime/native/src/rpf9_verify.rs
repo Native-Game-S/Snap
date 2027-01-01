@@ -14,13 +14,24 @@
 //!   effects beyond returning `bool` (`al = 0` or `1`); all temporary buffers are freed via
 //!   `0x04d9c130` and `TocView` / `fiPackfile` are strictly read-only.
 
-use rustc_hash::FxHashMap;
-use std::ffi::CStr;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+};
 
 const RVA_ORIG_RPF9_VERIFY_RSA: usize = 0x028c_e530;
+/// Sole `fiPackfile` dispatch table RVA in `game_scarlett_master.exe` v1.0.2.1 (`0x00fc2572`).
+const RVA_FIPACKFILE_TABLE: usize = 0x062f_d480;
+/// Sole `fiPackfileHdr` dispatch table RVA in `game_scarlett_master.exe` v1.0.2.1 (`0x00fc2257`).
+pub(crate) const RVA_FIPACKFILE_HDR_TABLE: usize = 0x062f_d890;
+/// `rage::strRawStreamer` (`RawStreamer`) primary `fiDevice` dispatch table RVA (`0x01dd1ae4`).
+/// Its `[+0x08]` slot is its secondary `fiCollection` dispatch table (`0x0631_d1e0`), NOT an
+/// `fiPackfileHdr*`.
+const RVA_RAW_STREAMER_TABLE: usize = 0x0631_cdd0;
 
 const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -275,10 +286,55 @@ fn strip_dir_prefix_ci(path_norm: &str, dir_raw: &str) -> Option<String> {
         .map(|rest| rest.to_string())
 }
 
+fn is_valid_addon_pack_scheme(scheme: &str) -> bool {
+    if scheme.len() < 2 {
+        return false;
+    }
+    if matches!(
+        scheme,
+        "packroot" | "platform" | "common" | "update" | "memory"
+    ) {
+        return false;
+    }
+    scheme
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn cached_pack_subdirs(assets_prefix: Option<&str>) -> &'static FxHashSet<String> {
+    static PACK_SUBDIRS: OnceLock<FxHashSet<String>> = OnceLock::new();
+    PACK_SUBDIRS.get_or_init(|| {
+        let mut set = FxHashSet::default();
+        if let Some(root) = assets_prefix {
+            let pack_dir = Path::new(root).join("pack");
+            if let Ok(entries) = std::fs::read_dir(&pack_dir) {
+                for ent in entries.flatten() {
+                    if ent.file_type().is_ok_and(|ft| ft.is_dir()) {
+                        let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                        if is_valid_addon_pack_scheme(&name) {
+                            set.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+        set
+    })
+}
+
 fn normalize_root_rel_path_with_roots(
     raw: &str,
     assets_prefix: Option<&str>,
     source_ro_prefix: Option<&str>,
+) -> String {
+    normalize_root_rel_path_with_roots_and_packs(raw, assets_prefix, source_ro_prefix, None)
+}
+
+fn normalize_root_rel_path_with_roots_and_packs(
+    raw: &str,
+    assets_prefix: Option<&str>,
+    source_ro_prefix: Option<&str>,
+    pack_subdirs: Option<&FxHashSet<String>>,
 ) -> String {
     let trimmed = raw.trim();
     let stripped_ext = trimmed
@@ -308,11 +364,20 @@ fn normalize_root_rel_path_with_roots(
             && !pack_dir.contains('/')
         {
             s = format!("pack/{pack_dir}/{}", rest.trim_start_matches('/'));
+        } else if is_valid_addon_pack_scheme(scheme)
+            && pack_subdirs.is_some_and(|dirs| dirs.contains(scheme))
+        {
+            s = format!("pack/{scheme}/{}", rest.trim_start_matches('/'));
         } else if let Some(idx) = s.find("/assets/") {
             s = s[idx + "/assets/".len()..].to_string();
         }
     } else if let Some(rest) = s.strip_prefix("packroot:") {
         s = rest.to_string();
+    } else if let Some((scheme, rest)) = s.split_once(':')
+        && is_valid_addon_pack_scheme(scheme)
+        && pack_subdirs.is_some_and(|dirs| dirs.contains(scheme))
+    {
+        s = format!("pack/{scheme}/{}", rest.trim_start_matches('/'));
     } else if let Some(idx) = s.find("/assets/") {
         s = s[idx + "/assets/".len()..].to_string();
     }
@@ -343,48 +408,130 @@ fn normalize_root_rel_path(raw: &str) -> String {
     let source_ro_prefix = std::env::var("GTA6_SOURCE_RO_DIR")
         .ok()
         .filter(|v| !v.trim().is_empty());
-    normalize_root_rel_path_with_roots(
+    let pack_dirs = cached_pack_subdirs(assets_prefix.as_deref());
+    normalize_root_rel_path_with_roots_and_packs(
         raw,
         assets_prefix.as_deref(),
         source_ro_prefix.as_deref(),
+        Some(pack_dirs),
     )
+}
+
+fn is_readable_range(ptr: *const u8, len: usize) -> bool {
+    let addr = ptr as usize;
+    if addr < 0x10000 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let ret = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if ret == 0 || mbi.State != MEM_COMMIT {
+            return false;
+        }
+        let prot = mbi.Protect;
+        if (prot & PAGE_GUARD) != 0 || (prot & PAGE_NOACCESS) != 0 || prot == 0 {
+            return false;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
+    }
+    true
+}
+
+/// Extracts and validates the `fiPackfileHdr*` stored at `[fiPackfile + 0x08]`.
+///
+/// Rejects non-packfile `fiDevice*` instances (notably `rage::strRawStreamer`, whose `[+0x08]` is
+/// its secondary `fiCollection` dispatch table `0x0631_d1e0`, and any custom mod `fiDevice` whose
+/// `[+0x08]` is not a genuine `fiPackfileHdr`).
+unsafe fn extract_packfile_hdr_with_base(pf: *const u8, base: usize) -> Option<*const u8> {
+    let pf_addr = pf as usize;
+    if pf_addr < 0x10000 || (pf_addr & 7) != 0 {
+        return None;
+    }
+    let expected_hdr_tbl = base.wrapping_add(RVA_FIPACKFILE_HDR_TABLE);
+    let fast_pf = if base != 0 {
+        let pf_tbl = unsafe { *(pf as *const usize) };
+        if pf_tbl == base.wrapping_add(RVA_RAW_STREAMER_TABLE) {
+            return None;
+        }
+        pf_tbl == base.wrapping_add(RVA_FIPACKFILE_TABLE)
+    } else {
+        false
+    };
+
+    let hdr = unsafe { *(pf.add(0x08) as *const *const u8) };
+    let hdr_addr = hdr as usize;
+    if hdr_addr < 0x10000 || (hdr_addr & 7) != 0 {
+        return None;
+    }
+    if !fast_pf && !is_readable_range(hdr, 0x60) {
+        return None;
+    }
+    if base != 0 {
+        let hdr_tbl = unsafe { *(hdr as *const usize) };
+        if hdr_tbl != expected_hdr_tbl {
+            return None;
+        }
+    }
+    Some(hdr)
 }
 
 /// Reconstructs the canonical archive relative path (`data.rpf`, `textures.rpf@0x18e000`, etc.)
 /// from `caller_packfile` (`fiPackfile*`, `[fiPackfile + 0x08]` = `fiPackfileHdr*`), walking
-/// RAGE's parent packfile device chain (`vtable + 0x1d0` `IsPackfile`, `vtable + 0x1e0` `GetPackfile`,
+/// RAGE's parent packfile device chain (`+0x1d0` `IsCollection`, `+0x1e0` `GetCollection`,
 /// `[hdr + 0x20]` `byte_offset_in_parent`, `[hdr + 0x38]` RAGE SSO path string).
+///
+/// Safely returns `None` when passed a non-`fiPackfile` `fiDevice*` (such as `strRawStreamer`
+/// streaming loose mod RSC8 files), and stops the parent walk cleanly if a parent device is not an
+/// `fiPackfile`.
 pub(crate) unsafe fn resolve_canonical_archive_key(caller_packfile: *const u8) -> Option<String> {
-    if caller_packfile.is_null() {
-        return None;
-    }
-    let mut cur_hdr = unsafe { *(caller_packfile.add(0x08) as *const *const u8) };
-    if cur_hdr.is_null() {
-        return None;
-    }
+    unsafe { resolve_canonical_archive_key_with_base(caller_packfile, crate::big0::exe_base()) }
+}
 
-    type IsPackfileFn = unsafe extern "C" fn(*const u8) -> u8;
-    type GetPackfileFn = unsafe extern "C" fn(*const u8) -> *const u8;
+unsafe fn resolve_canonical_archive_key_with_base(
+    caller_packfile: *const u8,
+    base: usize,
+) -> Option<String> {
+    let mut cur_hdr = unsafe { extract_packfile_hdr_with_base(caller_packfile, base) }?;
+
+    type IsCollectionFn = unsafe extern "C" fn(*const u8) -> u8;
+    type GetCollectionFn = unsafe extern "C" fn(*const u8) -> *const u8;
 
     let mut nested_offsets: Vec<u64> = Vec::new();
     for _depth in 0..8 {
         let parent_dev = unsafe { *(cur_hdr.add(0x10) as *const *const u8) };
         let byte_off = unsafe { *(cur_hdr.add(0x20) as *const u64) };
         if !parent_dev.is_null() {
-            let vtbl = unsafe { *(parent_dev as *const *const usize) };
-            if !vtbl.is_null() {
-                let is_pf: IsPackfileFn = unsafe { std::mem::transmute(*vtbl.add(0x1d0 / 8)) };
-                if unsafe { is_pf(parent_dev) } != 0 {
+            let tbl = unsafe { *(parent_dev as *const *const usize) };
+            if !tbl.is_null() {
+                let is_col: IsCollectionFn = unsafe { std::mem::transmute(*tbl.add(0x1d0 / 8)) };
+                if unsafe { is_col(parent_dev) } != 0 {
+                    let get_col: GetCollectionFn =
+                        unsafe { std::mem::transmute(*tbl.add(0x1e0 / 8)) };
+                    let parent_pf = unsafe { get_col(parent_dev) };
+                    let Some(next_hdr) =
+                        (unsafe { extract_packfile_hdr_with_base(parent_pf, base) })
+                    else {
+                        // Parent device is a non-RPF9 collection (e.g. `strRawStreamer` or a
+                        // custom mod `fiDevice`); stop walking parents and resolve `cur_hdr`'s own
+                        // path string directly.
+                        break;
+                    };
                     nested_offsets.push(byte_off);
-                    let get_pf: GetPackfileFn = unsafe { std::mem::transmute(*vtbl.add(0x1e0 / 8)) };
-                    let parent_pf = unsafe { get_pf(parent_dev) };
-                    if parent_pf.is_null() {
-                        return None;
-                    }
-                    cur_hdr = unsafe { *(parent_pf.add(0x08) as *const *const u8) };
-                    if cur_hdr.is_null() {
-                        return None;
-                    }
+                    cur_hdr = next_hdr;
                     continue;
                 }
             }
@@ -590,6 +737,133 @@ mod tests {
                 src_same
             ),
             "d:/xbox_ro_source_other/audio.rpf"
+        );
+    }
+
+    #[test]
+    fn resolve_canonical_archive_key_rejects_raw_streamer_and_non_packfile_devices() {
+        let fake_base: usize = 0x0000_7ff6_0000_0000;
+
+        // 1) Synthetic `strRawStreamer` layout: [+0x00] = RawStreamer primary table,
+        //    [+0x08] = secondary dispatch table pointer (NOT an `fiPackfileHdr*`).
+        let fake_secondary_tbl: [usize; 12] = [0x1111_1111; 12];
+        let raw_streamer_obj: [usize; 4] = [
+            fake_base + RVA_RAW_STREAMER_TABLE,
+            fake_secondary_tbl.as_ptr() as usize,
+            0,
+            0,
+        ];
+        let res_raw = unsafe {
+            resolve_canonical_archive_key_with_base(
+                raw_streamer_obj.as_ptr() as *const u8,
+                fake_base,
+            )
+        };
+        assert_eq!(res_raw, None, "RawStreamer must return None without dereferencing [+0x08]");
+
+        // 2) Synthetic custom mod `fiDevice` whose [+0x08] is a small integer (non-pointer).
+        let custom_mod_dev: [usize; 4] = [fake_base + 0x0123_4560, 0x0000_0001, 0, 0];
+        let res_custom_int = unsafe {
+            resolve_canonical_archive_key_with_base(
+                custom_mod_dev.as_ptr() as *const u8,
+                fake_base,
+            )
+        };
+        assert_eq!(res_custom_int, None, "custom fiDevice with integer [+0x08] must return None");
+
+        // 3) Synthetic custom mod `fiDevice` whose [+0x08] points to a readable struct that does
+        //    NOT carry `fiPackfileHdr`'s table pointer.
+        let non_hdr_struct: [usize; 12] = [fake_base + 0x0631_d1e0; 12];
+        let custom_mod_dev2: [usize; 4] = [
+            fake_base + 0x0123_4560,
+            non_hdr_struct.as_ptr() as usize,
+            0,
+            0,
+        ];
+        let res_custom_non_hdr = unsafe {
+            resolve_canonical_archive_key_with_base(
+                custom_mod_dev2.as_ptr() as *const u8,
+                fake_base,
+            )
+        };
+        assert_eq!(
+            res_custom_non_hdr, None,
+            "custom fiDevice with non-fiPackfileHdr [+0x08] must return None"
+        );
+
+        // 4) Genuine `fiPackfile` + `fiPackfileHdr` with inline SSO path resolves cleanly.
+        #[repr(align(8))]
+        struct FakeHdr([u8; 0x60]);
+        let mut hdr = FakeHdr([0u8; 0x60]);
+        hdr.0[0x00..0x08].copy_from_slice(&(fake_base + RVA_FIPACKFILE_HDR_TABLE).to_le_bytes());
+        let name = b"data.rpf\0";
+        hdr.0[0x38..0x38 + name.len()].copy_from_slice(name);
+        hdr.0[0x47] = 0x80; // negative i8 => inline SSO string at +0x38
+        let real_pf: [usize; 4] = [
+            fake_base + RVA_FIPACKFILE_TABLE,
+            hdr.0.as_ptr() as usize,
+            0,
+            0,
+        ];
+        let res_ok = unsafe {
+            resolve_canonical_archive_key_with_base(real_pf.as_ptr() as *const u8, fake_base)
+        };
+        assert_eq!(res_ok.as_deref(), Some("data.rpf"));
+    }
+
+    #[test]
+    fn normalizes_generic_non_gc_addon_pack_schemes() {
+        let mut packs = FxHashSet::default();
+        packs.insert("wardrobe000".to_string());
+        packs.insert("my_car_pack".to_string());
+        let assets = Some(r"D:\Snap\assets");
+
+        assert_eq!(
+            normalize_root_rel_path_with_roots_and_packs(
+                "wardrobe000:/data/itemdatabase/catalog_sp.rpf",
+                assets,
+                None,
+                Some(&packs)
+            ),
+            "pack/wardrobe000/data/itemdatabase/catalog_sp.rpf"
+        );
+        assert_eq!(
+            normalize_root_rel_path_with_roots_and_packs(
+                "my_car_pack:vehicles.rpf",
+                assets,
+                None,
+                Some(&packs)
+            ),
+            "pack/my_car_pack/vehicles.rpf"
+        );
+        // Single-letter drive and built-in virtual schemes must NOT be rewritten
+        assert_eq!(
+            normalize_root_rel_path_with_roots_and_packs(
+                "D:/other/audio.rpf",
+                assets,
+                None,
+                Some(&packs)
+            ),
+            "d:/other/audio.rpf"
+        );
+        assert_eq!(
+            normalize_root_rel_path_with_roots_and_packs(
+                "platform:/data/foo.rpf",
+                assets,
+                None,
+                Some(&packs)
+            ),
+            "platform:/data/foo.rpf"
+        );
+        // Unknown pack scheme not present on disk is left untouched
+        assert_eq!(
+            normalize_root_rel_path_with_roots_and_packs(
+                "unknownpack:/data/foo.rpf",
+                assets,
+                None,
+                Some(&packs)
+            ),
+            "unknownpack:/data/foo.rpf"
         );
     }
 }

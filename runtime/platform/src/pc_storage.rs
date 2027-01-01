@@ -318,8 +318,51 @@ pub enum DsTtpfFormat {
     },
 }
 
+struct DsOverlayBacking {
+    spec: Arc<crate::pc_ro_reuse::OverlaySpec>,
+    base: OverlappedHandle,
+    delta: OverlappedHandle,
+}
+
+enum DsBacking {
+    Single(OverlappedHandle),
+    Overlay(Arc<DsOverlayBacking>),
+}
+
+impl DsBacking {
+    /// Maps a virtual read `[virt_off .. virt_off + len)` into a single physical `(handle, phys_off)`
+    /// for Stage 1 IOCP async dispatch. Returns `None` for rare cross-extent or `Zero` spans,
+    /// which fall cleanly to `read_exact_at_backing` (exact multi-extent scatter/zero-fill).
+    #[inline]
+    fn map_single_span(&self, virt_off: u64, len: usize) -> Option<(&OverlappedHandle, u64)> {
+        match self {
+            DsBacking::Single(h) => Some((h, virt_off)),
+            DsBacking::Overlay(ov) => {
+                let end = virt_off.checked_add(len as u64)?;
+                let ext = ov.spec.ovl.find_extent(virt_off)?;
+                if end > ext.virt_off.saturating_add(ext.len) {
+                    return None;
+                }
+                let phys_off = ext.phys_off.checked_add(virt_off - ext.virt_off)?;
+                match ext.source {
+                    crate::pc_ovl_format::EXTENT_SRC_BASE => Some((&ov.base, phys_off)),
+                    crate::pc_ovl_format::EXTENT_SRC_DELTA => Some((&ov.delta, phys_off)),
+                    _ => None, // EXTENT_SRC_ZERO -> worker zero-fill path
+                }
+            }
+        }
+    }
+
+    fn single_handle(&self) -> Option<&OverlappedHandle> {
+        match self {
+            DsBacking::Single(h) => Some(h),
+            DsBacking::Overlay(_) => None,
+        }
+    }
+}
+
 pub struct DsFile {
-    handle: OverlappedHandle,
+    backing: DsBacking,
     #[allow(dead_code)]
     path: String,
     #[allow(dead_code)]
@@ -405,10 +448,27 @@ fn open_ds_file_with_mode_and_ro(
         }
     };
     Ok(DsFile {
-        handle,
+        backing: DsBacking::Single(handle),
         path: pc_path.to_string_lossy().into_owned(),
         canonical_path,
         ttpf,
+    })
+}
+
+fn open_ds_overlay_file(
+    pc_path: &Path,
+    spec: Arc<crate::pc_ro_reuse::OverlaySpec>,
+) -> Result<DsFile, HRESULT> {
+    let base = OverlappedHandle::open_source_strict_ro(&spec.base_path)
+        .map_err(|e| from_io_err(&e))?;
+    let delta = OverlappedHandle::open_read_only(&spec.delta_path)
+        .map_err(|e| from_io_err(&e))?;
+    let canonical_path = canonical_path_for_handle(delta.raw(), &spec.delta_path);
+    Ok(DsFile {
+        backing: DsBacking::Overlay(Arc::new(DsOverlayBacking { spec, base, delta })),
+        path: pc_path.to_string_lossy().into_owned(),
+        canonical_path,
+        ttpf: DsTtpfFormat::NotTtpf,
     })
 }
 
@@ -427,7 +487,9 @@ pub fn validate_v2_all_chunks(ds_file: &DsFile) -> Result<(), V2RejectReason> {
         return Err(V2RejectReason::LegacyV1Marker0x50);
     };
     let mut cloned = ds_file
-        .handle
+        .backing
+        .single_handle()
+        .ok_or(V2RejectReason::ShortRead)?
         .reopen_sync_file()
         .map_err(|_| V2RejectReason::ShortRead)?;
     pc_v2_layout::validate_v2_rds5_all_chunks_handle(&mut cloned, pack)
@@ -445,10 +507,12 @@ pub fn read_v2_uncomp_range(
         return Err(V2RejectReason::LegacyV1Marker0x50);
     };
     let mut cloned = ds_file
-        .handle
+        .backing
+        .single_handle()
+        .ok_or(V2RejectReason::ShortRead)?
         .reopen_sync_file()
         .map_err(|_| V2RejectReason::ShortRead)?;
-    pc_v2_layout::read_v2_range_from_handle(&mut cloned, &pack.chunks, u_start, u_len)
+    pc_v2_layout::read_v2_range_from_pack_handle(&mut cloned, pack, u_start, u_len)
 }
 
 /// Validates a DirectStorage read request against a parsed PC Native v2 `.ttpf` RDS5 chunk table.
@@ -518,9 +582,8 @@ pub unsafe extern "system" fn gta6_pc_ds_open_file(
     let raw = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path, len) });
     let pc_path = Path::new(raw.trim());
     let mode = default_ttpf_open_mode();
-    let (open_path_buf, strict_source_ro) = match crate::pc_ro_reuse::resolve_ro_rpf9_path_for_ds(pc_path) {
-        Ok(Some(verified_src)) => (verified_src, true),
-        Ok(None) => (pc_path.to_path_buf(), false),
+    let target = match crate::pc_ro_reuse::resolve_ro_target_for_ds(pc_path) {
+        Ok(t) => t,
         Err(win32_err) => {
             let hr = (0x8007_0000u32 | (win32_err & 0xFFFF)) as HRESULT;
             pc_log!(
@@ -531,7 +594,22 @@ pub unsafe extern "system" fn gta6_pc_ds_open_file(
             return hr;
         }
     };
-    match open_ds_file_with_mode_and_ro(&open_path_buf, mode, strict_source_ro) {
+    let open_res = match target {
+        crate::pc_ro_reuse::DsOpenTarget::Local => {
+            if let Some(mod_v2_path) = crate::pc_mod_ttpf::resolve_mod_ttpf_for_read(pc_path) {
+                open_ds_file_with_mode_and_ro(&mod_v2_path, mode, false)
+            } else {
+                open_ds_file_with_mode_and_ro(pc_path, mode, false)
+            }
+        }
+        crate::pc_ro_reuse::DsOpenTarget::ReusedSource(verified_src) => {
+            open_ds_file_with_mode_and_ro(&verified_src, mode, true)
+        }
+        crate::pc_ro_reuse::DsOpenTarget::Overlay(spec) => {
+            open_ds_overlay_file(pc_path, spec).map_err(|hr| (hr, None))
+        }
+    };
+    match open_res {
         Ok(ds_file) => {
             DS_OPEN_FILES.fetch_add(1, Ordering::Relaxed);
             match &ds_file.ttpf {
@@ -1019,6 +1097,7 @@ enum PrefetchedData {
         disk_us_share: u64,
         is_ttpf: bool,
         is_strict_pc_v2: bool,
+        allows_zstd: bool,
     },
     Err {
         hr: HRESULT,
@@ -1155,6 +1234,7 @@ struct DsStreamDiagWindow {
     reqs: u64,
     z_reqs: u64,
     z_rfc1950: u64,
+    z_zstd: u64,
     z_raw_fb: u64,
     u_reqs: u64,
     page_reqs: u64,
@@ -1163,6 +1243,7 @@ struct DsStreamDiagWindow {
     mem_reqs: u64,
     disk_bytes: u64,
     dec_bytes: u64,
+    zstd_dec_bytes: u64,
     raw_bytes: u64,
     q_wait_us_sum: u64,
     q_wait_us_max: u64,
@@ -1170,6 +1251,7 @@ struct DsStreamDiagWindow {
     disk_us_max: u64,
     zlib_us_sum: u64,
     zlib_us_max: u64,
+    zstd_us_sum: u64,
     page_us_sum: u64,
     page_us_max: u64,
     e2e_us_sum: u64,
@@ -1193,6 +1275,7 @@ impl DsStreamDiagWindow {
             reqs: 0,
             z_reqs: 0,
             z_rfc1950: 0,
+            z_zstd: 0,
             z_raw_fb: 0,
             u_reqs: 0,
             page_reqs: 0,
@@ -1201,6 +1284,7 @@ impl DsStreamDiagWindow {
             mem_reqs: 0,
             disk_bytes: 0,
             dec_bytes: 0,
+            zstd_dec_bytes: 0,
             raw_bytes: 0,
             q_wait_us_sum: 0,
             q_wait_us_max: 0,
@@ -1208,6 +1292,7 @@ impl DsStreamDiagWindow {
             disk_us_max: 0,
             zlib_us_sum: 0,
             zlib_us_max: 0,
+            zstd_us_sum: 0,
             page_us_sum: 0,
             page_us_max: 0,
             e2e_us_sum: 0,
@@ -1230,6 +1315,7 @@ impl DsStreamDiagWindow {
 struct ReqDiagSample {
     is_zlib: bool,
     rfc1950_ok: bool,
+    zstd_ok: bool,
     raw_fb_ok: bool,
     is_page: bool,
     is_mem: bool,
@@ -1335,6 +1421,8 @@ fn diag_ds_record_and_maybe_flush(
         w.z_reqs += 1;
         if sample.rfc1950_ok {
             w.z_rfc1950 += 1;
+        } else if sample.zstd_ok {
+            w.z_zstd += 1;
         } else if sample.raw_fb_ok {
             w.z_raw_fb += 1;
         }
@@ -1353,6 +1441,10 @@ fn diag_ds_record_and_maybe_flush(
     }
     w.disk_bytes += sample.disk_bytes;
     w.dec_bytes += sample.dec_bytes;
+    if sample.zstd_ok {
+        w.zstd_dec_bytes += sample.dec_bytes;
+        w.zstd_us_sum += sample.zlib_us;
+    }
     w.raw_bytes += sample.raw_bytes;
     w.q_wait_us_sum += q_wait_us;
     if q_wait_us > w.q_wait_us_max {
@@ -1402,8 +1494,12 @@ fn diag_ds_record_and_maybe_flush(
     } else {
         1.0
     };
+    let zstd_mb = (snap.zstd_dec_bytes as f64) / (1024.0 * 1024.0);
+    let zstd_ms = (snap.zstd_us_sum as f64) / 1000.0;
+    let rfc_mb = dec_mb - zstd_mb;
+    let rfc_ms = ((snap.zlib_us_sum.saturating_sub(snap.zstd_us_sum)) as f64) / 1000.0;
     pc_log!(
-        "[DS_STREAM] dt={dt_ms:.0}ms 3d={active_3d} burst={burst_u8} cap={cur_cap}/{total_workers} run={cur_running} sw={sync_waiters} q_cur={cur_q_reads} q_pk={}({:.1}M) lanes_pk={} starve_pk={:.1}ms | reqs={}(z={}[rfc={},rawfb={}],u={},pg={},ttpf={},rpf={},mem={}) | disk={disk_mb:.1}M({:.1}MB/s) dec={dec_mb:.1}M({:.1}MB/s) raw={raw_mb:.1}M util={util:.2}x | q_wait={:.2}/{:.1}ms disk={:.2}/{:.1}ms({:.0}ms) zlib={:.2}/{:.1}ms({:.0}ms) page={:.2}/{:.1}ms({:.0}ms) e2e={:.2}/{:.1}ms | push_blk={}/{:.1}ms | io=(irps={},coal={coal_ratio:.2}x,sync={},qd_pk={})",
+        "[DS_STREAM] dt={dt_ms:.0}ms 3d={active_3d} burst={burst_u8} cap={cur_cap}/{total_workers} run={cur_running} sw={sync_waiters} q_cur={cur_q_reads} q_pk={}({:.1}M) lanes_pk={} starve_pk={:.1}ms | reqs={}(z={}[rfc={},zstd={},rawfb={}],u={},pg={},ttpf={},rpf={},mem={}) | disk={disk_mb:.1}M({:.1}MB/s) dec={dec_mb:.1}M({:.1}MB/s) raw={raw_mb:.1}M util={util:.2}x | q_wait={:.2}/{:.1}ms disk={:.2}/{:.1}ms({:.0}ms) zlib={:.2}/{:.1}ms({:.0}ms) zstd_split=({zstd_mb:.1}M/{zstd_ms:.1}ms,rfc={rfc_mb:.1}M/{rfc_ms:.1}ms) page={:.2}/{:.1}ms({:.0}ms) e2e={:.2}/{:.1}ms | push_blk={}/{:.1}ms | io=(irps={},coal={coal_ratio:.2}x,sync={},qd_pk={})",
         snap.q_depth_peak,
         (snap.q_bytes_peak as f64) / (1024.0 * 1024.0),
         snap.lanes_active_peak,
@@ -1411,6 +1507,7 @@ fn diag_ds_record_and_maybe_flush(
         snap.reqs,
         snap.z_reqs,
         snap.z_rfc1950,
+        snap.z_zstd,
         snap.z_raw_fb,
         snap.u_reqs,
         snap.page_reqs,
@@ -1701,6 +1798,7 @@ struct WorkerScratch {
     comp_buf: Vec<u8>,
     page_buf: Vec<u8>,
     inflater: Option<zlib_rs::Inflate>,
+    zstd_dctx: Option<zstd_safe::DCtx<'static>>,
     io_event: *mut c_void,
 }
 
@@ -1710,6 +1808,7 @@ impl WorkerScratch {
             comp_buf: Vec::new(),
             page_buf: Vec::new(),
             inflater: None,
+            zstd_dctx: None,
             io_event: std::ptr::null_mut(),
         }
     }
@@ -1809,6 +1908,7 @@ struct IrpSubItem {
     read_len: usize,
     is_ttpf: bool,
     is_strict_pc_v2: bool,
+    allows_zstd: bool,
     disk_guard: Option<DsDiskGuard>,
 }
 
@@ -1979,7 +2079,7 @@ fn finalize_irp(
         };
         let sample = diag_on.then(|| ReqDiagSample {
             is_zlib: false,
-            rfc1950_ok: false,
+            rfc1950_ok: false, zstd_ok: false,
             raw_fb_ok: false,
             is_page: false,
             is_mem: false,
@@ -2063,6 +2163,7 @@ fn finalize_irp(
                             disk_us_share: per_item_disk_us,
                             is_ttpf: item.is_ttpf,
                             is_strict_pc_v2: item.is_strict_pc_v2,
+                            allows_zstd: item.allows_zstd,
                         },
                         _disk_guard: item.disk_guard,
                     },
@@ -2222,7 +2323,10 @@ fn io_feeder_loop(sched: &'static Scheduler) {
                             PopAction::BypassReady
                         } else {
                             let ds_file0 = unsafe { &*(r0.source.cast::<DsFile>()) };
-                            let iocp_st = ds_file0.handle.ensure_iocp(iocp);
+                            let mapped0 = ds_file0.backing.map_single_span(r0.offset, read_len0);
+                            let iocp_st = mapped0
+                                .map(|(h, _)| h.ensure_iocp(iocp))
+                                .unwrap_or(IOCP_STATE_SYNC_ONLY);
                             if iocp_st == IOCP_STATE_SYNC_ONLY {
                                 let (seq, sr) =
                                     g.lanes.get_mut(&id).unwrap().reads.pop_front().unwrap();
@@ -2240,12 +2344,14 @@ fn io_feeder_loop(sched: &'static Scheduler) {
                                 sched.work.notify_one();
                                 PopAction::BypassReady
                             } else {
-                                let (is_ttpf0, is_v2_0, v2_err0) = match ds_file0.ttpf {
-                                    DsTtpfFormat::NotTtpf => (false, false, Ok(())),
-                                    DsTtpfFormat::LegacyV1_0x50 => (true, false, Ok(())),
+                                let (phys_h0, phys_off0) = mapped0.unwrap();
+                                let (is_ttpf0, is_v2_0, allows_zstd0, v2_err0) = match ds_file0.ttpf {
+                                    DsTtpfFormat::NotTtpf => (false, false, false, Ok(())),
+                                    DsTtpfFormat::LegacyV1_0x50 => (true, false, false, Ok(())),
                                     DsTtpfFormat::PcNativeV2 { ref pack, .. } => (
                                         true,
                                         true,
+                                        pack.allows_zstd,
                                         validate_ds_request_on_v2(
                                             pack,
                                             r0.offset,
@@ -2279,16 +2385,16 @@ fn io_feeder_loop(sched: &'static Scheduler) {
                                     let mut irp =
                                         free_irps.pop().unwrap_or_else(IoIrp::new);
                                     irp.items.clear();
-                                    irp.file_handle = ds_file0.handle.raw();
+                                    irp.file_handle = phys_h0.raw();
                                     irp.skip_on_success = iocp_st == IOCP_STATE_SKIP_ON_SUCCESS;
-                                    irp.base_offset = r0.offset;
+                                    irp.base_offset = phys_off0;
                                     irp.done_len = 0;
 
                                     let lane = g.lanes.get_mut(&id).unwrap();
                                     let (s0, sr0) = lane.reads.pop_front().unwrap();
                                     debug_assert_eq!(s0, seq0);
                                     lane.running.insert(s0);
-                                    let mut group_end = r0.offset.saturating_add(read_len0 as u64);
+                                    let mut group_end = phys_off0.saturating_add(read_len0 as u64);
                                     irp.items.push(IrpSubItem {
                                         lane_id: id,
                                         lane_class,
@@ -2298,10 +2404,11 @@ fn io_feeder_loop(sched: &'static Scheduler) {
                                         read_len: read_len0,
                                         is_ttpf: is_ttpf0,
                                         is_strict_pc_v2: is_v2_0,
+                                        allows_zstd: allows_zstd0,
                                         disk_guard: Some(DsDiskGuard::enter()),
                                     });
 
-                                    // Coalesce consecutive same-file contiguous/near-contiguous chunks
+                                    // Coalesce consecutive same-physical-handle contiguous/near-contiguous chunks
                                     // on this lane without crossing a lane Status barrier.
                                     let r0_can_coalesce = is_zlib0
                                         || is_page0
@@ -2312,6 +2419,9 @@ fn io_feeder_loop(sched: &'static Scheduler) {
                                             lane.reads.front()
                                         {
                                             let nr = &next_sr.req;
+                                            if (nr.source as usize) != group_file {
+                                                break;
+                                            }
                                             let n_mem = (nr.options & OPT_MEM_SRC) != 0;
                                             let n_bc = (nr.options & OPT_BCPACK_MASK) != 0;
                                             let n_z = (nr.options & OPT_ZLIB) != 0;
@@ -2330,13 +2440,21 @@ fn io_feeder_loop(sched: &'static Scheduler) {
                                                     || n_pg
                                                     || (n_len as u64)
                                                         <= DS_COALESCE_UNCOMP_MAX_BYTES);
+                                            let Some((next_phys_h, next_phys_off)) =
+                                                ds_file0.backing.map_single_span(nr.offset, n_len)
+                                            else {
+                                                break;
+                                            };
+                                            if next_phys_h.raw() != irp.file_handle {
+                                                break;
+                                            }
                                             if !can_coalesce_disk_read(
                                                 group_file,
                                                 irp.base_offset,
                                                 group_end,
                                                 irp.items.len(),
                                                 nr.source as usize,
-                                                nr.offset,
+                                                next_phys_off,
                                                 n_len as u64,
                                                 n_buf,
                                                 next_seq,
@@ -2361,11 +2479,8 @@ fn io_feeder_loop(sched: &'static Scheduler) {
                                             }
                                             let (ns, nsr) = lane.reads.pop_front().unwrap();
                                             lane.running.insert(ns);
-                                            let rel_off = (nsr.req.offset - irp.base_offset) as usize;
-                                            group_end = nsr
-                                                .req
-                                                .offset
-                                                .saturating_add(n_len as u64);
+                                            let rel_off = (next_phys_off - irp.base_offset) as usize;
+                                            group_end = next_phys_off.saturating_add(n_len as u64);
                                             irp.items.push(IrpSubItem {
                                                 lane_id: id,
                                                 lane_class,
@@ -2375,6 +2490,7 @@ fn io_feeder_loop(sched: &'static Scheduler) {
                                                 read_len: n_len,
                                                 is_ttpf: is_ttpf0,
                                                 is_strict_pc_v2: is_v2_0,
+                                                allows_zstd: allows_zstd0,
                                                 disk_guard: Some(DsDiskGuard::enter()),
                                             });
                                         }
@@ -2771,6 +2887,57 @@ fn read_exact_at_overlapped(
     Ok(())
 }
 
+fn read_exact_at_backing(
+    backing: &DsBacking,
+    mut virt_off: u64,
+    mut dst: &mut [u8],
+    io_event: *mut c_void,
+) -> Result<(), HRESULT> {
+    match backing {
+        DsBacking::Single(h) => read_exact_at_overlapped(h, virt_off, dst, io_event),
+        DsBacking::Overlay(ov) => {
+            let Some(end) = virt_off.checked_add(dst.len() as u64) else {
+                return Err(ERROR_HANDLE_EOF_HR);
+            };
+            if end > ov.spec.ovl.virtual_size {
+                return Err(ERROR_HANDLE_EOF_HR);
+            }
+            while !dst.is_empty() {
+                let Some(ext) = ov.spec.ovl.find_extent(virt_off) else {
+                    return Err(ERROR_INVALID_DATA_HR);
+                };
+                let in_ext = virt_off - ext.virt_off;
+                let take = ((ext.len - in_ext) as usize).min(dst.len());
+                match ext.source {
+                    crate::pc_ovl_format::EXTENT_SRC_ZERO => {
+                        dst[..take].fill(0);
+                    }
+                    crate::pc_ovl_format::EXTENT_SRC_BASE => {
+                        read_exact_at_overlapped(
+                            &ov.base,
+                            ext.phys_off + in_ext,
+                            &mut dst[..take],
+                            io_event,
+                        )?;
+                    }
+                    crate::pc_ovl_format::EXTENT_SRC_DELTA => {
+                        read_exact_at_overlapped(
+                            &ov.delta,
+                            ext.phys_off + in_ext,
+                            &mut dst[..take],
+                            io_event,
+                        )?;
+                    }
+                    _ => return Err(ERROR_INVALID_DATA_HR),
+                }
+                virt_off += take as u64;
+                dst = &mut dst[take..];
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn execute_request(sub: &SubmittedRead) -> Result<(), HRESULT> {
     execute_request_prefetched_diag(sub, &PrefetchedData::None, None)
@@ -2860,6 +3027,7 @@ fn execute_request_with_scratch(
         }
         let _comp_guard: DsScratchGuard;
         let mut is_strict_pc_v2 = false;
+        let mut allows_zstd = false;
         let src_slice: &[u8] = if let PrefetchedData::Buf {
             buf,
             rel_off,
@@ -2867,9 +3035,11 @@ fn execute_request_with_scratch(
             disk_us_share,
             is_ttpf,
             is_strict_pc_v2: pf_v2,
+            allows_zstd: pf_zstd,
         } = prefetched
         {
             is_strict_pc_v2 = *pf_v2;
+            allows_zstd = *pf_zstd;
             if let Some(d) = diag.as_deref_mut() {
                 d.is_ttpf = *is_ttpf;
                 d.disk_bytes = *pf_len as u64;
@@ -2895,47 +3065,71 @@ fn execute_request_with_scratch(
             if let DsTtpfFormat::PcNativeV2 { ref pack, .. } = ds_file.ttpf {
                 validate_ds_request_on_v2(pack, req.offset, src_len, dst_len, req.options)?;
                 is_strict_pc_v2 = true;
+                allows_zstd = pack.allows_zstd;
             }
             _comp_guard = DsScratchGuard::add(src_len);
             let comp_slice = WorkerScratch::acquire_slice(&mut ws.comp_buf, src_len);
             let io_ev = WorkerScratch::ensure_io_event(&mut ws.io_event)?;
             let t_d = diag.is_some().then(Instant::now);
-            read_exact_at_overlapped(&ds_file.handle, req.offset, comp_slice, io_ev)?;
+            read_exact_at_backing(&ds_file.backing, req.offset, comp_slice, io_ev)?;
             if let (Some(d), Some(t0)) = (diag.as_deref_mut(), t_d) {
                 d.disk_us = t0.elapsed().as_micros() as u64;
             }
             &*comp_slice
         };
 
-        // Try RFC 1950 zlib first using the thread-local reusable `zlib_rs::Inflate` state (zero
-        // per-call 42 KiB heap alloc/zero/free); for validated PC v2 `.ttpf` fail closed with ZERO
-        // raw-deflate fallback.
+        // Native PC v2 `.ttpf` Zstd fast path (`G6T2.flags & 0x2 != 0` and Zstd magic `28 B5 2F FD`):
+        // zero per-call alloc via thread-local `zstd_safe::DCtx`, fail-closed exact length, ZERO fallback.
+        // Otherwise inflate via thread-local `zlib_rs::Inflate` (100% compatible with legacy `flags=1`
+        // `.ttpf v2` and all RPF9 streams).
         let t_dec = (crate::pc_platform::stutter_log_enabled() || diag.is_some()).then(Instant::now);
-        let inf = ws
-            .inflater
-            .get_or_insert_with(|| zlib_rs::Inflate::new(true, 15));
-        let r1 = inflate_exact_reused(inf, dst_slice, src_slice, true);
-        if r1 != Ok(dst_len) {
-            if is_strict_pc_v2 {
-                return Err(ERROR_INVALID_DATA_HR);
-            }
-            let r2 = inflate_exact_reused(inf, dst_slice, src_slice, false);
-            if r2 != Ok(dst_len) {
-                static ZLIB_ERR_LOG: AtomicU64 = AtomicU64::new(0);
-                if ZLIB_ERR_LOG.fetch_add(1, Ordering::Relaxed) < 24 {
-                    pc_log!(
-                        "WARN: DStorage ZLIB failed: r1={r1:?} r2={r2:?} dst_len={dst_len:#x} src_len={src_len:#x} off={:#x} opts={:#x}",
-                        req.offset,
-                        req.options
-                    );
+        if allows_zstd && src_slice.len() >= 4 && src_slice[0..4] == pc_v2_layout::ZSTD_MAGIC {
+            let dctx = ws.zstd_dctx.get_or_insert_with(zstd_safe::DCtx::create);
+            match dctx.decompress(dst_slice, src_slice) {
+                Ok(n) if n == dst_len => {
+                    if let Some(d) = diag.as_deref_mut() {
+                        d.zstd_ok = true;
+                    }
                 }
-                return Err(ERROR_INVALID_DATA_HR);
+                err => {
+                    static ZSTD_ERR_LOG: AtomicU64 = AtomicU64::new(0);
+                    if ZSTD_ERR_LOG.fetch_add(1, Ordering::Relaxed) < 24 {
+                        pc_log!(
+                            "WARN: DStorage ZSTD failed: res={err:?} dst_len={dst_len:#x} src_len={src_len:#x} off={:#x} opts={:#x}",
+                            req.offset,
+                            req.options
+                        );
+                    }
+                    return Err(ERROR_INVALID_DATA_HR);
+                }
             }
-            if let Some(d) = diag.as_deref_mut() {
-                d.raw_fb_ok = true;
+        } else {
+            let inf = ws
+                .inflater
+                .get_or_insert_with(|| zlib_rs::Inflate::new(true, 15));
+            let r1 = inflate_exact_reused(inf, dst_slice, src_slice, true);
+            if r1 != Ok(dst_len) {
+                if is_strict_pc_v2 {
+                    return Err(ERROR_INVALID_DATA_HR);
+                }
+                let r2 = inflate_exact_reused(inf, dst_slice, src_slice, false);
+                if r2 != Ok(dst_len) {
+                    static ZLIB_ERR_LOG: AtomicU64 = AtomicU64::new(0);
+                    if ZLIB_ERR_LOG.fetch_add(1, Ordering::Relaxed) < 24 {
+                        pc_log!(
+                            "WARN: DStorage ZLIB failed: r1={r1:?} r2={r2:?} dst_len={dst_len:#x} src_len={src_len:#x} off={:#x} opts={:#x}",
+                            req.offset,
+                            req.options
+                        );
+                    }
+                    return Err(ERROR_INVALID_DATA_HR);
+                }
+                if let Some(d) = diag.as_deref_mut() {
+                    d.raw_fb_ok = true;
+                }
+            } else if let Some(d) = diag.as_deref_mut() {
+                d.rfc1950_ok = true;
             }
-        } else if let Some(d) = diag.as_deref_mut() {
-            d.rfc1950_ok = true;
         }
         if let Some(t0) = t_dec {
             let us = t0.elapsed().as_micros() as u64;
@@ -2994,7 +3188,7 @@ fn execute_request_with_scratch(
             }
             let io_ev = WorkerScratch::ensure_io_event(&mut ws.io_event)?;
             let t_d = diag.is_some().then(Instant::now);
-            read_exact_at_overlapped(&ds_file.handle, req.offset, &mut dst_slice[..copy_len], io_ev)?;
+            read_exact_at_backing(&ds_file.backing, req.offset, &mut dst_slice[..copy_len], io_ev)?;
             if let (Some(d), Some(t0)) = (diag.as_deref_mut(), t_d) {
                 d.disk_us = t0.elapsed().as_micros() as u64;
             }
@@ -4332,6 +4526,191 @@ mod pc_v2_tests {
             drop(Box::from_raw(ds_file));
         }
         assert_eq!(DS_PREFETCH_INFLIGHT_BYTES.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_ttpf_v2_zstd_dstorage_bit_exact_and_flags1_fail_closed() {
+        use crate::pc_v2_layout::{
+            G6T2_FLAGS_PC_V2, PC_V2_GLOBAL_LUT32, PcTexDesc, PcTexDim,
+            compute_pc_v2_4kb_coarsest_layout, write_pc_v2_ttpf_archive_with_codec,
+        };
+
+        let desc = PcTexDesc {
+            dimension: PcTexDim::Tex2d,
+            width: 256,
+            height: 256,
+            depth_or_array: 1,
+            mips: 1,
+            format: 71, // BC1 -> 32768B
+            samples: 1,
+        };
+        let lay = compute_pc_v2_4kb_coarsest_layout(&desc).unwrap();
+        let lo: u64 = ((256u64 - 1) & 0x3FFF)
+            | (((256u64 - 1) & 0x3FFF) << 14)
+            | (1u64 << 28) // m0=1
+            | ((71u64 & 0x7F) << 35) // BC1
+            | (1u64 << 53) // Tex2d
+            | (1u64 << 56); // 4KB non-sparse
+        let hdr_u = 4096u64;
+        let hi = (hdr_u / 4096) & 0x001F_FFFF;
+        let mut expected = vec![0u8; lay.total_bytes];
+        for (i, b) in expected.iter_mut().enumerate() {
+            *b = ((i / 13).wrapping_mul(37) ^ (i % 19)) as u8;
+        }
+        let uncomp_total = hdr_u + lay.total_bytes as u64;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gta6_p3_ds_zstd_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p_zstd = dir.join("zstd_v2.ttpf");
+        let (c0_off, _cnt, g6_off) = write_pc_v2_ttpf_archive_with_codec(
+            &p_zstd,
+            &[(lo, hi)],
+            &PC_V2_GLOBAL_LUT32,
+            &[(hdr_u, expected.clone())],
+            hdr_u,
+            uncomp_total,
+            true,
+            15,
+        )
+        .unwrap();
+
+        let p_zlib = dir.join("zlib_v2.ttpf");
+        write_pc_v2_ttpf_archive_with_codec(
+            &p_zlib,
+            &[(lo, hi)],
+            &PC_V2_GLOBAL_LUT32,
+            &[(hdr_u, expected.clone())],
+            hdr_u,
+            uncomp_total,
+            false,
+            1,
+        )
+        .unwrap();
+
+        // 1. Open and stream Zstd flags=3 pack via live IOCP DsQueue (must match bit-for-bit!)
+        let ds_zstd = Box::into_raw(Box::new(open_pc_v2_ttpf_strict(&p_zstd).unwrap()));
+        let ds_zlib = Box::into_raw(Box::new(open_pc_v2_ttpf_strict(&p_zlib).unwrap()));
+        let (c_zstd, c_zlib) = unsafe {
+            let p1 = match &(*ds_zstd).ttpf {
+                DsTtpfFormat::PcNativeV2 { pack, .. } => {
+                    assert!(pack.allows_zstd);
+                    pack.chunks[1]
+                }
+                _ => panic!("expected PcNativeV2"),
+            };
+            let p2 = match &(*ds_zlib).ttpf {
+                DsTtpfFormat::PcNativeV2 { pack, .. } => {
+                    assert!(!pack.allows_zstd);
+                    pack.chunks[1]
+                }
+                _ => panic!("expected PcNativeV2"),
+            };
+            (p1, p2)
+        };
+        assert_eq!(c_zstd.codec4, 8);
+        assert_eq!(c_zlib.codec4, 8);
+
+        let mut out_zstd = vec![0u8; expected.len()];
+        let mut out_zlib = vec![0u8; expected.len()];
+        let qdesc = QueueDesc {
+            source_type: 0,
+            capacity: 64,
+            priority: 1,
+            name: c"test_p3_zstd".as_ptr(),
+            unknown: 0,
+        };
+        let mut q: *mut DsQueue = std::ptr::null_mut();
+        assert_eq!(unsafe { gta6_pc_ds_create_queue(&qdesc, &mut q) }, S_OK);
+        assert!(!q.is_null());
+        let st = gta6_pc_ds_create_status(2);
+        let r_zstd = DsRequest {
+            options: OPT_ZLIB,
+            destination: out_zstd.as_mut_ptr().cast(),
+            page_offset: 0,
+            destination_size: expected.len() as u32,
+            source: ds_zstd.cast(),
+            offset: c_zstd.file_off,
+            source_size: c_zstd.comp_exact as u32,
+            intermediate_size: 0,
+            tag: 1,
+            name: std::ptr::null(),
+        };
+        let r_zlib = DsRequest {
+            options: OPT_ZLIB,
+            destination: out_zlib.as_mut_ptr().cast(),
+            page_offset: 0,
+            destination_size: expected.len() as u32,
+            source: ds_zlib.cast(),
+            offset: c_zlib.file_off,
+            source_size: c_zlib.comp_exact as u32,
+            intermediate_size: 0,
+            tag: 2,
+            name: std::ptr::null(),
+        };
+        unsafe {
+            gta6_pc_ds_enqueue_read(q, &r_zstd);
+            gta6_pc_ds_enqueue_read(q, &r_zlib);
+            gta6_pc_ds_submit_and_status(q, st);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !unsafe { gta6_pc_ds_is_complete(st) } {
+            assert!(Instant::now() < deadline, "Phase 3 Zstd DStorage timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(unsafe { (*st).entries[0].load(Ordering::Acquire) }, 0);
+        assert_eq!(out_zstd, expected);
+        assert_eq!(out_zlib, expected);
+
+        // 2. Fail-closed: flags=1 pack containing Zstd payload MUST return ERROR_INVALID_DATA_HR
+        let mut tampered = std::fs::read(&p_zstd).unwrap();
+        let fpos = c0_off as usize + g6_off + 12;
+        tampered[fpos..fpos + 4].copy_from_slice(&G6T2_FLAGS_PC_V2.to_le_bytes());
+        let p_bad = dir.join("bad_flags1_zstd.ttpf");
+        std::fs::write(&p_bad, &tampered).unwrap();
+        let ds_bad = Box::into_raw(Box::new(open_pc_v2_ttpf_strict(&p_bad).unwrap()));
+        let mut out_bad = vec![0u8; expected.len()];
+        let st_bad = gta6_pc_ds_create_status(1);
+        let r_bad = DsRequest {
+            options: OPT_ZLIB,
+            destination: out_bad.as_mut_ptr().cast(),
+            page_offset: 0,
+            destination_size: expected.len() as u32,
+            source: ds_bad.cast(),
+            offset: c_zstd.file_off,
+            source_size: c_zstd.comp_exact as u32,
+            intermediate_size: 0,
+            tag: 3,
+            name: std::ptr::null(),
+        };
+        unsafe {
+            gta6_pc_ds_enqueue_read(q, &r_bad);
+            gta6_pc_ds_submit_and_status(q, st_bad);
+        }
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while !unsafe { gta6_pc_ds_is_complete(st_bad) } {
+            assert!(Instant::now() < deadline2);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            unsafe { (*st_bad).entries[0].load(Ordering::Acquire) },
+            ERROR_INVALID_DATA_HR
+        );
+
+        unsafe {
+            gta6_pc_ds_destroy_status(st);
+            gta6_pc_ds_destroy_status(st_bad);
+            gta6_pc_ds_destroy_queue(q);
+            drop(Box::from_raw(ds_zstd));
+            drop(Box::from_raw(ds_zlib));
+            drop(Box::from_raw(ds_bad));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

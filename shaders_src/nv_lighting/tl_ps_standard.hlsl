@@ -1,10 +1,15 @@
-// Clean-room HLSL implementation of TL_PS_{NoDir_,}PBR_MATERIAL_{STANDARD,TRANSLUCENCY,SHEEN}_42ad1e50_Wrapped
-// Unit 1 (TL_HAS_DIR_LIGHT=0, STD  ): 8a7ac03824fea3eca7a6075a6cc7afd8
-// Unit 2 (TL_HAS_DIR_LIGHT=1, STD  ): 4cdfe4d8b7fbfa8763f9ebd254c6045e
-// Unit 3 (TL_HAS_DIR_LIGHT=0, TRANS): ba5177c1a4edfd2313ff83276481ec7e
-// Unit 4 (TL_HAS_DIR_LIGHT=1, TRANS): 8b8fe737a0b80301d05272cccfe41988
-// Unit 7 (TL_HAS_DIR_LIGHT=0, SHEEN): fbe15c1c5c2f0e0630fcb3297c92303f
-// Unit 8 (TL_HAS_DIR_LIGHT=1, SHEEN): 7ce3524abd22c102b9147ab009f49867
+// Clean-room HLSL implementation of TL_PS_{NoDir_,}PBR_MATERIAL_* (42ad1e50 & eeda3dd7)
+// Existing 6 keys (42ad1e50):
+//   STANDARD     : 8a7ac03824fea3eca7a6075a6cc7afd8 (NoDir), 4cdfe4d8b7fbfa8763f9ebd254c6045e (Dir)
+//   TRANSLUCENCY : ba5177c1a4edfd2313ff83276481ec7e (NoDir), 8b8fe737a0b80301d05272cccfe41988 (Dir)
+//   SHEEN        : fbe15c1c5c2f0e0630fcb3297c92303f (NoDir), 7ce3524abd22c102b9147ab009f49867 (Dir)
+// Priority 1D 12 keys:
+//   TERRAIN_GLINTS (42ad1e50)               : ee15312d.. (NoDir), 4ac5b01e.. (Dir)
+//   TERRAIN_GLINTS_TRANSLUCENCY (42ad1e50)  : 1ecd6e67.. (NoDir), 7c6ec147.. (Dir)
+//   STANDARD_WETNESS (eeda3dd7)             : a196ed80.. (NoDir), 64006a17.. (Dir)
+//   TRANSLUCENCY_WETNESS (eeda3dd7)         : 9bbcd98f.. (NoDir), f6d575ee.. (Dir)
+//   TERRAIN_GLINTS_WETNESS (eeda3dd7)       : a610b494.. (NoDir), 29a0d70a.. (Dir)
+//   TERRAIN_GLINTS_TRANSLUCENCY_WETNESS     : 6d2e2262.. (NoDir), fc48732e.. (Dir)
 
 #include "tl_common.hlsli"
 
@@ -17,8 +22,229 @@
 #ifndef TL_MAT_SHEEN
 #define TL_MAT_SHEEN 0
 #endif
+#ifndef TL_MAT_TERRAIN_GLINTS
+#define TL_MAT_TERRAIN_GLINTS 0
+#endif
+#ifndef TL_HAS_WETNESS
+#define TL_HAS_WETNESS 0
+#endif
+
+#if TL_MAT_TERRAIN_GLINTS
+#include "tl_glints.hlsli"
+#endif
+#if TL_HAS_WETNESS
+#include "tl_wetness.hlsli"
+#endif
 
 #define TL_HAS_BACK_TRANS (TL_MAT_TRANSLUCENCY || TL_MAT_SHEEN)
+#define TL_USE_P1D_BRDF   (TL_MAT_TERRAIN_GLINTS || TL_HAS_WETNESS)
+
+#if TL_HAS_WETNESS
+static inline float3 tl_dir_karis_l_spec_wet(float3 L_sun, float3 R_v, float2 dir_ang)
+{
+    float RdotL = saturate(mad(L_sun.z, R_v.z, mad(L_sun.x, R_v.x, tl_mul_z(L_sun.y, R_v.y))));
+    float3 L_s = R_v;
+    if (RdotL < dir_ang.y)
+    {
+        float3 perp = mad(L_sun, -RdotL, R_v);
+        float  p_rlen = rsqrt(dot(perp, perp));
+        float3 scaled_p = float3(
+            tl_mul_z(dir_ang.x, perp.x),
+            tl_mul_z(dir_ang.x, perp.y),
+            tl_mul_z(dir_ang.x, perp.z));
+        L_s = tl_normalize_safe_both(mad(scaled_p, p_rlen, L_sun));
+    }
+    return L_s;
+}
+#endif
+
+#if TL_USE_P1D_BRDF
+// Unified BRDF for Priority 1D variants (orthogonal Translucency + Terrain Glints + Wetness Clearcoat)
+static inline void tl_eval_brdf_p1d(
+    inout TlBrdfAccum acc,
+#if TL_MAT_TRANSLUCENCY
+    TlTransParams tp,
+    float VdotL_back,
+    float atten_back_scaled,
+#endif
+#if TL_MAT_TERRAIN_GLINTS
+    TlGlintState gs,
+    float2 H_spec_xy,
+    float glint_fade,
+#endif
+#if TL_HAS_WETNESS
+    float wet_amt,
+    float wet_alpha,
+    float NdotV_wet,
+    float NdotL_wet,
+    float NdotH_wet,
+    float LdotH_wet,
+#if TL_MAT_TERRAIN_GLINTS
+    float2 H_wet_xy,
+#endif
+    float3 light_col_spec_wet,
+#endif
+    float alpha,
+    float v_smith,
+    float NdotV,
+    float3 f0,
+    float f0_lum,
+    float3 diff_lut_inv_pi,
+    float NdotL_diff,
+    float NdotL_spec,
+    float LdotH_diff,
+    float NdotH_spec,
+    float LdotH_spec,
+    float area_norm_param,
+    float atten_diff_vis,
+    float atten_spec,
+    float aux_scale,
+    float3 light_col_diff,
+    float3 light_col_spec)
+{
+    // 1. Base & Wet-Coat GGX NDF + SINGLE unified Terrain Glints NDF call (mode 1 and 2 are mutually exclusive!)
+    // Running glints FIRST minimizes live VGPRs (diffuse, translucency, Fresnel & Kulla-Conty are not yet live).
+    float a2 = alpha * alpha;
+    float one_m_a2 = mad(-alpha, alpha, 1.0f);
+    float nh_a = NdotH_spec * alpha;
+    float one_m_nh2 = mad(-NdotH_spec, NdotH_spec, 1.0f);
+    float ndf_den = mad(nh_a, nh_a, one_m_nh2);
+    float ndf_q = (alpha == 0.0f) ? 0.0f : (alpha * rcp(ndf_den));
+    float ndf_val = (ndf_q * ndf_q) * asfloat(0x3ea2f983u);
+
+#if TL_HAS_WETNESS
+    float w_ndf = 0.0f;
+    if (wet_amt > 0.0f)
+    {
+        float nh_w = NdotH_wet * wet_alpha;
+        float one_m_nhw2 = mad(-NdotH_wet, NdotH_wet, 1.0f);
+        float w_ndf_q = tl_mul_z(wet_alpha, rcp(mad(nh_w, nh_w, one_m_nhw2)));
+        w_ndf = (w_ndf_q * w_ndf_q) * asfloat(0x3ea2f983u);
+    }
+#endif
+
+#if TL_MAT_TERRAIN_GLINTS
+    uint gm = tl_glint_mode(gs);
+  #if TL_HAS_WETNESS
+    bool do_wet_g = (gm == 2u && wet_amt > 0.0f);
+    if (gm == 1u || do_wet_g)
+    {
+        float2 g_H   = do_wet_g ? H_wet_xy  : H_spec_xy;
+        float  g_alp = do_wet_g ? wet_alpha : alpha;
+        float  g_ndf = do_wet_g ? w_ndf     : ndf_val;
+        float  g_out = tl_eval_glint_ndf(gs, g_H, g_alp, g_ndf, glint_fade);
+        if (do_wet_g) w_ndf   = g_out;
+        else          ndf_val = g_out;
+    }
+  #else
+    if (gm == 1u)
+    {
+        ndf_val = tl_eval_glint_ndf(gs, H_spec_xy, alpha, ndf_val, glint_fade);
+    }
+  #endif
+#endif
+
+    // 2. Disney/Burley diffuse (+ optional Henyey-Greenstein thin-slab translucency)
+    float one_m_nv = 1.0f - NdotV;
+    float one_m_nl = 1.0f - NdotL_diff;
+    float nv2 = one_m_nv * one_m_nv;
+    float nl2 = one_m_nl * one_m_nl;
+    float nv5 = (nv2 * nv2) * one_m_nv;
+    float nl5 = (nl2 * nl2) * one_m_nl;
+
+    float two_a = alpha + alpha;
+    float lh2 = LdotH_diff * LdotH_diff;
+#if TL_MAT_TRANSLUCENCY
+    float fd90_m1 = (tp.trans_coeff == 0.0f) ? mad(alpha, 0.5f, -1.0f) : -0.5f;
+#else
+    float fd90_m1 = mad(alpha, 0.5f, -1.0f);
+#endif
+    float f_base = mad(nl5, fd90_m1, 1.0f) * mad(fd90_m1, nv5, 1.0f);
+    float retro_k = mad(lh2, two_a, -1.0f);
+    float retro_sum = mad(retro_k * nv5, nl5, nl5 + nv5);
+    float diff_raw = mad(retro_sum, lh2 * two_a, f_base);
+    float diff_brdf = mad(asfloat(0xbeaced5au), alpha, 1.0f) * diff_raw * asfloat(0x3ea2f983u);
+
+    float3 diff_lut_eff = diff_lut_inv_pi;
+#if TL_MAT_TRANSLUCENCY
+    float trans_brdf = 0.0f;
+    if (tp.trans_coeff > 0.0f)
+    {
+        diff_brdf *= tp.diff_scale;
+        diff_lut_eff = diff_lut_inv_pi * tp.diff_scale;
+
+        float g2_p1 = mad(tp.hg_g, tp.hg_g, 1.0f);
+        float two_g = asfloat(0x3fe66666u) * tp.hg_t;
+        float hg_den = exp2(1.5f * log2(mad(two_g, VdotL_back, g2_p1)));
+        float hg_phase = mad(mad(-tp.hg_g, tp.hg_g, 1.0f), rcp(hg_den), 2.0f);
+        float t_pre = ((asfloat(0x3ea2f983u) * tp.trans_coeff) * mad(asfloat(0xbf5410bbu), tp.hg_t, 1.0f)) * f_base;
+        trans_brdf = (t_pre == 0.0f) ? 0.0f : (t_pre * hg_phase);
+    }
+#endif
+
+    // 3. Smith GGX Visibility, Area-Light Normalization, Schlick Fresnel & Kulla-Conty Multi-Scattering
+    float l_smith = sqrt(mad(NdotL_spec * NdotL_spec, one_m_a2, a2));
+    float vis_den = mad(l_smith, NdotV, NdotL_spec * v_smith);
+    float vis_half = 0.5f * rcp(vis_den);
+    float spec_core = tl_mul_z(vis_half, NdotL_spec) * ndf_val;
+
+    float lh_eps = LdotH_spec + asfloat(0x3a83126fu);
+    float an_num = lh_eps * a2;
+    float an_den = mad(0.25f * area_norm_param, mad(3.0f, alpha, area_norm_param), an_num);
+    float area_norm = (an_num == 0.0f) ? 0.0f : (an_num * rcp(an_den));
+    float spec_scalar = (spec_core == 0.0f) ? 0.0f : (spec_core * area_norm);
+
+    float one_m_lh = 1.0f - LdotH_spec;
+    float lh_s2 = one_m_lh * one_m_lh;
+    float lh_s5 = (lh_s2 * lh_s2) * one_m_lh;
+    float3 F = mad(lh_s5, f0_lum - f0, f0);
+
+    float pa = mad(alpha, asfloat(0x3f3bc212u), asfloat(0xc02784cbu));
+    pa = mad(pa, alpha, asfloat(0x403168f1u));
+    pa = mad(pa, alpha, asfloat(0xbe4fa051u));
+    float pn = mad(NdotL_spec, asfloat(0x4090924fu), asfloat(0xc15b4140u));
+    pn = mad(pn, NdotL_spec, asfloat(0x417e370du));
+    pn = mad(pn, NdotL_spec, asfloat(0xc111d1a2u));
+    pn = mad(pn, NdotL_spec, asfloat(0x404615a0u));
+    float E_val = mad((asfloat(0xbfbacd9fu) * alpha * pa) * NdotL_spec, pn, 1.0f);
+    float ms_k = rcp(E_val) - 1.0f;
+    float3 ms_comp = mad(ms_k, f0, 1.0f);
+
+    float3 spec_f = F * spec_scalar;
+    float3 spec_brdf = float3(
+        (spec_f.x == 0.0f) ? 0.0f : (spec_f.x * ms_comp.x),
+        (spec_f.y == 0.0f) ? 0.0f : (spec_f.y * ms_comp.y),
+        (spec_f.z == 0.0f) ? 0.0f : (spec_f.z * ms_comp.z));
+
+    float3 one_m_F = 1.0f - F;
+    float3 diff_term = (one_m_F * diff_brdf);
+    float3 aux_term  = (diff_lut_eff * one_m_F);
+    float3 spec_term = (light_col_spec * spec_brdf);
+
+    // 4. Optional Wetness Dielectric Clearcoat Layer
+#if TL_HAS_WETNESS
+    if (wet_amt > 0.0f)
+    {
+        float2 w_coat = tl_eval_wet_coat_scalar(
+            wet_amt, wet_alpha, NdotV_wet, NdotL_wet, LdotH_wet, w_ndf, area_norm_param);
+        float wF = w_coat.x;
+        float wet_trans = 1.0f - wF;
+        diff_term *= wet_trans;
+        aux_term  *= wet_trans;
+        spec_term  = mad(light_col_spec_wet * wF, w_coat.y, spec_term * wet_trans);
+    }
+#endif
+
+#if TL_MAT_TRANSLUCENCY
+    float3 diff_comb = mad(diff_term, atten_diff_vis, trans_brdf * atten_back_scaled);
+    acc.diff = mad(diff_comb, light_col_diff, acc.diff);
+#else
+    acc.diff = mad(light_col_diff * atten_diff_vis, diff_term, acc.diff);
+#endif
+    acc.aux_diff = mad(aux_term, aux_scale, acc.aux_diff);
+    acc.spec     = mad(spec_term, atten_spec, acc.spec);
+}
+#endif
 
 struct PSInput
 {
@@ -31,7 +257,43 @@ struct PSOutput
     uint   rt1 : SV_Target1;
 };
 
-#if TL_MAT_SHEEN
+#if TL_MAT_TERRAIN_GLINTS && TL_MAT_TRANSLUCENCY && TL_HAS_WETNESS
+  #if TL_HAS_DIR_LIGHT
+PSOutput TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_WETNESS(PSInput inp)
+  #else
+PSOutput TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY_WETNESS(PSInput inp)
+  #endif
+#elif TL_MAT_TERRAIN_GLINTS && TL_MAT_TRANSLUCENCY
+  #if TL_HAS_DIR_LIGHT
+PSOutput TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY(PSInput inp)
+  #else
+PSOutput TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_TRANSLUCENCY(PSInput inp)
+  #endif
+#elif TL_MAT_TERRAIN_GLINTS && TL_HAS_WETNESS
+  #if TL_HAS_DIR_LIGHT
+PSOutput TL_PS_PBR_MATERIAL_TERRAIN_GLINTS_WETNESS(PSInput inp)
+  #else
+PSOutput TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS_WETNESS(PSInput inp)
+  #endif
+#elif TL_MAT_TERRAIN_GLINTS
+  #if TL_HAS_DIR_LIGHT
+PSOutput TL_PS_PBR_MATERIAL_TERRAIN_GLINTS(PSInput inp)
+  #else
+PSOutput TL_PS_NoDir_PBR_MATERIAL_TERRAIN_GLINTS(PSInput inp)
+  #endif
+#elif TL_MAT_TRANSLUCENCY && TL_HAS_WETNESS
+  #if TL_HAS_DIR_LIGHT
+PSOutput TL_PS_PBR_MATERIAL_TRANSLUCENCY_WETNESS(PSInput inp)
+  #else
+PSOutput TL_PS_NoDir_PBR_MATERIAL_TRANSLUCENCY_WETNESS(PSInput inp)
+  #endif
+#elif TL_HAS_WETNESS
+  #if TL_HAS_DIR_LIGHT
+PSOutput TL_PS_PBR_MATERIAL_STANDARD_WETNESS(PSInput inp)
+  #else
+PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD_WETNESS(PSInput inp)
+  #endif
+#elif TL_MAT_SHEEN
   #if TL_HAS_DIR_LIGHT
 PSOutput TL_PS_PBR_MATERIAL_SHEEN(PSInput inp)
   #else
@@ -104,8 +366,14 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
     float3 f0_lin = tl_decode_f0_quad(gb_f0);
     float  ped_ao_floor = (((mat_flg >> 3) & 1u) == 1u) ? 1.0f : 0.0f;
 
+#if TL_MAT_TERRAIN_GLINTS
+    float2 taa_jit = asfloat(cb_12.Load2(96u));
+    float ndc_x = mad(px_center.x + px_center.x, v68.z, -1.0f - taa_jit.x);
+    float ndc_y = mad(-(px_center.y + px_center.y), v68.w, 1.0f) - taa_jit.y;
+#else
     float ndc_x = mad(px_center.x + px_center.x, v68.z, -1.0f);
     float ndc_y = mad(-(px_center.y + px_center.y), v68.w, 1.0f);
+#endif
     float3 ray_dir = float3(
         mad(v16.x, ndc_x, mad(ndc_y, v16.y, v16.z)),
         mad(v28.x, ndc_x, mad(v28.y, ndc_y, v28.z)),
@@ -318,9 +586,47 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
 
     float3 diff_lut_inv_pi = tl_sample_albedo_lut16(tl_tex2d(ud0, 93u), gb_73.xyz);
     float  f0_lum = saturate(16.5f * (f0_lin.x + f0_lin.y + f0_lin.z));
+#if TL_HAS_WETNESS
+    TlWetState ws = tl_init_wetness(
+        ud0, cb_global, cb_22, px_i, px_f, mat_flg, rough,
+        (TL_MAT_TERRAIN_GLINTS != 0));
+    float3 f0 = f0_lin;
+    if (ws.wet_amt > 0.0f)
+    {
+        f0 = lerp(f0, tl_underwater_f0_adjust(f0), ws.wet_amt);
+    }
+    if (water_depth > 0.0f)
+    {
+        f0 = tl_underwater_f0_adjust(f0);
+    }
+#else
     float3 f0 = (water_depth > 0.0f) ? tl_underwater_f0_adjust(f0_lin) : f0_lin;
+#endif
 #if TL_MAT_TRANSLUCENCY
+  #if TL_MAT_TERRAIN_GLINTS
+    // Combined TERRAIN_GLINTS + TRANSLUCENCY: only sub_id == 27 carries translucency (hi4/15) + glints (lo4)
+    uint tg_sub = uint(gb_73.w * 255.0f) & 31u;
+    float tg_trans_raw = (tg_sub == 27u)
+        ? (float((uint(gb_94.w * 255.0f) >> 4) & 15u) * asfloat(0x3d888889u))
+        : 0.0f;
+    TlTransParams tp = tl_decode_translucency(0.0f, tg_trans_raw, gb_125.y);
+  #else
     TlTransParams tp = tl_decode_translucency(gb_73.w, gb_94.w, gb_125.y);
+  #endif
+#endif
+    Texture2D<float4> t_half_depth = tl_tex2d(ud0, 110u);
+#if TL_MAT_TERRAIN_GLINTS
+    TlGlintState gs = tl_precompute_glints(
+        ud0, cb_global, cb_22, t_half_depth,
+        px, px_center, v68.zw, taa_jit, ndc_x, ray_dir, cam_origin,
+        near_p, far_minus_near, near_times_far,
+        gb_73, gb_94.w, gb_125.y, rough,
+#if TL_HAS_WETNESS
+        ws.wet_amt, ws.wet_rough
+#else
+        0.0f, 0.0f
+#endif
+    );
 #endif
 
     // ------------------------------------------------------------------------
@@ -344,7 +650,6 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
 #endif
     }
 
-    Texture2D<float4> t_half_depth = tl_tex2d(ud0, 110u);
     Texture2D<float4> t_sphere_lut = tl_tex2d(ud0, 100u);
     ByteAddressBuffer cb_sun = rage_raw_srv(ud1, 0u);
 
@@ -407,7 +712,11 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
     float3 cached_sun_col = float3(0.0f, 0.0f, 0.0f);
     float3 cached_sun_att = float3(0.0f, 0.0f, 0.0f);
 
+#if TL_MAT_TERRAIN_GLINTS
+    if (tl_quad_sum_f(dir_vis) > 0.0f)
+#else
     if (dir_vis > 0.0f)
+#endif
     {
         float2 screen_uv = px_center * v68.zw;
         TlDirLightInfo dli = tl_eval_dir_light_info(
@@ -422,6 +731,9 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
 
         float d_alpha   = alpha;
         float d_v_smith = v_smith;
+#if TL_HAS_WETNESS
+        float d_wet_alpha = tl_wet_alpha(ws.wet_rough);
+#endif
 #if TL_MAT_SHEEN
         float d_sh_alpha    = sheen_alpha;
         float d_sh_lambda_v = sheen_lambda_v;
@@ -432,6 +744,10 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
             float dr = mad(dli.rough_boost, 1.0f - rough, rough);
             d_alpha = max(asfloat(0x3a83126fu), dr * dr);
             d_v_smith = sqrt(mad(NdotV * NdotV, mad(-d_alpha, d_alpha, 1.0f), d_alpha * d_alpha));
+#if TL_HAS_WETNESS
+            float dw = mad(dli.rough_boost, 1.0f - ws.wet_rough, ws.wet_rough);
+            d_wet_alpha = max(asfloat(0x3a83126fu), dw * dw);
+#endif
 #if TL_MAT_SHEEN
             float dsr = mad(dli.rough_boost, 1.0f - base_rough, base_rough);
             d_sh_alpha = max(asfloat(0x3a83126fu), dsr * dsr);
@@ -449,7 +765,42 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
         float LdotH_spec = saturate(mad(dli.L_spec.z, H_spec.z, mad(dli.L_spec.x, H_spec.x, tl_mul_z(dli.L_spec.y, H_spec.y))));
         float NdotH_spec = saturate(mad(N.z, H_spec.z, mad(N.x, H_spec.x, tl_mul_zz(N.y, H_spec.y))));
 
-#if TL_MAT_SHEEN
+#if TL_USE_P1D_BRDF
+  #if TL_MAT_TERRAIN_GLINTS
+        float glint_fade_dir = max(asfloat(cb_global.Load(1624u)), tl_glint_cam_fade(cb_global, cb_12, v68.y, lin_z));
+  #endif
+  #if TL_HAS_WETNESS
+        float3 R_wet_d = tl_wet_reflect(V_in, ws.N_wet);
+        float3 L_spec_wet = R_wet_d;
+        if (ws.wet_amt > 0.0f)
+        {
+            L_spec_wet = tl_dir_karis_l_spec_wet(dli.L_sun, R_wet_d, float2(dli.tan_sun_r, dli.cos_sun_r));
+        }
+        float3 H_wet     = tl_normalize_safe(L_spec_wet - V_in);
+        float  NdotL_wet = saturate(dot(ws.N_wet, L_spec_wet));
+        float  NdotH_wet = saturate(dot(ws.N_wet, H_wet));
+        float  LdotH_wet = saturate(dot(L_spec_wet, H_wet));
+  #endif
+        tl_eval_brdf_p1d(
+            acc,
+  #if TL_MAT_TRANSLUCENCY
+            tp, dot(-V_in, dli.L_sun), dli.dir_horizon_vis.y,
+  #endif
+  #if TL_MAT_TERRAIN_GLINTS
+            gs, H_spec.xy, glint_fade_dir,
+  #endif
+  #if TL_HAS_WETNESS
+            ws.wet_amt, d_wet_alpha, tl_wet_ndotv(V_in, ws.N_wet), NdotL_wet, NdotH_wet, LdotH_wet,
+    #if TL_MAT_TERRAIN_GLINTS
+            H_wet.xy,
+    #endif
+            dli.col_spec,
+  #endif
+            d_alpha, d_v_smith, NdotV, f0, f0_lum, diff_lut_inv_pi,
+            NdotL_diff, NdotL_spec, LdotH_diff, NdotH_spec, LdotH_spec,
+            dli.tan_sun_r, dli.dir_horizon_vis.x, 1.0f, 0.0f,
+            dli.col_diff, dli.col_spec);
+#elif TL_MAT_SHEEN
         float VdotL_back = dot(-V_in, dli.L_sun);
         tl_eval_brdf_sheen(
             acc, tp, sheen_has_tr, sheen_col, d_sh_alpha, d_sh_lambda_v, d_sh_dfg_w,
@@ -560,6 +911,11 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                 float l_alpha = alpha;
                 float l_v_smith = v_smith;
                 float l_rough_mip = rough_mip;
+#if TL_HAS_WETNESS
+                float l_wet_rough = ws.wet_rough;
+                float l_wet_alpha = tl_wet_alpha(ws.wet_rough);
+                float l_wet_rough_mip = tl_wet_rough_mip(ws.wet_amt, ws.wet_rough);
+#endif
 #if TL_MAT_SHEEN
                 float l_sh_alpha    = sheen_alpha;
                 float l_sh_lambda_v = sheen_lambda_v;
@@ -571,6 +927,11 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                     l_alpha = max(asfloat(0x3a83126fu), l_rough * l_rough);
                     l_v_smith = sqrt(mad(NdotV * NdotV, mad(-l_alpha, l_alpha, 1.0f), l_alpha * l_alpha));
                     l_rough_mip = saturate((l_rough + asfloat(0xbda3d70au)) * asfloat(0x3f8b2164u));
+#if TL_HAS_WETNESS
+                    l_wet_rough = mad(l_rough_boost, 1.0f - ws.wet_rough, ws.wet_rough);
+                    l_wet_alpha = max(asfloat(0x3a83126fu), l_wet_rough * l_wet_rough);
+                    l_wet_rough_mip = (ws.wet_amt > 0.0f) ? saturate((l_wet_rough + asfloat(0xbda3d70au)) * asfloat(0x3f8b2164u)) : 0.0f;
+#endif
 #if TL_MAT_SHEEN
                     float l_sr = mad(l_rough_boost, 1.0f - base_rough, base_rough);
                     l_sh_alpha = max(asfloat(0x3a83126fu), l_sr * l_sr);
@@ -664,7 +1025,11 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                     }
                 }
 
+#if TL_MAT_TERRAIN_GLINTS
+                if (tl_quad_sum_f(vis) == 0.0f)
+#else
                 if (vis == 0.0f)
+#endif
                     continue;
 
                 // ---- Shadow mask evaluation ----
@@ -686,7 +1051,11 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                 uint2 l_d96 = buf_lgt.Load2(lb + 96u);
                 float sh_str = float(l_d96.x >> 24) * asfloat(0x3b808081u);
                 float vis_sh = mad((sh_val - 1.0f) * asfloat(0x3b808081u), float(l_d96.x >> 24), 1.0f) * vis;
+#if TL_MAT_TERRAIN_GLINTS
+                if (tl_quad_sum_f(vis_sh) == 0.0f)
+#else
                 if (vis_sh == 0.0f)
+#endif
                     continue;
 
                 // ---- Fetch remaining light parameters ----
@@ -724,15 +1093,27 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                     float f_r = saturate(s_bias + l_radius * s_slp);
                     float sr = sqrt(l_rough_mip);
                     l_rough_mip = mad(f_r, l_rough_mip - sr, sr);
+#if TL_HAS_WETNESS
+                    float sr_w = sqrt(l_wet_rough_mip);
+                    l_wet_rough_mip = mad(f_r, l_wet_rough_mip - sr_w, sr_w);
+#endif
                 }
 
+#if TL_HAS_WETNESS
+                bool  use_wet_lobe = (ws.ssr_lobe_sel == 3u);
+                float env_mip_spec = max_mip * (use_wet_lobe ? l_wet_rough_mip : l_rough_mip);
+#else
                 float env_mip_spec = max_mip * l_rough_mip;
+#endif
                 float NdotL_center = dot(N, L_center);
 
                 // Outputs from light-type branch
                 float  out_dist2 = dist2;
                 float3 L_diff = L_center;
                 float3 L_spec = L_center;
+#if TL_HAS_WETNESS
+                float3 L_spec_wet = L_center;
+#endif
                 float3 L_trans = L_center;
                 float  inv_spec_dist = 1.0f;
                 float  atten_diff = 0.0f;
@@ -808,6 +1189,21 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                     atten_spec = (rep_inv * rep_inv) * a_base;
                     inv_spec_dist = rep_inv;
                     L_spec = rep_v * rep_inv;
+#if TL_HAS_WETNESS
+                    float3 p_hit_env = p_hit;
+                    if (ws.wet_amt > 0.0f)
+                    {
+                        float3 R_wet_l = tl_wet_reflect(V_in, ws.N_wet);
+                        float  RdotD_w = saturate(dot(l_dir, R_wet_l));
+                        float3 R_adj_w = R_wet_l - l_dir * (RdotD_w + asfloat(0x3a83126fu));
+                        float  t_pl_w  = (d_along_off == 0.0f) ? 0.0f : (d_along_off * rcp(dot(l_dir, R_adj_w)));
+                        float3 p_hit_w = mad(R_adj_w, t_pl_w, -to_l_off);
+                        float  dk_w    = saturate(tl_mul_z(l_radius, rsqrt(dot(p_hit_w, p_hit_w))));
+                        float3 rep_w   = mad(dk_w, p_hit_w, to_l_off);
+                        L_spec_wet = rep_w * rsqrt(dot(rep_w, rep_w) + asfloat(0x358637bdu));
+                        if (use_wet_lobe) p_hit_env = p_hit_w;
+                    }
+#endif
                     L_diff = float3(
                         (to_l_off.x == 0.0f) ? 0.0f : (to_l_off.x * inv_d_off),
                         (to_l_off.y == 0.0f) ? 0.0f : (to_l_off.y * inv_d_off),
@@ -847,9 +1243,15 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                         float2 e_uv_d = float2(
                             mad(dot(-to_l_off, l_bitan) * env_uv_scale.x, inv_z1, env_uv_bias.x),
                             mad(-dot(-to_l_off, l_tan)  * env_uv_scale.y, inv_z1, env_uv_bias.y));
+#if TL_HAS_WETNESS
+                        float2 e_uv_s = float2(
+                            mad(dot(p_hit_env, l_bitan), env_uv_scale.x, env_uv_bias.x),
+                            mad(-dot(p_hit_env, l_tan),  env_uv_scale.y, env_uv_bias.y));
+#else
                         float2 e_uv_s = float2(
                             mad(dot(p_hit, l_bitan), env_uv_scale.x, env_uv_bias.x),
                             mad(-dot(p_hit, l_tan),  env_uv_scale.y, env_uv_bias.y));
+#endif
                         uint eh = WaveReadLaneFirst(env_handle);
                         Texture2D<float4> t_env = tl_bindless_tex2d(eh);
                         env_diff_col = t_env.SampleLevel(g_tl_s1, e_uv_d, emip_d).rgb;
@@ -885,6 +1287,15 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                         (rep_v.x == 0.0f) ? 0.0f : (rep_v.x * rep_inv),
                         (rep_v.y == 0.0f) ? 0.0f : (rep_v.y * rep_inv),
                         (rep_v.z == 0.0f) ? 0.0f : (rep_v.z * rep_inv));
+#if TL_HAS_WETNESS
+                    if (ws.wet_amt > 0.0f)
+                    {
+                        float3 R_wet_l = tl_wet_reflect(V_in, ws.N_wet);
+                        float3 c_ray_w = mad(dot(to_light, R_wet_l), R_wet_l, -to_light);
+                        float  sp_kw   = saturate(tl_mul_z(l_radius, rsqrt(dot(c_ray_w, c_ray_w))));
+                        L_spec_wet = tl_normalize_safe(mad(sp_kw, c_ray_w, to_light));
+                    }
+#endif
 #if TL_HAS_BACK_TRANS
                     atten_back = atten_diff * h_vis.y;
                     float3 V_cam_s = -V_in;
@@ -904,7 +1315,11 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                         uint eh = WaveReadLaneFirst(env_handle);
                         TextureCube<float4> t_ecube = tl_bindless_texcube(eh);
                         env_diff_col = t_ecube.SampleLevel(g_tl_s2, cube_d, 40.0f * l_radius).rgb;
+#if TL_HAS_WETNESS
+                        float3 d_blend = lerp(use_wet_lobe ? L_spec_wet : L_spec, L_center, use_wet_lobe ? l_wet_rough : l_rough);
+#else
                         float3 d_blend = lerp(L_spec, L_center, l_rough);
+#endif
                         float  b_dot = dot(d_blend, to_light);
                         float  t_sph = b_dot - sqrt(mad(b_dot, b_dot, l_rad2 - dist2));
                         float3 hit_v = mad(t_sph, d_blend, -to_light);
@@ -964,6 +1379,31 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                     out_dist2 = d2_c;
                     L_diff = L_cap;
                     L_spec = rep_v * rep_inv;
+#if TL_HAS_WETNESS
+                    float3 p_seg_env = p_seg_spec;
+                    float3 sp_off_env = sp_off;
+                    float3 rep_v_env = rep_v;
+                    float  rep_inv_env = rep_inv;
+                    if (ws.wet_amt > 0.0f)
+                    {
+                        float3 R_wet_l = tl_wet_reflect(V_in, ws.N_wet);
+                        float3 R_cap_w = lerp(R_wet_l, L_cap, l_wet_alpha * l_wet_alpha);
+                        float  SdR_w   = dot(seg_vec, R_cap_w);
+                        float  RdP_w   = dot(R_cap_w, p0_rel);
+                        float  t_sp_w  = saturate(tl_mul_z(mad(SdR_w, RdP_w, -SdP), rcp(mad(-SdR_w, SdR_w, l_length * l_length))));
+                        float3 p_seg_w = mad(seg_vec, t_sp_w, p0_rel);
+                        float3 c_ray_w = mad(dot(p_seg_w, R_cap_w), R_cap_w, -p_seg_w);
+                        float3 sp_off_w = saturate(rsqrt(dot(c_ray_w, c_ray_w) + asfloat(0x38d1b717u)) * l_radius) * c_ray_w;
+                        float3 rep_w   = p_seg_w + sp_off_w;
+                        float  rinv_w  = rsqrt(dot(rep_w, rep_w) + asfloat(0x38d1b717u));
+                        L_spec_wet = rep_w * rinv_w;
+                        if (use_wet_lobe)
+                        {
+                            p_seg_env = p_seg_w; sp_off_env = sp_off_w;
+                            rep_v_env = rep_w;   rep_inv_env = rinv_w;
+                        }
+                    }
+#endif
 #if TL_HAS_BACK_TRANS
                     atten_back = atten_diff * h_vis.y;
                     float3 V_cam_c = -V_in;
@@ -989,9 +1429,15 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                         uint eh = WaveReadLaneFirst(env_handle);
                         TextureCube<float4> t_ecube = tl_bindless_texcube(eh);
                         env_diff_col = t_ecube.SampleLevel(g_tl_s2, cube_d, 40.0f * l_radius).rgb;
+#if TL_HAS_WETNESS
+                        float3 d_blend = mad(-sp_off_env, use_wet_lobe ? l_wet_rough : l_rough, rep_v_env) * rep_inv_env;
+                        float  b_dot = dot(d_blend, p_seg_env);
+                        float  t_sph = b_dot - sqrt(mad(b_dot, b_dot, l_rad2 - dot(p_seg_env, p_seg_env)));
+#else
                         float3 d_blend = mad(-sp_off, l_rough, rep_v) * rep_inv;
                         float  b_dot = dot(d_blend, p_seg_spec);
                         float  t_sph = b_dot - sqrt(mad(b_dot, b_dot, l_rad2 - dot(p_seg_spec, p_seg_spec)));
+#endif
                         float3 hit_v = mad(t_sph, d_blend, P_rel - l_pos);
                         float3 hit_local = float3(-dot(l_bitan, hit_v), dot(l_tan, hit_v), -dot(l_dir, hit_v));
                         float3 re_dir = tl_reproject_cube_dir(hit_local);
@@ -1062,13 +1508,34 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                         float3 R_adj = R_vec - l_dir * (RdotD + asfloat(0x3a83126fu));
                         float  t_pl = dot_to_dir * rcp(dot(l_dir, R_adj));
                         float3 p_hit = mad(R_adj, t_pl, p_from_l);
-                        float  hx = clamp(dot(p_hit, l_tan),   -l_radius, l_radius);
-                        float  hy = clamp(dot(p_hit, l_bitan), -l_length, l_length);
+                        float  hx_raw = dot(p_hit, l_tan);
+                        float  hy_raw = dot(p_hit, l_bitan);
+                        float  hx = clamp(hx_raw, -l_radius, l_radius);
+                        float  hy = clamp(hy_raw, -l_length, l_length);
                         float3 rep_v = mad(l_bitan, hy, mad(l_tan, hx, to_light));
                         float  rep_inv = rsqrt(dot(rep_v, rep_v) + asfloat(0x358637bdu));
                         L_spec = rep_v * rep_inv;
                         inv_spec_dist = rep_inv;
                         atten_spec = ((rep_inv * rep_inv) * a_base) * saturate(-dot(l_dir, L_spec));
+#if TL_HAS_WETNESS
+                        float hx_env = hx_raw;
+                        float hy_env = hy_raw;
+                        if (ws.wet_amt > 0.0f)
+                        {
+                            float3 R_wet_l = tl_wet_reflect(V_in, ws.N_wet);
+                            float  RdotD_w = saturate(dot(l_dir, R_wet_l));
+                            float3 R_adj_w = R_wet_l - l_dir * (RdotD_w + asfloat(0x3a83126fu));
+                            float  t_pl_w  = dot_to_dir * rcp(dot(l_dir, R_adj_w));
+                            float3 p_hit_w = mad(R_adj_w, t_pl_w, p_from_l);
+                            float  hx_rw   = dot(p_hit_w, l_tan);
+                            float  hy_rw   = dot(p_hit_w, l_bitan);
+                            float  hx_w    = clamp(hx_rw, -l_radius, l_radius);
+                            float  hy_w    = clamp(hy_rw, -l_length, l_length);
+                            float3 rep_w   = mad(l_bitan, hy_w, mad(l_tan, hx_w, to_light));
+                            L_spec_wet = rep_w * rsqrt(dot(rep_w, rep_w) + asfloat(0x358637bdu));
+                            if (use_wet_lobe) { hx_env = hx_rw; hy_env = hy_rw; }
+                        }
+#endif
 #if TL_HAS_BACK_TRANS
                         float  VdotD_r = saturate(mad(dot(l_dir, V_in), asfloat(0x3f8ccccdu), asfloat(0x3e4ccccdu)));
                         float3 V_adj_r = V_in - l_dir * (VdotD_r + asfloat(0x3a83126fu));
@@ -1096,9 +1563,19 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                             float2 e_uv_d = float2(
                                 mad(env_uv_scale.x * ly, inv_1md, env_uv_bias.x),
                                 mad(-(env_uv_scale.y * lx), inv_1md, env_uv_bias.y));
+#if TL_HAS_WETNESS
+                            float2 e_uv_s = float2(
+                                mad(hy_env, env_uv_scale.x, env_uv_bias.x),
+                                mad(-hx_env, env_uv_scale.y, env_uv_bias.y));
+#elif TL_MAT_TERRAIN_GLINTS
+                            float2 e_uv_s = float2(
+                                mad(hy_raw, env_uv_scale.x, env_uv_bias.x),
+                                mad(-hx_raw, env_uv_scale.y, env_uv_bias.y));
+#else
                             float2 e_uv_s = float2(
                                 mad(hy, env_uv_scale.x, env_uv_bias.x),
                                 mad(-hx, env_uv_scale.y, env_uv_bias.y));
+#endif
                             uint eh = WaveReadLaneFirst(env_handle);
                             Texture2D<float4> t_env = tl_bindless_tex2d(eh);
                             env_diff_col = t_env.SampleLevel(g_tl_s1, e_uv_d, emip_d).rgb;
@@ -1145,18 +1622,37 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
 
                 float3 l_col_diff = l_col;
                 float3 l_col_spec = l_col;
+#if TL_HAS_WETNESS
+                float3 l_col_spec_wet = l_col;
+#endif
                 if (has_env)
                 {
                     float env_blend = float((l_d80.y >> 9) & 255u) * asfloat(0x3b808081u);
                     l_col_diff = l_col * lerp(float3(1.0f, 1.0f, 1.0f), env_diff_col, env_blend);
+#if TL_HAS_WETNESS
+                    float chosen_r = use_wet_lobe ? l_wet_rough : l_rough;
+                    float w_b = saturate((abs(chosen_r - l_rough)     - asfloat(0x3dcccccdu)) * 10.0f);
+                    float w_w = saturate((abs(chosen_r - l_wet_rough) - asfloat(0x3dcccccdu)) * 10.0f);
+                    l_col_spec     = l_col * lerp(env_spec_col, float3(1.0f, 1.0f, 1.0f), w_b);
+                    l_col_spec_wet = l_col * lerp(env_spec_col, float3(1.0f, 1.0f, 1.0f), w_w);
+#else
                     l_col_spec = l_col * env_spec_col;
+#endif
                 }
 
                 const float3 kLuma = float3(asfloat(0x3e59999au), asfloat(0x3f372474u), asfloat(0x3d93a92au));
                 float ls_luma = dot(kLuma, l_col_spec);
                 l_col_spec = lerp(l_col_spec, ls_luma.xxx, desat_factor);
+#if TL_HAS_WETNESS
+                float lsw_luma = dot(kLuma, l_col_spec_wet);
+                l_col_spec_wet = lerp(l_col_spec_wet, lsw_luma.xxx, desat_factor);
+#endif
 
+#if TL_MAT_TERRAIN_GLINTS
+                if (tl_quad_sum_f(atten_diff) > 0.0f)
+#else
                 if (atten_diff > 0.0f)
+#endif
                 {
                     float3 H_diff = tl_normalize_safe(L_diff - V_in);
                     float3 H_spec = tl_normalize_safe(L_spec - V_in);
@@ -1168,7 +1664,47 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
                     float aux_sc  = (lc_raw.a * atten_diff_vis) * ind_scale;
                     float area_p  = area_norm_base * inv_spec_dist;
 
-#if TL_MAT_SHEEN
+#if TL_USE_P1D_BRDF
+  #if TL_MAT_TERRAIN_GLINTS
+                    uint hair_sh_idx = (l_d16.x >> 9) & 511u;
+                    bool use_1632 = (hair_sh_idx == 511u) || (((rage_raw_srv(ud0, 0u).Load(hair_sh_idx * 136u) >> 5) & 1u) != 0u);
+                    float fade_max = asfloat(cb_global.Load(use_1632 ? 1632u : 1628u));
+                    float light_fade = 0.0f;
+                    if (fade_max < 1.0f)
+                    {
+                        float lo_f = saturate(fade_max - max(asfloat(0x38d1b717u), asfloat(cb_global.Load(1636u))));
+                        light_fade = saturate(mad(out_dist2, l_inv_r2_f16, -lo_f) * tl_fade_rcp_safe(fade_max - lo_f));
+                    }
+                    float glint_fade_loc = (light_fade < 1.0f)
+                        ? max(light_fade, tl_glint_cam_fade(cb_global, cb_12, v68.y, lin_z))
+                        : light_fade;
+  #endif
+  #if TL_HAS_WETNESS
+                    float3 H_wet     = tl_normalize_safe(L_spec_wet - V_in);
+                    float  NdotL_wet = saturate(dot(ws.N_wet, L_spec_wet));
+                    float  NdotH_wet = saturate(dot(ws.N_wet, H_wet));
+                    float  LdotH_wet = saturate(dot(L_spec_wet, H_wet));
+  #endif
+                    tl_eval_brdf_p1d(
+                        acc,
+  #if TL_MAT_TRANSLUCENCY
+                        tp, dot(-V_in, L_trans), (atten_back * asfloat(0x3b808081u)) * float((l_d48.w >> 16) & 255u),
+  #endif
+  #if TL_MAT_TERRAIN_GLINTS
+                        gs, H_spec.xy, glint_fade_loc,
+  #endif
+  #if TL_HAS_WETNESS
+                        ws.wet_amt, l_wet_alpha, tl_wet_ndotv(V_in, ws.N_wet), NdotL_wet, NdotH_wet, LdotH_wet,
+    #if TL_MAT_TERRAIN_GLINTS
+                        H_wet.xy,
+    #endif
+                        l_col_spec_wet,
+  #endif
+                        l_alpha, l_v_smith, NdotV, f0, f0_lum, diff_lut_inv_pi,
+                        NdotL_d, NdotL_s, LdotH_d, NdotH_s, LdotH_s,
+                        area_p, atten_diff_vis, atten_spec, aux_sc,
+                        l_col_diff, l_col_spec);
+#elif TL_MAT_SHEEN
                     float atten_back_sc = (atten_back * asfloat(0x3b808081u)) * float((l_d48.w >> 16) & 255u);
                     float VdotL_back = dot(-V_in, L_trans);
                     tl_eval_brdf_sheen(
@@ -1245,6 +1781,41 @@ PSOutput TL_PS_NoDir_PBR_MATERIAL_STANDARD(PSInput inp)
     float  ibl_sheen_trans = max(0.0f, mad(-ibl_sheen_max, sheen_dfg_w, 1.0f));
     float3 ibl_diff = ((dfg_f_diff * gi) * exp_pair.x) * ibl_sheen_trans;
     float3 ibl_spec = mad(sheen_dfg_w * sheen_col, ssr_sheen_desat, (ibl_spec_w * ssr_base_desat) * ibl_sheen_trans);
+#elif TL_HAS_WETNESS
+    float3 ssr_base_raw;
+    if (ws.ssr_lobe_sel == 0u)
+    {
+        ssr_base_raw = tl_tex2d(ud0, 57u).SampleLevel(g_tl_s4, scr_uv, 0.0f).rgb;
+    }
+    else
+    {
+        ssr_base_raw = tl_tex2d(ud0, 50u).SampleLevel(g_tl_s4, scr_uv, 0.0f).rgb;
+    }
+    float3 ssr_base = ssr_base_raw * exp_pair.x;
+    float3 ssr_base_desat = lerp(ssr_base, dot(kLuma, ssr_base).xxx, desat_factor);
+
+    float3 ibl_diff = (dfg_f_diff * gi) * exp_pair.x;
+    float3 ibl_spec = ibl_spec_w * ssr_base_desat;
+
+    if (ws.wet_amt > 0.0f)
+    {
+        float2 dfg_wet = t_dfg_lut.SampleLevel(g_tl_s1, float2(tl_wet_ndotv(V_in, ws.N_wet), ws.wet_rough), 0.0f).xy;
+        float  wet_F_ibl = ws.wet_amt * mad(asfloat(0x3f7ae148u), dfg_wet.x, asfloat(0x3ca3d70au) * dfg_wet.y);
+        float3 ssr_wet_raw;
+        if (ws.ssr_lobe_sel == 3u)
+        {
+            ssr_wet_raw = tl_tex2d(ud0, 57u).SampleLevel(g_tl_s4, scr_uv, 0.0f).rgb;
+        }
+        else
+        {
+            ssr_wet_raw = tl_tex2d(ud0, 50u).SampleLevel(g_tl_s4, scr_uv, 0.0f).rgb;
+        }
+        float3 ssr_wet = ssr_wet_raw * exp_pair.x;
+        float3 ssr_wet_desat = lerp(ssr_wet, dot(kLuma, ssr_wet).xxx, desat_factor);
+        float  wet_trans_ibl = 1.0f - wet_F_ibl;
+        ibl_diff *= wet_trans_ibl;
+        ibl_spec  = mad(ssr_wet_desat, wet_F_ibl, ibl_spec * wet_trans_ibl);
+    }
 #else
     float3 ssr = tl_tex2d(ud0, 57u ).SampleLevel(g_tl_s4, scr_uv, 0.0f).rgb * exp_pair.x;
     float ssr_luma = dot(kLuma, ssr);

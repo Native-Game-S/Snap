@@ -415,6 +415,7 @@ type FnGetFeatureFunction = unsafe extern "C" fn(u32, *const c_char, *mut *mut c
 type FnGetNewFrameToken = unsafe extern "C" fn(*mut Token, *const u32) -> i32;
 type FnSetFeatureLoaded = unsafe extern "C" fn(u32, bool) -> i32;
 type FnSetD3dDevice = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnFreeResources = unsafe extern "C" fn(u32, *const ViewportHandle) -> i32;
 
 type FnDlssSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssOptions) -> i32;
 type FnDlssGetOptimal =
@@ -440,6 +441,7 @@ struct CoreApi {
     get_new_frame_token: FnGetNewFrameToken,
     set_d3d_device: FnSetD3dDevice,
     set_feature_loaded: FnSetFeatureLoaded,
+    free_resources: Option<FnFreeResources>,
 }
 
 struct DlssApi {
@@ -479,7 +481,11 @@ static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// True once a session start permanently failed (e.g. missing/unsigned DLLs or unsupported GPU).
 static SESSION_INIT_FAILED: AtomicBool = AtomicBool::new(false);
 
-static DLSS_FAILED: AtomicBool = AtomicBool::new(false);
+/// True while the *current* DLSS configuration temporarily failed repeatedly and fell back to
+/// native TAA2. Unlike hardware/driver support, this is NOT permanent: `selectable(Dlss)` remains
+/// true in Settings UI and any explicit upscaling/preset/display change clears it cleanly.
+static DLSS_CONFIG_FAILED: AtomicBool = AtomicBool::new(false);
+static DLSS_POLICY: Mutex<DlssEvalPolicy> = Mutex::new(DlssEvalPolicy::new());
 static DLSSG_FAILED: AtomicBool = AtomicBool::new(false);
 static DLSSG_MAX_GENERATED: AtomicU32 = AtomicU32::new(1);
 static DLSSG_ON: AtomicBool = AtomicBool::new(false);
@@ -511,6 +517,7 @@ static REFLEX_LAST_SIG: AtomicU64 = AtomicU64::new(u64::MAX);
 
 static STAT_DLSS_OK: AtomicU64 = AtomicU64::new(0);
 static STAT_DLSS_ERR: AtomicU64 = AtomicU64::new(0);
+static STAT_DLSS_TRANSIENT_SKIP: AtomicU64 = AtomicU64::new(0);
 static STAT_DLSSG_ON_FRAMES: AtomicU64 = AtomicU64::new(0);
 static STAT_DLSSG_GENERATED: AtomicU64 = AtomicU64::new(0);
 static STAT_SLEEP_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -740,9 +747,11 @@ pub fn requested_dlss_preset() -> DlssPreset {
     DlssPreset::from_u32(DLSS_PRESET.load(Ordering::Acquire))
 }
 
-/// Takes effect on the next DLSS frame: the SDK recreates the feature with a history reset.
+/// Takes effect on the next DLSS frame: resets dirty-checked options, arms a history reset, and
+/// clears any prior temporary DLSS fallback / preset override so the new preset takes effect cleanly.
 pub fn set_live_dlss_preset(preset: DlssPreset) {
     DLSS_PRESET.store(preset as u32, Ordering::Release);
+    on_dlss_config_changed("dlss_preset");
 }
 
 /// DLSS Frame Generation requires Reflex, so it raises Off to On.
@@ -1008,10 +1017,10 @@ pub fn selectable(f: NvFeature) -> (bool, Unavail) {
     // If a Streamline session was already initialized at least once, report its exact driver query.
     if let Some(Some(s)) = SESSION.get() {
         let (ok, reason_atom) = match f {
-            NvFeature::Dlss => (
-                s.dlss.is_some() && !DLSS_FAILED.load(Ordering::Acquire),
-                &DLSS_UNAVAIL_REASON,
-            ),
+            // `selectable(Dlss)` reports hardware/driver/DLL capability only — a transient or
+            // preset-specific runtime failure falls back to TAA2 via `DLSS_CONFIG_FAILED` without
+            // permanently greying out DLSS in Settings UI.
+            NvFeature::Dlss => (s.dlss.is_some(), &DLSS_UNAVAIL_REASON),
             NvFeature::Reflex => (s.reflex.is_some(), &REFLEX_UNAVAIL_REASON),
             NvFeature::DlssFrameGen => (
                 s.dlssg.is_some() && !DLSSG_FAILED.load(Ordering::Acquire),
@@ -1039,7 +1048,7 @@ pub fn selectable(f: NvFeature) -> (bool, Unavail) {
 
 /// DLSS Super Resolution can run right now.
 pub fn dlss_ready() -> bool {
-    session().is_some_and(|s| s.dlss.is_some()) && !DLSS_FAILED.load(Ordering::Acquire)
+    session().is_some_and(|s| s.dlss.is_some()) && !DLSS_CONFIG_FAILED.load(Ordering::Acquire)
 }
 
 /// The DLSS Frame Generation plugin is loaded, whether or not it is currently generating.
@@ -1269,6 +1278,8 @@ unsafe fn load_core(dir: &Path) -> Option<CoreApi> {
         get_new_frame_token: sym!("slGetNewFrameToken"),
         set_d3d_device: sym!("slSetD3DDevice"),
         set_feature_loaded: sym!("slSetFeatureLoaded"),
+        free_resources: unsafe { GetProcAddress(h, b"slFreeResources\0".as_ptr()) }
+            .map(|p| unsafe { std::mem::transmute(p) }),
     })
 }
 
@@ -1652,6 +1663,7 @@ pub fn apply_swapchain_transition(device: &ID3D12Device, vendor_id: u32, is_warp
                 sync_dlssg_plugin_loaded(s);
                 REFLEX_LAST_SIG.store(u64::MAX, Ordering::Release);
                 DLSSG_APPLIED.store(u32::MAX, Ordering::Release);
+                on_dlss_config_changed("session_activate");
                 SESSION_ACTIVE.store(true, Ordering::Release);
                 safety::log_line(
                     "[Streamline] lazily activated on demand; rebuilding swapchain with Streamline",
@@ -1660,6 +1672,7 @@ pub fn apply_swapchain_transition(device: &ID3D12Device, vendor_id: u32, is_warp
         }
         SwapchainTransition::Deactivate => {
             if let Some(Some(s)) = SESSION.get() {
+                release_dlss_resources_on_session(s, "deactivate", true);
                 if let Some(r) = &s.reflex {
                     let o = ReflexOptions {
                         base: Base::new(T_REFLEX_OPTIONS, 1),
@@ -1683,6 +1696,8 @@ pub fn apply_swapchain_transition(device: &ID3D12Device, vendor_id: u32, is_warp
                     }
                 }
             }
+            FRAMES.lock().reset_session_caches();
+            SUBMIT_MARKED.store(false, Ordering::Release);
             DLSSG_APPLIED.store(u32::MAX, Ordering::Release);
             DLSSG_ON.store(false, Ordering::Release);
             DLSSG_TAGS_BOUND.store(false, Ordering::Release);
@@ -1810,17 +1825,35 @@ static FRAMES: Mutex<FrameState> = Mutex::new(FrameState {
 impl FrameState {
     /// The SDK returns a *new* token when asked for any id but the latest, so each id is asked
     /// once and remembered.
-    fn token(&mut self, s: &Session, id: u32) -> Option<Token> {
+    fn token_res(&mut self, s: &Session, id: u32) -> Result<Token, i32> {
         let slot = &mut self.tokens.0[(id % 8) as usize];
         if slot.0 != id || slot.1.is_null() {
             let mut t = std::ptr::null_mut();
             let r = unsafe { (s.api.get_new_frame_token)(&mut t, &id) };
-            if !check(r, "slGetNewFrameToken") || t.is_null() {
-                return None;
+            if !check(r, "slGetNewFrameToken") {
+                return Err(r);
+            }
+            if t.is_null() {
+                return Err(-1);
             }
             *slot = (id, t);
         }
-        Some(slot.1)
+        Ok(slot.1)
+    }
+
+    fn token(&mut self, s: &Session, id: u32) -> Option<Token> {
+        self.token_res(s, id).ok()
+    }
+
+    /// Clears transient per-session frame/token caches when Streamline deactivates while
+    /// preserving monotonic `sim_latest` / `render_last` / `present_last` frame IDs required by
+    /// `slGetNewFrameToken` if Streamline is reactivated later in the same process.
+    fn reset_session_caches(&mut self) {
+        self.pairing.rendered.clear();
+        self.tokens = TokenCache([(0, std::ptr::null_mut()); 8]);
+        self.last_present_token = std::ptr::null_mut();
+        self.render = None;
+        self.prev_camera = None;
     }
 }
 
@@ -2099,16 +2132,25 @@ pub fn begin_render_frame(camera: Camera, reset: bool) {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstantsErr {
+    NoRenderFrame,
+    TokenFailed(i32),
+    SetConstantsFailed(i32),
+}
+
 fn ensure_constants(
     s: &Session,
     jitter: (f32, f32),
     mvec_scale: (f32, f32),
     mvec_jittered: bool,
     extra_reset: bool,
-) -> Option<Token> {
+) -> Result<Token, ConstantsErr> {
     let mut f = FRAMES.lock();
-    let rf = f.render?;
-    let token = f.token(s, rf.id)?;
+    let Some(rf) = f.render else {
+        return Err(ConstantsErr::NoRenderFrame);
+    };
+    let token = f.token_res(s, rf.id).map_err(ConstantsErr::TokenFailed)?;
     if !rf.constants_set {
         let c = build_constants(
             &rf.camera,
@@ -2120,13 +2162,13 @@ fn ensure_constants(
         );
         let r = unsafe { (s.api.set_constants)(&c, token, &ViewportHandle::MAIN) };
         if !check(r, "slSetConstants") {
-            return None;
+            return Err(ConstantsErr::SetConstantsFailed(r));
         }
         if let Some(rf) = &mut f.render {
             rf.constants_set = true;
         }
     }
-    Some(token)
+    Ok(token)
 }
 
 /// Inputs DLSS Frame Generation needs from the render thread.
@@ -2149,7 +2191,7 @@ pub fn end_render_frame(inputs: Option<FrameGenInputs>) {
     if let (Some(i), Some(_)) = (inputs, &s.dlssg) {
         if i.interpolate {
             let scale = (1.0 / i.render.0 as f32, 1.0 / i.render.1 as f32);
-            if let Some(token) = ensure_constants(s, i.jitter, scale, false, false) {
+            if let Ok(token) = ensure_constants(s, i.jitter, scale, false, false) {
                 let depth = SlResource::texture(i.depth, i.state);
                 let mvec = SlResource::texture(i.motion_vectors, i.state);
                 let e = Extent::wh(i.render);
@@ -2180,10 +2222,268 @@ pub fn end_render_frame(inputs: Option<FrameGenInputs>) {
 // DLSS Super Resolution / DLAA (direct native RAGE inputs, zero heap allocs)
 // =============================================================================
 
+const DLSS_MODE_OFF: u32 = 0;
 const DLSS_MAX_PERFORMANCE: u32 = 1;
 const DLSS_BALANCED: u32 = 2;
 const DLSS_MAX_QUALITY: u32 = 3;
 const DLSS_DLAA: u32 = 6;
+
+const DLSS_SDK_ERR_LIMIT: u32 = 3;
+const DLSS_TRANSIENT_ERR_LIMIT: u32 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DlssAppliedKey {
+    mode: u32,
+    preset: DlssPreset,
+    render: (u32, u32),
+    upscale: (u32, u32),
+    pre_exposure_bits: u32,
+    hdr: bool,
+    auto_exposure: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransientReason {
+    NullResource,
+    DimMismatch,
+    NoRenderFrame,
+}
+
+impl TransientReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NullResource => "null_resource",
+            Self::DimMismatch => "dim_mismatch",
+            Self::NoRenderFrame => "no_render_frame",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvalFail {
+    Inactive,
+    Transient(TransientReason),
+    SdkError {
+        stage: &'static str,
+        res: i32,
+        mode: u32,
+        preset: DlssPreset,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DlssFailureOutcome {
+    RetryTransient { consec: u32 },
+    FallbackPreset { failed: DlssPreset, fallback: DlssPreset },
+    RetrySdk { consec: u32 },
+    TripConfigFallback { transient: bool, consec: u32 },
+}
+
+/// Pure, unit-testable DLSS evaluation & recovery state machine.
+///
+/// Key invariants:
+/// - Consecutive error counters reset to 0 on every successful frame (never lifetime-cumulative).
+/// - Transient skips (resize dim mismatch, null resource during teardown, menu frame without
+///   camera) do NOT burn SDK strikes unless stuck for `DLSS_TRANSIENT_ERR_LIMIT` consecutive frames.
+/// - On the first SDK error with a non-fallback preset, immediately rolls back to `last_good_preset`
+///   (if distinct) or `DlssPreset::Default` instead of burning retries and locking out DLSS.
+/// - `on_resources_released()` (from `FSR::Destroy`) clears `applied_key` and sets `need_reset`,
+///   but MUST NOT clear `config_failed` (prevents TAA2 <-> DLSS infinite oscillation).
+/// - Only explicit configuration changes (`on_config_changed`) clear `config_failed` & preset override.
+struct DlssEvalPolicy {
+    config_failed: bool,
+    consec_sdk_err: u32,
+    consec_transient_err: u32,
+    last_good_preset: Option<DlssPreset>,
+    preset_override: Option<DlssPreset>,
+    applied_key: Option<DlssAppliedKey>,
+    need_reset: bool,
+}
+
+impl DlssEvalPolicy {
+    const fn new() -> Self {
+        Self {
+            config_failed: false,
+            consec_sdk_err: 0,
+            consec_transient_err: 0,
+            last_good_preset: None,
+            preset_override: None,
+            applied_key: None,
+            need_reset: true,
+        }
+    }
+
+    fn active_preset(&self, requested: DlssPreset) -> DlssPreset {
+        self.preset_override.unwrap_or(requested)
+    }
+
+    fn prepare_frame(&self, key: DlssAppliedKey) -> (bool, bool) {
+        let options_changed = self.applied_key != Some(key);
+        let extra_reset = self.need_reset || options_changed;
+        (options_changed, extra_reset)
+    }
+
+    fn on_eval_ok(&mut self, key: DlssAppliedKey) {
+        self.applied_key = Some(key);
+        self.need_reset = false;
+        self.consec_sdk_err = 0;
+        self.consec_transient_err = 0;
+        self.last_good_preset = Some(key.preset);
+    }
+
+    fn on_transient_fail(&mut self) -> DlssFailureOutcome {
+        self.need_reset = true;
+        self.consec_transient_err = self.consec_transient_err.saturating_add(1);
+        if self.consec_transient_err >= DLSS_TRANSIENT_ERR_LIMIT && !self.config_failed {
+            self.config_failed = true;
+            DlssFailureOutcome::TripConfigFallback {
+                transient: true,
+                consec: self.consec_transient_err,
+            }
+        } else {
+            DlssFailureOutcome::RetryTransient {
+                consec: self.consec_transient_err,
+            }
+        }
+    }
+
+    fn on_sdk_fail(&mut self, active_preset: DlssPreset) -> DlssFailureOutcome {
+        self.applied_key = None;
+        self.need_reset = true;
+        // Strictly terminating fallback chain (DAG):
+        //   requested_preset -> last_good_preset (if distinct) -> DlssPreset::Default -> 3 retries -> TAA2.
+        if self.preset_override.is_none() {
+            let fallback = self
+                .last_good_preset
+                .filter(|&g| g != active_preset)
+                .unwrap_or(DlssPreset::Default);
+            if fallback != active_preset {
+                self.preset_override = Some(fallback);
+                self.consec_sdk_err = 0;
+                return DlssFailureOutcome::FallbackPreset {
+                    failed: active_preset,
+                    fallback,
+                };
+            }
+        } else if active_preset != DlssPreset::Default {
+            // Previously working preset also failed under the new mode/resolution -> try NVIDIA Default.
+            self.last_good_preset = None;
+            self.preset_override = Some(DlssPreset::Default);
+            self.consec_sdk_err = 0;
+            return DlssFailureOutcome::FallbackPreset {
+                failed: active_preset,
+                fallback: DlssPreset::Default,
+            };
+        }
+
+        self.consec_sdk_err = self.consec_sdk_err.saturating_add(1);
+        if self.consec_sdk_err >= DLSS_SDK_ERR_LIMIT && !self.config_failed {
+            self.config_failed = true;
+            DlssFailureOutcome::TripConfigFallback {
+                transient: false,
+                consec: self.consec_sdk_err,
+            }
+        } else {
+            DlssFailureOutcome::RetrySdk {
+                consec: self.consec_sdk_err,
+            }
+        }
+    }
+
+    fn on_resources_released(&mut self) -> bool {
+        let had = self.applied_key.take().is_some();
+        self.need_reset = true;
+        had
+    }
+
+    fn on_config_changed(&mut self) -> bool {
+        let was_degraded = self.config_failed || self.preset_override.is_some();
+        self.config_failed = false;
+        self.consec_sdk_err = 0;
+        self.consec_transient_err = 0;
+        self.preset_override = None;
+        self.applied_key = None;
+        self.need_reset = true;
+        was_degraded
+    }
+}
+
+/// Resets temporary DLSS fallback/error state and dirty-checked options when the user changes
+/// upscaling mode, render scale, DLSS preset, display resolution, or reactivates Streamline.
+pub fn on_dlss_config_changed(reason: &str) {
+    let was_degraded = {
+        let mut p = DLSS_POLICY.lock();
+        let was = p.on_config_changed();
+        DLSS_CONFIG_FAILED.store(false, Ordering::Release);
+        was
+    };
+    if was_degraded {
+        safety::log_line(&format!(
+            "[Streamline] DLSS recovery armed after config change ({reason})"
+        ));
+    }
+}
+
+fn release_dlss_resources_on_session(s: &Session, reason: &str, gpu_already_idle: bool) {
+    let had_applied = {
+        let mut p = DLSS_POLICY.lock();
+        p.on_resources_released()
+    };
+    if !had_applied {
+        return;
+    }
+    if !gpu_already_idle && !safety::is_submission_frozen() && crate::device::try_gpu().is_some() {
+        let fv = crate::device::signal_main_fence();
+        if fv > 0 {
+            let _ = crate::device::wait_queue_fence_inner(0, fv, false);
+        }
+    }
+    if let Some(d) = &s.dlss {
+        let mut off: DlssOptions = unsafe { std::mem::zeroed() };
+        off.base = Base::new(T_DLSS_OPTIONS, 3);
+        off.mode = DLSS_MODE_OFF;
+        off.pre_exposure = 1.0;
+        off.exposure_scale = 1.0;
+        let _ = check(
+            unsafe { (d.set_options)(&ViewportHandle::MAIN, &off) },
+            "slDLSSSetOptions(Off)",
+        );
+    }
+    if let Some(free_res) = s.api.free_resources {
+        let r = unsafe { free_res(FEATURE_DLSS, &ViewportHandle::MAIN) };
+        if check(r, "slFreeResources(DLSS)") {
+            safety::log_line(&format!(
+                "[Streamline] released DLSS viewport resources ({reason})"
+            ));
+        }
+    }
+}
+
+/// Called from `fsr::upscaler_destroy_ctx` on the render thread when RAGE destroys the DLSS slot.
+/// Drains `Q_DIRECT_0` and frees Streamline DLSS viewport VRAM while intentionally preserving
+/// `DLSS_CONFIG_FAILED` so a failed configuration cannot oscillate back into DLSS on the next tick.
+pub fn on_dlss_context_destroyed() {
+    if let Some(Some(s)) = SESSION.get() {
+        release_dlss_resources_on_session(s, "context_destroyed", false);
+    } else {
+        DLSS_POLICY.lock().on_resources_released();
+    }
+}
+
+/// Called from `pc_settings::apply_pending_live` inside `reset_with_render_thread_drained`
+/// (render thread already flushed idle) before live DLSS scale/preset reconfiguration.
+pub fn release_dlss_viewport_for_reconfigure(reason: &str) {
+    if let Some(s) = session() {
+        release_dlss_resources_on_session(s, reason, false);
+    }
+    on_dlss_config_changed(reason);
+}
+
+/// Called from `present::resize_swap_chain_buffers` after display dimensions change.
+/// Only marks dirty state / arms recovery here (never calls `slFreeResources` off the render thread).
+pub fn on_display_resized() {
+    on_dlss_config_changed("display_resize");
+}
 
 fn dlss_mode_for(render: (u32, u32), output: (u32, u32)) -> u32 {
     let scale = render.0 as f32 / output.0.max(1) as f32;
@@ -2282,10 +2582,10 @@ fn dlss_options(mode: u32, preset: DlssPreset, i: &DlssInputs) -> DlssOptions {
     }
 }
 
-fn log_dlss_setup(d: &DlssApi, o: &DlssOptions, i: &DlssInputs) {
-    type Setup = ((u32, u32), (u32, u32), u32);
+fn log_dlss_setup(d: &DlssApi, o: &DlssOptions, active_preset: DlssPreset, i: &DlssInputs) {
+    type Setup = ((u32, u32), (u32, u32), u32, u32);
     static LAST: Mutex<Option<Setup>> = Mutex::new(None);
-    let setup = (i.render, i.upscale, o.presets[0]);
+    let setup = (i.render, i.upscale, o.mode, o.presets[0]);
     if LAST.lock().replace(setup) == Some(setup) {
         return;
     }
@@ -2295,7 +2595,7 @@ fn log_dlss_setup(d: &DlssApi, o: &DlssOptions, i: &DlssInputs) {
     safety::log_line(&format!(
         "[Streamline] DLSS mode={} preset={} render={}x{} output={}x{} sdk_range={}x{}..{}x{} hdr={} auto_exposure={} mv_scale=({:.4},{:.4})",
         o.mode,
-        requested_dlss_preset().as_str(),
+        active_preset.as_str(),
         i.render.0,
         i.render.1,
         i.upscale.0,
@@ -2316,57 +2616,178 @@ pub fn evaluate_dlss(i: &DlssInputs) -> bool {
     if !session_live() {
         return false;
     }
-    let ok = try_evaluate_dlss(i).is_some();
-    if ok {
-        STAT_DLSS_OK.fetch_add(1, Ordering::Relaxed);
-    } else if session_live() {
-        let n = STAT_DLSS_ERR.fetch_add(1, Ordering::Relaxed) + 1;
-        if n == 3 && !DLSS_FAILED.swap(true, Ordering::AcqRel) {
-            safety::log_line("[Streamline] DLSS failed 3 times; falling back to native TAA2");
+    match try_evaluate_dlss(i) {
+        Ok(key) => {
+            DLSS_POLICY.lock().on_eval_ok(key);
+            STAT_DLSS_OK.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(EvalFail::Inactive) => false,
+        Err(EvalFail::Transient(reason)) => {
+            if session_live() {
+                STAT_DLSS_TRANSIENT_SKIP.fetch_add(1, Ordering::Relaxed);
+                let outcome = {
+                    let mut p = DLSS_POLICY.lock();
+                    let o = p.on_transient_fail();
+                    DLSS_CONFIG_FAILED.store(p.config_failed, Ordering::Release);
+                    o
+                };
+                match outcome {
+                    DlssFailureOutcome::TripConfigFallback { consec, .. } => {
+                        safety::log_line(&format!(
+                            "[Streamline] DLSS skipped {consec} consecutive frames ({}); temporarily falling back to native TAA2 (DLSS remains selectable)",
+                            reason.as_str()
+                        ));
+                    }
+                    DlssFailureOutcome::RetryTransient { consec } if consec <= 3 => {
+                        safety::log_line(&format!(
+                            "[Streamline] DLSS transient skip #{consec} ({}; render={}x{} depth={}x{} mvec={}x{} output={}x{})",
+                            reason.as_str(),
+                            i.render.0,
+                            i.render.1,
+                            i.depth_dims.0,
+                            i.depth_dims.1,
+                            i.mvec_dims.0,
+                            i.mvec_dims.1,
+                            i.upscale.0,
+                            i.upscale.1
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        Err(EvalFail::SdkError {
+            stage,
+            res,
+            mode,
+            preset,
+        }) => {
+            if session_live() {
+                STAT_DLSS_ERR.fetch_add(1, Ordering::Relaxed);
+                let outcome = {
+                    let mut p = DLSS_POLICY.lock();
+                    let o = p.on_sdk_fail(preset);
+                    DLSS_CONFIG_FAILED.store(p.config_failed, Ordering::Release);
+                    o
+                };
+                static ERR_LOG_N: AtomicU32 = AtomicU32::new(0);
+                let log_detail = ERR_LOG_N.fetch_add(1, Ordering::Relaxed) < 32;
+                match outcome {
+                    DlssFailureOutcome::FallbackPreset { failed, fallback } => {
+                        safety::log_line(&format!(
+                            "[Streamline] DLSS {stage} failed (sl::Result={res}, mode={mode}, preset={}, render={}x{}, output={}x{}); falling back to preset '{}'",
+                            failed.as_str(),
+                            i.render.0,
+                            i.render.1,
+                            i.upscale.0,
+                            i.upscale.1,
+                            fallback.as_str()
+                        ));
+                    }
+                    DlssFailureOutcome::TripConfigFallback { consec, .. } => {
+                        safety::log_line(&format!(
+                            "[Streamline] DLSS {stage} failed {consec} consecutive frames (sl::Result={res}, mode={mode}, preset={}, render={}x{}, output={}x{}); temporarily falling back to native TAA2 (DLSS remains selectable)",
+                            preset.as_str(),
+                            i.render.0,
+                            i.render.1,
+                            i.upscale.0,
+                            i.upscale.1
+                        ));
+                    }
+                    DlssFailureOutcome::RetrySdk { consec } if log_detail => {
+                        safety::log_line(&format!(
+                            "[Streamline] DLSS {stage} failed #{consec} (sl::Result={res}, mode={mode}, preset={}, render={}x{}, output={}x{}); retrying with history reset",
+                            preset.as_str(),
+                            i.render.0,
+                            i.render.1,
+                            i.upscale.0,
+                            i.upscale.1
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            false
         }
     }
-    ok
 }
 
-fn try_evaluate_dlss(i: &DlssInputs) -> Option<()> {
-    let s = session()?;
-    let d = s.dlss.as_ref()?;
+fn try_evaluate_dlss(i: &DlssInputs) -> Result<DlssAppliedKey, EvalFail> {
+    let Some(s) = session() else {
+        return Err(EvalFail::Inactive);
+    };
+    let Some(d) = s.dlss.as_ref() else {
+        return Err(EvalFail::Inactive);
+    };
     if i.color.resource.is_null()
         || i.depth.resource.is_null()
         || i.motion_vectors.resource.is_null()
         || i.output.resource.is_null()
     {
-        return None;
+        return Err(EvalFail::Transient(TransientReason::NullResource));
     }
     if !validate_dlss_input_dims(i.render, i.depth_dims, i.mvec_dims, i.upscale) {
-        static LOGGED_MISMATCH: AtomicBool = AtomicBool::new(false);
-        if !LOGGED_MISMATCH.swap(true, Ordering::AcqRel) {
-            safety::log_line(&format!(
-                "[Streamline] ERROR: DLSS input dimension mismatch — refusing dispatch (color={}x{} depth={}x{} mvec={}x{} output={}x{})",
-                i.render.0,
-                i.render.1,
-                i.depth_dims.0,
-                i.depth_dims.1,
-                i.mvec_dims.0,
-                i.mvec_dims.1,
-                i.upscale.0,
-                i.upscale.1
-            ));
-        }
-        return None;
+        return Err(EvalFail::Transient(TransientReason::DimMismatch));
     }
+
+    let mode = dlss_mode_for(i.render, i.upscale);
+    let pre_exposure = if i.pre_exposure.is_finite() && i.pre_exposure > 0.0 {
+        i.pre_exposure
+    } else {
+        1.0
+    };
+    let requested_preset = requested_dlss_preset();
+    let (active_preset, key, need_set_options, extra_reset) = {
+        let p = DLSS_POLICY.lock();
+        let preset = p.active_preset(requested_preset);
+        let key = DlssAppliedKey {
+            mode,
+            preset,
+            render: i.render,
+            upscale: i.upscale,
+            pre_exposure_bits: pre_exposure.to_bits(),
+            hdr: i.hdr,
+            auto_exposure: i.exposure.is_none(),
+        };
+        let (need_opts, reset_req) = p.prepare_frame(key);
+        (preset, key, need_opts, reset_req)
+    };
+
     let scale = (
         i.mv_scale.0 / i.render.0 as f32,
         i.mv_scale.1 / i.render.1 as f32,
     );
-    let token = ensure_constants(s, i.jitter, scale, i.mv_jittered, i.reset)?;
-    let o = dlss_options(dlss_mode_for(i.render, i.upscale), requested_dlss_preset(), i);
-    log_dlss_setup(d, &o, i);
-    if !check(
-        unsafe { (d.set_options)(&ViewportHandle::MAIN, &o) },
-        "slDLSSSetOptions",
-    ) {
-        return None;
+    let token = ensure_constants(s, i.jitter, scale, i.mv_jittered, i.reset || extra_reset)
+        .map_err(|e| match e {
+            ConstantsErr::NoRenderFrame => EvalFail::Transient(TransientReason::NoRenderFrame),
+            ConstantsErr::TokenFailed(res) => EvalFail::SdkError {
+                stage: "slGetNewFrameToken",
+                res,
+                mode,
+                preset: active_preset,
+            },
+            ConstantsErr::SetConstantsFailed(res) => EvalFail::SdkError {
+                stage: "slSetConstants",
+                res,
+                mode,
+                preset: active_preset,
+            },
+        })?;
+
+    if need_set_options {
+        let o = dlss_options(mode, active_preset, i);
+        log_dlss_setup(d, &o, active_preset, i);
+        let r = unsafe { (d.set_options)(&ViewportHandle::MAIN, &o) };
+        if !check(r, "slDLSSSetOptions") {
+            return Err(EvalFail::SdkError {
+                stage: "slDLSSSetOptions",
+                res: r,
+                mode,
+                preset: active_preset,
+            });
+        }
     }
 
     // Zero heap allocations: fixed stack arrays for resource tags & input pointer list.
@@ -2408,7 +2829,16 @@ fn try_evaluate_dlss(i: &DlssInputs) -> Option<()> {
             i.command_list,
         )
     };
-    check(r, "slEvaluateFeature(DLSS)").then_some(())
+    if check(r, "slEvaluateFeature(DLSS)") {
+        Ok(key)
+    } else {
+        Err(EvalFail::SdkError {
+            stage: "slEvaluateFeature(DLSS)",
+            res: r,
+            mode,
+            preset: active_preset,
+        })
+    }
 }
 
 // =============================================================================
@@ -2693,10 +3123,11 @@ pub fn log_summary() {
         return;
     }
     safety::log_line(&format!(
-        "[Streamline] summary: active={} dlss_ok={} dlss_err={} dlssg_on_frames={} dlssg_generated={} reflex_sleeps={}",
+        "[Streamline] summary: active={} dlss_ok={} dlss_err={} dlss_skip={} dlssg_on_frames={} dlssg_generated={} reflex_sleeps={}",
         session_live(),
         STAT_DLSS_OK.load(Ordering::Relaxed),
         STAT_DLSS_ERR.load(Ordering::Relaxed),
+        STAT_DLSS_TRANSIENT_SKIP.load(Ordering::Relaxed),
         STAT_DLSSG_ON_FRAMES.load(Ordering::Relaxed),
         STAT_DLSSG_GENERATED.load(Ordering::Relaxed),
         STAT_SLEEP_CALLS.load(Ordering::Relaxed),
@@ -3036,5 +3467,161 @@ mod tests {
             (2560, 1600),
             (2560, 1440)
         ));
+    }
+
+    fn sample_dlss_key(mode: u32, preset: DlssPreset, render: (u32, u32)) -> DlssAppliedKey {
+        DlssAppliedKey {
+            mode,
+            preset,
+            render,
+            upscale: (2560, 1440),
+            pre_exposure_bits: 1.0f32.to_bits(),
+            hdr: true,
+            auto_exposure: true,
+        }
+    }
+
+    #[test]
+    fn dlss_policy_dirty_checks_set_options_and_resets_history_on_change() {
+        let mut p = DlssEvalPolicy::new();
+        let k_qual = sample_dlss_key(DLSS_MAX_QUALITY, DlssPreset::K, (1706, 960));
+        // First frame must call slDLSSSetOptions and pass reset=true.
+        assert_eq!(p.prepare_frame(k_qual), (true, true));
+        p.on_eval_ok(k_qual);
+        // Steady-state frame skips redundant slDLSSSetOptions and keeps reset=false.
+        assert_eq!(p.prepare_frame(k_qual), (false, false));
+
+        // Changing mode/render scale triggers slDLSSSetOptions and reset=true.
+        let k_perf = sample_dlss_key(DLSS_MAX_PERFORMANCE, DlssPreset::K, (1280, 720));
+        assert_eq!(p.prepare_frame(k_perf), (true, true));
+        p.on_eval_ok(k_perf);
+        assert_eq!(p.prepare_frame(k_perf), (false, false));
+    }
+
+    #[test]
+    fn dlss_policy_transient_skips_and_success_reset_streaks() {
+        let mut p = DlssEvalPolicy::new();
+        let k = sample_dlss_key(DLSS_MAX_QUALITY, DlssPreset::Default, (1706, 960));
+        p.on_eval_ok(k);
+
+        // Brief resize/camera skips tolerate transient misses and arm history reset without tripping TAA2.
+        for expected in 1..=5 {
+            assert_eq!(
+                p.on_transient_fail(),
+                DlssFailureOutcome::RetryTransient { consec: expected }
+            );
+            assert!(!p.config_failed);
+            assert_eq!(p.prepare_frame(k), (false, true));
+        }
+        // One successful frame clears consecutive counters completely (never lifetime-cumulative!).
+        p.on_eval_ok(k);
+        assert_eq!(p.consec_transient_err, 0);
+        assert_eq!(p.consec_sdk_err, 0);
+
+        // Repeated intermittent 2-frame SDK blips separated by successes never trip fallback.
+        for _ in 0..5 {
+            assert_eq!(
+                p.on_sdk_fail(DlssPreset::Default),
+                DlssFailureOutcome::RetrySdk { consec: 1 }
+            );
+            assert_eq!(
+                p.on_sdk_fail(DlssPreset::Default),
+                DlssFailureOutcome::RetrySdk { consec: 2 }
+            );
+            assert!(!p.config_failed);
+            p.on_eval_ok(k);
+        }
+    }
+
+    #[test]
+    fn dlss_policy_preset_failure_falls_back_cleanly_without_looping_or_lockout() {
+        let mut p = DlssEvalPolicy::new();
+        let k_k = sample_dlss_key(DLSS_MAX_QUALITY, DlssPreset::K, (1706, 960));
+        p.on_eval_ok(k_k);
+        assert_eq!(p.last_good_preset, Some(DlssPreset::K));
+
+        // User switches to Preset L -> SDK rejects Preset L on frame 1 -> immediately falls back
+        // to last known good preset (K) instead of burning retries and killing DLSS.
+        assert_eq!(p.active_preset(DlssPreset::L), DlssPreset::L);
+        assert_eq!(
+            p.on_sdk_fail(DlssPreset::L),
+            DlssFailureOutcome::FallbackPreset {
+                failed: DlssPreset::L,
+                fallback: DlssPreset::K,
+            }
+        );
+        assert!(!p.config_failed);
+        assert_eq!(p.active_preset(DlssPreset::L), DlssPreset::K);
+
+        // If K also fails (e.g. mode/res combo), fallback advances strictly to Default (no K<->Default loop).
+        assert_eq!(
+            p.on_sdk_fail(DlssPreset::K),
+            DlssFailureOutcome::FallbackPreset {
+                failed: DlssPreset::K,
+                fallback: DlssPreset::Default,
+            }
+        );
+        assert_eq!(p.active_preset(DlssPreset::L), DlssPreset::Default);
+
+        // Only after 3 consecutive SDK errors on Default does config_failed trip.
+        assert_eq!(
+            p.on_sdk_fail(DlssPreset::Default),
+            DlssFailureOutcome::RetrySdk { consec: 1 }
+        );
+        assert_eq!(
+            p.on_sdk_fail(DlssPreset::Default),
+            DlssFailureOutcome::RetrySdk { consec: 2 }
+        );
+        assert_eq!(
+            p.on_sdk_fail(DlssPreset::Default),
+            DlssFailureOutcome::TripConfigFallback {
+                transient: false,
+                consec: 3,
+            }
+        );
+        assert!(p.config_failed);
+
+        // CRITICAL anti-oscillation invariant: `FSR::Destroy` (`on_resources_released`) MUST NOT
+        // clear `config_failed`, otherwise `SelectUpscalerMode` would bounce back to DLSS next tick.
+        p.on_resources_released();
+        assert!(p.config_failed);
+
+        // Only an explicit configuration change clears `config_failed` & preset override so DLSS recovers.
+        assert!(p.on_config_changed());
+        assert!(!p.config_failed);
+        assert_eq!(p.active_preset(DlssPreset::K), DlssPreset::K);
+        assert_eq!(p.prepare_frame(k_k), (true, true));
+    }
+
+    #[test]
+    fn frame_state_deactivate_clears_caches_while_preserving_monotonic_ids() {
+        let mut fs = FrameState {
+            pairing: FramePairing::default(),
+            tokens: TokenCache([(0, std::ptr::null_mut()); 8]),
+            last_present_token: 0x1234usize as Token,
+            render: None,
+            prev_camera: Some(camera([1.0, 2.0, 3.0], 0.0)),
+        };
+        for _ in 0..5 {
+            fs.pairing.sim_start();
+            let id = fs.pairing.render_begin();
+            fs.pairing.render_done(Rendered { id, fg_ready: true });
+            fs.tokens.0[(id % 8) as usize] = (id, (id as usize + 0x100) as Token);
+        }
+        let prev_present = fs.pairing.present_take().id;
+        let prev_render = fs.pairing.render_last;
+        let prev_sim = fs.pairing.sim_latest;
+
+        fs.reset_session_caches();
+        assert!(fs.pairing.rendered.is_empty());
+        assert!(fs.last_present_token.is_null());
+        assert!(fs.render.is_none());
+        assert!(fs.prev_camera.is_none());
+        assert!(fs.tokens.0.iter().all(|&(id, t)| id == 0 && t.is_null()));
+
+        // Subsequent reactivation MUST continue strictly increasing frame IDs for slGetNewFrameToken.
+        assert!(fs.pairing.sim_start() > prev_sim);
+        assert!(fs.pairing.render_begin() > prev_render);
+        assert!(fs.pairing.present_take().id > prev_present);
     }
 }
